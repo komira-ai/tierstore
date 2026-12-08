@@ -916,6 +916,22 @@ fn remove_drops_an_unheld_entry_and_keeps_a_held_one() {
     assert!(s.get(&pack("held")).is_none());
 }
 
+/// A store that keeps no closed entry (an entry it removes is gone with its bytes) reports no
+/// closed bytes, through the trait's own answer, before and after an entry is filled and removed:
+/// the admission and the evictor count nothing more than the cells of its open entries.
+#[test]
+fn a_store_that_keeps_no_closed_entry_has_no_closed_bytes() {
+    let s = MemEntryStore::new();
+    assert_eq!(EntryStore::closed_bytes(&s), 0);
+    let e = s.open(&spec("filled", 2 * MIB as u64)).unwrap();
+    let mut won = e.claim(run(0, 1));
+    e.publish(won.remove(0), &cell_bytes(7)).unwrap();
+    assert_eq!(EntryStore::closed_bytes(&s), 0);
+    drop(e);
+    assert!(s.remove(&pack("filled")).unwrap());
+    assert_eq!(EntryStore::closed_bytes(&s), 0);
+}
+
 #[test]
 fn entries_report_size_last_use_holders_and_counts_in_pack_order() {
     let s = MemEntryStore::new();

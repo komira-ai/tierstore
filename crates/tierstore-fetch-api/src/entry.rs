@@ -518,6 +518,14 @@ pub trait EntryStore: Send + Sync {
     /// What the evictor reads about every entry, in pack order.
     fn entries(&self) -> Vec<EntryInfo>;
 
+    /// The bytes on the cache device of the entries this store closed and has not removed or
+    /// opened again: their files stay on the volume, no open of the store holds them, and they
+    /// are not in [`EntryStore::entries`]. The evictor may remove them, so admission counts them
+    /// with the cells of the open entries. 0 for a store that keeps no closed entry.
+    fn closed_bytes(&self) -> u64 {
+        0
+    }
+
     /// Registers a holder's counters at handshake. A second registration of a holder id that is
     /// still live keeps the first: a reconnect of the protocol connection does not re-register
     /// (the counter memfd and the lifeline are unchanged), and a holder id is not live again

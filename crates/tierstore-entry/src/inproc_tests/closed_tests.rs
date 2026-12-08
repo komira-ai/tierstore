@@ -1,0 +1,279 @@
+//! The closed entries of the in-process store: an entry a let-go or a drop closes keeps its files
+//! on the volume, so the store counts it ([`InProcStore::closed_bytes`]) until its pack is opened
+//! again or the entry is removed ([`InProcStore::remove_closed`], oldest first); the entries an
+//! earlier process left are counted once ([`InProcStore::count_left`]), before those this store
+//! closed. An entry another process has open is never removed, and stays counted.
+//!
+//! Catches: an entry let go that no count sees, so its bytes fill the volume while the evictor
+//! and the admission find nothing to free; an entry counted twice, or still counted once open
+//! again; a
+//! removal that takes the newest first, removes an entry another process opened, or stops at an
+//! entry it cannot remove.
+
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
+
+use tierstore_fetch_api::cell::CellState;
+use tierstore_fetch_api::entry::{Entry as _, EntryStore};
+use tierstore_journal::FileKind;
+
+use super::{BOOT, MIB, open, publish, scratch, spec, state, store};
+use crate::inproc::{ClosedEntries, InProcStore};
+
+/// The path of the entry file of `kind` whose data file is `data`.
+fn file_of(data: &Path, kind: FileKind) -> PathBuf {
+    let mut name = data.with_extension("").into_os_string();
+    name.push(kind.suffix());
+    PathBuf::from(name)
+}
+
+/// The bytes the files of the entry whose data file is `data` take on the volume: their blocks.
+fn on_disk(data: &Path) -> u64 {
+    FileKind::ALL
+        .iter()
+        .map(|kind| std::fs::metadata(file_of(data, *kind)).map_or(0, |m| m.blocks() * 512))
+        .sum()
+}
+
+/// Whether no file of the entry whose data file is `data` is left.
+fn gone(data: &Path) -> bool {
+    FileKind::ALL
+        .iter()
+        .all(|kind| !file_of(data, *kind).exists())
+}
+
+/// Opens pack `name` of 2 MiB in `s`, publishes its first cell and commits it, and lets it go
+/// (nothing else is open and unused): the path of its data file. The let-go's fold records the
+/// committed cell in the snapshot, so a later open of the pack has it.
+fn closed_one(s: &InProcStore, name: &str) -> PathBuf {
+    let e = open(s, name, 2 * MIB);
+    publish(&e, 0, 7);
+    e.commit_batch().unwrap();
+    let data = e.path(FileKind::Data);
+    drop(e);
+    assert_eq!(s.let_go_unused().unwrap(), 1, "{name} let go");
+    data
+}
+
+/// Asserts that an entry a let-go closes is counted by the bytes its files take, in the store's
+/// count and in the one the evictor and the admission read through [`EntryStore`]; that an open
+/// of its pack takes it out of the count (it is an open entry again, counted by its cells, which
+/// it kept); and that a second let-go counts it once.
+#[test]
+fn a_let_go_counts_the_entry_closed_and_its_open_takes_it_back() {
+    let dir = scratch("inproc-closed-let-go");
+    let s = store(&dir, Some(BOOT));
+    assert_eq!(s.closed_bytes(), 0);
+    let data = closed_one(&s, "a");
+    let bytes = on_disk(&data);
+    assert!(bytes >= MIB, "the published cell takes its blocks: {bytes}");
+    assert_eq!(s.closed_bytes(), bytes);
+    assert_eq!(EntryStore::closed_bytes(&s), bytes);
+    assert!(s.entries().is_empty(), "a closed entry is not an open one");
+    let again = open(&s, "a", 2 * MIB);
+    assert_eq!(
+        s.closed_bytes(),
+        0,
+        "open again, it is counted by its cells"
+    );
+    assert_eq!(state(&again, 0), CellState::Present);
+    drop(again);
+    assert_eq!(s.let_go_unused().unwrap(), 1);
+    assert_eq!(s.closed_bytes(), on_disk(&data), "counted once");
+}
+
+/// Asserts that the drop of the unused entries (the hand-over's, which folds no journal) counts
+/// each entry it drops closed, and leaves an entry in use open and uncounted.
+#[test]
+fn a_drop_of_the_unused_entries_counts_them_closed() {
+    let dir = scratch("inproc-closed-drop");
+    let s = store(&dir, Some(BOOT));
+    let kept = open(&s, "kept", MIB);
+    let e = open(&s, "dropped", 2 * MIB);
+    publish(&e, 0, 3);
+    let data = e.path(FileKind::Data);
+    drop(e);
+    assert_eq!(s.drop_unused(), 1);
+    assert_eq!(s.closed_bytes(), on_disk(&data));
+    assert_eq!(s.packs(), vec![kept.pack().clone()]);
+}
+
+/// Asserts that a removal of closed entries takes the oldest first (the first closed), each with
+/// its data file, journal and snapshot, until it has freed the bytes asked for: nothing for none,
+/// one entry for one byte, the rest for more than one entry's bytes; that a removal with nothing
+/// left removes nothing; and that the next open of a removed pack makes it anew, with no cell.
+#[test]
+fn closed_entries_are_removed_oldest_first_until_the_excess_is_freed() {
+    let dir = scratch("inproc-closed-remove");
+    let s = store(&dir, Some(BOOT));
+    let a = closed_one(&s, "a");
+    let b = closed_one(&s, "b");
+    let c = closed_one(&s, "c");
+    let (ba, bb, bc) = (on_disk(&a), on_disk(&b), on_disk(&c));
+    assert_eq!(s.closed_bytes(), ba + bb + bc);
+    assert_eq!(s.remove_closed(0), ClosedEntries::default());
+    assert_eq!(
+        s.remove_closed(1),
+        ClosedEntries {
+            entries: 1,
+            bytes: ba
+        }
+    );
+    assert!(gone(&a), "the oldest entry's files are removed");
+    assert!(b.exists() && c.exists());
+    assert_eq!(s.closed_bytes(), bb + bc);
+    assert_eq!(
+        s.remove_closed(bb + 1),
+        ClosedEntries {
+            entries: 2,
+            bytes: bb + bc
+        }
+    );
+    assert!(gone(&b) && gone(&c));
+    assert_eq!(s.closed_bytes(), 0);
+    assert_eq!(s.remove_closed(u64::MAX), ClosedEntries::default());
+    let fresh = open(&s, "a", 2 * MIB);
+    assert_eq!(state(&fresh, 0), CellState::Absent);
+}
+
+/// Asserts that a closed entry another process has open (its data file locked) is passed over and
+/// kept, and stays counted, since its files take the volume still; the removal goes on to the
+/// next; once the other process lets go of it, the next removal takes it.
+#[test]
+fn a_closed_entry_another_process_has_open_is_kept_and_counted() {
+    let dir = scratch("inproc-closed-other");
+    let s = store(&dir, Some(BOOT));
+    let a = closed_one(&s, "a");
+    let b = closed_one(&s, "b");
+    let (ba, bb) = (on_disk(&a), on_disk(&b));
+    let other = store(&dir, Some(BOOT));
+    let held = other.open(&spec("a", 2 * MIB)).unwrap();
+    assert_eq!(
+        s.remove_closed(u64::MAX),
+        ClosedEntries {
+            entries: 1,
+            bytes: bb
+        }
+    );
+    assert!(a.exists(), "the other process's entry is kept");
+    assert!(gone(&b));
+    assert_eq!(s.closed_bytes(), ba);
+    drop(held);
+    drop(other);
+    assert_eq!(
+        s.remove_closed(1),
+        ClosedEntries {
+            entries: 1,
+            bytes: ba
+        }
+    );
+    assert!(gone(&a));
+}
+
+/// Asserts that a closed entry whose files cannot all be removed (a directory stands where its
+/// journal is) or whose data file cannot be opened (a link to itself stands there) is kept and
+/// counted, and the removal goes on to the next; and that an entry whose data file is already gone
+/// leaves the count, its other files removed. Neither failure depends on the account's rights.
+#[test]
+fn a_closed_entry_that_cannot_be_removed_is_kept_and_one_already_gone_leaves_the_count() {
+    let dir = scratch("inproc-closed-stuck");
+    let s = store(&dir, Some(BOOT));
+    let fixed = closed_one(&s, "fixed");
+    let sealed = closed_one(&s, "sealed");
+    let vanished = closed_one(&s, "vanished");
+    let last = closed_one(&s, "last");
+    let (bf, bs, bv, bl) = (
+        on_disk(&fixed),
+        on_disk(&sealed),
+        on_disk(&vanished),
+        on_disk(&last),
+    );
+    let journal = file_of(&fixed, FileKind::Journal);
+    std::fs::remove_file(&journal).unwrap();
+    std::fs::create_dir(&journal).unwrap();
+    std::fs::write(journal.join("in-the-way"), b"x").unwrap();
+    std::fs::remove_file(&sealed).unwrap();
+    std::os::unix::fs::symlink(&sealed, &sealed).unwrap();
+    std::fs::remove_file(&vanished).unwrap();
+    let removed = s.remove_closed(bf + bs + bv + 1);
+    assert_eq!(
+        removed,
+        ClosedEntries {
+            entries: 2,
+            bytes: bv + bl
+        }
+    );
+    assert!(gone(&vanished) && gone(&last));
+    assert!(journal.is_dir(), "the entry in the way is kept");
+    assert!(
+        sealed.symlink_metadata().is_ok(),
+        "the entry not opened is kept"
+    );
+    assert_eq!(s.closed_bytes(), bf + bs);
+    std::fs::remove_dir_all(&journal).unwrap();
+    std::fs::remove_file(&sealed).unwrap();
+    assert_eq!(
+        s.remove_closed(u64::MAX),
+        ClosedEntries {
+            entries: 2,
+            bytes: bf + bs
+        }
+    );
+    assert!(gone(&fixed) && gone(&sealed));
+}
+
+/// Asserts that the entries an earlier process left (no process has them open) are counted once,
+/// by the bytes of their files, and removed before the entries this store closed, oldest written
+/// first; that an entry open in this store or in another process, a file that names no entry and
+/// a directory that cannot be read (a link to itself) are not counted; and that a counted entry
+/// opened again leaves the count.
+#[test]
+fn the_entries_an_earlier_process_left_are_counted_once_and_removed_first() {
+    let dir = scratch("inproc-closed-left");
+    let (newer, older) = {
+        let earlier = store(&dir, Some(BOOT));
+        (closed_one(&earlier, "newer"), closed_one(&earlier, "older"))
+    };
+    for (data, seconds) in [(&newer, 20), (&older, 10)] {
+        let file = std::fs::File::options().write(true).open(data).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
+            .unwrap();
+    }
+    let s = store(&dir, Some(BOOT));
+    let own = closed_one(&s, "own");
+    let in_use = open(&s, "in-use", MIB);
+    let other = store(&dir, Some(BOOT));
+    let _held = other.open(&spec("held", MIB)).unwrap();
+    let packs = dir.path().join("packs-v2");
+    let stray = packs.join("aa/bb/not-an-entry.pack");
+    std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
+    std::fs::write(&stray, b"stray").unwrap();
+    let unreadable = packs.join("zz");
+    std::os::unix::fs::symlink(&unreadable, &unreadable).unwrap();
+    let counted = s.count_left();
+    let (bn, bo, bw) = (on_disk(&newer), on_disk(&older), on_disk(&own));
+    assert_eq!(
+        counted,
+        ClosedEntries {
+            entries: 2,
+            bytes: bn + bo
+        }
+    );
+    assert_eq!(s.closed_bytes(), bn + bo + bw);
+    assert_eq!(s.count_left(), ClosedEntries::default(), "nothing twice");
+    assert_eq!(s.closed_bytes(), bn + bo + bw);
+    assert_eq!(
+        s.remove_closed(1),
+        ClosedEntries {
+            entries: 1,
+            bytes: bo
+        },
+        "the oldest written of those left first"
+    );
+    assert!(gone(&older) && newer.exists() && own.exists());
+    open(&s, "newer", 2 * MIB);
+    assert_eq!(s.closed_bytes(), bw, "open again, it leaves the count");
+    assert!(stray.exists());
+    assert!(in_use.path(FileKind::Data).exists());
+}
