@@ -26,7 +26,7 @@ use super::config_testing::oci_interface;
 use super::handoff::testing::within;
 use super::listen::LoopbackBind;
 use super::local_cache::testing::{FakeDisk, Quirk, digest, pattern};
-use super::local_cache::{CacheConfig, Disk, SystemDisk};
+use super::local_cache::{CacheConfig, Disk};
 use super::testing::{beside_loopback, established_unaccepted};
 use crate::{
     Backend, ByteRange as TierRange, Error as BackendError, FaultyBackend, Listed, MemoryBackend,
@@ -212,7 +212,7 @@ async fn a_cache_node_serves_the_upstream_through_its_cache() {
         .await
         .unwrap();
     let upstream = Arc::new(FaultyBackend::new(memory.clone()));
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     let seen = Arc::clone(&upstream);
     let work = |addr: SocketAddr| async move {
         let store = client(addr);
@@ -295,7 +295,7 @@ async fn run_cache_opens_the_upstream_the_file_names() {
 async fn a_cache_node_that_cannot_start_exits_with_the_status_of_the_reason() {
     let node = Node::new("tscache-cli-refused");
     let upstream: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     let nothing = |_addr: SocketAddr| async {};
 
     let zero = node.settings("s3_request_timeout = \"0s\"", "");
@@ -513,7 +513,7 @@ impl Backend for ReadOnly {
 #[tokio::test]
 async fn a_start_makes_no_call_of_the_upstream_and_leaves_it_no_key() {
     let node = Node::new("tscache-cli-no-probe");
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     let nothing = |_addr: SocketAddr| async {};
     for local in ["", "write_through = true"] {
         let settings = node.settings("", local);
@@ -554,7 +554,7 @@ const ALL_OPS: [Op; 12] = [
 #[tokio::test]
 async fn a_write_through_node_takes_a_put_and_a_read_cache_refuses_it() {
     let node = Node::new("tscache-cli-wthru-serve");
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     for writes in [true, false] {
         let flat = Arc::new(MemoryBackend::new());
         let upstream: Arc<dyn Backend> = flat.clone();
@@ -743,7 +743,7 @@ async fn a_cache_node_with_a_bad_oci_certificate_is_refused_before_the_cache_ope
         .into_cache()
         .unwrap();
     let upstream: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     let nothing = |_addr: SocketAddr| async {};
     let why = serving(&settings, upstream, disk, nothing)
         .await
@@ -775,7 +775,7 @@ async fn a_taken_oci_address_stops_the_start_and_closes_the_s3_listener() {
         .into_cache()
         .unwrap();
     let upstream: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     let nothing = |_addr: SocketAddr| async {};
     let why = serving(&settings, upstream, disk, nothing)
         .await
@@ -802,7 +802,7 @@ async fn a_cache_node_also_serves_the_s3_port_on_loopback() {
         .into_cache()
         .unwrap();
     let upstream: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     let loopback = SocketAddr::from(([127, 0, 0, 1], configured.port()));
     let work = |bound: SocketAddr| async move {
         assert_eq!(bound, configured);
@@ -828,7 +828,7 @@ async fn a_taken_loopback_port_stops_the_start_of_a_cache_node() {
         .into_cache()
         .unwrap();
     let upstream: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     let nothing = |_addr: SocketAddr| async {};
     let why = serving(&settings, upstream, disk, nothing)
         .await

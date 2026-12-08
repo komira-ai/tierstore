@@ -10,12 +10,15 @@ required.
 
 ## What it builds
 
-`buck2 build //:ci`: for every member of the workspace, its `:fmt` (the pinned `rustfmt --check`
+`buck2 build //:ci //:mojo`. `//:ci` is, for every member of the workspace, its `:fmt` (the pinned `rustfmt --check`
 over the files `cargo fmt` reads, with `rustfmt.toml`), its `:lint` (clippy over the library, the
 binaries and every test target, with `[workspace.lints]` and `clippy.toml`, warnings as errors)
 and, for the members not listed below, its `:test`. A test target runs as a build action: its
 `.passed` marker exists only if every test of the target passed, and a cached marker means the
-tests passed on byte-identical inputs. The summary line must read
+tests passed on byte-identical inputs. `//:mojo` (the root `BUCK`) is every Mojo package under `src/`,
+built with komira's Mojo rules (komira is the git external cell `komira`, pinned by commit in `.buckconfig`;
+`docs/design/mojo-tierstore.md`, section 4.2): a package is made only once each of its tests and its
+README's examples passed, each run as a build action, like a test target above. The summary line must read
 `Commands: N (cached: N, remote: N, local: 0)`: no action ran on the runner. `farm.yml` first runs
 `cargo xtask farm-check` (`crates/xtask/src/farm.rs`), which refuses to go on without the farm's
 worker property set, then the build through komira's buck2-farm action (below), which fails a
@@ -25,8 +28,8 @@ The files of the build, all generated or written once by `buildrules`:
 
 | file | what | written by |
 |---|---|---|
-| `.buckconfig` | the cells, buildrules pinned by commit, the execution platform | `buildrules init`, then by hand (the worker passthrough below) |
-| `toolchains/`, `platforms/` | the pinned Rust toolchain and the remote execution platform | `buildrules init` |
+| `.buckconfig` | the cells, buildrules and komira pinned by commit, the target and execution platforms | `buildrules init`, then by hand (the worker passthrough below, the komira cell) |
+| `toolchains/`, `platforms/` | the pinned Rust toolchain, komira's Mojo and C/C++ toolchains with the Mojo and mopm pins of komira's `tools/build/cells/toolchains/` (`mojo_pins.bzl`, `mopm_pins.bzl`), one linux x86_64 platform in both buildrules' and the prelude's constraints, and the remote execution platform | `buildrules init`, then by hand (the Mojo toolchains and the platform) |
 | `BUCK`, `crates/*/BUCK` | `cargo_workspace` and one `cargo_package` per member | `buildrules init` and `buildrules cargo adopt`, once; then by hand (`extra_srcs`, below) |
 | `buildrules.lock.bzl`, `buildrules.bzl`, `third_party/buildrules/` | Cargo's unit graph of every member, every crates.io crate as a unit pinned by SHA-256 and size, and every git dependency (hostkeeper's crates, the nfsserve fork, the two pinned earlier releases of tierstore) as GitHub's archive of its pinned commit, by SHA-256 and size (`git_archives.tsv`) | `buildrules sync`; never edited by hand |
 
@@ -69,8 +72,12 @@ patch; these need `buildrules sync` where there is a network:
 
 - a crate or a git commit that `Cargo.lock` does not name yet (a `Cargo.toml` changed without the
   `Cargo.lock` cargo writes for it);
-- a member the table does not list yet: its package cannot load until the table lists it;
 - a change of `rust-toolchain.toml`: the sync runs the Rust of the table.
+
+A new member is synced on the farm: the root `BUCK` lists every member in
+`cargo_workspace(members = [...])`, the same directories as `Cargo.toml`'s `[workspace] members`, and
+`:sync_patch` stages each listed member from its own package, so it adds one the table does not list
+yet. Add a new member to both lists, with its own `BUCK` calling `cargo_package`.
 
 A fork's pull request and Dependabot's get no farm-lane run (below), so no patch either.
 
@@ -126,7 +133,7 @@ neither. Then:
 
 ```sh
 buck2 build //crates/tierstore-format:test    # one crate's tests
-buck2 build //:ci                             # what farm.yml builds
+buck2 build //:ci //:mojo                     # what farm.yml builds
 buck2 log what-failed                         # the failing actions and their commands
 ```
 
@@ -150,7 +157,7 @@ starts that holds a write scope (AGENTS.md, B10 of this repository). The workflo
 scope and `contents: read`; the exact `if:` that skips a fork's pull request (which gets no OIDC
 token) and Dependabot's; farm-connect's inputs exactly the variables above, and farm-connect the
 two actions (with buck2-farm) pinned by commit with no version comment, in this file alone; the
-build of `//:ci` through buck2-farm with exactly its three inputs, after the farm check, after
+build of `//:ci //:mojo` through buck2-farm with exactly its three inputs, after the farm check, after
 farm-connect, after the build of the action's tool from komira's sources, all at one komira commit;
 after the build, in order, the four steps that offer the sync patch (above), each word for word;
 and the triggers, one job and one runner. It does not fix the job's other steps, each of which could ask for the token: a change to
@@ -212,8 +219,8 @@ percentile), farm-connect 1.6, every other step 0.3 or less. `macos-farm.yml` ha
 caller in `artifacts.yml` was skipped in all 49 of its runs among the 60 newest successful pushes),
 so its steps' bounds come from the same steps elsewhere: checkout and `rustup toolchain install`
 0.2 minutes at most, `Compile xtask` (cold, no cache) 1.0 in `artifacts.yml`'s `version` job, and
-the farm step keeps its bound. `mac-check.yml` (the black-box test of a release's macOS build, called
-by `release.yml`) has never run either: its steps reuse `farm.yml`'s bounds, and the test step's 90
+the farm step keeps its bound. `mac-check.yml` (the black-box tests of a release on the farm, the macOS build's and the
+examples' on a clean install, called by `release.yml`) has never run either: its steps reuse `farm.yml`'s bounds, and the test step's 90
 minutes is a bound chosen under the job's 120, not a measurement.
 
 | workflow | step | longest green run | bound (minutes) |
@@ -223,13 +230,13 @@ minutes is a bound chosen under the job's 120, not a measurement.
 | | Install Zig, komira's sources, Build assert_remote | new | 10 |
 | | Connect to the farm (its own wait for the farm is at most 20) | 1.6 | 30 |
 | | `cargo xtask farm-check` | new | 10 |
-| | `buck2 build //:ci` through buck2-farm | 45.2 | 120 |
+| | `buck2 build //:ci //:mojo` through buck2-farm (the longest green run was of `//:ci` alone, before `//:mojo`) | 45.2 | 120 |
 | | Stop buck2 | new | 5 |
 | `mac-check.yml` (job 120) | checkout, `rustup toolchain install`, komira's sources, Build assert_remote, the download of `release-assets`, the arguments of the test | never run | 10 |
 | | Compile xtask, Install buck2 | 0.3 | 20 |
 | | Install Zig | new | 10 |
 | | Connect to the farm | 1.6 | 30 |
-| | the black-box test of the macOS release through buck2-farm | never run | 90 |
+| | the black-box test of the release through buck2-farm | never run | 90 |
 | | Stop buck2 | new | 5 |
 | `macos-farm.yml` (job 90) | checkout, `rustup toolchain install`, the tailnet join, the two uploads | 0.2 | 10 |
 | | Compile xtask | 1.0 | 20 |

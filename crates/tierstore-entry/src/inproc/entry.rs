@@ -86,6 +86,22 @@ pub(crate) fn io_err(pack: &PackId, op: &'static str) -> impl FnOnce(io::Error) 
     move |source| EntryError::Io { pack, op, source }
 }
 
+/// Removes the journal and the snapshots of the entry of `files`; one that is not there is not
+/// an error.
+fn remove_journal_state(files: &DirFiles) -> io::Result<()> {
+    for kind in [
+        FileKind::Journal,
+        FileKind::Snapshot,
+        FileKind::SnapshotTemp,
+    ] {
+        match std::fs::remove_file(files.path(kind)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 impl InProcEntry {
     /// Runs `read` on the data file, the offset of `cell` in it and its length, under the reader
     /// protocol of [`Entry::read_cell`]; an error of `read` is that of a `pread`.
@@ -154,6 +170,16 @@ impl InProcEntry {
             .map_err(io_err(pack, "stat data file"))?
             .len();
         if len != spec.size {
+            // A data file not of the entry's size is new (another process's sweep removed the one
+            // before between its unlinks, or it was never sized) or was cut short: the journal and
+            // snapshot beside it name cells of another file, which would be read from its hole.
+            // Made durable before the file is sized: a sized file is never left beside them.
+            remove_journal_state(&files)
+                .and_then(|()| files.sync_dir())
+                .map_err(io_err(
+                    pack,
+                    "remove the journal state of another data file",
+                ))?;
             files
                 .set_len(FileKind::Data, spec.size)
                 .map_err(io_err(pack, "size data file"))?;

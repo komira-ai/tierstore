@@ -17,9 +17,10 @@ use crate::{TreeDigest, tree_record_key};
 /// The inode number of the root of the tree numbered 1.
 const ROOT: u64 = 1 << 24;
 
-/// A rig whose upstream holds the records of [`Sample`] and no tree of manifests.
+/// A rig whose upstream holds the records of [`Sample`] and no tree of manifests, with a read path
+/// the tree is read through.
 fn rig(name: &str) -> (Rig, Sample) {
-    let rig = Rig::new(name, Built::default());
+    let rig = Rig::reading(name, Built::default());
     let tree = testing_records::sample(&rig);
     (rig, tree)
 }
@@ -43,13 +44,13 @@ fn walk(core: &Core, from: u64, path: &[&str]) -> u64 {
         .fold(from, |dir, name| found(core, dir, name).attr.ino)
 }
 
-/// The fills of files' bytes the upstream was asked for.
+/// The reads of files' bytes the upstream was asked for: the parts of their objects the read
+/// path read (`get <key> <offset> <len>`), and the fills of blobs of the node's cache (`fill <sha256>
+/// <size> from <key> @ <offset>`, which a tree of folder records never asks).
 fn blob_fills(rig: &Rig) -> Vec<String> {
     let fills = rig.upstream.asked("fill");
-    fills
-        .into_iter()
-        .filter(|line| line.contains(" from "))
-        .collect()
+    let fills = fills.into_iter().filter(|line| line.contains(" from "));
+    fills.chain(rig.upstream.gets()).collect()
 }
 
 /// The fills of manifests (and tree lists) the upstream was asked for.
@@ -154,7 +155,7 @@ fn reading_a_file_fills_only_that_file() {
     assert_eq!(&*rig.core.read(fh, 0, 100).unwrap(), C);
     rig.core.release(fh);
     let blob = sha(C);
-    let fills = [format!("fill {blob} {} from cas/l/{blob} @ 0", C.len())];
+    let fills = [format!("get cas/l/{blob} 0 {}", C.len())];
     assert_eq!(blob_fills(&rig), fills);
     rig.core.release(open_cached(&rig.core, c, false).unwrap());
     assert_eq!(blob_fills(&rig), fills);
@@ -168,12 +169,47 @@ fn reading_a_file_fills_only_that_file() {
     assert_eq!(lazy.path(c), "/a/b/c");
 }
 
+/// Asserts that a file whose object does not hash to the SHA-256 its record gives is `EIO` at its
+/// open, and that its bytes are not kept: once the upstream has the right ones, the next open
+/// fetches the object again and reads it.
+#[test]
+fn a_file_whose_bytes_do_not_hash_is_eio_and_the_next_open_reads_it_again() {
+    let (rig, tree) = rig("tfs-lazy-file-bad");
+    let root = mounted(&rig.core, &tree.root);
+    let one = found(&rig.core, root, "one.txt").attr.ino;
+    let wrong: Vec<u8> = ONE.iter().map(|byte| byte ^ 1).collect();
+    let blobs = |bytes: Vec<u8>| {
+        let mut built = rig.upstream.built.lock().unwrap();
+        built.blobs.insert(sha(ONE), bytes).unwrap()
+    };
+    let right = blobs(wrong);
+    assert_eq!(open_cached(&rig.core, one, false), Err(Errno::Io));
+    let _ = blobs(right);
+    let fh = open_cached(&rig.core, one, false).unwrap();
+    assert_eq!(&*rig.core.read(fh, 0, 100).unwrap(), ONE);
+    rig.core.release(fh);
+    let get = format!("get cas/l/{} 0 {}", sha(ONE), ONE.len());
+    assert_eq!(blob_fills(&rig), [get.clone(), get]);
+}
+
+/// Asserts that a node with no read path (its cold store not of kind `s3`) mounts no tree of
+/// folder records: `trees/<digest>` is `ENOENT`, takes no tree number and asks for no record.
+#[test]
+fn a_node_with_no_read_path_mounts_no_tree_of_records() {
+    let rig = Rig::new("tfs-lazy-no-read-path", Built::default());
+    let tree = testing_records::sample(&rig);
+    let looked = rig.core.lookup(ino::TREES, &tree.root.to_string());
+    assert_eq!(looked, Err(Errno::NoEnt));
+    assert!(rig.upstream.records().is_empty());
+    assert!(rig.core.implicit().is_empty());
+}
+
 /// Asserts that a second tree holding a directory the first holds too (one record, `shared`)
 /// asks the upstream for its own root alone: the shared record comes from the node's cache, which
 /// the first tree's lookup filled. Each tree numbers the directory's entries under its own number.
 #[test]
 fn a_second_tree_sharing_a_subtree_reads_its_records_from_the_node_cache() {
-    let rig = Rig::new("tfs-lazy-shared", Built::default());
+    let rig = Rig::reading("tfs-lazy-shared", Built::default());
     let inner = folder(&rig, 0o755, vec![file(&rig, "f", 0o644, b"f")]);
     let first = folder(
         &rig,
@@ -197,7 +233,7 @@ fn a_second_tree_sharing_a_subtree_reads_its_records_from_the_node_cache() {
 /// said it has neither. Catches a lookup that asks for the record first.
 #[test]
 fn tstree_digest_lookup_makes_no_record_probe() {
-    let rig = Rig::new("tfs-lazy-old", sample());
+    let rig = Rig::reading("tfs-lazy-old", sample());
     let manifest = rig.upstream.built.lock().unwrap().root.clone();
     assert!(matches!(
         rig.core.lookup(ino::TREES, &manifest),

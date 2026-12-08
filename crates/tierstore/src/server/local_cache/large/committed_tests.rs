@@ -5,12 +5,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tierstore_fetch_api::entry::{EntrySpec, EntryStore, EvictStep, Settle};
+use tierstore_entry::inproc::{InProcStore, OpenCounts};
+use tierstore_fetch_api::entry::{EntryError, EntrySpec, EntryStore, EvictStep, Settle};
 use tierstore_fetch_api::fake::{MemCounters, MemEntryStore};
 use tierstore_fetch_api::ids::{CellRun, HolderId, PackId, PackKey, PackRoot};
 use tierstore_fetch_api::page::CounterRegion;
 use tierstore_format::ids::Generation;
 use tierstore_journal::{CommitPolicy, Committer};
+use tierstore_testkit::dir::TestDir;
 
 use super::committed::{Committed, Wake, Woken};
 
@@ -166,4 +168,54 @@ fn a_stop_stays_told_and_a_round_is_taken_once() {
         stop: true,
     };
     assert_eq!(wake.wait(Duration::ZERO), stopped);
+}
+
+/// Asserts that an open the store refuses at its bound of open entries (one, held) is given as
+/// the store gives it, each time (the first is logged, then those whose count is a power of two),
+/// and that the entry held opens as ever.
+#[test]
+fn an_open_the_store_refuses_at_its_bound_is_given_as_the_store_gives_it() {
+    let dir = TestDir::under(std::env::temp_dir(), "tscommitted-bound");
+    let inner = Arc::new(
+        InProcStore::new(dir.path(), None)
+            .unwrap()
+            .with_open_most(1),
+    );
+    let committer = Arc::new(Committer::new(CommitPolicy::default()));
+    let store = Committed::new(inner.clone(), committer, Arc::new(Wake::default()));
+    let held = store.open(&spec(2)).unwrap();
+    let mut other = spec(1);
+    other.pack.key = PackKey("cas/other".to_owned());
+    for _ in 0..3 {
+        let refused = store.open(&other).err().unwrap();
+        assert!(
+            matches!(&refused, EntryError::TooManyOpen { pack, open: 1 } if *pack == other.pack),
+            "{refused:?}"
+        );
+    }
+    let counts = OpenCounts {
+        open: 1,
+        limit: 1,
+        refused: 3,
+    };
+    assert_eq!(inner.open_counts(), counts);
+    assert_eq!(store.open(&spec(2)).unwrap().pack(), held.pack());
+}
+
+/// Asserts that the bytes of the closed entries are the wrapped store's: the admission counts
+/// them as room the evictor can give, and a wrapper that answered the trait's 0 would hide them.
+#[test]
+fn the_closed_bytes_are_the_wrapped_stores() {
+    let dir = TestDir::under(std::env::temp_dir(), "tscommitted-closed");
+    let inner = Arc::new(InProcStore::new(dir.path(), None).unwrap());
+    let entry = inner.open(&spec(1)).unwrap();
+    let won = entry.claim(CellRun { first: 0, count: 1 }).remove(0);
+    entry.publish(won, &vec![7; MIB]).unwrap();
+    drop(entry);
+    assert_eq!(inner.let_go_unused().unwrap(), 1);
+    assert!(inner.closed_bytes() >= MIB as u64);
+    let committer = Arc::new(Committer::new(CommitPolicy::default()));
+    let wrapped: Arc<dyn EntryStore> = inner.clone();
+    let store = Committed::new(wrapped, committer, Arc::new(Wake::default()));
+    assert_eq!(store.closed_bytes(), inner.closed_bytes());
 }

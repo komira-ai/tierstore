@@ -23,10 +23,12 @@ use tierstore_testkit::dir::TestDir;
 
 use crate::inproc::{InProcEntry, InProcStore, punches_inside_a_file};
 
+mod closed_tests;
 #[cfg(target_os = "linux")]
 mod descriptor_tests;
 mod entry_tests;
 mod let_go_tests;
+mod open_most_tests;
 mod read_tests;
 mod store_tests;
 

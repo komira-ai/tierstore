@@ -78,6 +78,9 @@ fn cache_observed(
     let dir = TestDir::under(env!("CARGO_TARGET_TMPDIR"), "tierstore-cache-over-proxy");
     let policies = vec![("img/".to_owned(), true)];
     let mut config = CacheConfig::new(dir.path().join("cache"), 1 << 20, policies);
+    // No floor of free space: what the cache keeps does not hang on the free space of the
+    // machine the test runs on.
+    config.free_floor = 0;
     config.write_through = true;
     // These tests read what they put from the cache: each put waits for its copy (a cache whose
     // settings name no wait answers without it).
@@ -298,6 +301,9 @@ async fn a_plain_put_through_a_cache_over_an_entry_proxy_creates_and_refuses_an_
 fn checking_cache_in(dir: &TestDir, upstream: Arc<dyn Backend>) -> LocalCache {
     let policies = vec![("img/".to_owned(), true)];
     let mut config = CacheConfig::new(dir.path().join("cache"), 1 << 20, policies);
+    // No floor of free space: what the cache keeps does not hang on the free space of the
+    // machine the test runs on.
+    config.free_floor = 0;
     config.revalidate_after = Some(std::time::Duration::ZERO);
     let clock: Arc<dyn Clock> = Arc::new(tierstore::SystemClock);
     LocalCache::open(config, upstream, Arc::new(SystemDisk), clock).unwrap()

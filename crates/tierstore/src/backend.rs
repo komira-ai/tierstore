@@ -5,7 +5,7 @@ use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use futures::stream::BoxStream;
 #[cfg(feature = "s3")]
-use objstore_s3::s3::{OpTimes, RequestOp};
+use objstore_s3::s3::{Connections, OpTimes, RequestOp};
 
 use crate::{BodyDigests, Error, PutClaim, PutKind, Sha256Put, ShortObjects};
 use crate::{StoreCopy, Stub, TreeDigest};
@@ -188,6 +188,15 @@ pub trait Backend: Send + Sync {
     #[cfg(feature = "s3")]
     fn request_times(&self, _op: RequestOp) -> OpTimes {
         OpTimes::default()
+    }
+
+    /// The pools of the connections of the backend's S3 client to each of its endpoints
+    /// ([`S3Store::connections`](objstore_s3::s3::S3Store::connections)): what they are doing now,
+    /// for `/metricz`, and for another client of the same endpoints to share. None, the default,
+    /// for a backend that is not over an S3 client. With the feature `s3` alone.
+    #[cfg(feature = "s3")]
+    fn connections(&self) -> Option<Connections> {
+        None
     }
 
     /// Writes an object, only if the key does not exist (`If-None-Match: *`).
@@ -476,6 +485,34 @@ pub trait Backend: Send + Sync {
         Err(Error::Unsupported(
             "put_stream_if_match: this backend does not do it".to_owned(),
         ))
+    }
+
+    /// [`Backend::put_stream_tagged`] (create-only) without `if_match`, and
+    /// [`Backend::put_stream_if_match`] on the content tag `if_match` with it, whose object is
+    /// written with the write token `token` as [`Backend::put_stream_digested`] writes the token
+    /// of its digests, so that a HEAD gives it back in [`Meta::write_token`]. Gives the content tag
+    /// of the new object. The leader copies an object between the tiers with it, keeping its
+    /// token, and the proxy's `If-Match` put names its object by it.
+    ///
+    /// The provided implementation is the call it stands for, without the token: a backend that
+    /// keeps no tokens ([`Backend::keeps_write_tokens`]) has nothing to write it to. A backend that
+    /// keeps them, and a wrapper of another backend, override it.
+    ///
+    /// # Errors
+    /// As the call it stands for.
+    async fn put_stream_with_token(
+        &self,
+        key: &str,
+        len: Option<u64>,
+        body: PartBody<'_>,
+        if_match: Option<&str>,
+        token: [u8; 16],
+    ) -> Result<String, Error> {
+        let _ = token;
+        match if_match {
+            None => self.put_stream_tagged(key, len, body).await,
+            Some(etag) => self.put_stream_if_match(key, len, body, etag).await,
+        }
     }
 
     /// Reads the object, or the bytes of `range` of it (see [`ByteRange`]).

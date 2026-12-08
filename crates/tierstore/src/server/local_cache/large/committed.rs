@@ -7,7 +7,12 @@
 //! and changes nothing; a publish that succeeds is also told to the committer with its bytes, and
 //! when the committer says the pending bytes are reached, the committer's loop is woken
 //! ([`Wake`]) to commit at once.
+//!
+//! An open the store refuses because it holds the most entries it opens at once, every one in use
+//! ([`EntryError::TooManyOpen`]), is given as the store gives it, and logged as a warning: the
+//! first, and each after it whose count is a power of two.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use tierstore_fetch_api::entry::{
@@ -70,6 +75,8 @@ pub(crate) struct Committed<T: ?Sized> {
     inner: Arc<T>,
     committer: Arc<Committer>,
     wake: Arc<Wake>,
+    /// The opens the store refused at its bound of open entries, for the log.
+    refused: AtomicU64,
 }
 
 impl<T: ?Sized> Committed<T> {
@@ -79,6 +86,7 @@ impl<T: ?Sized> Committed<T> {
             inner,
             committer,
             wake,
+            refused: AtomicU64::new(0),
         }
     }
 
@@ -94,7 +102,14 @@ impl<T: ?Sized> Committed<T> {
 
 impl<T: EntryStore + ?Sized> EntryStore for Committed<T> {
     fn open(&self, spec: &EntrySpec) -> Result<Arc<dyn Entry>, EntryError> {
-        Ok(self.entry(self.inner.open(spec)?))
+        let opened = self.inner.open(spec);
+        if let Err(error @ EntryError::TooManyOpen { .. }) = &opened {
+            let refused = self.refused.fetch_add(1, Ordering::Relaxed) + 1;
+            if refused.is_power_of_two() {
+                tracing::warn!(refused, "a pack's entry was not opened: {error}");
+            }
+        }
+        Ok(self.entry(opened?))
     }
 
     fn get(&self, pack: &PackId) -> Option<Arc<dyn Entry>> {
@@ -111,6 +126,10 @@ impl<T: EntryStore + ?Sized> EntryStore for Committed<T> {
 
     fn entries(&self) -> Vec<EntryInfo> {
         self.inner.entries()
+    }
+
+    fn closed_bytes(&self) -> u64 {
+        self.inner.closed_bytes()
     }
 
     fn register_holder(

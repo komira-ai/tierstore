@@ -29,6 +29,11 @@
 //!   and (`EDQUOT`) when the directory holds as many names as allowed; a write that would take an
 //!   object or a directory over its bytes is refused (`EFBIG`, `EDQUOT`). Each limit is unset by
 //!   default.
+//! - Room: the stage's volume is the cache's, whose objects may be evicted to make room. A create
+//!   that finds less free space than set, and a write that finds the volume full, first ask the
+//!   cache for it (`LocalCache::make_room`: the free space set, or the write's bytes past it) and
+//!   look again once; only then are they refused. The staged bytes are no object of the cache,
+//!   which never evicts them.
 //! - Bounds ([`bounds`]): the store holds at most 131,072 staged files (a create past it is `EDQUOT`)
 //!   and 262,144 committed names (a commit past it evicts the oldest), the kernel is told of at most
 //!   65,536 directories (a new one past it lets go of the least recently named one that may go), and
@@ -84,6 +89,8 @@ mod let_go_tests;
 mod names_tests;
 #[cfg(test)]
 mod replay_tests;
+#[cfg(test)]
+pub(in crate::server::treefs) mod room_tests;
 #[cfg(test)]
 mod store_bounds_tests;
 #[cfg(test)]

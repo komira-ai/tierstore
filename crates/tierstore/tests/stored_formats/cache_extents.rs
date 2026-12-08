@@ -47,7 +47,10 @@ fn directory_with(scratch: &Path, sidecar: &[u8]) -> PathBuf {
 }
 
 fn open(root: &Path, upstream: Arc<dyn Backend>, clock: Arc<TestClock>) -> LocalCache {
-    let config = CacheConfig::new(root, 1 << 20, vec![("models/".to_owned(), true)]);
+    let mut config = CacheConfig::new(root, 1 << 20, vec![("models/".to_owned(), true)]);
+    // No floor of free space: what the cache keeps does not hang on the free space of the
+    // machine the test runs on.
+    config.free_floor = 0;
     LocalCache::open(config, upstream, Arc::new(SystemDisk), clock).unwrap()
 }
 

@@ -24,7 +24,9 @@
 //! - a rename flag other than `RENAME_NOREPLACE` taken, or a name that is not UTF-8 taken;
 //! - a commit that waits answered as inline (the reader would have waited for the upload), or a
 //!   rename answered inline reported parked;
-//! - a request of the trees taken by the put directory, or one of the put directory left out.
+//! - a request of the trees taken by the put directory, or one of the put directory left out;
+//! - a CREATE or a WRITE of a mount short of free space answered `ENOSPC` while the cache on the
+//!   volume could make the room.
 
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixDatagram;
@@ -41,6 +43,7 @@ use tsfuse::{DevFd, Fs, Handled, ReplyDevice, Request, Session, Tokens};
 use super::PutFs;
 use crate::server::local_cache::testing::Quirk;
 use crate::server::treefs::ino;
+use crate::server::treefs::put::room_tests::NodeSpace;
 use crate::server::treefs::put::testing::SpaceRig;
 
 /// Opcodes of the uapi `fuse.h` the script sends.
@@ -916,4 +919,64 @@ fn a_commit_that_uploads_is_parked_and_every_other_rename_is_inline() {
         rig.puts.object("cas/b/build-1/nonce-1/b"),
         Some(b"bytes".to_vec())
     );
+}
+
+/// Asserts that the requests of a mount reach the cache's room on a node whose cache sits at its
+/// floor: a CREATE that finds less than `min_free_bytes` free (the first file's WRITE took more than
+/// the room the floor leaves) is answered with the new file once the cache evicted for it, not
+/// `ENOSPC`, and a WRITE that finds the volume full is answered with its count once the cache made
+/// room for its bytes past `min_free_bytes` (the volume still has that much free after it); the
+/// file has every byte written.
+#[tokio::test]
+async fn a_create_and_a_write_short_of_space_are_answered_once_the_cache_made_room() {
+    let node = NodeSpace::at_its_floor("putfs-room").await;
+    let fs = PutFs::new(Arc::clone(&node.space));
+    let (device, tokens) = (Arc::new(Recorder::default()), Tokens::new());
+    let ask = |unique: u64, opcode: u32, nodeid: u64, body: &[u8]| {
+        let bytes = request(opcode, unique, nodeid, body);
+        assert_eq!(handle(&fs, &device, &tokens, &bytes), Handled::Done);
+        let mut replies = taken(&device);
+        assert_eq!(replies.len(), 1);
+        let (error, said, body) = replies.remove(0);
+        assert_eq!(said, unique);
+        (error, body)
+    };
+    let mut nonce = ino::PUT;
+    for (unique, child) in (10..).zip(["cas", "b", "build-1", "nonce-1"]) {
+        let (error, body) = ask(unique, op::LOOKUP, nonce, &name(child.as_bytes()));
+        assert_eq!(error, 0);
+        nonce = u64::from_ne_bytes(body[..8].try_into().unwrap());
+    }
+    let created = |unique: u64, child: &[u8]| {
+        let (error, made) = ask(unique, op::CREATE, nonce, &create(child));
+        assert_eq!(error, 0, "created, not refused");
+        (
+            u64::from_ne_bytes(made[..8].try_into().unwrap()),
+            u64::from_ne_bytes(made[128..136].try_into().unwrap()),
+        )
+    };
+    let bytes = vec![7_u8; 10_000];
+    let count = u32::try_from(bytes.len()).unwrap().to_ne_bytes();
+    let (first, fh) = created(20, b"a.part");
+    let (error, out) = ask(21, op::WRITE, first, &write(fh, 0, &bytes));
+    assert_eq!((error, &out[..4]), (0, count.as_slice()));
+    assert!(
+        node.free() < node.min,
+        "the first file took more than the room"
+    );
+    let objects = node.held().1;
+
+    let (second, fh) = created(30, b"b.part");
+    assert!(node.held().1 < objects, "the cache evicted for the create");
+    node.fill_for_the_next_write();
+    let (error, out) = ask(31, op::WRITE, second, &write(fh, 0, &bytes));
+    assert_eq!((error, &out[..4]), (0, count.as_slice()), "written again");
+    assert!(
+        node.free() >= node.min,
+        "room was made for the bytes written"
+    );
+    let (error, attr) = ask(32, op::GETATTR, second, &GETATTR);
+    assert_eq!(error, 0);
+    let size = u64::from_ne_bytes(attr[24..32].try_into().unwrap());
+    assert_eq!(size, bytes.len() as u64, "every byte written");
 }

@@ -10,7 +10,9 @@
 //! - [`CopyBacker`] is the leader's side. For each `WANT` marker it was given: CAS to
 //!   `LOCK(COPYBACK, dirty = false)` (M11); a hot HEAD (an object present: done); the cold
 //!   `open_read`; a create-only streamed write into hot, or, over the stub an eviction left at the
-//!   key (`crate::stub`), a write with `If-Match` on the stub's tag, fed through the lease, the
+//!   key (`crate::stub`), a write with `If-Match` on the stub's tag, carrying the write token of
+//!   the cold copy (or, when it has none, of the stub) so the object keeps one identity in both
+//!   tiers, fed through the lease, the
 //!   lock written again every `lock_refresh` while the stream runs (M14); then `CLEARING` and
 //!   removed (M6, M8). A hot write answered 412 (a newer put or another copy-back created it, or
 //!   the stub is no longer the one the HEAD found) ends in `DIRTY` (M5), and
@@ -38,10 +40,18 @@ use crate::deadline::millis;
 use crate::entry::ambiguous;
 use crate::format::marks_run_in;
 use crate::marks_leader::{LeaderLease, release, renewed};
+use crate::put_digests::token_bytes;
 use crate::{
     Backend, Clock, Creation, Error, MarkBirth, MarkMove, MarkSeen, MarkerState, MarkerWhy,
     Markers, Opened, Outcome, Written,
 };
+
+/// The stub an eviction left at a key: its tag, which the copy-back's write replaces, and the
+/// write token of the object it was evicted from.
+struct AtStub {
+    tag: String,
+    write_token: Option<String>,
+}
 
 /// The settings of the copy-back: `want_retry`, `want_recent_limit`, `copy_back_max_bytes`,
 /// `copy_back_ttl` and `copy_back_max` of the design (section 9), with the defaults it gives.
@@ -238,9 +248,9 @@ pub struct CopyBackReport {
 
 /// What the leader finds to copy for a key.
 enum Source {
-    /// The cold object, opened, and the tag of the stub at the key, which the write replaces, if
-    /// there is one.
-    Open(Opened, Option<String>),
+    /// The cold object, opened, and the stub at the key, which the write replaces, if there is
+    /// one.
+    Open(Opened, Option<AtStub>),
     /// Nothing to write: the answer for the key.
     Skip(CopiedBack),
 }
@@ -404,11 +414,20 @@ impl CopyBacker {
             .while_held(opened.body)
             .then(|chunk| self.keep(chunk, &held))
             .boxed();
-        let landed = match &stub {
-            None => self.hot.put_stream(key, Some(size), body).await,
-            Some(tag) => {
+        let stub_token = stub.as_ref().and_then(|stub| stub.write_token.as_deref());
+        let token = token_bytes(opened.meta.write_token.as_deref().or(stub_token));
+        let tag = stub.as_ref().map(|stub| stub.tag.as_str());
+        let landed = match (token, tag) {
+            (Some(token), tag) => {
+                let put = self
+                    .hot
+                    .put_stream_with_token(key, Some(size), body, tag, token);
+                put.await.map(drop)
+            }
+            (None, None) => self.hot.put_stream(key, Some(size), body).await,
+            (None, Some(tag)) => {
                 let over = self.hot.put_stream_if_match(key, Some(size), body, tag);
-                over.await.map(|_| ())
+                over.await.map(drop)
             }
         };
         let held = held.into_inner().unwrap_or_else(PoisonError::into_inner);
@@ -440,8 +459,13 @@ impl CopyBacker {
     /// none, or the object is larger than `copy_back_max_bytes`.
     async fn source(&self, key: &str) -> Result<Source, Error> {
         let stub = match self.hot.head(key).await {
-            Ok(meta) if meta.stub.is_some() => Some(meta.tag),
-            Ok(_) => return Ok(Source::Skip(CopiedBack::Nothing)),
+            Ok(meta) => match meta.stub {
+                Some(stub) => Some(AtStub {
+                    tag: meta.tag,
+                    write_token: stub.write_token,
+                }),
+                None => return Ok(Source::Skip(CopiedBack::Nothing)),
+            },
             Err(Error::NotFound(_)) => None,
             Err(error) => return Err(error),
         };

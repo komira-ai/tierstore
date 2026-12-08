@@ -1,4 +1,4 @@
-//! The rules of `farm.yml` ([`FILE`]), the farm lane: `buck2 build //:ci` on the build farm,
+//! The rules of `farm.yml` ([`FILE`]), the farm lane: `buck2 build //:ci //:mojo` on the build farm,
 //! additive and advisory beside ci.yml, which stays the pull-request gate (docs/farm.md). Not to be
 //! confused with the release's lab jobs (`farm.rs`), which install a release on the lab's hosts.
 //!
@@ -25,7 +25,7 @@
 //!   property set and TLS switch, each from the organisation's variable of its name, and nothing
 //!   else (no secret, no token, no input a pull request could set);
 //! - exactly one step but the two of the sync patch (below) uses buck2-farm, with `with:` exactly
-//!   [`BUILD_INPUTS`]: `build //:ci` with
+//!   [`BUILD_INPUTS`]: `build //:ci //:mojo` with
 //!   the buck2 this job installs and the assert_remote it builds. The action runs the build again
 //!   after a cut or hung run, and fails it unless every summary line says `local: 0`;
 //! - in this order: a step checks out komira's sources ([`KOMIRA`]), a step runs exactly
@@ -72,7 +72,7 @@ pub const CONNECT_INPUTS: [(&str, &str); 6] = [
 ];
 /// The `with:` of the buck2-farm step, exactly.
 pub const BUILD_INPUTS: [(&str, &str); 3] = [
-    ("args", "build //:ci"),
+    ("args", "build //:ci //:mojo"),
     ("assert-remote", "${{ runner.temp }}/bin/assert_remote"),
     ("buck2", "${{ runner.temp }}/bin/buck2"),
 ];

@@ -168,8 +168,18 @@ fn every_entry_error_names_the_pack_the_cell_and_the_numbers() {
         format!("{id}: opened with size 5, the entry has 6")
     );
     assert_eq!(
-        EntryError::TooLarge { pack: p, size: 77 }.to_string(),
+        EntryError::TooLarge {
+            pack: p.clone(),
+            size: 77
+        }
+        .to_string(),
         format!("{id}: a pack of 77 bytes is too large")
+    );
+    assert_eq!(
+        EntryError::TooManyOpen { pack: p, open: 4 }.to_string(),
+        format!(
+            "{id}: not opened: 4 entries are open, the most the store holds, and every one is in use"
+        )
     );
 }
 

@@ -23,9 +23,10 @@ use tierstore_testkit::dir::TestDir;
 use tokio::sync::oneshot;
 
 use super::testing::never_expires;
-use super::{CacheConfig, LocalCache, SystemDisk};
+use super::{CacheConfig, LocalCache};
 use crate::s3::{Addressing, Capabilities, Credentials, S3Config, S3Tuning};
 use crate::server::auth::{sign, sign_claiming};
+use crate::server::local_cache::testing::FakeDisk;
 use crate::server::request::Check;
 use crate::server::testing::{BUCKET, KEY_ID, NOW, Reply, SECRET};
 use crate::server::{Server, ServerConfig};
@@ -57,7 +58,7 @@ impl Node {
         never_expires(&mut cache);
         let clock = Arc::new(TestClock::new());
         clock.set(NOW);
-        let disk = Arc::new(SystemDisk);
+        let disk = Arc::new(FakeDisk::new());
         let backend = s3_backend(&s3);
         let cache = LocalCache::open(cache, backend.clone(), disk, clock.clone()).unwrap();
         let mut config = ServerConfig::new(BUCKET, KEY_ID, SECRET, clock.clone());

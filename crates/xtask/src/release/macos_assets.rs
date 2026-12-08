@@ -27,7 +27,7 @@ use clap::Args as ClapArgs;
 
 use crate::Error;
 use crate::package::Platform;
-use crate::release::{MAC_CHECK, MAC_CHECK_DIR};
+use crate::release::{EXAMPLES_CHECK, MAC_CHECK, MAC_CHECK_DIR};
 
 /// The Rust target of the macOS build.
 pub const TARGET: &str = "aarch64-apple-darwin";
@@ -138,6 +138,7 @@ pub fn steps(version: &str, commit: &str, scratch: &str) -> Vec<Step> {
         format!("{hostkeeper}/packages/tierstore/{package_version}/bin/tierstore");
     let stage = format!("{scratch}/pkg-root");
     let mac_check_binary = format!("target/{TARGET}/release/{MAC_CHECK}");
+    let examples_check_binary = format!("target/{TARGET}/release/{EXAMPLES_CHECK}");
     let mac_check_metadata = format!("{scratch}/mac-check-metadata.json");
     let mac_check_licenses = format!("{scratch}/mac-check-licenses.txt");
     vec![
@@ -345,6 +346,8 @@ pub fn steps(version: &str, commit: &str, scratch: &str) -> Vec<Step> {
                 "tierstore-blackbox",
                 "--bin",
                 MAC_CHECK,
+                "--bin",
+                EXAMPLES_CHECK,
             ],
         ),
         Step::Run {
@@ -381,6 +384,8 @@ pub fn steps(version: &str, commit: &str, scratch: &str) -> Vec<Step> {
                 "package",
                 "--binary",
                 &mac_check_binary,
+                "--also",
+                &examples_check_binary,
                 "--licenses",
                 &mac_check_licenses,
                 "--dir",

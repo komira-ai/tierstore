@@ -35,9 +35,18 @@ use super::node_fs::NodeFs;
 /// (`fuse.tierstore-fs`).
 pub(super) const NAME: &str = "tierstore-fs";
 
+/// Whether the mount of `settings`, made by the user `own_uid`, lets other users in
+/// (`allow_other`): where the settings let them in and the jobs run as a user other than the one
+/// who mounts (`fs.owner`). A node whose jobs run as its own user is the one user of its mount,
+/// so it does not ask for what, through `fusermount3`, a user other than root is given only by
+/// `user_allow_other` in `/etc/fuse.conf`.
+pub(super) fn lets_others_in(settings: &FsSettings, own_uid: u32) -> bool {
+    settings.allow_other && settings.owner.0 != own_uid
+}
+
 /// The options of the mount: read-write (the put directory is below its root), `nosuid`,
 /// `nodev`, `default_permissions` (the kernel checks the modes, which the core reports), and
-/// `allow_other` where the settings let other users in (jobs run as other users).
+/// `allow_other` where other users are let in ([`lets_others_in`]: jobs run as other users).
 pub(super) fn mount_options(allow_other: bool) -> MountOptions {
     MountOptions {
         read_only: false,
@@ -56,6 +65,16 @@ pub(super) fn mount_options(allow_other: bool) -> MountOptions {
 /// kernel skips an open only after an OPEN answered `ENOSYS`.
 pub(super) fn init_config() -> InitConfig {
     InitConfig::put()
+}
+
+/// Has `core` tell the kernel through a copy of `device` to drop what it keeps of a file this
+/// process does not vouch for (`pages.rs`).
+///
+/// # Errors
+/// What the system said when the descriptor cannot be copied or the thread started.
+fn notify_through(core: &Core, device: &OwnedFd) -> io::Result<()> {
+    let notifier = DevFd::from_fd(device.try_clone()?);
+    core.pages().notify_through(Arc::new(notifier))
 }
 
 /// An error of `tsfuse` as the system error the process reports.
@@ -123,8 +142,9 @@ impl Serving {
     /// # Errors
     /// What the system said when the mount, the handshake or the threads fail.
     pub(super) fn mount(core: &Arc<Core>, settings: &FsSettings) -> io::Result<Self> {
+        let others = lets_others_in(settings, rustix::process::geteuid().as_raw());
         let (device, mount) = Mounter::default()
-            .mount(&settings.mountpoint, &mount_options(settings.allow_other))
+            .mount(&settings.mountpoint, &mount_options(others))
             .map_err(system)?;
         let served = Self::serve_mount(core, settings, device, &mount);
         if served.is_err() {
@@ -216,6 +236,7 @@ impl Serving {
         saved: &[Saved],
     ) -> io::Result<Self> {
         adopt_backing(core, settings, &outcome, Some(saved));
+        notify_through(core, &device)?;
         Ok(Self {
             readers: None,
             fs: Arc::new(
@@ -237,6 +258,7 @@ impl Serving {
         (device, negotiated): (OwnedFd, Negotiated),
         (mount, resend_failed): (Option<Mount>, bool),
     ) -> io::Result<Self> {
+        notify_through(core, &device)?;
         let fs = NodeFs::new(Arc::clone(core), fetchers)?
             .reading_trees(ReplyConfig::for_session(&negotiated, fetchers.get()))?;
         let fs = Arc::new(fs);
@@ -293,7 +315,8 @@ impl Serving {
         let ended = readers.hand_over();
         let _ = ended.inspect_err(|why| tracing::warn!("tierstore fs: a reader failed: {why}"));
         // The requests the readers parked are answered too (`fetches.rs`), each by its time, and
-        // the READs of the trees served from the read path, each by `fs.fetch_timeout`.
+        // the READs of the trees served from the read path, each by `fs.fetch_timeout` from the
+        // drain's start at the latest (`TreeReads::drain`).
         self.fs.drain();
     }
 

@@ -5,12 +5,12 @@
 | file | when | what |
 |---|---|---|
 | `ci.yml` | pull request, merge queue (`merge_group`), push to `main` | `lint`: format, cargo-deny (licences, bans, sources), clippy, the workflow lint. `test`: every test under cargo-llvm-cov with branch coverage, and the 99% gate on lines and branches of every crate (`crates/coverage-gate`). |
-| `farm.yml` | pull request from a branch of this repository (not Dependabot's), push to `main` | the farm lane, advisory: `buck2 build //:ci` of the workspace through buildrules, every action on the build farm or from its cache, through komira's buck2-farm action, which runs it again after a run cut or hung on a dead connection to the farm (at most three runs) and refuses it unless the summary line says `local: 0`; every step has its own time limit (docs/farm.md). `//:ci` is every member's rustfmt check, clippy and, but for the members and tests that stay here, its tests. When the build fails, it also runs `buildrules sync` on the farm and offers what that would change as the artifact `sync-patch`, with the commands that apply it in the job's summary. It is not a gate: `ci.yml` is. See [docs/farm.md](farm.md). |
+| `farm.yml` | pull request from a branch of this repository (not Dependabot's), push to `main` | the farm lane, advisory: `buck2 build //:ci //:mojo`, the workspace through buildrules and the Mojo packages of `src/` through komira's rules, every action on the build farm or from its cache, through komira's buck2-farm action, which runs it again after a run cut or hung on a dead connection to the farm (at most three runs) and refuses it unless the summary line says `local: 0`; every step has its own time limit (docs/farm.md). `//:ci` is every member's rustfmt check, clippy and, but for the members and tests that stay here, its tests; `//:mojo` is every Mojo package, each with its tests. When the build fails, it also runs `buildrules sync` on the farm and offers what that would change as the artifact `sync-patch`, with the commands that apply it in the job's summary. It is not a gate: `ci.yml` is. See [docs/farm.md](farm.md). |
 | `advisories.yml` | daily, push to `main` | `cargo deny check advisories`; the result is kept in one issue, and the run is green whatever it finds. |
 | `artifacts.yml` | pull request (linux-x86_64 only), push to `main`; by hand | builds `tierstore` (`--features server`) for linux-x86_64, linux-arm64 and macos-arm64, each on a GitHub-hosted runner of its platform, packages it with its SBOM and as a hostkeeper package (and, for the Homebrew tap and apt, as a tap-named tarball and, on Linux, a Debian package and an RPM package), builds the macOS program of the release's black-box test as a tarball of its own (see "The Mac check"), writes the release index of the hostkeeper packages, makes `SHA256SUMS`. A pull request runs on Linux x86_64 alone: for it only the linux-x86_64 job runs, and the sums cover its files. The other platforms are built on a push to `main` and by hand: the linux-arm64 and macos-arm64 jobs build, package, run the binary, unpack the hostkeeper package and, on macOS, check the code signature; they run no test of the workspace (`beta.yml` does, below). `sums` waits for them, so their files are summed, signed and released only when they pass. A push to `main` builds every platform, and a run by hand (`gh workflow run artifacts.yml --ref <branch>`) builds and sums every platform of a branch and signs nothing. On a push to `main` it also builds the macOS installer unsigned and signs it with the Developer ID Installer identity (`sign-pkg`, then `check-pkg`; see "The macOS installer"), and signs (build provenance and SBOM attestations); the checks of what it signed are made by `release.yml`'s `verify`, before anything is tagged. The Linux binaries are linked against glibc 2.28 by `cargo zigbuild`, not against the runner's glibc, and each Linux job fails when the binary asks for a newer `GLIBC_` symbol version (see "The glibc floor of the Linux binaries"). On a push to `main` once the variable `MACOS_PACKAGE_ON_FARM` is `true`, the macOS files are made on a Mac of the build farm instead (`macos-arm64-farm`, which calls `macos-farm.yml`), and the hosted macOS job is skipped. |
 | `macos-farm.yml` | called by `artifacts.yml` alone (`workflow_call`) | the macOS job of `artifacts.yml` on a farm Mac: from a hosted Linux runner joined to the farm's network, `cargo xtask mac-farm` runs `cargo xtask release macos-assets` (the hosted job's steps, in order) as one remote action and brings back `dist/` and `pkg/`, which it uploads as the hosted job does. See [docs/mac-farm.md](mac-farm.md). |
-| `mac-check.yml` | called by `release.yml` alone (`workflow_call`, inputs `tag` and `commit`) | the black-box test of the release's macOS build on a farm Mac: through komira's buck2-farm action it runs the Buck2 target `//crates/tierstore-blackbox:released_macos_arm64` with the release's own `tierstore` tarball and Mac check tarball, given by their URLs on the published release, their SHA-256 and sizes (`cargo xtask release mac-check-args`), and the farm's Mac worker properties. `deploy-mac` waits for it. See [docs/mac-farm.md](mac-farm.md). |
-| `release.yml` | when `ci`, `artifacts` or `beta` finishes on a push to `main` (automatic, see Releases); by hand | `plan` decides which commit of `main` is released and as which tag (the newest whose build recorded that version); `verify` and `publish` attach the files that commit's push built and signed to a GitHub release, after checking them again; the release then goes through four stages (see The order of a release): `testing-upload`, `formula` and the `testing-apt-*` jobs publish it to testing, `check-apt`, `check-brew` and `check-install-sh` install it from there, `farm-check`, `farm` and `soak` put it on the lab through hostkeeper when the lab is switched on (`TIERSTORE_LAB_INSTALL`) and configured, and `promote-check` then lets `promote-latest`, `tap` and the `stable-apt-*` jobs make it public. The deploy is not among these stages: `deploy-check`, then `deploy` (host group `all-in-one`) and `deploy-mac` (host group `mac-build`), set the release on the hostkeeper coordinator as soon as the suite `testing` lists it, beside the install checks and the lab, and none of them holds it, but that `deploy-mac` also waits for `check-mac`, the black-box test of the macOS build on a farm Mac (`mac-check.yml`), and sets the Macs only when it passed (see The order of a release). Its last job, `red`, keeps the issue `RELEASE-RED: tierstore release` (see RELEASE-RED issues). Builds nothing of tierstore. |
+| `mac-check.yml` | called by `release.yml` alone (`workflow_call`, inputs `check`, `tag` and `commit`) | a black-box test of the release on the farm, by `check`: `mac`, the test of the release's macOS build on a farm Mac (the Buck2 target `//crates/tierstore-blackbox:released_macos_arm64`, which `deploy-mac` waits for; see [docs/mac-farm.md](mac-farm.md)), or `examples`, the examples of `examples/` on a clean install of the release (`//crates/tierstore-blackbox:examples_linux_x86_64` and `:examples_macos_arm64`, which `promote-check` waits for; see The examples on a clean install). Through komira's buck2-farm action it runs the targets with the release's own files, given by their URLs on the published release, their SHA-256 and sizes (`cargo xtask release mac-check-args`), and the farm's Mac worker properties. |
+| `release.yml` | when `ci`, `artifacts` or `beta` finishes on a push to `main` (automatic, see Releases); by hand | `plan` decides which commit of `main` is released and as which tag (the newest whose build recorded that version); `verify` and `publish` attach the files that commit's push built and signed to a GitHub release, after checking them again; the release then goes through four stages (see The order of a release): `testing-upload`, `formula` and the `testing-apt-*` jobs publish it to testing, `check-apt`, `check-brew` and `check-install-sh` install it from there, `check-examples` runs the examples on a clean install of it on the farm (`mac-check.yml`), `farm-check`, `farm` and `soak` put it on the lab through hostkeeper when the lab is switched on (`TIERSTORE_LAB_INSTALL`) and configured, and `promote-check` then lets `promote-latest`, `tap` and the `stable-apt-*` jobs make it public. The deploy is not among these stages: `deploy-check`, then `deploy` (host group `all-in-one`) and `deploy-mac` (host group `mac-build`), set the release on the hostkeeper coordinator as soon as the suite `testing` lists it, beside the install checks and the lab, and none of them holds it, but that `deploy-mac` also waits for `check-mac`, the black-box test of the macOS build on a farm Mac (`mac-check.yml`), and sets the Macs only when it passed (see The order of a release). Its last job, `red`, keeps the issue `RELEASE-RED: tierstore release` (see RELEASE-RED issues). Builds nothing of tierstore. |
 | `beta.yml` | main's merge queue, push to `main`; by hand; a pull request skips both jobs | runs every test of the workspace (`cargo test --locked --workspace --features tierstore/s3 --no-fail-fast`) on linux-arm64 (`ubuntu-24.04-arm`, job `beta-linux-arm64`) and macos-arm64 (`macos-15`, job `beta-macos-arm64`; the update hook's launchd steps and the macOS packaging are among the tests). Both jobs are required checks of the merge queue (see Merging into main), so a pull request lands only when they passed on the commit the queue built; a pull request starts the workflow only so that it reports them, as skipped. A release waits for it: the release plan reads `ci.yml`, `artifacts.yml` and the push run of this workflow, so a commit whose run failed is passed over (see Releases); a run by hand is not a push run and counts for nothing. Its last job, `red` (on `main` only), keeps the issue `RELEASE-RED: tierstore beta` (see RELEASE-RED issues). One concurrency group per commit, never cancelled. |
 | `tierstore-site.yml` | pull request, push to `main`, when the site changes | typecheck, tests and build of tierstore.dev. |
 | `tierstore-site-publish.yml` | push to `main` / by hand | builds the site again; uploads it only when the repository variable `TIERSTORE_SITE_PUBLISH` is `true`. |
@@ -24,8 +24,8 @@ one job that needs each, under the exact `if:` the lint lists for it (`attestati
 the one write scope a pull request's job holds, for the farm's network join alone; and the
 `id-token` of `artifacts.yml`'s `macos-arm64-farm` and the job of `macos-farm.yml` it calls, on a
 push to `main`, for the same join, in a workflow of its own so that its tokens cannot sign as
-`artifacts.yml`; and the `id-token` of `release.yml`'s `check-mac` and the job of `mac-check.yml` it
-calls, for the same join).
+`artifacts.yml`; and the `id-token` of `release.yml`'s `check-mac` and `check-examples` and the job
+of `mac-check.yml` they call, for the same join).
 
 ### Merging into main
 
@@ -444,6 +444,11 @@ section 5). Nobody approves a step.
      (`cargo xtask channels check-brew`).
    - `check-install-sh` (`ubuntu-24.04` and `macos-15`) runs `install.sh` from tierstore.dev with
      `--version <version>` and runs the binary (`cargo xtask channels check-install-sh`).
+   - `check-examples` is the one check of this stage that runs on the farm and not on a hosted
+     runner: it calls `mac-check.yml` with `check: examples`, which runs the examples of
+     `examples/` against the release's published files installed on a clean Linux and a clean Mac
+     (see The examples on a clean install). It runs after `publish`, and a failing example ends
+     it red, so `promote-check` refuses the release.
    **The deploy** does not wait for the stages below. As soon as the suite `testing` lists the
    release (the plan and the three `testing-apt-write` attempts are done), `deploy-check` runs
    `cargo xtask release desired --skip-superseded --min-hostkeeper 0.1.225` with the macOS
@@ -706,14 +711,16 @@ files:
 
 - `tierstore-<commit>-macos-arm64.tar.gz`, the tarball of `tierstore` (see "The release files");
 - `tierstore-mac-check-<commit>-macos-arm64.tar.gz`, the program that drives it
-  (`tierstore-mac-check`, of `crates/tierstore-blackbox`). `artifacts.yml`'s macOS job builds it
-  after the files of `tierstore`, from the tree the release's version was written into
+  (`tierstore-mac-check`, of `crates/tierstore-blackbox`), and beside it the driver of the
+  examples on a clean install (`tierstore-examples-check`). `artifacts.yml`'s macOS job builds
+  them after the files of `tierstore`, from the tree the release's version was written into
   (`cargo build --locked --release --target aarch64-apple-darwin -p tierstore-blackbox --bin
-  tierstore-mac-check`), writes the licence notice of the crates it links (`cargo metadata` of
-  `crates/tierstore-blackbox`, then `cargo xtask licenses --package tierstore-blackbox`) and
-  packages both (`cargo xtask package --dir tierstore-mac-check`, with no `--sbom`): the tarball
-  holds `tierstore-mac-check/tierstore-mac-check` (mode 0755) and
-  `tierstore-mac-check/THIRD-PARTY-LICENSES.txt`, with owner 0 and time 0 as the other tarballs, and
+  tierstore-mac-check --bin tierstore-examples-check`), writes the licence notice of the crates
+  they link (`cargo metadata` of `crates/tierstore-blackbox`, then `cargo xtask licenses --package
+  tierstore-blackbox`) and packages them (`cargo xtask package --also
+  .../tierstore-examples-check --dir tierstore-mac-check`, with no `--sbom`): the tarball holds
+  `tierstore-mac-check/tierstore-mac-check` and `tierstore-mac-check/tierstore-examples-check`
+  (mode 0755) and `tierstore-mac-check/THIRD-PARTY-LICENSES.txt`, with owner 0 and time 0 as the other tarballs, and
   the directory keeps it from sharing a path with the tarball of `tierstore`, which the black-box
   runner refuses. `cargo xtask release macos-assets` (the farm Mac path of the same job) runs the
   same four commands; the workflow lint holds the two equal. The file is in `dist/` with its line
@@ -723,12 +730,12 @@ files:
   `verify-assets attestations` checks its provenance and its bundle.
 
 `release.yml`'s `check-mac` (after `publish`, under the release condition, `contents: read` and
-`id-token: write`) calls `mac-check.yml` with the release's tag and commit. That workflow's one job
+`id-token: write`) calls `mac-check.yml` with the release's tag and commit and `check: mac`. That workflow's one job
 runs on `ubuntu-24.04` on `main` only: it checks out the commit, builds xtask, installs buck2 and
 Zig as `farm.yml` does (the same pinned versions and sums, which the lint holds equal), builds
 komira's `assert_remote`, joins the farm with komira's farm-connect (the same commit and inputs as
 `farm.yml`), downloads the run's `release-assets` artifact into `dist`, and makes the test's arguments with one
-command, `cargo xtask release mac-check-args --dist dist --repository ... --tag ... --commit ...
+command, `cargo xtask release mac-check-args --check mac --dist dist --repository ... --tag ... --commit ...
 --macos-properties ... --loopback-properties ... --mount-properties ... --output "$GITHUB_OUTPUT"`.
 The verb finds the two files in `dist`, refuses one that is missing, that `SHA256SUMS` does not
 list, or whose bytes differ from the digest listed, and writes `args=test //crates/tierstore-blackbox:released_macos_arm64 -c
@@ -754,6 +761,42 @@ holds `deploy-mac`, by design; `deploy`, the build nodes' call, never waits for 
 and says in the run's summary that the Macs were not sent the release. A failed or skipped
 `check-mac` sends no Mac the release (`deploy-mac` runs only when `needs.check-mac.result` is
 `success`).
+
+## The examples on a clean install
+
+Every release is installed on a clean Linux and a clean Mac, and the examples of `examples/` (the
+runner `tierstore-example`, `crates/tierstore-examples`) run against the installed `tierstore`
+before the release is promoted, but `duckdb-dashboards` and `lancedb-vector`, whose clients the
+clean systems do not carry yet (komira-ai/tierstore#805). Both are black-box tests on the farm, Buck2 targets of
+`crates/tierstore-blackbox` with their own image (its README, "The examples on a clean install");
+the hosted runner only starts them and reads their result:
+
+- `//crates/tierstore-blackbox:examples_linux_x86_64`: a container of the bare Ubuntu 24.04 image
+  (the farm's base image, pinned by digest), with the release's `tierstore_<version>_amd64.deb`,
+  sccache (the client of the compiler-cache example) and the Ubuntu packages of `gcc` and `make`
+  (pinned by snapshot URL, SHA-256 and size) unpacked onto it, as an ordinary user;
+- `//crates/tierstore-blackbox:examples_macos_arm64`: a fresh account on a farm Mac, with the
+  release's tarball of `tierstore`, the tarball of the Mac check and sccache unpacked below its
+  root, and Unix sockets below its directory (`access = ["loopback"]`; sccache binds one).
+
+The driver of both is `tierstore-examples-check <root>` (`tierstore_examples::installed`), which
+has the examples compiled in (a test holds them equal to `examples/`, each example compiled in or
+left out by name, `tierstore_examples::bundled::LEFT_OUT`), writes them below
+`<root>/e`, and runs each against the `tierstore` the release's package put below the root
+(`usr/libexec/tierstore/tierstore` on Linux, `tierstore` on a Mac), with `<root>/usr/bin` searched
+first for the client. It prints `PASS` and the report of each example that passed and `FAIL` and
+what differs of each that did not, and exits 1 when one failed, which fails the test.
+
+`release.yml`'s `check-examples` (after `publish`, under the release condition, `contents: read`
+and `id-token: write`) calls `mac-check.yml` with the release's tag and commit and `check:
+examples`, the one job of the Mac check above, whose `cargo xtask release mac-check-args --check
+examples` writes `args=test //crates/tierstore-blackbox:examples_linux_x86_64
+//crates/tierstore-blackbox:examples_macos_arm64` with the three keys of the Debian package
+(`blackbox.tierstore_deb_*`), of the tarball of `tierstore` and of the tarball of the Mac check,
+and the Macs' worker and loopback properties (not the mount properties, which the examples do not
+read). `promote-check` waits for it and is given its result (`check-examples=<result>`): a failed,
+cancelled or skipped `check-examples` holds the promotion, and `red` reports it. The deploy does not
+wait for it.
 
 ## Setting the desired version on the hostkeeper coordinator
 

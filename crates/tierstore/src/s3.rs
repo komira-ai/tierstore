@@ -44,7 +44,9 @@
 //! - `head` is a HEAD: `Content-Length`, `ETag` (the content tag, without its quotes, as the
 //!   other backends give it and the S3 front, which quotes it, expects) and `Last-Modified`, and
 //!   the metadata `x-amz-meta-write-token` and `x-amz-meta-tierstore-stub` where the object has
-//!   them.
+//!   them. The meta of `open_read` carries the write token as well, from the GET's answer.
+//! - `put_stream_with_token` is the create-only or `If-Match` streamed put that carries the
+//!   caller's token as `x-amz-meta-write-token` (the PUT's, or the CreateMultipartUpload's).
 //! - `put_stub` is a PUT of no bytes whose metadata `x-amz-meta-tierstore-stub` is the stub's,
 //!   with `If-Match: "<tag>"` (a 412 is [`Error::PreconditionFailed`], a 404 [`Error::NotFound`])
 //!   or, given no tag, `If-None-Match: *` (a 412 is [`Error::AlreadyExists`]). It gives the
@@ -157,7 +159,7 @@ use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use futures::future;
 use futures::stream;
-use objstore_s3::s3::{OpTimes, RequestOp, S3Store};
+use objstore_s3::s3::{Connections, OpTimes, RequestOp, S3Store};
 use objstore_s3::{
     BodyStream, KeyError, KeyPrefix, ObjectKey, ObjectStore, ObjectStoreError, PageSize,
 };
@@ -240,9 +242,25 @@ impl S3Backend {
     /// # Errors
     /// [`S3ConfigError`] if an endpoint (one given twice included) or the bucket name is refused.
     pub fn new_rotating(
+        config: S3Config,
+        tuning: S3Tuning,
+        also: &[String],
+    ) -> Result<Self, S3ConfigError> {
+        Self::new_sharing(config, tuning, also, None)
+    }
+
+    /// As [`S3Backend::new_rotating`], with the connections of `shared`, another client's of the
+    /// same endpoints, when it is given ([`S3Store::new_sharing`]): the requests of both to an
+    /// endpoint then take their connections from one pool and wait in one queue.
+    ///
+    /// # Errors
+    /// As [`S3Backend::new_rotating`], and [`S3ConfigError::SharedConnections`] for endpoints
+    /// that are not those of `shared`.
+    pub fn new_sharing(
         mut config: S3Config,
         tuning: S3Tuning,
         also: &[String],
+        shared: Option<&Connections>,
     ) -> Result<Self, S3ConfigError> {
         config.capabilities = Capabilities {
             conditional_put: true,
@@ -250,7 +268,10 @@ impl S3Backend {
         };
         let directory = config.bucket.ends_with(DIRECTORY_BUCKET_SUFFIX);
         Ok(Self {
-            store: S3Store::new_rotating(config, tuning, also)?,
+            store: match shared {
+                Some(shared) => S3Store::new_sharing(config, tuning, also, shared)?,
+                None => S3Store::new_rotating(config, tuning, also)?,
+            },
             conditional_delete: false,
             chunks_waiting: CHUNKS_WAITING,
             directory,
@@ -508,6 +529,11 @@ impl Backend for S3Backend {
         self.store.request_times(op)
     }
 
+    /// The pools of the client's connections ([`S3Store::connections`]).
+    fn connections(&self) -> Option<Connections> {
+        Some(self.store.connections())
+    }
+
     /// A directory bucket's tags are random, not the MD5 of the bytes ("not MD5 checksums").
     fn tags_are_md5(&self) -> bool {
         !self.directory
@@ -650,6 +676,26 @@ impl Backend for S3Backend {
         Ok(unquoted(&tag))
     }
 
+    /// One PUT (or a multipart upload, for a body longer than `server.s3_single_put_max`) that
+    /// carries the token as the object's metadata `x-amz-meta-write-token`, create-only or on the
+    /// tag; a body of unknown length is collected first, as [`Backend::put_stream_digested`]'s is.
+    async fn put_stream_with_token(
+        &self,
+        key: &str,
+        len: Option<u64>,
+        body: PartBody<'_>,
+        if_match: Option<&str>,
+        token: [u8; 16],
+    ) -> Result<String, Error> {
+        let object = object_key(key)?;
+        let etag = if_match.map(quoted);
+        let (store, object, etag) = (&self.store, &object, etag.as_deref());
+        let sending = |len, source| store.put_stream_with_token(object, len, source, etag, token);
+        let sent = streamed(body, len, self.chunks_waiting, sending).await?;
+        let tag = sent.map_err(|e| map_error(e, key))?;
+        Ok(unquoted(&tag))
+    }
+
     async fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Bytes, Error> {
         let object = object_key(key)?;
         let Some(range) = range else {
@@ -713,7 +759,7 @@ impl Backend for S3Backend {
             size,
             tag: answered_tag(read.etag, key)?,
             modified,
-            write_token: None,
+            write_token: read.write_token,
             stub: None,
         };
         let name = key.to_owned();

@@ -25,7 +25,7 @@ fn node_file(files: &Files, cache: &std::path::Path) -> String {
     let text = format!(
         "[[interface]]\ntype = \"s3\"\nparams = {{ addresses = [\"127.0.0.1:0\"] }}\n\n\
          [server]\nproxy_id = \"bin-handed\"\nbucket = \"tier-bucket\"\naccess_key_file = \"{key}\"\n\n\
-         [local_cache]\npath = \"{cache}\"\nbudget = \"1MiB\"\n\n\
+         [local_cache]\npath = \"{cache}\"\nbudget = \"1MiB\"\nfree_floor = 0\n\n\
          [cold_store]\nkind = \"memory\"\n\n[[policy]]\nprefix = \"cas/\"\ncache = true\n",
         key = files.key.display(),
         cache = cache.display(),

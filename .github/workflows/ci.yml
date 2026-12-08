@@ -141,6 +141,15 @@ jobs:
       LLVM_COV_SHA256: b3f68e625481fed9b16444174f3fa5ebcdbde4a1878803a35eabe2dcefcdc41a
       NEXTEST_VERSION: 0.9.146
       NEXTEST_SHA256: 682c21b777c333e96fd532e114d3a5a894e0729ab88d94c0a9f20f8419695428
+      EXAMPLE_DUCKDB_HTTPFS_SHA256: c88a9686336b93d2cde3ef574ad7101f1c7be5396a2af8a6eb53c9cad1db2dc2
+      EXAMPLE_DUCKDB_SHA256: b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca
+      EXAMPLE_DUCKDB_VERSION: 2.0.1
+      EXAMPLE_NODE_SHA256: cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8
+      EXAMPLE_NODE_VERSION: 22.23.5
+      EXAMPLE_NPM_SHA256: c80bd097147cce32e31010b791bab8c71a26a5e10668210ec9d2e7f4c7cea2a1
+      EXAMPLE_NPM_VERSION: 10.9.9
+      EXAMPLE_SCCACHE_VERSION: 0.19.0
+      EXAMPLE_SCCACHE_SHA256: aa73c7270c997894038c0d8f0d297865f57569e1687883322bc431713d4bb9dd
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -152,16 +161,43 @@ jobs:
       # would then report.
       - name: Install fuse3 for the mount tests
         run: sudo apt-get install --yes --no-install-recommends fuse3
-      # The black-box tests of the TSTR tree path (crates/tierstore-blackbox/tests/tstr_integration.rs)
-      # start the node, whose mount is `allow_other`: through `fusermount3`, a user other than root
-      # mounts with it only when /etc/fuse.conf says `user_allow_other`.
-      - name: Let the job's user mount with allow_other
-        run: echo user_allow_other | sudo tee --append /etc/fuse.conf
       - name: Install cargo-llvm-cov (pinned version and checksum)
         run: cargo "+$COVERAGE_TOOLCHAIN" xtask fetch --url "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v$LLVM_COV_VERSION/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz" --sha256 "$LLVM_COV_SHA256" --out "$HOME/.cargo/bin/cargo-llvm-cov" --extract tar.gz --member cargo-llvm-cov
       - run: cargo "+$COVERAGE_TOOLCHAIN" llvm-cov --version
       - name: Install cargo-nextest (pinned version and checksum)
         run: cargo "+$COVERAGE_TOOLCHAIN" xtask fetch --url "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST_VERSION/cargo-nextest-$NEXTEST_VERSION-x86_64-unknown-linux-gnu.tar.gz" --sha256 "$NEXTEST_SHA256" --out "$HOME/.cargo/bin/cargo-nextest" --extract tar.gz --member cargo-nextest
+      # The DuckDB example (examples/duckdb-dashboards), which crates/tierstore/tests/examples
+      # runs, drives DuckDB's command line against tierstore: the release binary, checked against
+      # its SHA-256, and beside it the httpfs extension of that release as DuckDB's extension
+      # repository serves it, checked the same way, which the example installs from that file
+      # (DuckDB downloads nothing in the run). Without duckdb on PATH the example's two tests say
+      # so on stderr and end.
+      - name: Install DuckDB for the DuckDB example (pinned version and checksum)
+        run: cargo "+$COVERAGE_TOOLCHAIN" xtask fetch --url "https://github.com/duckdb/duckdb/releases/download/v$EXAMPLE_DUCKDB_VERSION/duckdb-cli-linux-amd64.tar.gz" --sha256 "$EXAMPLE_DUCKDB_SHA256" --out "$HOME/.cargo/bin/duckdb" --extract tar.gz --member duckdb
+      - name: Install DuckDB's httpfs extension for the DuckDB example (pinned version and checksum)
+        run: cargo "+$COVERAGE_TOOLCHAIN" xtask fetch --url "https://extensions.duckdb.org/v$EXAMPLE_DUCKDB_VERSION/linux_amd64/httpfs.duckdb_extension.gz" --sha256 "$EXAMPLE_DUCKDB_HTTPFS_SHA256" --out "$HOME/.cargo/bin/httpfs.duckdb_extension.gz"
+      # The compiler-cache example (examples/build-cache), which crates/tierstore/tests/examples
+      # runs, drives sccache with its S3 backend against tierstore: the release binary, checked
+      # against its SHA-256. `make` and `cc` are the runner image's. Without sccache on PATH the
+      # example's two tests say so on stderr and end.
+      - name: Install sccache for the compiler-cache example (pinned version and checksum)
+        run: cargo "+$COVERAGE_TOOLCHAIN" xtask fetch --url "https://github.com/mozilla/sccache/releases/download/v$EXAMPLE_SCCACHE_VERSION/sccache-v$EXAMPLE_SCCACHE_VERSION-x86_64-unknown-linux-musl.tar.gz" --sha256 "$EXAMPLE_SCCACHE_SHA256" --out "$HOME/.cargo/bin/sccache" --extract tar.gz --member "sccache-v$EXAMPLE_SCCACHE_VERSION-x86_64-unknown-linux-musl/sccache"
+      # The LanceDB example (examples/lancedb-vector), which crates/tierstore/tests/examples runs,
+      # drives LanceDB from Node against tierstore. The node binary of the Node release and npm's
+      # own package are each checked against their SHA-256; npm installs LanceDB and every package
+      # it needs from the example's package-lock.json, each checked against the integrity hash in
+      # it, beside that node, which the example calls `lancedb-node` and the last step puts on
+      # PATH. Without it on PATH the example's two tests say so on stderr and end.
+      - name: Install Node for the LanceDB example as lancedb-node (pinned version and checksum)
+        run: cargo "+$COVERAGE_TOOLCHAIN" xtask fetch --url "https://nodejs.org/dist/v$EXAMPLE_NODE_VERSION/node-v$EXAMPLE_NODE_VERSION-linux-x64.tar.xz" --sha256 "$EXAMPLE_NODE_SHA256" --out "$RUNNER_TEMP/lancedb/bin/lancedb-node" --extract tar.xz --member "node-v$EXAMPLE_NODE_VERSION-linux-x64/bin/node"
+      - name: Install npm for it (pinned version and checksum)
+        run: cargo "+$COVERAGE_TOOLCHAIN" xtask fetch --url "https://registry.npmjs.org/npm/-/npm-$EXAMPLE_NPM_VERSION.tgz" --sha256 "$EXAMPLE_NPM_SHA256" --out "$RUNNER_TEMP/npm" --extract tar.gz --tree
+      - name: Copy the LanceDB example's package files beside lancedb-node
+        run: cp examples/lancedb-vector/package.json examples/lancedb-vector/package-lock.json "$RUNNER_TEMP/lancedb/"
+      - name: Install LanceDB there (pinned versions and integrity hashes)
+        run: '"$RUNNER_TEMP/lancedb/bin/lancedb-node" "$RUNNER_TEMP/npm/bin/npm-cli.js" ci --prefix "$RUNNER_TEMP/lancedb" --omit=optional --ignore-scripts --no-audit --no-fund'
+      - name: Put lancedb-node on PATH
+        run: echo "$RUNNER_TEMP/lancedb/bin" >> "$GITHUB_PATH"
       # This job's own cache key: no other job's cache is restored here (the lint job's holds a
       # build without coverage instrumentation).
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

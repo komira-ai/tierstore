@@ -175,6 +175,7 @@ access_key_file = "{key}"
 [local_cache]
 path   = "{cache}"
 budget = "8MiB"
+free_floor = 0
 {local}
 
 [cold_store]
@@ -548,6 +549,7 @@ access_key_file = "{key}"
 [local_cache]
 path   = "{cache}"
 budget = "1MiB"
+free_floor = 0
 
 [cold_store]
 kind = "memory"

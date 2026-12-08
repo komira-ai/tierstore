@@ -62,6 +62,16 @@ mod groups;
 mod handle;
 mod in_process;
 mod ino;
+// What the process vouches for of the pages the kernel keeps: the node's FUSE mount's; macOS
+// serves NFS, whose reads only doubt files, and tells the kernel nothing (its tests are Linux's).
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        dead_code,
+        reason = "the FUSE mount alone answers opens and has the kernel drop pages; macOS serves NFS"
+    )
+)]
+mod pages;
 // The put directory: served by the FUSE frontend on Linux; its NFS frontend is a later change.
 #[cfg_attr(
     all(not(test), not(target_os = "linux")),
@@ -181,6 +191,8 @@ mod recovery_tests;
 pub(in crate::server) mod testing;
 #[cfg(test)]
 pub(in crate::server) mod testing_image;
+#[cfg(test)]
+pub(in crate::server) mod testing_reads;
 #[cfg(test)]
 pub(in crate::server) mod testing_records;
 #[cfg(test)]

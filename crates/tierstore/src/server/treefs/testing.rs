@@ -41,6 +41,8 @@ use super::fills::Calls;
 use super::in_process::InProcess;
 use super::locked;
 use super::table::TreeTable;
+use super::testing_reads::read_path;
+use crate::server::local_cache::large::stack::Stack;
 use crate::server::local_cache::testing::FakeDisk;
 use crate::server::local_cache::{CacheConfig, LocalCache};
 
@@ -224,9 +226,13 @@ impl Drop for Work {
     }
 }
 
-/// The node's cache, over an [`Upstream`], in the directory `cache` of `dir`, opened on `work`.
-fn node_cache(cache: &Path, upstream: &Arc<Upstream>, work: &Work) -> LocalCache {
-    let mut config = CacheConfig::new(cache, 1 << 30, vec![("cas/".to_owned(), true)]);
+/// The budget of a rig's cache, but where a test sets its own (`Rig::budgeted`).
+const BUDGET: u64 = 1 << 30;
+
+/// The node's cache of `budget` bytes, over an [`Upstream`], in the directory `cache` of `dir`,
+/// opened on `work`.
+fn node_cache(cache: &Path, upstream: &Arc<Upstream>, work: &Work, budget: u64) -> LocalCache {
+    let mut config = CacheConfig::new(cache, budget, vec![("cas/".to_owned(), true)]);
     crate::server::local_cache::testing::never_expires(&mut config);
     let backend: Arc<dyn Backend> = upstream.clone();
     let handle = work.handle();
@@ -251,6 +257,8 @@ pub(in crate::server) struct Rig {
     pub cache: PathBuf,
     pub runtime: PathBuf,
     pub mountpoint: PathBuf,
+    /// The read path attached to the node's cache, if the rig has one ([`Rig::reading`]).
+    pub reads: Option<Stack>,
     /// The runtime the work of the cache runs on.
     pub work: Work,
     /// Last: the directories go after everything that is in them.
@@ -348,6 +356,17 @@ impl Rig {
         Self::owned(name, built, OWNER)
     }
 
+    /// A rig whose upstream holds `built`, with a read path attached to the node's cache over the
+    /// same upstream (`testing_reads.rs`): what a tree of folder records is read through.
+    pub(in crate::server) fn reading(name: &str, built: Built) -> Self {
+        let mut rig = Self::new(name, built);
+        let root = rig.dir.path().join("reads");
+        std::fs::create_dir_all(&root).unwrap();
+        let handle = rig.work.handle();
+        rig.reads = Some(read_path(&rig.node, &rig.upstream, &root, &handle));
+        rig
+    }
+
     /// A rig whose entries report `owner`.
     pub(in crate::server) fn owned(name: &str, built: Built, owner: (u32, u32)) -> Self {
         Self::made(name, built, (owner, TREE_LIST_RAM), true)
@@ -361,6 +380,12 @@ impl Rig {
     /// A rig whose core does not count lookups: a frontend with no forget.
     pub(in crate::server) fn uncounted(name: &str, built: Built) -> Self {
         Self::made(name, built, (OWNER, TREE_LIST_RAM), false)
+    }
+
+    /// A rig whose cache holds at most `budget` bytes: a fill of a blob larger than that is
+    /// refused `no space`.
+    pub(in crate::server) fn budgeted(name: &str, built: Built, budget: u64) -> Self {
+        Self::made_with(name, built, (OWNER, TREE_LIST_RAM), (true, budget))
     }
 
     /// A second core over the same cache, with a table of tree numbers and a runtime directory of
@@ -393,6 +418,15 @@ impl Rig {
         (owner, cap): ((u32, u32), u64),
         count_lookups: bool,
     ) -> Self {
+        Self::made_with(name, built, (owner, cap), (count_lookups, BUDGET))
+    }
+
+    fn made_with(
+        name: &str,
+        built: Built,
+        (owner, cap): ((u32, u32), u64),
+        (count_lookups, budget): (bool, u64),
+    ) -> Self {
         let dir = TestDir::under(std::env::temp_dir(), name);
         let cache = dir.path().join("cache");
         let runtime = dir.path().join("run");
@@ -402,7 +436,7 @@ impl Rig {
         }
         let upstream = Arc::new(Upstream::new(built));
         let work = Work::new();
-        let node = node_cache(&cache, &upstream, &work);
+        let node = node_cache(&cache, &upstream, &work, budget);
         let clock = Arc::new(Mono::new());
         let asks = Arc::new(InProcess::new(
             (node.clone(), None),
@@ -435,6 +469,7 @@ impl Rig {
             cache,
             runtime,
             mountpoint,
+            reads: None,
             work,
             dir,
         }

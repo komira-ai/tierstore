@@ -65,6 +65,12 @@ impl Held {
             .is_some_and(|lock| self.markers.may_destroy(lock))
     }
 
+    /// Whether the marker of the lock, as this proxy last wrote it, says the key was deleted
+    /// (`gone`), which a lock keeps from the marker it was taken from.
+    pub(super) fn gone(&self) -> bool {
+        self.lock.as_ref().is_some_and(|lock| lock.seen.marker.gone)
+    }
+
     /// Runs `call`, and writes the lock again every `lock_refresh` while it has not ended.
     pub(super) async fn lease<T>(&mut self, call: impl Future<Output = T>) -> T {
         let every = self.markers.config().lock_refresh;

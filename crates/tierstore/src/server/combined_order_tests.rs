@@ -24,8 +24,9 @@ use super::combined_cli_tests::{Node, QUICK};
 use super::config::settings_from_text;
 use super::config_combined::CombinedSettings;
 use super::config_testing::oci_interface;
-use super::local_cache::{Disk, SystemDisk};
+use super::local_cache::Disk;
 use crate::server::build_info::stderr_log::LineLog;
+use crate::server::local_cache::testing::FakeDisk;
 
 /// How many looks a wait for an event makes, with [`PAUSE`] between two: 120s of them, the bound
 /// the other hand-off tests give a step, so that only a step that never comes fails, however
@@ -123,7 +124,7 @@ async fn instance(
     told: oneshot::Sender<Addresses>,
     stopped: oneshot::Receiver<()>,
 ) -> Result<Drained, Error> {
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     serve_combined(
         settings,
         disk,

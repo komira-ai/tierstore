@@ -3,8 +3,11 @@
 //! READ goes through the tree's session with the post-read recheck, a READ that waits counts in
 //! `launch_before_ready_total` and is answered `EIO` when the tree is lost, a drain waits for
 //! it, and a READ of a handle the process before this one gave out goes through the session too.
+//! A READ waits for the fetch engine's answer past `fs.fetch_timeout`, and one answered `EIO` is
+//! said on stderr with its file and why.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tierstore_fetch_api::engine::WaitOutcome;
 use tierstore_fetch_api::entry::Entry as _;
@@ -15,6 +18,7 @@ use tsfuse::{Fs as _, Handled, ReplyConfig, ReplyDevice, Request, Tokens};
 
 use super::NodeFs;
 use crate::Op;
+use crate::server::local_cache::large::stack::engine_config;
 use crate::server::local_cache::served::Session;
 use crate::server::local_cache::served::testing::Served;
 use crate::server::local_cache::trees::testing::fs_at;
@@ -22,7 +26,7 @@ use crate::server::provider::testing::sidecar_of;
 use crate::server::treefs::core::{Core, Opened};
 use crate::server::treefs::handle;
 use crate::server::treefs::live_testing::{Live, walk};
-use crate::server::treefs::testing::until;
+use crate::server::treefs::testing::{Logged, logged, until};
 
 /// `OPEN` and `READ` of the uapi `fuse.h`.
 const OPEN: u32 = 14;
@@ -221,6 +225,50 @@ async fn a_served_read_that_waits_counts_before_prepare_and_is_eio_once_the_tree
     assert_eq!(replies[0].0, EIO);
 }
 
+/// The inode and the offset of a `FUSE_NOTIFY_INVAL_INODE` a [`Recorder`] took: its code (2,
+/// where a reply has its error) and its body.
+fn dropped((code, body): &(i32, Vec<u8>)) -> (i32, u64, i64) {
+    let ino = u64::from_le_bytes(body[..8].try_into().unwrap());
+    let off = i64::from_le_bytes(body[8..16].try_into().unwrap());
+    (*code, ino, off)
+}
+
+/// Asserts that a served READ the fetch engine answers `EIO` (a bad cell) is answered `EIO` with
+/// no bytes, never with the bytes before the cell, and that the kernel is told to drop what it
+/// keeps of the file: its attributes at the open, the first of the file in the process, and its
+/// pages and attributes once the READ failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_served_read_of_a_bad_cell_is_eio_and_has_the_kernel_drop_the_file() {
+    let (live, served, session) = served("nodefs-served-bad-cell").await;
+    let notified = Arc::new(Recorder::default());
+    let device: Arc<dyn ReplyDevice> = notified.clone();
+    live.core.pages().notify_through(device).unwrap();
+    let pack = session.tree().unwrap().image().packs()[0].id.clone();
+    served.engine.park(pack.clone());
+    let core = Arc::clone(&live.core);
+    let front = Arc::new(live.on_core(move |_| Front::over(&core)).await);
+    let core = Arc::clone(&live.core);
+    let reading = Arc::clone(&front);
+    let tool = live
+        .on_core(move |_| {
+            let tool = walk(&core, &["jobs", "bin", "tool"]);
+            let fh = reading.open(tool);
+            assert_eq!(reading.read(2, tool, fh, 4096), Handled::Parked);
+            tool
+        })
+        .await;
+    until(|| served.engine.parked(&pack) == 1);
+    served.engine.complete(&pack, WaitOutcome::Eio { cell: 0 });
+    let draining = Arc::clone(&front);
+    tokio::task::spawn_blocking(move || draining.fs.drain())
+        .await
+        .unwrap();
+    assert_eq!(front.device.take(), [(EIO, vec![])]);
+    live.core.pages().settled();
+    let told: Vec<_> = notified.take().iter().map(dropped).collect();
+    assert_eq!(told, [(2, tool, -1), (2, tool, 0)]);
+}
+
 /// Asserts that the node's mount does not read a file of a tree whose session reads in this
 /// process (the NFS front's): the open names the session, and the READ is answered `EIO` by the
 /// core, as any READ of a served file that does not go through a session of the mount protocol.
@@ -275,4 +323,71 @@ async fn a_read_of_a_handle_of_the_process_before_goes_through_the_session() {
         .await;
     assert_eq!(replies, vec![(0, blob), (EINVAL, Vec::new())]);
     assert_eq!(live.bench.rig.calls_on(Op::Get, &live.bench.pack.key), gets);
+}
+
+/// Asserts the bounds the node's mount parks a READ of a served tree with: the bound of its wait
+/// is the time the engine keeps asking a store that does not answer (`store.unavailable_wait`)
+/// and one `fs.fetch_timeout` more, so a store that answers nothing for
+/// longer than `fs.fetch_timeout` delays the READ, and it is the engine that answers it, with its
+/// bytes or with `EIO` once the engine gave up; once a drain of the reads began (a hand-over), the
+/// READ waits at most `fs.fetch_timeout` more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_served_reads_bounds_are_past_the_engines_unavailable_wait_and_fetch_timeout_in_a_drain()
+{
+    let (live, _served, _session) = served("nodefs-served-bound").await;
+    let (_, (bound, drain)) = live.core.parker();
+    let unavailable = Duration::from_millis(engine_config().unavailable_wait_ms);
+    assert!(unavailable > live.fetch_timeout());
+    assert_eq!(bound, unavailable + live.fetch_timeout());
+    assert_eq!(drain, live.fetch_timeout());
+}
+
+/// Asserts that a READ of a served tree answered `EIO` is said on stderr with the file's path in
+/// its tree and why: here a READ of a tree lost while an earlier READ of it waited, which is
+/// answered at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_served_read_answered_eio_is_said_with_its_file_and_why() {
+    let (live, served, session) = served("nodefs-served-said").await;
+    let pack = session.tree().unwrap().image().packs()[0].id.clone();
+    served.engine.park(pack.clone());
+    let core = Arc::clone(&live.core);
+    let front = Arc::new(live.on_core(move |_| Front::over(&core)).await);
+    let core = Arc::clone(&live.core);
+    let reading = Arc::clone(&front);
+    let (tool, fh) = live
+        .on_core(move |_| {
+            let tool = walk(&core, &["jobs", "bin", "tool"]);
+            let fh = reading.open(tool);
+            assert_eq!(reading.read(2, tool, fh, 4096), Handled::Parked);
+            (tool, fh)
+        })
+        .await;
+    until(|| served.engine.parked(&pack) == 1);
+    served.engine.complete(&pack, WaitOutcome::Lost);
+    let draining = Arc::clone(&front);
+    tokio::task::spawn_blocking(move || draining.fs.drain())
+        .await
+        .unwrap();
+    assert_eq!(front.device.take(), [(EIO, Vec::new())]);
+    // The parked READ's line was said on the parker's thread; a tree's next line is said once
+    // the interval between two of its lines (`SAY_EVERY_MS`, 10 s) has passed on the core's clock.
+    live.clock.advance(Duration::from_secs(60));
+    let reading = Arc::clone(&front);
+    let said = live
+        .on_core(move |_| {
+            let log = Logged::default();
+            let guard = logged(&log, tracing::Level::WARN);
+            assert_eq!(reading.read(3, tool, fh, 4096), Handled::Done);
+            drop(guard);
+            log.text()
+        })
+        .await;
+    assert_eq!(front.device.take(), [(EIO, Vec::new())]);
+    let lines: Vec<&str> = said.lines().collect();
+    assert_eq!(lines.len(), 1, "{said}");
+    let line = lines[0];
+    let start = "tierstore fs: cannot read /bin/tool in the tree ";
+    assert!(line.starts_with(start), "{said}");
+    assert!(line.contains(" at 0: the blob "), "{said}");
+    assert!(line.ends_with(": the tree is lost"), "{said}");
 }

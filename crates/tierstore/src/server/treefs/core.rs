@@ -36,6 +36,8 @@ use std::time::Duration;
 
 use crate::Clock;
 #[cfg(any(target_os = "linux", test))]
+use crate::server::local_cache::served::ObjectFile;
+#[cfg(any(target_os = "linux", test))]
 use crate::server::read_buffers::ReadBuffer;
 use crate::server::read_buffers::ReadBuffers;
 use crate::tree_manifest::{EntryKind, TreeDigest, TreeEntry};
@@ -48,6 +50,7 @@ use super::handle;
 use super::in_process::InProcess;
 use super::ino;
 use super::locked;
+use super::pages::Pages;
 #[cfg(target_os = "linux")]
 use super::put::space::PutSpace;
 use super::table::{TableError, TreeTable};
@@ -154,6 +157,9 @@ enum Handle {
     /// through the tree's session, never through [`Core::read`].
     #[cfg(target_os = "linux")]
     Served(served::Served),
+    /// A file of a tree of folder records read lazily (`core/lazy.rs`), the file `ino`: its bytes
+    /// are in the read path, checked, and read from there by [`Core::read`].
+    Object { file: Arc<ObjectFile>, ino: u64 },
 }
 
 /// What an open is answered with.
@@ -306,6 +312,8 @@ pub(in crate::server) struct Core {
     requests: requests::RequestTimes,
     /// The lines said about the requests that failed, and the counts not said (`core/said.rs`).
     lines: said::Lines,
+    /// What this process vouches for of the pages the kernel keeps of each file (`pages.rs`).
+    pages: Pages,
     /// What the trees in memory held at the last line that said it (`Core::say_memory`).
     memory_said: Mutex<Option<memory::Footprint>>,
     /// The tree lists mapped, under `fs.tree_list_ram_bytes` (`core/lists.rs`).
@@ -386,6 +394,7 @@ impl Core {
             opens: Arc::default(),
             requests: requests::RequestTimes::default(),
             lines: said::Lines::default(),
+            pages: Pages::default(),
             memory_said: Mutex::new(None),
             #[cfg(test)]
             served: Mutex::new(Vec::new()),
@@ -394,6 +403,12 @@ impl Core {
             #[cfg(test)]
             hooks: Hooks::default(),
         }
+    }
+
+    /// What this process vouches for of the pages the kernel keeps of each file (`pages.rs`).
+    #[cfg(target_os = "linux")]
+    pub(super) fn pages(&self) -> &Pages {
+        &self.pages
     }
 
     /// The state, locked.
@@ -808,6 +823,11 @@ impl Core {
             return Err(Errno::RoFs);
         }
         let (loaded, number, entry) = self.entry_at(ino)?;
+        // A file of a tree of folder records is read from the read path (`core/lazy.rs`).
+        if let Some(lazy) = loaded.tree.lazily() {
+            let handle = self.lazy_open(lazy, ino, &entry, (timing.begun, &mut timing.source))?;
+            return Ok(Opened::Cached(self.new_handle(handle)));
+        }
         let index = entry.index;
         // A file of a placed tree is a span of a pack: never opened by passthrough.
         let adopted = self
@@ -855,33 +875,6 @@ impl Core {
         fh
     }
 
-    /// Asks the cache to keep the blob for `loaded`, the tree `number`, the first time it is opened
-    /// under it while the tree is attached: a tree no run and no lookup has attached is kept by
-    /// recency alone, since nothing would take its pins away. A blob pinned already is seen without
-    /// any lock the core shares; the pins of different opens are asked at once. The set of
-    /// pinned blobs and the state are never locked together.
-    fn pin_once(&self, (loaded, number): (&Loaded, u64), digest: &TreeDigest) {
-        if loaded.pinned.contains(digest) {
-            return;
-        }
-        let _pinning = self.pins.pin(&loaded.digest);
-        if loaded.pinned.contains(digest) {
-            return;
-        }
-        if !self.attached(number) {
-            return;
-        }
-        let sha = digest.to_string();
-        self.fills.touch(&[&sha]);
-        let pinned = self.settled().and_then(|()| {
-            self.fills
-                .pin(&self.settings.mount_id, &loaded.digest.to_string(), &[&sha])
-        });
-        if pinned.is_ok_and(|answer| answer.starts_with("ok")) {
-            loaded.pinned.insert(*digest);
-        }
-    }
-
     /// Reads up to `size` bytes at `offset` of the open file `fh`; fewer at the end of the file.
     /// The bytes are read into a buffer of the pool, taken once the handle is known to be read
     /// here and given back when the reply is dropped: the thread waits while the pool has none
@@ -898,6 +891,15 @@ impl Core {
         let (bytes, ino) = match handle.as_ref() {
             Handle::Cached { bytes, ino } => (bytes, *ino),
             Handle::Empty => return Ok(self.read_buffers.take_blocking()),
+            Handle::Object { file, ino } => {
+                let data = self
+                    .fills
+                    .read_object(file, offset, u64::from(size))
+                    .map_err(|why| self.unreadable(*ino, offset, &why))?;
+                let mut reply = self.read_buffers.take_blocking();
+                reply.fill(data.len()).copy_from_slice(&data);
+                return Ok(reply);
+            }
             // The kernel reads a passthrough file itself: a request for one is a fault.
             Handle::Adopted { ino } => {
                 let why = "the kernel reads this file itself (a backing id of an earlier release)";

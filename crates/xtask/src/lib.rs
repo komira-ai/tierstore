@@ -131,11 +131,15 @@ enum Verb {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Package one binary, and its SBOM when given, as release assets in `--out`.
+    /// Package one binary (and the programs of `--also` beside it), and its SBOM when given, as
+    /// release assets in `--out`.
     Package {
         /// The binary; its file name is the asset's name.
         #[arg(long)]
         binary: PathBuf,
+        /// Another program to put in the tarball after the binary, under its file name.
+        #[arg(long)]
+        also: Vec<PathBuf>,
         /// Its CycloneDX SBOM; without it only the tarball is written.
         #[arg(long)]
         sbom: Option<PathBuf>,
@@ -637,14 +641,18 @@ fn run(cli: Cli) -> Result<Vec<String>, Error> {
         } => licenses::licenses(&metadata, &package, &out),
         Verb::Package {
             binary,
+            also,
             sbom,
             licenses,
             dir,
             platform,
             commit,
             out,
-        } => package::package_with(
-            &binary,
+        } => package::package_programs(
+            package::Programs {
+                binary: &binary,
+                also: &also,
+            },
             sbom.as_deref(),
             licenses.as_deref(),
             dir.as_deref(),

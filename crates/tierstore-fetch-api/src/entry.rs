@@ -319,6 +319,18 @@ pub enum EntryError {
         #[source]
         source: std::io::Error,
     },
+    /// The store already holds the most entries it opens at once, and every one is in use, so the
+    /// pack's entry was not opened ([`EntryStore::open`] of a store with a bound on its open
+    /// entries, each of which holds its data file open): nothing was made or locked.
+    #[error(
+        "{pack:?}: not opened: {open} entries are open, the most the store holds, and every one is in use"
+    )]
+    TooManyOpen {
+        /// The pack asked for.
+        pack: PackId,
+        /// The bound of the store's open entries.
+        open: usize,
+    },
     /// The data file or the journal failed.
     #[error("{pack:?}: {op}: {source}")]
     Io {
@@ -517,6 +529,14 @@ pub trait EntryStore: Send + Sync {
 
     /// What the evictor reads about every entry, in pack order.
     fn entries(&self) -> Vec<EntryInfo>;
+
+    /// The bytes on the cache device of the entries this store closed and has not removed or
+    /// opened again: their files stay on the volume, no open of the store holds them, and they
+    /// are not in [`EntryStore::entries`]. The evictor may remove them, so admission counts them
+    /// with the cells of the open entries. 0 for a store that keeps no closed entry.
+    fn closed_bytes(&self) -> u64 {
+        0
+    }
 
     /// Registers a holder's counters at handshake. A second registration of a holder id that is
     /// still live keeps the first: a reconnect of the protocol connection does not re-register

@@ -36,6 +36,13 @@ export_file(
 )
 
 export_file(
+    name = "tests/live_configs/mac-build-node-before-switch.toml",
+    src = "tests/live_configs/mac-build-node-before-switch.toml",
+    mode = "reference",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
     name = "tests/live_configs/mac-build-node.toml",
     src = "tests/live_configs/mac-build-node.toml",
     mode = "reference",

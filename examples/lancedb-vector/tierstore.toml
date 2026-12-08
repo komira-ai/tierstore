@@ -1,0 +1,47 @@
+# tierstore for the LanceDB example: one process, no hot tier, a disk cache in front of a cold
+# tier. Both are directories in the run's work directory; nothing is in a cloud.
+# `${work}` is the work directory, which the runner fills in.
+
+[[interface]]
+type   = "s3"
+params = { addresses = ["127.0.0.1:0"] }
+
+[server]
+proxy_id        = "example-lancedb-vector"
+bucket          = "examples"
+access_key_file = "${work}/access.key"
+drain_lb_wait   = "1s"
+
+# Every put goes to the cold tier before it is answered, and the cold tier is the final store
+# (`upstream_level`), so a write is answered at `cold`. A put under a kept prefix is kept in the
+# cache too, and the put waits for that copy (`keep_wait`), so the next read of it is a hit.
+[local_cache]
+path                 = "${work}/cache"
+budget               = "1GiB"
+write_through        = true
+upstream_level       = "cold"
+keep_wait            = "60s"
+max_concurrent_keeps = 64
+
+[cold_store]
+kind = "dir"
+path = "${work}/cold"
+
+# The table `vectors` of the database `db`: one policy for each directory LanceDB writes. The
+# commit records, `_versions/*.manifest`, are answered only once the cold tier has them.
+[[policy]]
+prefix = "db/vectors.lance/_indices/"
+cache  = true
+
+[[policy]]
+prefix = "db/vectors.lance/_transactions/"
+cache  = true
+
+[[policy]]
+prefix = "db/vectors.lance/_versions/"
+cache  = true
+ack    = "cold"
+
+[[policy]]
+prefix = "db/vectors.lance/data/"
+cache  = true

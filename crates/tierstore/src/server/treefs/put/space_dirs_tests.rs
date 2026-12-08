@@ -88,12 +88,12 @@ fn line(
     )
 }
 
-/// The lines the sweeps said, of what changed among the directories.
+/// The lines the sweeps said, of what changed among the directories (the line of `line`).
 fn said(lines: &testing::Warnings) -> Vec<String> {
     lines
         .text()
         .lines()
-        .filter(|line| line.contains("directories"))
+        .filter(|line| line.contains("the put directory let go of"))
         .map(str::to_owned)
         .collect()
 }
