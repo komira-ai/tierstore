@@ -6,10 +6,31 @@
 use std::time::Duration;
 
 use super::wire::{Attr, AttrOut, Dirent, DirentPlus, EntryOut};
+use crate::reply::{OUT_HEADER_LEN, encode_out_header};
 
 /// The longest name the kernel accepts in a directory entry (`FUSE_NAME_MAX` of the kernel's
 /// `fs/fuse/fuse_i.h`).
 pub const NAME_MAX: usize = 1024;
+
+/// The length of a `FUSE_NOTIFY_INVAL_INODE` message: the out header and the 24 bytes of
+/// `fuse_notify_inval_inode_out` (`ino`, `off`, `len`, each 64 bits).
+const INVAL_INODE_LEN: usize = OUT_HEADER_LEN + 24;
+
+/// The message, written whole to any descriptor of the connection, that has the kernel drop what
+/// it cached of the inode `ino`: its attributes, and its pages from `off` for `len` bytes (`len`
+/// 0 or less: to the end of the file); a negative `off` drops the attributes alone. The kernel
+/// answers the write `ENOENT` when it holds no such inode.
+#[must_use]
+pub fn inval_inode(ino: u64, off: i64, len: i64) -> [u8; INVAL_INODE_LEN] {
+    let mut message = [0u8; INVAL_INODE_LEN];
+    let mut header = encode_out_header(0, None, INVAL_INODE_LEN - OUT_HEADER_LEN);
+    header[4..8].copy_from_slice(&super::notify::INVAL_INODE.to_le_bytes());
+    message[..OUT_HEADER_LEN].copy_from_slice(&header);
+    message[OUT_HEADER_LEN..OUT_HEADER_LEN + 8].copy_from_slice(&ino.to_le_bytes());
+    message[OUT_HEADER_LEN + 8..OUT_HEADER_LEN + 16].copy_from_slice(&off.to_le_bytes());
+    message[OUT_HEADER_LEN + 16..].copy_from_slice(&len.to_le_bytes());
+    message
+}
 
 impl EntryOut {
     /// The entry of node `nodeid`, its name valid for `entry_valid` and its attributes for

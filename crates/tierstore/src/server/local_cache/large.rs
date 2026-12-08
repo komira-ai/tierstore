@@ -55,7 +55,6 @@
 
 mod book;
 mod cells;
-mod closed;
 mod committed;
 pub(crate) mod stack;
 pub(crate) mod upstream;
@@ -68,11 +67,11 @@ mod cells_tests;
 #[cfg(test)]
 mod check_tests;
 #[cfg(test)]
-mod closed_tests;
-#[cfg(test)]
 mod committed_tests;
 #[cfg(test)]
 mod front_tests;
+#[cfg(test)]
+mod hand_over_tests;
 #[cfg(test)]
 mod pooled_tests;
 #[cfg(test)]

@@ -50,6 +50,16 @@ fn answered(message: &Message, unique: u64) {
     assert_eq!((message.unique, message.error), (unique, 0), "{message:?}");
 }
 
+/// The `FUSE_NOTIFY_INVAL_INODE` of `ino` from `off` (negative: the attributes alone), as the
+/// kernel's end gets it.
+fn inval(ino: u64, off: i64) -> Message {
+    Message {
+        unique: 0,
+        error: 2,
+        body: [ino.to_le_bytes(), off.to_le_bytes(), 0i64.to_le_bytes()].concat(),
+    }
+}
+
 /// Asserts that a process that takes a connection over serves the request that was queued while
 /// no one read, with no handshake: the kernel sent `INIT` once and it was not sent again.
 #[test]
@@ -259,7 +269,8 @@ fn the_offer_of_a_hand_over_is_copies_of_the_connection_and_the_control_socket()
 }
 
 /// Asserts the handles of a process before: a file open in it is read and released through the
-/// next, which makes the open again from the inode.
+/// next, which makes the open again from the inode and has the kernel drop what it kept of the
+/// file; and that the first open of a file in a process has the kernel drop its attributes.
 #[test]
 fn a_file_open_across_a_takeover_is_read_and_released_by_the_next_process() {
     let (rig, settings) = left_behind("tfs-rec-handles", false);
@@ -269,6 +280,9 @@ fn a_file_open_across_a_takeover_is_read_and_released_by_the_next_process() {
     let _ = first.core().attach(&root, "run-1").unwrap();
     let header = ino::of(1, 7);
     kernel.open(1, header);
+    // The first open of the file in the process: the kernel is told to drop its attributes
+    // first, inline (`pages.rs`).
+    assert_eq!(kernel.reply(), inval(header, -1));
     let opened = kernel.reply();
     answered(&opened, 1);
     let fh = opened.handle();
@@ -283,7 +297,13 @@ fn a_file_open_across_a_takeover_is_read_and_released_by_the_next_process() {
     let next = adopt(&rig, &settings, copy, false);
     assert_eq!(next.core().open_files(), 0);
     kernel.read(3, header, (fh, 2, 100));
-    let second_read = kernel.reply();
+    // The open made again drops what the kernel kept of the file from the process before, from
+    // a thread of its own: its notification comes before or after the reply.
+    let (mut told, mut second_read) = (kernel.reply(), kernel.reply());
+    if told.unique != 0 {
+        std::mem::swap(&mut told, &mut second_read);
+    }
+    assert_eq!(told, inval(header, 0));
     answered(&second_read, 3);
     assert_eq!(second_read.body, b"t a;");
     assert_eq!(next.core().open_files(), 1);

@@ -82,6 +82,24 @@ impl Lines {
         said.log.failed(now)
     }
 
+    /// [`Lines::failed`] of a failure that is said whatever the time: the first of its file
+    /// (`pages.rs`). Where `failed` would say it, it is the line of the interval, with how many
+    /// before it were not said; else it is said with none, and counts neither as said nor as not
+    /// said.
+    pub(in crate::server::treefs) fn failed_first(
+        &self,
+        key: (u64, Failing),
+        digest: Option<&TreeDigest>,
+        now: u64,
+    ) -> u64 {
+        let mut lines = locked(&self.0);
+        let said = lines.entry(key).or_default();
+        if said.digest.is_none() {
+            said.digest = digest.copied();
+        }
+        said.log.failed_first(now)
+    }
+
     /// The lines of the failures not said: of the tree `only` whatever the time, or, with none, of
     /// every tree whose last line was said [`SAY_EVERY_MS`] or more before `now`. A tree whose
     /// count is said here has its next failure said at once, as if it had none before; so does a

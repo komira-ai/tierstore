@@ -1,8 +1,7 @@
-//! The entries of `packs-v2/` that no process has open, counted against the budget: by a pass
-//! after the store let go of them, and across a live hand-over of a cache node, whose local cache
-//! and read path share one budget and one file system. The evictor's and the committer's clock is
-//! injected and moved by hand; the hand-over is driven by its own steps (the offer, `ready`, the
-//! end of the old instance's writes, the take), and the old instance's end by its drop.
+//! A live hand-over of a cache node whose local cache and read path share one budget and one file
+//! system, with reads during it. The evictor's and the committer's clock is injected and moved by
+//! hand; the hand-over is driven by its own steps (the offer, `ready`, the end of the old
+//! instance's writes, the take), and the old instance's end by its drop.
 
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
@@ -13,7 +12,6 @@ use bytes::Bytes;
 use hyper::StatusCode;
 use tierstore_fetch_api::entry::EntryStore as _;
 use tierstore_journal::FileKind;
-use tierstore_testkit::dir::TestDir;
 
 use super::super::testing::{FakeDisk, Rig, digest, pattern};
 use super::stack::{self, Held, Stack, StackParts};
@@ -35,29 +33,26 @@ fn taken_under(dir: &Path) -> u64 {
     taken.sum()
 }
 
-/// The bytes of the disk the data files of the entries under `packs` take.
-fn data_bytes(packs: &Path) -> u64 {
+/// The bytes of the disk the files of the entries under `packs` take (their data, journal and
+/// snapshot files: their blocks).
+fn entry_bytes(packs: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(packs) else {
         return 0;
     };
     let taken = entries.flatten().map(|entry| {
         let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let of_entry = FileKind::ALL
+            .iter()
+            .any(|kind| name.ends_with(kind.suffix()));
         match entry.metadata() {
-            Ok(meta) if meta.is_dir() => data_bytes(&path),
-            Ok(meta) if path.extension().is_some_and(|ext| ext == "pack") => {
-                meta.blocks().saturating_mul(512)
-            }
+            Ok(meta) if meta.is_dir() => entry_bytes(&path),
+            Ok(meta) if of_entry => meta.blocks().saturating_mul(512),
             _ => 0,
         }
     });
     taken.sum()
-}
-
-/// The file of `kind` beside the data file `data` of an entry.
-fn beside(data: &Path, kind: FileKind) -> PathBuf {
-    let mut name = data.with_extension("").into_os_string();
-    name.push(kind.suffix());
-    PathBuf::from(name)
 }
 
 /// Sets the time of last change of the file at `path` to `seconds` after the epoch.
@@ -68,9 +63,8 @@ fn written_at(path: &Path, seconds: u64) {
 }
 
 /// Reads `key` through `front` (its bytes are `bytes`, of the generation `g`) into the read path
-/// `stack`, and lets the store go of the entry the way a pass past the bound of the open entries
-/// does, once a pass of the evictor's loop has seen it open (`looked` is called before the pass):
-/// its data file, last written `seconds` after the epoch.
+/// `stack`, lets the store go of the entry, its data file last written `seconds` after the epoch,
+/// and runs a pass of the evictor's loop (`looked` is called before it): the entry's data file.
 async fn read_and_let_go(
     (front, stack, looked): (&Front, &Stack, &dyn Fn()),
     (key, bytes, g): (&str, &Bytes, u8),
@@ -83,59 +77,10 @@ async fn read_and_let_go(
         .unwrap()
         .path(FileKind::Data);
     written_at(&data, seconds);
+    assert_eq!(stack.store().let_go_unused().unwrap(), 1, "{key} let go");
     looked();
     assert!(stack.pass().is_some());
-    assert_eq!(stack.served().let_go_past(0, usize::MAX), 1);
     data
-}
-
-/// Asserts that a pass counts the entries the store let go of against the budget, with the file
-/// system far from its floor: three objects of 3 MiB read one at a time and each let go of once a
-/// pass saw it open leave 9 MiB in `packs-v2/` that no entry of the store counts; with a budget
-/// of 8 MiB the oldest of them is removed (its data, journal and snapshot), the other two are
-/// kept, and the evictor counts the 6 MiB their data files take. One of them read again is open
-/// and still counted as closed, 9 MiB in all: the next pass looks at the directory, removes
-/// nothing, and counts 6 MiB again. A pass that judged the open entries alone removed none of
-/// them, and `packs-v2/` grew past its budget with every let-go until the file system was down
-/// to its floor.
-#[tokio::test]
-async fn a_pass_counts_the_entries_let_go_of_against_the_budget() {
-    let dir = TestDir::under(std::env::temp_dir(), "tsclosed-budget");
-    let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
-    let objects: Vec<(String, Bytes, u8)> = (0..3_u8)
-        .map(|n| (format!("cas/kept{n}"), object(3 * MIB, 11 + n), 11 + n))
-        .collect();
-    let held: Vec<_> = (objects.iter())
-        .map(|(key, bytes, g)| (key.as_str(), bytes, generation(*g)))
-        .collect();
-    let stack = stack::start(parts(&root, 8 * MIB, &legacy, &holding(&held))).unwrap();
-    let front = Front::over("tsclosed-budget-front", &stack);
-    let mut data = Vec::new();
-    for ((key, bytes, g), seconds) in objects.iter().zip([10, 20, 30]) {
-        let read = (key.as_str(), bytes, *g);
-        data.push(read_and_let_go((&front, &stack, &|| {}), read, seconds).await);
-    }
-    assert!(stack.store().packs().is_empty());
-    assert!(stack.pass().is_some());
-    for kind in [FileKind::Data, FileKind::Journal, FileKind::Snapshot] {
-        let path = beside(&data[0], kind);
-        assert!(!path.exists(), "{path:?} of the oldest entry");
-    }
-    assert!(
-        data[1].exists() && data[2].exists(),
-        "the budget holds them"
-    );
-    assert_eq!(stack.counted(), 6 * MIB);
-    assert_eq!(stack.counted(), data_bytes(&root.join("packs-v2")));
-    let (key, bytes, _) = &objects[1];
-    assert_eq!(front.get(key).await, (StatusCode::OK, bytes.to_vec()));
-    settled(&stack).await;
-    assert!(stack.pass().is_some());
-    assert!(
-        data[1].exists() && data[2].exists(),
-        "counted twice, removed for nothing"
-    );
-    assert_eq!(stack.counted(), 6 * MIB);
 }
 
 /// The parts of the read path of a cache node over `root` that shares `cache`'s budget of
@@ -174,18 +119,19 @@ async fn blob(rig: &Rig, len: usize) -> String {
 ///   filled (no fill is refused as `no space` while the cache holds less than its budget), and two
 ///   large objects are read through the new read path.
 ///
-/// Once the old instance is gone, the new one's next pass takes the evictor lock, and what its
-/// evictor counts in `packs-v2/` is what the data files on disk take, within the budget less what
-/// the local cache holds. A read path that judged its open entries alone left the entries it let
-/// go of uncounted: they filled the file system to its floor, the fills of the new instance were
-/// refused as `no space`, and a FUSE open of a file they would have given failed.
+/// Once the old instance is gone, the new one's next pass takes the evictor lock and counts the
+/// entries the old one left; once it lets go of its own, what its store counts closed is what
+/// the files of the entries in `packs-v2/` take, within the budget less what the local cache
+/// holds. A read path that counted its open entries alone left the entries it let go of
+/// uncounted: they filled the file system to its floor, and the fills of the new instance were
+/// refused as `no space`.
 ///
 /// The free space of the file system is what the files under the test's directory leave of its
 /// 40 MiB, read before each pass and each fill.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_live_hand_over_keeps_the_index_and_the_count_and_answers_every_read() {
     let budget = 24 * MIB;
-    let rig = Rig::with("tsclosed-hand", |cache| cache.budget = budget);
+    let rig = Rig::with("tshand-over", |cache| cache.budget = budget);
     let root = rig.config.path.clone();
     let looked = || {
         let total = 40 * MIB;
@@ -214,13 +160,11 @@ async fn a_live_hand_over_keeps_the_index_and_the_count_and_answers_every_read()
         old.fill_manifest(&sha).await.unwrap();
         small.push(sha);
     }
-    let old_front = Front::over("tsclosed-hand-old", &old_stack);
+    let old_front = Front::over("tshand-over-old", &old_stack);
     for ((key, bytes, g), seconds) in large[..20].iter().zip(1..) {
         let read = (key.as_str(), bytes, *g);
         read_and_let_go((&old_front, &old_stack, &looked), read, seconds).await;
     }
-    looked();
-    assert!(old_stack.pass().is_some());
 
     let new = open();
     assert_eq!(new.mode(), Mode::ReadOnly);
@@ -248,7 +192,7 @@ async fn a_live_hand_over_keeps_the_index_and_the_count_and_answers_every_read()
         looked();
         assert_eq!(new.fill_manifest(&sha).await, Ok(()), "a fill of {sha}");
     }
-    let new_front = Front::over("tsclosed-hand-new", &new_stack);
+    let new_front = Front::over("tshand-over-new", &new_stack);
     for (key, bytes, _) in &large[20..] {
         new_front.holds(&[(key.as_str(), bytes)]).await;
         assert_eq!(new_front.get(key).await, (StatusCode::OK, bytes.to_vec()));
@@ -263,8 +207,16 @@ async fn a_live_hand_over_keeps_the_index_and_the_count_and_answers_every_read()
     looked();
     assert!(new_stack.pass().is_some());
     assert!(new_stack.is_evictor());
-    let on_disk = data_bytes(&root.join("packs-v2"));
-    assert_eq!(new_stack.counted(), on_disk);
+    assert_eq!(
+        new_stack.store().let_go_unused().unwrap(),
+        2,
+        "its own reads"
+    );
+    looked();
+    assert!(new_stack.pass().is_some());
+    assert!(new_stack.store().entries().is_empty());
+    let on_disk = entry_bytes(&root.join("packs-v2"));
+    assert_eq!(new_stack.store().closed_bytes(), on_disk);
     let share = budget - new.held().0;
     assert!(on_disk <= share, "{on_disk} bytes past {share}");
 }

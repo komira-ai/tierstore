@@ -9,7 +9,8 @@
 //! - a pinned header changed without the digest recorded here, or without a new probe run
 //!   (the probe prints the FNV-1a checksum of the header it read, which must be the pinned
 //!   header's, and its version line must equal the header's and the library's);
-//! - an opcode, INIT flag, FOPEN or FATTR bit, or constant that differs from the header;
+//! - an opcode, INIT flag, FOPEN or FATTR bit, notification code, or constant that differs from
+//!   the header, or a notification body whose fields the header orders otherwise;
 //! - a comparison that cannot see a defect: the same check, run on probe output with one
 //!   offset, size, field, struct or version changed, names the difference.
 
@@ -501,6 +502,15 @@ fn every_flag_and_constant_is_the_headers() {
     for (value, name) in bits {
         assert_eq!(value, define(HEADER, name), "{name}");
     }
+    assert_eq!(
+        u32::try_from(abi::notify::INVAL_INODE).unwrap(),
+        enumerator(HEADER, "FUSE_NOTIFY_INVAL_INODE")
+    );
+    // `abi::inval_inode` writes `fuse_notify_inval_inode_out` as three 64-bit fields in this
+    // order, with no padding: the header's struct is those three.
+    assert!(HEADER.contains(
+        "struct fuse_notify_inval_inode_out {\n\tuint64_t\tino;\n\tint64_t\t\toff;\n\tint64_t\t\tlen;\n};"
+    ));
     // The out header the frozen `encode_out_header` writes is `fuse_out_header`, and the in
     // header `RequestHeader::parse` reads is `fuse_in_header`.
     assert_eq!(tsfuse::OUT_HEADER_LEN, OutHeader::SIZE);

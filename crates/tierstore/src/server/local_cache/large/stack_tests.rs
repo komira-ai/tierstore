@@ -16,9 +16,9 @@ use http_body_util::{BodyExt as _, Full};
 use hyper::{Request, StatusCode};
 use tierstore_entry::inproc::InProcStore;
 use tierstore_fetch_api::clock::ManualClock;
-use tierstore_fetch_api::entry::{EntrySpec, EntryStore as _};
+use tierstore_fetch_api::entry::{Entry as _, EntrySpec, EntryStore as _};
 use tierstore_fetch_api::fake::{FakeObject, FakeUpstream};
-use tierstore_fetch_api::ids::PackKey;
+use tierstore_fetch_api::ids::{CellRun, PackKey};
 use tierstore_fetch_api::upstream::Location;
 use tierstore_format::ids::Generation;
 use tierstore_journal::{BootId, FileKind};
@@ -532,6 +532,81 @@ async fn entries_left_by_an_earlier_process_are_removed_oldest_first_past_the_bu
         );
     }
     assert!(paths[2].exists(), "the newest entry fits the budget");
+}
+
+/// Opens the pack `key` of `cells` cells in the store of `stack` and publishes every cell, as a
+/// fill does: the path of its data file. Nothing holds the entry or uses it once this returns.
+fn written(stack: &Stack, key: &str, cells: u32) -> PathBuf {
+    let spec = EntrySpec {
+        pack: pack_id(key, generation(1)),
+        size: u64::from(cells) * MIB,
+    };
+    stack.store().open(&spec).unwrap();
+    let entry = stack.store().entry(&spec.pack).unwrap();
+    for cell in entry.claim(CellRun {
+        first: 0,
+        count: cells,
+    }) {
+        entry.publish(cell, &vec![7; MIB as usize]).unwrap();
+    }
+    entry.path(FileKind::Data)
+}
+
+/// Asserts that the entries let go of, whose files stay on the volume, count against the budget:
+/// once they take more than it, a pass removes the oldest of them (the first let go) until the
+/// rest fit, and removes no open entry for them; `/metricz` shows the bytes of those left in
+/// `tierstore_closed_bytes`. Catches entries let go that no pass counts or removes, which fill the
+/// volume of a node that serves more packs than it keeps open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn entries_let_go_count_against_the_budget_and_the_oldest_are_removed() {
+    let dir = TestDir::under(std::env::temp_dir(), "tsstack-closed");
+    let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
+    let stack = stack::start(parts(&root, 8 * MIB, &legacy, &holding(&[]))).unwrap();
+    let front = Front::over("tsstack-closed-front", &stack);
+    let mut data = Vec::new();
+    for key in ["cas/a", "cas/b", "cas/c"] {
+        data.push(written(&stack, key, 3));
+        assert_eq!(stack.store().let_go_unused().unwrap(), 1, "{key} let go");
+    }
+    assert!(stack.store().entries().is_empty());
+    let report = stack.pass().unwrap();
+    assert!(!data[0].exists(), "the oldest entry let go is removed");
+    assert!(data[1].exists() && data[2].exists(), "the newest two fit");
+    let closed = stack.store().closed_bytes();
+    assert!((6 * MIB..=8 * MIB).contains(&closed), "{closed}");
+    assert_eq!((report.used_before, report.entries_removed), (0, 0));
+    let page = front.rig.cache.metrics();
+    let shown = format!("\ntierstore_closed_bytes {closed}\n");
+    assert!(page.contains(&shown), "{shown} in {page}");
+}
+
+/// Asserts that a pass on a file system short of its free floor takes the room from an entry let
+/// go before it touches an open one: the closed entry is removed, and the open entry keeps every
+/// cell. Catches a pass that, not counting the closed entry, takes what the floor lacks from the
+/// open entries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn at_the_floor_a_pass_removes_a_closed_entry_before_an_open_one() {
+    let dir = TestDir::under(std::env::temp_dir(), "tsstack-closed-floor");
+    let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
+    // A floor of 10 MiB with 7 free: the pass lacks 3 MiB.
+    let mut stack_parts = parts(&root, 64 * MIB, &legacy, &holding(&[]));
+    stack_parts.disk = disk(100 * MIB, 7 * MIB);
+    let stack = stack::start(stack_parts).unwrap();
+    let closed = written(&stack, "cas/closed", 3);
+    assert_eq!(stack.store().let_go_unused().unwrap(), 1);
+    let open = written(&stack, "cas/open", 3);
+    let report = stack.pass().unwrap();
+    assert!(!closed.exists(), "the closed entry gives the room");
+    assert!(open.exists(), "the open entry is kept");
+    assert_eq!(
+        (
+            report.used_before,
+            report.entries_removed,
+            report.cells_punched
+        ),
+        (3 * MIB, 0, 0)
+    );
+    assert_eq!(stack.store().closed_bytes(), 0);
 }
 
 /// Asserts that `/metricz` shows, after the cache's own counters, the families of the read path

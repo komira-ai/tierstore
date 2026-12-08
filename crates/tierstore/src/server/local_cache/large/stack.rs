@@ -18,18 +18,13 @@
 //! - the evictor (section 7) behind the directory lock `packs-v2/.lock`: one process is the
 //!   evictor; a process that finds the lock held (the other side of a hand-over) runs without
 //!   evicting and tries the lock again at each pass ([`EVICT_EVERY`]). A pass commits the cells
-//!   published so far, then removes whole unheld entries by age, then punches cells of held ones,
-//!   down to its target: the budget (less what the local cache holds, when the two share
-//!   `local_cache.budget`: see the overlap below), or
+//!   published so far, then removes closed entries oldest first (below), then whole unheld open
+//!   entries by age, then punches cells of held ones, down to its target: the budget (less what
+//!   the local cache holds, when the two share `local_cache.budget`: see the overlap below), or
 //!   less when the file system of `cache.root` has less free space than `local_cache.free_floor`
-//!   percent of its size, by as much as is missing (`Evicting::target_with`). What it brings down
-//!   to the target is everything this cache holds in `packs-v2/`: the open entries of the store,
-//!   and the entries on disk that no process has open (those the let-go below closed, and those an
-//!   earlier process left), which no entry of the store counts and the evictor counts at every
-//!   pass (`closed.rs`). While the file system has less free space than its floor, the pass first
-//!   removes, oldest first, the entries no process has open until what is missing is freed; then
-//!   the oldest of them past the room the open entries leave are removed. A writer beside the
-//!   cache on the same file system (the put directory) asks for room through the local cache
+//!   percent of its size, by as much as is missing (`Evicting::target_of`); while it has less, the
+//!   closed entries removed free at least what is missing. A writer beside
+//!   the cache on the same file system (the put directory) asks for room through the local cache
 //!   ([`LocalCache::make_room`](crate::server::local_cache::LocalCache::make_room)), which calls
 //!   [`Stack::room`]: the same pass, with the free space the writer needs in place of the floor
 //!   when that is more. It has no grace window:
@@ -37,7 +32,16 @@
 //!   as a read and are not rebound after a restart, so a pass from the first one keeps a restarted
 //!   process under its budget. When the lock is taken, the entries left on disk by an earlier
 //!   process that no process has open (their data file is not locked) are counted against the
-//!   target, and the oldest of them are removed until the target holds them;
+//!   target ([`InProcStore::count_left`]), and the oldest of them are removed until the target
+//!   holds them;
+//! - **closed entries.** An entry the pass lets go of (past [`KEEP_OPEN`], or every unused one
+//!   after the hand-over) keeps its files on the volume. The store counts it closed, by the blocks
+//!   of its files ([`InProcStore::closed_bytes`]), until its pack is opened again; the evictor
+//!   counts those bytes with the cells of the open entries, and a pass over its target removes
+//!   closed entries first, oldest first ([`InProcStore::remove_closed`]), so `packs-v2/` stays
+//!   within its budget however many packs the node serves, and a pass short of the free floor
+//!   takes the room from entries nothing uses before it touches a cell a read may want.
+//!   `tierstore_closed_bytes` shows what they take after each pass;
 //! - the budget of section 4.3 over one device (the store,
 //!   [`STORE`](super::upstream::STORE)) that takes
 //!   [`QUEUE_DEPTH`] parts at once, the hash pool (one thread: an S3 object has no cell
@@ -97,7 +101,6 @@ use tierstore_journal::{BootId, CommitPolicy, Committer};
 use tierstore_metrics::labels::GetKind as GetLabel;
 use tierstore_metrics::{Cache, CopyGeneration, Fetch, FetchEngineConfig, Metrics};
 
-use super::closed::{self, Closed};
 use super::committed::{Committed, Wake};
 use super::upstream::S3Upstream;
 use super::{LargeObjects, LargeParts, TagOf};
@@ -493,6 +496,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
     let evicting = Arc::new(Evicting {
         root: parts.root,
         store: entries,
+        packs: store.clone(),
         clock: parts.clock.clone(),
         budget,
         beside: parts.beside,
@@ -501,7 +505,6 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         committer: committer.clone(),
         cache,
         evictor: Mutex::new(None),
-        closed: Mutex::new(Closed::default()),
         served: served.clone(),
     });
     let room: Room = {
@@ -633,14 +636,6 @@ impl Stack {
         self.evicting.pass()
     }
 
-    /// The bytes this process's evictor counts in `packs-v2/`: the open entries of its store and
-    /// the entries on disk that no process has open.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn counted(&self) -> u64 {
-        self.evicting.counted()
-    }
-
     /// The entry store, unwrapped.
     #[cfg(test)]
     pub(crate) fn store(&self) -> &Arc<InProcStore> {
@@ -664,6 +659,8 @@ impl Drop for Stack {
 struct Evicting {
     root: PathBuf,
     store: Arc<dyn EntryStore>,
+    /// The same store unwrapped: its closed entries, which `store` does not list.
+    packs: Arc<InProcStore>,
     clock: Arc<dyn Clock>,
     budget: u64,
     /// What the local cache holds, when `budget` is its own too.
@@ -674,16 +671,14 @@ struct Evicting {
     committer: Arc<Committer>,
     cache: Arc<Cache>,
     evictor: Mutex<Option<Evictor>>,
-    /// The entries on disk that no process has open, as the evictor counts them against its
-    /// target (`closed.rs`); locked after `evictor`.
-    closed: Mutex<Closed>,
     /// The trees served over the store: once they are handed over, each pass lets go of the
     /// entries nothing uses any more (`served/hand.rs`).
     served: Arc<ServedTrees>,
 }
 
 impl Evicting {
-    /// The bytes the entries of this process's store take (their cells, each a whole cell).
+    /// The bytes the entries of this process's store take: the cells of the open ones, each a
+    /// whole cell, and the files of the closed ones.
     fn used(&self) -> u64 {
         let cells: u64 = self
             .store
@@ -691,30 +686,24 @@ impl Evicting {
             .iter()
             .map(|info| info.counts.used())
             .sum();
-        cells.saturating_mul(tierstore_evict::CELL_BYTES)
+        cells
+            .saturating_mul(tierstore_evict::CELL_BYTES)
+            .saturating_add(self.packs.closed_bytes())
     }
 
-    /// What a pass brings what this cache holds in `packs-v2/` down to, the open entries of its
-    /// store and the closed entries counted with them: [`target_with`](Self::target_with) what the
-    /// file system of the root lacks of `free_floor` percent of its size free.
+    /// What a pass brings the store down to, for the floor alone: [`target_of`](Self::target_of)
+    /// what the store takes now.
     #[cfg(test)]
     fn target(&self) -> u64 {
-        let closed = locked(&self.closed).bytes();
-        self.target_with(self.lacking(0), closed)
+        self.target_of(self.used(), self.lacking(0))
     }
 
-    /// The bytes this cache holds in `packs-v2/` as the evictor counts them: the open entries of
-    /// its store, and the entries on disk that no process has open.
-    #[cfg(test)]
-    fn counted(&self) -> u64 {
-        self.used().saturating_add(locked(&self.closed).bytes())
-    }
-
-    /// The target of a pass when the file system lacks `lacking` bytes and the closed entries take
-    /// `closed`: the budget (less what the local cache holds, when the two share it), less what
-    /// is lacking, and never more than this cache holds less that. A file system whose space
-    /// cannot be read lacks nothing: it is judged by the budget alone.
-    fn target_with(&self, lacking: u64, closed: u64) -> u64 {
+    /// What a pass brings a store that takes `used` bytes down to, on a file system that lacks
+    /// `lacking` bytes of the free space kept ([`lacking`](Self::lacking)): the budget (less what
+    /// the local cache holds, when the two share it), less what is lacking, and never more than
+    /// the store takes less that. A file system whose space cannot be read lacks nothing, and is
+    /// judged by the budget alone.
+    fn target_of(&self, used: u64, lacking: u64) -> u64 {
         let budget = self
             .beside
             .as_ref()
@@ -722,8 +711,7 @@ impl Evicting {
         if lacking == 0 {
             return budget;
         }
-        let holds = self.used().saturating_add(closed);
-        budget.min(holds.saturating_sub(lacking))
+        budget.min(used.saturating_sub(lacking))
     }
 
     /// What the file system of the root lacks of `free_floor` percent of its size free, or of
@@ -736,8 +724,7 @@ impl Evicting {
     }
 
     /// Takes the evictor lock if this process does not hold it yet, removing what the entries
-    /// left by an earlier process take past the target when it does, and counting the rest as
-    /// closed: whether it holds it now.
+    /// left by an earlier process take past the target when it does: whether it holds it now.
     fn take_lock(&self) -> bool {
         let mut evictor = locked(&self.evictor);
         if evictor.is_some() {
@@ -746,14 +733,17 @@ impl Evicting {
         let Ok(lock) = EvictorLock::acquire(&self.root) else {
             return false;
         };
-        let left = self
-            .target_with(self.lacking(0), 0)
-            .saturating_sub(self.used());
-        let swept = closed::sweep(&self.root.join(PACKS_DIR), left);
-        locked(&self.closed).counted(&swept, &self.store.entries());
+        let left = self.packs.count_left();
+        let used = self.used();
+        let target = self.target_of(used, self.lacking(0));
+        let removed = self.packs.remove_closed(used.saturating_sub(target));
         tracing::info!(
-            "tierstore: new cache: the evictor, after removing {} entries an earlier process left",
-            swept.removed
+            "tierstore: new cache: the evictor, after removing {} entries no process had open \
+             ({} bytes), of {} an earlier process left ({} bytes)",
+            removed.entries,
+            removed.bytes,
+            left.entries,
+            left.bytes
         );
         *evictor = Some(Evictor::new(
             self.store.clone(),
@@ -774,81 +764,56 @@ impl Evicting {
     /// are handed over (an entry a fill or a read still used at the hand-over is let go by the
     /// first pass after), and before, the least recently used past [`KEEP_OPEN`], at most
     /// [`LET_GO_PER_PASS`] of them; then the eviction of [`evict_for`](Self::evict_for), for the
-    /// floor alone. Its commit comes first so that no round of the committer writes the journal of
-    /// an entry the pass removed, which would be left without its data. An entry let go of keeps
-    /// its files: it counts again once it is opened again, and until then the evictor counts it
-    /// as closed (`closed.rs`), with the bytes it held when the pass began.
+    /// floor alone, after which `tierstore_closed_bytes` is set. Its commit comes first so that no
+    /// round of the committer writes the journal of an entry the pass removed, which would be left
+    /// without its data. An entry let go of keeps its files, and is counted closed until it is
+    /// opened again or removed.
     ///
     /// Before the hand-over the pass keeps [`KEEP_OPEN`] entries rather than none: each let-go is
     /// a fold of the entry's journal (a snapshot written and synced), and the next use of the pack
     /// opens it again and replays its journal; a pack in use now and then would be closed and
     /// opened again every second.
     fn pass(&self) -> Option<EvictReport> {
-        {
-            // The open entries as they are now, so that each the let-go closes is counted as
-            // closed with the bytes it holds (`evict_for`); the count is held across the let-go,
-            // so that no eviction between the two takes its entries as removed.
-            let mut closed = locked(&self.closed);
-            closed.note(&self.store.entries());
-            if self.served.is_handed() {
-                self.served.let_go();
-            } else {
-                self.served.let_go_past(KEEP_OPEN, LET_GO_PER_PASS);
-            }
+        if self.served.is_handed() {
+            self.served.let_go();
+        } else {
+            self.served.let_go_past(KEEP_OPEN, LET_GO_PER_PASS);
         }
-        self.evict_for(0)
+        let report = self.evict_for(0);
+        let closed = self.packs.closed_bytes();
+        self.cache.closed_bytes.set((), closed as f64);
+        report
     }
 
     /// The eviction of a pass, with `free` the bytes the file system is to have free (0: the floor
-    /// alone): the lock if it is not held yet, then the cells published so far committed, then
-    /// the entries let go of since the last pass counted as closed. While the file system lacks
-    /// free space, the entries no process has open are removed oldest first until what it lacks
-    /// is freed ([`closed::sweep_out`]). Then the target is judged on the free space after that:
-    /// the closed entries past the room the store's open entries leave them are removed oldest
-    /// first ([`closed::sweep`]), and the store is evicted down to what is left of the target. One
-    /// at a time: the pass of the loop and the room a writer asks for each hold the evictor for
-    /// the whole of it.
+    /// alone): the lock if it is not held yet, then the cells published so far committed, then the
+    /// closed entries removed, oldest first, for what the store takes past the target (and at
+    /// least what the file system lacks of the free space kept), then the open entries evicted
+    /// down to what the closed ones left leave of the target. One at a time: the pass of the loop
+    /// and the room a writer asks for each hold the evictor for the whole of it.
     fn evict_for(&self, free: u64) -> Option<EvictReport> {
         if !self.take_lock() {
             return None;
         }
         say_round(Some(self.committer.commit_now()));
         let evictor = locked(&self.evictor);
-        let mut closed = locked(&self.closed);
-        closed.note(&self.store.entries());
-        let packs = self.root.join(PACKS_DIR);
-        let mut lacking = self.lacking(free);
-        if lacking > 0 {
-            let swept = closed::sweep_out(&packs, lacking);
-            closed.counted(&swept, &self.store.entries());
-            if swept.removed > 0 {
-                tracing::info!(
-                    "tierstore: new cache: removed {} entries no process had open, {lacking} \
-                     bytes short of the free space kept",
-                    swept.removed
-                );
-            }
-            lacking = lacking.saturating_sub(swept.freed);
+        let (used, lacking) = (self.used(), self.lacking(free));
+        let target = self.target_of(used, lacking);
+        let removed = self
+            .packs
+            .remove_closed(used.saturating_sub(target).max(lacking));
+        if lacking > 0 && removed.entries > 0 {
+            tracing::info!(
+                "tierstore: new cache: removed {} entries no process had open ({} bytes), \
+                 {lacking} bytes short of the free space kept",
+                removed.entries,
+                removed.bytes
+            );
         }
-        let target = self.target_with(lacking, closed.bytes());
-        let room = target.saturating_sub(self.used());
-        if closed.bytes() > room {
-            let swept = closed::sweep(&packs, room);
-            closed.counted(&swept, &self.store.entries());
-            if swept.removed > 0 {
-                tracing::info!(
-                    "tierstore: new cache: removed {} entries no process had open, past the \
-                     {target} bytes of the budget",
-                    swept.removed
-                );
-            }
-        }
-        let report = evictor
-            .as_ref()?
-            .evict(target.saturating_sub(closed.bytes()));
-        // The entries the eviction removed are gone, not closed.
-        closed.seen(&self.store.entries());
-        report.ok()
+        // The closed entries left could not be removed (another process has them open), and
+        // their files take the volume still: the open entries get what they leave of the target.
+        let open = target.saturating_sub(self.packs.closed_bytes());
+        evictor.as_ref()?.evict(open).ok()
     }
 }
 
