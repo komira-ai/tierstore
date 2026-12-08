@@ -8,8 +8,6 @@
 //! Catches: an open that trusts a journal's or a snapshot's `present` cell over a hole; a
 //! removal that unlinks the data file before the journal state that names its cells.
 
-use std::os::unix::fs::FileExt;
-
 use tierstore_fetch_api::cell::CellState;
 use tierstore_fetch_api::entry::{Entry, EntryError, EntryStore};
 use tierstore_journal::FileKind;
@@ -45,7 +43,7 @@ fn cells_over_a_data_file_made_again_at_its_size_come_back_recheck() {
     );
 }
 
-/// Asserts that a hole of one block inside one cell of a closed entry (its cells in the
+/// Asserts that a hole of 64 KiB (a whole number of blocks on any common volume) inside one cell of a closed entry (its cells in the
 /// snapshot) brings that cell back `recheck` while the cells around it come back `present` with
 /// their bytes. On Linux, whose scratch volumes punch inside a file.
 #[cfg(target_os = "linux")]
@@ -67,8 +65,8 @@ fn a_hole_inside_a_snapshotted_cell_brings_that_cell_alone_back_recheck() {
     rustix::fs::fallocate(
         &file,
         rustix::fs::FallocateFlags::PUNCH_HOLE | rustix::fs::FallocateFlags::KEEP_SIZE,
-        MIB + 8192,
-        4096,
+        MIB + 65536,
+        65536,
     )
     .unwrap();
     drop(file);
@@ -82,41 +80,41 @@ fn a_hole_inside_a_snapshotted_cell_brings_that_cell_alone_back_recheck() {
     assert_eq!(again.read_cell(2).unwrap(), cell_bytes(&again, 2, 3));
 }
 
-/// Asserts that a removal that fails at its first unlink leaves the data file with the journal
-/// state that names its cells (the data file is unlinked last), so the next store finds the
-/// cell `present` with its bytes, not a journal beside a missing data file.
+/// Asserts that a removal whose unlink of the journal fails (a directory stands there) has
+/// unlinked the snapshot before it and kept the data file, which is unlinked last: never journal
+/// state beside a missing data file; and that the retry unlinks every file.
 #[test]
-fn a_removal_that_fails_leaves_the_data_file_beside_its_journal_state() {
+fn a_removal_that_fails_at_the_journal_keeps_the_data_file_and_a_retry_unlinks_all() {
     let dir = scratch("inproc-holes-remove-fails");
-    {
-        let s = store(&dir, Some(BOOT));
-        let e = open(&s, "p", MIB);
-        publish(&e, 0, 7);
-        e.commit_batch().unwrap();
-        // A non-empty directory where the snapshot's temporary file would be cannot be unlinked.
-        let blocker = e.path(FileKind::SnapshotTemp);
-        std::fs::create_dir(&blocker).unwrap();
-        std::fs::write(blocker.join("x"), b"x").unwrap();
-        assert!(matches!(
-            s.remove(&pack("p")),
-            Err(EntryError::Io {
-                op: "unlink entry file",
-                ..
-            })
-        ));
-        for kind in [FileKind::Data, FileKind::Journal, FileKind::Snapshot] {
-            let path = e.path(kind);
-            assert!(path.exists(), "{} is kept", path.display());
-        }
-        std::fs::remove_dir_all(&blocker).unwrap();
-    }
     let s = store(&dir, Some(BOOT));
-    let again = open(&s, "p", MIB);
-    assert_eq!(state(&again, 0), CellState::Present);
-    let mut first = [0u8; 4];
-    std::fs::File::open(again.path(FileKind::Data))
-        .unwrap()
-        .read_exact_at(&mut first, 0)
-        .unwrap();
-    assert_eq!(first, [7; 4]);
+    let e = open(&s, "p", MIB);
+    publish(&e, 0, 7);
+    e.commit_batch().unwrap();
+    e.close().unwrap();
+    let journal = e.path(FileKind::Journal);
+    std::fs::remove_file(&journal).unwrap();
+    std::fs::create_dir(&journal).unwrap();
+    std::fs::write(journal.join("x"), b"x").unwrap();
+    assert!(matches!(
+        s.remove(&pack("p")),
+        Err(EntryError::Io {
+            op: "unlink entry file",
+            ..
+        })
+    ));
+    assert_eq!(
+        (
+            e.path(FileKind::Data).exists(),
+            journal.is_dir(),
+            e.path(FileKind::Snapshot).exists()
+        ),
+        (true, true, false),
+        "data file, journal, snapshot"
+    );
+    std::fs::remove_dir_all(&journal).unwrap();
+    assert!(s.remove(&pack("p")).unwrap());
+    for kind in FileKind::ALL {
+        let path = e.path(kind);
+        assert!(!path.exists(), "{} is unlinked", path.display());
+    }
 }

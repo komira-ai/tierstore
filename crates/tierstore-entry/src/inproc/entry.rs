@@ -141,8 +141,8 @@ impl InProcEntry {
     /// replays the snapshot and journal ([`EntryJournal::open`]). Cells committed in this boot
     /// come back `present` (and durable), cells of another boot `recheck`, every other `absent`;
     /// a cell committed in this boot over a hole of the data file comes back `recheck` too. A
-    /// data file the open made, or one of another size, has its journal and snapshot removed
-    /// first: they name the cells of the file before it.
+    /// data file of another size (one the open made is empty) has its journal and snapshot
+    /// removed first: they name the cells of the file before it.
     ///
     /// Nothing is changed on disk unless the lock is won: a data file another process (or another
     /// store in this one: `flock` is per open file) has locked is [`EntryError::Io`] with the op
@@ -173,12 +173,12 @@ impl InProcEntry {
             .metadata()
             .map_err(io_err(pack, "stat data file"))?
             .len();
-        if created || len != spec.size {
-            // A data file this open made, or one not of the entry's size, is new (another
-            // process's sweep removed the one before between its unlinks, or it was never sized)
-            // or was cut short: the journal and snapshot beside it name cells of another file,
-            // which would be read from its hole. Made durable before the file is sized: a sized
-            // file is never left beside them.
+        if len != spec.size {
+            // A data file not of the entry's size is new (this open made it: a removal cut short,
+            // or a sweep of an older release, which unlinked the data file first, left the journal
+            // state of the one before; or it was never sized) or was cut short: the journal and
+            // snapshot beside it name cells of another file, which would be read from its hole.
+            // Made durable before the file is sized: a sized file is never left beside them.
             remove_journal_state(&files)
                 .and_then(|()| files.sync_dir())
                 .map_err(io_err(
