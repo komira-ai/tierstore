@@ -86,6 +86,75 @@ fn the_first_open_of_a_file_drops_what_the_kernel_kept_and_later_opens_keep_it()
     assert_eq!(told.take(), [(node(CC), -1)]);
 }
 
+/// A device on which the kernel, as soon as it takes the answer to an OPEN, has the opener open
+/// the file again through `fs`, as a process that reads a file whole, closes it and opens it again
+/// does before the thread that wrote the answer goes on. It keeps the flags of both answers.
+struct Reopening {
+    fs: NodeFs,
+    tokens: Tokens,
+    first: Mutex<Vec<u32>>,
+    again: Arc<Recorder>,
+}
+
+impl ReplyDevice for Reopening {
+    fn send(&self, parts: &[&[u8]]) -> std::io::Result<()> {
+        let reply = parse_reply(&parts.concat());
+        self.first.lock().unwrap().push(open_out(&reply).open_flags);
+        let bytes = request(op::OPEN, reply.unique + 1, node(TOOL), &open_in(0));
+        let replier = self.tokens.register(reply.unique + 1, self.again.clone());
+        if self.fs.handle(Request::parse(&bytes).unwrap(), replier) == Handled::Parked {
+            until(|| self.fs.parked() == 0);
+        }
+        Ok(())
+    }
+}
+
+/// Asserts that an open that keeps a file's pages may follow at once the answer to the open that
+/// had the kernel drop them: when the opener opens the file again as soon as the kernel took the
+/// first answer (here from inside its write, on the first open of the file, parked for its pin),
+/// the first is answered without `FOPEN_KEEP_CACHE` and the second with it, and the kernel is told
+/// to drop the file's attributes once.
+#[test]
+fn an_open_right_after_the_answer_that_dropped_the_pages_keeps_them() {
+    let wire = Wire::new("nodefs-pages-reopen");
+    let told = told(&wire);
+    let device = Arc::new(Reopening {
+        fs: NodeFs::new(Arc::clone(&wire.rig.core), FETCHERS).unwrap(),
+        tokens: Tokens::new(),
+        first: Mutex::new(Vec::new()),
+        again: Arc::new(Recorder::default()),
+    });
+    let bytes = request(op::OPEN, 1, node(TOOL), &open_in(0));
+    let replier = wire.tokens.register(1, device.clone());
+    if wire.fs.handle(Request::parse(&bytes).unwrap(), replier) == Handled::Parked {
+        until(|| wire.fs.parked() == 0);
+    }
+    let again = std::mem::take(&mut *device.again.0.lock().unwrap());
+    let flags: Vec<u32> = again
+        .iter()
+        .map(|reply| open_out(reply).open_flags)
+        .collect();
+    assert_eq!(*device.first.lock().unwrap(), [0]);
+    assert_eq!(flags, [fopen::KEEP_CACHE]);
+    assert_eq!(told.take(), [(node(TOOL), -1)]);
+}
+
+/// Asserts that an open whose answer the kernel did not take (the connection is gone) leaves the
+/// file not vouched for: the kernel dropped nothing, so the next open is answered without
+/// `FOPEN_KEEP_CACHE` and has the kernel drop the attributes again, and the one after it keeps
+/// the pages.
+#[test]
+fn an_open_whose_answer_is_not_taken_leaves_the_file_not_vouched_for() {
+    let wire = Wire::new("nodefs-pages-gone");
+    let told = told(&wire);
+    let lost = wire.deliver(Delivery::Gone, op::OPEN, node(TOOL), &open_in(0));
+    assert!(lost.is_empty(), "{lost:?}");
+    assert_eq!(told.take(), [(node(TOOL), -1)]);
+    assert_eq!(open_flags(&wire, TOOL), 0);
+    assert_eq!(told.take(), [(node(TOOL), -1)]);
+    assert_eq!(open_flags(&wire, TOOL), fopen::KEEP_CACHE);
+}
+
 /// Asserts that a READ whose cache file ends before the bytes it asks for (cut to 4 of its 10
 /// bytes after the open) is `EIO` with no bytes, never the 4 bytes the file has: that the kernel
 /// is told to drop the file's pages and attributes once, at the first such READ; that the next

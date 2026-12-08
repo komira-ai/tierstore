@@ -750,6 +750,23 @@ pub(in crate::server) fn logged(
     tracing::subscriber::set_default(line_log)
 }
 
+/// An open the frontend answered, or a read the core served (`Core::answered`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        dead_code,
+        reason = "the FUSE frontend alone answers opens, and its tests are Linux's"
+    )
+)]
+pub(in crate::server) enum Answered {
+    /// The open of the inode `ino` answered with the handle `fh`, keeping the pages the kernel
+    /// holds of the file (`FOPEN_KEEP_CACHE`) or not.
+    Open { ino: u64, fh: u64, keep: bool },
+    /// The read of `size` bytes at `offset` of the handle `fh`.
+    Read { fh: u64, offset: u64, size: u32 },
+}
+
 /// Looks at `condition` again and again, yielding between looks, until it holds: for an event that
 /// another thread brings, with no clock in it. The test fails if the event never comes.
 pub(in crate::server) fn until(mut condition: impl FnMut() -> bool) {

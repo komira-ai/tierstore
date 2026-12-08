@@ -71,6 +71,26 @@ fn a_file_is_kept_once_vouched_for_and_its_attributes_are_dropped_inline() {
     assert!(!pages.keeps(10));
 }
 
+/// Asserts that a file vouched for is no longer once the answer it was vouched for is not taken,
+/// that a doubt since is kept (a second doubt is not a first), and that a file with no mark keeps
+/// none.
+#[test]
+fn a_file_is_vouched_for_no_longer_when_its_answer_is_not_taken_and_a_doubt_stays() {
+    let (pages, told) = telling();
+    pages.vouch(6);
+    pages.unvouch(6);
+    assert!(!pages.keeps(6));
+    pages.vouch(6);
+    assert!(pages.doubt(6));
+    pages.unvouch(6);
+    assert!(!pages.doubt(6));
+    pages.unvouch(7);
+    assert!(!pages.keeps(7));
+    assert!(pages.doubt(7));
+    pages.settled();
+    assert_eq!(told.take(), [(6, 0), (7, 0)]);
+}
+
 /// Asserts that the first doubt of a file has the kernel drop its pages and attributes (from
 /// offset 0, to its end) and answers true, that a second doubt answers false and tells nothing,
 /// that a doubted file is not kept, and that once vouched for again the next doubt is a first
