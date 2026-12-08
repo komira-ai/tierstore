@@ -132,7 +132,7 @@ async fn a_request_that_waits_its_limit_fails_and_is_counted() {
     let pools = pools(1, 4);
     let _held = pools.take(0, only(0), Duration::ZERO).await.unwrap();
     let error = pools
-        .take(0, Duration::from_millis(1500))
+        .take(0, only(0), Duration::from_millis(1500))
         .await
         .unwrap_err();
     assert_eq!(
