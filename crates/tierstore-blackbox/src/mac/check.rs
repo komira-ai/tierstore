@@ -56,6 +56,24 @@ const LOOK_EVERY: Duration = Duration::from_secs(1);
 /// finding tierstore's own mount gone under it.
 const COVER_TRIES: u32 = 3;
 
+/// The other file system of step 7: the `trees` directory of the node's own NFS export, mounted
+/// over the mount point. A farm Mac job may mount an NFS export of the loopback address below its
+/// directory, and may not make a disk image (`hdiutil create` is `Operation not permitted` to
+/// it). tierstore takes only `127.0.0.1:/` for its own mount, so its watch sees another file
+/// system.
+pub(crate) const COVER_SOURCE: &str = "127.0.0.1:/trees";
+
+/// The options of the mount of [`COVER_SOURCE`], before its ports: read-only, and soft, so that no
+/// look at the mount point waits on the node.
+pub(crate) const COVER_OPTIONS: &str = "vers=3,tcp,ro,soft,intr,locallocks";
+
+/// The address of [`COVER_SOURCE`]'s host.
+const COVER_HOST: &str = "127.0.0.1";
+
+/// The file of the `fs` interface's runtime directory in which the node records the address its
+/// mount was made from, `127.0.0.1:<port>`: the port of its NFS server.
+pub(crate) const MOUNTED_FROM: &str = "nfs-mounted";
+
 /// The start of the body of `/readyz` while another file system is at the mount point.
 pub(crate) const NOT_OURS: &str = "not tierstore's mount: ";
 
@@ -82,7 +100,7 @@ pub(crate) fn check(
         tree: None,
         layout: None,
         front: None,
-        image: None,
+        cover: None,
         held: None,
         asked: 0,
     };
@@ -103,8 +121,8 @@ struct Run<'a, M: Mac, W: Write> {
     layout: Option<Layout>,
     /// The S3 front's address, from the start line.
     front: Option<String>,
-    /// The mount point of the disk image while it is attached.
-    image: Option<String>,
+    /// The mount point while the check's other file system ([`COVER_SOURCE`]) is mounted there.
+    cover: Option<String>,
     /// The mount point, and where it was set aside, while a file holds its place
     /// ([`lifecycle`]).
     held: Option<(PathBuf, String)>,
@@ -456,53 +474,26 @@ impl<M: Mac, W: Write> Run<'_, M, W> {
         let layout = self.layout()?.clone();
         let front = self.front()?;
         let point = layout.mountpoint.display().to_string();
-        let image = self
-            .root
-            .join(NODE_DIR)
-            .join("other.dmg")
-            .display()
-            .to_string();
-        self.must(
-            "/usr/bin/hdiutil",
-            &[
-                "create",
-                "-size",
-                "8m",
-                "-fs",
-                "HFS+",
-                "-volname",
-                "mac-check",
-                "-ov",
-                &image,
-            ],
-        )?;
+        let port = self.nfs_port(&layout)?;
+        let options = format!("{COVER_OPTIONS},port={port},mountport={port}");
         let mut tries = 0;
         let line = loop {
             tries += 1;
             if self.at(&layout.mountpoint)? == At::Ours {
                 self.must("/sbin/umount", &["-f", &point])?;
             }
-            self.must(
-                "/usr/bin/hdiutil",
-                &[
-                    "attach",
-                    "-nobrowse",
-                    "-noverify",
-                    "-mountpoint",
-                    &point,
-                    &image,
-                ],
-            )?;
-            self.image = Some(point.clone());
+            self.must("/sbin/mount_nfs", &["-o", &options, COVER_SOURCE, &point])?;
+            self.cover = Some(point.clone());
             match self.at(&layout.mountpoint)? {
                 At::Other(line) => break line,
                 _ if tries < COVER_TRIES => {
-                    // tierstore mounted again before the image was attached: start over.
-                    self.detach()?;
+                    // tierstore mounted again before the other file system was mounted: start
+                    // over.
+                    self.uncover()?;
                 }
                 at => {
                     return Err(format!(
-                        "the image never covered {point} alone in {COVER_TRIES} tries: {at}"
+                        "{COVER_SOURCE} never covered {point} alone in {COVER_TRIES} tries: {at}"
                     ));
                 }
             }
@@ -522,16 +513,31 @@ impl<M: Mac, W: Write> Run<'_, M, W> {
             }
             self.mac.pause(LOOK_EVERY);
         };
-        self.detach()?;
+        self.uncover()?;
         let back = self.back(&layout.mountpoint)?;
         Ok(format!("/readyz 503 {noticed}; then {back}"))
     }
 
-    /// The disk image detached from the mount point, when it is attached.
-    fn detach(&mut self) -> Result<(), String> {
-        if let Some(point) = self.image.clone() {
-            self.must("/usr/bin/hdiutil", &["detach", "-force", &point])?;
-            self.image = None;
+    /// The port of the node's NFS server, from the address its mount was made from, which the
+    /// node records in its runtime directory ([`MOUNTED_FROM`]).
+    fn nfs_port(&mut self, layout: &Layout) -> Result<u16, String> {
+        let file = layout.runtime.join(MOUNTED_FROM).display().to_string();
+        let said = self.must("/bin/cat", &[&file])?;
+        let said = said.trim();
+        said.strip_prefix(COVER_HOST)
+            .and_then(|rest| rest.strip_prefix(':'))
+            .and_then(|port| port.parse().ok())
+            .ok_or_else(|| {
+                format!("{file} holds {said:?}, not {COVER_HOST}:<port> of the node's NFS server")
+            })
+    }
+
+    /// The check's other file system unmounted from the mount point, when it is mounted: it is
+    /// the top one there, since tierstore's watch mounts only where nothing is.
+    fn uncover(&mut self) -> Result<(), String> {
+        if let Some(point) = self.cover.clone() {
+            self.must("/sbin/umount", &["-f", &point])?;
+            self.cover = None;
         }
         Ok(())
     }
@@ -579,8 +585,9 @@ impl<M: Mac, W: Write> Run<'_, M, W> {
         }
     }
 
-    /// After a step failed: the node's last lines of standard error, the image detached, and the
-    /// node stopped (`SIGTERM`, then `SIGKILL` past [`STOP_WITHIN`]), so the job ends clean.
+    /// After a step failed: the node's last lines of standard error, the other file system
+    /// unmounted, and the node stopped (`SIGTERM`, then `SIGKILL` past [`STOP_WITHIN`]), so the
+    /// job ends clean.
     fn after_failure(&mut self) {
         // The layout is set as the node's program is started: with none, nothing was started.
         let Some(layout) = self.layout.clone() else {
@@ -594,7 +601,7 @@ impl<M: Mac, W: Write> Run<'_, M, W> {
         for line in lines {
             let _ = writeln!(self.out, "LOG {line}");
         }
-        let _ = self.detach();
+        let _ = self.uncover();
         let _ = self.mac.stop_readers();
         let _ = self.unhold();
         // A node with no start line was not left running (the start ended it or found it ended).
