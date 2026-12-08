@@ -358,6 +358,11 @@ another generation, and the budget's ceiling, parts in flight and reason are cop
 the page is read; the evictor counts into its families as it runs. A family no part of this
 release counts into yet stays at 0.
 
+`tierstore_closed_bytes` is the bytes on the disk of the entries of `packs-v2/` that no process has
+open (let go of, or left by an earlier process): they count against the budget and the eviction
+removes them first. A value that stays high while `tierstore_cache_fs_free_bytes` is below the free
+floor means those entries cannot be removed; the evictor's line at the lock and its errors say why.
+
 Before those families, the path shows its pool of read buffers: the buffers a GET of the S3 front
 reads the cells of a large object into from disk, `local_cache.read_buffers` of them (128 by
 default, two to a GET). A GET takes its two when it reads its first cell and gives them back when

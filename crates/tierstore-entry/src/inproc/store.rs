@@ -8,6 +8,12 @@
 //! rename, a directory sync) after the lock is released, so no open waits for a fold but an open
 //! of that same pack, which waits until the entry is closed and its data file unlocked. The order
 //! is: the map of entries, then the map of holders, then an entry's own locks.
+//!
+//! **Closed entries.** An entry a let-go or a drop takes out of the map keeps its files on the
+//! volume, so the store counts it closed (`closed.rs`), by the blocks of its files, until its
+//! pack is opened again or the evictor removes it ([`InProcStore::remove_closed`], under the map,
+//! one entry at a time); the entries an earlier process left are counted the same way once
+//! ([`InProcStore::count_left`]). [`InProcStore::closed_bytes`] is what they take.
 
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::path::{Path, PathBuf};
@@ -20,6 +26,7 @@ use tierstore_fetch_api::ids::{HolderId, PackId};
 use tierstore_fetch_api::page::CounterRegion;
 use tierstore_journal::{BootId, DirFiles, EntryFiles, FileKind};
 
+use super::closed::{self, Closed};
 #[cfg(test)]
 use super::fold_hooks::{FoldHooks, Step};
 use super::{InProcEntry, lock};
@@ -58,7 +65,7 @@ pub struct ClosedEntries {
     pub bytes: u64,
 }
 
-/// The open entries of a store, and the packs a let-go is closing.
+/// The open entries of a store, the packs a let-go is closing, and the closed entries.
 #[derive(Debug, Default)]
 struct Entries {
     open: BTreeMap<PackId, Arc<InProcEntry>>,
@@ -67,6 +74,10 @@ struct Entries {
     /// this set, with [`InProcStore::closed`] notified, once it is. An open of such a pack waits
     /// until then, so it never meets the data file still locked or the journal mid-fold.
     closing: BTreeSet<PackId>,
+    /// The entries closed or left on the volume and not opened again ([`closed`]). A let-go
+    /// counts its entry here before the entry is dropped (and its pack leaves `closing`), so an
+    /// open that waited for the pack finds it counted, and forgets it.
+    closed: Closed,
 }
 
 /// The entries of one cache directory in process, each an [`InProcEntry`]: the store of macOS
@@ -165,10 +176,11 @@ impl InProcStore {
     /// Lets go of every entry nothing but the store holds: no holder holds it and no other
     /// reference to it lives (a fill, a read, a pending commit, a mount's open pack). Each is
     /// closed ([`InProcEntry::close`]) and forgotten, which unlocks its data file, so that another
-    /// process may open the pack; its files stay. The process an update takes over from calls it
-    /// once its successor has the node: a pack it no longer uses is the successor's to open. An
-    /// entry still in use is kept, and let go by a later call once it is not. How many were let
-    /// go.
+    /// process may open the pack; its files stay, and it is counted closed
+    /// ([`Self::closed_bytes`]) until its pack is opened again or it is removed. The process an
+    /// update takes over from calls it once its successor has the node: a pack it no longer uses
+    /// is the successor's to open. An entry still in use is kept, and let go by a later call once
+    /// it is not. How many were let go.
     ///
     /// Each entry is checked unused and taken out of the map under the map's lock, so no
     /// [`EntryStore::get`] or [`EntryStore::open`] takes a reference to it between the look and
@@ -226,6 +238,9 @@ impl InProcStore {
             #[cfg(test)]
             self.hooks.before_fold(&pack);
             let closed = taken.entry.close();
+            let stem = closed::stem_of(&taken.entry.path(FileKind::Data));
+            let bytes = closed::files_bytes(&stem);
+            lock(&self.entries).closed.close(stem, bytes);
             drop(taken);
             if first.is_ok() {
                 first = closed;
@@ -260,11 +275,11 @@ impl InProcStore {
     /// go), without closing them: no journal is folded, so the call does no file work but the
     /// closing of each entry's descriptors, which unlocks its data file. It is what a crash
     /// leaves: the next open of a pack replays its journal, whose committed cells come back, and
-    /// folds it then. The process an update takes over from calls it while its successor waits
-    /// for the node's writes to end; a fold per entry, of thousands, is minutes of `fdatasync`
-    /// there. What a fold would have recorded and the journal does not is lost: the entry's
-    /// last use since its last fold, and a failed recheck, which is checked again. How many
-    /// were dropped.
+    /// folds it then. Each entry dropped is counted closed, as a let-go's is. The process an
+    /// update takes over from calls it while its successor waits for the node's writes to end; a
+    /// fold per entry, of thousands, is minutes of `fdatasync` there. What a fold would have
+    /// recorded and the journal does not is lost: the entry's last use since its last fold, and
+    /// a failed recheck, which is checked again. How many were dropped.
     ///
     /// Under the map of entries, so no [`EntryStore::get`] or [`EntryStore::open`] takes a
     /// reference to an entry between the look and its removal; taken once no let-go (the
@@ -272,27 +287,94 @@ impl InProcStore {
     /// returns.
     pub fn drop_unused(&self) -> usize {
         let mut map = self.lock_no_closing();
-        let before = map.open.len();
-        map.open.retain(|_, e| !unused(e));
-        before - map.open.len()
+        let mut dropped = Vec::new();
+        map.open.retain(|_, e| {
+            let keep = !unused(e);
+            if !keep {
+                dropped.push(closed::stem_of(&e.path(FileKind::Data)));
+            }
+            keep
+        });
+        let count = dropped.len();
+        for stem in dropped {
+            let bytes = closed::files_bytes(&stem);
+            map.closed.close(stem, bytes);
+        }
+        count
     }
 
-    /// The bytes on the volume of the entries this store closed or counted and has not removed or
-    /// opened again.
+    /// The bytes on the volume of the closed entries: those a let-go or a drop of this store
+    /// closed, and those an earlier process left that [`Self::count_left`] counted, which are not
+    /// opened again nor removed. Their files take the volume as an open entry's do, and no open of
+    /// this store holds them: the evictor counts them against its target and removes them first
+    /// ([`Self::remove_closed`]).
     #[must_use]
     pub fn closed_bytes(&self) -> u64 {
-        0
+        lock(&self.entries).closed.bytes()
     }
 
-    /// Counts the entries an earlier process left in the directory.
+    /// Counts closed the entries an earlier process left in the store's directory: each entry
+    /// whose data file no open file holds the lock of, that this store neither has open nor counts
+    /// yet. They come first in the order of [`Self::remove_closed`], the least recently written
+    /// first. The evictor calls it once, when it takes the evictor lock. The directory is read,
+    /// and each data file locked and let go, without the map of entries; the entries found are
+    /// counted under it, so an entry opened meanwhile is not. What it counted.
     pub fn count_left(&self) -> ClosedEntries {
-        ClosedEntries::default()
+        let known = self.known();
+        let found = closed::unlocked_in(&self.dir, &known);
+        let mut map = lock(&self.entries);
+        let known = Self::known_in(&map);
+        let mut counted = ClosedEntries::default();
+        for (stem, written, bytes) in found
+            .into_iter()
+            .filter(|(stem, _, _)| !known.contains(stem))
+        {
+            map.closed.left(stem, written, bytes);
+            counted.entries += 1;
+            counted.bytes = counted.bytes.saturating_add(bytes);
+        }
+        counted
     }
 
-    /// Removes closed entries until `excess` bytes are freed.
+    /// The stems of the entries the store has open or counts closed.
+    fn known(&self) -> BTreeSet<PathBuf> {
+        Self::known_in(&lock(&self.entries))
+    }
+
+    /// The stems of the entries `map` has open or counts closed.
+    fn known_in(map: &Entries) -> BTreeSet<PathBuf> {
+        map.open
+            .values()
+            .map(|e| closed::stem_of(&e.path(FileKind::Data)))
+            .chain(map.closed.stems().cloned())
+            .collect()
+    }
+
+    /// Removes closed entries, the first of the order first (those an earlier process left, the
+    /// least recently written first, then those this store closed, in the order it closed them),
+    /// until their files took at least `excess` bytes or none is left: what it removed. Each is
+    /// removed under the map of entries, its data file locked (so an open of its pack, here or in
+    /// another process, comes before the removal or after it, and makes the entry anew), with its
+    /// journal and snapshot. An entry another process has open now (the instance an update hands
+    /// the node to, or the one it took it from) is kept, and stays counted: its files take the
+    /// volume still. So is one whose data file cannot be opened or whose files cannot all be
+    /// unlinked; one whose data file is gone already is removed.
     pub fn remove_closed(&self, excess: u64) -> ClosedEntries {
-        let _ = excess;
-        ClosedEntries::default()
+        let mut removed = ClosedEntries::default();
+        let mut cursor = None;
+        while removed.bytes < excess {
+            let mut map = lock(&self.entries);
+            let Some((place, bytes)) = map.closed.after(cursor.as_ref()) else {
+                break;
+            };
+            if closed::remove_files(&place.1) {
+                map.closed.forget(&place.1);
+                removed.entries += 1;
+                removed.bytes = removed.bytes.saturating_add(bytes);
+            }
+            cursor = Some(place);
+        }
+        removed
     }
 
     /// The store with eviction by punch turned off, as on a volume that cannot punch.
@@ -365,6 +447,7 @@ impl EntryStore for InProcStore {
         }
         let (dir, stem) = entry_dir(&self.dir, &spec.pack);
         let (entry, _) = InProcEntry::open(spec, &dir, &stem, self.boot, self.punch)?;
+        map.closed.forget(&dir.join(&stem));
         let entry = Arc::new(entry);
         map.open.insert(spec.pack.clone(), entry.clone());
         Ok(entry)
@@ -402,6 +485,10 @@ impl EntryStore for InProcStore {
 
     fn packs(&self) -> Vec<PackId> {
         lock(&self.entries).open.keys().cloned().collect()
+    }
+
+    fn closed_bytes(&self) -> u64 {
+        lock(&self.entries).closed.bytes()
     }
 
     fn entries(&self) -> Vec<EntryInfo> {

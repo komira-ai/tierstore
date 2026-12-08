@@ -43,7 +43,8 @@ pub enum ReserveError {
         estimate: u64,
         /// The bytes already reserved.
         held: u64,
-        /// The device's free bytes plus the cache's use.
+        /// The device's free bytes plus the cache's use: the cells of its open entries and the
+        /// files of its closed ones.
         available: u64,
     },
     /// The free space of the cache device could not be read.
@@ -154,7 +155,8 @@ impl Admission {
     /// (a scheduler's estimate of what the work will hold). Refused, in this order, when the
     /// estimate exceeds the budget ([`ReserveError::Oversize`]), when the bytes already reserved
     /// plus the estimate exceed `0.9 x budget` ([`ReserveError::Budget`]), or when the cache
-    /// device's free bytes plus the cache's use are less than that sum
+    /// device's free bytes plus the cache's use (with its closed entries,
+    /// [`EntryStore::closed_bytes`]) are less than that sum
     /// ([`ReserveError::Enospc`]). A refusal is counted by reason. Admission does not evict: the
     /// evictor makes the room as the cells of the work are fetched.
     pub fn reserve(&self, estimate: u64) -> Result<Reservation, ReserveError> {
@@ -185,7 +187,10 @@ impl Admission {
             .iter()
             .map(|i| i.counts.used() * CELL_BYTES)
             .sum();
-        let available = free.saturating_add(used);
+        // The store's closed entries take the device too, and the evictor removes them first.
+        let available = free
+            .saturating_add(used)
+            .saturating_add(inner.store.closed_bytes());
 
         let mut held = inner.held();
         let wanted = held.saturating_add(estimate);

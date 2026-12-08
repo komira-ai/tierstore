@@ -36,6 +36,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 mod cells;
+mod closed;
 mod entry;
 #[cfg(test)]
 pub(crate) mod fold_hooks;

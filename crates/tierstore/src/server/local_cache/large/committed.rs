@@ -113,6 +113,10 @@ impl<T: EntryStore + ?Sized> EntryStore for Committed<T> {
         self.inner.entries()
     }
 
+    fn closed_bytes(&self) -> u64 {
+        self.inner.closed_bytes()
+    }
+
     fn register_holder(
         &self,
         holder: HolderId,

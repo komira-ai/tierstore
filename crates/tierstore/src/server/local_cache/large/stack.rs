@@ -18,16 +18,25 @@
 //! - the evictor (section 7) behind the directory lock `packs-v2/.lock`: one process is the
 //!   evictor; a process that finds the lock held (the other side of a hand-over) runs without
 //!   evicting and tries the lock again at each pass ([`EVICT_EVERY`]). A pass commits the cells
-//!   published so far, then removes whole unheld entries by age, then punches cells of held ones,
-//!   down to its target: the budget (less what the local cache holds, when the two share
-//!   `local_cache.budget`: see the overlap below), or
+//!   published so far, then removes closed entries oldest first (below), then whole unheld open
+//!   entries by age, then punches cells of held ones, down to its target: the budget (less what
+//!   the local cache holds, when the two share `local_cache.budget`: see the overlap below), or
 //!   less when the file system of `cache.root` has less free space than `local_cache.free_floor`
 //!   percent of its size, by as much as is missing (`Evicting::target`). It has no grace window:
 //!   the only holder of this store is the S3 front of the same process, whose holds last as long
 //!   as a read and are not rebound after a restart, so a pass from the first one keeps a restarted
 //!   process under its budget. When the lock is taken, the entries left on disk by an earlier
 //!   process that no process has open (their data file is not locked) are counted against the
-//!   target, and the oldest of them are removed until the target holds them;
+//!   target ([`InProcStore::count_left`]), and the oldest of them are removed until the target
+//!   holds them;
+//! - **closed entries.** An entry the pass lets go of (past [`KEEP_OPEN`], or every unused one
+//!   after the hand-over) keeps its files on the volume. The store counts it closed, by the blocks
+//!   of its files ([`InProcStore::closed_bytes`]), until its pack is opened again; the evictor
+//!   counts those bytes with the cells of the open entries, and a pass over its target removes
+//!   closed entries first, oldest first ([`InProcStore::remove_closed`]), so `packs-v2/` stays
+//!   within its budget however many packs the node serves, and a pass short of the free floor
+//!   takes the room from entries nothing uses before it touches a cell a read may want.
+//!   `tierstore_closed_bytes` shows what they take after each pass;
 //! - the budget of section 4.3 over one device (the store,
 //!   [`STORE`](super::upstream::STORE)) that takes
 //!   [`QUEUE_DEPTH`] parts at once, the hash pool (one thread: an S3 object has no cell
@@ -68,7 +77,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
 use tierstore_budget::{BudgetConfig, ClientBudget, Topology};
 use tierstore_entry::PACKS_DIR;
@@ -83,7 +92,7 @@ use tierstore_fetch_api::entry::EntryStore;
 use tierstore_fetch_api::ids::HolderId;
 use tierstore_fetch_api::upstream::Upstream;
 use tierstore_hashpool::HashPool;
-use tierstore_journal::{BootId, CommitPolicy, Committer, FileKind};
+use tierstore_journal::{BootId, CommitPolicy, Committer};
 use tierstore_metrics::labels::GetKind as GetLabel;
 use tierstore_metrics::{Cache, CopyGeneration, Fetch, FetchEngineConfig, Metrics};
 
@@ -461,6 +470,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
     let evicting = Arc::new(Evicting {
         root: parts.root,
         store: entries,
+        packs: store.clone(),
         clock: parts.clock.clone(),
         budget,
         beside: parts.beside,
@@ -604,6 +614,8 @@ impl Drop for Stack {
 struct Evicting {
     root: PathBuf,
     store: Arc<dyn EntryStore>,
+    /// The same store unwrapped: its closed entries, which `store` does not list.
+    packs: Arc<InProcStore>,
     clock: Arc<dyn Clock>,
     budget: u64,
     /// What the local cache holds, when `budget` is its own too.
@@ -620,7 +632,8 @@ struct Evicting {
 }
 
 impl Evicting {
-    /// The bytes the entries of this process's store take (their cells, each a whole cell).
+    /// The bytes the entries of this process's store take: the cells of the open ones, each a
+    /// whole cell, and the files of the closed ones.
     fn used(&self) -> u64 {
         let cells: u64 = self
             .store
@@ -628,7 +641,9 @@ impl Evicting {
             .iter()
             .map(|info| info.counts.used())
             .sum();
-        cells.saturating_mul(tierstore_evict::CELL_BYTES)
+        cells
+            .saturating_mul(tierstore_evict::CELL_BYTES)
+            .saturating_add(self.packs.closed_bytes())
     }
 
     /// What a pass brings the store down to: the budget (less what the local cache holds, when
@@ -636,6 +651,11 @@ impl Evicting {
     /// its size free, and never more than the store takes less that. A file system whose space
     /// cannot be read is judged by the budget alone.
     fn target(&self) -> u64 {
+        self.target_of(self.used())
+    }
+
+    /// [`Self::target`] for a store that takes `used` bytes.
+    fn target_of(&self, used: u64) -> u64 {
         let budget = self
             .beside
             .as_ref()
@@ -647,7 +667,7 @@ impl Evicting {
         if lacking == 0 {
             return budget;
         }
-        budget.min(self.used().saturating_sub(lacking))
+        budget.min(used.saturating_sub(lacking))
     }
 
     /// Takes the evictor lock if this process does not hold it yet, removing what the entries
@@ -660,11 +680,18 @@ impl Evicting {
         let Ok(lock) = EvictorLock::acquire(&self.root) else {
             return false;
         };
-        let left = self.target().saturating_sub(self.used());
-        let removed = sweep(&self.root.join(PACKS_DIR), left);
+        let left = self.packs.count_left();
+        let used = self.used();
+        let removed = self
+            .packs
+            .remove_closed(used.saturating_sub(self.target_of(used)));
         tracing::info!(
-            "tierstore: new cache: the evictor, after removing {} entries an earlier process left",
-            removed
+            "tierstore: new cache: the evictor, after removing {} entries no process had open \
+             ({} bytes), of {} an earlier process left ({} bytes)",
+            removed.entries,
+            removed.bytes,
+            left.entries,
+            left.bytes
         );
         *evictor = Some(Evictor::new(
             self.store.clone(),
@@ -699,13 +726,26 @@ impl Evicting {
         } else {
             self.served.let_go_past(KEEP_OPEN, LET_GO_PER_PASS);
         }
+        let report = self.evict();
+        let closed = self.packs.closed_bytes();
+        self.cache.closed_bytes.set((), closed as f64);
+        report
+    }
+
+    /// The pass after its let-go: the lock if it is not held yet, the cells published so far
+    /// committed, the closed entries removed, oldest first, for what the store takes past the
+    /// target, then the open entries evicted down to what the closed ones leave of it.
+    fn evict(&self) -> Option<EvictReport> {
         if !self.take_lock() {
             return None;
         }
         say_round(Some(self.committer.commit_now()));
-        let target = self.target();
+        let used = self.used();
+        let target = self.target_of(used);
+        self.packs.remove_closed(used.saturating_sub(target));
+        let open = target.saturating_sub(self.packs.closed_bytes());
         let evictor = locked(&self.evictor);
-        evictor.as_ref()?.evict(target).ok()
+        evictor.as_ref()?.evict(open).ok()
     }
 }
 
@@ -730,77 +770,6 @@ fn holds_a_file(dir: &Path) -> bool {
         } else {
             true
         }
-    })
-}
-
-/// An entry on disk that no process had open when the sweep looked: its data file, when it was
-/// last written, and the bytes it takes.
-struct Orphan {
-    data: PathBuf,
-    modified: u64,
-    bytes: u64,
-}
-
-/// Removes the oldest of the entries under `packs` that no process has open (see [`Orphan`])
-/// until those left take at most `room` bytes of the disk: how many it removed.
-fn sweep(packs: &Path, room: u64) -> usize {
-    let mut orphans = Vec::new();
-    find_orphans(packs, &mut orphans);
-    orphans.sort_by_key(|orphan| orphan.modified);
-    let mut held: u64 = orphans.iter().map(|orphan| orphan.bytes).sum();
-    let mut removed = 0;
-    for orphan in orphans {
-        if held <= room {
-            break;
-        }
-        // Locked again for its removal: an entry that a process opened since the look is kept.
-        let Some(_lock) = unlocked(&orphan.data) else {
-            continue;
-        };
-        held = held.saturating_sub(orphan.bytes);
-        let stem = orphan.data.with_extension("");
-        for kind in FileKind::ALL {
-            let mut name = stem.clone().into_os_string();
-            name.push(kind.suffix());
-            let _ = std::fs::remove_file(name);
-        }
-        removed += 1;
-    }
-    removed
-}
-
-/// The data files (`.pack`) under `dir`, to two levels of directories, that no open file holds
-/// the lock of.
-fn find_orphans(dir: &Path, out: &mut Vec<Orphan>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            find_orphans(&path, out);
-        } else if path.extension().is_some_and(|ext| ext == "pack") {
-            out.extend(orphan(path));
-        }
-    }
-}
-
-/// The data file `data`, opened and locked, if no other open file holds its lock now.
-fn unlocked(data: &Path) -> Option<std::fs::File> {
-    let file = std::fs::File::open(data).ok()?;
-    file.try_lock().ok()?;
-    Some(file)
-}
-
-/// The entry of the data file `data`, if no process has it open now (the lock taken to look is
-/// let go at once).
-fn orphan(data: PathBuf) -> Option<Orphan> {
-    let meta = unlocked(&data)?.metadata().ok()?;
-    let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
-    Some(Orphan {
-        data,
-        modified: u64::try_from(modified.as_nanos()).unwrap_or(u64::MAX),
-        bytes: meta.blocks().saturating_mul(512),
     })
 }
 
