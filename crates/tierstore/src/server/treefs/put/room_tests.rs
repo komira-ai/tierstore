@@ -86,7 +86,7 @@ impl Disk for Volume {
 /// A node: a cache with a floor of 10 percent free, on a volume it shares with the stage of a put
 /// directory that refuses a create under `min_free_bytes`. The cache is filled with [`OBJECTS`]
 /// objects of [`OBJECT`] bytes, and the volume is then sized so that its free space is at the
-/// floor, where the loop's passes leave it: `min_free_bytes` is a little under it, as on the farm,
+/// floor, where the loop's passes leave it: `min_free_bytes` is a little under it, as on a node
 /// where it is 20 GiB under a floor of 21.
 struct Node {
     node: NodeRig,
