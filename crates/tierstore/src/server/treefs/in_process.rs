@@ -668,8 +668,10 @@ impl InProcess {
     /// The span from the node's tree store, if the cache is read-write now and holds it; never
     /// waited for. A read-only cache's index is its holder's as of the last time this process
     /// read it, so a span it names is not taken: the open asks [`InProcess::span`], which waits
-    /// for the write role. So the open of a file of a placed tree whose bytes the node holds is
-    /// answered by the reader that took it (`Core::open_now`).
+    /// for the write role. A span this process has not seen hash to the file's digest is not
+    /// taken either: the open asks, and the ask hashes it first. So the open of a file of a placed
+    /// tree whose checked bytes the node holds is answered by the reader that took it
+    /// (`Core::open_now`).
     pub(super) fn span_held(
         &self,
         (_, size): (&str, u64),

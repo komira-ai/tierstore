@@ -142,8 +142,9 @@
 //!
 //! # Scrub
 //!
-//! A background walk hashes each object again at a bounded rate and drops the ones whose bytes
-//! changed on the disk; see [`scrub`].
+//! A background walk hashes each object, and each span of the tree store's trees, again at a
+//! bounded rate and drops the ones whose bytes changed on the disk; see [`scrub`]. A span is also
+//! hashed once a process before its first read, unless the process filled it; see `spans`.
 
 pub(super) mod attaches;
 mod cache_config;
@@ -179,6 +180,8 @@ mod selfcheck;
 pub(in crate::server) mod served;
 mod settle;
 mod source;
+mod span_checks;
+mod spans;
 mod stall;
 mod starts;
 mod stream;
@@ -256,6 +259,8 @@ mod size_tests;
 #[cfg(test)]
 mod source_tests;
 #[cfg(test)]
+mod spans_tests;
+#[cfg(test)]
 mod stale_index_tests;
 #[cfg(test)]
 mod stall_tests;
@@ -310,6 +315,8 @@ pub use metrics::Counters;
 pub use pins::{PinAnswer, PinError};
 pub use scrub::{Every, SCRUB_MIN_ROUND, SCRUB_RATE, SCRUB_TICK, ScrubPass, Scrubber, Ticker};
 pub use selfcheck::{LocalTierFailure, check_local};
+pub use spans::SpanError;
+pub(in crate::server) use spans::{ScrubSpan, SpanCursor};
 
 use fill::Pending;
 pub(super) use hold::SocketRole;

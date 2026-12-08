@@ -76,6 +76,7 @@ mod life;
 mod location;
 mod mapped;
 mod read;
+mod spans;
 mod start;
 mod state;
 mod table;
@@ -104,6 +105,8 @@ mod mapped_image_tests;
 mod read_tests;
 #[cfg(test)]
 mod renew_tests;
+#[cfg(test)]
+mod spans_tests;
 #[cfg(test)]
 mod start_tests;
 #[cfg(test)]
@@ -173,6 +176,7 @@ impl TreeStore {
                 })
             }));
             store.load()?;
+            store.give_spans();
         }
         Ok(store)
     }
