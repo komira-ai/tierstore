@@ -19,7 +19,7 @@ use crate::page;
 use crate::report::Report;
 use crate::server::Tierstore;
 use crate::spec::{CONFIG_FILE, EXPECTED_FILE, Example, SPEC_FILE, expand, port_names};
-use crate::steps::Runner;
+use crate::steps::{Runner, program_dir, search_path};
 use crate::{ACCESS_KEY_ID, SECRET_ACCESS_KEY};
 
 /// What a run is given.
@@ -90,6 +90,12 @@ pub fn run(options: &Options) -> Result<Report, Error> {
     vars.insert("endpoint".to_owned(), format!("http://{addr}"));
     let tmp = options.tmp.clone().unwrap_or_else(|| work.join("tmp"));
     fs::create_dir_all(&tmp).map_err(io_at(&tmp))?;
+    // Where the search path holds no client of a bare name, `${client_dir}` stays unknown: the
+    // check of the client, which runs before any command, then says the client is missing.
+    let path = search_path();
+    if let Some(dir) = program_dir(&spec.client.program, path.as_deref(), &work) {
+        vars.insert("client_dir".to_owned(), dir.display().to_string());
+    }
     let runner = Runner::new(&work, &tmp, &example, &vars, &spec.env)?;
     runner.check_client(&spec.client)?;
     generate(&example, &work, &spec.generate)?;
