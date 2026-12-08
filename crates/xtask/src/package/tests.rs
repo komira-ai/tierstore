@@ -786,6 +786,111 @@ fn a_package_under_a_directory_holds_the_binary_and_the_notice_below_it() {
 }
 
 #[test]
+fn a_package_with_another_program_holds_it_after_the_binary_under_its_name() {
+    // Asserts the entries `tierstore-mac-check/tierstore`, then the `--also` program
+    // `tierstore-mac-check/helper` with the binary's mode, then the notice; and that the asset is
+    // named after the binary alone.
+    let dir = scratch("also");
+    let (binary, _) = inputs(&dir);
+    let helper = dir.join("helper");
+    std::fs::write(&helper, b"helper's bytes").expect("helper");
+    let notice = dir.join("THIRD-PARTY-LICENSES.txt");
+    std::fs::write(&notice, NOTICE).expect("notice");
+    let out = dir.join("dist");
+    let also = [helper];
+    package_programs(
+        Programs {
+            binary: &binary,
+            also: &also,
+        },
+        None,
+        Some(&notice),
+        Some("tierstore-mac-check"),
+        Platform::MacosArm64,
+        COMMIT,
+        &out,
+    )
+    .expect("package");
+    let tgz =
+        std::fs::read(out.join(format!("tierstore-{COMMIT}-macos-arm64.tar.gz"))).expect("tgz");
+    assert_eq!(
+        check_entries(
+            &tgz,
+            &[
+                ("tierstore-mac-check/tierstore", 0o755, BINARY),
+                ("tierstore-mac-check/helper", 0o755, &b"helper's bytes"[..]),
+                (
+                    "tierstore-mac-check/THIRD-PARTY-LICENSES.txt",
+                    0o644,
+                    NOTICE
+                )
+            ]
+        ),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn another_program_with_the_name_of_an_entry_or_unreadable_is_refused_before_anything_is_written() {
+    // Asserts the refusal, naming the program and the entry, of an `--also` named as the binary,
+    // as the licence notice, or as another `--also`, and of one that cannot be read; and that
+    // nothing is written for them.
+    let dir = scratch("also-refused");
+    let (binary, _) = inputs(&dir);
+    let other = dir.join("other");
+    std::fs::create_dir_all(&other).expect("other");
+    let same_name = other.join("tierstore");
+    let notice_name = other.join(LICENSES_NAME);
+    let helper = dir.join("helper");
+    for path in [&same_name, &notice_name, &helper] {
+        std::fs::write(path, b"x").expect("write");
+    }
+    let out = dir.join("dist");
+    let refused = |also: &[PathBuf]| {
+        package_programs(
+            Programs {
+                binary: &binary,
+                also,
+            },
+            None,
+            None,
+            None,
+            Platform::MacosArm64,
+            COMMIT,
+            &out,
+        )
+    };
+    for (also, name) in [
+        (vec![same_name.clone()], "tierstore"),
+        (vec![notice_name.clone()], LICENSES_NAME),
+        (vec![helper.clone(), helper.clone()], "helper"),
+    ] {
+        let last = also.last().expect("one").display().to_string();
+        assert_eq!(
+            refused(&also),
+            Err(Error::Failed(format!(
+                "--also {last}: the tarball has an entry named {name} already"
+            )))
+        );
+    }
+    let missing = dir.join("absent");
+    let e = refused(std::slice::from_ref(&missing)).expect_err("missing");
+    assert!(
+        e.to_string()
+            .starts_with(&format!("read {}: ", missing.display())),
+        "{e}"
+    );
+    let root = PathBuf::from("/");
+    assert_eq!(
+        refused(&[root]),
+        Err(Error::Failed(
+            "/ has no file name to package it as".to_owned()
+        ))
+    );
+    assert!(!out.exists(), "nothing is written for a refused program");
+}
+
+#[test]
 fn a_directory_that_is_not_one_name_is_refused_before_anything_is_written() {
     // Asserts the refusal, naming the flag and the value, of an empty prefix, `.`, `..` and a
     // prefix with a slash or a backslash, and that nothing is written for them.

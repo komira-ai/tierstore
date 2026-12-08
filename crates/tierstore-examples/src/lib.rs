@@ -25,11 +25,17 @@
 //! `${access_key_id}` and `${secret_access_key}` (the key the runner writes to
 //! `${work}/access.key`), and `${port:NAME}`, a free loopback port picked once for each `NAME`.
 //! `$$` is one `$`.
+//!
+//! The examples are also compiled into the library ([`bundled`]), and [`installed`] runs every one
+//! of them against the `tierstore` a release's package put below a root: the driver of the
+//! black-box test of a clean install (`tierstore-examples-check`, crates/tierstore-blackbox).
 
+pub mod bundled;
 pub mod checks;
 pub mod cli;
 pub mod error;
 pub mod generate;
+pub mod installed;
 pub mod metrics;
 pub mod page;
 pub mod report;

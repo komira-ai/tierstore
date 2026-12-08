@@ -38,6 +38,10 @@ pub struct Options {
     /// A tierstore configuration to run with in place of the example's `tierstore.toml` (the
     /// same placeholders): to see the checks fail over a tierstore set up another way.
     pub config: Option<PathBuf>,
+    /// Directories the commands search for a program before the runner's own `PATH`, in order:
+    /// where a package put the client and its tools when that `PATH` does not name the place
+    /// (`installed`, a check of the packages unpacked under a root). Empty: the runner's `PATH`.
+    pub path_before: Vec<PathBuf>,
 }
 
 /// Runs the example: checks its page, starts tierstore, checks the client, generates the inputs,
@@ -90,7 +94,8 @@ pub fn run(options: &Options) -> Result<Report, Error> {
     vars.insert("endpoint".to_owned(), format!("http://{addr}"));
     let tmp = options.tmp.clone().unwrap_or_else(|| work.join("tmp"));
     fs::create_dir_all(&tmp).map_err(io_at(&tmp))?;
-    let runner = Runner::new(&work, &tmp, &example, &vars, &spec.env)?;
+    let path = (&options.path_before[..], &spec.env);
+    let runner = Runner::new(&work, &tmp, &example, &vars, path)?;
     runner.check_client(&spec.client)?;
     generate(&example, &work, &spec.generate)?;
     let steps = run_steps(&runner, &spec, addr);

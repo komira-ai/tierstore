@@ -38,6 +38,7 @@ fn run_example(work: PathBuf, config: Option<PathBuf>) -> Option<Report> {
         work,
         tmp: Some(tmp.path().to_path_buf()),
         config,
+        path_before: Vec::new(),
     };
     match run(&options) {
         Ok(report) => Some(report),

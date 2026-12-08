@@ -15,7 +15,7 @@ use tierstore_testkit::dir::TestDir;
 use crate::{scratch, tierstore};
 
 /// The configuration of the stand-in examples.
-const CONFIG: &str = r#"[[interface]]
+pub(crate) const CONFIG: &str = r#"[[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:0"] }
 
@@ -131,7 +131,7 @@ const STOPPED: &str = "tierstore.stop exit status: 0\n";
 const ONE_CHECK: &str = "[[check]]\nname = \"c\"\nobjects = { prefix = \"\" }\n";
 
 /// The first line `tierstore --version` prints.
-fn version() -> String {
+pub(crate) fn version() -> String {
     let out = Command::new(tierstore()).arg("--version").output().unwrap();
     let text = String::from_utf8(out.stdout).unwrap();
     text.lines().next().unwrap().trim().to_owned()
@@ -147,7 +147,7 @@ fn path(p: &Path) -> &str {
 }
 
 /// A page that shows each of `files` as it is.
-fn page_of(files: &[(&str, &str)]) -> String {
+pub(crate) fn page_of(files: &[(&str, &str)]) -> String {
     let blocks: Vec<String> = files
         .iter()
         .map(|(name, text)| format!("```text file={name}\n{text}```\n"))
@@ -179,6 +179,7 @@ fn standin(dir: &TestDir, spec: &str, config: &str, expected: &str) -> Options {
         work: dir.path().join("work"),
         tmp: None,
         config: None,
+        path_before: Vec::new(),
     }
 }
 

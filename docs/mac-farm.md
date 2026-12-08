@@ -150,7 +150,11 @@ buck2-farm action, from a hosted Linux runner joined to the farm's network, with
 macOS files, in both of the two paths on this page). `release.yml`'s `check-mac` calls it once
 `publish` ran, so the files are on the release at the URLs the test is given; `deploy-mac` waits for
 `check-mac` and runs only when it succeeded. docs/ci-and-release.md, "The Mac check", says what is
-built, what the arguments are and what the verb refuses.
+built, what the arguments are and what the verb refuses. The same workflow, called by
+`check-examples` with `check: examples`, runs the examples on a clean install of the release on a
+farm Mac and in a bare Linux image (docs/ci-and-release.md, "The examples on a clean install"); the
+tarball of the check program also holds its driver, `tierstore-examples-check`, and that test reads
+the loopback properties and not the mount properties.
 
 It needs, beside the variables above (`TS_CLIENT_ID`, `TS_AUDIENCE`, `FARM_ADDRESS`, `FARM_INSTANCE`,
 `FARM_TLS`; `farm-connect` is given `FARM_LINUX_X86_64_PROPERTIES` as in `farm.yml`, and no Mac

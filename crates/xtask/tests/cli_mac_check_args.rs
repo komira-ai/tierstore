@@ -18,8 +18,12 @@ use tierstore_testkit::dir::TestDir;
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
 fn run(dist: &Path, loopback: &str) -> Output {
+    run_check(dist, "mac", loopback)
+}
+
+fn run_check(dist: &Path, check: &str, loopback: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_xtask"))
-        .args(["release", "mac-check-args", "--dist"])
+        .args(["release", "mac-check-args", "--check", check, "--dist"])
         .arg(dist)
         .args(["--repository", "example/tierstore", "--tag", "v0.4.0"])
         .args(["--commit", COMMIT])
@@ -38,6 +42,7 @@ fn dist(name: &str) -> TestDir {
     for file in [
         format!("tierstore-{COMMIT}-macos-arm64.tar.gz"),
         format!("tierstore-mac-check-{COMMIT}-macos-arm64.tar.gz"),
+        "tierstore_0.4.0_amd64.deb".to_owned(),
     ] {
         let bytes = format!("bytes of {file}");
         std::fs::write(dir.path().join(&file), &bytes).expect("file");
@@ -101,6 +106,33 @@ fn a_missing_flag_is_a_usage_error() {
     assert_eq!(out.status.code(), Some(2));
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("--repository"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn the_examples_check_names_its_two_targets_and_another_check_is_a_usage_error() {
+    // Asserts that `--check examples` exits 0 naming the two targets of the examples and ending
+    // with the loopback property set (no mount properties), and that a check the verb does not
+    // know is refused by clap with exit status 2, naming the value.
+    let dir = dist("cli-mac-check-args-examples");
+    let out = run_check(dir.path(), "examples", "loopback=true");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        said.starts_with(
+            "args=test //crates/tierstore-blackbox:examples_linux_x86_64 //crates/tierstore-blackbox:examples_macos_arm64 -c blackbox.tierstore_deb_url="
+        ),
+        "{said}"
+    );
+    assert!(
+        said.ends_with(" -c buildrules_re.macos_loopback_properties=loopback=true\n"),
+        "{said}"
+    );
+    let out = run_check(dir.path(), "linux", "loopback=true");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("'linux'"),
         "{out:?}"
     );
 }
