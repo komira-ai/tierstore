@@ -1,0 +1,11 @@
+{
+  "name": "lancedb-vector-example",
+  "private": true,
+  "description": "The client of the LanceDB example: LanceDB 0.41.0 for Node and the Arrow it reads tables with. The native part is the Linux x86_64 package alone.",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "@lancedb/lancedb": "0.41.0",
+    "@lancedb/lancedb-linux-x64-gnu": "0.41.0",
+    "apache-arrow": "21.2.0"
+  }
+}

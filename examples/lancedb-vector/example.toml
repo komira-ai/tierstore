@@ -1,0 +1,152 @@
+# The LanceDB example: LanceDB 0.41.0, from Node, keeps a table of vectors and its vector index
+# on tierstore's S3 front.
+#
+# - create: the nearest neighbours of each query by brute force (no store), then the table
+#   (version 1) and its index (version 2).
+# - commit: two writers open version 2. The first adds rows (version 3). The second sends its
+#   commit record of version 3, which the store refuses; then LanceDB reads version 3 and commits
+#   the second writer's rows as version 4.
+# - query1 and query2: a new LanceDB process each, with its caches off, asks for the ten nearest
+#   neighbours of 16 queries. Every read of both is answered from tierstore's disk cache, with no
+#   request to the cold tier but the listings of the table's versions.
+
+[client]
+program      = "lancedb-node"
+version_args = [
+  "-e",
+  "const path = require('node:path'); const main = require('node:module').createRequire(process.execPath).resolve('@lancedb/lancedb'); console.log('lancedb', require(path.join(path.dirname(main), '..', 'package.json')).version)",
+]
+version      = "lancedb 0.41.0"
+
+[env]
+AWS_ENDPOINT              = "${endpoint}"
+AWS_REGION                = "us-east-1"
+AWS_ALLOW_HTTP            = "true"
+AWS_ACCESS_KEY_ID         = "${access_key_id}"
+AWS_SECRET_ACCESS_KEY     = "${secret_access_key}"
+AWS_EC2_METADATA_DISABLED = "true"
+
+[[step]]
+name     = "create"
+commands = [
+  { argv = ["lancedb-node", "${example}/vectors.js", "generate", "s3://${bucket}/db"], stdout = "nearest.json" },
+  { argv = ["lancedb-node", "${example}/vectors.js", "create", "s3://${bucket}/db"], stdout = "create.json" },
+]
+
+[[step]]
+name     = "commit"
+commands = [
+  { argv = ["lancedb-node", "${example}/vectors.js", "commit", "s3://${bucket}/db"], stdout = "commit.json" },
+]
+
+[[step]]
+name     = "query1"
+commands = [
+  { argv = ["lancedb-node", "${example}/vectors.js", "query", "s3://${bucket}/db"], stdout = "query1.json" },
+]
+
+[[step]]
+name     = "query2"
+commands = [
+  { argv = ["lancedb-node", "${example}/vectors.js", "query", "s3://${bucket}/db"], stdout = "query2.json" },
+]
+
+[[check]]
+name = "create.version"
+json = { file = "create.json", pointer = "/version" }
+
+[[check]]
+name = "create.rows"
+json = { file = "create.json", pointer = "/rows" }
+
+[[check]]
+name = "create.tierstore.puts"
+metric = { series = "tierstore_cache_upstream_puts_total", step = "create" }
+
+[[check]]
+name = "commit.first"
+json = { file = "commit.json", pointer = "/first" }
+
+[[check]]
+name = "commit.stale_put"
+json = { file = "commit.json", pointer = "/stale_put" }
+
+[[check]]
+name = "commit.record_kept"
+json = { file = "commit.json", pointer = "/record_kept" }
+
+[[check]]
+name = "commit.second"
+json = { file = "commit.json", pointer = "/second" }
+
+[[check]]
+name = "commit.version"
+json = { file = "commit.json", pointer = "/version" }
+
+[[check]]
+name = "commit.rows"
+json = { file = "commit.json", pointer = "/rows" }
+
+[[check]]
+name = "commit.tierstore.refused"
+metric = { series = "tierstore_cache_upstream_put_failures_total{reason=\"exists\"}", step = "commit" }
+
+[[check]]
+name = "query1.answers"
+same = { a = "query1.json", b = "nearest.json" }
+
+[[check]]
+name = "query1.tierstore.hits"
+metric = { series = "tierstore_cache_hits_total", step = "query1" }
+
+[[check]]
+name = "query1.tierstore.misses"
+metric = { series = "tierstore_cache_misses_total", step = "query1" }
+
+[[check]]
+name = "query1.tierstore.upstream_gets"
+metric = { series = "tierstore_cache_upstream_reads_total{op=\"get\"}", step = "query1" }
+
+[[check]]
+name = "query1.tierstore.upstream_heads"
+metric = { series = "tierstore_cache_upstream_reads_total{op=\"head\"}", step = "query1" }
+
+[[check]]
+name = "query1.tierstore.upstream_bytes"
+metric = { series = "tierstore_cache_upstream_bytes_read_total", step = "query1" }
+
+[[check]]
+name = "query1.tierstore.upstream_lists"
+metric = { series = "tierstore_cache_upstream_reads_total{op=\"list\"}", step = "query1" }
+
+[[check]]
+name = "query2.answers"
+same = { a = "query2.json", b = "nearest.json" }
+
+[[check]]
+name = "query2.tierstore.hits"
+metric = { series = "tierstore_cache_hits_total", step = "query2" }
+
+[[check]]
+name = "query2.tierstore.misses"
+metric = { series = "tierstore_cache_misses_total", step = "query2" }
+
+[[check]]
+name = "query2.tierstore.upstream_gets"
+metric = { series = "tierstore_cache_upstream_reads_total{op=\"get\"}", step = "query2" }
+
+[[check]]
+name = "query2.tierstore.upstream_heads"
+metric = { series = "tierstore_cache_upstream_reads_total{op=\"head\"}", step = "query2" }
+
+[[check]]
+name = "query2.tierstore.upstream_bytes"
+metric = { series = "tierstore_cache_upstream_bytes_read_total", step = "query2" }
+
+[[check]]
+name = "query2.tierstore.upstream_lists"
+metric = { series = "tierstore_cache_upstream_reads_total{op=\"list\"}", step = "query2" }
+
+[[check]]
+name = "store.objects"
+objects = { prefix = "db/" }
