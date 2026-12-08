@@ -13,7 +13,7 @@ Tiers today are directories or S3-compatible stores (MinIO, RustFS, Ceph, AWS S3
 
 A hot tier on SSD in front of a cold tier on spinning disks, both directories:
 
-```toml
+```toml run
 [[interface]]
 type   = "s3"
 params = { addresses = ["192.0.2.10:9000"] }
@@ -40,7 +40,7 @@ hash   = "sha256"
 
 The same with S3 buckets for the tiers, and every other key left at its default spelled out:
 
-```toml
+```toml run group=storage-node
 [[interface]]
 type   = "s3"
 params = { addresses = ["192.0.2.10:9000"] }
@@ -83,7 +83,7 @@ hash   = "sha256"
 
 `presign_key_files` and `gc_key_files` hold scoped keys: one signs presigned PUT URLs, the other lists and deletes under one prefix for garbage collection (see [keys](keys.md)). Leave both out if you do not use them. Start it with the file and nothing else:
 
-```sh
+```sh group=storage-node ignore (starts the installed server, which runs until it is stopped)
 /usr/libexec/tierstore/tierstore --config /etc/tierstore/config.toml
 ```
 
@@ -91,7 +91,7 @@ hash   = "sha256"
 
 A read cache in front of one upstream, with no hot tier. The file has `[local_cache]` and `[cold_store]` and no `[hot_store]`; the cold store is the upstream, read with a read-only key:
 
-```toml
+```toml run
 [[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:9400"] }
@@ -136,7 +136,7 @@ How the cache behaves is in [operations](operations.md#a-cache-node). The file i
 
 One process that owns the data and keeps a disk cache in front of its own proxy: the file has `[hot_store]`, `[cold_store]` and `[local_cache]`. The S3 front and the OCI front read from the cache; the cache reads from, and writes to, the proxy, which is a storage node's (both tiers, the entries, the reconciler). The tiers are not tested at the start, as a storage node's are not either:
 
-```toml
+```toml run
 [[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:9300"] }
@@ -188,7 +188,7 @@ The keys of each table are those of the storage node and of the cache node. What
 
 An interface is a front over the same proxy: one entry for each place the process listens and what it serves there. The entry is `type` and `params`:
 
-```toml fragment
+```toml fragment ignore (a fragment of a file; only its keys are checked)
 [[interface]]
 type   = "s3"
 params = { port = 9300 }
@@ -262,7 +262,7 @@ Each of these is refused at load, and so by `--check-config`, naming the key:
 
 Names in `params.client_group` and `params.owner` are looked up through the system at load, and an owner given as `{ subids_of, id }` is read from the node's `/etc/subuid` and `/etc/subgid` then. On Linux the node's start serves the mount from the entry, in its own process: it takes the mount from a running instance of the node's `tierstore` (the one hand-over), or serves the descriptor the service manager kept, or mounts afresh, before it binds or takes the sockets of its fronts, and leaves the mount after they drain (see [the fs interface in operations](operations.md#the-fs-interface-the-mount-in-the-nodes-own-process)). On a Mac the node's start serves the entry's NFS front, in its own process too: it binds `params.nfs.listen` and the control socket (or serves on those the image before it handed over, after SIGUSR2), and mounts the export at `params.mountpoint` as `params.nfs.mount_user` unless the `mount` listing shows it mounted there already, before it binds the sockets of its fronts, and unmounts after they drain (see [the fs interface on a Mac](operations.md#the-fs-interface-on-a-mac)). On a system that is neither, this release reads and checks the entry and serves nothing from it, and a start whose file has one says so in one line on stderr. A file without an `fs` entry loads as before. A cache node's file with the entry, which every node of a group can share once the owner is given by number, or, on Linux, as the job user's subordinate ids (`owner = { subids_of = "builder", id = 1000 }` for a job that runs as id 1000 of its user namespace):
 
-```toml
+```toml run
 [[interface]]
 type   = "s3"
 params = { port = 9300 }
@@ -437,6 +437,7 @@ Only `[hot_store]` has these, since only a process with a hot tier has them:
 | `hot_store.want_recent_limit` | count, 100000 (1 to 100000000) | the most keys a proxy remembers it asked a copy-back of; when the memory is full of asks still within `want_retry`, a read asks for none |
 | `hot_store.copy_back_max_bytes` | size, `64MiB` (1B to 1TiB) | the largest object a whole read asks to have copied back into the hot tier, and the largest the leader copies back (a larger one is dropped, the lock of its key being held for the whole stream) |
 | `hot_store.create_head_min_bytes` | size, `64MiB` (0B to 1TiB) | over a hot tier of stubs (one set `conditional_delete = true` that keeps write tokens), a create-only put sends no request before its object and its marker: the hot store refuses the write of a key held in either tier. A put whose body is longer than this sends one hot HEAD first, so that a large body of a key that exists is not sent in full before the store refuses it at its end; a put whose length is not known (a chunked body, the completion of an upload) sends none. Over any other hot tier a create-only put reads both tiers and the marker first, and this key does nothing |
+| `hot_store.stable_etags` | boolean, `false` | whether the `ETag` a client is shown is the object's write token, in whichever tier holds it, and a put with `If-Match` is judged on it. Only over a hot tier of stubs (one set `conditional_delete = true` that keeps write tokens) and a cold tier that keeps write tokens (`memory`, `s3:<bucket>`), under the format `active-marks`: there every plain put writes its object with a token, the leader copies the token with the cold copy, and the stub an eviction leaves keeps the token of the object, so the token names one version of the object in both tiers. With it on, the answer to a put, a HEAD and a GET shows the token (32 hex digits, which has the form of an MD5 and is not one; the proxy no longer says its tags are MD5s, so a local cache in front of it checks no body against its `ETag`), and a put with `If-Match` is answered 404 for a key no tier holds, 412 for another token, 409 `ConditionalRequestConflict` when the key changed while the put waited for its lock (a plain put that lands meanwhile wins), and 200 with the new object's token otherwise. An object written without a token (the completion of a multipart upload) shows the tag of its tier, and a listing shows the tag of the tier for every object (an S3 listing carries no metadata). The completion of a multipart upload with `If-Match` stays 501. Off, or over any other pair of tiers, the `ETag` is the tag of the tier that holds the object, which changes when the object moves, and `If-Match` is 501 `NotImplemented`. Off by default, because it changes the `ETag` a client sees: a client that compares an `ETag` with the MD5 of the body it sent would see a mismatch. Not for `[cold_store]` |
 | `hot_store.copy_concurrency` | count, 128 (1 to 100000) | how many keys the leader copies to the cold tier at once, once the store runs on markers (`put-without-lock.md`, 5.9). Nothing reads it before the activation |
 | `hot_store.marks_page` | count, 1000 (1 to 100000) | how many markers one listing page of the marks bucket holds when the leader looks for markers to work |
 | `hot_store.orphan_after` | duration, `2m` (1ms to 8760h) | how long a marker that says a put is in flight, with no hot object behind it, must have stood unchanged on the leader's clock before the leader clears it; more than the `reassert_after` of the puts (30 s), or a put that streams its body for longer would lose its marker |
@@ -531,7 +532,7 @@ A cache node over a cold store of another kind (`dir`, `memory`) without the tab
 
 The table is a cache node's alone: a file with `[hot_store]` that has it is refused, naming `cache`. The cold store must be of kind `s3` (refused otherwise, naming `cache.root`): each part of an object is a ranged GET that carries `If-Match` with the entity tag the HEAD of the object found, so no part reads an object that replaced it, and the answer to every part must name the object its bytes are of in its `ETag` (an answer without one is a failed part, and one that names another object is refused by the engine), so a store that did not keep the `If-Match` still cannot mix the bytes of two objects. A large object is answered with the store's own entity tag, as a HEAD of the key shows it (an object of a multipart upload too), so a GET whose `If-Match` is the tag of a HEAD gets the object.
 
-What the start runs beside the cache, with the table or without it: a commit of the cells written, once a second and once more at the stop, so that a restart in the same boot serves them without reading them again (after a power cut or in another boot they are read again); and the eviction, which one process at a time runs, the one that holds `packs-v2/.lock`. A process that finds that lock held, the new one of a hand-over, serves without evicting and takes the lock once the other has exited. Each second from the moment the lock is taken (there is no grace window: the only reads that hold entries are the S3 front's own), the entries no read holds are removed oldest first, and then cells of held ones, until the budget (without the table, what the local cache leaves of `local_cache.budget`) holds what is left, or less while the file system of `packs-v2/` has less than `local_cache.free_floor` percent of its size free, by what it lacks. When the lock is taken, the entries an earlier process left on the disk are counted too, and the oldest of them that no process has open are removed until the budget holds them. To go back to the release before, stop the node and remove `packs-v2/` while no process holds `packs-v2/.lock`: the release before neither reads nor removes it. The families of the read path are on `/metricz` (see [metrics](metrics.md)).
+What the start runs beside the cache, with the table or without it: a commit of the cells written, once a second and once more at the stop, so that a restart in the same boot serves them without reading them again (after a power cut or in another boot they are read again); and the eviction, which one process at a time runs, the one that holds `packs-v2/.lock`. A process that finds that lock held, the new one of a hand-over, serves without evicting and takes the lock once the other has exited. Each second from the moment the lock is taken (there is no grace window: the only reads that hold entries are the S3 front's own), the entries no read holds are removed oldest first, and then cells of held ones, until the budget (without the table, what the local cache leaves of `local_cache.budget`) holds what is left, or less while the file system of `packs-v2/` has less than `local_cache.free_floor` percent of its size free, by what it lacks; while it lacks free space, the entries on the disk that no process has open (those this process closed past the bound of open entries, and those an earlier process left) are removed first, oldest first, until what it lacks is freed. When `packs-v2/` is on the file system of `local_cache.path`, a create of the put directory that finds less than `fs.put.min_free_bytes` free asks this eviction too, for that free space in place of the floor. When the lock is taken, the entries an earlier process left on the disk are counted too, and the oldest of them that no process has open are removed until the budget holds them. To go back to the release before, stop the node and remove `packs-v2/` while no process holds `packs-v2/.lock`: the release before neither reads nor removes it. The families of the read path are on `/metricz` (see [metrics](metrics.md)).
 
 ## `[trees]`
 
@@ -600,7 +601,7 @@ Who is served: every call that names a user (`AUTH_SYS`, as `mount_nfs` sends), 
 
 A restart and a hand-over keep the mount: a process that finds something mounted at `fs.mountpoint` (the `mount` listing names it) makes no mount, whatever `fs.nfs.mount` says, and its clients' hard mount waits for the socket, which must be the same address, so `fs.nfs.listen` needs a fixed port (the default is one). A mount that the runtime directory notes was made from another address reaches no one: the process unmounts it (by force if it is busy) and mounts afresh. A stop unmounts before the serving ends: `umount`, then `diskutil unmount force`, then the process's own `unmount(2)` with `MNT_FORCE`, each within `fs.nfs.unmount_wait`; if all three fail the process says why, serves on and tries again every 10 s. A restart of the process in the same boot reopens the table of tree numbers, so the handles clients hold name the same entries; a start after a reboot makes it afresh, and a handle of the earlier boot is `NFS3ERR_STALE`.
 
-```toml fragment
+```toml fragment ignore (a fragment of a file; only its keys are checked)
 [[interface]]
 type = "fs"
 [interface.params]
@@ -624,12 +625,12 @@ The put directory, `<mountpoint>/put/` (Linux), the `params.put` of the entry: a
 | `fs.put.max_object_bytes` | bytes (at least 1), no limit | the most bytes of one file; a write past it is `EFBIG` |
 | `fs.put.max_dir_bytes` | bytes (at least 1), no limit | the most staged bytes of one directory; a write past it is `EDQUOT` |
 | `fs.put.max_dir_files` | count (at least 1), no limit | the most names of one directory, staged or committed; a create past it is `EDQUOT` |
-| `fs.put.min_free_bytes` | bytes, no limit | a create is `ENOSPC` while the stage's volume has less free |
+| `fs.put.min_free_bytes` | bytes, no limit | a create is `ENOSPC` while the stage's volume has less free, after the cache on it was asked to evict until it has (see [operations](operations.md)): only when the cache has nothing left that it may evict. A write that finds the volume full asks the cache the same way for its bytes past this, and is `ENOSPC` only after |
 | `fs.put.commit_deadline_secs` | integer, `30` (1 to 3600) | how long a commit rename may take: it waits for the file's last handle to close (FUSE sends the release after the close returns) and asks the upload again with a back-off while the upstream does not take it; past the deadline it is `EBUSY` or `EIO`, and the file stays staged for the same rename |
 | `fs.put.stage_ttl_secs` | integer, `43200` (901 to 604800) | how long a staged file is kept from its create; set it above the longest wall time of a job plus 900 |
 | `fs.put.committed_ttl_secs` | integer, `600` (1 to 604800) | how long a committed name is shown (for the job's `stat`; it is never read) from its commit |
 
-```toml linux
+```toml linux run
 [[interface]]
 type   = "s3"
 params = { port = 9300 }
@@ -667,7 +668,7 @@ cache  = true
 
 The keys `passthrough` and `max_backing_ids` of the `[fs]` table of releases up to tierstore 0.3.121 were removed with passthrough: an `fs` entry that has them is refused, naming the key.
 
-The mount is made with `allow_other` and `default_permissions` (the kernel checks the modes, which are 0644, 0755 for an executable file or a directory, and 0777 for a link), `max_background` 1024, no passthrough (so a stack depth of 0, on which a job's overlay stacks), and, where the kernel offers them, `FUSE_CACHE_SYMLINKS`, `FUSE_PARALLEL_DIROPS`, `FUSE_DO_READDIRPLUS` and `FUSE_READDIRPLUS_AUTO`.
+The mount is made with `allow_other` (unless `fs.owner` is the user the node runs as: then the jobs run as the node's own user, the one user of its mount, and a node that is not root mounts through `fusermount3` without needing `user_allow_other` in `/etc/fuse.conf`) and `default_permissions` (the kernel checks the modes, which are 0644, 0755 for an executable file or a directory, and 0777 for a link), `max_background` 1024, no passthrough (so a stack depth of 0, on which a job's overlay stacks), and, where the kernel offers them, `FUSE_CACHE_SYMLINKS`, `FUSE_PARALLEL_DIROPS`, `FUSE_DO_READDIRPLUS` and `FUSE_READDIRPLUS_AUTO`.
 
 ## `params.upstream`
 
@@ -705,7 +706,7 @@ tierstore stores its trees by the content hash of their bytes: a tree's manifest
 
 A new install names a private folder, `.tierstore/`, as the example files at the top of this page, those of the configuring guide and of the examples, and the example files of the packages do; give a node that has a cache a `[[policy]]` with `cache = true` for that folder too, so that its trees are kept:
 
-```toml fragment
+```toml fragment ignore (a fragment of a file; only its keys are checked)
 [content_addressed]
 prefix = ".tierstore/"
 hash   = "sha256"

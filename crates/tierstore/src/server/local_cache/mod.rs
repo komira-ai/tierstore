@@ -125,7 +125,9 @@
 //! or loaded from the saved index (module `saved_index`), and written back to the files (`utimensat`, once per object
 //! per pass however often it was used) so that a restart keeps it. An object with more than one link is in use by
 //! another tree: it is skipped, counted, and stays charged to the budget. So is an object that a tree pins (module
-//! `pins`), counted separately. Files in `.stage/` are never evicted and are removed at start.
+//! `pins`), counted separately. Files in `.stage/` are never evicted and are removed at start. A writer beside the
+//! cache on its file system (the put directory) that finds too little free asks for room ([`LocalCache::make_room`]):
+//! a pass that evicts until the free space it names is there, then the room of the read path's evictor.
 //!
 //! # The lock and read-only mode
 //!
@@ -298,6 +300,7 @@ use crate::{
 
 pub use crate::server::ops::ack::AckLevel;
 pub use disk::{Disk, Space, SystemDisk};
+pub(in crate::server) use evict::Room;
 pub use extents::{PartsWant, RangeError, RangePart, RangeWant, Span};
 pub use hold::{Mode, Tick};
 pub use metrics::Counters;
@@ -550,6 +553,11 @@ pub(super) struct Inner {
     tree_fills: source::TreeFills,
     /// Whether a pass of the eviction is running.
     evicting: AtomicBool,
+    /// Held for the whole of a pass of the eviction: a pass of the loop that finds it held does
+    /// nothing, a pass for room ([`LocalCache::make_room`]) waits for it.
+    passes: Mutex<()>,
+    /// The room the read path beside this cache makes on the same file system, once attached.
+    room: std::sync::OnceLock<Room>,
     /// Whether this cache may write to its directory, and the lock that says so.
     hold: Hold,
     /// Where the S3 front's GETs of large objects that miss go, once attached (see `large`).
@@ -678,6 +686,8 @@ impl LocalCache {
             index_bounds: index_bounds::IndexBounds::default(),
             tree_fills: source::TreeFills::default(),
             evicting: AtomicBool::new(false),
+            passes: Mutex::new(()),
+            room: std::sync::OnceLock::new(),
             hold: Hold::new(standing, opened.snapshot),
             large: std::sync::OnceLock::new(),
             served: std::sync::OnceLock::new(),

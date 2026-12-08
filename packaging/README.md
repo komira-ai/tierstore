@@ -459,7 +459,9 @@ PreconditionFailed`, a key with no object `404 NoSuchKey` (`NoSuchUpload` for a 
 upload that is not open), and the answer to a put that replaced carries the new `ETag`; of two
 writers that name one ETag, one replaces and the other gets 412. The cache forgets the key before
 and after such a write and keeps no copy of it: the next read fills the object. An upstream of two
-tiers does not replace on a tag and answers it 501 `NotImplemented`, saying why. A create-only put makes one HEAD of the key at the upstream before the body is
+tiers does not replace on a tag and answers it 501 `NotImplemented`, saying why, unless it has
+`hot_store.stable_etags` on: then it judges a put's `If-Match` on the object's write token, and a put
+whose key changed while it waited for the key's lock is `409 ConditionalRequestConflict`. A create-only put makes one HEAD of the key at the upstream before the body is
 read, and answers 412 at once if the object is there; the upstream's conditional put is the
 arbiter of two writers. A plain put makes no HEAD: it is sent to the upstream as its plain put and
 replaces the object where the upstream does (a proxy on `active-marks`, an S3 bucket; a proxy on the

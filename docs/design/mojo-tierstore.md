@@ -1,8 +1,12 @@
 # tierstore in Mojo: the package map, the threads, the build and the switch
 
-Status: **proposal, for review. Nothing on this page is built.** No komira package work and no port work starts before the
-owner approves this page. The Rust tierstore keeps running every node until that node switches. Until then the Rust tree
-gets bug fixes, the build-agnostic clean-up, write-behind and the other changes of section 1.1, and nothing else.
+Status: **steps T0 and T2 of section 6.2 are in this repository; nothing else on this page is built.** T0 is the
+komira cell and one package, `src/tierstore_cache`, which reads and writes the cache sidecar with komira's `json`. T2
+is `src/tierstore_config`, which loads a node file with komira's `toml` and checks it as `--check-config` does. Both
+build from a commit of komira main (section 4.2). No other komira package work and
+no port work starts before the owner approves this page. The Rust tierstore keeps running every node until that node
+switches. Until then the Rust tree gets bug fixes, the build-agnostic clean-up, write-behind and the other changes of
+section 1.1, and nothing else.
 
 This page says where every part of tierstore goes when tierstore is written in Mojo on top of komira. The rule is simple.
 A part that another komira module would plausibly use goes to komira. A part that only tierstore needs stays in this
@@ -247,7 +251,7 @@ run as tests, a BUCK file, and its own coverage floor. This is a starting list; 
 |---|---|---|
 | `tierstore_config` | the node file's schema (with `[content_addressed]` and the `.tierstore/` default), the loader, the unknown-key rule, the secret-name refusal, the old names accepted beside the new, `--check-config` | `toml`, `host_probe` |
 | `tierstore_upstream` | the store contract over the `objectstore` traits; the S3 binding; cut-put repair, abort clean-up, endpoint failover and health; the RAM cache; later the reworked hot tier | `objectstore`, `objectstore_s3`, `crypto`, `containers`, `retry` |
-| `tierstore_cache` | the `obj/` and `packs-v2` stores, the journal, the evictor, admission, the hash lane, the tree store and placements, the write-behind outbox | `libc`, `hashing`, `crypto`, `byte_buffer`, `containers`, `async_rt` |
+| `tierstore_cache` | the `obj/` and `packs-v2` stores, the journal, the evictor, admission, the hash lane, the tree store and placements, the write-behind outbox; the sidecar of an `obj/` entry (step T0) | `libc`, `hashing`, `crypto`, `byte_buffer`, `containers`, `async_rt`, `json` |
 | `tierstore_fetch` | the fetch traits, the planner, the engine, the budget | `async_rt`, `byte_buffer`, `retry`, `clock` |
 | `tierstore_trees` | `tree put`, `mount <id> <path>`, the input tree, the mount provider service under both names | `tstr_codec`, `tstree_codec`, `connect`, `proto_codec` |
 | `tierstore_fs` | the tree file system core, the FUSE adapter, the NFS adapter, the put directory, the put ingest | `fuse`, `nfs3_server`, `byte_buffer`, `supervisor` |
@@ -438,9 +442,18 @@ declares `:rust`. komira's `komira_toolchains()` declares `:rust` too (`tools/bu
 cannot be called as they are. komira's own toolchains package also calls `mopm_toolchains()` and `mojo_toolchains()`
 with generated pins files, and a buildrules `mojo_package` such as `src/json` looks its tools up there. The komira
 target platform (`komira//tools/build/platforms:host`) differs from the one tierstore's Rust targets use
-(`buildrules//platforms:linux_x86_64`). Step T0 settles each point: `komira_toolchains(omit = ["rust"])` with the
-`mopm_toolchains` and `mojo_toolchains` calls that komira has; a `:rust` for komira's Mojo proto toolchain; and a target
-platform for the Mojo targets that leaves the Rust targets where they are.
+(`buildrules//platforms:linux_x86_64`). Step T0 had to settle each point; the next paragraph says how.
+
+**What step T0 settled.** `toolchains/BUCK` calls `komira_toolchains(omit = ["proto", "rust"])` beside
+`rust_toolchains`, `mopm_toolchains` and `mojo_toolchains`, with komira's `mojo_pins.bzl` and `mopm_pins.bzl`
+(`:mojo_proto` builds its plugin with komira's own `:rust`, and nothing here generates Mojo from a `.proto`).
+Every cell is configured for one platform, `tierstore//platforms:linux_x86_64`, which carries buildrules'
+constraints and the prelude's, and it is also the configuration of the one execution platform, so the Rust
+targets and the Mojo targets run on the same workers. `.buckconfig` aliases komira's `tests` cell to `komira`, as
+mopm's does; komira's README examples tool adds its test on data from that cell only when the root cell lists
+`tests` under `[cells]`, which the alias is not. The komira pin is a komira main with komira-ai/komira#2605, which makes
+`tools/build/mojo/cxx.bzl` load under buck2 2026-11-15 (the release farm.yml installs); at that pin `//:mojo`,
+the packages `src/tierstore_cache` and `src/tierstore_config`, builds on the farm from this repository.
 
 So the tierstore-only Mojo code lives in this repository, under `src/`. Putting tierstore code inside komira is not
 needed. The Cargo workspace and the Mojo packages build side by side in one Buck2 graph until the last

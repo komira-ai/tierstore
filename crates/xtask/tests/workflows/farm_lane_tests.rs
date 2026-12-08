@@ -33,11 +33,11 @@ fn problems_with(from: &str, to: &str) -> Vec<String> {
     lint(FILE, &with(from, to))
 }
 
-/// The `- name:` line of the step that builds `//:ci`.
-const BUILD_STEP: &str = "      - name: buck2 build //:ci on the farm, local 0\n";
+/// The `- name:` line of the step that builds `//:ci` and `//:mojo`.
+const BUILD_STEP: &str = "      - name: buck2 build //:ci //:mojo on the farm, local 0\n";
 
 /// The problems of the committed farm.yml with the one occurrence of `from` in the step that
-/// builds `//:ci` (the steps of the sync patch repeat its `uses:` and two of its inputs) replaced
+/// builds `//:ci` and `//:mojo` (the steps of the sync patch repeat its `uses:` and two of its inputs) replaced
 /// by `to`.
 fn problems_in_build_with(from: &str, to: &str) -> Vec<String> {
     let text = committed();
@@ -292,16 +292,17 @@ fn step_running(run: &str) -> String {
 
 #[test]
 fn the_build_goes_through_buck2_farm_with_exactly_its_inputs() {
-    // Catches: a build of another target, an input added or missing (the job's own buck2 not
-    // passed, so the action would run a `./buck2` this repository does not have), or the action
-    // replaced by a plain buck2 build that no watchdog watches and that checks no `local: 0`.
+    // Catches: a build of another target (here `//:ci` without the Mojo packages), an input added
+    // or missing (the job's own buck2 not passed, so the action would run a `./buck2` this
+    // repository does not have), or the action replaced by a plain buck2 build that no watchdog
+    // watches and that checks no `local: 0`.
     let inputs =
         format!("job build: the buck2-farm step's `with:` must be exactly {BUILD_INPUTS:?}");
     let buck2 = "          buck2: ${{ runner.temp }}/bin/buck2\n";
     for (from, to) in [
         (
+            "          args: build //:ci //:mojo\n",
             "          args: build //:ci\n",
-            "          args: build //:lint\n",
         ),
         (buck2, ""),
         (buck2, &format!("{buck2}          extra: x\n")),
@@ -321,7 +322,7 @@ fn the_build_goes_through_buck2_farm_with_exactly_its_inputs() {
             format!("job build: exactly one step must use {BUCK2_FARM}"),
             "job build: no step uses buck2-farm".to_owned(),
             format!(
-                "job build, step 11 (buck2 build //:ci on the farm, local 0): runs `buck2 build` itself; a buck2 build goes through {BUCK2_FARM}, whose watchdog ends a run hung on a dead connection to the farm"
+                "job build, step 11 (buck2 build //:ci //:mojo on the farm, local 0): runs `buck2 build` itself; a buck2 build goes through {BUCK2_FARM}, whose watchdog ends a run hung on a dead connection to the farm"
             ),
         ]
     );

@@ -152,3 +152,76 @@ async fn a_marker_naming_a_put_with_no_hot_object_waits_as_an_orphan() {
     assert_eq!(rig.cold_calls.calls(Op::Put), 0);
     assert_eq!(rig.cold_calls.calls(Op::PutIfMatch), 0);
 }
+
+/// The write token the cold object of `key` was written with, if any.
+async fn cold_token(rig: &Rig, key: &str) -> Option<String> {
+    rig.cold.head(key).await.unwrap().write_token
+}
+
+/// Asserts that the copier writes the hot object's write token with its cold copy, so that a HEAD
+/// of cold gives the token a HEAD of hot gives: for a key cold lacks (a create-only write, one
+/// `Put`) and for one cold holds with other bytes (a write on cold's tag, one `PutIfMatch`).
+/// Catches: a cold copy without the token (an object whose identity changes when it is evicted),
+/// and a copy that sends the token on one of the two writes only.
+#[tokio::test]
+async fn the_copier_writes_the_write_token_of_the_hot_object_with_its_cold_copy() {
+    for cold_holds in [false, true] {
+        let rig = Rig::new();
+        rig.activate().await;
+        land(&rig, "k", "the put's object").await;
+        if cold_holds {
+            rig.cold.put("k", bytes("old")).await.unwrap();
+        }
+        rig.plant(named("k")).await;
+        let mut leader = rig.leader("r1");
+
+        assert_eq!(leader.step().await, report(1, 0), "cold holds {cold_holds}");
+        assert_eq!(rig.shape("k").await, None, "cold holds {cold_holds}");
+        let cold = rig.cold_body("k").await;
+        assert_eq!(
+            cold,
+            Some(bytes("the put's object")),
+            "cold holds {cold_holds}"
+        );
+        let token = cold_token(&rig, "k").await;
+        assert_eq!(token.as_deref(), Some(TOKEN_HEX), "cold holds {cold_holds}");
+        let (creates, replaces) = if cold_holds { (0, 1) } else { (1, 0) };
+        assert_eq!(
+            rig.cold_calls.calls(Op::Put),
+            creates,
+            "cold holds {cold_holds}"
+        );
+        assert_eq!(
+            rig.cold_calls.calls(Op::PutIfMatch),
+            replaces,
+            "cold holds {cold_holds}"
+        );
+    }
+}
+
+/// Asserts that where cold holds the same bytes as hot (one MD5 tag on both) but not hot's write
+/// token, the copier does not take them for a copy already made: it writes the object again on
+/// cold's tag, with the token, and clears the marker. A copy that holds the token as well is taken
+/// for made, and nothing is written.
+/// Catches: a cold copy that keeps an older write's token after a put of the same bytes, so the
+/// key shows another `ETag` once it is evicted.
+#[tokio::test]
+async fn a_cold_copy_of_the_same_bytes_without_the_token_is_written_again() {
+    let rig = Rig::with_md5_tags();
+    rig.activate().await;
+    land(&rig, "k", "same bytes").await;
+    rig.cold.put("k", bytes("same bytes")).await.unwrap();
+    rig.plant(named("k")).await;
+    let mut leader = rig.leader("r1");
+
+    assert_eq!(leader.step().await, report(1, 0));
+    assert_eq!(rig.cold_calls.calls(Op::PutIfMatch), 1);
+    assert_eq!(cold_token(&rig, "k").await.as_deref(), Some(TOKEN_HEX));
+
+    rig.plant(named("k")).await;
+    let again = leader.step().await;
+    assert!(again.failed.is_empty(), "{:?}", again.failed);
+    assert_eq!(rig.cold_calls.calls(Op::PutIfMatch), 1);
+    assert_eq!(rig.cold_calls.calls(Op::Put), 0);
+    assert_eq!(rig.shape("k").await, None);
+}

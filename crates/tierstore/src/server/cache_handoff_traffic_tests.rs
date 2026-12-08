@@ -28,12 +28,13 @@ use super::combined_cli_tests::Node as StorageNode;
 use super::config::{PerRun, settings_from_text};
 use super::config_cache::CacheSettings;
 use super::config_combined::CombinedSettings;
+use super::local_cache::Disk;
 use super::local_cache::testing::{digest, pattern};
-use super::local_cache::{Disk, SystemDisk};
 use super::ops_tests::completion;
 use super::testing::texts;
 use super::{Drained, ServerConfig};
 use crate::server::auth::sign_as;
+use crate::server::local_cache::testing::FakeDisk;
 use crate::{Backend, MemoryBackend, SystemClock};
 
 const KEY_ID: &str = "AKIDCACHE";
@@ -403,7 +404,7 @@ impl Shape {
         stopped: oneshot::Receiver<()>,
         ended: Option<oneshot::Sender<()>>,
     ) -> Result<Drained, Error> {
-        let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+        let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
         let stop = async move {
             let _ = stopped.await;
         };

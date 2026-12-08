@@ -187,6 +187,7 @@ path = "{cold}"
 [local_cache]
 path   = "{cache}"
 budget = "64MiB"
+free_floor = 0
 
 [[policy]]
 prefix = "cas/"

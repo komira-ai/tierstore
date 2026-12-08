@@ -478,6 +478,34 @@ pub trait Backend: Send + Sync {
         ))
     }
 
+    /// [`Backend::put_stream_tagged`] (create-only) without `if_match`, and
+    /// [`Backend::put_stream_if_match`] on the content tag `if_match` with it, whose object is
+    /// written with the write token `token` as [`Backend::put_stream_digested`] writes the token
+    /// of its digests, so that a HEAD gives it back in [`Meta::write_token`]. Gives the content tag
+    /// of the new object. The leader copies an object between the tiers with it, keeping its
+    /// token, and the proxy's `If-Match` put names its object by it.
+    ///
+    /// The provided implementation is the call it stands for, without the token: a backend that
+    /// keeps no tokens ([`Backend::keeps_write_tokens`]) has nothing to write it to. A backend that
+    /// keeps them, and a wrapper of another backend, override it.
+    ///
+    /// # Errors
+    /// As the call it stands for.
+    async fn put_stream_with_token(
+        &self,
+        key: &str,
+        len: Option<u64>,
+        body: PartBody<'_>,
+        if_match: Option<&str>,
+        token: [u8; 16],
+    ) -> Result<String, Error> {
+        let _ = token;
+        match if_match {
+            None => self.put_stream_tagged(key, len, body).await,
+            Some(etag) => self.put_stream_if_match(key, len, body, etag).await,
+        }
+    }
+
     /// Reads the object, or the bytes of `range` of it (see [`ByteRange`]).
     ///
     /// # Errors

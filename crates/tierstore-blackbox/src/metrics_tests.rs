@@ -87,7 +87,10 @@ fn the_queues_are_idle_when_every_gauge_is_zero() {
 #[tokio::test]
 async fn a_fresh_node_s_own_page_shows_every_gauge_and_is_idle() {
     let dir = TestDir::under(std::env::temp_dir(), "blackbox-metricz");
-    let config = CacheConfig::new(dir.path().join("cache"), 1 << 20, Vec::new());
+    let mut config = CacheConfig::new(dir.path().join("cache"), 1 << 20, Vec::new());
+    // No floor of free space: what the cache keeps does not hang on the free space of the
+    // machine the test runs on.
+    config.free_floor = 0;
     let cache = LocalCache::open(
         config,
         Arc::new(MemoryBackend::new()),

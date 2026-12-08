@@ -449,7 +449,7 @@ it, a vendored fork with that one change. Spike SP2 decides.
 ### 6.3 The mount, the namespace and the inode numbers
 
 On Linux `tierstore fs` makes one FUSE mount at boot, `/run/tierstore/fs` (`fs.mountpoint`), before the job runtime
-starts (systemd ordering `Before=` the agent's unit), with `allow_other` (jobs run as other users), `default_permissions`
+starts (systemd ordering `Before=` the agent's unit), with `allow_other` (jobs run as other users; not asked for when `fs.owner` is the node's own user), `default_permissions`
 (the kernel checks modes; `tierstore fs` makes no access decision of its own on Linux), `max_background` 1024 [S28], and
 `max_stack_depth = 1` (passthrough needs at least 1, and the job's overlay above it must stay within the kernel's depth of
 2; the cache's filesystem must then be a non-stacked one such as XFS or ext4, which `tierstore fs` checks at start and

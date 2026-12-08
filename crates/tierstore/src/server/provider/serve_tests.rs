@@ -21,12 +21,13 @@ use tonic::Code;
 use super::super::Drained;
 use super::super::cache_cli_tests::{Node, serving};
 use super::super::config_cache::CacheSettings;
+use super::super::local_cache::Disk;
 use super::super::local_cache::pack_testing::Pack;
-use super::super::local_cache::{Disk, SystemDisk};
 use super::NOT_PREPARED_HERE;
 use super::check::TREES;
 use super::sources::no_fs;
 use super::testing::{AGENT, Client, MOUNT, READ_ONLY, Rig, listening, source, tree_objects};
+use crate::server::local_cache::testing::FakeDisk;
 use crate::{Backend, FaultyBackend, MemoryBackend};
 
 /// The `mount-provider` interface of a node, on `socket`, under the tests' mount.
@@ -74,7 +75,7 @@ async fn a_cache_node_serves_its_mount_provider_beside_the_s3_front() {
     memory.put(&key, Bytes::from(list)).await.unwrap();
     memory.put(&sidecar, Bytes::from(l2)).await.unwrap();
     let upstream: Arc<dyn Backend> = Arc::new(FaultyBackend::new(memory));
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     let path = socket.clone();
     let work = |_| async move {
         let mut client = Client::connect(&path).await;
@@ -118,7 +119,7 @@ async fn a_cache_node_answers_the_check_trees_without_its_upstream() {
     let settings = settings_of(&node, &socket);
     let memory = Arc::new(MemoryBackend::new());
     let upstream: Arc<dyn Backend> = Arc::new(FaultyBackend::new(memory.clone()));
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     let path = socket.clone();
     let work = |_| async move {
         listening(&path).await;
@@ -162,7 +163,7 @@ async fn a_cache_node_with_no_fs_interface_answers_its_provider_unavailable() {
     let mut settings = settings_of(&node, &socket);
     settings.provider.as_mut().expect("a provider").served = false;
     let upstream: Arc<dyn Backend> = Arc::new(FaultyBackend::new(Arc::new(MemoryBackend::new())));
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     let pack = Pack::new("cas/pack/one", &[1000, 2000, 3000]);
     let [(key, _), _] = tree_objects(&pack);
     let path = socket.clone();
@@ -236,7 +237,7 @@ where
     memory.put(&key, Bytes::from(list)).await.unwrap();
     memory.put(&sidecar, Bytes::from(l2)).await.unwrap();
     let upstream: Arc<dyn Backend> = Arc::new(FaultyBackend::new(memory));
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     let drained = serving(&settings, upstream, disk, |_| work(socket, key))
         .await
         .unwrap();

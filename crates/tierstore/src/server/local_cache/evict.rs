@@ -1,16 +1,20 @@
 //! The eviction pass, the record of use, and the loop that runs them.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, TryLockError};
 use std::time::Duration;
 
 use tokio::sync::Notify;
 use tokio::task::JoinError;
 
-use super::disk::Space;
 use super::layout::data_path;
 use super::metrics::{Evicted, bump};
 use super::{Inner, LocalCache, locked, percent_of};
+
+/// Room asked of what holds bytes on the file system of a cache: called with the free bytes
+/// the caller needs, it evicts until the file system has them free, or it has nothing left that
+/// it may take. What it made is read from the file system after it.
+pub(in crate::server) type Room = Arc<dyn Fn(u64) + Send + Sync>;
 
 /// What a pass of the eviction did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -66,6 +70,25 @@ impl Inner {
     /// takes no name when nothing is; otherwise it takes the oldest in batches of `EVICT_BATCH`.
     /// Does nothing if a pass is running, or if the cache is read-only.
     pub(super) fn evict_pass(&self) -> Pass {
+        let _one = match self.passes.try_lock() {
+            Ok(one) => one,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => return Pass::default(),
+        };
+        self.pass_for(0)
+    }
+
+    /// A pass for room: the pass of [`evict_pass`](Self::evict_pass) that also evicts until the
+    /// file system has `free` bytes free, when that is more than its floor. A pass that is running
+    /// is waited for, not skipped: it began from a free space read before the caller's.
+    pub(super) fn room_pass(&self, free: u64) -> Pass {
+        let _one = locked(&self.passes);
+        self.pass_for(free)
+    }
+
+    /// The pass, with `free` the bytes the file system is to have free (0: the floor alone). The
+    /// caller holds `passes`.
+    fn pass_for(&self, free: u64) -> Pass {
         if !self.read_write() {
             return Pass::default();
         }
@@ -86,14 +109,16 @@ impl Inner {
             0
         };
         let objects_need = bounds.objects_need(objects, config.high_water, config.low_water);
-        let nothing = Space { total: 0, free: 0 };
-        let space = self.disk.space(&config.path).unwrap_or(nothing);
-        // The floor, and past it the room of the largest fill refused for it since the last pass:
-        // a pass that freed only back to the floor would leave every fill refused while another
-        // writer of the file system keeps it there.
+        // The room of the largest fill refused for the floor since the last pass, which this pass
+        // frees past the floor: a pass that freed only back to the floor would leave every fill
+        // refused while another writer of the file system keeps it there.
         let wanted = self.floor_wanted.swap(0, Ordering::SeqCst);
-        let floor = percent_of(space.total, config.free_floor).saturating_add(wanted);
-        let floor_need = floor.saturating_sub(space.free);
+        // A file system that does not say its free space asks for nothing: neither its floor nor
+        // the room past it is known to be short.
+        let floor_need = self.disk.space(&config.path).map_or(0, |space| {
+            let floor = percent_of(space.total, config.free_floor).max(free);
+            floor.saturating_add(wanted).saturating_sub(space.free)
+        });
         let need = budget_need.max(floor_need);
         let mut pass = Pass::default();
         // The names are taken only when something is due, a batch at a time, the oldest first.
@@ -154,8 +179,8 @@ impl Inner {
                 return true;
             }
         }
-        // The first bytes freed are for the budget, then for the floor, and what goes after the
-        // bytes are due is for the count of objects.
+        // The first bytes freed are for the budget, then for the floor (or the room asked past
+        // it), and what goes after the bytes are due is for the count of objects.
         let why = if pass.freed < budget_need {
             Evicted::Budget
         } else if pass.freed < need {
@@ -188,6 +213,42 @@ impl LocalCache {
     #[must_use]
     pub fn evict(&self) -> Pass {
         self.inner.evict_pass()
+    }
+
+    /// Makes room on the file system of the cache for a writer beside it that needs `free` bytes
+    /// free there (the put directory's `min_free_bytes`): a pass that evicts until they are free
+    /// as well as the floor ([`Inner::room_pass`]), and then, while the file system still has
+    /// less free (as it says now), the room of the read path ([`LocalCache::share_room`]). A
+    /// file system that does not say its free space is not asked again. What the pass of this
+    /// cache did.
+    pub(in crate::server) fn make_room(&self, free: u64) -> Pass {
+        let inner = &self.inner;
+        let pass = inner.room_pass(free);
+        let Some(beside) = inner.room.get() else {
+            return pass;
+        };
+        let space = inner.disk.space(&inner.config.path);
+        if space.is_ok_and(|space| space.free < free) {
+            beside(free);
+        }
+        pass
+    }
+
+    /// [`make_room`](Self::make_room) as a [`Room`], for a writer that holds no cache.
+    pub(in crate::server) fn room(&self) -> Room {
+        let cache = self.clone();
+        Arc::new(move |free| {
+            let _ = cache.make_room(free);
+        })
+    }
+
+    /// Asks `room` for what the eviction of this cache cannot free, in each [`make_room`]
+    /// (the read path's evictor, on the same file system). Once only: whether this call attached
+    /// it.
+    ///
+    /// [`make_room`]: Self::make_room
+    pub(in crate::server) fn share_room(&self, room: Room) -> bool {
+        self.inner.room.set(room).is_ok()
     }
 
     /// Runs a pass every `interval` until `halt` is notified, then writes the record of use.

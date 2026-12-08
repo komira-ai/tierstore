@@ -21,7 +21,7 @@ use super::{ABSENT, NodeFs, attr as attr_of, errno as kernel_errno};
 use crate::server::treefs::backing::{BackingId, FILE, Guard, Saved};
 use crate::server::treefs::core::{self, FIXED_MTIME, Kind, TREE_TTL};
 use crate::server::treefs::put::testing::SpaceRig;
-use crate::server::treefs::serving::{init_config, mount_options};
+use crate::server::treefs::serving::{init_config, lets_others_in, mount_options};
 use crate::server::treefs::testing::{Built, FakeKernel, OWNER, Rig, file, sample, sha, until};
 use crate::server::treefs::{handle, ino};
 use crate::tree_manifest::TreeDigest;
@@ -435,6 +435,28 @@ fn attributes_carry_the_kind_the_blocks_and_the_fixed_times() {
     }
     assert_eq!(attr_of(&of(Kind::File, 512)).blocks, 1);
     assert_eq!(attr_of(&of(Kind::File, 0)).blocks, 0);
+}
+
+/// Asserts that the mount lets other users in only where the jobs run as a user other than the
+/// one who mounts and the settings let them in: a node whose jobs run as its own user (`fs.owner`
+/// its own uid) does not ask for `allow_other`, which `fusermount3` refuses to a user other than
+/// root without `user_allow_other` in `/etc/fuse.conf`, and a node whose jobs run as another user
+/// (uid 0 included) does.
+#[test]
+fn only_a_node_whose_jobs_run_as_another_user_lets_others_in() {
+    let rig = Rig::new("tfs-others", sample());
+    let mut settings = rig.settings();
+    settings.allow_other = true;
+    settings.owner = (1000, 1001);
+    assert!(!lets_others_in(&settings, 1000));
+    assert!(lets_others_in(&settings, 999));
+    assert!(lets_others_in(&settings, 0));
+    settings.owner = (0, 0);
+    assert!(!lets_others_in(&settings, 0));
+    assert!(lets_others_in(&settings, 1000));
+    settings.allow_other = false;
+    assert!(!lets_others_in(&settings, 1000));
+    assert!(!lets_others_in(&settings, 0));
 }
 
 /// Asserts the options of the mount: the kernel checks the modes, the mount is read-write (the

@@ -16,8 +16,9 @@ use tokio::sync::Semaphore;
 use super::layout::{Sidecar, meta_path, name_of};
 use super::metrics::read;
 use super::testing::{digest, never_expires, pattern};
-use super::{CacheConfig, LocalCache, SystemDisk};
+use super::{CacheConfig, LocalCache};
 use crate::s3::{Addressing, Capabilities, Credentials, S3Config, S3Tuning};
+use crate::server::local_cache::testing::FakeDisk;
 use crate::{Backend, Error, FaultyBackend, Op, PartBody, PutClaim, S3Backend, TestClock};
 
 /// A body of `bytes` in pieces of a mebibyte.
@@ -55,7 +56,12 @@ fn node(s3: &FakeS3, name: &str) -> (LocalCache, Arc<S3Backend>, CacheConfig, Te
     never_expires(&mut config);
     let clock = Arc::new(TestClock::new());
     let backend = s3_backend(s3);
-    let cache = LocalCache::open(config.clone(), backend.clone(), Arc::new(SystemDisk), clock);
+    let cache = LocalCache::open(
+        config.clone(),
+        backend.clone(),
+        Arc::new(FakeDisk::new()),
+        clock,
+    );
     (cache.unwrap(), backend, config, dir)
 }
 
@@ -105,7 +111,7 @@ async fn a_put_over_s3_is_kept_with_the_upstreams_tag_also_when_sent_as_parts() 
     let cache = LocalCache::open(
         config.clone(),
         upstream.clone(),
-        Arc::new(SystemDisk),
+        Arc::new(FakeDisk::new()),
         clock,
     );
     let cache = cache.unwrap();
@@ -169,7 +175,7 @@ async fn a_put_over_s3_makes_no_head_for_the_keep_and_keeps_the_upstreams_tag() 
     let cache = LocalCache::open(
         config.clone(),
         upstream.clone(),
-        Arc::new(SystemDisk),
+        Arc::new(FakeDisk::new()),
         clock.clone(),
     );
     let cache = cache.unwrap();
@@ -235,7 +241,12 @@ async fn a_put_over_s3_of_more_than_a_part_is_one_put_by_default() {
     config.keep_queue_bytes = 64 << 20;
     never_expires(&mut config);
     let clock = Arc::new(TestClock::new());
-    let cache = LocalCache::open(config.clone(), backend.clone(), Arc::new(SystemDisk), clock);
+    let cache = LocalCache::open(
+        config.clone(),
+        backend.clone(),
+        Arc::new(FakeDisk::new()),
+        clock,
+    );
     let cache = cache.unwrap();
 
     let bytes = pattern(20 << 20);
@@ -305,7 +316,7 @@ async fn a_cut_multipart_sized_body_leaves_nothing_over_s3() {
     config.write_through = true;
     never_expires(&mut config);
     let clock = Arc::new(TestClock::new());
-    let cache = LocalCache::open(config.clone(), upstream, Arc::new(SystemDisk), clock);
+    let cache = LocalCache::open(config.clone(), upstream, Arc::new(FakeDisk::new()), clock);
     let cache = cache.unwrap();
 
     let bytes = pattern(18 << 20);
@@ -350,7 +361,7 @@ async fn a_plain_put_over_s3_replaces_the_object_and_keeps_the_upstreams_tag_als
     let cache = LocalCache::open(
         config.clone(),
         upstream.clone(),
-        Arc::new(SystemDisk),
+        Arc::new(FakeDisk::new()),
         clock,
     );
     let cache = cache.unwrap();
@@ -438,7 +449,7 @@ async fn two_create_only_puts_of_a_key_over_s3_at_once_have_one_winner() {
     let cache = LocalCache::open(
         config.clone(),
         upstream.clone(),
-        Arc::new(SystemDisk),
+        Arc::new(FakeDisk::new()),
         clock,
     );
     let cache = cache.unwrap();
@@ -490,7 +501,7 @@ async fn a_put_that_names_its_sha256_over_s3_makes_no_head_and_keeps_the_puts_ta
     let cache = LocalCache::open(
         config.clone(),
         upstream.clone(),
-        Arc::new(SystemDisk),
+        Arc::new(FakeDisk::new()),
         clock,
     );
     let cache = cache.unwrap();

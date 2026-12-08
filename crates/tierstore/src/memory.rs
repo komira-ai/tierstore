@@ -205,6 +205,17 @@ impl MemoryBackend {
 
     /// Replaces the object if it has the tag `etag`, and gives the new tag.
     fn replace(&self, key: &str, body: Bytes, etag: &str) -> Result<String, Error> {
+        self.replace_named(key, body, etag, None)
+    }
+
+    /// [`MemoryBackend::replace`], the new object kept with the write token `token`.
+    fn replace_named(
+        &self,
+        key: &str,
+        body: Bytes,
+        etag: &str,
+        token: Option<String>,
+    ) -> Result<String, Error> {
         let modified = self.clock.now();
         let mut objects = self.objects();
         let current = objects
@@ -217,7 +228,7 @@ impl MemoryBackend {
         let stored = Stored {
             body,
             modified,
-            token: None,
+            token,
             stub: None,
         };
         objects.insert(key.to_owned(), stored);
@@ -343,6 +354,28 @@ impl Backend for MemoryBackend {
     ) -> Result<String, Error> {
         let whole = collect(&mut body).await?;
         self.replace(key, whole, etag)
+    }
+
+    /// Collects the chunks, then creates as [`Backend::put_tagged`] does or replaces as
+    /// [`Backend::put_if_match`] does, the object kept with the token.
+    async fn put_stream_with_token(
+        &self,
+        key: &str,
+        _len: Option<u64>,
+        mut body: PartBody<'_>,
+        if_match: Option<&str>,
+        token: [u8; 16],
+    ) -> Result<String, Error> {
+        let whole = collect(&mut body).await?;
+        let token = Some(hex::encode(token));
+        match if_match {
+            Some(etag) => self.replace_named(key, whole, etag, token),
+            None => {
+                let tag = tag_of(&whole, self.short_tags);
+                self.create_named(key, whole, token)?;
+                Ok(tag)
+            }
+        }
     }
 
     /// The stub is an object of no bytes kept with what it stands for, made create-only or in

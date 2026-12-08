@@ -194,7 +194,8 @@ impl Inner {
                     let written =
                         self.hot
                             .put_stream_digested(key, len, offered.view(), kind, digests);
-                    written.await.map_err(|error| self.sort(&offered, error))
+                    let answer = written.await.map_err(|error| self.sort(&offered, error));
+                    answer.map(|answer| self.named(answer, write_token))
                 },
                 false,
             )
@@ -268,7 +269,8 @@ impl Inner {
                     let written =
                         self.hot
                             .put_stream_digested(key, len, offered.view(), kind, digests);
-                    written.await.map_err(|error| self.sort(&offered, error))
+                    let answer = written.await.map_err(|error| self.sort(&offered, error));
+                    answer.map(|answer| self.named(answer, write_token))
                 },
                 false,
             )

@@ -423,6 +423,28 @@ impl Backend for FaultyBackend {
         self.inner.put_stream_if_match(key, len, body, etag).await
     }
 
+    /// A call of kind [`Op::PutIfMatch`] with a tag and [`Op::Put`] without one, as the call it
+    /// stands for, passed on with the token.
+    async fn put_stream_with_token(
+        &self,
+        key: &str,
+        len: Option<u64>,
+        body: PartBody<'_>,
+        if_match: Option<&str>,
+        token: [u8; 16],
+    ) -> Result<String, Error> {
+        let op = if if_match.is_some() {
+            Op::PutIfMatch
+        } else {
+            Op::Put
+        };
+        self.enter(op, key).await?;
+        let call = self
+            .inner
+            .put_stream_with_token(key, len, body, if_match, token);
+        call.await
+    }
+
     async fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Bytes, Error> {
         let asked = range.map(|range| (range.offset(), range.size()));
         self.plan().ranges.push(asked);

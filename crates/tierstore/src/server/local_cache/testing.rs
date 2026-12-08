@@ -23,6 +23,7 @@ use crate::{
     PartBody, PutAnswer, PutClaim, ReadBody, TestClock, UploadedPart, UploadsAfter,
 };
 
+use super::disk::ROOMY;
 use super::layout::{data_path, name_of};
 use super::{CacheConfig, Disk, LocalCache, Space, SystemDisk};
 
@@ -580,10 +581,10 @@ pub(in crate::server) enum Quirk {
     SpaceFails,
 }
 
-/// The file system of the machine, with the answers a test changes.
+/// The file system of the machine, with the answers a test changes; its space is [`ROOMY`].
 pub(in crate::server) struct FakeDisk {
     pub(in crate::server) quirk: Mutex<Quirk>,
-    /// The space `space` reports, if a test sets one.
+    /// The space `space` reports, if a test sets one ([`ROOMY`] otherwise).
     pub(in crate::server) space: Mutex<Option<Space>>,
     /// Every call of `touch`, in order.
     pub(in crate::server) touched: Mutex<Vec<(PathBuf, u64)>>,
@@ -714,7 +715,7 @@ impl BlockingGate {
 }
 
 impl Disk for FakeDisk {
-    fn space(&self, path: &Path) -> io::Result<Space> {
+    fn space(&self, _path: &Path) -> io::Result<Space> {
         let gate = self
             .space_gate
             .lock()
@@ -728,10 +729,7 @@ impl Disk for FakeDisk {
             return Err(io::Error::from(io::ErrorKind::PermissionDenied));
         }
         let set = *self.space.lock().unwrap_or_else(PoisonError::into_inner);
-        match set {
-            Some(space) => Ok(space),
-            None => SystemDisk.space(path),
-        }
+        Ok(set.unwrap_or(ROOMY))
     }
 
     fn link(&self, from: &Path, to: &Path) -> io::Result<()> {
