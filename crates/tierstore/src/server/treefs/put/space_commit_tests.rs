@@ -486,6 +486,9 @@ fn the_sweep_thread_sweeps_and_ends_with_the_space() {
     let dir = nonce(&space);
     let _ = staged(&space, dir, "a.part", b"a");
     rig.rig.clock.advance(43_200_000);
+    // A request names the directory after the stage TTL, so no sweep lets go of it: the lookups
+    // below find it whenever the thread's first sweep comes.
+    assert!(space.getattr(dir).is_ok());
     space.start_sweep(Duration::from_millis(1)).unwrap();
     until(|| space.lookup(dir, "a.part").unwrap().is_none());
     drop(space);
