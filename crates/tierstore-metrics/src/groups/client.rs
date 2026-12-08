@@ -125,6 +125,8 @@ group! {
             COUNT;
         held_bytes: GaugeVec<()> = "held_bytes",
             "Bytes of the cache held by clients.";
+        closed_bytes: GaugeVec<()> = "closed_bytes",
+            "Bytes on the cache device of closed entries, which no process has open.";
         holds: GaugeVec<()> = "holds",
             "Holds of clients on packs.";
         admission_refusals_total: CounterVec<AdmissionReason> = "admission_refusals_total",

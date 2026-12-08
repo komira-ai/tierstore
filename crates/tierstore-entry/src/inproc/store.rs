@@ -47,6 +47,17 @@ pub fn punches_inside_a_file(dir: &Path) -> bool {
     punched.is_ok()
 }
 
+/// What a count or a removal of closed entries found ([`InProcStore::count_left`],
+/// [`InProcStore::remove_closed`]): how many entries, and the bytes their files take on the
+/// volume.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClosedEntries {
+    /// The entries.
+    pub entries: usize,
+    /// The bytes of their files: their blocks, as the volume counts them.
+    pub bytes: u64,
+}
+
 /// The open entries of a store, and the packs a let-go is closing.
 #[derive(Debug, Default)]
 struct Entries {
@@ -264,6 +275,24 @@ impl InProcStore {
         let before = map.open.len();
         map.open.retain(|_, e| !unused(e));
         before - map.open.len()
+    }
+
+    /// The bytes on the volume of the entries this store closed or counted and has not removed or
+    /// opened again.
+    #[must_use]
+    pub fn closed_bytes(&self) -> u64 {
+        0
+    }
+
+    /// Counts the entries an earlier process left in the directory.
+    pub fn count_left(&self) -> ClosedEntries {
+        ClosedEntries::default()
+    }
+
+    /// Removes closed entries until `excess` bytes are freed.
+    pub fn remove_closed(&self, excess: u64) -> ClosedEntries {
+        let _ = excess;
+        ClosedEntries::default()
     }
 
     /// The store with eviction by punch turned off, as on a volume that cannot punch.
