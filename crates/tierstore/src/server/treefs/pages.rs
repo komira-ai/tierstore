@@ -8,12 +8,14 @@
 //! process vouches only for what it served itself, and for no file a read of which it could not
 //! answer whole:
 //!
-//! - A file is *vouched for* once this process answered an open of it without `KEEP_CACHE`, which
+//! - A file is *vouched for* once this process answers an open of it without `KEEP_CACHE`, which
 //!   drops its pages (the kernel does so in the opener, before any of its reads), after it had the
 //!   kernel drop the file's attributes, so that a size a short READ left is asked again
 //!   ([`Pages::drop_attrs`], a `FUSE_NOTIFY_INVAL_INODE` of the attributes alone: it waits on no
-//!   page, so it is written inline, on the thread that answers the open). Every later open of it
-//!   keeps the cache. A process starts vouching for none: what the kernel kept from the process
+//!   page, so it is written inline, on the thread that answers the open). It is vouched for before
+//!   the answer is written, since the opener may open the file again as soon as the kernel has it,
+//!   and no longer if the kernel does not take the answer ([`Pages::unvouch`]). Every later open of
+//!   it keeps the cache. A process starts vouching for none: what the kernel kept from the process
 //!   before (a restart, a hand-over, a cache that lost its index) is dropped at the first open of
 //!   each file.
 //! - A file is *doubted* once a read or an open of it is answered `EIO` ([`Pages::doubt`]): it is
@@ -174,11 +176,23 @@ impl Pages {
         }
     }
 
-    /// The kernel took the answer to an open of `ino` that did not keep its pages, after
-    /// [`Pages::drop_attrs`]: it has dropped them, and every page of it from now on is one this
-    /// process served.
+    /// An answer to an open of `ino` that does not keep its pages is about to be written, after
+    /// [`Pages::drop_attrs`]: once the kernel takes it, it drops them, and every page of it from
+    /// then on is one this process served. Another open of it answered from now on keeps its
+    /// pages, even one whose answer the kernel takes before this one's: what it reads before the
+    /// opener of this one has the pages dropped may be what the kernel kept, as when the other
+    /// open is answered after this one is taken and before that opener drops them.
     pub(super) fn vouch(&self, ino: u64) {
         self.mark(ino, Mark::Vouched);
+    }
+
+    /// The kernel did not take the answer to the open of `ino` [`Pages::vouch`] was for: it dropped
+    /// nothing, and this process vouches for its pages no longer. A doubt since is kept.
+    pub(super) fn unvouch(&self, ino: u64) {
+        let mut shard = locked(self.shard(ino));
+        if shard.get(&ino) == Some(&Mark::Vouched) {
+            let _ = shard.remove(&ino);
+        }
     }
 
     /// A read or an open of `ino` was answered `EIO`: this process vouches for its pages no

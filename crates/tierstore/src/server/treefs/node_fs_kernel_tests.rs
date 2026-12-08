@@ -13,7 +13,9 @@ use crate::server::treefs::backing::{FILE, Saved};
 use crate::server::treefs::core::FIXED_MTIME;
 use crate::server::treefs::ino;
 use crate::server::treefs::serving::Serving;
-use crate::server::treefs::testing::{Built, FakeKernel, Rig, file, sample, sha, with_fuse};
+use crate::server::treefs::testing::{
+    Answered, Built, FakeKernel, Rig, file, sample, sha, with_fuse,
+};
 use crate::tree_manifest::TreeDigest;
 
 /// A rig, and its core served on a mount of its mountpoint.
@@ -178,10 +180,14 @@ fn the_namespace_can_be_passed_through_and_not_listed_and_a_tree_resolves_at_the
 }
 
 /// Asserts that what is below a tree's root is kept by the kernel: a name that is there, a name
-/// that is not (a negative entry), a link's target and the bytes of a file read twice cost the
-/// core one request each, and the second open of a file is a request and its read is not.
+/// that is not (a negative entry) and a link's target cost the core one request each; and that a
+/// file read twice is opened twice, the first open answered without `FOPEN_KEEP_CACHE` (it drops
+/// what the kernel kept before this process) and the second with it, so that the second read may
+/// be answered from the pages the first one filled. Whether it is, the kernel decides (it may have
+/// reclaimed them), so the READs are not counted: they are shown with the opens when the answers
+/// are not these.
 #[test]
-fn what_is_below_a_tree_root_is_asked_of_the_core_once() {
+fn what_is_below_a_tree_root_is_asked_once_and_a_second_open_keeps_a_files_pages() {
     with_mount("tfs-fuse-cache", |m| {
         let _ = std::fs::metadata(m.at("bin/cc")).unwrap();
         let _ = std::fs::metadata(m.at("bin/nothing.h")).unwrap_err();
@@ -198,11 +204,33 @@ fn what_is_below_a_tree_root_is_asked_of_the_core_once() {
         }
         assert_eq!(m.served("lookup"), lookups);
         assert_eq!(m.served("readlink"), links);
+        let cc = std::fs::metadata(m.at("bin/cc")).unwrap().ino();
         let first = std::fs::read(m.at("bin/cc")).unwrap();
         let second = std::fs::read(m.at("bin/cc")).unwrap();
         assert_eq!(first, second);
-        assert_eq!(m.served("open"), 2);
-        assert_eq!(m.served("read"), 1);
+        let answered = m.rig.core.answered.lock().unwrap().clone();
+        let opens: Vec<(u64, bool)> = answered
+            .iter()
+            .filter_map(|answer| match *answer {
+                Answered::Open { ino, fh, keep } if ino == cc => Some((fh, keep)),
+                _ => None,
+            })
+            .collect();
+        let kept: Vec<bool> = opens.iter().map(|&(_, keep)| keep).collect();
+        assert_eq!(kept, [false, true], "{answered:?}");
+        assert_eq!(m.served("open"), 2, "{answered:?}");
+        // Every READ is of a handle of those opens, and the first open, which dropped the pages,
+        // had at least one.
+        let reads: Vec<(u64, u64, u32)> = answered
+            .iter()
+            .filter_map(|answer| match *answer {
+                Answered::Read { fh, offset, size } => Some((fh, offset, size)),
+                Answered::Open { .. } => None,
+            })
+            .collect();
+        let of = |open: usize| reads.iter().filter(|read| read.0 == opens[open].0).count();
+        assert!(of(0) >= 1, "{answered:?}");
+        assert_eq!(of(0) + of(1), reads.len(), "{answered:?}");
     });
 }
 
