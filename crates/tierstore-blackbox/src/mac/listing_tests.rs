@@ -29,12 +29,14 @@ fn no_line_at_the_point_is_nothing() {
     assert_eq!(at_point(beside), At::Nothing);
 }
 
-/// Asserts that a disk image, an NFS export of another server and a non-NFS file system of the
-/// loopback address at the point are each another file system, with their line.
+/// Asserts that a disk image, an NFS export of another server, a non-NFS file system of the
+/// loopback address, and a directory of the loopback export (the check's other file system,
+/// `127.0.0.1:/trees`) at the point are each another file system, with their line.
 #[test]
 fn another_file_system_at_the_point_is_named_by_its_line() {
     for line in [
         "/dev/disk4s1 on /private/var/tierstore/fs (hfs, local, nodev, nosuid, noowners, mounted by root)",
+        "127.0.0.1:/trees on /private/var/tierstore/fs (nfs, nodev, nosuid, read-only, mounted by mac-check)",
         "192.0.2.7:/ on /private/var/tierstore/fs (nfs, nodev, nosuid)",
         "127.0.0.1:/ on /private/var/tierstore/fs (smbfs, nodev)",
     ] {

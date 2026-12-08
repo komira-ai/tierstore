@@ -37,9 +37,12 @@
 //!    [`check::NOTICED_WITHIN`] and stay not 200; once the directory is back the node must mount
 //!    it again and answer `/readyz` 200, within [`check::BACK_WITHIN`], the readers read again,
 //!    and the node serve.
-//! 7. Another file system put on the mount point (a disk image): `/readyz` must answer 503 `not
-//!    tierstore's mount: ...` while it is there, within [`check::NOTICED_WITHIN`]; once it is
-//!    removed, the mount must come back as in 6, and the node serve.
+//! 7. Another file system put on the mount point (the `trees` directory of the node's own NFS
+//!    export, `127.0.0.1:/trees`, mounted with `mount_nfs` on the port the node records in its
+//!    runtime directory: a farm Mac job may mount an NFS export of the loopback address below its
+//!    directory, and may not make a disk image): `/readyz` must answer 503 `not tierstore's
+//!    mount: ...` while it is there, within [`check::NOTICED_WITHIN`]; once it is unmounted, the
+//!    mount must come back as in 6, and the node serve.
 //! 8. The mount taken away (`umount -f`) while the node holds more than 10240 descriptors, the
 //!    number from which macOS refuses to start a program with one (the check holds 10,400 idle
 //!    connections to its S3 front, and `/metricz`'s `process_open_fds` must count more than

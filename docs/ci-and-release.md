@@ -784,8 +784,10 @@ has the examples compiled in (a test holds them equal to `examples/`, each examp
 left out by name, `tierstore_examples::bundled::LEFT_OUT`), writes them below
 `<root>/e`, and runs each against the `tierstore` the release's package put below the root
 (`usr/libexec/tierstore/tierstore` on Linux, `tierstore` on a Mac), with `<root>/usr/bin` searched
-first for the client. It prints `PASS` and the report of each example that passed and `FAIL` and
-what differs of each that did not, and exits 1 when one failed, which fails the test.
+first for the client, then the program's own `PATH`, or `/usr/bin:/bin` when it has none (a farm
+Mac job gives it none, and the Mac's `make` and `cc` are in `/usr/bin`). It prints `PASS` and the
+report of each example that passed and `FAIL` and what differs of each that did not, and exits 1
+when one failed, which fails the test.
 
 `release.yml`'s `check-examples` (after `publish`, under the release condition, `contents: read`
 and `id-token: write`) calls `mac-check.yml` with the release's tag and commit and `check:
