@@ -1,4 +1,4 @@
-# The LanceDB example: LanceDB 0.41.0, from Python, keeps a table of vectors and its vector index
+# The LanceDB example: LanceDB 0.41.0, from Node, keeps a table of vectors and its vector index
 # on tierstore's S3 front.
 #
 # - create: the nearest neighbours of each query by brute force (no store), then the table
@@ -11,8 +11,11 @@
 #   request to the cold tier but the listings of the table's versions.
 
 [client]
-program      = "lancedb-python"
-version_args = ["-c", "import lancedb; print('lancedb', lancedb.__version__)"]
+program      = "lancedb-node"
+version_args = [
+  "-e",
+  "const path = require('node:path'); const main = require('node:module').createRequire(process.execPath).resolve('@lancedb/lancedb'); console.log('lancedb', require(path.join(path.dirname(main), '..', 'package.json')).version)",
+]
 version      = "lancedb 0.41.0"
 
 [env]
@@ -26,26 +29,26 @@ AWS_EC2_METADATA_DISABLED = "true"
 [[step]]
 name     = "create"
 commands = [
-  { argv = ["lancedb-python", "${example}/vectors.py", "generate", "s3://${bucket}/db"], stdout = "nearest.json" },
-  { argv = ["lancedb-python", "${example}/vectors.py", "create", "s3://${bucket}/db"], stdout = "create.json" },
+  { argv = ["lancedb-node", "${example}/vectors.js", "generate", "s3://${bucket}/db"], stdout = "nearest.json" },
+  { argv = ["lancedb-node", "${example}/vectors.js", "create", "s3://${bucket}/db"], stdout = "create.json" },
 ]
 
 [[step]]
 name     = "commit"
 commands = [
-  { argv = ["lancedb-python", "${example}/vectors.py", "commit", "s3://${bucket}/db"], stdout = "commit.json" },
+  { argv = ["lancedb-node", "${example}/vectors.js", "commit", "s3://${bucket}/db"], stdout = "commit.json" },
 ]
 
 [[step]]
 name     = "query1"
 commands = [
-  { argv = ["lancedb-python", "${example}/vectors.py", "query", "s3://${bucket}/db"], stdout = "query1.json" },
+  { argv = ["lancedb-node", "${example}/vectors.js", "query", "s3://${bucket}/db"], stdout = "query1.json" },
 ]
 
 [[step]]
 name     = "query2"
 commands = [
-  { argv = ["lancedb-python", "${example}/vectors.py", "query", "s3://${bucket}/db"], stdout = "query2.json" },
+  { argv = ["lancedb-node", "${example}/vectors.js", "query", "s3://${bucket}/db"], stdout = "query2.json" },
 ]
 
 [[check]]

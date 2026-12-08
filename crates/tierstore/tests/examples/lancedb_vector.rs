@@ -1,7 +1,7 @@
-//! The LanceDB example (examples/lancedb-vector): LanceDB 0.41.0, from Python, on tierstore. CI
-//! installs it (uv, CPython and every wheel pinned by version and SHA-256: ci.yml and the
-//! example's requirements.txt) as `lancedb-python`; where that is not on `PATH` each test says so
-//! on stderr and ends.
+//! The LanceDB example (examples/lancedb-vector): LanceDB 0.41.0, from Node, on tierstore. CI
+//! installs it (Node and npm pinned by version and SHA-256 in ci.yml, every package by the
+//! integrity hash in the example's package-lock.json) beside a Node it calls `lancedb-node`; where
+//! that is not on `PATH` each test says so on stderr and ends.
 
 use std::path::PathBuf;
 
