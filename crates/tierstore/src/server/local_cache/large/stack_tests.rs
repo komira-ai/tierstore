@@ -38,7 +38,7 @@ use crate::server::{Server, ServerConfig};
 const BOOT: BootId = BootId([9; 16]);
 
 /// A cache read through the S3 front, with the read path of a stack attached.
-struct Front {
+pub(super) struct Front {
     rig: Rig,
     server: Arc<Server>,
     config: ServerConfig,
@@ -47,7 +47,7 @@ struct Front {
 impl Front {
     /// A cache in a directory called `name`, whose `whole_fill_limit` is one cell, with `stack`
     /// attached.
-    fn over(name: &str, stack: &Stack) -> Self {
+    pub(super) fn over(name: &str, stack: &Stack) -> Self {
         let rig = Rig::with(name, |cache| cache.whole_limit = LIMIT);
         rig.clock.set(NOW);
         assert!(rig.cache.route_large(stack.large()));
@@ -65,14 +65,14 @@ impl Front {
 
     /// Puts `objects` in the cache's own upstream, whose GET the front's read sends first (the
     /// stack's upstream is the engine's; in production both are one store).
-    async fn holds(&self, objects: &[(&str, &Bytes)]) {
+    pub(super) async fn holds(&self, objects: &[(&str, &Bytes)]) {
         for (key, bytes) in objects {
             self.rig.put(key, bytes).await;
         }
     }
 
     /// A signed GET of `key`: the status and the body.
-    async fn get(&self, key: &str) -> (StatusCode, Vec<u8>) {
+    pub(super) async fn get(&self, key: &str) -> (StatusCode, Vec<u8>) {
         let uri = format!("/{BUCKET}/{key}");
         let request: Request<Full<Bytes>> = sign(&self.config, "GET", &uri, &[], b"");
         let response = self.server.handle(request).await;
@@ -83,7 +83,7 @@ impl Front {
 }
 
 /// The fake upstream with `key` stored as `bytes` at `g`, with a hot copy.
-fn holding(objects: &[(&str, &Bytes, Generation)]) -> Arc<FakeUpstream> {
+pub(super) fn holding(objects: &[(&str, &Bytes, Generation)]) -> Arc<FakeUpstream> {
     let upstream = Arc::new(FakeUpstream::new());
     for (key, bytes, g) in objects {
         let size = bytes.len() as u64;
@@ -112,7 +112,12 @@ fn disk(total: u64, free: u64) -> Arc<FakeDisk> {
 
 /// The parts of a stack at `root` with `budget`, the layout of the release before in `legacy`,
 /// on a file system of 1 TiB that is half free.
-fn parts(root: &Path, budget: u64, legacy: &Path, upstream: &Arc<FakeUpstream>) -> StackParts {
+pub(super) fn parts(
+    root: &Path,
+    budget: u64,
+    legacy: &Path,
+    upstream: &Arc<FakeUpstream>,
+) -> StackParts {
     StackParts {
         root: root.to_owned(),
         budget,
@@ -132,12 +137,12 @@ fn parts(root: &Path, budget: u64, legacy: &Path, upstream: &Arc<FakeUpstream>) 
 
 /// Waits until nothing holds the store any more: the stack, the engine and the cache are gone,
 /// and with them every lock of the store's data files.
-async fn gone(store: Weak<InProcStore>) {
+pub(super) async fn gone(store: Weak<InProcStore>) {
     wait_until("the store is dropped", || store.upgrade().is_none()).await;
 }
 
 /// Waits until no entry of `stack` is held (the engine's fills and the front's reads are done).
-async fn settled(stack: &Stack) {
+pub(super) async fn settled(stack: &Stack) {
     let free = || stack.store().entries().iter().all(|info| info.holders == 0);
     wait_until("no entry is held", free).await;
 }

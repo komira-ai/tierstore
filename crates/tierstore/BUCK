@@ -1,4 +1,5 @@
 load("//:buildrules.bzl", "cargo_package")
+load(":red_run.bzl", "red_run")
 
 # What this package reads beyond src/, tests/ and build.rs, which a Buck2 action sees only when
 # declared (a unit sees its own src/, tests/ or build.rs alone). The library's tests include the
@@ -61,4 +62,13 @@ export_file(
     src = "tests/stored_formats/fixtures",
     mode = "reference",
     visibility = ["PUBLIC"],
+)
+
+# Not for main: the one hand-over test of the library's test binary, run as a farm
+# action.
+red_run(
+    name = "hand_over_red",
+    bin = ":tierstore-0.3.0_6dd6fb43d4[bin]",
+    filter = "hand_over_tests::a_live_hand_over",
+    out = "hand_over.txt",
 )
