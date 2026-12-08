@@ -481,9 +481,7 @@ impl Model {
         self.provider_calls
             .push((method.to_owned(), source.run.clone()));
         if std::mem::take(&mut self.cut) {
-            return Err(Asked::Again(
-                "NoAnswer: operation was canceled".to_owned(),
-            ));
+            return Err(Asked::Again("NoAnswer: operation was canceled".to_owned()));
         }
         Ok(())
     }
