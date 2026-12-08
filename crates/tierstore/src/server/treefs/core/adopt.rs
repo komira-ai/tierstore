@@ -67,8 +67,9 @@ impl Core {
     }
 
     /// Makes the open `fh` of the file `ino` again if an earlier process gave it out and no read
-    /// made it again yet (`Core::read_reopens`), as [`Core::read_open`] does; nothing for any
-    /// other handle.
+    /// made it again yet (`Core::read_reopens`), as [`Core::read_open`] does, and has the kernel
+    /// drop what it kept of the file unless this process vouches for it (`pages.rs`); nothing for
+    /// any other handle.
     ///
     /// # Errors
     /// Those of an open for the handle that is made again, but that it is never `ENOENT` or
@@ -98,6 +99,9 @@ impl Core {
             error => error,
         })?;
         self.handles.insert_if_absent(fh, handle);
+        // The pages the kernel kept of the file were read from the process before, which this one
+        // does not vouch for (`pages.rs`).
+        self.pages.distrust(ino);
         Ok(())
     }
 
