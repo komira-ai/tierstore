@@ -1,17 +1,18 @@
 //! `channels decide`: whether a release that is in `testing` goes on to the public channels.
 //!
 //! The release was published to testing (`releases/<V>/` without `latest.json`, the apt suite
-//! `testing`), installed from there on clean machines, and put on the lab through hostkeeper when
-//! the lab is configured. The job `promote-check` runs this rule over the results of those jobs
-//! (`--result NAME=RESULT`, the `needs.<job>.result` of each) and of the farm's setting
-//! (`--farm-enabled`, the output of `farm-check`), and `promote=true` is what the jobs that make
-//! the release public wait for.
+//! `testing`), installed from there on clean machines, its examples run against it on a clean
+//! install on the farm, and put on the lab through hostkeeper when the lab is configured. The job
+//! `promote-check` runs this rule over the results of those jobs (`--result NAME=RESULT`, the
+//! `needs.<job>.result` of each) and of the farm's setting (`--farm-enabled`, the output of
+//! `farm-check`), and `promote=true` is what the jobs that make the release public wait for.
 //!
 //! | stage | result that lets the release go on |
 //! |---|---|
 //! | `testing-upload`, `testing-apt-write`, `testing-rpm-write` | `success` (a job without its settings ends green) |
 //! | `testing-apt-write-2`, `testing-apt-write-3`, `testing-rpm-write-2`, `testing-rpm-write-3` | `success`, or `skipped` (the first write did not lose the race) |
 //! | `check-apt`, `check-rpm`, `check-brew`, `check-install-sh` | `success`, or `skipped` (nothing was published to check) |
+//! | `check-examples` | `success` (the examples on a clean install on the farm, `mac-check.yml`) |
 //! | `farm-check` | `success` |
 //! | `farm`, `soak` | both `success` when the lab is configured; both `skipped` when it is not (a notice, and the release goes on) |
 //!
@@ -25,7 +26,7 @@ use crate::Error;
 use crate::release::append_output;
 
 /// The stages the rule reads, in the order it names them.
-pub const STAGES: [&str; 14] = [
+pub const STAGES: &[&str] = &[
     "testing-upload",
     "testing-apt-write",
     "testing-apt-write-2",
@@ -36,6 +37,7 @@ pub const STAGES: [&str; 14] = [
     "check-apt",
     "check-rpm",
     "check-brew",
+    "check-examples",
     "check-install-sh",
     "farm-check",
     "farm",

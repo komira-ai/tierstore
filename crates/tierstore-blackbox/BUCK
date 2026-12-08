@@ -1,6 +1,7 @@
 load("@buildrules//rules/blackbox:defs.bzl", "blackbox_test")
 load("//:buildrules.bzl", "cargo_package")
-load(":blackbox.bzl", "bench_deb", "blackbox_driver", "release_file")
+load(":blackbox.bzl", "archive_member_package", "bench_deb", "blackbox_driver", "release_file")
+load(":ubuntu.bzl", "UBUNTU_NOBLE_C_COMPILER")
 
 # What this package reads beyond src/, tests/ and build.rs, which a Buck2 action sees only when
 # declared: the farm's Mac node file, which the tests of `tierstore-mac-check` (src/mac) install;
@@ -219,6 +220,71 @@ blackbox_test(
     driver = ":fuse_driver",
 )
 
+# The driver of `:examples_linux_x86_64`: `tierstore-examples-check` alone (README.md, "The examples on a clean install").
+blackbox_driver(
+    name = "examples_driver",
+    bins = ":bin",
+    programs = ["tierstore-examples-check"],
+    main = "tierstore-examples-check",
+)
+
+# The examples of examples/ on a clean install of the release on Linux (`buck2 test`; README.md, "The examples on a clean install"): the bare
+# base image, the release's own .deb, sccache (the client of the compiler-cache example, its release's program as a package) and Ubuntu's gcc and
+# make (`ubuntu.bzl`) unpacked onto it, and `tierstore-examples-check` run with that root, which runs every example against
+# `/usr/libexec/tierstore/tierstore`. release.yml's `check-examples` runs it with the .deb the release published:
+# `-c blackbox.tierstore_deb_url=... -c blackbox.tierstore_deb_sha256=... -c blackbox.tierstore_deb_size=...`. Without them the .deb is no target
+# anyone can build (`release_file`), so the test is incompatible: it runs a release's own package or nothing.
+blackbox_test(
+    name = "examples_linux_x86_64",
+    # The farm's one base image, as `released` has it.
+    image = "docker://docker.io/library/ubuntu@sha256:f610ab94648195aa356059f5b41d6085c9d4d903c072430cdd1af7bdb646106b",
+    packages = [
+        ":tierstore_deb",
+        ":sccache_linux_x86_64",
+    ] + UBUNTU_NOBLE_C_COMPILER,
+    driver = ":examples_driver",
+)
+
+# The examples on a clean install of the release on a farm Mac (`buck2 test`; README.md, "The examples on a clean install"): a fresh account's
+# root with the release's macOS tarball (`tierstore`), the archive of the Mac check (which holds `tierstore-examples-check`) and sccache; `cc` and
+# `make` are the Mac's own (its Command Line Tools). `loopback`: sccache binds a Unix socket below its TMPDIR when it starts its server. release.yml's
+# `check-examples` runs it with the release's two files, as `released_macos_arm64` takes them.
+blackbox_test(
+    name = "examples_macos_arm64",
+    platform = "macos-arm64",
+    access = ["loopback"],
+    packages = [
+        ":tierstore_macos",
+        ":tierstore_mac_check_macos",
+        ":sccache_macos_arm64",
+    ],
+    driver_in_package = "tierstore-mac-check/tierstore-examples-check",
+)
+
+# sccache 0.19.0, the version the compiler-cache example pins (examples/build-cache/example.toml), from its release: the program alone at
+# `usr/bin/sccache`, where `tierstore-examples-check` looks for the client before its PATH. The archive holds 22 MB; 32 MiB bounds its unpacking.
+archive_member_package(
+    name = "sccache_linux_x86_64",
+    url = "https://github.com/mozilla/sccache/releases/download/v0.19.0/sccache-v0.19.0-x86_64-unknown-linux-musl.tar.gz",
+    sha256 = "aa73c7270c997894038c0d8f0d297865f57569e1687883322bc431713d4bb9dd",
+    size = 9879308,
+    member = "sccache-v0.19.0-x86_64-unknown-linux-musl/sccache",
+    dest = "usr/bin/sccache",
+    max_output = 32 * 1024 * 1024,
+)
+
+# The same for a Mac, as a gzip'd tar (a Mac test's package). The archive holds 17 MB.
+archive_member_package(
+    name = "sccache_macos_arm64",
+    url = "https://github.com/mozilla/sccache/releases/download/v0.19.0/sccache-v0.19.0-aarch64-apple-darwin.tar.gz",
+    sha256 = "a35a0b7d622618774bc1bb8102d72562dfb21e619f88b153b370d7f89bc286af",
+    size = 8161190,
+    member = "sccache-v0.19.0-aarch64-apple-darwin/sccache",
+    dest = "usr/bin/sccache",
+    max_output = 32 * 1024 * 1024,
+    tar_gz = True,
+)
+
 # The release's macOS build as a black-box test on a farm Mac (`buck2 test`; README.md, "The Mac check"): the release's macOS tarball (`tierstore`)
 # and the archive of the check (`tierstore-mac-check/tierstore-mac-check`) put onto a fresh root in the job's directory, and the check run from
 # it with that root, as the job's account (not root), with Unix sockets and mounts below the job's directory. release.yml's `check-mac` runs it
@@ -268,6 +334,13 @@ blackbox_test(
     driver_in_package = "tierstore-mac-check/tierstore-mac-check",
 )
 
+# The release's `tierstore_<version>_amd64.deb`: the package `examples_linux_x86_64` unpacks.
+release_file(
+    name = "tierstore_deb",
+    candidate = "tierstore_deb",
+    waiting = ":waiting_on_release_keys",
+)
+
 # The release's `tierstore-<commit>-macos-arm64.tar.gz`: `tierstore` and `THIRD-PARTY-LICENSES.txt` at its top.
 release_file(
     name = "tierstore_macos",
@@ -275,7 +348,7 @@ release_file(
     waiting = ":waiting_on_release_keys",
 )
 
-# The release's `tierstore-mac-check-<commit>-macos-arm64.tar.gz`: the check and its licence notice in `tierstore-mac-check/`.
+# The release's `tierstore-mac-check-<commit>-macos-arm64.tar.gz`: the check, `tierstore-examples-check` and their licence notice in `tierstore-mac-check/`.
 release_file(
     name = "tierstore_mac_check_macos",
     candidate = "tierstore_mac_check_macos",

@@ -14,14 +14,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rustix::io::Errno;
 
 use super::error::PutError;
+#[cfg(target_os = "linux")]
 use super::space::PutSpace;
 use super::store::StagedStore;
-use super::testing::{DEADLINE, OWNER, START_MS, dir, settings, written};
+#[cfg(target_os = "linux")]
+use super::testing::{DEADLINE, OWNER};
+use super::testing::{START_MS, dir, settings, written};
+#[cfg(target_os = "linux")]
 use super::upload::Uploader;
 use crate::Backend;
 use crate::server::local_cache::testing::{Rig as NodeRig, pattern};
 use crate::server::local_cache::{Disk, LocalCache, Space, SystemDisk};
+#[cfg(target_os = "linux")]
 use crate::server::treefs::in_process::InProcess;
+#[cfg(target_os = "linux")]
 use crate::server::treefs::locked;
 
 /// The bytes of each object the cache holds, and of each put.
@@ -140,7 +146,8 @@ impl Node {
 
 /// The put directory of a [`Node`] at its floor, served as a node serves it ([`PutSpace`]), for
 /// the tests of its requests (`put_fs_tests.rs`): its creates and writes reach the cache's room
-/// as those of a mount do.
+/// as those of a mount do. Linux only, as those tests are: [`PutSpace::store`] is.
+#[cfg(target_os = "linux")]
 pub(in crate::server::treefs) struct NodeSpace {
     /// The put directory.
     pub space: Arc<PutSpace>,
@@ -150,6 +157,7 @@ pub(in crate::server::treefs) struct NodeSpace {
     volume: Arc<Volume>,
 }
 
+#[cfg(target_os = "linux")]
 impl NodeSpace {
     /// A put directory on the volume of a [`Node::at_its_floor`].
     pub(in crate::server::treefs) async fn at_its_floor(name: &str) -> Self {

@@ -1,5 +1,5 @@
 """`blackbox_driver`: the driver of a `blackbox_test` (buildrules' rules/blackbox) of this crate; `bench_deb`: a Buck2-built binary as a .deb;
-`release_file`: a file a release passes.
+`release_file`: a file a release passes; `archive_member_package`: one program of a pinned release archive as a package.
 
 The rule runs its driver as one program with one argument, the root the packages were unpacked onto. This crate's drivers, `tierstore-blackbox`
 and `tierstore-bench`, take `fake-s3` from beside their own binary under a root (src/driver.rs, src/bench/args.rs), so the binaries are copied
@@ -14,6 +14,7 @@ root alone (src/driver.rs). Another program's flags stay in its RunInfo.
 
 load("@buildrules//rules/blackbox:checks.bzl", "candidate_keys", "check_candidate")
 load("@buildrules//rules/core:pinned_file.bzl", "pinned_file")
+load("@buildrules//rules/core:unpack.bzl", "UNPACK", "unpack_cmd")
 
 _PROGRAMS = ["tierstore-blackbox", "fake-s3"]
 
@@ -102,3 +103,65 @@ def release_file(name, candidate, waiting, visibility = None):
         native.filegroup(name = name, srcs = [], target_compatible_with = [waiting], visibility = visibility)
         return
     pinned_file(name = name, url = pin.url, sha256 = pin.sha256, size_bytes = pin.size, visibility = visibility)
+
+def _member_impl(ctx):
+    archive = ctx.attrs.archive[DefaultInfo].default_outputs[0]
+    tree = ctx.actions.declare_output(ctx.label.name + ".unpacked", dir = True)
+
+    # buildrules' pinned `unpack`, with the archive's digest, size and a bound on what it may decompress to (rules/core/unpack.bzl).
+    ctx.actions.run(
+        unpack_cmd(ctx.label, ctx.attrs._unpack, archive, tree, ctx.attrs.sha256, ctx.attrs.size, ctx.attrs.max_output, 0, "tar.gz"),
+        category = "unpack",
+        identifier = ctx.label.name,
+    )
+    out = ctx.actions.declare_output(ctx.label.name + (".tar.gz" if ctx.attrs.tar_gz else ".deb"))
+
+    # The toy's packer, as `bench_deb`: the member at `dest`, mode 0755, in a Debian package (a Linux test's package) or, with `tar_gz`, a gzip'd
+    # tar (a Mac test's).
+    ctx.actions.run(
+        cmd_args(
+            ctx.attrs._pack[RunInfo],
+            "pack",
+            "--out",
+            out.as_output(),
+            "--file",
+            cmd_args(ctx.attrs.dest, "=", tree.project(ctx.attrs.member), delimiter = ""),
+            ["--tar-gz"] if ctx.attrs.tar_gz else [],
+        ),
+        category = "pack",
+        identifier = ctx.label.name,
+    )
+    return [DefaultInfo(default_output = out)]
+
+_archive_member_package = rule(
+    impl = _member_impl,
+    attrs = {
+        "archive": attrs.dep(),
+        "dest": attrs.string(),
+        "max_output": attrs.int(),
+        "member": attrs.string(),
+        "sha256": attrs.string(),
+        "size": attrs.int(),
+        "tar_gz": attrs.bool(default = False),
+        "_pack": attrs.exec_dep(default = "buildrules//rules/blackbox/toy:toy", providers = [RunInfo]),
+        "_unpack": attrs.exec_dep(default = UNPACK, providers = [RunInfo]),
+    },
+)
+
+def archive_member_package(name, url, sha256, size, member, dest, max_output, tar_gz = False, visibility = None):
+    """The program `member` (its path in the archive) of the release archive (a .tar.gz) at `url`, pinned by `sha256` and `size`, as a package that
+    puts it at `dest` (no leading slash): a Debian package, or with `tar_gz` a gzip'd tar, the form a Mac test's package takes. A project that
+    publishes its program as an archive and no package (a client an example runs) goes onto a test's root this way. `max_output` bounds the bytes
+    the archive may decompress to."""
+    pinned_file(name = name + "_archive", url = url, sha256 = sha256, size_bytes = size)
+    _archive_member_package(
+        name = name,
+        archive = ":" + name + "_archive",
+        dest = dest,
+        max_output = max_output,
+        member = member,
+        sha256 = sha256,
+        size = size,
+        tar_gz = tar_gz,
+        visibility = visibility,
+    )

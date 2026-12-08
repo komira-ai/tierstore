@@ -224,9 +224,13 @@ impl Drop for Work {
     }
 }
 
-/// The node's cache, over an [`Upstream`], in the directory `cache` of `dir`, opened on `work`.
-fn node_cache(cache: &Path, upstream: &Arc<Upstream>, work: &Work) -> LocalCache {
-    let mut config = CacheConfig::new(cache, 1 << 30, vec![("cas/".to_owned(), true)]);
+/// The budget of a rig's cache, but where a test sets its own (`Rig::budgeted`).
+const BUDGET: u64 = 1 << 30;
+
+/// The node's cache of `budget` bytes, over an [`Upstream`], in the directory `cache` of `dir`,
+/// opened on `work`.
+fn node_cache(cache: &Path, upstream: &Arc<Upstream>, work: &Work, budget: u64) -> LocalCache {
+    let mut config = CacheConfig::new(cache, budget, vec![("cas/".to_owned(), true)]);
     crate::server::local_cache::testing::never_expires(&mut config);
     let backend: Arc<dyn Backend> = upstream.clone();
     let handle = work.handle();
@@ -363,6 +367,12 @@ impl Rig {
         Self::made(name, built, (OWNER, TREE_LIST_RAM), false)
     }
 
+    /// A rig whose cache holds at most `budget` bytes: a fill of a blob larger than that is
+    /// refused `no space`.
+    pub(in crate::server) fn budgeted(name: &str, built: Built, budget: u64) -> Self {
+        Self::made_with(name, built, (OWNER, TREE_LIST_RAM), (true, budget))
+    }
+
     /// A second core over the same cache, with a table of tree numbers and a runtime directory of
     /// its own: what a restart makes, before it attaches anything.
     pub(in crate::server) fn second_core(&self) -> Arc<Core> {
@@ -393,6 +403,15 @@ impl Rig {
         (owner, cap): ((u32, u32), u64),
         count_lookups: bool,
     ) -> Self {
+        Self::made_with(name, built, (owner, cap), (count_lookups, BUDGET))
+    }
+
+    fn made_with(
+        name: &str,
+        built: Built,
+        (owner, cap): ((u32, u32), u64),
+        (count_lookups, budget): (bool, u64),
+    ) -> Self {
         let dir = TestDir::under(std::env::temp_dir(), name);
         let cache = dir.path().join("cache");
         let runtime = dir.path().join("run");
@@ -402,7 +421,7 @@ impl Rig {
         }
         let upstream = Arc::new(Upstream::new(built));
         let work = Work::new();
-        let node = node_cache(&cache, &upstream, &work);
+        let node = node_cache(&cache, &upstream, &work, budget);
         let clock = Arc::new(Mono::new());
         let asks = Arc::new(InProcess::new(
             (node.clone(), None),

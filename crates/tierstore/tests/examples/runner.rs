@@ -15,7 +15,7 @@ use tierstore_testkit::dir::TestDir;
 use crate::{scratch, tierstore};
 
 /// The configuration of the stand-in examples.
-const CONFIG: &str = r#"[[interface]]
+pub(crate) const CONFIG: &str = r#"[[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:0"] }
 
@@ -131,7 +131,7 @@ const STOPPED: &str = "tierstore.stop exit status: 0\n";
 const ONE_CHECK: &str = "[[check]]\nname = \"c\"\nobjects = { prefix = \"\" }\n";
 
 /// The first line `tierstore --version` prints.
-fn version() -> String {
+pub(crate) fn version() -> String {
     let out = Command::new(tierstore()).arg("--version").output().unwrap();
     let text = String::from_utf8(out.stdout).unwrap();
     text.lines().next().unwrap().trim().to_owned()
@@ -147,7 +147,7 @@ fn path(p: &Path) -> &str {
 }
 
 /// A page that shows each of `files` as it is.
-fn page_of(files: &[(&str, &str)]) -> String {
+pub(crate) fn page_of(files: &[(&str, &str)]) -> String {
     let blocks: Vec<String> = files
         .iter()
         .map(|(name, text)| format!("```text file={name}\n{text}```\n"))
@@ -179,6 +179,7 @@ fn standin(dir: &TestDir, spec: &str, config: &str, expected: &str) -> Options {
         work: dir.path().join("work"),
         tmp: None,
         config: None,
+        path_before: Vec::new(),
     }
 }
 
@@ -295,6 +296,31 @@ fn an_expected_failure_is_marked_and_fails_the_run_once_it_passes() {
     assert_eq!(report.describe(), format!("! {why}\n"));
 }
 
+/// Asserts `${client_dir}` is the directory the client's program is in: a command that names the
+/// client by it runs the client.
+#[test]
+fn a_command_names_a_file_beside_the_client_by_client_dir() {
+    let dir = scratch("runner-client-dir");
+    let name = tierstore()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let beside = format!("${{client_dir}}/{name}");
+    let text = spec(&[&beside, "--version"], ONE_CHECK).replacen(
+        "{ argv = [",
+        "{ stdout = \"version.txt\", argv = [",
+        1,
+    );
+    let expected = format!("c 0\n{STOPPED}");
+    let options = standin(&dir, &text, CONFIG, &expected);
+    let report = run_ok(&options);
+    assert!(report.passed(), "{}", report.describe());
+    let printed = std::fs::read_to_string(options.work.join("version.txt")).unwrap();
+    assert_eq!(printed.lines().next().unwrap(), version());
+}
+
 /// Asserts a command that exits with another status than 0 ends the run with the step, the
 /// command and the status, and that the closing commands still run, each whatever the one before
 /// did: a closing command that fails is written to their log.
@@ -358,6 +384,16 @@ fn a_run_that_cannot_start_its_programs_says_which() {
     assert_eq!(
         error.to_string(),
         "the client /no/such/client is not installed: No such file or directory (os error 2)"
+    );
+
+    // A bare name the search path does not hold: `${client_dir}` has no value, and a command
+    // that names it never runs, since the check of the client comes first and says it is missing.
+    let dir = scratch("runner-client-not-on-path");
+    let text = spec(&["${client_dir}/x"], ONE_CHECK).replacen(&bin(), "\"no-such-client\"", 1);
+    let error = run_err(&standin(&dir, &text, CONFIG, ""));
+    assert_eq!(
+        error.to_string(),
+        "the client no-such-client is not installed: No such file or directory (os error 2)"
     );
 
     let dir = scratch("runner-client-version");

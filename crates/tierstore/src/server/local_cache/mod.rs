@@ -118,7 +118,9 @@
 //!
 //! The cache keeps its objects under `budget` bytes. Above `high_water` percent of it, and whenever the file system's
 //! free space is under `free_floor` percent, a pass ([`LocalCache::evict`]) removes the least recently used objects
-//! until the cache is down to `low_water` percent and the free space is back at the floor; the count of objects is
+//! until the cache is down to `low_water` percent and the free space is back at the floor, with room past it for the
+//! largest fill refused for the floor since the last pass (so that a fill is not refused for as long as another writer
+//! of the file system keeps it at the floor); the count of objects is
 //! bounded the same way (module `index_bounds`). The order of use is in memory, seeded at start from the files' times
 //! or loaded from the saved index (module `saved_index`), and written back to the files (`utimensat`, once per object
 //! per pass however often it was used) so that a restart keeps it. An object with more than one link is in use by
@@ -518,6 +520,9 @@ pub(super) struct Inner {
     stage_prefix: String,
     /// The bytes of the fills that are running and have no object in the index yet.
     reserved: AtomicU64,
+    /// The most room past the free-space floor that a reservation refused for the floor alone
+    /// needed since the last pass of the eviction, which frees it (`evict_pass`).
+    floor_wanted: AtomicU64,
     /// One permit for each fill that may run; a fill holds one until it ends, and the copy of a
     /// front GET until its body ends and its bytes are written (module `tee`).
     permits: Arc<Semaphore>,
@@ -665,6 +670,7 @@ impl LocalCache {
             staged: AtomicU64::new(0),
             stage_prefix: layout::stage_prefix(),
             reserved: AtomicU64::new(0),
+            floor_wanted: AtomicU64::new(0),
             permits,
             source_permits,
             keeps,

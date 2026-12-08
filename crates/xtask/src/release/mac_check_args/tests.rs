@@ -5,6 +5,7 @@ const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 const REPO: &str = "example/tierstore";
 const TIERSTORE_BYTES: &[u8] = b"the tierstore tarball";
 const CHECK_BYTES: &[u8] = b"the Mac check tarball, a little longer";
+const DEB_BYTES: &[u8] = b"the Debian package for x86_64";
 
 fn scratch(name: &str) -> TestDir {
     let beside = std::env::current_exe().expect("test binary");
@@ -20,22 +21,28 @@ fn check_name() -> String {
     format!("tierstore-mac-check-{COMMIT}-macos-arm64.tar.gz")
 }
 
-/// `dist` holding both files and a `SHA256SUMS` that lists them.
+/// The release's Debian package for x86_64, of the tag `v0.4.0`.
+const DEB_NAME: &str = "tierstore_0.4.0_amd64.deb";
+
+/// `dist` holding the three files and a `SHA256SUMS` that lists them.
 fn dist(dir: &Path) {
     std::fs::write(dir.join(tierstore_name()), TIERSTORE_BYTES).expect("tierstore");
     std::fs::write(dir.join(check_name()), CHECK_BYTES).expect("check");
+    std::fs::write(dir.join(DEB_NAME), DEB_BYTES).expect("deb");
     let sums = format!(
-        "{}  {}\n{}  {}\n",
+        "{}  {}\n{}  {}\n{}  {DEB_NAME}\n",
         Sha256::of(TIERSTORE_BYTES),
         tierstore_name(),
         Sha256::of(CHECK_BYTES),
-        check_name()
+        check_name(),
+        Sha256::of(DEB_BYTES),
     );
     std::fs::write(dir.join(SUMS), sums).expect("sums");
 }
 
 fn args(dir: &Path) -> Args {
     Args {
+        check: Check::Mac,
         dist: dir.to_owned(),
         repository: REPO.to_owned(),
         tag: "v0.4.0".to_owned(),
@@ -94,6 +101,97 @@ fn the_good_input_gives_the_one_args_line_for_the_test_target() {
         std::fs::read_to_string(&a.output).expect("output"),
         format!("earlier=1\n{want}\n")
     );
+}
+
+#[test]
+fn the_examples_check_gives_both_targets_the_debian_package_and_no_mount_properties() {
+    // Asserts the exact line of `--check examples`: the Linux and the Mac target of the examples,
+    // the release's Debian package for x86_64, the macOS tarball and the Mac check's tarball by
+    // URL, digest and size, then the Macs' worker and loopback properties and no mount
+    // properties; and that an empty `--mount-properties`, which it does not read, is no refusal.
+    let dir = scratch("examples");
+    dist(&dir);
+    let a = Args {
+        check: Check::Examples,
+        mount_properties: String::new(),
+        ..args(&dir)
+    };
+    let url = format!("https://github.com/{REPO}/releases/download/v0.4.0");
+    let want = format!(
+        "args=test //crates/tierstore-blackbox:examples_linux_x86_64 \
+         //crates/tierstore-blackbox:examples_macos_arm64 \
+         -c blackbox.tierstore_deb_url={url}/{DEB_NAME} \
+         -c blackbox.tierstore_deb_sha256={} \
+         -c blackbox.tierstore_deb_size={} \
+         -c blackbox.tierstore_macos_url={url}/{} \
+         -c blackbox.tierstore_macos_sha256={} \
+         -c blackbox.tierstore_macos_size={} \
+         -c blackbox.tierstore_mac_check_macos_url={url}/{} \
+         -c blackbox.tierstore_mac_check_macos_sha256={} \
+         -c blackbox.tierstore_mac_check_macos_size={} \
+         -c buildrules_re.macos_aarch64_properties=OSFamily=darwin,arch=arm64 \
+         -c buildrules_re.macos_loopback_properties=loopback=true",
+        Sha256::of(DEB_BYTES),
+        DEB_BYTES.len(),
+        tierstore_name(),
+        Sha256::of(TIERSTORE_BYTES),
+        TIERSTORE_BYTES.len(),
+        check_name(),
+        Sha256::of(CHECK_BYTES),
+        CHECK_BYTES.len(),
+    );
+    assert_eq!(mac_check_args(&a), Ok(vec![want.clone()]));
+    assert_eq!(
+        std::fs::read_to_string(&a.output).expect("output"),
+        format!("{want}\n")
+    );
+}
+
+#[test]
+fn the_examples_check_refuses_a_missing_debian_package_and_empty_properties_it_reads() {
+    // Asserts that `--check examples` refuses its Debian package missing from `dist` and
+    // unlisted in `SHA256SUMS`, which the Mac check does not read, and an empty worker or
+    // loopback property set, naming the flag.
+    let dir = scratch("examples-refused");
+    dist(&dir);
+    let examples = || Args {
+        check: Check::Examples,
+        ..args(&dir)
+    };
+    for (flag, a) in [
+        (
+            "--macos-properties",
+            Args {
+                macos_properties: String::new(),
+                ..examples()
+            },
+        ),
+        (
+            "--loopback-properties",
+            Args {
+                loopback_properties: String::new(),
+                ..examples()
+            },
+        ),
+    ] {
+        assert_eq!(usage(&a), format!("{flag} is empty"));
+    }
+    let sums = dir.join(SUMS);
+    let whole = std::fs::read_to_string(&sums).expect("sums");
+    let without: String = whole
+        .lines()
+        .filter(|l| !l.ends_with(DEB_NAME))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(&sums, without).expect("sums");
+    assert!(mac_check_args(&args(&dir)).is_ok());
+    assert_eq!(
+        failed(&examples()),
+        format!("SHA256SUMS does not list {DEB_NAME}")
+    );
+    std::fs::remove_file(dir.join(DEB_NAME)).expect("rm");
+    let path = dir.join(DEB_NAME);
+    assert!(failed(&examples()).starts_with(&format!("read {}: ", path.display())));
 }
 
 #[test]

@@ -413,6 +413,14 @@ impl Provider {
         (job, seen)
     }
 
+    /// The stage of the source `id`, if it is held, as its preparation reports it: what a test
+    /// waits on for the tree to be placed, since the tree is made on a blocking thread, which no
+    /// count of turns of the scheduler waits for. Linux only, as its one user, `served_tests`.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn seen(&self, id: &SourceId) -> Option<watch::Receiver<Stage>> {
+        self.lock().get(id).map(|held| held.stage.subscribe())
+    }
+
     /// Begins the preparation of `held` again if it failed.
     fn again_if_failed(&self, id: &SourceId, held: &Held) {
         if matches!(*held.stage.borrow(), Stage::Failed(_) | Stage::Unmade(_)) {

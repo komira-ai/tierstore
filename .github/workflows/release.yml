@@ -100,7 +100,11 @@
 #               testing, installs tierstore-<version> with dnf, `rpm -K` accepts the package, the
 #               binary says the release, the unit template and the example are there, no file is
 #               %config, /etc/tierstore is 750 with no config.toml and no start marker, no
-#               instance is enabled). A failure stops the release before anything public changes.
+#               instance is enabled) and check-examples (the examples of examples/ run against the
+#               release installed on a clean system of the build farm: the bare Ubuntu 24.04 image
+#               with the published .deb unpacked, and a fresh account on a farm Mac with the
+#               published tarball; mac-check.yml). A failure stops the release before anything
+#               public changes.
 # 3. the lab    farm-check, farm, soak: hostkeeper installs the Debian package of the suite testing
 #               on the lab and the coordinator moves it. Unless the repository variable
 #               TIERSTORE_LAB_INSTALL is `true`, or without the lab's settings, the stage is
@@ -1109,6 +1113,26 @@ jobs:
     with:
       tag: ${{ needs.plan.outputs.tag }}
       commit: ${{ needs.plan.outputs.commit }}
+      check: mac
+
+  # The examples of examples/ on a clean install of the release, on the farm (mac-check.yml with
+  # `check: examples`; docs/ci-and-release.md, "The examples on a clean install"): the bare Ubuntu
+  # 24.04 image with the release's .deb unpacked onto it, and a fresh account on a farm Mac with the
+  # release's tarball, each by its URL on the release that `publish` made, and in each the
+  # examples runner run against the installed binary. `promote-check` waits for it and promotes
+  # nothing unless it succeeded; the deploy does not wait for it. Its call has the shape of
+  # `check-mac`'s, which the workflow lint holds (crates/xtask/tests/workflows/mac_check.rs).
+  check-examples:
+    needs: [plan, publish]
+    if: ${{ needs.plan.outputs.release == 'true' && github.ref == 'refs/heads/main' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/mac-check.yml
+    with:
+      tag: ${{ needs.plan.outputs.tag }}
+      commit: ${{ needs.plan.outputs.commit }}
+      check: examples
 
   # DEPLOY, the fast lane: the build nodes take the release as soon as the suite `testing` lists
   # its .debs, and not after the install checks, the lab or the promotion, which go on beside it
@@ -2129,11 +2153,12 @@ jobs:
 
   # PROMOTION. promote-check re-reads the results of everything before it (cargo xtask channels
   # decide): the release is promoted when it was published to testing, installed from there on
-  # clean machines, and, if the lab is configured, converged and soaked. An unconfigured lab is
+  # clean machines, its examples passed on a clean install on the farm (`check-examples`), and,
+  # if the lab is configured, converged and soaked. An unconfigured lab is
   # skipped with a notice and does not hold the release. Re-running the failed jobs of a run
   # resumes: every write is write-once or idempotent and this job reads the results again.
   promote-check:
-    needs: [plan, testing-upload, testing-apt-write, testing-apt-write-2, testing-apt-write-3, testing-rpm-write, testing-rpm-write-2, testing-rpm-write-3, check-apt, check-rpm, check-brew, check-install-sh, farm-check, farm, soak]
+    needs: [plan, testing-upload, testing-apt-write, testing-apt-write-2, testing-apt-write-3, testing-rpm-write, testing-rpm-write-2, testing-rpm-write-3, check-apt, check-rpm, check-brew, check-examples, check-install-sh, farm-check, farm, soak]
     if: ${{ !cancelled() && !failure() && needs.plan.outputs.release == 'true' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -2165,12 +2190,13 @@ jobs:
           CHECK_APT: ${{ needs.check-apt.result }}
           CHECK_RPM: ${{ needs.check-rpm.result }}
           CHECK_BREW: ${{ needs.check-brew.result }}
+          CHECK_EXAMPLES: ${{ needs.check-examples.result }}
           CHECK_INSTALL_SH: ${{ needs.check-install-sh.result }}
           FARM_CHECK: ${{ needs.farm-check.result }}
           FARM: ${{ needs.farm.result }}
           SOAK: ${{ needs.soak.result }}
           FARM_ENABLED: ${{ needs.farm-check.outputs.enabled }}
-        run: cargo xtask channels decide --result "testing-upload=$TESTING_UPLOAD" --result "testing-apt-write=$TESTING_APT_WRITE" --result "testing-apt-write-2=$TESTING_APT_WRITE_2" --result "testing-apt-write-3=$TESTING_APT_WRITE_3" --result "testing-rpm-write=$TESTING_RPM_WRITE" --result "testing-rpm-write-2=$TESTING_RPM_WRITE_2" --result "testing-rpm-write-3=$TESTING_RPM_WRITE_3" --result "check-apt=$CHECK_APT" --result "check-rpm=$CHECK_RPM" --result "check-brew=$CHECK_BREW" --result "check-install-sh=$CHECK_INSTALL_SH" --result "farm-check=$FARM_CHECK" --result "farm=$FARM" --result "soak=$SOAK" --farm-enabled "$FARM_ENABLED" --output "$GITHUB_OUTPUT"
+        run: cargo xtask channels decide --result "testing-upload=$TESTING_UPLOAD" --result "testing-apt-write=$TESTING_APT_WRITE" --result "testing-apt-write-2=$TESTING_APT_WRITE_2" --result "testing-apt-write-3=$TESTING_APT_WRITE_3" --result "testing-rpm-write=$TESTING_RPM_WRITE" --result "testing-rpm-write-2=$TESTING_RPM_WRITE_2" --result "testing-rpm-write-3=$TESTING_RPM_WRITE_3" --result "check-apt=$CHECK_APT" --result "check-rpm=$CHECK_RPM" --result "check-brew=$CHECK_BREW" --result "check-examples=$CHECK_EXAMPLES" --result "check-install-sh=$CHECK_INSTALL_SH" --result "farm-check=$FARM_CHECK" --result "farm=$FARM" --result "soak=$SOAK" --farm-enabled "$FARM_ENABLED" --output "$GITHUB_OUTPUT"
 
   # promote-latest: releases/latest.json, the pointer the install script and users follow, replaced
   # by this release after the bucket is read back and held to SHA256SUMS (cargo xtask channels
