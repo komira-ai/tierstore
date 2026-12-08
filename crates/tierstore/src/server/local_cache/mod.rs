@@ -270,6 +270,8 @@ mod swap_tests;
 #[cfg(test)]
 pub(in crate::server) mod testing;
 #[cfg(test)]
+mod testing_gate;
+#[cfg(test)]
 mod tiered_tests;
 #[cfg(test)]
 mod upstream_counts_tests;

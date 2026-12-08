@@ -648,6 +648,10 @@ mod permit_tests;
 mod release_tests;
 
 #[cfg(test)]
+#[path = "placed_zeros_tests.rs"]
+mod zeros_tests;
+
+#[cfg(test)]
 #[path = "tree_read_tests.rs"]
 mod tree_read_tests;
 

@@ -75,6 +75,8 @@ mod map_tests;
 #[cfg(test)]
 mod read_tests;
 #[cfg(test)]
+mod sync_tests;
+#[cfg(test)]
 mod table_tests;
 
 pub use error::RangeError;

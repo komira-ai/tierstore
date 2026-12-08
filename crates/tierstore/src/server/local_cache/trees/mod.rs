@@ -110,6 +110,8 @@ mod start_tests;
 mod table_tests;
 #[cfg(test)]
 pub(in crate::server) mod testing;
+#[cfg(test)]
+mod zeros_tests;
 
 use std::io;
 use std::sync::atomic::AtomicU64;

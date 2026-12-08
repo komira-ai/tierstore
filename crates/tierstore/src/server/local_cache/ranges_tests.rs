@@ -20,7 +20,7 @@ use tokio::sync::Semaphore;
 use crate::server::local_cache::layout::name_of;
 use crate::server::local_cache::metrics::read;
 use crate::server::local_cache::stream::whole;
-use crate::server::local_cache::testing::{Rig, pattern, wait_until};
+use crate::server::local_cache::testing::{Quirk, Rig, pattern, wait_until};
 use crate::server::local_cache::{CacheConfig, LocalCache, Tick};
 use crate::{
     Backend, ByteRange, Error, Listed, MemoryBackend, Meta, Opened, ReadBody, Span, Window,
@@ -281,6 +281,55 @@ async fn a_first_range_read_fetches_each_byte_of_the_object_once() {
     let read = front.cache.open_read("cas/b/segment", None).await.unwrap();
     assert_eq!(whole(read.body).await.unwrap(), bytes);
     assert_eq!(front.logged.fetched_bytes(), fetched);
+}
+
+// Catches: a teed range recorded as held over bytes the drive did not take (its sync failed).
+#[tokio::test]
+async fn a_teed_range_whose_sync_fails_is_not_held() {
+    let front = Front::with("ranges-sync-tee", |_| {});
+    let size = 3 * MIB;
+    let bytes = pattern(usize::try_from(size).unwrap());
+    front.put("cas/b/obj", &bytes).await;
+    front._rig.disk.set(Quirk::SyncFails);
+    let (offset, len) = (MIB + 100, 4096);
+    let (_, got) = front.range("cas/b/obj", offset, len).await.unwrap();
+    assert_eq!(got, slice(&bytes, offset, len));
+    wait_until("the tee synced and ended", || {
+        front._rig.disk.synced() == 1 && front.holds_partial(0)
+    })
+    .await;
+    assert_eq!(front.cache.held(), (0, 0));
+    assert_eq!(
+        front.logged.fetched(),
+        vec![(offset, len)],
+        "no cell was filled"
+    );
+}
+
+// Catches: cells recorded as held over bytes the drive did not take (their sync failed), where the
+// teed range before them was synced.
+#[tokio::test]
+async fn cells_whose_sync_fails_are_not_held() {
+    let front = Front::with("ranges-sync-cells", |_| {});
+    let size = 3 * MIB;
+    let bytes = pattern(usize::try_from(size).unwrap());
+    front.put("cas/b/obj", &bytes).await;
+    let gate = front.logged.hold_read(1);
+    let (offset, len) = (MIB + 100, 4096);
+    let (_, got) = front.range("cas/b/obj", offset, len).await.unwrap();
+    assert_eq!(got, slice(&bytes, offset, len));
+    wait_until("the cells' first read waits", || {
+        front.logged.parked.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    front._rig.disk.set(Quirk::SyncFails);
+    gate.add_permits(1);
+    wait_until("the cells' fill ended", || {
+        !front.cache.inner.extents.filling() && front._rig.disk.synced() == 2
+    })
+    .await;
+    assert_eq!(front.cache.extents_held(), (1, len), "only the teed range");
+    assert_eq!(front.cache.held(), (0, 0));
 }
 
 // Catches: a range of an object over `whole_fill_limit` that keeps nothing, so that the same range
