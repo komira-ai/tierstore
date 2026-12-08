@@ -19,7 +19,7 @@ use tierstore_tree::{ReadStep, Stage, Staged};
 use tsfuse::{ReplyConfig, ReplyDevice, ReplyPath, Tokens};
 
 use super::tree_fs_harness::{device, has_reply_on, pack_bytes, recv_from};
-use super::{Next, Reply, settle};
+use super::{Next, Reply, UNSTAGED, settle};
 
 const EIO: i32 = 5;
 
@@ -82,7 +82,8 @@ fn a_discarded_fill_leaves_the_request_unanswered_and_a_second_fill_answers_it()
 }
 
 /// Asserts that a fill whose `pread` fails (the descriptor is a directory) is answered `EIO` to
-/// its own request, and nothing else.
+/// its own request, and nothing else, and is handed back as failed with why, for the hook that
+/// says it.
 #[test]
 fn a_fill_that_fails_is_answered_eio() {
     let dir = TestDir::under(std::env::temp_dir(), "treefs-adapter-fail");
@@ -99,7 +100,7 @@ fn a_fill_that_fails_is_answered_eio() {
         panic!("a directory cannot be read");
     };
     let next = settle(ReadStep::FillFailed(failed));
-    assert!(matches!(next, Next::Done));
+    assert!(matches!(next, Next::Failed(why) if why == UNSTAGED));
     let msg = recv_from(&kernel);
     assert_eq!((msg.unique, msg.errno()), (11, EIO));
     assert!(!has_reply_on(&kernel));
