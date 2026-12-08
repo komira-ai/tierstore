@@ -295,6 +295,31 @@ fn an_expected_failure_is_marked_and_fails_the_run_once_it_passes() {
     assert_eq!(report.describe(), format!("! {why}\n"));
 }
 
+/// Asserts `${client_dir}` is the directory the client's program is in: a command that names the
+/// client by it runs the client.
+#[test]
+fn a_command_names_a_file_beside_the_client_by_client_dir() {
+    let dir = scratch("runner-client-dir");
+    let name = tierstore()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let beside = format!("${{client_dir}}/{name}");
+    let text = spec(&[&beside, "--version"], ONE_CHECK).replacen(
+        "{ argv = [",
+        "{ stdout = \"version.txt\", argv = [",
+        1,
+    );
+    let expected = format!("c 0\n{STOPPED}");
+    let options = standin(&dir, &text, CONFIG, &expected);
+    let report = run_ok(&options);
+    assert!(report.passed(), "{}", report.describe());
+    let printed = std::fs::read_to_string(options.work.join("version.txt")).unwrap();
+    assert_eq!(printed.lines().next().unwrap(), version());
+}
+
 /// Asserts a command that exits with another status than 0 ends the run with the step, the
 /// command and the status, and that the closing commands still run, each whatever the one before
 /// did: a closing command that fails is written to their log.
@@ -358,6 +383,16 @@ fn a_run_that_cannot_start_its_programs_says_which() {
     assert_eq!(
         error.to_string(),
         "the client /no/such/client is not installed: No such file or directory (os error 2)"
+    );
+
+    // A bare name the search path does not hold: `${client_dir}` has no value, and a command
+    // that names it never runs, since the check of the client comes first and says it is missing.
+    let dir = scratch("runner-client-not-on-path");
+    let text = spec(&["${client_dir}/x"], ONE_CHECK).replacen(&bin(), "\"no-such-client\"", 1);
+    let error = run_err(&standin(&dir, &text, CONFIG, ""));
+    assert_eq!(
+        error.to_string(),
+        "the client no-such-client is not installed: No such file or directory (os error 2)"
     );
 
     let dir = scratch("runner-client-version");
