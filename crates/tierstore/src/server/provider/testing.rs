@@ -273,6 +273,23 @@ impl Rig {
             .expect("prepared");
     }
 
+    /// Waits until the preparation of the prepared source `index` of `run` ends, on the stage it
+    /// reports, and asserts that it placed the tree. Not a count of turns of the scheduler
+    /// ([`until`]): the tree is made and placed on a blocking thread, with writes to disk. Linux
+    /// only, as its one user, `served_tests`.
+    #[cfg(target_os = "linux")]
+    pub(super) async fn placed(&self, run: &str, index: u32) {
+        use super::names::SourceId;
+        use super::sources::Stage;
+        let id = SourceId::of(source(run, index)).expect("a source");
+        let mut seen = self.provider.seen(&id).expect("a prepared source");
+        let now = seen
+            .wait_for(|stage| *stage != Stage::Preparing)
+            .await
+            .map(|now| (*now).clone());
+        assert_eq!(now.ok(), Some(Stage::Placed));
+    }
+
     /// Prepares the source `index` of `run` with the pack's list, and mounts it.
     pub(in crate::server) async fn mounted(&self, run: &str, index: u32) -> PathBuf {
         self.mounted_attempt(run, index, 0).await

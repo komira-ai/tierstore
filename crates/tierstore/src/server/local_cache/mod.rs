@@ -118,12 +118,16 @@
 //!
 //! The cache keeps its objects under `budget` bytes. Above `high_water` percent of it, and whenever the file system's
 //! free space is under `free_floor` percent, a pass ([`LocalCache::evict`]) removes the least recently used objects
-//! until the cache is down to `low_water` percent and the free space is back at the floor; the count of objects is
+//! until the cache is down to `low_water` percent and the free space is back at the floor, with room past it for the
+//! largest fill refused for the floor since the last pass (so that a fill is not refused for as long as another writer
+//! of the file system keeps it at the floor); the count of objects is
 //! bounded the same way (module `index_bounds`). The order of use is in memory, seeded at start from the files' times
 //! or loaded from the saved index (module `saved_index`), and written back to the files (`utimensat`, once per object
 //! per pass however often it was used) so that a restart keeps it. An object with more than one link is in use by
 //! another tree: it is skipped, counted, and stays charged to the budget. So is an object that a tree pins (module
-//! `pins`), counted separately. Files in `.stage/` are never evicted and are removed at start.
+//! `pins`), counted separately. Files in `.stage/` are never evicted and are removed at start. A writer beside the
+//! cache on its file system (the put directory) that finds too little free asks for room ([`LocalCache::make_room`]):
+//! a pass that evicts until the free space it names is there, then the room of the read path's evictor.
 //!
 //! # The lock and read-only mode
 //!
@@ -296,6 +300,7 @@ use crate::{
 
 pub use crate::server::ops::ack::AckLevel;
 pub use disk::{Disk, Space, SystemDisk};
+pub(in crate::server) use evict::Room;
 pub use extents::{PartsWant, RangeError, RangePart, RangeWant, Span};
 pub use hold::{Mode, Tick};
 pub use metrics::Counters;
@@ -515,6 +520,9 @@ pub(super) struct Inner {
     stage_prefix: String,
     /// The bytes of the fills that are running and have no object in the index yet.
     reserved: AtomicU64,
+    /// The most room past the free-space floor that a reservation refused for the floor alone
+    /// needed since the last pass of the eviction, which frees it (`evict_pass`).
+    floor_wanted: AtomicU64,
     /// One permit for each fill that may run; a fill holds one until it ends, and the copy of a
     /// front GET until its body ends and its bytes are written (module `tee`).
     permits: Arc<Semaphore>,
@@ -545,6 +553,11 @@ pub(super) struct Inner {
     tree_fills: source::TreeFills,
     /// Whether a pass of the eviction is running.
     evicting: AtomicBool,
+    /// Held for the whole of a pass of the eviction: a pass of the loop that finds it held does
+    /// nothing, a pass for room ([`LocalCache::make_room`]) waits for it.
+    passes: Mutex<()>,
+    /// The room the read path beside this cache makes on the same file system, once attached.
+    room: std::sync::OnceLock<Room>,
     /// Whether this cache may write to its directory, and the lock that says so.
     hold: Hold,
     /// Where the S3 front's GETs of large objects that miss go, once attached (see `large`).
@@ -657,6 +670,7 @@ impl LocalCache {
             staged: AtomicU64::new(0),
             stage_prefix: layout::stage_prefix(),
             reserved: AtomicU64::new(0),
+            floor_wanted: AtomicU64::new(0),
             permits,
             source_permits,
             keeps,
@@ -672,6 +686,8 @@ impl LocalCache {
             index_bounds: index_bounds::IndexBounds::default(),
             tree_fills: source::TreeFills::default(),
             evicting: AtomicBool::new(false),
+            passes: Mutex::new(()),
+            room: std::sync::OnceLock::new(),
             hold: Hold::new(standing, opened.snapshot),
             large: std::sync::OnceLock::new(),
             served: std::sync::OnceLock::new(),

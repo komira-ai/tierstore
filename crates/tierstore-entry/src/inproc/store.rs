@@ -352,7 +352,8 @@ impl InProcStore {
 
     /// Removes closed entries, the first of the order first (those an earlier process left, the
     /// least recently written first, then those this store closed, in the order it closed them),
-    /// until their files took at least `excess` bytes or none is left: what it removed. Each is
+    /// until their files took at least `excess` bytes or none is left: what it removed, each entry
+    /// by the bytes it was counted with or those its files take now, whichever is more. Each is
     /// removed under the map of entries, its data file locked (so an open of its pack, here or in
     /// another process, comes before the removal or after it, and makes the entry anew), with its
     /// journal and snapshot. An entry another process has open now (the instance an update hands
@@ -367,10 +368,12 @@ impl InProcStore {
             let Some((place, bytes)) = map.closed.after(cursor.as_ref()) else {
                 break;
             };
+            // Its files may have grown since it was counted (another process opened it meanwhile).
+            let freed = bytes.max(closed::files_bytes(&place.1));
             if closed::remove_files(&place.1) {
                 map.closed.forget(&place.1);
                 removed.entries += 1;
-                removed.bytes = removed.bytes.saturating_add(bytes);
+                removed.bytes = removed.bytes.saturating_add(freed);
             }
             cursor = Some(place);
         }

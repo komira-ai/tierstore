@@ -12,17 +12,25 @@
 //!   pack it waits on, and from then on READ, STATFS, READDIR and READDIRPLUS are `EIO` while
 //!   LOOKUP, GETATTR and READLINK still answer.
 //! - an INTERRUPT of a parked READ answers `EINTR` once and nothing after the pack is answered.
+//! - every READ answered `EIO`, at once or after its wait, is handed to the mount's `say` with its
+//!   inode, its offset and why: a `bad` cell, a wait answered `Eio` or `Lost`, a lost tree, and a
+//!   parked READ whose bound passed; a READ answered with its bytes, `EISDIR` or `ENOENT` is not.
+//! - a drain of the READs answers a parked READ by the drain's bound when that is sooner than its
+//!   own, and says so.
 //!
 //! Catches: a splice reply with the wrong length or header, a short read at the end of a file
 //! that is padded or dropped, a parked read answered twice or never, a lost pack that frees only
 //! its own readers, a lost tree that still serves reads of cells it has, and an interrupted read
 //! that answers again.
 
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
 use tierstore_fetch_api::engine::WaitOutcome;
 use tsfuse::{Handled, Interrupted, ReplyDevice};
 
-use super::TreeFsStats;
 use super::tree_fs_harness::*;
+use super::{SayEio, TreeFsStats};
 
 const EIO: i32 = 5;
 const ENOENT: i32 = 2;
@@ -365,4 +373,108 @@ fn an_interrupted_parked_read_gets_eintr_once_and_no_second_reply() {
         0,
         "an interrupted read is not an answered one"
     );
+}
+
+/// What a mount's READs said of the READs answered `EIO`: each one's inode, offset and why, in
+/// order.
+#[derive(Clone, Default)]
+struct Said(Arc<Mutex<Vec<(u64, u64, String)>>>);
+
+impl Said {
+    /// The hook that records into this.
+    fn hook(&self) -> SayEio {
+        let said = Arc::clone(&self.0);
+        Arc::new(move |ino, offset, why| said.lock().unwrap().push((ino, offset, why.to_owned())))
+    }
+
+    /// What was said so far, taken.
+    fn take(&self) -> Vec<(u64, u64, String)> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+/// Asserts that a parked READ whose bound passes before its wait is answered is answered `EIO`,
+/// and handed to the mount's `say` with its inode, its offset and the bound, before it is counted
+/// as answered.
+#[test]
+fn a_parked_read_past_its_bound_is_eio_and_said_with_the_bound() {
+    let said = Said::default();
+    let mut h = Harness::new("bound-said", &sample());
+    h.fs.say_into((Some(Duration::ZERO), None), said.hook());
+    let cc = h.resolve("bin/cc").nodeid;
+    let (unique, handled) = h.submit(READ, cc, &read_body(8192, 4096));
+    assert!(matches!(handled, Handled::Parked));
+    let msg = h.recv();
+    assert_eq!((msg.unique, msg.errno()), (unique, EIO));
+    h.until_answered(1);
+    let why = "the fetch of its cells did not answer within 0ns".to_owned();
+    assert_eq!(said.take(), [(cc, 8192, why)]);
+}
+
+/// Asserts that a READ answered `EIO` is said with why, whether its wait was answered `Eio` or
+/// its cell is `bad`, and that a READ answered with its bytes or `EISDIR` is not said.
+#[test]
+fn a_read_answered_eio_is_said_with_why_and_no_other_read_is() {
+    let said = Said::default();
+    let mut h = Harness::new("eio-said", &sample());
+    h.fs.say_into((None, None), said.hook());
+    let cc = h.resolve("bin/cc").nodeid;
+    let (unique, handled) = h.submit(READ, cc, &read_body(0, 4096));
+    assert!(matches!(handled, Handled::Parked));
+    h.rig.until_parked(0, 1);
+    assert_eq!(h.rig.answer(0, WaitOutcome::Eio { cell: 0 }), 1);
+    let msg = h.recv();
+    assert_eq!((msg.unique, msg.errno()), (unique, EIO));
+    h.until_answered(1);
+    let failed = "the fill of its cell 0 failed".to_owned();
+    assert_eq!(said.take(), [(cc, 0, failed)]);
+
+    h.publish_file("lib/a.txt");
+    assert_eq!(read_ok(&mut h, "lib/a.txt", 0, 60), h.content("lib/a.txt"));
+    assert_eq!(h.call(READ, ROOT, &read_body(0, 4096)).errno(), EISDIR);
+    assert!(said.take().is_empty());
+
+    h.rig.mark_bad(0, 0);
+    assert_eq!(h.call(READ, cc, &read_body(100, 4096)).errno(), EIO);
+    assert_eq!(said.take(), [(cc, 100, "its cell 0 is bad".to_owned())]);
+}
+
+/// Asserts that a parked READ whose wait is answered `Lost` is said as a lost tree, and so is a
+/// READ of the lost tree after it, which is answered at once.
+#[test]
+fn every_read_of_a_lost_tree_is_said_lost() {
+    let said = Said::default();
+    let mut h = Harness::new("lost-said", &sample());
+    h.fs.say_into((None, None), said.hook());
+    let cc = h.resolve("bin/cc").nodeid;
+    let (unique, handled) = h.submit(READ, cc, &read_body(0, 4096));
+    assert!(matches!(handled, Handled::Parked));
+    h.rig.until_parked(0, 1);
+    h.rig.answer(0, WaitOutcome::Lost);
+    assert_eq!(h.recv().unique, unique);
+    h.until_answered(1);
+    let a_txt = h.resolve("lib/a.txt").nodeid;
+    assert_eq!(h.call(READ, a_txt, &read_body(0, 60)).errno(), EIO);
+    let lost = "the tree is lost".to_owned();
+    assert_eq!(said.take(), [(cc, 0, lost.clone()), (a_txt, 0, lost)]);
+}
+
+/// Asserts that a drain of the READs answers a parked READ by the drain's bound when its own bound
+/// is further off, says why, and returns once it is answered.
+#[test]
+fn a_drain_answers_a_parked_read_by_the_drains_bound_and_says_so() {
+    let said = Said::default();
+    let mut h = Harness::new("drain-said", &sample());
+    let hour = Duration::from_secs(3600);
+    h.fs.say_into((Some(hour), Some(Duration::ZERO)), said.hook());
+    let cc = h.resolve("bin/cc").nodeid;
+    let (unique, handled) = h.submit(READ, cc, &read_body(0, 4096));
+    assert!(matches!(handled, Handled::Parked));
+    h.rig.until_parked(0, 1);
+    h.fs.drain();
+    let msg = h.recv();
+    assert_eq!((msg.unique, msg.errno()), (unique, EIO));
+    assert_eq!(h.fs.stats().parked_answered, 1);
+    let why = "the fetch of its cells did not answer within 0ns of the drain of the reads";
+    assert_eq!(said.take(), [(cc, 0, why.to_owned())]);
 }

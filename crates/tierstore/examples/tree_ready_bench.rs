@@ -49,7 +49,10 @@ const USAGE: &str = "usage: tree_ready_bench [--runs N] --cache DIR --from LIST"
 fn store_in(dir: &Path) -> Result<TreeStore, Failure> {
     let upstream = dir.join("upstream");
     std::fs::create_dir_all(&upstream)?;
-    let config = CacheConfig::new(dir.join("cache"), 1 << 30, Vec::new());
+    let mut config = CacheConfig::new(dir.join("cache"), 1 << 30, Vec::new());
+    // No floor of free space: what the cache keeps does not hang on the free space of the machine
+    // the benchmark runs on.
+    config.free_floor = 0;
     let cache = LocalCache::open(
         config,
         Arc::new(DirBackend::open(upstream)?),

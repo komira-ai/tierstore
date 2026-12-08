@@ -6,8 +6,8 @@
 //! answers the lookup of `put` in the root).
 //!
 //! The mount (`docs/design/virtual-build-fs.md` section 6.3; `serving.rs`): `default_permissions`
-//! (the kernel checks the modes, which the core reports), `allow_other` where the settings say
-//! (jobs run as other users), and the INIT terms of `tsfuse`'s put mount, among them
+//! (the kernel checks the modes, which the core reports), `allow_other` where the jobs run as a
+//! user other than the node's own (`fs.owner`), and the INIT terms of `tsfuse`'s put mount, among them
 //! `FUSE_CACHE_SYMLINKS`, `FUSE_PARALLEL_DIROPS`, `FUSE_DO_READDIRPLUS` and `FUSE_HAS_RESEND`
 //! (so that a process that takes the connection over can have the requests the one before read
 //! and did not answer sent again, `launch.rs`), and `max_background` 1024.
@@ -70,7 +70,7 @@ use super::core::{self, Core, FIXED_MTIME, Failing, Kind, Looked, Opened};
 use super::fetches::Fetches;
 use super::ino;
 use super::put_fs::PutFs;
-use super::tree_fs::TreeReads;
+use super::tree_fs::{SayEio, TreeReads};
 use crate::server::local_cache::opens::requests::RequestKind;
 
 /// `ENOENT`.
@@ -161,13 +161,13 @@ fn kind(kind: Kind) -> EntryKind {
     }
 }
 
-/// READ of `arg` of a file of a tree served from the read path, answered or parked through
+/// READ of `arg` of the file `ino` of a tree served from the read path, answered or parked through
 /// `reads`; the replier back if the handle is not one, or `reads` is none. A READ that parks is
 /// the tree session's to count (`launch_before_ready_total`).
 fn read_served(
     reads: Option<&TreeReads>,
     core: &Core,
-    arg: &ReadIn,
+    (ino, arg): (u64, &ReadIn),
     replier: Replier,
 ) -> Result<Handled, Replier> {
     let (Some(reads), Some((session, node))) = (reads, core.served_open(arg.fh)) else {
@@ -177,7 +177,7 @@ fn read_served(
     let Some(tree) = session.tree() else {
         return Err(replier);
     };
-    let handled = reads.read(tree, node, *arg, replier);
+    let handled = reads.read(tree, (node, ino), *arg, replier);
     if handled == Handled::Parked {
         session.parked();
     }
@@ -320,22 +320,30 @@ impl NodeFs {
 
     /// The frontend, reading the files of the trees served from the read path through a reply
     /// path of `config` (`ReplyConfig::for_session` of the connection), and parked on the runtime
-    /// of the core's calls, each at most `fs.fetch_timeout`.
+    /// of the core's calls, each until the fetch engine answers its wait, within the bounds of
+    /// `Core::parker`: past the time the engine keeps asking a store that does not answer, and
+    /// `fs.fetch_timeout` once a drain began. A READ answered `EIO` is said on stderr with why
+    /// (`Core::unreadable`).
     ///
     /// # Errors
     /// What the system said when the reply path's first pipe could not be made.
     pub(super) fn reading_trees(mut self, config: ReplyConfig) -> io::Result<Self> {
         let path = ReplyPath::new(config).map_err(io::Error::other)?;
-        let (parker, bound) = self.core.parker();
-        self.reads = Some(TreeReads::new(Arc::new(path), parker, Some(bound)));
+        let (parker, (bound, drain)) = self.core.parker();
+        let core = Arc::clone(&self.core);
+        let say: SayEio = Arc::new(move |ino, offset, why| {
+            core.unreadable(ino, offset, why);
+        });
+        let bounds = (Some(bound), Some(drain));
+        self.reads = Some(TreeReads::new(Arc::new(path), parker, bounds, Some(say)));
         Ok(self)
     }
 
-    /// READ of `arg` of a file of a tree served from the read path, answered or parked; the
-    /// replier back if the handle is not one. A READ that parks is the tree session's to count
+    /// READ of `arg` of the file `ino` of a tree served from the read path, answered or parked;
+    /// the replier back if the handle is not one. A READ that parks is the tree session's to count
     /// (`launch_before_ready_total`).
-    fn read_served(&self, arg: &ReadIn, replier: Replier) -> Result<Handled, Replier> {
-        read_served(self.reads.as_ref(), &self.core, arg, replier)
+    fn read_served(&self, ino: u64, arg: &ReadIn, replier: Replier) -> Result<Handled, Replier> {
+        read_served(self.reads.as_ref(), &self.core, (ino, arg), replier)
     }
 
     /// Waits until every request parked on the fetches is answered (`Fetches::drain`), then tells
@@ -425,7 +433,7 @@ impl Fs for NodeFs {
                 self.core.open_ends(timing, ok);
             }
             Operation::Read(arg) => {
-                let replier = match self.read_served(&arg, replier) {
+                let replier = match self.read_served(node, &arg, replier) {
                     // A READ parked on the session is answered by a task, and not timed.
                     Ok(handled) => {
                         if handled == Handled::Done {
@@ -442,15 +450,19 @@ impl Fs for NodeFs {
                         // open of a served tree's session is read through it (`core/adopt.rs`).
                         let (replier, read) = match core.adopt_open(node, arg.fh, arg.offset) {
                             Err(error) => (replier, Err(error)),
-                            Ok(()) => match read_served(reads.as_ref(), core, &arg, replier) {
-                                Ok(handled) => {
-                                    if handled == Handled::Done {
-                                        core.request_ends(arrival, kind);
+                            Ok(()) => {
+                                match read_served(reads.as_ref(), core, (node, &arg), replier) {
+                                    Ok(handled) => {
+                                        if handled == Handled::Done {
+                                            core.request_ends(arrival, kind);
+                                        }
+                                        return;
                                     }
-                                    return;
+                                    Err(replier) => {
+                                        (replier, core.read(arg.fh, arg.offset, arg.size))
+                                    }
                                 }
-                                Err(replier) => (replier, core.read(arg.fh, arg.offset, arg.size)),
-                            },
+                            }
                         };
                         send(replier, read.as_deref().map_err(|&error| errno(error)));
                         core.request_ends(arrival, kind);

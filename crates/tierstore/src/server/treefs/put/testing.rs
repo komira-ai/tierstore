@@ -22,8 +22,8 @@ use super::space::PutSpace;
 use super::store::{Handle, PutSettings, Rename, StagedStore};
 use super::upload::Uploader;
 use crate::server::build_info::stderr_log::LineLog;
-use crate::server::local_cache::LocalCache;
 use crate::server::local_cache::testing::{FakeDisk, Rig as NodeRig};
+use crate::server::local_cache::{LocalCache, Room};
 use crate::server::treefs::in_process::InProcess;
 use crate::server::treefs::testing::until;
 use crate::{Backend as _, Error, Op, TestClock};
@@ -69,6 +69,8 @@ pub(in crate::server::treefs) struct Rig {
     pub clock: Arc<TestClock>,
     /// The disk of every store the rig opens.
     pub disk: Arc<FakeDisk>,
+    /// The room every store the rig opens asks for: none is made.
+    pub room: Room,
     /// The settings of the next store the rig opens.
     pub settings: PutSettings,
 }
@@ -84,6 +86,7 @@ impl Rig {
             root,
             clock,
             disk: Arc::new(FakeDisk::new()),
+            room: Arc::new(|_| {}),
             settings: settings(),
         }
     }
@@ -105,7 +108,7 @@ impl Rig {
             &self.stage(),
             &self.cache(),
             self.clock.clone(),
-            self.disk.clone(),
+            (self.disk.clone(), self.room.clone()),
         )
         .unwrap()
     }

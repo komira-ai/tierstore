@@ -22,9 +22,10 @@ use super::config::settings_from_text;
 use super::config_combined::CombinedSettings;
 use super::config_testing::oci_interface;
 use super::handoff::HandoffError;
-use super::local_cache::{Disk, SystemDisk};
+use super::local_cache::Disk;
 use super::lock::try_take;
 
+use crate::server::local_cache::testing::FakeDisk;
 use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
 
 /// What a client sends to ask `/healthz`, keeping the connection alive.
@@ -152,7 +153,7 @@ async fn instance(
     stopped: oneshot::Receiver<()>,
     ended: Option<oneshot::Sender<()>>,
 ) -> Result<Drained, Error> {
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     let drained = serve_combined(
         settings,
         disk,
@@ -513,7 +514,7 @@ async fn a_combined_node_hands_its_sockets_to_a_start_without_the_hot_tier() {
     let second = async {
         going.await.unwrap();
         let upstream: Arc<dyn crate::Backend> = Arc::new(Node::tier(cold_dir.clone()));
-        let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+        let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
         super::cache_cli::serve_cache(
             &new,
             upstream,

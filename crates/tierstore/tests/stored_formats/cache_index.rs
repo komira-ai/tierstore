@@ -96,7 +96,10 @@ fn stamped(root: &Path, fixture: &[u8]) -> Vec<u8> {
 
 /// A cache over `root` that keeps what is under `models/`, which takes no lock.
 fn open(root: &Path, upstream: Arc<dyn Backend>) -> LocalCache {
-    let config = CacheConfig::new(root, 1 << 20, vec![("models/".to_owned(), true)]);
+    let mut config = CacheConfig::new(root, 1 << 20, vec![("models/".to_owned(), true)]);
+    // No floor of free space: what the cache keeps does not hang on the free space of the
+    // machine the test runs on.
+    config.free_floor = 0;
     let clock = Arc::new(TestClock::new());
     LocalCache::open(config, upstream, Arc::new(SystemDisk), clock).unwrap()
 }

@@ -15,9 +15,10 @@ use objstore_s3::s3::fake::FakeS3;
 use tierstore_testkit::dir::TestDir;
 
 use super::testing::never_expires;
-use super::{CacheConfig, LocalCache, SystemDisk};
+use super::{CacheConfig, LocalCache};
 use crate::s3::{Addressing, Capabilities, Credentials, S3Config};
 use crate::server::auth::sign;
+use crate::server::local_cache::testing::FakeDisk;
 use crate::server::ops_tests::completion;
 use crate::server::testing::{BUCKET, KEY_ID, NOW, Reply, SECRET, texts};
 use crate::server::{Server, ServerConfig};
@@ -42,7 +43,7 @@ fn cache_over(s3: &FakeS3, dir: &TestDir, writes: bool, clock: Arc<TestClock>) -
         min_body_rate: None,
     };
     let upstream = Arc::new(S3Backend::new(store).unwrap());
-    LocalCache::open(config, upstream, Arc::new(SystemDisk), clock).unwrap()
+    LocalCache::open(config, upstream, Arc::new(FakeDisk::new()), clock).unwrap()
 }
 
 /// The S3 front over a cache that keeps `cas/` and writes through to a bucket of `s3`.

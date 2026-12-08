@@ -332,6 +332,9 @@ pub async fn run(
         vec![(prefix.clone(), true)],
     );
     config.critical = 100;
+    // No floor of free space either: no first read is passed through uncached for the free space
+    // of the machine the benchmark runs on.
+    config.free_floor = 0;
     let cache = tierstore::server::LocalCache::open(
         config,
         Arc::clone(&modelled),

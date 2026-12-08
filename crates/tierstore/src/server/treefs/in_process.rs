@@ -57,6 +57,9 @@ use crate::server::local_cache::trees::{
 };
 use crate::server::local_cache::{Blob, FillError, LocalCache, Mode, PinError};
 
+#[cfg(target_os = "linux")]
+use crate::server::local_cache::large::stack::engine_config;
+
 use super::fills::{AskError, FillFailure, PAUSE, Place, PlacedTree, Report, TreeAnswer, Until};
 use checks::{Refusal, check_blob};
 
@@ -217,11 +220,14 @@ impl InProcess {
         .map_err(|why| format!("the session of the tree at {location} was not opened: {why}"))
     }
 
-    /// The runtime the cache's work runs on, which the reads of a served tree park on, and how
-    /// long one of them waits (`fs.fetch_timeout`).
+    /// The runtime the cache's work runs on, which the reads of a served tree park on, how long
+    /// one of them waits ([`served_read_bound`]), and how long once a drain of the reads began
+    /// (`fs.fetch_timeout`: a hand-over waits for every READ parked, and does not wait for the
+    /// engine).
     #[cfg(target_os = "linux")]
-    pub(super) fn parker(&self) -> (Handle, Duration) {
-        (self.runtime.clone(), self.fetch_timeout)
+    pub(super) fn parker(&self) -> (Handle, (Duration, Duration)) {
+        let bounds = (served_read_bound(self.fetch_timeout), self.fetch_timeout);
+        (self.runtime.clone(), bounds)
     }
 
     /// How long a request given `until` waits, and what it fails with when it got no answer in
@@ -658,6 +664,19 @@ fn unread(why: &FlatError) -> &'static str {
         FlatError::Read(_) => "damaged",
         FlatError::TooLarge => "too large",
     }
+}
+
+/// How long a READ of a served tree waits for its cells when `fs.fetch_timeout` is
+/// `fetch_timeout`: the time the read path's fetch engine keeps asking a store that does not
+/// answer for a fill before its cells fail (`store.unavailable_wait`, [`engine_config`]), and one
+/// `fetch_timeout` past it for the engine's answer. So a READ is answered by the engine, with its
+/// bytes once the store answers or `EIO` once the engine gives up, and not by its own bound while
+/// the engine still asks: a store that answers nothing for a minute delays a job's read, and does
+/// not fail it.
+#[cfg(target_os = "linux")]
+pub(super) fn served_read_bound(fetch_timeout: Duration) -> Duration {
+    let unavailable = Duration::from_millis(engine_config().unavailable_wait_ms);
+    unavailable.saturating_add(fetch_timeout)
 }
 
 #[cfg(test)]
