@@ -43,5 +43,5 @@ cache  = true
 ack    = "cold"
 
 [[policy]]
-prefix = "db/vectors/data/"
+prefix = "db/vectors.lance/data/"
 cache  = true

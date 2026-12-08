@@ -347,7 +347,7 @@ cache  = true
 ack    = "cold"
 
 [[policy]]
-prefix = "db/vectors/data/"
+prefix = "db/vectors.lance/data/"
 cache  = true
 ```
 
@@ -561,9 +561,11 @@ both writers (`commit.rows`, 4,096 + 8 + 8). The added rows are far from every q
 answers of the query runs do not change.
 
 **query1 and query2.** Each run's answers are the brute-force ones (`same, 1 files`). Each is 513
-reads: one when LanceDB opens the table, then 32 for each of the 16 queries,
-about 26 KB each. tierstore answers all 513 from its disk, both times: the first run already reads
-nothing from the cold tier, because every object LanceDB wrote was kept when it was put. The two
+reads. Runs of the same steps by hand with fewer queries split them: one read when LanceDB opens
+the table, then 32 for each query (about 850 KB in all), 8 of them of the rows under `data/` that
+the search found in the index; those counts are not checked here. tierstore answers all 513
+from its disk, both times: the first run already reads nothing from the cold tier, because every
+object LanceDB wrote was kept when it was put. The two
 listings of each run (`upstream_lists`) are LanceDB's when it opens the table: tierstore sends
 every listing to the cold tier, so a reader sees a version as soon as it is committed, as the
 second writer did.
@@ -580,6 +582,6 @@ each run. The test runs the example that way too
 ## Expected failures
 
 None. Every S3 call LanceDB makes in this example works on tierstore: puts and create-only puts,
-ranged and whole GETs, HEADs and listings. So do the calls of LanceDB's upkeep that the example
-does not run, which were tried by hand once against tierstore 0.3.249: `optimize` with the clean-up of
-old versions, a tag, and the drop of the table (a bulk delete).
+GETs, HEADs and listings. So did the calls of LanceDB's upkeep that the example does not run,
+tried by hand once against tierstore 0.3.249: `optimize` with the clean-up of old versions, a
+tag, and the drop of the table (a bulk delete).
