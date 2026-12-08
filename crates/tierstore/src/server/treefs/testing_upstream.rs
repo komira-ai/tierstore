@@ -25,9 +25,12 @@ pub(in crate::server) struct Upstream {
     /// The fills received, in order, each in the words of the core's request: `fill <sha256>` for
     /// a manifest, `fill <sha256> <size> from <key> @ <offset>` for a blob.
     pub requests: Mutex<Vec<String>>,
-    /// The folder records the cache was asked for (`record <digest>`, at the HEAD of the key
-    /// `trees/<digest>` that begins each fill of one), apart from the fills of `requests`.
+    /// The folder records the read path asked for (`record <digest>`, at each read of the key
+    /// `trees/<digest>`, and at each locate that found none: `testing_reads.rs`), apart from the
+    /// fills of `requests`.
     records: Mutex<Vec<String>>,
+    /// The parts of the other objects the read path read (`get <key> <offset> <len>`).
+    gets: Mutex<Vec<String>>,
     /// The objects, as the cache reads and writes them.
     store: MemoryBackend,
     /// What of the built objects is in `store`, by key.
@@ -85,6 +88,7 @@ impl Upstream {
             failing: Mutex::new(HashMap::new()),
             requests: Mutex::new(Vec::new()),
             records: Mutex::new(Vec::new()),
+            gets: Mutex::new(Vec::new()),
             store: MemoryBackend::new(),
             published: Mutex::new(HashMap::new()),
             holding: Mutex::new(false),
@@ -321,6 +325,44 @@ impl Upstream {
         locked(&self.records).clone()
     }
 
+    /// The parts of objects other than records the read path read, in order: `get <key>
+    /// <offset> <len>` for each.
+    pub(in crate::server) fn gets(&self) -> Vec<String> {
+        locked(&self.gets).clone()
+    }
+
+    /// Keeps that the read path asked for the record `digest`.
+    pub(in crate::server::treefs) fn asked_record(&self, digest: &str) {
+        locked(&self.records).push(format!("record {digest}"));
+    }
+
+    /// Keeps that the read path read `range` of the object `key`.
+    pub(in crate::server::treefs) fn got(
+        &self,
+        key: &str,
+        range: tierstore_fetch_api::ids::ByteRange,
+    ) {
+        locked(&self.gets).push(format!("get {key} {} {}", range.offset, range.len));
+    }
+
+    /// Whether a test made the object `key` fail with `upstream 503` (by the digest the key ends
+    /// with, as the fills are).
+    pub(in crate::server::treefs) fn unavailable(&self, key: &str) -> bool {
+        let digest = key.rsplit('/').next().unwrap_or(key);
+        locked(&self.failing)
+            .get(digest)
+            .is_some_and(|why| why == "upstream 503")
+    }
+
+    /// The bytes and the entity tag of the object `key` as the store holds it now, the built
+    /// objects published first; none if there is no such object.
+    pub(in crate::server::treefs) async fn object(&self, key: &str) -> Option<(Bytes, String)> {
+        self.publish().await;
+        let meta = self.store.head(key).await.ok()?;
+        let bytes = self.store.get(key, None).await.ok()?;
+        Some((bytes, meta.tag))
+    }
+
     /// The objects the cache put, by key: what the put directory's puts made.
     pub(in crate::server) async fn put_objects(&self) -> Vec<(String, Bytes)> {
         let built: Vec<String> = locked(&self.published).keys().cloned().collect();
@@ -399,9 +441,6 @@ impl Backend for Upstream {
 
     async fn head(&self, key: &str) -> Result<Meta, Error> {
         self.publish().await;
-        if let Some(digest) = key.strip_prefix("trees/") {
-            locked(&self.records).push(format!("record {digest}"));
-        }
         if let Some((fill @ Fill::Manifest(_), line)) = self.fill_of(key, None)
             && let Some(why) = self.take(&fill, line)
             && why != "mismatch"

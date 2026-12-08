@@ -9,6 +9,7 @@ use std::time::Duration;
 use crate::Backend;
 use crate::S3Backend;
 use crate::s3::{Addressing, Capabilities, Credentials, S3Config};
+use objstore_s3::s3::Connections;
 
 use super::super::config_tier::SourceSetting;
 use super::super::config_tuning::S3Client;
@@ -50,17 +51,19 @@ pub(super) fn s3_tier(
     s3: &S3Flags<'_>,
     limits: (Duration, &S3Client),
 ) -> Result<Arc<dyn Backend>, String> {
-    let backend = s3_backend(flag, spec, bucket, s3, limits)?;
+    let backend = s3_backend(flag, spec, bucket, s3, limits, None)?;
     Ok(Arc::new(backend))
 }
 
-/// The backend of [`s3_tier`], before it is shared.
+/// The backend of [`s3_tier`], before it is shared; with the connections of `shared`, another
+/// client's of the same endpoints, when it is given ([`S3Backend::new_sharing`]).
 pub(in crate::server) fn s3_backend(
     flag: &str,
     spec: &str,
     bucket: &str,
     s3: &S3Flags<'_>,
     limits: (Duration, &S3Client),
+    shared: Option<&Connections>,
 ) -> Result<S3Backend, String> {
     let (timeout, client) = limits;
     let fail = |why: String| format!("{flag} {spec:?}: {why}");
@@ -93,7 +96,7 @@ pub(in crate::server) fn s3_backend(
         request_timeout: timeout,
         min_body_rate: client.min_body_rate,
     };
-    let built = S3Backend::new_rotating(config, client.tuning, s3.more_endpoints);
+    let built = S3Backend::new_sharing(config, client.tuning, s3.more_endpoints, shared);
     let backend = built.map_err(|why| fail(why.to_string()))?;
     // Off unless set: a read of the tag before the DELETE is right on every store. The store is
     // not asked whether it enforces `If-Match` on a DELETE; the setting says.

@@ -58,6 +58,7 @@ mod hand;
 mod in_process;
 #[cfg(target_os = "linux")]
 mod lists;
+mod objects;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[cfg(target_os = "linux")]
@@ -80,6 +81,7 @@ use tierstore_fetch_api::ids::{ByteRange, CellRun, Class, ClientId, HolderId, Pa
 use tierstore_fetch_api::list::ListL2;
 #[cfg(any(target_os = "macos", test))]
 use tierstore_fetch_api::list::NodeIndex;
+use tierstore_fetch_api::upstream::Upstream;
 use tierstore_journal::Committer;
 use tierstore_list::TreeListL2;
 use tierstore_metrics::Fetch;
@@ -99,6 +101,7 @@ use crate::TreeDigest;
 
 #[cfg(any(target_os = "macos", test))]
 pub(in crate::server) use in_process::{InProcTree, ReadFailure};
+pub(in crate::server) use objects::{ObjectError, ObjectFile, ObjectSession};
 
 /// The first holder id of a tree's session: above the S3 front's (`large/stack.rs`), and
 /// counted up from here.
@@ -121,6 +124,9 @@ pub(in crate::server) struct ServedParts {
     pub committer: Arc<Committer>,
     /// The fetch engine of the read path.
     pub engine: Arc<dyn Engine>,
+    /// The cold store the engine reads: what the objects of a tree of folder records are located
+    /// in ([`ServedTrees::objects`]).
+    pub upstream: Arc<dyn Upstream>,
     /// The admission of the read path's evictor, which a session reserves its bytes from.
     pub admission: Admission,
     /// The fetch families of `/metricz`.
@@ -193,6 +199,7 @@ pub(in crate::server) struct ServedTrees {
     /// Set from the hand-over until its first let-go of the store's entries has ended.
     letting_go: Arc<AtomicBool>,
     engine: Arc<dyn Engine>,
+    upstream: Arc<dyn Upstream>,
     admission: Admission,
     fetch: Arc<Fetch>,
     #[cfg(target_os = "linux")]
@@ -475,6 +482,7 @@ impl ServedTrees {
             handed: AtomicBool::new(false),
             letting_go: Arc::default(),
             engine: parts.engine,
+            upstream: parts.upstream,
             admission: parts.admission,
             fetch: parts.fetch,
             #[cfg(target_os = "linux")]
@@ -647,6 +655,29 @@ impl ServedTrees {
                 Ok(session)
             }
         }
+    }
+
+    /// A new session of a tree of folder records mounted lazily (`treefs/core/lazy.rs`), which has
+    /// no L2 list: it reads the tree's records and files as whole objects (`served/objects.rs`),
+    /// under a holder and a client of its own, as a tree's session does.
+    ///
+    /// # Errors
+    /// [`ServeError::Handed`] once the trees are handed over: this instance opens no session.
+    pub(in crate::server) fn objects(&self) -> Result<ObjectSession, ServeError> {
+        self.refuse_handed()?;
+        let n = self.next.fetch_add(1, Ordering::Relaxed);
+        let parts = objects::ObjectParts {
+            upstream: self.upstream.clone(),
+            engine: self.engine.clone(),
+            store: self.store.clone(),
+            admission: self.admission.clone(),
+            clock: self.clock.clone(),
+        };
+        Ok(ObjectSession::new(
+            parts,
+            HolderId(FIRST_HOLDER + n),
+            ClientId(TREE_CLIENT | n),
+        ))
     }
 
     /// A new session of `digest`, whose list is `list` and whose Prepare was taken at
