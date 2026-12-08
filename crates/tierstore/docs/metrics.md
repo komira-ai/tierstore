@@ -394,6 +394,28 @@ job first opens it. A read's own want is never declined.
 | `tierstore_fetch_wants_declined_total` | counter | none | the wants of a cell, other than a read's, that were declined because `tierstore_fetch_wants` was at its limit |
 | `tierstore_fetch_wants_limit` | gauge | none | the bound of the wants, 4194304 |
 
+The path's entry store holds at most 1536 entries open at once, a constant of the release: each
+open entry holds its pack's data file under `cache/packs-v2` open, so this bounds the cache's
+descriptors of packs. An open of a pack at the bound first lets go of the least recently used
+entry nothing uses; when every open entry is in use, it is refused, and the fill that asked for
+it fails (counted in the engine's failed fills) with nothing made; a cache with no read path shows
+the families at 0, with the limit. The evictor's pass keeps 1024
+entries open when nothing uses them; the bound is the ceiling between its passes. A refusal is
+also logged as a warning, the first and each after it whose count is a power of two: `a pack's
+entry was not opened: <pack>: not opened: 1536 entries are open, the most the store holds, and
+every one is in use`, with the count (`refused`) as a field.
+
+| name | type | labels | value |
+|---|---|---|---|
+| `tierstore_cache_entries_open` | gauge | none | the entries whose data file is open now, those a let-go is still closing included |
+| `tierstore_cache_entries_open_limit` | gauge | none | the bound of those, 1536 |
+| `tierstore_cache_entries_open_refused_total` | counter | none | the opens refused at the bound because every open entry was in use |
+
+```promql ignore (queries need a live Prometheus)
+# Opens refused for want of room: reads hold every entry open at once.
+increase(tierstore_cache_entries_open_refused_total[5m]) > 0
+```
+
 ### v1: changes in the next release
 
 The series of "The cache-node cache (v1)" above change as follows, and the cache gains the series
@@ -543,6 +565,46 @@ reads above; a node with no `[trees]` table has none of the three.
 tierstore_provider_sources > 0.8 * tierstore_provider_sources_limit
 # Preparations at their bound: Mounts wait for a turn.
 tierstore_provider_preparing >= tierstore_provider_preparing_limit
+```
+
+### Cache node: the connections to the upstream
+
+The S3 client of a cache node's upstream (the `[cold_store]` of a Mac: the storage nodes' S3
+servers) keeps a fixed pool of connections for each endpoint of the upstream: at most 64 carry a
+request at once, and each request holds its connection until its answer, body and all, is read or
+dropped. A request that finds every connection of its endpoint in use is sent to the next endpoint
+in turn that has one free (the endpoints serve the same objects); only when none has, it waits for
+one of its own endpoint, in a queue of at most 4096 requests for the whole upstream, and for at
+most `server.s3_request_timeout`. A
+request that finds the queue full, or that waited that long, is not sent: it fails as a request to
+an upstream that does not answer does, and it is counted. The client keeps at most 64 idle connections of an endpoint
+besides, each closed once idle for `server.s3_pool_idle_timeout`. The read path of `[cache]`
+reaches the same upstream through a client of its own, which takes its connections from the same
+pools, so the series count both. Both bounds are constants of the release, not keys. So a cache
+node holds at most 64 connections in use to each endpoint, and 128 idle (64 for each client),
+whatever its clients do: a Mac whose upstream has five endpoints holds at most 320 in use and 960
+in all. An upstream
+that is not an S3 store shows each family with no endpoint and every value 0.
+
+| name | type | labels | value |
+|---|---|---|---|
+| `tierstore_upstream_connections_in_use` | gauge | `endpoint`: the address of `[cold_store]`'s `endpoints` as the file gives it | the requests that hold a connection of that endpoint now, from before the request is sent until its answer is dropped |
+| `tierstore_upstream_connections_limit` | gauge | none | the most that may, for each endpoint: 64, a constant of the release |
+| `tierstore_upstream_requests_waiting` | gauge | none | the requests that wait for a connection now, every endpoint together |
+| `tierstore_upstream_requests_waiting_limit` | gauge | none | the most that may wait: 4096, a constant of the release |
+| `tierstore_upstream_requests_refused_total` | counter | `reason`: `queue_full`, `waited_out` | a request got no connection and was not sent: the queue held 4096 already, or no connection of its endpoint came free in `server.s3_request_timeout` |
+
+The process also logs the refusals, the first of each reason and each after it whose count is a
+power of two (1, 2, 4, 8, ...), as a warning: `a request got no connection to the store: not sent:
+4096 requests already wait for a connection to the store` (or `... not sent: no connection to the
+store came free in 60s`), with the count (`refused`), the queue's bound (`waiting`) and the pool's
+size (`per_endpoint`) as fields.
+
+```promql ignore (queries need a live Prometheus)
+# An endpoint at its pool: its requests wait; slow answers or answers held unread by their readers.
+tierstore_upstream_connections_in_use >= on() group_left tierstore_upstream_connections_limit
+# Requests not sent for want of a connection.
+increase(tierstore_upstream_requests_refused_total[5m]) > 0
 ```
 
 ### The bounds of the S3 front

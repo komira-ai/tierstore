@@ -14,7 +14,7 @@ use tierstore_evict::{Admission, CacheDevice, EvictConfig};
 use tierstore_fetch_api::clock::ManualClock;
 #[cfg(target_os = "linux")]
 use tierstore_fetch_api::entry::Entry as _;
-use tierstore_fetch_api::fake::FakeEngine;
+use tierstore_fetch_api::fake::{FakeEngine, FakeUpstream};
 #[cfg(target_os = "linux")]
 use tierstore_fetch_api::ids::CellRun;
 #[cfg(target_os = "linux")]
@@ -127,6 +127,7 @@ impl Served {
             )),
             committer: committer.clone(),
             engine: engine.clone(),
+            upstream: Arc::new(FakeUpstream::new()),
             admission: Admission::new(store.clone(), free, EvictConfig::new(budget), cache.clone()),
             fetch: fetch.clone(),
             #[cfg(target_os = "linux")]

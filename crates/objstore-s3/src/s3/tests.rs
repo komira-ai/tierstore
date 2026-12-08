@@ -517,7 +517,7 @@ fn only_a_store_with_an_https_endpoint_reads_the_systems_ca_certificates() {
     };
     let also = ["http://127.0.0.2:9000".to_owned()];
     let http = config("http://127.0.0.1:9000", "example-bucket");
-    S3Store::build(http, S3Tuning::default(), &also, |b| b, none).unwrap();
+    S3Store::build(http, S3Tuning::default(), &also, None, |b| b, none).unwrap();
     assert_eq!(
         reads.get(),
         0,
@@ -531,6 +531,6 @@ fn only_a_store_with_an_https_endpoint_reads_the_systems_ca_certificates() {
         .unwrap();
     let mut https = config("https://127.0.0.1:9000", "example-bucket");
     https.ca_pem = Some(ca.pem().into_bytes());
-    S3Store::build(https, S3Tuning::default(), &also, |b| b, none).unwrap();
+    S3Store::build(https, S3Tuning::default(), &also, None, |b| b, none).unwrap();
     assert_eq!(reads.get(), 1);
 }

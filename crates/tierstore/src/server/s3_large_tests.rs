@@ -98,7 +98,8 @@ fn files_under(dir: &Path) -> Vec<std::path::PathBuf> {
 /// GETs the cold store saw of the object the front's own first one ranged with no `If-Match` and
 /// every other a ranged one with `If-Match` of the object's tag, no file
 /// of the object in `obj/`, its pack under `packs-v2/`, and the families of the read path on
-/// `/metricz`.
+/// `/metricz`, with the bounds of its open entries and of the upstream's connections, of the one
+/// endpoint, none in use once the GET is answered.
 #[tokio::test]
 async fn s3_get_of_a_large_object_goes_through_the_engine_in_a_started_server() {
     let dir = TestDir::under(std::env::temp_dir(), "tss3large");
@@ -159,6 +160,25 @@ async fn s3_get_of_a_large_object_goes_through_the_engine_in_a_started_server() 
     );
     assert_eq!(
         page.matches("# TYPE tierstore_build_info ").count(),
+        1,
+        "{page}"
+    );
+    assert!(
+        page.contains("tierstore_cache_entries_open_limit 1536\n"),
+        "{page}"
+    );
+    assert!(
+        page.contains("tierstore_upstream_connections_limit 64\n"),
+        "{page}"
+    );
+    let in_use = format!(
+        "tierstore_upstream_connections_in_use{{endpoint=\"{}\"}} 0\n",
+        fake.endpoint()
+    );
+    assert!(page.contains(&in_use), "{page}");
+    assert_eq!(
+        page.matches("tierstore_upstream_connections_in_use{")
+            .count(),
         1,
         "{page}"
     );

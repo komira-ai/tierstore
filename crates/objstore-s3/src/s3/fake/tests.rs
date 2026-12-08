@@ -246,3 +246,33 @@ async fn a_service_that_holds_its_answers_still_serves_the_bytes_it_took() {
     let part = store.get_range(&key, range).await.unwrap();
     assert_eq!(part.to_vec(), bytes[199_990..200_090]);
 }
+
+/// Asserts that a front counts the connections open now and the most open at once: two plain
+/// connections to the first front make both 2, while the second front counts none; as they
+/// close the count open falls to 0 and the most open at once stays 2; and a third connection
+/// after them, one open at a time, leaves the most at 2.
+#[tokio::test]
+async fn a_front_keeps_the_most_connections_open_at_once_after_they_close() {
+    let first = FakeS3::start().await;
+    let second = first.start_front().await;
+    let one = tokio::net::TcpStream::connect(first.addr).await.unwrap();
+    let two = tokio::net::TcpStream::connect(first.addr).await.unwrap();
+    first.wait_for(|fake| fake.connections_open() == 2).await;
+    assert_eq!(first.most_connections_open(), 2);
+    assert_eq!(
+        (second.connections_open(), second.most_connections_open()),
+        (0, 0)
+    );
+    drop(one);
+    first.wait_for(|fake| fake.connections_open() == 1).await;
+    assert_eq!(first.most_connections_open(), 2);
+    drop(two);
+    first.wait_for(|fake| fake.connections_open() == 0).await;
+    assert_eq!(first.most_connections_open(), 2);
+    let three = tokio::net::TcpStream::connect(first.addr).await.unwrap();
+    first.wait_for(|fake| fake.connections_open() == 1).await;
+    drop(three);
+    first.wait_for(|fake| fake.connections_open() == 0).await;
+    assert_eq!(first.most_connections_open(), 2);
+    assert_eq!(first.most_requests_at_once(), 0);
+}
