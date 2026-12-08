@@ -361,7 +361,8 @@ release counts into yet stays at 0.
 `tierstore_closed_bytes` is the bytes on the disk of the entries of `packs-v2/` that no process has
 open (let go of, or left by an earlier process): they count against the budget and the eviction
 removes them first. A value that stays high while `tierstore_cache_fs_free_bytes` is below the free
-floor means those entries cannot be removed; the evictor's line at the lock and its errors say why.
+floor means those entries cannot be removed: another process has them open (the other side of a
+hand-over), or their files cannot be unlinked.
 
 Before those families, the path shows its pool of read buffers: the buffers a GET of the S3 front
 reads the cells of a large object into from disk, `local_cache.read_buffers` of them (128 by

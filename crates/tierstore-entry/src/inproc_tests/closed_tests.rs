@@ -5,12 +5,12 @@
 //! closed. An entry another process has open is never removed, and stays counted.
 //!
 //! Catches: an entry let go that no count sees, so its bytes fill the volume while the evictor
-//! and the admission find nothing to free (the volume of a node sat at its free floor with most
-//! of its space in such entries); an entry counted twice, or still counted once open again; a
+//! and the admission find nothing to free; an entry counted twice, or still counted once open
+//! again; a
 //! removal that takes the newest first, removes an entry another process opened, or stops at an
 //! entry it cannot remove.
 
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -169,9 +169,10 @@ fn a_closed_entry_another_process_has_open_is_kept_and_counted() {
     assert!(gone(&a));
 }
 
-/// Asserts that a closed entry whose files cannot be removed (its directory may not be written,
-/// or its data file may not be opened) is kept and counted, and the removal goes on to the next;
-/// and that an entry whose data file is already gone leaves the count, its other files removed.
+/// Asserts that a closed entry whose files cannot all be removed (a directory stands where its
+/// journal is) or whose data file cannot be opened (a link to itself stands there) is kept and
+/// counted, and the removal goes on to the next; and that an entry whose data file is already gone
+/// leaves the count, its other files removed. Neither failure depends on the account's rights.
 #[test]
 fn a_closed_entry_that_cannot_be_removed_is_kept_and_one_already_gone_leaves_the_count() {
     let dir = scratch("inproc-closed-stuck");
@@ -186,14 +187,14 @@ fn a_closed_entry_that_cannot_be_removed_is_kept_and_one_already_gone_leaves_the
         on_disk(&vanished),
         on_disk(&last),
     );
-    let mode = |m| std::fs::Permissions::from_mode(m);
-    let fixed_dir = fixed.parent().unwrap().to_owned();
-    std::fs::set_permissions(&fixed_dir, mode(0o555)).unwrap();
-    std::fs::set_permissions(&sealed, mode(0o000)).unwrap();
+    let journal = file_of(&fixed, FileKind::Journal);
+    std::fs::remove_file(&journal).unwrap();
+    std::fs::create_dir(&journal).unwrap();
+    std::fs::write(journal.join("in-the-way"), b"x").unwrap();
+    std::fs::remove_file(&sealed).unwrap();
+    std::os::unix::fs::symlink(&sealed, &sealed).unwrap();
     std::fs::remove_file(&vanished).unwrap();
     let removed = s.remove_closed(bf + bs + bv + 1);
-    std::fs::set_permissions(&fixed_dir, mode(0o755)).unwrap();
-    std::fs::set_permissions(&sealed, mode(0o644)).unwrap();
     assert_eq!(
         removed,
         ClosedEntries {
@@ -202,8 +203,14 @@ fn a_closed_entry_that_cannot_be_removed_is_kept_and_one_already_gone_leaves_the
         }
     );
     assert!(gone(&vanished) && gone(&last));
-    assert!(fixed.exists() && sealed.exists());
+    assert!(journal.is_dir(), "the entry in the way is kept");
+    assert!(
+        sealed.symlink_metadata().is_ok(),
+        "the entry not opened is kept"
+    );
     assert_eq!(s.closed_bytes(), bf + bs);
+    std::fs::remove_dir_all(&journal).unwrap();
+    std::fs::remove_file(&sealed).unwrap();
     assert_eq!(
         s.remove_closed(u64::MAX),
         ClosedEntries {
@@ -211,13 +218,14 @@ fn a_closed_entry_that_cannot_be_removed_is_kept_and_one_already_gone_leaves_the
             bytes: bf + bs
         }
     );
+    assert!(gone(&fixed) && gone(&sealed));
 }
 
 /// Asserts that the entries an earlier process left (no process has them open) are counted once,
 /// by the bytes of their files, and removed before the entries this store closed, oldest written
 /// first; that an entry open in this store or in another process, a file that names no entry and
-/// a directory that cannot be read are not counted; and that a counted entry opened again leaves
-/// the count.
+/// a directory that cannot be read (a link to itself) are not counted; and that a counted entry
+/// opened again leaves the count.
 #[test]
 fn the_entries_an_earlier_process_left_are_counted_once_and_removed_first() {
     let dir = scratch("inproc-closed-left");
@@ -240,11 +248,8 @@ fn the_entries_an_earlier_process_left_are_counted_once_and_removed_first() {
     std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
     std::fs::write(&stray, b"stray").unwrap();
     let unreadable = packs.join("zz");
-    std::fs::create_dir_all(&unreadable).unwrap();
-    let mode = |m| std::fs::Permissions::from_mode(m);
-    std::fs::set_permissions(&unreadable, mode(0o000)).unwrap();
+    std::os::unix::fs::symlink(&unreadable, &unreadable).unwrap();
     let counted = s.count_left();
-    std::fs::set_permissions(&unreadable, mode(0o755)).unwrap();
     let (bn, bo, bw) = (on_disk(&newer), on_disk(&older), on_disk(&own));
     assert_eq!(
         counted,

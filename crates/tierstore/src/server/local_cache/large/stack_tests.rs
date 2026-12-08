@@ -550,9 +550,8 @@ fn written(stack: &Stack, key: &str, cells: u32) -> PathBuf {
 /// Asserts that the entries let go of, whose files stay on the volume, count against the budget:
 /// once they take more than it, a pass removes the oldest of them (the first let go) until the
 /// rest fit, and removes no open entry for them; `/metricz` shows the bytes of those left in
-/// `tierstore_closed_bytes`. Before, an entry let go was counted by nothing and removed by nothing
-/// until the next start, so a node that served more packs than it kept open filled its cache
-/// volume to the free floor with them, and every fill and admission was refused there.
+/// `tierstore_closed_bytes`. Catches entries let go that no pass counts or removes, which fill the
+/// volume of a node that serves more packs than it keeps open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn entries_let_go_count_against_the_budget_and_the_oldest_are_removed() {
     let dir = TestDir::under(std::env::temp_dir(), "tsstack-closed");
@@ -578,9 +577,8 @@ async fn entries_let_go_count_against_the_budget_and_the_oldest_are_removed() {
 
 /// Asserts that a pass on a file system short of its free floor takes the room from an entry let
 /// go before it touches an open one: the closed entry is removed, and the open entry keeps every
-/// cell. Before, the closed entry was counted by nothing, so the pass's target was the open
-/// entries less what the floor lacked: it removed the entry a job had just read, and the closed
-/// one stayed on the volume.
+/// cell. Catches a pass that, not counting the closed entry, takes what the floor lacks from the
+/// open entries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn at_the_floor_a_pass_removes_a_closed_entry_before_an_open_one() {
     let dir = TestDir::under(std::env::temp_dir(), "tsstack-closed-floor");

@@ -743,6 +743,8 @@ impl Evicting {
         let used = self.used();
         let target = self.target_of(used);
         self.packs.remove_closed(used.saturating_sub(target));
+        // The closed entries left could not be removed (another process has them open), and
+        // their files take the volume still: the open entries get what they leave of the target.
         let open = target.saturating_sub(self.packs.closed_bytes());
         let evictor = locked(&self.evictor);
         evictor.as_ref()?.evict(open).ok()

@@ -273,13 +273,13 @@ impl InProcStore {
 
     /// Drops every entry nothing but the store holds (the entries [`Self::let_go_unused`] lets
     /// go), without closing them: no journal is folded, so the call does no file work but the
-    /// closing of each entry's descriptors, which unlocks its data file. It is what a crash
-    /// leaves: the next open of a pack replays its journal, whose committed cells come back, and
-    /// folds it then. Each entry dropped is counted closed, as a let-go's is. The process an
-    /// update takes over from calls it while its successor waits for the node's writes to end; a
-    /// fold per entry, of thousands, is minutes of `fdatasync` there. What a fold would have
-    /// recorded and the journal does not is lost: the entry's last use since its last fold, and
-    /// a failed recheck, which is checked again. How many were dropped.
+    /// closing of each entry's descriptors, which unlocks its data file, and a look at the sizes
+    /// of its files (under the map), to count it closed. It is what a crash leaves: the next open
+    /// of a pack replays its journal, whose committed cells come back, and folds it then. The
+    /// process an update takes over from calls it while its successor waits for the node's writes
+    /// to end; a fold per entry, of thousands, is minutes of `fdatasync` there. What a fold would
+    /// have recorded and the journal does not is lost: the entry's last use since its last fold,
+    /// and a failed recheck, which is checked again. How many were dropped.
     ///
     /// Under the map of entries, so no [`EntryStore::get`] or [`EntryStore::open`] takes a
     /// reference to an entry between the look and its removal; taken once no let-go (the

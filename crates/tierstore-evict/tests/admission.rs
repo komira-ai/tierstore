@@ -109,8 +109,7 @@ fn a_device_that_cannot_hold_the_reserved_bytes_refuses_as_enospc() {
 
 /// The bytes of the store's closed entries (entries no process has open, whose files stay on the
 /// device) count with the cached cells as room the device can give: the evictor removes them
-/// first. Before, they counted as nothing, and a node whose device was full of them refused every
-/// tree with `enospc`.
+/// first. Catches an admission that refuses every tree with `enospc` on a device full of them.
 #[test]
 fn the_closed_entries_of_the_store_count_as_room_the_device_can_give() {
     let store = TestStore::new();
@@ -122,7 +121,8 @@ fn the_closed_entries_of_the_store_count_as_room_the_device_can_give() {
     let e = a.reserve(1).unwrap_err();
     assert!(matches!(
         e,
-        ReserveError::Enospc { estimate: 1, held, available } if held == 70 * MIB && available == 70 * MIB
+        ReserveError::Enospc { estimate: 1, held, available }
+            if held == 70 * MIB && available == 70 * MIB
     ));
     assert_eq!(refusals(&m, AdmissionReason::Enospc), 1);
 }
