@@ -8,6 +8,9 @@
 //! it finds in the tree store by the source's path (module `names`), so that after a restart of
 //! this process, which empties the table, a source the agent prepared before is still mounted and
 //! released.
+//!
+//! The read path of `[cache]` is told of the trees placed before this process when the provider
+//! starts and at each take of the cache's write role (module `serving`, [`resume`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -22,7 +25,7 @@ use super::missing::Missing;
 use super::names::{SourceId, check_name, source_of};
 use super::prepare::{Job, run};
 use super::roots::renewed;
-use super::serving::{Mounted, mounted, released as forget_served};
+use super::serving::{Mounted, mounted, released as forget_served, resume, resume_one};
 use super::timings::{Kept, Timings, keep, kept};
 use super::{
     HANDED_OVER, MOUNT_WAIT, NO_WRITER, NOT_PREPARED_HERE, ProviderError, ProviderFlags,
@@ -36,6 +39,12 @@ use crate::{MAX_TREE_LIST_BYTES, Sleeper, TokioSleeper, TreeDigest};
 
 /// What a `Mount` of a source whose tree is lost says after the cause.
 pub(super) const LOST: &str = "the tree's packs could not be read: it is being prepared again";
+
+/// What a `Mount` of a source this process did not prepare whose tree is lost says after the
+/// cause: the provider holds no preparation of it to begin again, and the next `Mount` reads the
+/// tree's sidecar again and opens a new session.
+pub(super) const LOST_INHERITED: &str =
+    "the tree's packs could not be read: the next Mount opens it again";
 
 /// Where the preparation of a source is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,6 +155,8 @@ pub(super) struct Shared {
     pub counts: Arc<Preparations>,
     /// The trees whose L2 sidecar the store did not have (module `missing`).
     pub missing: Missing,
+    /// Held by a pass of [`resume`]: one at a time.
+    pub resuming: tokio::sync::Mutex<()>,
     /// What a renewal waits on before it tries its root again (module `roots`).
     pub sleeper: Arc<dyn Sleeper>,
     sources: Mutex<BTreeMap<SourceId, Held>>,
@@ -211,7 +222,9 @@ impl Provider {
     }
 
     /// The same, waiting between the tries of a renewal's root on `sleeper`. It tells the cache's
-    /// counts its bounds, which `/metricz` shows beside what is held.
+    /// counts its bounds, which `/metricz` shows beside what is held, and tells the read path of
+    /// the trees placed before this process, now and at each take of the cache's write role for
+    /// as long as the provider lives ([`resume`]), on the runtime it is called on.
     pub(super) fn with_sleeper(
         store: TreeStore,
         cache: LocalCache,
@@ -228,7 +241,7 @@ impl Provider {
         });
         queued.set_limit(settings.max_queued_bytes);
         let missing = Missing::new(settings.most_missing);
-        Self {
+        let provider = Self {
             shared: Arc::new(Shared {
                 store,
                 cache,
@@ -238,10 +251,24 @@ impl Provider {
                 turns,
                 counts,
                 missing,
+                resuming: tokio::sync::Mutex::new(()),
                 sleeper,
                 sources: Mutex::new(BTreeMap::new()),
             }),
-        }
+        };
+        let runtime = tokio::runtime::Handle::current();
+        let shared = Arc::downgrade(&provider.shared);
+        // After the tree store's own call, given when it was opened: the pass finds the
+        // placements the take read.
+        provider.shared.cache.before_read_write(Box::new(move || {
+            shared.upgrade().is_some_and(|shared| {
+                drop(runtime.spawn(async move { resume(&shared).await }));
+                true
+            })
+        }));
+        let shared = Arc::clone(&provider.shared);
+        drop(tokio::spawn(async move { resume(&shared).await }));
+        provider
     }
 
     /// `UNAVAILABLE` for `reason`, which says `why`, counted once.
@@ -443,24 +470,19 @@ impl Provider {
         let id = SourceId::of(source)?;
         self.served()?;
         let path = self.shared.settings.mountpoint.join(id.path());
-        let (mut stage, timings, digest, rooted) = {
+        let held = {
             let sources = self.lock();
-            let Some(held) = sources.get(&id) else {
-                let (placement, path) = self.placed(&id).ok_or_else(|| {
-                    self.unavailable(Unavailable::NotPreparedHere, NOT_PREPARED_HERE.to_owned())
-                })?;
-                if let Some(end) = self.renew(&placement) {
-                    self.root(placement, end, None);
-                }
-                return Ok((path, None));
-            };
-            self.again_if_failed(&id, held);
-            (
-                held.stage.subscribe(),
-                Arc::clone(&held.timings),
-                held.digest,
-                Arc::clone(&held.rooted),
-            )
+            sources.get(&id).map(|held| {
+                self.again_if_failed(&id, held);
+                (
+                    held.stage.subscribe(),
+                    Arc::clone(&held.timings),
+                    Arc::clone(&held.rooted),
+                )
+            })
+        };
+        let Some((mut stage, timings, rooted)) = held else {
+            return self.mount_inherited(&id).await.map(|path| (path, None));
         };
         let waited = tokio::time::timeout(
             self.shared.settings.mount_wait,
@@ -483,7 +505,7 @@ impl Provider {
                 ))
             }
             (Stage::Preparing | Stage::Placed, Some(placement)) => {
-                match mounted(&self.shared, &id, &digest).await {
+                match mounted(&self.shared, &id, LOST).await {
                     Mounted::Ready => {
                         if let Some(end) = self.renew(&placement) {
                             self.root(placement, end, Some(rooted));
@@ -508,6 +530,40 @@ impl Provider {
             (Stage::Released, _) => {
                 Err(ProviderError::Refused("the source was released".to_owned()))
             }
+        }
+    }
+
+    /// `Mount` of the source `id` that this process did not prepare: the directory of its
+    /// placement ([`Provider::placed`]), once the read path, if it serves the tree, has opened
+    /// its session (module `serving`): the process before this one placed it, and this one may
+    /// not have told the read path of it yet.
+    ///
+    /// # Errors
+    /// [`ProviderError::Unavailable`] if the source has no placement (`NOT_PREPARED_HERE`); if its
+    /// tree is lost ([`LOST_INHERITED`]) or its list is not an image of the tree (the read path
+    /// forgets the source, and the next `Mount` reads its sidecar again and opens a new session);
+    /// or if the tree's session cannot be opened now (the next `Mount` tries again); each counted
+    /// under its reason.
+    async fn mount_inherited(&self, id: &SourceId) -> Result<PathBuf, ProviderError> {
+        let Some((placement, placed)) = self.placed(id) else {
+            let why = NOT_PREPARED_HERE.to_owned();
+            return Err(self.unavailable(Unavailable::NotPreparedHere, why));
+        };
+        resume_one(&self.shared, &placed).await;
+        match mounted(&self.shared, &placed, LOST_INHERITED).await {
+            Mounted::Ready => {
+                if let Some(end) = self.renew(&placement) {
+                    self.root(placement, end, None);
+                }
+                Ok(self.shared.settings.mountpoint.join(placed.path()))
+            }
+            // Lost, or its list is not its image: the read path forgets the source, and the next
+            // `Mount` reads its sidecar again and opens a new session.
+            Mounted::Again(reason, why) => {
+                forget_served(&self.shared, &placed);
+                Err(self.unavailable(reason, why))
+            }
+            Mounted::Unmade(why) => Err(self.unavailable(Unavailable::StoreFailed, why)),
         }
     }
 
@@ -552,17 +608,14 @@ impl Provider {
         });
     }
 
-    /// The placement of `id` that this process did not prepare, and its directory: the placement
-    /// at the path of `id`, or, for a source that names its attempt, the one at the path of the
-    /// same source without an attempt, which a provider before attempts placed for it.
-    fn placed(&self, id: &SourceId) -> Option<(PlacementId, PathBuf)> {
+    /// The placement that serves `id` that this process did not prepare, and the source it was
+    /// placed for: `id` if it is placed, or, for a source that names its attempt, the same source
+    /// without an attempt, which a provider before attempts placed for it.
+    fn placed(&self, id: &SourceId) -> Option<(PlacementId, SourceId)> {
         let unnumbered = id.unnumbered();
         std::iter::once(id)
             .chain((id.attempt != 0).then_some(&unnumbered))
-            .find_map(|id| {
-                let placement = self.placement_at(id)?;
-                Some((placement, self.shared.settings.mountpoint.join(id.path())))
-            })
+            .find_map(|id| Some((self.placement_at(id)?, id.clone())))
     }
 
     /// `Release`: stops the source's preparation and removes its placement at once, ending the
@@ -616,6 +669,9 @@ impl Provider {
                 let why = format!("the placement was not released: {why}");
                 return Err(self.unavailable(Unavailable::NotReleased, why));
             }
+            // Again once the placement is gone: a pass of `resume` that recorded the source
+            // between the first and the removal is undone, and a later one finds no placement.
+            forget_served(&self.shared, id);
             was = true;
         }
         Ok(was)

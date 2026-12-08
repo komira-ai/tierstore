@@ -7,7 +7,11 @@
 //! on Linux and be refused for the put directory elsewhere: see `docs_linux_only.rs`), a metric
 //! name must occur in the source, and a block marked `message` must quote text that the source
 //! holds. The other way round, every flag of the binary and every key of the table must be named
-//! by some page. A command a page names must be a verb of the binary (`docs_commands.rs`).
+//! by some page. A command a page names must be a verb of the binary (`docs_commands.rs`), and the
+//! files, functions and protocol declarations of the pages that describe the code itself must be
+//! in the repository (`docs_claims_tests.rs`). Every fence line of the pages and of the README
+//! says what the build does with its block (`docs_fences_tests.rs`); a block's language is the
+//! first word of its fence line, and its marks (`fragment`, `linux`) are bare words after it.
 //!
 //! A section titled exactly `Not in a release yet` (a heading of any level; it runs to the next
 //! heading of the same or a higher level) is skipped by the exists-in-code checks: it is where a
@@ -35,10 +39,14 @@ use super::config_testing::{DEFAULTS, loads};
 use super::config_unknown::fields_of;
 use super::treefs::FsTable;
 use keys::FLAGLESS_KEYS;
-use linux_only::{LINUX_ONLY, judged};
+use linux_only::judged;
 
+#[path = "docs_claims_tests.rs"]
+mod claims;
 #[path = "docs_commands.rs"]
 mod commands;
+#[path = "docs_fences_tests.rs"]
+pub(super) mod fences;
 #[path = "docs_keys_testing.rs"]
 mod keys;
 #[path = "docs_linux_only.rs"]
@@ -145,6 +153,24 @@ struct Block {
     info: String,
     body: String,
     line: usize,
+}
+
+impl Block {
+    /// The language of the fence line: its first word (`toml` of `toml fragment`).
+    fn lang(&self) -> &str {
+        self.info.split_whitespace().next().unwrap_or_default()
+    }
+
+    /// Whether the block is TOML with the mark `word` on its fence line, read as `fences` reads
+    /// it: a word of the reason of an `ignore` is not a mark.
+    fn toml_marked(&self, word: &str) -> bool {
+        self.lang() == "toml" && fences::read_info(&self.info).is_ok_and(|info| info.has(word))
+    }
+
+    /// Whether the block is the file marked `toml linux`.
+    fn linux_only(&self) -> bool {
+        self.toml_marked("linux")
+    }
 }
 
 /// What a page holds, outside its `Not in a release yet` sections.
@@ -343,8 +369,9 @@ fn check(docs: &[Doc], code: &Code) -> Vec<String> {
         }
         for block in &page.blocks {
             let at = format!("{name}:{}", block.line);
-            let linux_only = block.info == LINUX_ONLY;
-            if block.info == "toml" || block.info == "toml fragment" || linux_only {
+            let linux_only = block.linux_only();
+            let fragment = block.toml_marked("fragment");
+            if block.lang() == "toml" {
                 match toml::from_str::<toml::Table>(&block.body) {
                     Err(why) => {
                         problems.push(format!("{at}: the TOML does not parse: {}", why.message()))
@@ -359,14 +386,14 @@ fn check(docs: &[Doc], code: &Code) -> Vec<String> {
                         }
                     }
                 }
-                if block.info != "toml fragment" {
+                if !fragment {
                     let loaded = loads(&block.body, DEFAULTS);
                     let on_linux = cfg!(target_os = "linux");
                     if let Some(why) = judged(loaded, linux_only, on_linux) {
                         problems.push(format!("{at}: {why}"));
                     }
                 }
-            } else if block.info == "message" {
+            } else if block.lang() == "message" {
                 for line in block.body.lines().filter(|l| !l.trim().is_empty()) {
                     quoted(&at, line, code, &mut problems);
                 }
@@ -659,7 +686,7 @@ fn amounts(docs: &[Doc]) -> (usize, usize, usize, usize, usize) {
             .chain(blocks)
             .map(|t| metrics_in(t).len())
             .sum::<usize>();
-        messages += page.blocks.iter().filter(|b| b.info == "message").count();
+        messages += page.blocks.iter().filter(|b| b.lang() == "message").count();
     }
     (docs.len(), flags, keys, metrics, messages)
 }

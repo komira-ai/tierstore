@@ -22,7 +22,14 @@
 //!   down to its target: the budget (less what the local cache holds, when the two share
 //!   `local_cache.budget`: see the overlap below), or
 //!   less when the file system of `cache.root` has less free space than `local_cache.free_floor`
-//!   percent of its size, by as much as is missing (`Evicting::target`). It has no grace window:
+//!   percent of its size, by as much as is missing (`Evicting::target`). While it has less, the
+//!   pass first removes, oldest first, the entries on disk that no process has open (those the
+//!   let-go below closed, and those an earlier process left), until what is missing is freed: no
+//!   entry of the store counts them, so the target alone would never reach them. A writer beside
+//!   the cache on the same file system (the put directory) asks for room through the local cache
+//!   ([`LocalCache::make_room`](crate::server::local_cache::LocalCache::make_room)), which calls
+//!   [`Stack::room`]: the same pass, with the free space the writer needs in place of the floor
+//!   when that is more. It has no grace window:
 //!   the only holder of this store is the S3 front of the same process, whose holds last as long
 //!   as a read and are not rebound after a restart, so a pass from the first one keeps a restarted
 //!   process under its budget. When the lock is taken, the entries left on disk by an earlier
@@ -98,7 +105,7 @@ use crate::server::config_cache::CacheSettings;
 use crate::server::config_cache::read_path::ReadPath;
 use crate::server::front::InvalidFlags;
 use crate::server::local_cache::served::{ServedParts, ServedTrees};
-use crate::server::local_cache::{CacheConfig, Disk, LocalCache, percent_of};
+use crate::server::local_cache::{CacheConfig, Disk, LocalCache, Room, percent_of};
 use crate::server::provider::check::CheckObjects;
 
 /// The holder whose hold keeps an entry while the S3 front reads it.
@@ -176,6 +183,8 @@ pub(crate) struct Stack {
     loops: Vec<JoinHandle<()>>,
     /// The trees the mount provider serves over this read path (`local_cache::served`).
     served: Arc<ServedTrees>,
+    /// The room the evictor makes for a writer beside the cache ([`Stack::room`]).
+    room: Room,
 }
 
 /// The lock of a mutex whose data stays usable after a panic of its holder.
@@ -186,8 +195,8 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The read path of the cache node of `settings` (its `[cache]` table's, or the local cache's),
 /// over its S3 cold store, attached to `cache`, on the file system `disk`; none for a node with
 /// none (a cold store not of kind `s3`). The boot is read from the source the settings name (the
-/// file of Linux, `sysctl kern.bootsessionuuid` on macOS; with neither, every restored cell is
-/// `recheck`).
+/// file of Linux, the kernel's `kern.bootsessionuuid` on macOS; with neither, every restored cell
+/// is `recheck`).
 ///
 /// # Errors
 /// What [`check`] refuses ([`InvalidFlags`], exit status 2), what [`start`] could not do, and a
@@ -230,9 +239,21 @@ pub(in crate::server) fn for_cache_node(
         free_floor: settings.cache.free_floor,
         read_buffers: settings.cache.read_buffers,
     })?;
+    let shared = device(nearest(&read.root)) == device(nearest(&settings.cache.path));
+    attach(cache, &stack, shared);
+    Ok(Some(stack))
+}
+
+/// Attaches the read path `stack` to `cache`: the S3 front's large objects, the trees it serves,
+/// and, when `packs-v2/` is on the file system of the cache (`shared`), the room its evictor
+/// makes there ([`LocalCache::share_room`]); on another file system its room frees none of the
+/// cache's.
+pub(super) fn attach(cache: &LocalCache, stack: &Stack, shared: bool) {
     cache.route_large(stack.large());
     cache.serve_trees(stack.served());
-    Ok(Some(stack))
+    if shared {
+        cache.share_room(stack.room());
+    }
 }
 
 /// The upstream of the read path over the cold store's client `s3`: with the update check's
@@ -471,6 +492,15 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         evictor: Mutex::new(None),
         served: served.clone(),
     });
+    let room: Room = {
+        // Weak: the cache that holds the room must not keep the store open past the stack.
+        let evicting = Arc::downgrade(&evicting);
+        Arc::new(move |free| {
+            if let Some(evicting) = evicting.upgrade() {
+                let _ = evicting.evict_for(free);
+            }
+        })
+    };
     let is_evictor = evicting.take_lock();
     tracing::info!(
         "tierstore: new cache at {}: budget {budget} bytes, evictor: {is_evictor}",
@@ -494,6 +524,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         passes,
         loops: Vec::new(),
         served,
+        room,
     };
     for (name, body) in [
         (
@@ -551,6 +582,15 @@ impl Stack {
     #[must_use]
     pub(in crate::server) fn served(&self) -> Arc<ServedTrees> {
         self.served.clone()
+    }
+
+    /// The room the evictor makes on the file system of `packs-v2/` for a writer beside it: a
+    /// pass, with the free bytes the writer needs in place of the floor when that is more
+    /// (`Evicting::evict_for`). It does nothing once the stack is gone, or while this process is
+    /// not the evictor.
+    #[must_use]
+    pub(in crate::server) fn room(&self) -> Room {
+        self.room.clone()
     }
 
     /// The target of a pass of the evictor now ([`Evicting::target`]).
@@ -631,23 +671,35 @@ impl Evicting {
         cells.saturating_mul(tierstore_evict::CELL_BYTES)
     }
 
+    /// What a pass brings the store down to: [`target_for`](Self::target_for) the floor alone.
+    #[cfg(test)]
+    fn target(&self) -> u64 {
+        self.target_for(0)
+    }
+
     /// What a pass brings the store down to: the budget (less what the local cache holds, when
     /// the two share it), less what the file system of the root lacks of `free_floor` percent of
-    /// its size free, and never more than the store takes less that. A file system whose space
-    /// cannot be read is judged by the budget alone.
-    fn target(&self) -> u64 {
+    /// its size free, or of `free` bytes when that is more, and never more than the store takes
+    /// less that. A file system whose space cannot be read is judged by the budget alone.
+    fn target_for(&self, free: u64) -> u64 {
         let budget = self
             .beside
             .as_ref()
             .map_or(self.budget, |held| self.budget.saturating_sub(held()));
-        let Ok(space) = self.disk.space(&self.root) else {
-            return budget;
-        };
-        let lacking = percent_of(space.total, self.free_floor).saturating_sub(space.free);
+        let lacking = self.lacking(free);
         if lacking == 0 {
             return budget;
         }
         budget.min(self.used().saturating_sub(lacking))
+    }
+
+    /// What the file system of the root lacks of `free_floor` percent of its size free, or of
+    /// `free` bytes when that is more: 0 when it cannot be read.
+    fn lacking(&self, free: u64) -> u64 {
+        self.disk.space(&self.root).map_or(0, |space| {
+            let floor = percent_of(space.total, self.free_floor).max(free);
+            floor.saturating_sub(space.free)
+        })
     }
 
     /// Takes the evictor lock if this process does not hold it yet, removing what the entries
@@ -660,7 +712,7 @@ impl Evicting {
         let Ok(lock) = EvictorLock::acquire(&self.root) else {
             return false;
         };
-        let left = self.target().saturating_sub(self.used());
+        let left = self.target_for(0).saturating_sub(self.used());
         let removed = sweep(&self.root.join(PACKS_DIR), left);
         tracing::info!(
             "tierstore: new cache: the evictor, after removing {} entries an earlier process left",
@@ -684,10 +736,11 @@ impl Evicting {
     /// One pass: the let-go of the entries nothing uses any more, every one once the served trees
     /// are handed over (an entry a fill or a read still used at the hand-over is let go by the
     /// first pass after), and before, the least recently used past [`KEEP_OPEN`], at most
-    /// [`LET_GO_PER_PASS`] of them; then the lock
-    /// if it is not held yet, then the cells published so far committed, then the eviction down to
-    /// the target. The commit comes first so that no round of the committer writes the journal of
-    /// an entry the pass removed, which would be left without its data.
+    /// [`LET_GO_PER_PASS`] of them; then the eviction of [`evict_for`](Self::evict_for), for the
+    /// floor alone. Its commit comes first so that no round of the committer writes the journal of
+    /// an entry the pass removed, which would be left without its data. An entry let go of keeps
+    /// its files: it counts again once it is opened again, or, while the file system is short,
+    /// is removed as one that no process has open.
     ///
     /// Before the hand-over the pass keeps [`KEEP_OPEN`] entries rather than none: each let-go is
     /// a fold of the entry's journal (a snapshot written and synced), and the next use of the pack
@@ -699,12 +752,32 @@ impl Evicting {
         } else {
             self.served.let_go_past(KEEP_OPEN, LET_GO_PER_PASS);
         }
+        self.evict_for(0)
+    }
+
+    /// The eviction of a pass, with `free` the bytes the file system is to have free (0: the floor
+    /// alone): the lock if it is not held yet, then the cells published so far committed, then,
+    /// while the file system lacks free space, the entries no process has open removed oldest
+    /// first until what it lacks is freed ([`sweep_out`]), then the eviction down to the target,
+    /// judged on the free space after the sweep. One at a time: the pass of the loop and the room
+    /// a writer asks for each hold the evictor for the whole of it.
+    fn evict_for(&self, free: u64) -> Option<EvictReport> {
         if !self.take_lock() {
             return None;
         }
         say_round(Some(self.committer.commit_now()));
-        let target = self.target();
         let evictor = locked(&self.evictor);
+        let lacking = self.lacking(free);
+        if lacking > 0 {
+            let removed = sweep_out(&self.root.join(PACKS_DIR), lacking);
+            if removed > 0 {
+                tracing::info!(
+                    "tierstore: new cache: removed {removed} entries no process had open, \
+                     {lacking} bytes short of the free space kept"
+                );
+            }
+        }
+        let target = self.target_for(free);
         evictor.as_ref()?.evict(target).ok()
     }
 }
@@ -744,20 +817,39 @@ struct Orphan {
 /// Removes the oldest of the entries under `packs` that no process has open (see [`Orphan`])
 /// until those left take at most `room` bytes of the disk: how many it removed.
 fn sweep(packs: &Path, room: u64) -> usize {
+    let orphans = orphans_of(packs);
+    let held: u64 = orphans.iter().map(|orphan| orphan.bytes).sum();
+    remove_oldest(orphans, held.saturating_sub(room))
+}
+
+/// Removes the oldest of the entries under `packs` that no process has open until they took
+/// `need` bytes of the disk, or none is left: how many it removed.
+fn sweep_out(packs: &Path, need: u64) -> usize {
+    remove_oldest(orphans_of(packs), need)
+}
+
+/// The entries under `packs` that no process has open, oldest first.
+fn orphans_of(packs: &Path) -> Vec<Orphan> {
     let mut orphans = Vec::new();
     find_orphans(packs, &mut orphans);
     orphans.sort_by_key(|orphan| orphan.modified);
-    let mut held: u64 = orphans.iter().map(|orphan| orphan.bytes).sum();
+    orphans
+}
+
+/// Removes the entries of `orphans`, in order, until they took `excess` bytes of the disk: how
+/// many it removed.
+fn remove_oldest(orphans: Vec<Orphan>, excess: u64) -> usize {
+    let mut freed: u64 = 0;
     let mut removed = 0;
     for orphan in orphans {
-        if held <= room {
+        if freed >= excess {
             break;
         }
         // Locked again for its removal: an entry that a process opened since the look is kept.
         let Some(_lock) = unlocked(&orphan.data) else {
             continue;
         };
-        held = held.saturating_sub(orphan.bytes);
+        freed = freed.saturating_add(orphan.bytes);
         let stem = orphan.data.with_extension("");
         for kind in FileKind::ALL {
             let mut name = stem.clone().into_os_string();

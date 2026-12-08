@@ -129,7 +129,7 @@ fn the_put_example_of_the_page_is_marked_linux() {
     let marked: Vec<_> = parse(&page.text)
         .blocks
         .into_iter()
-        .filter(|b| b.info == LINUX_ONLY)
+        .filter(|b| b.linux_only())
         .collect();
     assert_eq!(marked.len(), 1, "the blocks marked {LINUX_ONLY}");
     assert!(

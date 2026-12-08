@@ -11,6 +11,15 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, statvfs, utimensat};
 
+/// The space the disk of the tests (`testing::FakeDisk`) reports where the test set none: a file
+/// system of 1 TiB, all of it free, whatever the machine has. A runner under the cache's
+/// `free_floor` (10 percent free) would otherwise have every fill of a test skipped.
+#[cfg(test)]
+pub(in crate::server) const ROOMY: Space = Space {
+    total: 1 << 40,
+    free: 1 << 40,
+};
+
 /// The size of a file system and what is left of it for a process that is not root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Space {

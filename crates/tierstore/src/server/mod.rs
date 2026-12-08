@@ -26,8 +26,8 @@
 //!   under every format. A key that exists is `PreconditionFailed`, except that under the format phase `active-marks`
 //!   (`docs/design/put-without-lock.md`, 5.1) a key that a delete is removing, or has just
 //!   removed, is 409 `ConditionalRequestConflict`. `If-Match` on a put or a completion is a
-//!   compare-and-swap where the backend does one and `NotImplemented` over two tiers (see
-//!   `ops/conditional.rs`);
+//!   compare-and-swap where the backend does one and `NotImplemented` over two tiers but for a put
+//!   with `hot_store.stable_etags`, judged on the write token (see `ops/conditional.rs`);
 //! - DeleteObject, which succeeds for a key that is not there, and DeleteObjects (`POST
 //!   /<bucket>?delete`, up to 1000 keys, `Quiet`, `Content-MD5` or an `x-amz-checksum-*` header
 //!   needed), a result for each key (see [`delete_objects`]), for the full key only;

@@ -291,6 +291,9 @@ impl Mac for RealMac {
         let (out, err) = (log("out")?, log("err")?);
         let mut child = Command::new(program)
             .args(args)
+            // An empty PATH, so that the node starts only where it runs every program by its
+            // absolute path: a job's PATH, unlike launchd's, may lack /usr/sbin.
+            .env("PATH", "")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(err)

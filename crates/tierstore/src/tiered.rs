@@ -47,6 +47,9 @@ mod heartbeat_log_tests;
 mod heartbeat_pace_tests;
 #[cfg(test)]
 mod heartbeat_tests;
+mod if_match_put;
+#[cfg(test)]
+mod if_match_put_tests;
 mod listing;
 mod lock_hold;
 #[cfg(test)]
@@ -682,48 +685,6 @@ impl Inner {
         self.counters.served(Tier::Hot, body.len());
     }
 
-    async fn head_object(&self, key: &str) -> Result<Meta, Error> {
-        refuse_reserved(key)?;
-        match self.hot_head(key).await {
-            Ok(meta) => {
-                self.counters.hit(Tier::Hot, Read::Head);
-                return Ok(meta);
-            }
-            Err(Error::NotFound(_)) => self.counters.miss(Tier::Hot, Read::Head),
-            Err(error) => {
-                self.counters.error(Tier::Hot, Read::Head);
-                return Err(error);
-            }
-        }
-        let cold = || self.cold_head(key);
-        let hot_again = || self.hot_head(key);
-        match self.miss_read(key, cold, hot_again).await? {
-            Missed::Hot(meta) => {
-                self.counters.hit(Tier::Hot, Read::Head);
-                Ok(meta)
-            }
-            Missed::Cold { found, .. } => Ok(found),
-        }
-    }
-
-    /// A head of the cold tier, counted as a hit, a miss or an error of it.
-    async fn cold_head(&self, key: &str) -> Result<Meta, Error> {
-        match self.cold.head(key).await {
-            Ok(meta) => {
-                self.counters.hit(Tier::Cold, Read::Head);
-                Ok(meta)
-            }
-            Err(error @ Error::NotFound(_)) => {
-                self.counters.miss(Tier::Cold, Read::Head);
-                Err(error)
-            }
-            Err(error) => {
-                self.counters.error(Tier::Cold, Read::Head);
-                Err(error)
-            }
-        }
-    }
-
     /// Deletes the object on the entry of its key (see `entry_delete.rs`) under the format
     /// `active`, and on the marker of its key (see `marks_delete.rs`) under `active-marks`: refused
     /// with [`Error::Unavailable`] while writes are paused or the format is neither.
@@ -822,15 +783,17 @@ impl Backend for Proxy {
         Err(Error::Other(format!("the proxy does not replace {key}")))
     }
 
-    /// Refused, with 404 and 412 as a HEAD finds them (see `refuse_swap`, in `overwrite`).
+    /// The put on the write token `etag` where `hot_store.stable_etags` shows tokens (see
+    /// `if_match_put.rs`); refused otherwise, with 404 and 412 as a HEAD finds them (see
+    /// `refuse_swap`, in `overwrite`).
     async fn put_stream_if_match(
         &self,
         key: &str,
-        _len: Option<u64>,
-        _body: PartBody<'_>,
+        len: Option<u64>,
+        body: PartBody<'_>,
         etag: &str,
     ) -> Result<String, Error> {
-        self.inner.refuse_swap(key, etag).await
+        self.inner.swap_on_token(key, len, body, etag).await
     }
 
     async fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Bytes, Error> {
@@ -840,7 +803,9 @@ impl Backend for Proxy {
     /// One call to the hot tier on a hit, with the object's meta, and a body that is the hot
     /// tier's own stream (see `open_object`).
     async fn open_read(&self, key: &str, span: Option<Span>) -> Result<Opened, Error> {
-        self.inner.open_object(key, span).await
+        let mut opened = self.inner.open_object(key, span).await?;
+        opened.meta = self.inner.shown(opened.meta);
+        Ok(opened)
     }
 
     /// A streamed read: the hot tier's own stream on a hit, and not the object collected as
@@ -868,7 +833,8 @@ impl Backend for Proxy {
     }
 
     async fn head(&self, key: &str) -> Result<Meta, Error> {
-        self.inner.head_object(key).await
+        let meta = self.inner.head_object(key).await?;
+        Ok(self.inner.shown(meta))
     }
 
     /// The tag of an object is the tag of the tier that answers, and moves when the proxy copies
@@ -882,9 +848,12 @@ impl Backend for Proxy {
     }
 
     /// The tag of an object is the tag of the tier that answers, so a tag of the form of an MD5 is
-    /// one only if both tiers' are: `false` over an S3 Express One Zone hot tier.
+    /// one only if both tiers' are: `false` over an S3 Express One Zone hot tier, and where the
+    /// proxy shows write tokens, which have the form of an MD5 and are not one.
     fn tags_are_md5(&self) -> bool {
-        self.inner.hot.tags_are_md5() && self.inner.cold.tags_are_md5()
+        !self.inner.tokens_shown()
+            && self.inner.hot.tags_are_md5()
+            && self.inner.cold.tags_are_md5()
     }
 
     async fn delete(&self, key: &str) -> Result<(), Error> {

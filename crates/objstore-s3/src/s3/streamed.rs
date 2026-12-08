@@ -42,6 +42,10 @@ pub struct ObjectRead {
     /// When the object was last written, in milliseconds since the Unix epoch, from the answer's
     /// `Last-Modified`; `None` if the answer carries none or one that is not a date.
     pub modified_millis: Option<u64>,
+    /// The write token the object was written with, from the answer's `x-amz-meta-write-token`,
+    /// as a HEAD gives it ([`ObjectHead::write_token`](super::ObjectHead::write_token)); `None` if
+    /// the answer carries none.
+    pub write_token: Option<String>,
     /// The bytes, in pieces. It ends without an error only when the whole body came: the HTTP
     /// client fails a body that is shorter than the `Content-Length` of the answer.
     pub body: ObjectBody,
@@ -146,11 +150,13 @@ impl S3Store {
         };
         let etag = header(&resp, "etag").map(str::to_owned);
         let modified_millis = header(&resp, "last-modified").and_then(times::http_date_millis);
+        let write_token = header(&resp, cut_put::TOKEN_META).map(str::to_owned);
         let body = pieces(Arc::clone(&self.conn), resp);
         Ok(ObjectRead {
             etag,
             size,
             modified_millis,
+            write_token,
             body,
         })
     }
@@ -207,6 +213,38 @@ impl S3Store {
             self.put_whole(key, len, body, self.create_only()).await?
         } else {
             multipart::put(&self.conn, key, len, body, Rule::Create, (None, None)).await?
+        };
+        done.ok_or_else(|| bad(key, "the answer carries no ETag"))
+    }
+
+    /// [`put_stream_new_tagged`](Self::put_stream_new_tagged) without `if_match`, and
+    /// [`put_stream_if_match`](Self::put_stream_if_match) on the tag `if_match` with it, whose
+    /// object is written with the write token `token` (`x-amz-meta-write-token`, on the PUT or on
+    /// the CreateMultipartUpload), which a HEAD and a GET give back. Gives the tag of the new
+    /// object as the store sends it.
+    ///
+    /// # Errors
+    /// As the call it stands for.
+    pub async fn put_stream_with_token(
+        &self,
+        key: &ObjectKey,
+        len: u64,
+        body: BodyStream,
+        if_match: Option<&str>,
+        token: [u8; 16],
+    ) -> Result<String, ObjectStoreError> {
+        let done = if self.sends_whole(len) {
+            let named = (cut_put::TOKEN_META, hex::encode(token));
+            let (condition, create_only) = match if_match {
+                Some(etag) => (Some(("if-match", etag.to_owned())), false),
+                None => (self.create_only(), true),
+            };
+            let headers = std::iter::once(named).chain(condition).collect();
+            let answer = self.put_whole_with(key, len, body, headers, create_only);
+            answer.await?.etag
+        } else {
+            let rule = if_match.map_or(Rule::Create, Rule::Match);
+            multipart::put(&self.conn, key, len, body, rule, (None, Some(&token))).await?
         };
         done.ok_or_else(|| bad(key, "the answer carries no ETag"))
     }

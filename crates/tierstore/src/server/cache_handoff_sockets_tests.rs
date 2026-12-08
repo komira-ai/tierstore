@@ -29,10 +29,11 @@ use super::config_cache::CacheSettings;
 use super::config_combined::CombinedSettings;
 use super::handoff::HandoffError;
 use super::handoff::testing::{connect, send};
+use super::local_cache::Disk;
 use super::local_cache::testing::{age, tree};
-use super::local_cache::{Disk, SystemDisk};
 use super::lock::try_take;
 use super::testing::beside_loopback;
+use crate::server::local_cache::testing::FakeDisk;
 use crate::{Backend, MemoryBackend};
 
 /// What a client sends to ask `/healthz`, keeping the connection alive.
@@ -192,7 +193,7 @@ async fn start(
     stop: impl Future<Output = ()> + Send + 'static,
     ready: impl FnOnce(Addresses),
 ) -> Result<Drained, Error> {
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     match config {
         Config::Plain(cli) => run_serving(cli, stop, ready).await,
         Config::Build(settings) => {

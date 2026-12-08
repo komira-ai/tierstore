@@ -122,6 +122,9 @@ async fn a_put_through_makes_no_head_before_and_none_after_when_the_proxy_answer
         let dir = TestDir::under(env!("CARGO_TARGET_TMPDIR"), "tierstore-cache-over-marks");
         let policies = vec![("img/".to_owned(), true)];
         let mut config = CacheConfig::new(dir.path().join("cache"), 1 << 20, policies);
+        // No floor of free space: what the cache keeps does not hang on the free space of the
+        // machine the test runs on.
+        config.free_floor = 0;
         config.write_through = true;
         config.head_before_put = Some(head_before_put);
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -175,6 +178,9 @@ async fn a_put_through_the_cache_over_a_marker_proxy_sends_no_head() {
     );
     let policies = vec![("img/".to_owned(), true)];
     let mut config = CacheConfig::new(dir.path().join("cache"), 1 << 20, policies);
+    // No floor of free space: what the cache keeps does not hang on the free space of the
+    // machine the test runs on.
+    config.free_floor = 0;
     config.write_through = true;
     config.head_before_put = None;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -225,6 +231,9 @@ async fn an_overwrite_through_a_cache_makes_the_proxys_plain_put_and_is_served_l
         );
         let policies = vec![("img/".to_owned(), true)];
         let mut config = CacheConfig::new(dir.path().join("cache"), 1 << 20, policies);
+        // No floor of free space: what the cache keeps does not hang on the free space of the
+        // machine the test runs on.
+        config.free_floor = 0;
         config.write_through = true;
         config.head_before_put = Some(head_before_put);
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);

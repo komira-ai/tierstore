@@ -10,11 +10,14 @@
 //!   copied at once.
 //! - **Hot has the key** (whatever `gone` says): cold is asked for its tag. If the two tags are
 //!   plain MD5s (S3's, 32 hex digits) and equal and the sizes are equal, or this leader copied the
-//!   key and both tags are the ones it recorded, there is nothing to copy. Otherwise the marker is
+//!   key and both tags are the ones it recorded, there is nothing to copy, unless cold keeps
+//!   write tokens and its object lacks the hot object's token. Otherwise the marker is
 //!   read again, and if it is not `a` the pass gives up on the key (a landing or an overwrite moved
 //!   it, and the copier must not copy an older hot object over a cold object that just landed);
 //!   then the hot object is streamed to cold, create-only if cold has none and on cold's tag if it
-//!   has (I11), with the lease checked before the call and at every chunk. If the marker said
+//!   has (I11), with the hot object's write token if it has one (so that the object has one
+//!   identity in both tiers, `docs/design/hot-tier-at-store-speed.md` section 6), with the lease
+//!   checked before the call and at every chunk. If the marker said
 //!   `gone`, cold held a deleted object that has been overwritten: the marker is cleared only
 //!   after the hold (below). Then the marker is written `CLEARING` on `a` (M7), and removed (M8):
 //!   a write to the marker since `a` makes the first of the two fail and the key is looked at
@@ -43,6 +46,7 @@ use super::EntryReconciler;
 use super::marks::{Hold, Look, MarkSide, Marked};
 use crate::deadline::millis;
 use crate::entry::found;
+use crate::put_digests::token_bytes;
 use crate::{Error, MarkMove, MarkSeen, Meta, Outcome};
 
 /// Whether the marker `a` names the object of a put (`put`) that hot, as `hot` shows it, does not
@@ -116,7 +120,8 @@ impl EntryReconciler {
         self.tally.lags(key, hot.size);
         let cold = found(self.cold.head(key).await)?;
         let mut written = None;
-        let same = |cold: &&Meta| Self::same_copy(side, key, hot, cold, &look);
+        let tokens = self.cold.keeps_write_tokens();
+        let same = |cold: &&Meta| Self::same_copy(side, key, (hot, cold), tokens, &look);
         let cold_tag = match cold.as_ref().filter(same) {
             Some(cold) => cold.tag.clone(),
             None => {
@@ -234,20 +239,32 @@ impl EntryReconciler {
 
     /// Whether the cold object has the bytes of the hot one without a read: the sizes are equal
     /// and either both tags are one plain MD5, or this leader recorded the pair, or it wrote the
-    /// pair under this very version of the marker (a hold, which see).
-    fn same_copy(side: &MarkSide, key: &str, hot: &Meta, cold: &Meta, look: &Look) -> bool {
+    /// pair under this very version of the marker (a hold, which see). Where cold keeps write
+    /// tokens (`tokens`) and hot's object has one, cold's must have the same: a put of the same
+    /// bytes under a new token is copied again, so that the object has one identity in both tiers.
+    fn same_copy(
+        side: &MarkSide,
+        key: &str,
+        (hot, cold): (&Meta, &Meta),
+        tokens: bool,
+        look: &Look,
+    ) -> bool {
+        let same_token =
+            !tokens || hot.write_token.is_none() || hot.write_token == cold.write_token;
         let same_md5 = is_plain_md5(&hot.tag) && hot.tag == cold.tag;
         let held = look
             .held
             .as_ref()
             .is_some_and(|held| held.has_pair(&hot.tag, &cold.tag));
         let recorded = side.records.copied_at(key, &hot.tag, &cold.tag).is_some();
-        hot.size == cold.size && (same_md5 || held || recorded)
+        hot.size == cold.size && same_token && (same_md5 || held || recorded)
     }
 
     /// Writes the hot object of `key` to the cold tier: create-only if there is no cold object
-    /// (`cold`), on its tag if there is. Gives the tag of the cold object written, or `None` if
-    /// the write lost to another (cold changed since the HEAD) or the hot object is gone.
+    /// (`cold`), on its tag if there is, with the hot object's write token where it has one (the
+    /// cold object's `x-amz-meta-write-token` on S3). Gives the tag of the cold object written, or
+    /// `None` if the write lost to another (cold changed since the HEAD) or the hot object is
+    /// gone.
     async fn mark_publish(
         &self,
         key: &str,
@@ -260,14 +277,17 @@ impl EntryReconciler {
         };
         self.require_lease().await?;
         let body = self.while_leased(body);
-        let written = match cold {
-            None => self.cold.put_stream_tagged(key, Some(hot.size), body).await,
-            Some(cold) => {
-                let replaced = self
+        let len = Some(hot.size);
+        let if_match = cold.map(|cold| cold.tag.as_str());
+        let written = match (token_bytes(hot.write_token.as_deref()), if_match) {
+            (Some(token), _) => {
+                let named = self
                     .cold
-                    .put_stream_if_match(key, Some(hot.size), body, &cold.tag);
-                replaced.await
+                    .put_stream_with_token(key, len, body, if_match, token);
+                named.await
             }
+            (None, None) => self.cold.put_stream_tagged(key, len, body).await,
+            (None, Some(tag)) => self.cold.put_stream_if_match(key, len, body, tag).await,
         };
         match written {
             Ok(tag) => Ok(Some(tag)),

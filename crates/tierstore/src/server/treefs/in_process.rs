@@ -178,6 +178,45 @@ impl InProcess {
         self.cache.served()?.at(location)
     }
 
+    /// Whether the tree placed at `location` is one the cache serves from its read path whose
+    /// session is not open (a tree a process before this one placed, or one prepared with
+    /// `trees.prepare_prefetch = "none"` and not mounted yet): [`InProcess::open_served`] opens
+    /// it.
+    pub(super) fn unopened(&self, location: &str) -> bool {
+        self.cache
+            .served()
+            .is_some_and(|served| served.unopened(location))
+    }
+
+    /// The session of the tree placed at `location` that the cache serves from its read path, the
+    /// one open or a new one ([`ServedTrees::open`]): opened on the runtime of the cache once the
+    /// cache is read-write, as every request is (`call`, [`write_role`]), so an open during a
+    /// hand-over to this process waits for it rather than asking for packs the process before
+    /// still holds. The source stays known whatever the open answers: the next open of one of its
+    /// files, or the next `Mount`, opens it again.
+    ///
+    /// # Errors
+    /// Why the session could not be opened now, or that the tree is not served from the read path.
+    ///
+    /// [`ServedTrees::open`]: crate::server::local_cache::served::ServedTrees::open
+    pub(super) fn open_served(
+        &self,
+        location: &str,
+    ) -> Result<Arc<crate::server::local_cache::served::Session>, String> {
+        let unknown = || format!("the tree at {location} is not served from the read path");
+        let served = Arc::clone(self.cache.served().ok_or_else(unknown)?);
+        let digest = served.tree_at(location).ok_or_else(unknown)?;
+        let opened = self.call(self.fetch_timeout, async move {
+            served.open(&digest).await.map_err(|why| why.to_string())
+        });
+        match opened {
+            Ok(opened) => opened,
+            Err(Missed::ReadOnly) => Err(FillError::ReadOnly.to_string()),
+            Err(Missed::Late) => Err(format!("no answer of its open in {:?}", self.fetch_timeout)),
+        }
+        .map_err(|why| format!("the session of the tree at {location} was not opened: {why}"))
+    }
+
     /// The runtime the cache's work runs on, which the reads of a served tree park on, and how
     /// long one of them waits (`fs.fetch_timeout`).
     #[cfg(target_os = "linux")]

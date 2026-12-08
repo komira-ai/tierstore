@@ -49,6 +49,7 @@ server = [
     "dep:roxmltree",
     "dep:rustls",
     "dep:rustls-native-certs",
+    "dep:sysctl",
     "dep:tokio-rustls",
     "dep:x509-parser",
     "dep:toml",
@@ -206,13 +207,16 @@ tierstore-mount-server = { workspace = true, optional = true }
 # docs/design/fetch-cache-serve.md, rows T-F8, T-F9 and T-R).
 tsfuse = { workspace = true, optional = true }
 
-# The macOS-only dependency of `server`: the FSEvents stream the put ingest watches its root with
+# The macOS-only dependencies of `server`. The FSEvents stream the put ingest watches its root with
 # (`server::put_ingest`). On Linux it watches with inotify, through `rustix`.
 [target.'cfg(target_os = "macos")'.dependencies]
 fsevent = { workspace = true, optional = true }
 # The `unmount(2)` with `MNT_FORCE` that `tierstore fs` makes itself, the last step of an unmount
 # of its NFS mount (`server::treefs::nfs::mount`).
 nix = { workspace = true, optional = true }
+# The boot session UUID that the boot's identity is read from (`server::boot_source`), read
+# without starting `sysctl`, so with no dependence on PATH.
+sysctl = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # The tests of the tree mount serve a tree from the rig of `tierstore-tree`: the real mount server
@@ -241,6 +245,9 @@ objstore-conformance.workspace = true
 prost.workspace = true
 # Scratch directories and key files of the tests of the binary.
 tierstore-testkit.workspace = true
+# The runner of examples/, which tests/examples runs against this crate's binary: the examples
+# need a `tierstore` to start, and only this crate's tests have one (`CARGO_BIN_EXE_tierstore`).
+tierstore-examples.workspace = true
 # A test CA and a leaf with IP subjectAltNames, for the tests of the OCI read front.
 rcgen.workspace = true
 # Sends the requests the S3 client does not: unsigned ones and ones signed by hand.

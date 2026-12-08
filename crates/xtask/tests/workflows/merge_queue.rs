@@ -9,33 +9,68 @@
 //!   starts until it gives up; and its `pull_request` trigger has no filter either, since a pull
 //!   request that a filter skips never reports the required checks and can never be queued;
 //! - no other workflow has the trigger: a queue run starts only the checks the queue waits for;
-//! - the jobs of such a workflow are exactly the required ones: a job added to it is either
-//!   required (and named in [`REQUIRED`] and the ruleset) or belongs in another workflow;
-//! - each of those jobs reports a check under its own id on the merge group's commit: no `name:`
-//!   other than the id and no matrix (both rename the check), no `if:` (a skipped required check
-//!   counts as passed), no call of a reusable workflow; it runs on a named GitHub-hosted Linux
-//!   x86_64 runner (AGENTS.md B9 of this repository: what gates a pull request runs there alone),
-//!   and holds no write scope (nothing is published, deployed or versioned from a queue run);
+//! - the jobs of such a workflow are the required ones and those [`BESIDE`] lets stand beside them,
+//!   each under its exact `if:`, which is never true for a queue run: any other job added to it is
+//!   either required (and named in [`REQUIRED`] and the ruleset) or belongs in another workflow;
+//! - each required job reports a check under its own id on the merge group's commit: no `name:`
+//!   other than the id and no matrix (both rename the check), no call of a reusable workflow, and
+//!   no write scope (nothing is published, deployed or versioned from a queue run). How it runs for
+//!   a pull request is its [`Gate`]: ci.yml's jobs run for every event, so they have no `if:` (a
+//!   skipped required check counts as passed) and run on a named GitHub-hosted Linux x86_64 runner
+//!   (AGENTS.md B9 of this repository: a pull request runs there alone); beta.yml's tests run on
+//!   linux-arm64 and macOS, so a pull request skips them, under the exact `if:`
+//!   [`NOT_FOR_A_PULL_REQUEST`], which is true for a queue run, and they run on one named runner
+//!   (which one, `red::BETA_JOBS` pins);
 //! - the workflow's concurrency never cancels a queue run and never makes one wait on another: its
-//!   group ends in [`GROUP_TAIL`] (a run that is not a pull request's has a group of its own, its
-//!   run id) and `cancel-in-progress` is one of [`CANCEL`], or the workflow has no `concurrency`.
+//!   group ends in one of [`GROUP_TAILS`] (a run that is not a pull request's has a group of its
+//!   own, its run id; or every run has the group of its commit, and each queue run tests a commit
+//!   of its own) and `cancel-in-progress` is one of [`CANCEL`], or the workflow has no
+//!   `concurrency`.
 //!
 //! What a queue run must not start elsewhere is held by the rules of those files: release.yml is
 //! started by the completion of `ci` on `main` alone and acts on a run for a push alone
 //! ([`super::lint::release_problems`]), and a queue run's branch is never `main`.
 
 use super::lint::{entries, entry, names, scalars};
+use super::platforms::NOT_FOR_A_PULL_REQUEST;
 use super::pr_runners::linux_x86_64;
+use super::red::BETA_RED_IF;
 use super::yaml::{self, Node, Value};
 
-/// The required checks of the merge queue of `main`, by workflow file: the ids of its jobs. The
-/// ruleset that turns the queue on names exactly these jobs as its required status checks.
-pub const REQUIRED: [(&str, &[&str]); 1] = [("ci.yml", &["lint", "test"])];
+/// How the required jobs of a workflow run for a pull request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gate {
+    /// They run for every event, on Linux x86_64: ci.yml's lint and tests.
+    Always,
+    /// A pull request skips them (`if:` [`NOT_FOR_A_PULL_REQUEST`]), and the merge queue's run
+    /// runs them: beta.yml's tests on linux-arm64 and macOS.
+    NotForAPullRequest,
+}
+
+/// The required checks of the merge queue of `main`, by workflow file: how they run for a pull
+/// request and the ids of its jobs. The ruleset that turns the queue on names exactly these jobs
+/// as its required status checks.
+pub const REQUIRED: [(&str, Gate, &[&str]); 2] = [
+    (
+        "beta.yml",
+        Gate::NotForAPullRequest,
+        &["beta-linux-arm64", "beta-macos-arm64"],
+    ),
+    ("ci.yml", Gate::Always, &["lint", "test"]),
+];
+
+/// The jobs of a required workflow that are not required checks, by file: the job and its exact
+/// `if:`, which is never true for a queue run (whose branch is never `main`). beta.yml's `red`
+/// reports a run of `main` as the issue `RELEASE-RED: tierstore beta`.
+pub const BESIDE: [(&str, &str, &str); 1] = [("beta.yml", "red", BETA_RED_IF)];
 
 /// How a queued workflow's concurrency group ends: a pull request's runs share the group of its
-/// ref, and any other run (a push, a merge group) has one of its own.
-pub const GROUP_TAIL: &str =
-    "${{ github.event_name == 'pull_request' && github.ref || github.run_id }}";
+/// ref, and any other run (a push, a merge group) has one of its own; or every run has the group
+/// of its commit, and each queue run tests a commit of its own.
+pub const GROUP_TAILS: [&str; 2] = [
+    "${{ github.event_name == 'pull_request' && github.ref || github.run_id }}",
+    "-${{ github.sha }}",
+];
 
 /// The values of `cancel-in-progress` that never cancel a queue run.
 pub const CANCEL: [&str; 2] = ["false", "${{ github.event_name == 'pull_request' }}"];
@@ -43,7 +78,7 @@ pub const CANCEL: [&str; 2] = ["false", "${{ github.event_name == 'pull_request'
 /// One line per way the workflows `files` (`(file name, text)`) fail the merge queue.
 pub fn merge_queue_problems(files: &[(String, String)]) -> Vec<String> {
     let mut problems = Vec::new();
-    for (file, jobs) in REQUIRED {
+    for (file, _, jobs) in REQUIRED {
         if !files.iter().any(|(name, _)| name == file) {
             problems.push(format!(
                 "{file}: missing, and its jobs {jobs:?} are the required checks of the merge queue"
@@ -60,10 +95,10 @@ pub fn merge_queue_problems(files: &[(String, String)]) -> Vec<String> {
         };
         let on = entry(&doc, "on");
         let queued = names(on).iter().any(|t| t == "merge_group");
-        match REQUIRED.iter().find(|(f, _)| *f == file.as_str()) {
-            Some((_, jobs)) => {
+        match REQUIRED.iter().find(|(f, _, _)| *f == file.as_str()) {
+            Some((_, gate, jobs)) => {
                 problems.extend(trigger_problems(file, on));
-                problems.extend(job_problems(file, &doc, jobs));
+                problems.extend(job_problems(file, &doc, *gate, jobs));
                 problems.extend(concurrency_problems(file, &doc));
             }
             None if queued => problems.push(format!(
@@ -127,10 +162,19 @@ fn trigger_problems(file: &str, on: Option<&Node>) -> Vec<String> {
 }
 
 /// The problems of the jobs of the required workflow `file` (`doc`), whose required checks are
-/// `required`.
-fn job_problems(file: &str, doc: &Node, required: &[&str]) -> Vec<String> {
+/// `required`, run for a pull request as `gate` says.
+fn job_problems(file: &str, doc: &Node, gate: Gate, required: &[&str]) -> Vec<String> {
     let jobs = entry(doc, "jobs").map_or(&[][..], entries);
-    let mut listed: Vec<&str> = jobs.iter().filter_map(|(k, _)| k.as_str()).collect();
+    let beside: Vec<(&str, &str)> = BESIDE
+        .iter()
+        .filter(|(f, _, _)| *f == file)
+        .map(|(_, job, condition)| (*job, *condition))
+        .collect();
+    let mut listed: Vec<&str> = jobs
+        .iter()
+        .filter_map(|(k, _)| k.as_str())
+        .filter(|k| !beside.iter().any(|(job, _)| job == k))
+        .collect();
     listed.sort_unstable();
     let mut wanted = required.to_vec();
     wanted.sort_unstable();
@@ -142,31 +186,63 @@ fn job_problems(file: &str, doc: &Node, required: &[&str]) -> Vec<String> {
     }
     for (name, job) in jobs {
         let name = name.as_str().unwrap_or_default();
-        let mut refuse = |what: &str| problems.push(format!("{file}: job {name}: {what}"));
-        if entry(job, "if").is_some() {
-            refuse("has an `if:`, and a required check that is skipped counts as passed");
+        let mut refuse = |what: String| problems.push(format!("{file}: job {name}: {what}"));
+        if let Some((_, condition)) = beside.iter().find(|(job, _)| *job == name) {
+            let got = entry(job, "if").and_then(Node::as_str);
+            if got != Some(*condition) {
+                refuse(format!(
+                    "`if` is {got:?}, not {condition}, which keeps a job that is not a required check out of a merge queue run"
+                ));
+            }
+            continue;
+        }
+        let condition = entry(job, "if").map(Node::as_str);
+        match (gate, condition) {
+            (Gate::Always, None) => {}
+            (Gate::Always, Some(_)) => refuse(
+                "has an `if:`, and a required check that is skipped counts as passed".to_owned(),
+            ),
+            (Gate::NotForAPullRequest, Some(Some(NOT_FOR_A_PULL_REQUEST))) => {}
+            (Gate::NotForAPullRequest, got) => refuse(format!(
+                "`if` is {:?}, not {NOT_FOR_A_PULL_REQUEST}: a pull request skips it and a merge queue run runs it, and a required check that is skipped counts as passed",
+                got.flatten()
+            )),
         }
         if entry(job, "strategy").is_some() {
-            refuse("has a `strategy`, whose matrix renames the check the queue waits for");
+            refuse(
+                "has a `strategy`, whose matrix renames the check the queue waits for".to_owned(),
+            );
         }
         if entry(job, "uses").is_some() {
-            refuse("calls a reusable workflow, whose checks are named after its jobs");
+            refuse("calls a reusable workflow, whose checks are named after its jobs".to_owned());
         }
         if entry(job, "name").is_some_and(|n| n.as_str() != Some(name)) {
-            refuse("has a `name:` other than its id, which renames the check the queue waits for");
+            refuse(
+                "has a `name:` other than its id, which renames the check the queue waits for"
+                    .to_owned(),
+            );
         }
-        if !entry(job, "runs-on")
+        let runner = entry(job, "runs-on")
             .and_then(Node::as_str)
-            .is_some_and(|l| !l.contains("${{") && linux_x86_64(l))
-        {
-            refuse("must run on one named GitHub-hosted Linux x86_64 runner (ubuntu-*, not -arm)");
+            .filter(|l| !l.contains("${{"));
+        match gate {
+            Gate::Always if !runner.is_some_and(linux_x86_64) => refuse(
+                "must run on one named GitHub-hosted Linux x86_64 runner (ubuntu-*, not -arm)"
+                    .to_owned(),
+            ),
+            Gate::NotForAPullRequest if runner.is_none() => {
+                refuse("must run on one named runner, not a list or an expression".to_owned());
+            }
+            _ => {}
         }
         let mut scopes = Vec::new();
         if let Some(permissions) = entry(job, "permissions") {
             scalars(permissions, &mut scopes);
         }
         if scopes.iter().any(|s| s.contains("write")) {
-            refuse("holds a write scope, and nothing is published from a merge queue's run");
+            refuse(
+                "holds a write scope, and nothing is published from a merge queue's run".to_owned(),
+            );
         }
     }
     problems
@@ -179,9 +255,9 @@ fn concurrency_problems(file: &str, doc: &Node) -> Vec<String> {
     };
     let mut problems = Vec::new();
     let group = entry(concurrency, "group").and_then(Node::as_str);
-    if !group.is_some_and(|g| g.ends_with(GROUP_TAIL)) {
+    if !group.is_some_and(|g| GROUP_TAILS.iter().any(|t| g.ends_with(t))) {
         problems.push(format!(
-            "{file}: concurrency group {group:?} must end in {GROUP_TAIL}, a group of its own for each merge queue run"
+            "{file}: concurrency group {group:?} must end in one of {GROUP_TAILS:?}, a group of its own for each merge queue run"
         ));
     }
     let cancel = match entry(concurrency, "cancel-in-progress") {

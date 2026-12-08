@@ -20,7 +20,7 @@ edge store cache "keep copy"
 
 ## The file
 
-```toml
+```toml run group=node
 [[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:9400"] }
@@ -59,13 +59,13 @@ cache  = true
 
 There is no hot tier, so there is nothing to activate.
 
-```sh
+```sh group=node ignore (starts the server, which runs until it is stopped)
 tierstore --config /etc/tierstore-cache/tierstore.toml
 ```
 
 Read through the cache on loopback:
 
-```sh
+```sh ignore (needs the aws CLI and a running tierstore)
 aws --endpoint-url http://127.0.0.1:9400 s3api get-object --bucket tierstore --key data/example out
 aws --endpoint-url http://127.0.0.1:9400 s3api head-object --bucket tierstore --key data/example
 ```

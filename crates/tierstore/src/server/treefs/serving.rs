@@ -35,9 +35,18 @@ use super::node_fs::NodeFs;
 /// (`fuse.tierstore-fs`).
 pub(super) const NAME: &str = "tierstore-fs";
 
+/// Whether the mount of `settings`, made by the user `own_uid`, lets other users in
+/// (`allow_other`): where the settings let them in and the jobs run as a user other than the one
+/// who mounts (`fs.owner`). A node whose jobs run as its own user is the one user of its mount,
+/// so it does not ask for what, through `fusermount3`, a user other than root is given only by
+/// `user_allow_other` in `/etc/fuse.conf`.
+pub(super) fn lets_others_in(settings: &FsSettings, own_uid: u32) -> bool {
+    settings.allow_other && settings.owner.0 != own_uid
+}
+
 /// The options of the mount: read-write (the put directory is below its root), `nosuid`,
 /// `nodev`, `default_permissions` (the kernel checks the modes, which the core reports), and
-/// `allow_other` where the settings let other users in (jobs run as other users).
+/// `allow_other` where other users are let in ([`lets_others_in`]: jobs run as other users).
 pub(super) fn mount_options(allow_other: bool) -> MountOptions {
     MountOptions {
         read_only: false,
@@ -123,8 +132,9 @@ impl Serving {
     /// # Errors
     /// What the system said when the mount, the handshake or the threads fail.
     pub(super) fn mount(core: &Arc<Core>, settings: &FsSettings) -> io::Result<Self> {
+        let others = lets_others_in(settings, rustix::process::geteuid().as_raw());
         let (device, mount) = Mounter::default()
-            .mount(&settings.mountpoint, &mount_options(settings.allow_other))
+            .mount(&settings.mountpoint, &mount_options(others))
             .map_err(system)?;
         let served = Self::serve_mount(core, settings, device, &mount);
         if served.is_err() {

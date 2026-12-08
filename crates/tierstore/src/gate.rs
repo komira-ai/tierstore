@@ -294,6 +294,26 @@ impl Backend for GateBackend {
         self.through(Op::PutIfMatch, key, call).await
     }
 
+    /// Held at the gate of [`Op::PutIfMatch`] with a tag and of [`Op::Put`] without one.
+    async fn put_stream_with_token(
+        &self,
+        key: &str,
+        len: Option<u64>,
+        body: PartBody<'_>,
+        if_match: Option<&str>,
+        token: [u8; 16],
+    ) -> Result<String, Error> {
+        let op = if if_match.is_some() {
+            Op::PutIfMatch
+        } else {
+            Op::Put
+        };
+        let call = self
+            .inner
+            .put_stream_with_token(key, len, body, if_match, token);
+        self.through(op, key, call).await
+    }
+
     async fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Bytes, Error> {
         self.through(Op::Get, key, self.inner.get(key, range)).await
     }

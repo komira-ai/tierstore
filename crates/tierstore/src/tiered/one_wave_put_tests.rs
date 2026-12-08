@@ -29,7 +29,7 @@ impl Sleeper for Pending {
 }
 
 /// A leader `r1` over the rig's three memory stores, working the markers of `hot-marks`.
-fn leader(rig: &Rig) -> EntryReconciler {
+pub(super) fn leader(rig: &Rig) -> EntryReconciler {
     let mut base = ReconcilerConfig::new("r1", 1 << 20, rig.hot_mem.clock());
     base.mono = rig.mono.clone();
     base.sleeper = Arc::new(Pending);

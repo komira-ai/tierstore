@@ -40,7 +40,8 @@ use crate::server::cli::{Addresses, Error};
 use crate::server::config::settings_from_text;
 use crate::server::config_cache::CacheSettings;
 use crate::server::handoff::testing::within;
-use crate::server::local_cache::{Disk, SystemDisk};
+use crate::server::local_cache::Disk;
+use crate::server::local_cache::testing::FakeDisk;
 use crate::server::treefs::testing::{Built, Logged, Node as Tree};
 use crate::{Backend, ByteRange, Error as StoreError, Listed, MemoryBackend, Meta};
 
@@ -171,7 +172,7 @@ fn start_logged(
     (next, handed): (Option<Arc<NextImage>>, Option<OwnedFd>),
     log: Option<&Logged>,
 ) -> Started {
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     start_over(
         settings,
         (upstream, disk),

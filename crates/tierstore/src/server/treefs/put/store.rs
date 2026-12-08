@@ -29,7 +29,7 @@ use super::names::{PutDir, Sha256Digest, check_component, is_part};
 use super::replay::live_records;
 use super::sweep::Orphan;
 use crate::Clock;
-use crate::server::local_cache::Disk;
+use crate::server::local_cache::{Disk, Room};
 use crate::server::treefs::locked;
 
 pub(in crate::server) use super::commit::Commit;
@@ -273,6 +273,14 @@ pub(in crate::server) struct StagedStore {
     pub(super) clock: Arc<dyn Clock>,
     /// The free space of the stage's volume.
     pub(super) disk: Arc<dyn Disk>,
+    /// Asks the cache on the stage's volume to make room there: called, with no lock of the store
+    /// held, before a create is refused for the free space or a write that found the volume full
+    /// is failed.
+    pub(super) room: Room,
+    /// The errors the next writes of staged files fail with, the last first, in place of the
+    /// write.
+    #[cfg(test)]
+    pub(super) failing_writes: Mutex<Vec<rustix::io::Errno>>,
     /// The names, the handles and the journal.
     pub(super) table: Mutex<Table>,
     /// Held for the whole of a rewrite of the journal, so that one runs at a time; no request
@@ -359,7 +367,8 @@ impl StagedStore {
     /// - [`PutError::Exists`]: the name is taken in `dir`.
     /// - [`PutError::Quota`]: `dir` holds `max_dir_files` names, or the store holds
     ///   `MOST_STAGED` (`bounds.rs`) staged files.
-    /// - [`PutError::NoSpace`]: the stage's volume has less than `min_free_bytes` free.
+    /// - [`PutError::NoSpace`]: the stage's volume has less than `min_free_bytes` free, and still
+    ///   has after the cache on it was asked to make room (the store's `room`).
     /// - [`PutError::Io`]: the free space, the staged file or the journal could not be had.
     pub(in crate::server) fn create(&self, dir: &PutDir, name: &str) -> Result<Handle, PutError> {
         check_component(name)?;
@@ -367,23 +376,35 @@ impl StagedStore {
         if !is_part(name) {
             return Err(PutError::NotPermitted("a new file's name ends in .part"));
         }
-        let mut table = locked(&self.table);
-        if table.id_of(dir, name).is_some() {
-            return Err(PutError::Exists);
-        }
-        let files = table.dirs.get(dir.as_str()).map_or(0, |use_| use_.files);
-        if self.settings.max_dir_files.is_some_and(|max| files >= max) {
-            return Err(PutError::Quota("files"));
-        }
-        if table.staged_full() {
-            return Err(PutError::Quota("staged files in all"));
-        }
-        if let Some(min) = self.settings.min_free_bytes {
+        let mut asked = false;
+        let mut table = loop {
+            let mut table = locked(&self.table);
+            if table.id_of(dir, name).is_some() {
+                return Err(PutError::Exists);
+            }
+            let files = table.dirs.get(dir.as_str()).map_or(0, |use_| use_.files);
+            if self.settings.max_dir_files.is_some_and(|max| files >= max) {
+                return Err(PutError::Quota("files"));
+            }
+            if table.staged_full() {
+                return Err(PutError::Quota("staged files in all"));
+            }
+            let Some(min) = self.settings.min_free_bytes else {
+                break table;
+            };
             let free = self.disk.space(&self.stage)?.free;
-            if free < min {
+            if free >= min {
+                break table;
+            }
+            if asked {
                 return Err(PutError::NoSpace { free, min });
             }
-        }
+            // The cache's eviction may take a while: the table is let go for it, and every check
+            // is made again after it (another create may have taken the name meanwhile).
+            drop(table);
+            (self.room)(min);
+            asked = true;
+        };
         let id = table.next_id;
         let file = self.make_stage_file(id)?;
         let ms = self.clock.now();
@@ -427,7 +448,8 @@ impl StagedStore {
     /// - [`PutError::TooLarge`]: the file would be over `max_object_bytes`.
     /// - [`PutError::Quota`]: its directory would be over `max_dir_bytes`.
     /// - [`PutError::Busy`]: a commit of the file is running.
-    /// - [`PutError::Io`]: the write failed; the digest is then computed at commit.
+    /// - [`PutError::Io`]: the write failed (`ENOSPC` only once the cache on the volume was asked
+    ///   for room and the write made again); the digest is then computed at commit.
     pub(in crate::server) fn write(
         &self,
         handle: Handle,
@@ -445,13 +467,33 @@ impl StagedStore {
         };
         let mut body = locked(&body);
         let growth = self.reserve(id, end)?;
-        if let Err(error) = body.file.write_all_at(bytes, offset) {
+        let mut written = self.write_at(&body.file, bytes, offset);
+        if written
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::StorageFull)
+        {
+            // The volume is full: the cache on it is asked for this write's bytes past the free
+            // space the store keeps, and the write is made once more. Only the body is held.
+            let keep = self.settings.min_free_bytes.unwrap_or(0);
+            (self.room)(keep.saturating_add(bytes.len() as u64));
+            written = self.write_at(&body.file, bytes, offset);
+        }
+        if let Err(error) = written {
             body.hash = InlineHash::unknown();
             self.unreserve(id, growth);
             return Err(error.into());
         }
         body.hash.wrote(offset, bytes);
         Ok(bytes.len())
+    }
+
+    /// Writes `bytes` at `offset` of the staged file `file`, all of them (a test may fail it).
+    fn write_at(&self, file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(errno) = locked(&self.failing_writes).pop() {
+            return Err(errno.into());
+        }
+        file.write_all_at(bytes, offset)
     }
 
     /// Makes the staged file numbered `id` at least `end` bytes long in the table, under the

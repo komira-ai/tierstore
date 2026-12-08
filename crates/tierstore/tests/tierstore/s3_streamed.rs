@@ -1,8 +1,8 @@
 //! Streamed reads and streamed conditional replacements of the S3 backend: the checks every
 //! backend passes over the loopback S3 service, a replacement large enough to be a multipart
 //! upload, and a read whose body is held back by the store to show that its chunks are given as
-//! they arrive and not after the whole body; and the write token a digested put names, which the
-//! object keeps and a HEAD gives back.
+//! they arrive and not after the whole body; and the write token a digested put names, or a put
+//! with a token carries, which the object keeps and a HEAD and an open read give back.
 
 use std::sync::Arc;
 
@@ -312,4 +312,39 @@ async fn a_digested_put_sent_as_a_multipart_upload_writes_the_token_it_names() {
         (head.size, head.write_token.as_deref()),
         (OVER_ONE_PUT, Some(TOKEN_HEX))
     );
+}
+
+/// Asserts that a put with a token writes its object with the token, create-only without a tag
+/// (a key that exists is refused) and on the tag with one (another tag is refused, nothing
+/// changes), gives the tag a HEAD gives, and that an open read's meta, like a HEAD, gives the
+/// token back; a body of unknown length is taken as well.
+/// Catches: the leader's copy to cold, or the proxy's `If-Match` put, writing an object without
+/// the token that names it in both tiers, and a read from cold that does not show the token.
+#[tokio::test]
+async fn a_put_with_a_token_writes_it_create_only_or_on_the_tag_and_a_read_gives_it_back() {
+    let (_s3, backend) = backend().await;
+    let one = |text: &'static str| stream::iter(vec![Ok::<_, Error>(body(text))]).boxed();
+    let made = backend.put_stream_with_token("k", Some(3), one("abc"), None, TOKEN);
+    let tag = made.await.unwrap();
+    let head = backend.head("k").await.unwrap();
+    assert_eq!(
+        (head.tag.as_str(), head.write_token.as_deref()),
+        (tag.as_str(), Some(TOKEN_HEX))
+    );
+    let opened = backend.open_read("k", None).await.unwrap();
+    assert_eq!(opened.meta.write_token.as_deref(), Some(TOKEN_HEX));
+    let again = backend.put_stream_with_token("k", Some(3), one("xyz"), None, TOKEN);
+    assert_eq!(again.await, Err(Error::AlreadyExists("k".to_owned())));
+
+    let other = [0xcd; 16];
+    let wrong = "0".repeat(32);
+    let stale = backend.put_stream_with_token("k", None, one("xyz"), Some(&wrong), other);
+    assert_eq!(stale.await, Err(Error::PreconditionFailed("k".to_owned())));
+    let swapped = backend.put_stream_with_token("k", None, one("xyz"), Some(&tag), other);
+    let new = swapped.await.unwrap();
+    assert_ne!(new, tag);
+    let head = backend.head("k").await.unwrap();
+    assert_eq!(head.tag, new);
+    assert_eq!(head.write_token, Some(hex::encode(other)));
+    assert_eq!(backend.get("k", None).await.unwrap(), body("xyz"));
 }

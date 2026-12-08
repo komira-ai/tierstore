@@ -132,7 +132,7 @@ code signature are checked on the Mac that built it, not again here.
 
 - `sign-pkg` and `check-pkg` (the installer signed with the Developer ID Installer identity and its
   signature checked): signing is not done on the farm.
-- `beta.yml`'s `macos-arm64`, the tests of the workspace on macOS: they bind loopback sockets and
+- `beta.yml`'s `beta-macos-arm64`, the tests of the workspace on macOS: they bind loopback sockets and
   serve NFS on loopback, which a farm Mac's action may not (its sandbox denies every network
   operation), and the tests that need `sudo` skip without it, so on a farm Mac that coverage would
   be lost unseen.

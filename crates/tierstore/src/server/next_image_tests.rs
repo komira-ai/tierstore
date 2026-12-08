@@ -19,8 +19,9 @@ use objstore_s3::{ByteRange, ObjectKey, ObjectStore as _};
 use crate::server::cache_cli_tests::{Node, client, kept, until_says};
 use crate::server::handoff::testing::{listening, settle, socket, within};
 use crate::server::handoff::{Front, Image, Own, Want, read_handed};
+use crate::server::local_cache::testing::FakeDisk;
 use crate::server::local_cache::testing::{Rig, wait_until};
-use crate::server::local_cache::{Disk, Mode, SystemDisk};
+use crate::server::local_cache::{Disk, Mode};
 use crate::server::lock::{Received, try_take};
 use crate::{Backend, MemoryBackend};
 
@@ -213,7 +214,7 @@ async fn a_cache_node_hands_its_sockets_and_lock_to_the_next_image() {
         .await
         .unwrap();
     let upstream: Arc<dyn Backend> = memory;
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
 
     let next = Arc::new(NextImage::default());
     let (stop, stopped) = oneshot::channel::<()>();
@@ -319,7 +320,7 @@ async fn a_node_whose_stop_is_not_a_hand_over_leaves_no_image() {
     let node = Node::new("next-image-plain-stop");
     let settings = node.settings("", "");
     let upstream: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     let next = NextImage::default();
     let (stop, stopped) = oneshot::channel::<()>();
     let (told, bound) = oneshot::channel();

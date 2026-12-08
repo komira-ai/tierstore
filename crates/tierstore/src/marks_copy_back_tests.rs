@@ -178,6 +178,57 @@ async fn a_copy_back_lands_by_create_only_and_clears_its_marker() {
     assert_eq!(rig.marks.calls(Op::PutIfMatch), 2);
 }
 
+/// Asserts that a copy-back gives the hot copy the write token of the object it copies, so that
+/// the object keeps its identity when it comes back to hot: the cold object's token where no stub
+/// is at the key (a create-only write), and the token the stub keeps of the evicted object where
+/// one is (a write on the stub's tag).
+/// Catches: a copy-back that writes hot with no token or a new one, after which an `If-Match` on
+/// the token the client was shown while the key was in cold is refused.
+#[tokio::test]
+async fn a_copy_back_gives_the_hot_copy_the_write_token_of_the_object_it_copies() {
+    let token = [5; 16];
+    let token_hex = hex::encode(token);
+    for stubbed in [false, true] {
+        let rig = Rig::new();
+        rig.activate().await;
+        let digests = crate::BodyDigests {
+            write_token: Some(token),
+            ..crate::BodyDigests::default()
+        };
+        let chunk = futures::stream::once(async { Ok::<_, Error>(bytes("cold bytes")) });
+        let kind = crate::PutKind::Creates;
+        let seeded = rig
+            .cold_mem
+            .put_stream_digested(KEY, Some(10), chunk.boxed(), kind, digests);
+        seeded.await.unwrap();
+        if stubbed {
+            let stub = Stub::of("evicted-tag", Some(&token_hex));
+            rig.hot_mem.put_stub(KEY, &stub, None).await.unwrap();
+        }
+        rig.seed(&want(KEY)).await;
+        let lease = rig.lease(LEADER).await;
+        let mut cb = backer(&rig, rig.hot.clone(), rig.cold.clone(), lease, |_| {}).await;
+        let seen = want_seen(&rig, KEY).await;
+
+        let report = cb.pass(vec![seen], 4).await;
+
+        assert_eq!(
+            (report.landed, report.failed),
+            (1, vec![]),
+            "stubbed {stubbed}"
+        );
+        let hot = rig.hot_mem.head(KEY).await.unwrap();
+        assert_eq!(hot.stub, None, "stubbed {stubbed}");
+        assert_eq!(
+            hot.write_token,
+            Some(token_hex.clone()),
+            "stubbed {stubbed}"
+        );
+        let body = rig.hot_mem.get(KEY, None).await.unwrap();
+        assert_eq!(body, bytes("cold bytes"), "stubbed {stubbed}");
+    }
+}
+
 /// Asserts that a copy-back that finds a newer put (hot has the key when its create-only write is
 /// answered) leaves the hot object as it is and the marker `DIRTY`, for the copier to reconcile
 /// cold with what hot holds.

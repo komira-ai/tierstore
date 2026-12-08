@@ -23,7 +23,7 @@ This runs one process on one machine with two directories as the tiers. It takes
 Take the tarball of your platform from the [releases page](https://github.com/komira-ai/tierstore/releases), with
 `SHA256SUMS` from the same release. The platforms are `linux-x86_64`, `linux-arm64` and `macos-arm64`.
 
-```sh
+```sh ignore (downloads a release from GitHub over the network)
 mkdir tierstore-try && cd tierstore-try
 gh release download --repo komira-ai/tierstore \
   --pattern 'tierstore-*-linux-x86_64.tar.gz' --pattern SHA256SUMS
@@ -40,7 +40,7 @@ or `cosign` check in [the install guide](crates/tierstore/docs/install.md#verify
 
 A key file holds an access key id and a secret, one on each line, and must not be readable by group or others.
 
-```sh
+```sh group=quick
 printf 'AKIDEXAMPLE\nexample-secret-change-me\n' > access.key
 chmod 0600 access.key
 mkdir hot cold
@@ -48,7 +48,7 @@ mkdir hot cold
 
 Write `tierstore.toml` in the same directory (`[[interface]]` says what the process serves: here the S3 API on loopback port 9000):
 
-```toml
+```toml file=tierstore.toml group=quick
 [[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:9000"] }
@@ -70,7 +70,7 @@ path = "cold"
 
 ### 3. Start it
 
-```sh
+```sh group=quick ignore (starts the server, which runs until it is stopped)
 ./tierstore --config tierstore.toml
 ```
 
@@ -82,7 +82,7 @@ The process does not test its tiers: it opens the proxy and binds the address, t
 The front serves one bucket, path-style (or virtual-hosted-style for `server.domains`), over plain HTTP. The `aws` CLI works on its default settings, including the
 CRC-64/NVMe checksum it sends and the `aws-chunked` body it streams a large file in:
 
-```sh
+```sh ignore (needs the aws CLI and a running tierstore)
 export AWS_ACCESS_KEY_ID=AKIDEXAMPLE
 export AWS_SECRET_ACCESS_KEY=example-secret-change-me
 export AWS_DEFAULT_REGION=us-east-1
@@ -108,7 +108,7 @@ and its default is in the [configuration reference](crates/tierstore/docs/config
 
 A hot tier on SSD in front of a cold tier on spinning disks, with a read-only key for daemons that only read.
 
-```toml
+```toml run
 [[interface]]
 type   = "s3"
 params = { addresses = ["192.0.2.10:9000"] }
@@ -139,7 +139,7 @@ EKS container credentials, or the EC2 instance profile over IMDSv2), renewed bef
 A read cache on local disk in front of one upstream, with no hot tier. The upstream is `[cold_store]`, read with a
 read-only key, and `[[policy]]` says which key prefixes are kept.
 
-```toml
+```toml run
 [[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:9400"] }

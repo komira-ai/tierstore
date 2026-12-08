@@ -8,9 +8,9 @@
 //! the upstream was asked for: `fake-s3` counts the requests that name each key (`seen <key>` on its
 //! control socket), and each count a test judges is the difference over the step it judges.
 //!
-//! A test needs `/dev/fuse` and `fusermount3`, and for the node's `allow_other`, a user that may
-//! mount with it (`user_allow_other` in `/etc/fuse.conf`, as CI's test job has it); a test that
-//! finds no `/dev/fuse` or no `fusermount3` says so on stderr and does not run. The node is the
+//! A test needs `/dev/fuse` and `fusermount3`; the node's `fs.owner` is the test's own user, so
+//! its mount asks for no `allow_other` and `/etc/fuse.conf` need not say `user_allow_other`. A
+//! test that finds no `/dev/fuse` or no `fusermount3` says so on stderr and does not run. The node is the
 //! `tierstore` binary beside this crate's `fake-s3` in the build's directory, which a build of the
 //! workspace's tests makes (`cargo test --workspace`). Its name ends in `_integration`: it runs a
 //! node and mounts.

@@ -43,15 +43,16 @@ A test (`src/farm_tests.rs`) holds every file `live_configs/sources.sha256` name
 the Linux build node's file this driver, the Mac's the Mac check (below), the Mac's before its
 switch nothing (every release refuses it), and `mac-fs.toml` nothing (no node's file).
 
-The mount is made with `allow_other`, which tierstore always asks for and which a user other than
-root gets only by `/etc/fuse.conf`, so a case that mounts needs `/dev/fuse` and a right to mount
-with it. `start-without-fs` alone has no `fs` interface in its node file, and so no mount provider
+The mount is made with `allow_other` where the node's jobs run as a user other than the node's
+(`fs.owner`), which a user other than root gets only by `/etc/fuse.conf`; the node files of this
+crate name the run's own ids as `owner`, so the node asks for no `allow_other`, and a case that
+mounts needs `/dev/fuse` and a right to mount. `start-without-fs` alone has no `fs` interface in its node file, and so no mount provider
 either (tierstore refuses a file with a provider and no `fs` interface), and needs neither: it runs
 as an ordinary user with no capabilities and no network.
 
 What each case needs of the host it runs on:
 
-| case | mount (`/dev/fuse`, and `CAP_SYS_ADMIN` or a setuid `fusermount3` with `user_allow_other`) | more |
+| case | mount (`/dev/fuse`, and `CAP_SYS_ADMIN` or a setuid `fusermount3`) | more |
 |---|---|---|
 | `start-without-fs` | no | nothing: an ordinary user, the package unpacked |
 | `node-file` | yes | - |
@@ -250,8 +251,9 @@ upstream for. The tests:
 | `lazy_worktree_mount_reads_on_demand` | a read through `trees/<root>` of one file deep in the tree reads the records on its path (each as often as each other) and that file's bytes alone; a second tree that holds the same subtree reads only its own root's record from the upstream, and the shared records and the bytes from the node's cache |
 | `tstree_job_mount_still_reads_its_tree` | the job mount of a version 2 tree list over a pack (the rig's `Tree`) still reads its tree |
 
-They mount: they need `/dev/fuse`, `fusermount3` and, since the node's mount is `allow_other`,
-`user_allow_other` in `/etc/fuse.conf`, which ci.yml's `test` job sets. A test that finds no
+They mount: they need `/dev/fuse` and `fusermount3`. The node file names the test's own ids as
+`fs.owner`, so the node's mount is not `allow_other`, and `/etc/fuse.conf` need not say
+`user_allow_other`. A test that finds no
 `/dev/fuse` or no `fusermount3` says so on stderr and does not run (a Buck2 test action has
 neither). `cargo test -p tierstore-blackbox` alone does not build the `tierstore` binary: build it
 first (`cargo build -p tierstore --features server`), or run the workspace's tests.
@@ -451,7 +453,10 @@ runner puts two packages onto a fresh root there, `<job directory>/blackbox-root
 - the release's `tierstore-mac-check-<commit>-macos-arm64.tar.gz`: this program and its licence
   notice, in `tierstore-mac-check/`, built by the release's macOS build beside `tierstore`;
 
-and runs `<root>/tierstore-mac-check/tierstore-mac-check <root>`. The test is its status. The two
+and runs `<root>/tierstore-mac-check/tierstore-mac-check <root>`. The test is its status. The check
+starts the node with an empty PATH: a job's PATH, unlike launchd's, may lack `/usr/sbin`, so a node
+that ran a program by its bare name (0.3.248 ran `sysctl` for the boot's identity) would start on
+the farm's Macs and not in a job; with no PATH it fails the check instead. The two
 packages are the release's own files and nothing else: they are given by
 `-c blackbox.tierstore_macos_url/_sha256/_size` and `-c blackbox.tierstore_mac_check_macos_url/_sha256/_size`,
 and without them the target is incompatible (`release_file`, `blackbox.bzl`), so a run tests the

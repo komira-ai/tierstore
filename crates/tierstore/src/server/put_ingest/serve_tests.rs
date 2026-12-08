@@ -9,9 +9,10 @@ use super::testing::{Bench, commit, sha};
 use super::{GRACE_MS, Report};
 use crate::server::Drained;
 use crate::server::cache_cli_tests::{Node, serving};
+use crate::server::local_cache::Disk;
 use crate::server::local_cache::Tick;
+use crate::server::local_cache::testing::FakeDisk;
 use crate::server::local_cache::testing::wait_until;
-use crate::server::local_cache::{Disk, SystemDisk};
 use crate::{Backend, FaultyBackend, MemoryBackend, Op};
 
 /// The milliseconds of the grace.
@@ -341,7 +342,7 @@ async fn a_cache_node_with_the_key_ingests_while_it_serves() {
     let settings = node.settings("", &local);
     let memory = Arc::new(MemoryBackend::new());
     let upstream: Arc<dyn Backend> = Arc::new(FaultyBackend::new(memory.clone()));
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     let bytes = b"committed while the node serves".to_vec();
     let staged = dir.join(format!("pack.sha256-{}.part", sha(&bytes)));
     std::fs::write(&staged, &bytes).unwrap();
@@ -390,7 +391,7 @@ async fn serve_prefixed(
     let settings = node.settings("", &local);
     let memory = Arc::new(MemoryBackend::new());
     let upstream: Arc<dyn Backend> = Arc::new(FaultyBackend::new(memory.clone()));
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     let old = root.join("data/in/old");
     std::fs::create_dir_all(&old).unwrap();
     set_epoch(&old);

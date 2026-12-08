@@ -31,9 +31,10 @@ use super::combined_cli_tests::Node as CombinedNode;
 use super::config::{PerRun, settings_from_text};
 use super::config_cache::CacheSettings;
 use super::config_combined::CombinedSettings;
+use super::local_cache::Disk;
 use super::local_cache::testing::{Rig, age, digest, pattern, tree, wait_until};
-use super::local_cache::{Disk, SystemDisk};
 use super::lock::try_take;
+use crate::server::local_cache::testing::FakeDisk;
 use crate::{Backend, Op};
 
 /// The size of every object of these tests.
@@ -318,7 +319,7 @@ async fn run_cache_node(
     told: Box<dyn FnOnce(Addresses) + Send>,
     stopped: oneshot::Receiver<()>,
 ) -> Result<Drained, Error> {
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     let stopped = async move {
         let _ = stopped.await;
     };
@@ -559,7 +560,7 @@ async fn run_combined_node(
     told: Box<dyn FnOnce(Addresses) + Send>,
     stopped: oneshot::Receiver<()>,
 ) -> Result<Drained, Error> {
-    let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
+    let disk: Arc<dyn Disk> = Arc::new(FakeDisk::new());
     let stopped = async move {
         let _ = stopped.await;
     };
