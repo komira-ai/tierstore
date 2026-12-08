@@ -6,6 +6,7 @@
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -17,7 +18,8 @@ use super::super::testing::{FakeDisk, Rig, digest, pattern};
 use super::stack::{self, Held, Stack, StackParts};
 use super::stack_tests::{Front, gone, holding, parts, settled};
 use super::testing::{MIB, generation, object, pack_id};
-use crate::server::local_cache::{LocalCache, Mode, Tick};
+use crate::server::local_cache::reconcile::Reconciled;
+use crate::server::local_cache::{LocalCache, Mode, Tick, locked};
 use crate::server::lock::Received;
 
 /// The bytes of the disk the files under `dir`, at any depth, take (their blocks).
@@ -118,7 +120,9 @@ async fn blob(rig: &Rig, len: usize) -> String {
 /// its steps (the offer, `ready`, the end of the old instance's writes and the write of its saved
 /// index, the take). Then, while the old instance still runs and is still the evictor:
 ///
-/// - the new instance's index holds the old one's objects, the same count and bytes;
+/// - the new instance's index holds the old one's objects, the same count and bytes: the take
+///   loaded the saved index, and a check of the directory that the cache stops at its first name
+///   (its line says 0 objects added, 0 loaded entries checked, stopped) takes none of them out;
 /// - every read is answered: the old one's blobs are hits, two blobs of 3 MiB it never had are
 ///   filled (no fill is refused as `no space` while the cache holds less than its budget), and two
 ///   large objects are read through the new read path.
@@ -183,6 +187,25 @@ async fn a_live_hand_over_keeps_the_index_and_the_count_and_answers_every_read()
     assert_eq!(new.mode(), Mode::ReadWrite);
     assert_eq!(new.held(), old.held(), "the old instance's objects");
     assert_eq!(new.held().1, small.len());
+    // The take loaded the saved index the old instance wrote at the end of its writes: its
+    // entries wait for their check, and the check is due.
+    assert!(new.inner.reconcile_due.load(Ordering::SeqCst));
+    let unchecked = locked(&new.inner.index).unverified_names().len();
+    assert_eq!(unchecked, small.len());
+    // A check that the cache stops at its first name, as the next hand-over stops one, adds and
+    // checks nothing: the zeros of its line count its work, not the index, which keeps them all.
+    let stopped = new.inner.reconcile_while(&|| false);
+    let none = Reconciled {
+        stopped: true,
+        ..Reconciled::default()
+    };
+    assert_eq!(stopped, none);
+    assert_eq!(new.held(), old.held());
+    let checked = Reconciled {
+        checked: small.len(),
+        ..Reconciled::default()
+    };
+    assert_eq!(new.inner.reconcile(), checked);
 
     // The old instance runs on, the evictor, until it exits.
     looked();
