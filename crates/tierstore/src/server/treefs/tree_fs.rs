@@ -258,8 +258,21 @@ impl<'p> Stage for Reply<'p> {
         len: usize,
     ) -> Result<Filling<'p>, FillFailed> {
         let path = self.path;
-        path.fill(self.replier, data, offset, len)
-            .map(|filled| Filling { path, filled })
+        let filled = path.fill(self.replier, data, offset, len)?;
+        // The reader asks only for bytes its cells say are in the data file: one that ends first
+        // is failed, since a short reply inside the file's size is taken by the kernel as the end
+        // of the file and the rest of its page is read as zeros.
+        let got = filled.len();
+        if got < len {
+            return Err(FillFailed {
+                replier: filled.discard(),
+                error: std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!("the data file ended at {got} of the {len} bytes asked for at {offset}"),
+                ),
+            });
+        }
+        Ok(Filling { path, filled })
     }
 }
 
@@ -364,7 +377,7 @@ fn settle(step: ReadStep<Reply<'_>>) -> Next {
         }
         ReadStep::FillFailed(failed) => {
             answer(failed.replier, Err(Errno::EIO));
-            Next::Failed(UNSTAGED.to_owned())
+            Next::Failed(format!("{UNSTAGED}: {}", failed.error))
         }
         ReadStep::Park(reply, wait) => Next::Park(reply.replier, wait),
     }

@@ -43,7 +43,8 @@ impl FileBytes {
     /// offset (`pread`): the handles that share the descriptor share no position in it.
     ///
     /// # Errors
-    /// What the system said of a read that fails.
+    /// What the system said of a read that fails, and `UnexpectedEof` where the file that holds
+    /// the bytes ends before them.
     pub(in crate::server::treefs) fn read(&self, offset: u64, size: usize) -> io::Result<Vec<u8>> {
         read_file(
             &self.file,
@@ -56,7 +57,7 @@ impl FileBytes {
     /// buffer read into before is written over with no allocation.
     ///
     /// # Errors
-    /// What the system said of a read that fails.
+    /// As [`FileBytes::read`].
     #[cfg(any(target_os = "linux", test))]
     pub(in crate::server::treefs) fn read_into(
         &self,
@@ -65,9 +66,7 @@ impl FileBytes {
         into: &mut ReadBuffer,
     ) -> io::Result<()> {
         let at = self.base.saturating_add(offset);
-        let have = fill_from(&self.file, at, into.fill(self.wanted(offset, size)))?;
-        into.truncate(have);
-        Ok(())
+        fill_from(&self.file, at, into.fill(self.wanted(offset, size)))
     }
 
     /// The bytes a read of `size` at `offset` asks for: none past the end.
@@ -77,35 +76,43 @@ impl FileBytes {
     }
 }
 
-/// Reads up to `size` bytes of `file` at `offset`; fewer at the end of the file.
+/// Reads `size` bytes of `file` at `offset`: the caller asks only for bytes the file holds.
 ///
 /// # Errors
-/// What the system said of a read that fails.
+/// What the system said of a read that fails, and `UnexpectedEof` where the file ends first.
 pub(in crate::server::treefs) fn read_file(
     file: &File,
     offset: u64,
     size: usize,
 ) -> io::Result<Vec<u8>> {
     let mut data = vec![0u8; size];
-    let have = fill_from(file, offset, &mut data)?;
-    data.truncate(have);
+    fill_from(file, offset, &mut data)?;
     Ok(data)
 }
 
-/// Reads `file` at `offset` into `data` until it is full or the file ends, and gives the bytes read.
+/// Reads `file` at `offset` into `data` until it is full. The bytes asked for are inside the size
+/// of the blob, so a file that ends first is shorter than its blob (a cache file or pack cut
+/// short): it is an error, not a short read, since the kernel takes a short answer inside a
+/// file's size as its end and reads the rest of its page as zeros.
 ///
 /// # Errors
-/// What the system said of a read that fails.
-fn fill_from(file: &File, offset: u64, data: &mut [u8]) -> io::Result<usize> {
+/// What the system said of a read that fails, and `UnexpectedEof` where the file ends first.
+fn fill_from(file: &File, offset: u64, data: &mut [u8]) -> io::Result<()> {
     let mut have = 0;
     while have < data.len() {
         let got = file.read_at(&mut data[have..], offset + have as u64)?;
         if got == 0 {
-            break;
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "the file ended at {have} of the {} bytes asked for at {offset}",
+                    data.len()
+                ),
+            ));
         }
         have += got;
     }
-    Ok(have)
+    Ok(())
 }
 
 impl Core {

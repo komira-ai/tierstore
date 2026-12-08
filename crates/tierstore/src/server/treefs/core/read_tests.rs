@@ -190,6 +190,37 @@ fn read_ino_of_a_cache_file_that_cannot_be_read_is_eio() {
     assert_eq!(rig.core.read_ino(ino::of(1, 4), 0, 10), Err(Errno::Io));
 }
 
+/// Asserts that a cache file shorter than its blob is `EIO`, never the bytes it has: with the
+/// cache file of a 10-byte blob cut to 4 bytes after it was filled whole, a read inside the blob
+/// that the file ends before (4 of 10 bytes), and one past the file's end (none of 4 at 6), are
+/// each `EIO`, and a read of the bytes the file still has gives them. A short answer inside the
+/// file's size would be taken by the kernel as the end of the file.
+#[test]
+fn read_ino_of_a_cache_file_shorter_than_its_blob_is_eio() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let rig = attached("tfs-read-short");
+    let core = &rig.core;
+    let tool = blob_with_length(&rig, 10);
+    let ino = ino::of(1, 4);
+    assert_eq!(core.read_ino(ino, 0, 10).unwrap(), tool);
+    let sha = {
+        let built = rig.upstream.built.lock().unwrap();
+        let found = built.blobs.iter().find(|(_, bytes)| **bytes == tool);
+        found.map(|(sha, _)| sha.clone()).unwrap()
+    };
+    let path = crate::server::local_cache::blob_path(&rig.cache, &sha);
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(4)
+        .unwrap();
+    assert_eq!(core.read_ino(ino, 0, 10), Err(Errno::Io));
+    assert_eq!(core.read_ino(ino, 6, 4), Err(Errno::Io));
+    assert_eq!(core.read_ino(ino, 0, 4).unwrap(), tool[..4]);
+}
+
 fn bin_of(core: &Core, root: &str) -> u64 {
     let Looked::Found(_) = core.lookup(ino::TREES, root).unwrap() else {
         panic!("the tree is not found");
