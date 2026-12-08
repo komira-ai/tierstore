@@ -284,13 +284,18 @@ fn answer_open(
                 // to keep the pages this one has the kernel drop.
                 core.pages().vouch(node);
             }
+            let open_flags = if keep && node == 0 {
+                fopen::KEEP_CACHE
+            } else {
+                0
+            };
+            // What the answer says, as the kernel reads it.
             #[cfg(test)]
             super::locked(&core.answered).push(super::testing::Answered::Open {
                 ino: node,
                 fh,
-                keep,
+                keep: open_flags & fopen::KEEP_CACHE != 0,
             });
-            let open_flags = if keep && node == 0 { fopen::KEEP_CACHE } else { 0 };
             let out = OpenOut {
                 fh,
                 open_flags,
