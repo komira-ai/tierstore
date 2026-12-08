@@ -120,7 +120,7 @@ impl fmt::Debug for Connections {
 
 /// A place of an endpoint's pool, held in the answer of the request that took it
 /// ([`reqwest::Response::extensions_mut`]) until the answer is dropped.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct Place {
     /// Let go when the last clone of the place is dropped.
     _permit: Arc<OwnedSemaphorePermit>,
