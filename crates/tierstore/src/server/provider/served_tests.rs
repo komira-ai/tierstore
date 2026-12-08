@@ -44,6 +44,18 @@ fn pack_size(rig: &Rig) -> u64 {
     rig.bench.pack.bytes().len() as u64
 }
 
+/// Takes every turn of the rig's preparations, so that none of them places its tree until the
+/// turns are given back: a node whose preparations are slow, as a test sees it.
+#[expect(
+    clippy::expect_used,
+    reason = "a test helper: the module is cfg(all(test, linux)), which allow-expect-in-tests does not see"
+)]
+fn every_turn(rig: &Rig) -> tokio::sync::SemaphorePermit<'_> {
+    let turns = &rig.provider.shared.turns;
+    let every = u32::try_from(turns.available_permits()).expect("a few turns");
+    turns.try_acquire_many(every).expect("every turn is free")
+}
+
 /// The refusal a `Mount` of a tree the admission refused is answered with.
 fn refused(why: &ReserveError) -> Result<std::path::PathBuf, ProviderError> {
     Err(ProviderError::Unavailable(format!(
@@ -101,9 +113,12 @@ async fn with_none_prepare_issues_no_ensure_and_takes_no_hold() {
         ..TreesConfig::default()
     };
     let (rig, served) = served_rig("prov-served-none", config, 1 << 30, 1 << 40).await;
+    let turns = every_turn(&rig);
     rig.prepared("js.1", 0);
     let path = Rig::place_of("js.1", 0);
+    assert!(!served.trees.holds(&path), "nothing is placed without a turn");
     until("the tree is placed", || served.trees.holds(&path)).await;
+    drop(turns);
     assert!(served.trees.at(&path).is_none(), "no session");
     assert!(served.store.packs().is_empty(), "no pack opened");
     assert_eq!(served.trees.reserved(), 0);
