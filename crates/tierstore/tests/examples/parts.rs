@@ -44,9 +44,10 @@ fn a_placeholder_is_its_value_and_an_unknown_one_is_refused() {
     assert_eq!(names.into_iter().collect::<Vec<_>>(), ["a", "b"]);
 }
 
-/// Asserts the commands' `PATH` is the runner's own when no directory is searched first (unset
-/// is empty), the directories to search first before it otherwise (alone when the runner's own
-/// is unset or empty), and that a directory holding `:` is refused, naming it.
+/// Asserts the commands' `PATH` is the runner's own when no directory is searched first, the
+/// directories to search first before it otherwise, the system's `/usr/bin:/bin` in place of the
+/// runner's own when that is unset or empty (a farm Mac job starts the runner with no `PATH`, and
+/// its `make` was not found), and that a directory holding `:` is refused, naming it.
 #[test]
 fn the_commands_path_puts_the_directories_to_search_first_before_the_runners() {
     let os = |s: &str| OsString::from(s);
@@ -55,15 +56,22 @@ fn the_commands_path_puts_the_directories_to_search_first_before_the_runners() {
         command_path(&[], Some(os("/bin::/x"))).unwrap(),
         os("/bin::/x")
     );
-    assert_eq!(command_path(&[], None).unwrap(), os(""));
+    assert_eq!(command_path(&[], None).unwrap(), os("/usr/bin:/bin"));
     assert_eq!(
-        command_path(&first, Some(os("/usr/bin:/bin"))).unwrap(),
+        command_path(&[], Some(os(""))).unwrap(),
+        os("/usr/bin:/bin")
+    );
+    assert_eq!(
+        command_path(&first, Some(os("/opt/bin"))).unwrap(),
+        os("/r/alt:/r/usr/bin:/opt/bin")
+    );
+    assert_eq!(
+        command_path(&first, None).unwrap(),
         os("/r/alt:/r/usr/bin:/usr/bin:/bin")
     );
-    assert_eq!(command_path(&first, None).unwrap(), os("/r/alt:/r/usr/bin"));
     assert_eq!(
         command_path(&first, Some(os(""))).unwrap(),
-        os("/r/alt:/r/usr/bin")
+        os("/r/alt:/r/usr/bin:/usr/bin:/bin")
     );
     let error = command_path(&[PathBuf::from("/a:b")], None).unwrap_err();
     assert_eq!(

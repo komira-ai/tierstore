@@ -182,8 +182,15 @@ impl<'a> Runner<'a> {
     }
 }
 
+/// The search path of the commands when the runner has none (no `PATH`, or an empty one): the
+/// system's directories of programs, `/usr/bin` and `/bin`. A farm Mac job starts the runner with
+/// no `PATH`, and the Mac's `make` and `cc` are in `/usr/bin`. With it, a command's bare name is
+/// never looked for in the work directory.
+const SYSTEM_PATH: &str = "/usr/bin:/bin";
+
 /// The `PATH` of the commands: the directories `first`, then `caller` (the runner's own `PATH`)
-/// as it is. With `first` empty it is `caller`.
+/// as it is, or [`SYSTEM_PATH`] when `caller` is unset or empty. With `first` empty it is that
+/// alone.
 ///
 /// # Errors
 /// A directory of `first` holds the separator of a `PATH` (`:`), so no `PATH` can name it.
@@ -198,7 +205,11 @@ pub fn command_path(first: &[PathBuf], caller: Option<OsString>) -> Result<OsStr
         }
         parts.push(dir.clone().into_os_string());
     }
-    parts.extend(caller.filter(|caller| !caller.is_empty()));
+    parts.push(
+        caller
+            .filter(|caller| !caller.is_empty())
+            .unwrap_or_else(|| OsString::from(SYSTEM_PATH)),
+    );
     let mut path = OsString::new();
     for (i, part) in parts.iter().enumerate() {
         if i > 0 {
