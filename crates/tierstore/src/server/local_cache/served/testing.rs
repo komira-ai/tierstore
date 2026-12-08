@@ -30,6 +30,8 @@ use tierstore_testkit::dir::TestDir;
 use tierstore_tree::{ReadStep, Stage, Staged, Tree};
 
 use super::{ServedParts, ServedTrees};
+use crate::server::local_cache::SystemDisk;
+use crate::server::local_cache::large::leftovers::Leftovers;
 
 /// A cache device whose free bytes a test sets.
 #[derive(Default)]
@@ -58,13 +60,6 @@ pub(in crate::server) struct Served {
     /// The clock of the trees: their Prepares are stamped on it.
     pub clock: ManualClock,
     /// The directory of the read path, shared with every [`Served::beside`] of these trees.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        expect(
-            dead_code,
-            reason = "kept for its drop; only the Linux `beside` reads it"
-        )
-    )]
     dir: Arc<TestDir>,
 }
 
@@ -96,6 +91,12 @@ impl Served {
         Self::with(dir, budget, free, ServedTrees::in_process)
     }
 
+    /// Trees served in this process as [`Served::in_process`] makes them, by a second instance
+    /// over the read path of these, as [`Served::beside`] makes it.
+    pub(in crate::server) fn beside_in_process(&self, budget: u64, free: u64) -> Self {
+        Self::with(self.dir.clone(), budget, free, ServedTrees::in_process)
+    }
+
     /// Trees made by `make` over a read path in `dir` as [`Served::new`] says.
     fn with(
         dir: Arc<TestDir>,
@@ -118,6 +119,12 @@ impl Served {
         let trees = make(ServedParts {
             entries: store.clone(),
             store: store.clone(),
+            leftovers: Arc::new(Leftovers::new(
+                store.clone(),
+                Arc::new(SystemDisk),
+                dir.path().to_owned(),
+                Arc::new(clock.clone()),
+            )),
             committer: committer.clone(),
             engine: engine.clone(),
             admission: Admission::new(store.clone(), free, EvictConfig::new(budget), cache.clone()),
