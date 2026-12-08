@@ -48,6 +48,11 @@ pub(crate) const STOP_WITHIN: Duration = Duration::from_secs(210);
 /// The bound on a tree's Prepare and Mount, asked again as the agent asks (its 120 s budget).
 pub(crate) const TREE_WITHIN: Duration = Duration::from_secs(120);
 
+/// The bound on a Release, asked again a second later while its answer is not now, as the agent
+/// asks it again for a minute after the run ended: a hand-over closes the connection the check
+/// keeps to the provider's socket, so the first call after it gets no answer.
+pub(crate) const RELEASE_WITHIN: Duration = Duration::from_secs(60);
+
 /// The look of a state the check waits for.
 const LOOK_EVERY: Duration = Duration::from_secs(1);
 
@@ -288,10 +293,32 @@ impl<M: Mac, W: Write> Run<'_, M, W> {
         let read = self
             .below(layout, &source, &tree)
             .and_then(|dir| self.mac.read_tree(&tree, &dir).map(|()| dir));
-        let released = self.mac.release(&layout.socket, &source);
+        let released = self.released(&layout.socket, &source);
         let dir = read?;
-        released.map_err(|why| format!("the Release of {}: {why}", source.run))?;
+        released?;
         Ok(dir)
+    }
+
+    /// Release of `source`, asked again a second later while its answer is not now, within
+    /// [`RELEASE_WITHIN`]; a refusal fails at once.
+    pub(super) fn released(&mut self, socket: &Path, source: &Source) -> Result<(), String> {
+        let began = self.mac.now();
+        loop {
+            match self.mac.release(socket, source) {
+                Ok(()) => return Ok(()),
+                Err(refused @ Asked::Refused(_)) => {
+                    return Err(format!("the Release of {}: {refused}", source.run));
+                }
+                Err(again) if self.mac.now() >= began + RELEASE_WITHIN => {
+                    return Err(format!(
+                        "the Release of {} did not succeed within {}s: {again}",
+                        source.run,
+                        RELEASE_WITHIN.as_secs()
+                    ));
+                }
+                Err(_) => self.mac.pause(LOOK_EVERY),
+            }
+        }
     }
 
     /// The next source of the check's own: each mount of a tree is of a source of its own.

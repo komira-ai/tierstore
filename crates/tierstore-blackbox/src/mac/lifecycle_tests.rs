@@ -95,8 +95,44 @@ fn readers_held_through_the_hand_over_fail_at_the_bound() {
     );
 }
 
+/// Asserts that a hand-over that closes the check's connection to the provider's socket (each
+/// image serves the socket itself, so the next image answers on a new connection) passes: the
+/// first call after each `SIGUSR2` gets no answer and is asked again on a new connection, the
+/// Prepare of the serve after the config update and the first Release of the twenty trees after
+/// the one under load, and every tree is released once after its answer.
+#[test]
+fn a_hand_over_that_closes_the_providers_connection_passes() {
+    let mut mac = Model::healthy();
+    mac.handover_cuts_provider = true;
+    let (passed, lines) = checked(&mut mac);
+    assert!(passed, "{lines:#?}");
+    assert_eq!(steps(&lines), super::super::tests::ALL);
+    let calls = |run: &str| -> Vec<&str> {
+        mac.provider_calls
+            .iter()
+            .filter(|(_, of)| of == run)
+            .map(|(method, _)| method.as_str())
+            .collect()
+    };
+    assert_eq!(
+        calls("js.tierstore-mac-check-2"),
+        ["Prepare", "Prepare", "Mount", "Release"]
+    );
+    assert_eq!(
+        calls("js.tierstore-mac-check-3"),
+        ["Prepare", "Mount", "Release", "Release"]
+    );
+    for n in 4..3 + LOAD_TREES {
+        assert_eq!(
+            calls(&format!("js.tierstore-mac-check-{n}")),
+            ["Prepare", "Mount", "Release"]
+        );
+    }
+}
+
 /// Asserts that the config update under load fails a node not ready after the hand-over (the
-/// upstream made slow for the step and set back before that look), and a Release refused.
+/// upstream made slow for the step and set back before that look), and a Release not answered
+/// within the minute the agent asks it again.
 #[test]
 fn the_config_update_under_load_fails_a_node_that_is_not_ready_after_it() {
     let mut mac = Model::healthy();
@@ -118,7 +154,7 @@ fn the_config_update_under_load_fails_a_node_that_is_not_ready_after_it() {
     mac.release_fails = true;
     assert_eq!(
         failed(&mut mac),
-        "FAIL config update under load: the Release of js.tierstore-mac-check-3: not now (no answer within 5s)"
+        "FAIL config update under load: the Release of js.tierstore-mac-check-3 did not succeed within 60s: not now (no answer within 5s)"
     );
 }
 
@@ -208,7 +244,7 @@ fn the_mount_taken_away_fails_what_does_not_come_back() {
     mac.release_fails = true;
     assert_eq!(
         failed(&mut mac),
-        "FAIL mount taken away: the Release of js.tierstore-mac-check-24: not now (no answer within 5s)"
+        "FAIL mount taken away: the Release of js.tierstore-mac-check-24 did not succeed within 60s: not now (no answer within 5s)"
     );
 
     let mut mac = Model::healthy();

@@ -518,7 +518,8 @@ fn a_node_that_does_not_serve_fails_naming_what() {
     );
 }
 
-/// Asserts that a read error through the mount, or a Release with no answer, fails the step.
+/// Asserts that a read error through the mount, or a Release never answered within the minute
+/// the agent asks it again, fails the step.
 #[test]
 fn a_tree_that_cannot_be_read_or_released_fails() {
     let mut mac = Model::healthy();
@@ -533,8 +534,52 @@ fn a_tree_that_cannot_be_read_or_released_fails() {
     mac.release_fails = true;
     assert_eq!(
         failed(&mut mac),
-        "FAIL serves after the start: the Release of js.tierstore-mac-check-1: not now (no answer within 5s)"
+        "FAIL serves after the start: the Release of js.tierstore-mac-check-1 did not succeed within 60s: not now (no answer within 5s)"
     );
+}
+
+/// The Releases of `run` the check asked on `mac`.
+fn releases_of(mac: &Model, run: &str) -> usize {
+    mac.provider_calls
+        .iter()
+        .filter(|(method, of)| method == "Release" && of == run)
+        .count()
+}
+
+/// Asserts that a Release whose answer is not now is asked again a second later, as the agent
+/// asks it, until it is answered: one answered at the last ask within the minute passes, and one
+/// still not answered then fails, naming the bound and the last answer, after an ask at every
+/// second of it.
+#[test]
+fn a_release_that_answers_not_now_is_asked_again_within_the_minute() {
+    let asks = u32::try_from(RELEASE_WITHIN.as_secs()).unwrap();
+    // An ask at the start and one at each second of the bound.
+    let every_second = usize::try_from(asks).unwrap() + 1;
+    let mut mac = Model::healthy();
+    mac.releases_again = asks;
+    let (passed, lines) = checked(&mut mac);
+    assert!(passed, "{lines:#?}");
+    assert_eq!(releases_of(&mac, "js.tierstore-mac-check-1"), every_second);
+
+    let mut mac = Model::healthy();
+    mac.releases_again = asks + 1;
+    assert_eq!(
+        failed(&mut mac),
+        "FAIL serves after the start: the Release of js.tierstore-mac-check-1 did not succeed within 60s: not now (Unavailable: the cache is handed over)"
+    );
+    assert_eq!(releases_of(&mac, "js.tierstore-mac-check-1"), every_second);
+}
+
+/// Asserts that a refused Release fails the step at its first answer, unasked again.
+#[test]
+fn a_refused_release_fails_at_once() {
+    let mut mac = Model::healthy();
+    mac.release_refuses = true;
+    assert_eq!(
+        failed(&mut mac),
+        "FAIL serves after the start: the Release of js.tierstore-mac-check-1: refused (InvalidArgument: the source names no run)"
+    );
+    assert_eq!(releases_of(&mac, "js.tierstore-mac-check-1"), 1);
 }
 
 /// Asserts that a provider that answers "not now" is asked again a second later, and that the

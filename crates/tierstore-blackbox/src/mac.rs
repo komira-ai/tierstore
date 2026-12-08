@@ -24,14 +24,19 @@
 //! 3. The node serves: its mount is listed at the mount point and is tierstore's
 //!    (`127.0.0.1:/ on <mount point> (nfs ...)`, and nothing else is mounted there), the mount
 //!    point's `trees` is a directory, `/readyz` answers 200, and a tree is prepared and mounted on
-//!    the mount-provider socket, listed and read through the mount, and released.
+//!    the mount-provider socket, listed and read through the mount, and released. Each call on
+//!    the socket whose answer is not now is asked again a second later, as the job agent asks it:
+//!    Prepare and Mount within [`check::TREE_WITHIN`] (the agent's 120 s budget), Release within
+//!    [`check::RELEASE_WITHIN`] (the minute the agent asks a Release again after its run).
 //! 4. A config update, as `tierstore config-hook cutover` applies one to the process on a Mac: the
 //!    new file at the node's `--config` path, then `SIGUSR2` (the hand-over to the next image of
 //!    the program); the node must go on running and its `/metricz` name the digest of the new file;
 //!    then it serves again.
 //! 5. A config update under load: twenty trees mounted and read by eight readers through an
 //!    upstream that holds each answer, then `SIGUSR2`; tierstore's mount must be listed and no
-//!    read fail at every look until each reader read every tree again; then it serves.
+//!    read fail at every look until each reader read every tree again; then every tree is
+//!    released (the first call after the hand-over finds the check's connection to the old image
+//!    closed, and is asked again, as the agent asks); then it serves.
 //! 6. The mount taken away (`umount -f`) while readers read, as 0.3.215 lost it after a config
 //!    update, and its mount point held by a file: `/readyz` must say `not mounted: ...` within
 //!    [`check::NOTICED_WITHIN`] and stay not 200; once the directory is back the node must mount
@@ -233,7 +238,8 @@ pub(crate) trait Mac {
     fn prepare(&mut self, socket: &Path, source: &Source, tree: &str) -> Result<(), Asked>;
     /// Mount of `source`: the directory of its tree.
     fn mount(&mut self, socket: &Path, source: &Source) -> Result<PathBuf, Asked>;
-    /// Release of `source`.
+    /// Release of `source`: one call, which the check asks again while its answer is
+    /// [`Asked::Again`].
     fn release(&mut self, socket: &Path, source: &Source) -> Result<(), Asked>;
     /// Lists every directory below `dir` and reads every file, against `tree`.
     fn read_tree(&mut self, tree: &Tree, dir: &Path) -> Result<(), String>;

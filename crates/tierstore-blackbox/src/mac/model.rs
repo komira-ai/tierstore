@@ -144,6 +144,18 @@ pub(crate) struct Model {
     /// Whether the Mount answers a directory outside the mount point.
     pub outside: bool,
     pub release_fails: bool,
+    /// The Releases answered `UNAVAILABLE` before one is answered as the others are.
+    pub releases_again: u32,
+    /// Whether a Release is refused (`INVALID_ARGUMENT`).
+    pub release_refuses: bool,
+    /// Whether a hand-over closes the connection the check keeps to the provider's socket: the
+    /// first call on that socket after `SIGUSR2` gets no answer (`operation was canceled`), and
+    /// the next, on a new connection, is answered by the next image.
+    pub handover_cuts_provider: bool,
+    /// Whether the provider's connection is closed until the check's next call on it.
+    cut: bool,
+    /// The calls on the provider's socket, in order: `Prepare`, `Mount` or `Release` and the run.
+    pub provider_calls: Vec<(String, String)>,
     pub read_fails: bool,
     /// How long the upstream holds each answer, each time the check set it.
     pub upstream_delays: Vec<Duration>,
@@ -255,6 +267,11 @@ impl Model {
             refuses: false,
             outside: false,
             release_fails: false,
+            releases_again: 0,
+            release_refuses: false,
+            handover_cuts_provider: false,
+            cut: false,
+            provider_calls: Vec::new(),
             read_fails: false,
             upstream_delays: Vec::new(),
             readers_started: Vec::new(),
@@ -456,6 +473,19 @@ impl Model {
             }
             _ => self.not_ready = None,
         }
+    }
+
+    /// A call `method` of `source` on the provider's socket, recorded: no answer when the
+    /// connection was closed, which the call finds and the next call makes again.
+    fn call(&mut self, method: &str, source: &Source) -> Result<(), Asked> {
+        self.provider_calls
+            .push((method.to_owned(), source.run.clone()));
+        if std::mem::take(&mut self.cut) {
+            return Err(Asked::Again(
+                "NoAnswer: operation was canceled".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     /// Whether tierstore's mount is at the mount point.
@@ -694,6 +724,7 @@ impl Mac for Model {
                         self.nfs = false;
                     }
                     self.dead = self.handover_goes_dead && self.readers > 0;
+                    self.cut = self.handover_cuts_provider;
                 }
             },
             Signal::Term => {
@@ -738,7 +769,8 @@ impl Mac for Model {
         self.log[from..].to_vec()
     }
 
-    fn prepare(&mut self, _socket: &Path, _source: &Source, _tree: &str) -> Result<(), Asked> {
+    fn prepare(&mut self, _socket: &Path, source: &Source, _tree: &str) -> Result<(), Asked> {
+        self.call("Prepare", source)?;
         if self.again > 0 {
             self.again -= 1;
             return Err(Asked::Again("Unavailable: too many placements".to_owned()));
@@ -752,6 +784,7 @@ impl Mac for Model {
     }
 
     fn mount(&mut self, _socket: &Path, source: &Source) -> Result<PathBuf, Asked> {
+        self.call("Mount", source)?;
         let root = if self.outside {
             PathBuf::from("/elsewhere")
         } else {
@@ -760,7 +793,19 @@ impl Mac for Model {
         Ok(root.join(&source.run).join(source.index.to_string()))
     }
 
-    fn release(&mut self, _socket: &Path, _source: &Source) -> Result<(), Asked> {
+    fn release(&mut self, _socket: &Path, source: &Source) -> Result<(), Asked> {
+        self.call("Release", source)?;
+        if self.releases_again > 0 {
+            self.releases_again -= 1;
+            return Err(Asked::Again(
+                "Unavailable: the cache is handed over".to_owned(),
+            ));
+        }
+        if self.release_refuses {
+            return Err(Asked::Refused(
+                "InvalidArgument: the source names no run".to_owned(),
+            ));
+        }
         if self.releases_good > 0 {
             self.releases_good -= 1;
             return Ok(());
