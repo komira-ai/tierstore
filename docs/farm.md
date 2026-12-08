@@ -72,8 +72,12 @@ patch; these need `buildrules sync` where there is a network:
 
 - a crate or a git commit that `Cargo.lock` does not name yet (a `Cargo.toml` changed without the
   `Cargo.lock` cargo writes for it);
-- a member the table does not list yet: its package cannot load until the table lists it;
 - a change of `rust-toolchain.toml`: the sync runs the Rust of the table.
+
+A new member is synced on the farm: the root `BUCK` lists every member in
+`cargo_workspace(members = [...])`, the same directories as `Cargo.toml`'s `[workspace] members`, and
+`:sync_patch` stages each listed member from its own package, so it adds one the table does not list
+yet. Add a new member to both lists, with its own `BUCK` calling `cargo_package`.
 
 A fork's pull request and Dependabot's get no farm-lane run (below), so no patch either.
 

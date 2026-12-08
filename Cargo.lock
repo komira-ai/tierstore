@@ -3451,6 +3451,7 @@ dependencies = [
  "tierstore-budget",
  "tierstore-entry",
  "tierstore-evict",
+ "tierstore-examples",
  "tierstore-fetch",
  "tierstore-fetch-api 0.1.0",
  "tierstore-format 0.1.0",
@@ -3647,6 +3648,21 @@ dependencies = [
  "tierstore-journal",
  "tierstore-metrics",
  "tierstore-testkit",
+]
+
+[[package]]
+name = "tierstore-examples"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "objstore-s3 0.1.0",
+ "rustix",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tierstore-testkit",
+ "tokio",
+ "toml",
 ]
 
 [[package]]
