@@ -15,9 +15,11 @@
 # it is advisory, and this workflow stays the gate (docs/farm.md).
 #
 # The pull request, the merge queue's run and the push to main run the same jobs. `lint` and `test`
-# are the required checks of main's merge queue: the queue builds each pull request merged with the
-# ones ahead of it (the `merge_group` event, on a `gh-readonly-queue/main/...` branch) and lands it
-# when both pass on that commit. The workflow lint holds this file to what the queue needs
+# are required checks of main's merge queue, beside beta.yml's `beta-linux-arm64` and
+# `beta-macos-arm64` (the tests of the workspace on linux-arm64 and macOS): the queue builds each
+# pull request merged with the ones ahead of it (the `merge_group` event, on a
+# `gh-readonly-queue/main/...` branch) and lands it when all four pass on that commit. The
+# workflow lint holds this file to what the queue needs
 # (crates/xtask/tests/workflows/merge_queue.rs): the trigger, these two jobs and no other, each
 # reporting under its own name with no `if:`, nothing written, no queue run cancelled. A push to
 # main also saves the Cargo cache; a pull request and a queue run only restore it. Artifacts.yml

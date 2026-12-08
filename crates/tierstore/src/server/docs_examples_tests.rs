@@ -10,6 +10,7 @@ use std::path::Path;
 
 use super::config::{Settings, settings_from_text};
 use super::config_testing::DEFAULTS;
+use super::docs_tests::fences::read_info;
 
 /// The shape of file a page shows.
 #[derive(Debug, PartialEq)]
@@ -46,13 +47,22 @@ fn read(page: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|why| panic!("{}: {why}", path.display()))
 }
 
-/// The bodies of the ```` ```toml ```` fences of `text` (a `toml fragment` is not a whole file).
+/// Whether `line` opens a fence of a whole TOML file: a ```` ```toml ```` fence with whatever
+/// attributes, and not marked `fragment` (not a whole file) or `linux` (a file of Linux alone).
+fn opens_toml_file(line: &str) -> bool {
+    let info = line.strip_prefix("```").map(read_info);
+    info.is_some_and(|info| {
+        info.is_ok_and(|i| i.lang == "toml" && !i.has("fragment") && !i.has("linux"))
+    })
+}
+
+/// The bodies of the ```` ```toml ```` fences of `text` that are whole files.
 fn toml_blocks(text: &str) -> Vec<String> {
     let mut blocks = Vec::new();
     let mut open: Option<String> = None;
     for line in text.lines() {
         match (&mut open, line) {
-            (None, "```toml") => open = Some(String::new()),
+            (None, _) if opens_toml_file(line) => open = Some(String::new()),
             (Some(_), "```") => blocks.extend(open.take()),
             (Some(body), _) => {
                 body.push_str(line);
@@ -108,6 +118,32 @@ fn a_file_the_loader_refuses_is_found() {
     );
     assert_ne!(&no_cold, example, "the cold table was in the file");
     assert!(settings_from_text(&no_cold, DEFAULTS).is_err());
+}
+
+/// Asserts that a fence of a whole TOML file is told from the others by its fence line read as
+/// `docs_fences_tests` reads it: its attributes do not matter, a `fragment` or a `linux` file is
+/// not one, nor is a block of another language, a line that is no fence or a fence line that
+/// cannot be read.
+#[test]
+fn a_whole_toml_file_is_told_by_its_fence_line() {
+    for line in [
+        "```toml",
+        "```toml run",
+        "```toml run group=node",
+        "```toml file=a.toml group=g",
+    ] {
+        assert!(opens_toml_file(line), "{line}");
+    }
+    let not = [
+        "```toml fragment ignore (a fragment of a file; only its keys are checked)",
+        "```toml linux run",
+        "```sh run",
+        "toml",
+        "```toml mode=x",
+    ];
+    for line in not {
+        assert!(!opens_toml_file(line), "{line}");
+    }
 }
 
 /// Asserts that every example page has the parts the site promises: what it is for, a diagram, the

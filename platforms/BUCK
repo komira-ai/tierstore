@@ -2,8 +2,23 @@
 # from `[buildrules_re]` in .buckconfig.local, so none is committed.
 load("@buildrules//rules:platforms.bzl", "buildrules_execution_platforms")
 
+# One platform that is linux x86_64 for both rule sets: buildrules' constraints (its Rust, Zig and Mojo
+# rules) and the prelude's, which komira's Mojo and C/C++ toolchains select on. It is the target platform
+# of every cell (.buckconfig [parser]) and the configuration of the execution platform, so one worker
+# property set runs the Cargo workspace and the Mojo packages of src/ alike.
+platform(
+    name = "linux_x86_64",
+    constraint_values = [
+        "buildrules//platforms:linux",
+        "buildrules//platforms:x86_64",
+        "prelude//cpu/constraints:x86_64",
+        "prelude//os/constraints:linux",
+    ],
+    visibility = ["PUBLIC"],
+)
+
 buildrules_execution_platforms(
     name = "exec",
-    linux_x86_64 = "buildrules//platforms:linux_x86_64",
+    linux_x86_64 = ":linux_x86_64",
     visibility = ["PUBLIC"],
 )

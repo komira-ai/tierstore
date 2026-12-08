@@ -11,18 +11,21 @@
 //! - does not wait for every other job of the workflow (its `needs`, transitively), or is waited
 //!   for by one: it reads the conclusions of all the other jobs of its run, so it must be last.
 //!
-//! [`beta_problems`] refuses `beta.yml` when anything but a push to `main` and a dispatch starts
-//! it; its concurrency is not one group per commit ([`BETA_GROUP`]) that never cancels; its jobs
-//! are not `linux-arm64` (on `ubuntu-24.04-arm`), `macos-arm64` (on `macos-15`) and `red`; a test
-//! job needs a job, has an `if:`, lets a step fail (`continue-on-error`) or does not run every
-//! test of the workspace ([`BETA_TESTS`]); or its `red` job breaks the rules above or is in a
+//! [`beta_problems`] refuses `beta.yml` when its triggers are not [`BETA_TRIGGERS`] (a pull
+//! request, the merge queue, a push to `main` and a dispatch); its concurrency is not one group
+//! per commit ([`BETA_GROUP`]) that never cancels; its jobs are not `beta-linux-arm64` (on
+//! `ubuntu-24.04-arm`), `beta-macos-arm64` (on `macos-15`) and `red`; a test job needs a job, has
+//! another `if:` than [`NOT_FOR_A_PULL_REQUEST`] (skipped for a pull request, run for everything
+//! else, the merge queue's run included), lets a step fail (`continue-on-error`) or does not run
+//! every test of the workspace ([`BETA_TESTS`]); or its `red` job breaks the rules above or is in a
 //! concurrency group (a group keeps one waiting job and drops the one before it, so the report of
-//! a failed commit would be lost).
+//! a failed commit would be lost). What the merge queue needs of the test jobs is held by
+//! [`super::merge_queue`].
 
 use super::graph::{ancestors, jobs};
 use super::hostkeeper::{at, steps};
 use super::lint::{entries, entry, names};
-use super::platforms::BETA_TESTS;
+use super::platforms::{BETA_TESTS, NOT_FOR_A_PULL_REQUEST};
 use super::yaml::{self, Node};
 
 /// The `if:` of release.yml's `red`: whatever the jobs before it did, on `main`, when the plan
@@ -48,13 +51,17 @@ pub const RELEASE_RED_ENV: [(&str, &str); 2] = [
 /// The command of beta.yml's `red`: every run of main is complete.
 pub const BETA_RED_COMMAND: &str = "cargo xtask release red --repo \"$GITHUB_REPOSITORY\" --stage beta --run \"$GITHUB_RUN_ID\" --job red --commit \"$GITHUB_SHA\" --complete true";
 
+/// The triggers of beta.yml, sorted: a pull request (which skips the tests, so that it reports the
+/// checks the merge queue requires), the merge queue's run, a push to `main` and a dispatch.
+pub const BETA_TRIGGERS: [&str; 4] = ["merge_group", "pull_request", "push", "workflow_dispatch"];
+
 /// The concurrency group of beta.yml: one per commit.
 pub const BETA_GROUP: &str = "beta-${{ github.sha }}";
 
 /// The test jobs of beta.yml and their runners.
 pub const BETA_JOBS: [(&str, &str); 2] = [
-    ("linux-arm64", "ubuntu-24.04-arm"),
-    ("macos-arm64", "macos-15"),
+    ("beta-linux-arm64", "ubuntu-24.04-arm"),
+    ("beta-macos-arm64", "macos-15"),
 ];
 
 /// The job `name` of `doc`.
@@ -169,9 +176,9 @@ pub fn beta_problems(text: &str) -> Vec<String> {
     let mut problems = Vec::new();
     let on = entry(&doc, "on");
     let triggers = names(on);
-    if triggers != ["push", "workflow_dispatch"] {
+    if triggers != BETA_TRIGGERS {
         problems.push(format!(
-            "beta.yml: triggers are {triggers:?}, not push and workflow_dispatch"
+            "beta.yml: triggers are {triggers:?}, not {BETA_TRIGGERS:?}"
         ));
     }
     let branches = names(
@@ -197,9 +204,9 @@ pub fn beta_problems(text: &str) -> Vec<String> {
         .filter_map(|(k, _)| k.as_str())
         .collect();
     listed.sort_unstable();
-    if listed != ["linux-arm64", "macos-arm64", "red"] {
+    if listed != ["beta-linux-arm64", "beta-macos-arm64", "red"] {
         problems.push(format!(
-            "beta.yml: jobs are {listed:?}, not linux-arm64, macos-arm64 and red"
+            "beta.yml: jobs are {listed:?}, not beta-linux-arm64, beta-macos-arm64 and red"
         ));
     }
     for (name, runner) in BETA_JOBS {
@@ -218,9 +225,10 @@ pub fn beta_problems(text: &str) -> Vec<String> {
                 "beta.yml: {name}: needs {needs:?}; it needs no job"
             ));
         }
-        if entry(test, "if").is_some() {
+        let condition = at(test, &["if"]);
+        if condition != Some(NOT_FOR_A_PULL_REQUEST) {
             problems.push(format!(
-                "beta.yml: {name}: has an `if`; the tests run on every push to main"
+                "beta.yml: {name}: `if` is {condition:?}, not {NOT_FOR_A_PULL_REQUEST}: the tests run on every merge queue run and push to main, and a pull request skips them"
             ));
         }
         let all = steps(Some(test));

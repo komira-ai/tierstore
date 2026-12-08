@@ -4,7 +4,7 @@ This page is for an operator who is setting tierstore up: which few keys to set,
 
 The process is started with the file and nothing else for the data path:
 
-```sh
+```sh ignore (starts the installed server, which runs until it is stopped)
 /usr/libexec/tierstore/tierstore --config /etc/tierstore/config.toml
 ```
 
@@ -32,7 +32,7 @@ Everything else (the timeouts, the retries, the reconciler's intervals) is left 
 
 A hot tier on SSD and a cold tier on spinning disks, each an S3 bucket of its own store (MinIO, for instance), and no cache. The hot store is the fast one and the cold store the large one; tierstore writes new objects to the hot bucket, copies them to the cold bucket, and evicts them from the hot bucket as it fills.
 
-```toml
+```toml run
 [[interface]]
 type   = "s3"
 params = { addresses = ["192.0.2.10:9000"] }
@@ -74,7 +74,7 @@ One process on a machine that takes writes and keeps a disk cache, with no hot t
 
 Use it rather than the three tiers in one process when the hot tier would be on the drives the cache is on. There each object would be written to those drives twice (once for the cache, once for the hot tier, and read back for the copy to the cold tier), and the cache's reads would wait behind those writes. A hot tier helps a node only on drives of its own.
 
-```toml
+```toml run
 [[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:9300"] }
@@ -120,7 +120,7 @@ One process on a machine that owns the data and keeps a disk cache in front of i
 
 Here the hot and the cold tier are S3 buckets of one store that is reached through three storage endpoints. `endpoints` in place of `endpoint` makes each request go to the next address in turn, and a request whose connection to its address cannot be made goes to the next one, up to `server.s3_endpoint_attempts` addresses (3 by default, one try for each of the three here).
 
-```toml
+```toml run
 [[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:9300"] }
@@ -178,7 +178,7 @@ What to hold to in this shape:
 
 A cache node that owns no data: a read cache on local disk in front of tierstores that are storage nodes. The file has `[local_cache]` and `[cold_store]` and no `[hot_store]`; the cold store is the upstream, here the S3 fronts of two storage nodes that share their tiers, read with a read-only key.
 
-```toml
+```toml run
 [[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:9400"] }
@@ -222,7 +222,7 @@ cache  = true
 
 One process that serves the S3 front over a cold store and keeps nothing on its machine: `[cold_store]` with no `[hot_store]` and no `[local_cache]`. A write is in the cold store when it is acknowledged, a read goes to the cold store, and the process has no registration, lease or reconciler. It suits a front on a machine that must not hold data, in front of a cold store that other nodes write too.
 
-```toml
+```toml run
 [[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:9300"] }
@@ -251,7 +251,7 @@ hash   = "sha256"
 
 In an AWS account a tier signs with the credentials of an IAM role rather than a key in a file: `credential_source = "auto"` finds them as the AWS SDKs do, from the environment, a profile of the shared AWS files, a web identity token (EKS), the ECS or EKS Pod Identity endpoint, or the EC2 instance profile (IMDSv2), and renews them before they expire. [AWS credentials](configuration.md#aws-credentials) says what each source reads and in which order `auto` tries them; name one source in place of `auto` to use that one alone. A front over a cold bucket of AWS S3, on an EC2 instance whose role may read and write the bucket:
 
-```toml
+```toml run
 [[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:9300"] }
@@ -308,7 +308,7 @@ A cache node or a node with a cache keeps a key only if the longest `[[policy]]`
 
 Put `cache = true` only on prefixes of content-addressed data: objects whose key is their digest, which are never rewritten. A kept object is never checked against the upstream again, so a key that is overwritten would be served stale for as long as the cache holds it. (`local_cache.revalidate_after`, or a policy's own `revalidate_after`, adds a check of the tag for hits older than a time, `0s` for every hit; an object named by its hash is never checked. It is not in a release yet, see [limits](limits.md).) Leave the mutable prefixes (a ref, an index, a latest pointer) out; a prefix with no `cache = true` is read through to the upstream every time.
 
-```toml fragment
+```toml fragment ignore (a fragment of a file; only its keys are checked)
 [[policy]]
 prefix = "data/"
 cache  = true

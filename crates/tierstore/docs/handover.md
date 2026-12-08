@@ -6,27 +6,15 @@ In the diagram a solid arrow is a call the caller's body makes, and a dashed one
 
 ## An update of the release on a Linux node
 
-```mermaid
-sequenceDiagram
-participant P0 as host updater
-participant P1 as update hook
-participant P2 as new instance
-participant P3 as old instance
-P0-->>P1: update-hook cutover
-P1-->>P2: the unit of the other instance starts
-P2->>P2: bind_fronts
-P2->>P2: take
-P2->>P2: take_as
-P2->>P2: exchange
-P2->>P2: offer_of
-P2-->>P3: take 1, on the control socket
-P3->>P3: converse
-P3-->>P2: offer, with the listening sockets
-P2-->>P3: ack
-P3-->>P2: done
-P3-->>P3: the sockets are taken: the instance drains and exits
-P0-->>P1: update-hook verify
-P0-->>P1: update-hook cleanup
+```diagram
+alt: The host updater runs the update hook's cutover, which starts the unit of the new instance; the new instance takes the listening sockets of the old one over the control socket.
+node updater 0 0 "updater" "on the host"
+node hook 0 1 "update hook" "tierstore verb"
+node new 1 1 "new" "instance" main
+node old 2 1 "old" "instance"
+edge updater hook "cutover" dashed
+edge hook new "starts" dashed
+edge new old "hand-off" both dashed
 ```
 
 ## The new instance takes the sockets

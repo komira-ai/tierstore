@@ -1,33 +1,49 @@
 # The beta stage: every test of the workspace on the two platforms a pull request does not run on,
-# linux-arm64 (`ubuntu-24.04-arm`) and macos-arm64 (`macos-15`), on a push to main and by hand.
-# On macOS that includes the update hook's launchd steps, the listener hand-off, the macOS
-# packaging (tests/packaging_macos.rs) and the xtask verbs. ci.yml runs the same tests on Linux
-# x86_64, with coverage, for every pull request and push.
+# linux-arm64 (`ubuntu-24.04-arm`) and macos-arm64 (`macos-15`), in main's merge queue, on a push
+# to main and by hand. On macOS that includes the update hook's launchd steps, the listener
+# hand-off, the macOS packaging (tests/packaging_macos.rs) and the xtask verbs. ci.yml runs the
+# same tests on Linux x86_64, with coverage, for every pull request and push.
+#
+# The merge queue: the two test jobs, `beta-linux-arm64` and `beta-macos-arm64`, are required
+# checks of main's merge queue beside ci.yml's `lint` and `test`
+# (crates/xtask/tests/workflows/merge_queue.rs). Their ids are not those of artifacts.yml's build
+# jobs, `linux-arm64` and `macos-arm64`, so each required check names one job.
+# The queue builds each pull request merged with the ones ahead of it (the `merge_group` event, on a
+# `gh-readonly-queue/main/...` branch) and lands it only when the tests here passed on that commit,
+# so a merge cannot turn this workflow red on main. A pull request starts this workflow too, only
+# so that it reports the two checks the queue requires: both jobs carry
+# `if: ${{ github.event_name != 'pull_request' }}`, are skipped, and a skipped check counts as
+# passed (AGENTS.md B9 of this repository: a pull request runs on Linux x86_64 alone). `red` runs
+# on main alone, so neither a pull request nor a queue run touches the issue below.
 #
 # It holds the release of its commit, as ci.yml and artifacts.yml do. release.yml starts when this
-# workflow finishes, and releases a commit once ci.yml, artifacts.yml and this workflow have green
-# push runs for it (`cargo xtask release plan`); a commit whose run here failed, was cancelled or
-# timed out is passed over, and the release of the next commit whose run passed carries its
-# changes. The run's conclusion is that of all three jobs, `red` included: a `red` that failed to
-# reach GitHub holds the release until its job is run again. The last job, `red`, also keeps one
-# issue, `RELEASE-RED: tierstore beta` (`cargo xtask release red`): opened, or commented on, with
-# the jobs that failed, were cancelled or timed out; commented on and closed by a run in which
-# both test jobs passed. A failure here is fixed forward: the commit that carries the fix is tested
-# here again, and is released when it passes. A release by hand (release.yml, `workflow_dispatch`)
-# is not held by this workflow.
+# workflow finishes on main, and releases a commit once ci.yml, artifacts.yml and this workflow have
+# green push runs for it (`cargo xtask release plan`); a commit whose run here failed, was cancelled
+# or timed out is passed over, and the release of the next commit whose run passed carries its
+# changes. A queue run is not a push run: the push of the commit it tested runs here again, and
+# that run is the one the release reads. The run's conclusion is that of all three jobs, `red`
+# included: a `red` that failed to reach GitHub holds the release until its job is run again. The
+# last job, `red`, also keeps one issue, `RELEASE-RED: tierstore beta` (`cargo xtask release red`):
+# opened, or commented on, with the jobs that failed, were cancelled or timed out; commented on and
+# closed by a run in which both test jobs passed. A failure here is fixed forward: the commit that
+# carries the fix is tested here again, and is released when it passes. A release by hand
+# (release.yml, `workflow_dispatch`) is not held by this workflow.
 #
 # A run by hand (`gh workflow run beta.yml --ref <branch>`) tests a branch on both platforms; its
 # `red` job runs on main alone, so a branch never opens or closes the issue, and it is not a push
 # run, so no release counts it.
 #
 # One run per commit, never cancelled: two runs of one commit queue, and different commits do not
-# wait for each other. The `red` job has no group across runs: a group keeps one waiting job and
+# wait for each other. Each merge queue run tests a commit of its own, so no queue run waits on
+# another or is cancelled. The `red` job has no group across runs: a group keeps one waiting job and
 # drops the one before it, which would lose the report of a failed commit. Two runs that fail at
 # the same moment can each open the issue; the second is closed by hand. `issues: write` is its
 # one write scope, under its exact `if:` (the workflow lint, crates/xtask/tests/workflows, red.rs).
 name: beta
 
 on:
+  pull_request:
+  merge_group:
   push:
     branches: [main]
   workflow_dispatch:
@@ -47,7 +63,8 @@ defaults:
     shell: bash
 
 jobs:
-  linux-arm64:
+  beta-linux-arm64:
+    if: ${{ github.event_name != 'pull_request' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     permissions:
@@ -78,7 +95,8 @@ jobs:
             target
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
-  macos-arm64:
+  beta-macos-arm64:
+    if: ${{ github.event_name != 'pull_request' }}
     runs-on: macos-15
     timeout-minutes: 45
     permissions:
@@ -110,7 +128,7 @@ jobs:
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   red:
-    needs: [linux-arm64, macos-arm64]
+    needs: [beta-linux-arm64, beta-macos-arm64]
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
