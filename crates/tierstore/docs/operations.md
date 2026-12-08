@@ -257,7 +257,7 @@ A stub is not an object. A get, a HEAD or a listing through the proxy takes it f
 
 A key that was evicted before this release, or that lives only in the cold tier for another reason, has no stub, and a create-only put of it over such a hot tier is acknowledged and lands over the cold copy. Give every such key its stub once, after the nodes run this release and before relying on create-only puts of old keys:
 
-```sh
+```sh ignore (needs a hot and a cold S3 store)
 tierstore stub-backfill --hot s3:<hot bucket> --cold s3:<cold bucket> [--apply]
 ```
 

@@ -6,7 +6,7 @@ does not count, and gives the PromQL queries used to measure tierstore. It is wr
 Every series is on `GET /metricz`, on the S3 listener, in the Prometheus text format. The path is
 not signed, like `/healthz`, and a bucket cannot be called `metricz`. Point a scrape job at it:
 
-```yaml
+```yaml ignore (a scrape configuration for a live Prometheus)
 scrape_configs:
   - job_name: tierstore
     metrics_path: /metricz
@@ -215,7 +215,7 @@ change sooner and lengthen it to smooth a quiet node; keep it at least four scra
 
 The hot tier, over the reads that fetch data:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 sum(rate(tierstore_hits_total{tier="hot",op="get"}[5m]))
   /
 (sum(rate(tierstore_hits_total{tier="hot",op="get"}[5m]))
@@ -225,7 +225,7 @@ sum(rate(tierstore_hits_total{tier="hot",op="get"}[5m]))
 The cold tier is asked only after a hot miss, so its hit rate is the share of those that the
 cold store had:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 sum(rate(tierstore_hits_total{tier="cold",op="get"}[5m]))
   /
 (sum(rate(tierstore_hits_total{tier="cold",op="get"}[5m]))
@@ -239,7 +239,7 @@ To count errors as non-hits, divide by `tierstore_reads_total` for the tier inst
 Every GET asks the hot tier first, so the share of GETs that had to read the cold tier is the
 cold reads over the hot reads:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 sum(rate(tierstore_reads_total{tier="cold",op="get"}[5m]))
   /
 sum(rate(tierstore_reads_total{tier="hot",op="get"}[5m]))
@@ -248,7 +248,7 @@ sum(rate(tierstore_reads_total{tier="hot",op="get"}[5m]))
 A hot error ends the read before the cold tier, so it is in the denominator and not the
 numerator. For the share of GETs that the cold tier answered, use its hits:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 sum(rate(tierstore_hits_total{tier="cold",op="get"}[5m]))
   /
 sum(rate(tierstore_hits_total{op="get"}[5m]))
@@ -260,13 +260,13 @@ Bytes read from the tier divided by bytes served.
 
 For the cold tier, and then for all gets:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 sum(rate(tierstore_bytes_read_total{tier="cold"}[5m]))
   /
 sum(rate(tierstore_bytes_served_total{tier="cold"}[5m]))
 ```
 
-```promql
+```promql ignore (queries need a live Prometheus)
 sum(rate(tierstore_bytes_read_total[5m]))
   /
 sum(rate(tierstore_bytes_served_total[5m]))
@@ -277,7 +277,7 @@ that whole-object cold reads cost.
 
 ### Reads with no copy-back asked per cold hit
 
-```promql
+```promql ignore (queries need a live Prometheus)
 sum by (reason) (rate(tierstore_promotions_skipped_total[5m]))
   /
 ignoring (reason) group_left
@@ -372,7 +372,7 @@ refused for want of one.
 GETs that have waited for read buffers in the last ten minutes: raise `local_cache.read_buffers`
 if they are many and the node has the memory (1 MiB a buffer).
 
-```promql
+```promql ignore (queries need a live Prometheus)
 increase(tierstore_cache_read_buffer_waits_total[10m]) > 0
 ```
 
@@ -506,7 +506,7 @@ are first opened, as with `"none"`. A release of a source drops its queued reads
 | `tierstore_provider_prefetch_queued_bytes_limit` | gauge | none | the bound those bytes are held under, 268435456 (256 MiB); shown once the node's mount provider has started (a node with no `[trees]` table has none) |
 | `tierstore_provider_prefetch_skipped_total` | counter | none | the sources whose reads were not queued because they did not fit under the bound |
 
-```promql
+```promql ignore (queries need a live Prometheus)
 # The queued reads near their bound: the upstream is slow to answer the node's reads.
 tierstore_provider_prefetch_queued_bytes > 0.8 * tierstore_provider_prefetch_queued_bytes_limit
 # Sources prepared with no read queued: their files are read when first opened.
@@ -532,7 +532,7 @@ turn, and a `Mount` of their source waits for them as for any preparation.
 The two limits are shown once the node's mount provider has started, as is the limit of the queued
 reads above; a node with no `[trees]` table has none of the three.
 
-```promql
+```promql ignore (queries need a live Prometheus)
 # Sources that jobs prepare and never release or sweep: the table fills toward its bound.
 tierstore_provider_sources > 0.8 * tierstore_provider_sources_limit
 # Preparations at their bound: Mounts wait for a turn.
@@ -560,7 +560,7 @@ at once, streamed or read whole (past it, a body waits for a slot, and is answer
 | `tierstore_s3_detached_in_flight` | gauge | none | the calls (DeleteObject, DeleteObjects, CompleteMultipartUpload, copy) that run on a task of their own and hold one of the 1024 slots now; a task holds its slot until its call ends, even if its client has left |
 | `tierstore_s3_detached_refused_total` | counter | none | requests answered 503 `SlowDown` with `Retry-After: 1` because every slot of the detached calls was taken; nothing was called |
 
-```promql
+```promql ignore (queries need a live Prometheus)
 # Reads refused for want of a permit: raise server.max_concurrent_reads, or add nodes.
 increase(tierstore_s3_reads_refused_total[5m]) > 0
 # Reads near their bound: the next GETs will be refused.
@@ -601,7 +601,7 @@ thread; none is refused. Every process with an S3 front has these series.
 | `tierstore_blocking_calls_waiting` | gauge | `lane` (`work`, `wait`) | the blocking calls that wait for a slot of the lane now |
 | `tierstore_blocking_calls_limit` | gauge | `lane` (`work`, `wait`) | the slots of the lane: half `server.max_blocking_threads` for `work`, a quarter for `wait` |
 
-```promql
+```promql ignore (queries need a live Prometheus)
 # Blocking calls queue for a slot: the disk, or a fill the calls wait for, is the limit.
 tierstore_blocking_calls_waiting > 0
 # A lane in full use: its next calls wait.
@@ -626,7 +626,7 @@ of a cache node's cache to its upstream, nor those of a process with no proxy.
 
 The median and the 99th percentile of a GET of the hot store over five minutes:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 histogram_quantile(0.5, sum by (le) (rate(tierstore_store_request_seconds_bucket{tier="hot",op="get"}[5m])))
 histogram_quantile(0.99, sum by (le) (rate(tierstore_store_request_seconds_bucket{tier="hot",op="get"}[5m])))
 ```
@@ -670,7 +670,7 @@ running process cannot have. On another system there is none of them. A server t
 builds with `Server::new` (the library; the tests of this crate) shows none either: the binary's
 servers read their own process.
 
-```promql
+```promql ignore (queries need a live Prometheus)
 # A tierstore over 20 GiB resident: the watch of a node's memory.
 process_resident_memory_bytes{job="tierstore"} > 20 * 1024 * 1024 * 1024
 # Its growth over an hour, which a leak shows as a slope that does not level off.
@@ -699,7 +699,7 @@ There is no gauge of the bytes allocated: a release build of mimalloc keeps no c
 line. The heap's committed bytes follow what the node holds: they rise with a burst of reads
 and fall within seconds of its end.
 
-```promql
+```promql ignore (queries need a live Prometheus)
 # The heap of a node over an hour: a slope that does not level off is memory something holds.
 deriv(tierstore_heap_resident_bytes{job="tierstore"}[1h])
 # What the process holds beyond its heap: mapped files, stacks and the allocator's own pages.
@@ -719,7 +719,7 @@ it once a put is free. The ledger and a whole scan are not bounded (see [limits]
 | `tierstore_put_ingest_queue_full_total` | counter | none | the files not queued for a put, because the queue was at its bound |
 | `tierstore_put_ingest_queued` | gauge | none | the files waiting for one of the puts to end |
 
-```promql
+```promql ignore (queries need a live Prometheus)
 # Files past the bound of the queue: an upstream that does not drain.
 increase(tierstore_put_ingest_queue_full_total[5m]) > 0
 ```
@@ -743,7 +743,7 @@ the series; they read 0 on a node with no tree store.
 | `tierstore_trees_record_bytes_limit` | gauge | none | the most it holds, 4294967296 |
 | `tierstore_trees_record_refused_total` | counter | none | the placements of a new tree of records refused because the bound would be passed |
 
-```promql
+```promql ignore (queries need a live Prometheus)
 # The store near its budget of trees of records.
 tierstore_trees_record_bytes > 0.8 * tierstore_trees_record_bytes_limit
 # Placements refused for it.
@@ -781,13 +781,13 @@ span when the node takes it, so such a span is longer than the real start of the
 The span is on the node's wall clock: a span across a step of the clock back is 0. Fraction of
 runs within the budget, over a day:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 sum(increase(tierstore_request_to_start_seconds_bucket{le="0.2"}[1d])) / sum(increase(tierstore_request_to_start_seconds_count[1d]))
 ```
 
 The 99th percentile, over an hour:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 histogram_quantile(0.99, sum by (le) (rate(tierstore_request_to_start_seconds_bucket[1h])))
 ```
 
@@ -821,7 +821,7 @@ once the list is checked and walked, the place once the tree is placed. What it 
 
 The median of each step, over an hour:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 histogram_quantile(0.5, sum by (step, le) (rate(tierstore_prepare_step_seconds_bucket[1h])))
 ```
 
@@ -849,7 +849,7 @@ What it does not count:
 Trees with no sidecar, over a day, which must stay at zero for 7 days before the CAS service stops
 writing version 2 lists:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 sum(increase(tierstore_l2_sidecar_missing_total[1d]))
 ```
 
@@ -857,7 +857,7 @@ Preparations with no sidecar whose list did not place the tree either, over an h
 there or refused, which fails the job's start, or one not read, which the next `Mount` reads
 again:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 sum(increase(tierstore_l2_sidecar_missing_total[1h])) - sum(increase(tierstore_l2_sidecar_fallback_total[1h]))
 ```
 
@@ -883,7 +883,7 @@ Starts held by a provider whose mount no process serves, over an hour (a node wh
 mount provider and no `fs` interface does not start, so this stays at zero; any value above zero
 would mean every start through that node's provider fails):
 
-```promql
+```promql ignore (queries need a live Prometheus)
 sum by (instance) (increase(tierstore_provider_unavailable_total{reason="no_fs"}[1h]))
 ```
 
@@ -936,13 +936,13 @@ is said as `fill-tree failed in <ms> ms: <words>`.
 The share of the manifests read that needed a fill of the read's own, over an hour (a manifest the
 node filled for a fill of a tree is read from the cache, and counts as `cache`):
 
-```promql
+```promql ignore (queries need a live Prometheus)
 sum(increase(tierstore_fs_manifest_fetch_total{result="fill"}[1h])) / sum(increase(tierstore_fs_manifest_fetch_total[1h]))
 ```
 
 The median attach, over an hour:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 histogram_quantile(0.5, sum by (le) (rate(tierstore_fs_tree_attach_seconds_bucket{outcome="ok"}[1h])))
 ```
 
@@ -950,14 +950,14 @@ The rounds of fills an attach waited for, on average, over an hour: one for each
 level with a new manifest where the node fills them one at a time, about one where it fills the
 tree's new manifests itself:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 sum(increase(tierstore_fs_tree_fill_rounds_total[1h])) / sum(increase(tierstore_fs_tree_attach_seconds_count[1h]))
 ```
 
 What the file system's call adds to a fill of a manifest, over an hour: the mount's mean time for its
 fills, less the node's for the same fills.
 
-```promql
+```promql ignore (queries need a live Prometheus)
 sum(increase(tierstore_fs_manifest_fill_seconds_sum[1h])) / sum(increase(tierstore_fs_manifest_fill_seconds_count[1h])) - sum(increase(tierstore_cache_manifest_fill_seconds_sum{via="fill"}[1h])) / sum(increase(tierstore_cache_manifest_fill_seconds_count{via="fill"}[1h]))
 ```
 
@@ -984,13 +984,13 @@ splice pipes and the sockets.
 
 An alert when a mount holds more than nine tenths of the limit:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 tierstore_fs_cache_descriptors > 0.9 * 1048576
 ```
 
 Any open that found no descriptor in the last hour:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 increase(tierstore_fs_open_descriptor_failures_total[1h]) > 0
 ```
 
@@ -1030,7 +1030,7 @@ the node's fills: the processes held in an open are those opens (see
 
 The 99th percentile of an open over five minutes, by source:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 histogram_quantile(0.99, sum by (source, le) (rate(tierstore_fs_open_seconds_bucket[5m])))
 ```
 
@@ -1069,7 +1069,7 @@ release answers the report `refused unknown request`, which the mount ignores.
 
 A mount whose held lists alone pass its cap, over the last hour:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 increase(tierstore_fs_tree_list_over_cap_total[1h]) > 0
 ```
 
@@ -1095,7 +1095,7 @@ at most 64 mounts. A report that was lost makes a gauge up to a minute old.
 
 A mount whose reads of trees of manifests have been at the 32 permits for ten minutes:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 min_over_time(tierstore_fs_tree_reads_running[10m]) >= 32
 ```
 
@@ -1136,7 +1136,7 @@ from its end. A report that was lost makes a gauge up to a minute old.
 
 A mount that takes trees out of memory for the bound, over the last hour:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 increase(tierstore_fs_holder_refused_total{holder="idle_tree_bytes"}[1h]) > 0
 ```
 
@@ -1164,13 +1164,13 @@ The put directory's holders (`put_committed`, `put_dirs`, `put_readdir_items` an
 table refuses or evicts, when a listing sets a new most, after each commit and at each 60-second sweep, so a gauge may be up to a minute old. A mount whose
 put directory refused creates over the last hour:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 increase(tierstore_fs_holder_refused_total{holder="put_staged"}[1h]) > 0
 ```
 
 A mount whose control socket has been at its limit for ten minutes:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 min_over_time(tierstore_fs_holder_held{holder="control_connections"}[10m]) >= 256
 ```
 
@@ -1209,7 +1209,7 @@ its process.
 
 The 99th percentile of a request over five minutes, by kind:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 histogram_quantile(0.99, sum by (kind, le) (rate(tierstore_fs_request_seconds_bucket[5m])))
 ```
 
@@ -1251,7 +1251,7 @@ the reports `refused unknown request`, which the mount ignores.
 
 The share of an attach's time that is its fetch, over an hour:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 sum(increase(tierstore_fs_run_attach_part_seconds_sum{part="fetch",outcome="ok"}[1h])) / sum(increase(tierstore_fs_run_attach_seconds_sum{outcome="ok"}[1h]))
 ```
 
@@ -1281,7 +1281,7 @@ a rename refused before it is not. The buckets are those of the attach histogram
 
 The share of the commits' time that is their upload, over an hour:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 sum(increase(tierstore_fs_put_commit_part_seconds_sum{part="upload",outcome="ok"}[1h])) / sum(increase(tierstore_fs_put_commit_seconds_sum{outcome="ok"}[1h]))
 ```
 
@@ -1298,7 +1298,7 @@ others work on a released tierstore.
 The v1 local cache, from the cache's own series. Errors are not in either term, so a failing
 upstream does not lower the rate:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 sum(rate(tierstore_cache_hits_total[5m]))
   /
 (sum(rate(tierstore_cache_hits_total[5m])) + sum(rate(tierstore_cache_misses_total[5m])))
@@ -1306,7 +1306,7 @@ sum(rate(tierstore_cache_hits_total[5m]))
 
 The same by bytes, the share of answered bytes that came from the local directory:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 sum(rate(tierstore_cache_bytes_served_local_total[5m]))
   /
 (sum(rate(tierstore_cache_bytes_served_local_total[5m]))
@@ -1319,7 +1319,7 @@ The shared series have `tier` and `op` labels and the cache's do not. `label_rep
 label, and `or` joins the two shapes, so one panel, `sum by (tier)`, reads either deployment.
 Hit rate by tier:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 (
   sum by (tier) (rate(tierstore_hits_total{op="get"}[5m]))
   or
@@ -1338,7 +1338,7 @@ Hit rate by tier:
 
 Bytes served by tier:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 sum by (tier) (rate(tierstore_bytes_served_total[5m]))
 or
 label_replace(sum(rate(tierstore_cache_bytes_served_local_total[5m])), "tier", "local", "", "")
@@ -1364,7 +1364,7 @@ and map to `tier="cold"`:
 
 Cold-side bytes read, one query for both deployments:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 sum by (tier) (rate(tierstore_bytes_read_total{tier="cold"}[5m]))
 or
 label_replace(sum(rate(tierstore_cache_upstream_bytes_read_total[5m])), "tier", "cold", "", "")
@@ -1381,14 +1381,14 @@ values once per GET at the proxy, so compare the rates, not the totals.
 Bytes fetched from the upstream divided by bytes served. For the v1 cache, over all answers, and over the
 answers that went upstream:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 sum(rate(tierstore_cache_upstream_bytes_read_total[5m]))
   /
 (sum(rate(tierstore_cache_bytes_served_local_total[5m]))
   + sum(rate(tierstore_cache_bytes_served_upstream_total[5m])))
 ```
 
-```promql
+```promql ignore (queries need a live Prometheus)
 sum(rate(tierstore_cache_upstream_bytes_read_total[5m]))
   /
 sum(rate(tierstore_cache_bytes_served_upstream_total[5m]))
@@ -1403,14 +1403,14 @@ that follows a fill counts its bytes under `bytes_served_upstream` and the fill'
 
 Failures per second, by reason:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 sum by (reason) (rate(tierstore_cache_upstream_put_failures_total[5m]))
 ```
 
 As a share of the puts attempted (accepted, or failed at the upstream or at the HEAD before the
 send):
 
-```promql
+```promql ignore (queries need a live Prometheus)
 sum by (reason) (rate(tierstore_cache_upstream_put_failures_total[5m]))
   /
 ignoring (reason) group_left
@@ -1425,7 +1425,7 @@ a failure, and does not count puts refused because the HEAD before the send foun
 a failure, and the share below leaves it out, so they differ slightly when completions race. For the share of puts refused because the key exists, add
 `write_exists_total`:
 
-```promql
+```promql ignore (queries need a live Prometheus)
 sum(rate(tierstore_cache_write_exists_total[5m]))
   /
 (sum(rate(tierstore_cache_upstream_puts_total[5m]))
