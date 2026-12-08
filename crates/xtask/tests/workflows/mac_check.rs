@@ -1,17 +1,19 @@
-//! The black-box test of a release's macOS build, which `deploy-mac` of release.yml waits for:
-//! the workflow [`FILE`] that runs it on a farm Mac, release.yml's job [`CALLER`] that calls it,
-//! and the release file the test needs besides the `tierstore` tarball, as the workflow lint holds
-//! them.
+//! The black-box tests of a release on the farm: the workflow [`FILE`] that runs one of them, the
+//! release's macOS build on a farm Mac (`--check mac`, which `deploy-mac` of release.yml waits
+//! for) or the examples on a clean install on Linux and on a farm Mac (`--check examples`, which
+//! `promote-check` waits for); release.yml's jobs [`CALLERS`] that call it, one for each; and the
+//! release file the tests need besides the `tierstore` tarball, as the workflow lint holds them.
 //!
-//! [`caller_problems`] refuses release.yml when [`CALLER`] is not exactly a call of [`CALL`] that
-//! needs `plan` and `publish`, runs under [`super::lint::RELEASE_IF`], holds `contents: read` and
-//! `id-token: write` and nothing else, hands on the plan's tag and commit and nothing else (no
-//! `secrets`), and has any key a call has not. The deploy's rules (`desired.rs`) hold what waits
-//! for it: `deploy-mac` alone.
+//! [`caller_problems`] refuses release.yml when a job of [`CALLERS`] is not exactly a call of
+//! [`CALL`] that needs `plan` and `publish`, runs under [`super::lint::RELEASE_IF`], holds
+//! `contents: read` and `id-token: write` and nothing else, hands on the plan's tag and commit and
+//! its own check and nothing else (no `secrets`), and has any key a call has not. The deploy's
+//! rules (`desired.rs`) hold what waits for [`CALLER`]: `deploy-mac` alone; the promotion's
+//! (`checks.rs`) that `promote-check` waits for [`EXAMPLES_CALLER`].
 //!
 //! [`problems`] refuses [`FILE`] when:
-//! - its `on` is anything but `workflow_call` with the two required string inputs `commit` and
-//!   `tag` (so no `pull_request`, and nothing a person could start), it has a key other than
+//! - its `on` is anything but `workflow_call` with the three required string inputs `check`,
+//!   `commit` and `tag` (so no `pull_request`, and nothing a person could start), it has a key other than
 //!   `name`, `on`, `permissions` and `jobs`, or it reads a secret;
 //! - its jobs are anything but [`JOB`], on `ubuntu-24.04`, under [`super::lint::MAIN_ONLY`], with
 //!   `permissions` exactly `contents: read` and `id-token: write` (the tailnet join), no key but
@@ -50,20 +52,35 @@ use super::yaml::Node;
 pub const FILE: &str = "mac-check.yml";
 /// Its one job.
 pub const JOB: &str = "check";
-/// The job of release.yml that calls it.
+/// The job of release.yml that calls it for the macOS build.
 pub const CALLER: &str = "check-mac";
+/// The job of release.yml that calls it for the examples on a clean install.
+pub const EXAMPLES_CALLER: &str = "check-examples";
+/// Each job of release.yml that calls it, with the `check` it hands on (`--check` of the verb).
+pub const CALLERS: [(&str, &str); 2] = [(CALLER, "mac"), (EXAMPLES_CALLER, "examples")];
+/// Whether the job `name` of release.yml is one of [`CALLERS`].
+pub fn is_caller(name: &str) -> bool {
+    CALLERS.iter().any(|(caller, _)| *caller == name)
+}
+
 /// The `uses:` of [`CALLER`]: the workflow of the same commit.
 pub const CALL: &str = "./.github/workflows/mac-check.yml";
 /// The runner of [`JOB`].
 pub const RUNNER: &str = "ubuntu-24.04";
 
-/// The write scopes of the test, beside [`super::lint::WRITE_ALLOWED`]: `id-token` for the tailnet
-/// join, held by [`CALLER`] (which grants it to the workflow it calls) under the release's
-/// condition, and by [`JOB`] on main alone.
+/// The write scopes of the tests, beside [`super::lint::WRITE_ALLOWED`]: `id-token` for the
+/// tailnet join, held by each of [`CALLERS`] (which grants it to the workflow it calls) under the
+/// release's condition, and by [`JOB`] on main alone.
 pub const WRITE_ALLOWED: &[Allowed] = &[
     Allowed {
         file: "release.yml",
         job: CALLER,
+        scope: "id-token",
+        condition: RELEASE_IF,
+    },
+    Allowed {
+        file: "release.yml",
+        job: EXAMPLES_CALLER,
         scope: "id-token",
         condition: RELEASE_IF,
     },
@@ -76,19 +93,20 @@ pub const WRITE_ALLOWED: &[Allowed] = &[
 ];
 
 /// Whether `value` is the one local `uses:` the lint lets `file` name here: [`CALL`] in
-/// release.yml.
+/// release.yml (by each of [`CALLERS`]).
 pub fn local_call_allowed(file: &str, value: &str) -> bool {
     file == "release.yml" && value == CALL
 }
 
-/// The files of the test beside the `tierstore` tarball, as the commands that build them say:
-/// the build of the program, the resolution of the crates it links, their licence notice and the
-/// tarball (`tierstore-mac-check/` below it, no SBOM), in the hosted macOS job's shell.
+/// The files of the tests beside the `tierstore` tarball, as the commands that build them say:
+/// the build of the two programs (the Mac check and the check of the examples), the resolution of
+/// the crates they link, their licence notice and the tarball (`tierstore-mac-check/` below it,
+/// no SBOM), in the hosted macOS job's shell.
 pub const COMMANDS: [&str; 4] = [
-    "cargo build --locked --release --target \"$TARGET\" -p tierstore-blackbox --bin tierstore-mac-check",
+    "cargo build --locked --release --target \"$TARGET\" -p tierstore-blackbox --bin tierstore-mac-check --bin tierstore-examples-check",
     "cargo metadata --locked --format-version 1 --manifest-path crates/tierstore-blackbox/Cargo.toml --filter-platform \"$TARGET\" > \"$RUNNER_TEMP/mac-check-metadata.json\"",
     "cargo xtask licenses --metadata \"$RUNNER_TEMP/mac-check-metadata.json\" --package tierstore-blackbox --out \"$RUNNER_TEMP/mac-check-licenses.txt\"",
-    "cargo xtask package --binary \"target/$TARGET/release/tierstore-mac-check\" --licenses \"$RUNNER_TEMP/mac-check-licenses.txt\" --dir tierstore-mac-check --platform macos-arm64 --commit \"$GITHUB_SHA\" --out dist",
+    "cargo xtask package --binary \"target/$TARGET/release/tierstore-mac-check\" --also \"target/$TARGET/release/tierstore-examples-check\" --licenses \"$RUNNER_TEMP/mac-check-licenses.txt\" --dir tierstore-mac-check --platform macos-arm64 --commit \"$GITHUB_SHA\" --out dist",
 ];
 
 /// The copy of the bundle of the tarball of the test's program under the tarball's name.
@@ -145,40 +163,49 @@ fn pairs(node: Option<&Node>) -> Vec<(&str, &str)> {
 
 /// One line per way the jobs `jobs` of release.yml do not call [`FILE`] as the module says.
 pub fn caller_problems(jobs: &[(Node, Node)]) -> Vec<String> {
-    let Some((_, caller)) = jobs.iter().find(|(k, _)| k.as_str() == Some(CALLER)) else {
-        return vec![format!("{CALLER}: no such job")];
+    CALLERS
+        .iter()
+        .flat_map(|(caller, check)| one_caller_problems(jobs, caller, check))
+        .collect()
+}
+
+/// One line per way the job `caller` of `jobs` is not a call of [`FILE`] for `check`.
+fn one_caller_problems(jobs: &[(Node, Node)], caller: &str, check: &str) -> Vec<String> {
+    let Some((_, job)) = jobs.iter().find(|(k, _)| k.as_str() == Some(caller)) else {
+        return vec![format!("{caller}: no such job")];
     };
     let mut problems = Vec::new();
-    if at(caller, &["uses"]) != Some(CALL) {
-        problems.push(format!("{CALLER}: does not call {CALL}"));
+    if at(job, &["uses"]) != Some(CALL) {
+        problems.push(format!("{caller}: does not call {CALL}"));
     }
-    if names(entry(caller, "needs")) != ["plan", "publish"] {
+    if names(entry(job, "needs")) != ["plan", "publish"] {
         problems.push(format!(
-            "{CALLER}: does not need exactly [\"plan\", \"publish\"]"
+            "{caller}: does not need exactly [\"plan\", \"publish\"]"
         ));
     }
-    if at(caller, &["if"]) != Some(RELEASE_IF) {
-        problems.push(format!("{CALLER}: does not run under `if: {RELEASE_IF}`"));
+    if at(job, &["if"]) != Some(RELEASE_IF) {
+        problems.push(format!("{caller}: does not run under `if: {RELEASE_IF}`"));
     }
-    if pairs(entry(caller, "permissions")) != [("contents", "read"), ("id-token", "write")] {
+    if pairs(entry(job, "permissions")) != [("contents", "read"), ("id-token", "write")] {
         problems.push(format!(
-            "{CALLER}: permissions are not exactly `contents: read` and `id-token: write`"
+            "{caller}: permissions are not exactly `contents: read` and `id-token: write`"
         ));
     }
     let with = [
         ("tag", "${{ needs.plan.outputs.tag }}"),
         ("commit", "${{ needs.plan.outputs.commit }}"),
+        ("check", check),
     ];
-    if pairs(entry(caller, "with")) != with {
+    if pairs(entry(job, "with")) != with {
         problems.push(format!(
-            "{CALLER}: does not hand on exactly the tag and the commit of the plan"
+            "{caller}: does not hand on exactly the tag and the commit of the plan and `check: {check}`"
         ));
     }
-    for (key, _) in entries(caller) {
+    for (key, _) in entries(job) {
         let key = key.as_str().unwrap_or_default();
         if !["needs", "if", "permissions", "uses", "with"].contains(&key) {
             problems.push(format!(
-                "{CALLER}: has `{key}`, which a call of {CALL} does not"
+                "{caller}: has `{key}`, which a call of {CALL} does not"
             ));
         }
     }
@@ -213,12 +240,13 @@ fn komira_checkout(steps: &[Node]) -> Option<&Node> {
 /// The build of assert_remote from komira's sources, exactly (farm.yml's).
 pub const TOOL_RUN: &str = farm_lane::TOOL_RUN;
 /// The one step that makes the arguments of the test from the release's files, exactly.
-pub const ARGS_RUN: &str = "cargo xtask release mac-check-args --dist dist --repository \"$GITHUB_REPOSITORY\" --tag \"$TAG\" --commit \"$COMMIT\" --macos-properties \"$MACOS_PROPERTIES\" --loopback-properties \"$LOOPBACK_PROPERTIES\" --mount-properties \"$MOUNT_PROPERTIES\" --output \"$GITHUB_OUTPUT\"";
+pub const ARGS_RUN: &str = "cargo xtask release mac-check-args --check \"$CHECK\" --dist dist --repository \"$GITHUB_REPOSITORY\" --tag \"$TAG\" --commit \"$COMMIT\" --macos-properties \"$MACOS_PROPERTIES\" --loopback-properties \"$LOOPBACK_PROPERTIES\" --mount-properties \"$MOUNT_PROPERTIES\" --output \"$GITHUB_OUTPUT\"";
 /// The stop of the buck2 daemon.
 pub const KILL_RUN: &str = "\"$RUNNER_TEMP/bin/buck2\" kill";
-/// The `env` of the arguments step, exactly: the release's tag and commit, and the three property
-/// sets from the repository's variables.
-pub const ARGS_ENV: [(&str, &str); 5] = [
+/// The `env` of the arguments step, exactly: the check, the release's tag and commit, and the
+/// three property sets from the repository's variables.
+pub const ARGS_ENV: [(&str, &str); 6] = [
+    ("CHECK", "${{ inputs.check }}"),
     ("TAG", "${{ inputs.tag }}"),
     ("COMMIT", "${{ inputs.commit }}"),
     (
@@ -259,11 +287,11 @@ pub fn problems(doc: &Node, farm: &Node) -> Vec<String> {
         })
     };
     if names(on) != ["workflow_call"]
-        || names(inputs) != ["commit", "tag"]
-        || !(typed("commit") && typed("tag"))
+        || names(inputs) != ["check", "commit", "tag"]
+        || !(typed("check") && typed("commit") && typed("tag"))
     {
         problems.push(format!(
-            "{FILE}: `on` is not exactly `workflow_call` with the two required string inputs `commit` and `tag`"
+            "{FILE}: `on` is not exactly `workflow_call` with the three required string inputs `check`, `commit` and `tag`"
         ));
     }
     for (key, _) in entries(doc) {

@@ -150,9 +150,7 @@ impl<M: Mac, W: Write> Run<'_, M, W> {
             ));
         }
         for source in &sources {
-            self.mac
-                .release(&layout.socket, source)
-                .map_err(|why| format!("the Release of {}: {why}", source.run))?;
+            self.released(&layout.socket, source)?;
         }
         Ok(format!(
             "{LOAD_TREES} trees of {LOAD_TREE_FILES} files read by {LOAD_READERS} readers, the upstream holding each answer {}ms; {handed}; every reader read every tree again, {} passes, none failed, tierstore's mount at every look",
@@ -245,9 +243,7 @@ impl<M: Mac, W: Write> Run<'_, M, W> {
             self.mac.pause(LOOK_EVERY);
             self.running()?;
         };
-        self.mac
-            .release(&layout.socket, &source)
-            .map_err(|why| format!("the Release of {}: {why}", source.run))?;
+        self.released(&layout.socket, &source)?;
         Ok(format!(
             "umount -f with {TAKEN_READERS} readers reading, the mount point held; /readyz {noticed} after {after}s, not 200 at {HELD_LOOKS} looks more; then {back}; the readers read the tree whole again ({} passes failed while it was gone)",
             reads.failed

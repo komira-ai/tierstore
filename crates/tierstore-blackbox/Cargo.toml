@@ -18,6 +18,9 @@ publish = false
 # directory, a config update, and the node's NFS mount, /readyz and a tree read through the mount
 # checked (src/mac.rs), with the same provider and tree code. A fourth, `tierstore-bench`, is the
 # passthrough bench (README.md): a client through a node and the same client straight to `fake-s3`.
+# A fifth, `tierstore-examples-check`, is the driver of the black-box test of a clean install: every
+# example of examples/ run against the tierstore a release's package put below a root, on Linux and
+# on a Mac (README.md, "The examples on a clean install").
 
 [[bin]]
 name = "tierstore-blackbox"
@@ -30,6 +33,13 @@ path = "src/bin/fake-s3.rs"
 [[bin]]
 name = "tierstore-bench"
 path = "src/bin/bench.rs"
+
+# The driver of the black-box test of a clean install (README.md, "The examples on a clean install"):
+# every example of examples/ run against the tierstore a release's package put below a root, as
+# crates/tierstore-examples runs it (`tierstore_examples::installed`).
+[[bin]]
+name = "tierstore-examples-check"
+path = "src/bin/examples-check.rs"
 
 [[bin]]
 name = "tierstore-mac-check"
@@ -57,6 +67,8 @@ thiserror.workspace = true
 # The tree lists the trees are written as: the version 2 list and its key (no feature: the
 # format alone, no server).
 tierstore.workspace = true
+# The examples of examples/ and their runner, which `tierstore-examples-check` runs against an installed tierstore.
+tierstore-examples.workspace = true
 # The L2 sidecar beside each list, as a CAS service writes it.
 tierstore-list.workspace = true
 # The provider's messages and the paths of its methods.

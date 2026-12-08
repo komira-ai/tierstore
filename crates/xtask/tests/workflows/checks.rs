@@ -1,7 +1,8 @@
 //! The rules for the jobs of `release.yml` that sit between the publication to testing and the
-//! promotion (docs/design/distribution.md, section 5): `formula`, the three install checks
-//! (`check-apt`, `check-rpm`, `check-brew`, `check-install-sh`) and `promote-check`. [`check_problems`] is
-//! called from `release_problems`, so the one lint holds the whole file.
+//! promotion (docs/design/distribution.md, section 5): `formula`, the four install checks
+//! (`check-apt`, `check-rpm`, `check-brew`, `check-install-sh`) and `promote-check`, which also
+//! waits for `check-examples` (a call of mac-check.yml, held by `mac_check.rs`).
+//! [`check_problems`] is called from `release_problems`, so the one lint holds the whole file.
 //!
 //! - The jobs hold `contents: read` alone, name no environment, no secret, no variable and no
 //!   token: an install check installs what is public and needs nothing private.
@@ -39,7 +40,7 @@ pub const RPM_IF: &str = "${{ !cancelled() && !failure() && needs.plan.outputs.r
 pub const INSTALL_SH_IF: &str = "${{ !cancelled() && !failure() && needs.plan.outputs.release == 'true' && github.ref == 'refs/heads/main' && needs.testing-upload.outputs.enabled == 'true' }}";
 
 /// The results `promote-check` reads: the stage and the job whose result it is.
-const STAGES: [(&str, &str); 14] = [
+const STAGES: &[(&str, &str)] = &[
     ("testing-upload", "TESTING_UPLOAD"),
     ("testing-apt-write", "TESTING_APT_WRITE"),
     ("testing-apt-write-2", "TESTING_APT_WRITE_2"),
@@ -50,6 +51,7 @@ const STAGES: [(&str, &str); 14] = [
     ("check-apt", "CHECK_APT"),
     ("check-rpm", "CHECK_RPM"),
     ("check-brew", "CHECK_BREW"),
+    ("check-examples", "CHECK_EXAMPLES"),
     ("check-install-sh", "CHECK_INSTALL_SH"),
     ("farm-check", "FARM_CHECK"),
     ("farm", "FARM"),
@@ -114,6 +116,7 @@ const JOBS: [Want; 6] = [
         needs: &[
             "check-apt",
             "check-brew",
+            "check-examples",
             "check-install-sh",
             "check-rpm",
             "farm",
@@ -454,7 +457,7 @@ fn promote_problems(job: &Node, all: &[Node]) -> Vec<String> {
                 .to_owned(),
         );
     }
-    for (stage, var) in STAGES {
+    for &(stage, var) in STAGES {
         if !run.contains(&format!("--result \"{stage}=${var}\"")) {
             problems.push(format!(
                 "promote-check: the decision is not given --result \"{stage}=${var}\""

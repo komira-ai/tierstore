@@ -45,7 +45,8 @@ pub(crate) const HANDED_WITHIN: Duration = Duration::from_secs(180);
 /// The bound on the node's end after `SIGTERM`: the launchd job's `ExitTimeOut`.
 pub(crate) const STOP_WITHIN: Duration = Duration::from_secs(210);
 
-/// The bound on a tree's Prepare and Mount, asked again as the agent asks (its 120 s budget).
+/// The bound on a tree's Prepare and Mount, and on its Release, each asked again as the agent asks
+/// (its 120 s budget).
 pub(crate) const TREE_WITHIN: Duration = Duration::from_secs(120);
 
 /// The look of a state the check waits for.
@@ -288,10 +289,27 @@ impl<M: Mac, W: Write> Run<'_, M, W> {
         let read = self
             .below(layout, &source, &tree)
             .and_then(|dir| self.mac.read_tree(&tree, &dir).map(|()| dir));
-        let released = self.mac.release(&layout.socket, &source);
+        let released = self.released(&layout.socket, &source);
         let dir = read?;
-        released.map_err(|why| format!("the Release of {}: {why}", source.run))?;
+        released?;
         Ok(dir)
+    }
+
+    /// Release of `source`, asked again a second later as the agent asks while the answer is not
+    /// now, within [`TREE_WITHIN`]. A hand-over (`SIGUSR2`) execs the next image of the node's
+    /// program, which closes the connection to the provider's socket that the check keeps, so
+    /// the first call after it gets no answer, and a Release can be that call.
+    fn released(&mut self, socket: &Path, source: &Source) -> Result<(), String> {
+        let began = self.mac.now();
+        loop {
+            match self.mac.release(socket, source) {
+                Ok(()) => return Ok(()),
+                Err(Asked::Again(_)) if self.mac.now() < began + TREE_WITHIN => {
+                    self.mac.pause(LOOK_EVERY);
+                }
+                Err(why) => return Err(format!("the Release of {}: {why}", source.run)),
+            }
+        }
     }
 
     /// The next source of the check's own: each mount of a tree is of a source of its own.

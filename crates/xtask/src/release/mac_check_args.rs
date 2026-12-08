@@ -1,17 +1,26 @@
-//! `release mac-check-args --dist <dir> --repository <owner/repo> --tag <vX.Y.Z> --commit <sha>
-//! --macos-properties <p> --loopback-properties <p> --mount-properties <p> --output <file>`: the
-//! arguments of the black-box test of a release's macOS build, for `mac-check.yml`.
+//! `release mac-check-args --check <mac|examples> --dist <dir> --repository <owner/repo> --tag
+//! <vX.Y.Z> --commit <sha> --macos-properties <p> --loopback-properties <p> --mount-properties <p>
+//! --output <file>`: the arguments of a black-box test of a release on the farm, for
+//! `mac-check.yml`.
 //!
-//! The test is the Buck2 target [`TARGET`], which runs on a farm Mac with the release's own
-//! files, given by `-c` keys: the release's tarball of `tierstore` and the tarball of the Mac
-//! check ([`super::mac_check_asset`]), each by the URL it has on the published release, its
-//! SHA-256 and its size, and the worker properties of the farm's Macs. The target is
-//! incompatible without them, so an empty value would make Buck2 skip the test, not fail it; this
-//! verb refuses one instead.
+//! `--check` is the test ([`Check`]):
 //!
-//! It reads the two files in `--dist` (the `release-assets` artifact of the run) and refuses a
-//! file that is missing, that `SHA256SUMS` there does not list, or whose bytes differ from the
-//! digest it lists. It writes one line, `args=<the arguments>`, to `--output` (on Actions,
+//! - `mac`: the Buck2 target [`TARGET`], the release's macOS build on a farm Mac, with the
+//!   release's tarball of `tierstore` and the tarball of the Mac check
+//!   ([`super::mac_check_asset`]), and the Macs' worker, loopback and mount properties;
+//! - `examples`: the targets [`EXAMPLES_TARGETS`], the examples of `examples/` on a clean install
+//!   of the release on Linux and on a farm Mac, with the release's Debian package for x86_64
+//!   ([`super::deb::file_name`]), the same two tarballs (the Mac check's holds
+//!   `tierstore-examples-check`), and the Macs' worker and loopback properties (no mount).
+//!
+//! Each file is given by a `-c` key, the URL it has on the published release, its SHA-256 and
+//! its size, as are the properties. A target is incompatible without them, so an empty value would
+//! make Buck2 skip the test, not fail it; this verb refuses one instead. `--mount-properties` is
+//! read by `mac` alone, so an unset one does not hold the examples.
+//!
+//! It reads the files in `--dist` (the `release-assets` artifact of the run) and refuses a file
+//! that is missing, that `SHA256SUMS` there does not list, or whose bytes differ from the digest
+//! it lists. It writes one line, `args=<the arguments>`, to `--output` (on Actions,
 //! `GITHUB_OUTPUT`) and prints it. The `buck2-farm` action splits `args` on spaces, so a value
 //! that holds whitespace, `$` or a quote, or a property that is not `key=value`, is refused
 //! (exit status 2, naming the flag), as is a tag that is not `vX.Y.Z`, a commit that is not 40
@@ -25,7 +34,7 @@ use std::path::{Path, PathBuf};
 use clap::Args as ClapArgs;
 
 use super::publish::is_release_tag;
-use super::{BINARY, append_output, mac_check_asset};
+use super::{BINARY, append_output, deb, mac_check_asset};
 use crate::Error;
 use crate::build_commit::full_commit;
 use crate::fetch::Sha256;
@@ -35,9 +44,27 @@ use crate::sums::{self, SUMS};
 /// The Buck2 target of the black-box test of the macOS build.
 pub const TARGET: &str = "//crates/tierstore-blackbox:released_macos_arm64";
 
+/// The Buck2 targets of the examples on a clean install, on Linux and on a farm Mac.
+pub const EXAMPLES_TARGETS: [&str; 2] = [
+    "//crates/tierstore-blackbox:examples_linux_x86_64",
+    "//crates/tierstore-blackbox:examples_macos_arm64",
+];
+
+/// The black-box test of a release whose arguments the verb makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Check {
+    /// The release's macOS build on a farm Mac ([`TARGET`]).
+    Mac,
+    /// The examples on a clean install, on Linux and on a farm Mac ([`EXAMPLES_TARGETS`]).
+    Examples,
+}
+
 /// The flags of the verb.
 #[derive(Debug, ClapArgs)]
 pub struct Args {
+    /// The test whose arguments are made.
+    #[arg(long, value_enum)]
+    pub check: Check,
     /// The directory of the release's files and their `SHA256SUMS`.
     #[arg(long)]
     pub dist: PathBuf,
@@ -164,10 +191,30 @@ pub fn mac_check_args(args: &Args) -> Result<Vec<String>, Error> {
     }
     full_commit("--commit", &args.commit)?;
     repository(&args.repository)?;
-    let macos = ("--macos-properties", &args.macos_properties);
-    let loopback = ("--loopback-properties", &args.loopback_properties);
-    let mount = ("--mount-properties", &args.mount_properties);
-    for (flag, value) in [macos, loopback, mount] {
+    let macos = (
+        "macos_aarch64_properties",
+        "--macos-properties",
+        &args.macos_properties,
+    );
+    let loopback = (
+        "macos_loopback_properties",
+        "--loopback-properties",
+        &args.loopback_properties,
+    );
+    let mount = (
+        "macos_mount_properties",
+        "--mount-properties",
+        &args.mount_properties,
+    );
+    let targets: &[&str] = match args.check {
+        Check::Mac => &[TARGET],
+        Check::Examples => &EXAMPLES_TARGETS,
+    };
+    let properties_of = match args.check {
+        Check::Mac => vec![macos, loopback, mount],
+        Check::Examples => vec![macos, loopback],
+    };
+    for (_, flag, value) in &properties_of {
         properties(flag, value)?;
     }
     let lines = sums::read_sums(&args.dist.join(SUMS))?;
@@ -179,26 +226,19 @@ pub fn mac_check_args(args: &Args) -> Result<Vec<String>, Error> {
         "{}.tar.gz",
         asset_stem(BINARY, &args.commit, Platform::MacosArm64)
     );
-    let mut words = vec!["test".to_owned(), TARGET.to_owned()];
-    words.extend(file_words(
-        &args.dist,
-        &lines,
-        &base,
-        "tierstore_macos",
-        &tierstore,
-    )?);
-    words.extend(file_words(
-        &args.dist,
-        &lines,
-        &base,
-        "tierstore_mac_check_macos",
-        &mac_check_asset(&args.commit),
-    )?);
-    for (key, (_, value)) in [
-        ("macos_aarch64_properties", macos),
-        ("macos_loopback_properties", loopback),
-        ("macos_mount_properties", mount),
-    ] {
+    let mut files = Vec::new();
+    if args.check == Check::Examples {
+        let version = args.tag.strip_prefix('v').unwrap_or(&args.tag);
+        files.push(("tierstore_deb", deb::file_name(version, "amd64")));
+    }
+    files.push(("tierstore_macos", tierstore));
+    files.push(("tierstore_mac_check_macos", mac_check_asset(&args.commit)));
+    let mut words = vec!["test".to_owned()];
+    words.extend(targets.iter().map(|t| (*t).to_owned()));
+    for (key, name) in &files {
+        words.extend(file_words(&args.dist, &lines, &base, key, name)?);
+    }
+    for (key, _, value) in &properties_of {
         words.extend(["-c".to_owned(), format!("buildrules_re.{key}={value}")]);
     }
     let line = format!("args={}", words.join(" "));

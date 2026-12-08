@@ -9,6 +9,8 @@
 //!   differs, an expected failure that passes, and each way a run ends with an error.
 //! - `parts`: the spec, the placeholders, the metrics page and the report, as functions.
 //! - `pages`: every example's page shows its files, and what the page check refuses.
+//! - `installed`: the check of a clean install, every example run against the `tierstore` a
+//!   package put below a root, and the examples compiled into it.
 
 #![allow(
     clippy::unwrap_used,
@@ -22,6 +24,7 @@
 
 mod build_cache;
 mod duckdb_dashboards;
+mod installed;
 mod lancedb_vector;
 mod pages;
 mod parts;
@@ -77,6 +80,7 @@ pub fn run_example(name: &str, work: PathBuf, config: Option<PathBuf>) -> Option
         work,
         tmp: Some(tmp.path().to_path_buf()),
         config,
+        path_before: Vec::new(),
     };
     match run(&options) {
         Ok(report) => Some(report),
