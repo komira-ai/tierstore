@@ -64,7 +64,8 @@ impl Inner {
 
     /// One pass: removes the least recently used objects until the cache is down to its low water
     /// mark, if it is above its high water mark, and until the free space is back at the floor, if
-    /// it is below it, and until the objects are down to the low water mark of their bound
+    /// it is below it, with room past it for the largest fill refused for the floor since the last
+    /// pass (`reserve`), and until the objects are down to the low water mark of their bound
     /// (`index_bounds`), if they are above its high water mark. It works out what is due first and
     /// takes no name when nothing is; otherwise it takes the oldest in batches of `EVICT_BATCH`.
     /// Does nothing if a pass is running, or if the cache is read-only.
@@ -108,11 +109,15 @@ impl Inner {
             0
         };
         let objects_need = bounds.objects_need(objects, config.high_water, config.low_water);
+        // The room of the largest fill refused for the floor since the last pass, which this pass
+        // frees past the floor: a pass that freed only back to the floor would leave every fill
+        // refused while another writer of the file system keeps it there.
+        let wanted = self.floor_wanted.swap(0, Ordering::SeqCst);
         // A file system that does not say its free space asks for nothing: neither its floor nor
         // the room past it is known to be short.
         let floor_need = self.disk.space(&config.path).map_or(0, |space| {
             let floor = percent_of(space.total, config.free_floor).max(free);
-            floor.saturating_sub(space.free)
+            floor.saturating_add(wanted).saturating_sub(space.free)
         });
         let need = budget_need.max(floor_need);
         let mut pass = Pass::default();
