@@ -72,8 +72,10 @@ mod tests {
     /// edge, and two holes in one cell, which names it once.
     #[test]
     fn a_hole_names_every_cell_it_touches_once() {
-        assert_eq!(cells_in(&[MIB + 4096..MIB + 8192]), vec![1]);
-        assert_eq!(cells_in(&[MIB - 1..MIB + 1]), vec![0, 1]);
+        let inside = MIB + 4096..MIB + 8192;
+        assert_eq!(cells_in(std::slice::from_ref(&inside)), vec![1]);
+        let across = MIB - 1..MIB + 1;
+        assert_eq!(cells_in(std::slice::from_ref(&across)), vec![0, 1]);
         assert_eq!(
             cells_in(&[0..4096, 8192..12288, 3 * MIB..3 * MIB + 1]),
             vec![0, 3]
