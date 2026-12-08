@@ -96,11 +96,20 @@ impl Committer {
 
     /// `bytes` of `entry`'s cells were published. Whether the pending bytes reached
     /// [`CommitPolicy::pending_bytes`], so a round is due now.
+    ///
+    /// The set keeps one entry per pack, the one published into last: an entry of the pack that
+    /// is there already and is another was removed from its store since (the store makes a new
+    /// entry for the pack's next open), and it has nothing left to commit (its journal is
+    /// retired), while the new one's cells wait for this round.
     pub fn published(&self, entry: &Arc<dyn Entry>, bytes: u64) -> bool {
         let mut s = self.lock();
-        s.dirty
+        let slot = s
+            .dirty
             .entry(entry.pack().clone())
             .or_insert_with(|| entry.clone());
+        if !Arc::ptr_eq(slot, entry) {
+            *slot = entry.clone();
+        }
         s.pending = s.pending.saturating_add(bytes);
         s.pending >= self.policy.pending_bytes
     }
