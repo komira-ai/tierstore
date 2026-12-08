@@ -446,6 +446,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         store: store.clone(),
         committer: committer.clone(),
         engine: engine.clone(),
+        upstream: parts.upstream.clone(),
         admission: Admission::new(
             entries.clone(),
             Arc::new(Statvfs::new(parts.root.clone())),

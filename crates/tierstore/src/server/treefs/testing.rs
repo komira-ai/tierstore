@@ -41,6 +41,8 @@ use super::fills::Calls;
 use super::in_process::InProcess;
 use super::locked;
 use super::table::TreeTable;
+use super::testing_reads::read_path;
+use crate::server::local_cache::large::stack::Stack;
 use crate::server::local_cache::testing::FakeDisk;
 use crate::server::local_cache::{CacheConfig, LocalCache};
 
@@ -251,6 +253,8 @@ pub(in crate::server) struct Rig {
     pub cache: PathBuf,
     pub runtime: PathBuf,
     pub mountpoint: PathBuf,
+    /// The read path attached to the node's cache, if the rig has one ([`Rig::reading`]).
+    pub reads: Option<Stack>,
     /// The runtime the work of the cache runs on.
     pub work: Work,
     /// Last: the directories go after everything that is in them.
@@ -348,6 +352,17 @@ impl Rig {
         Self::owned(name, built, OWNER)
     }
 
+    /// A rig whose upstream holds `built`, with a read path attached to the node's cache over the
+    /// same upstream (`testing_reads.rs`): what a tree of folder records is read through.
+    pub(in crate::server) fn reading(name: &str, built: Built) -> Self {
+        let mut rig = Self::new(name, built);
+        let root = rig.dir.path().join("reads");
+        std::fs::create_dir_all(&root).unwrap();
+        let handle = rig.work.handle();
+        rig.reads = Some(read_path(&rig.node, &rig.upstream, &root, &handle));
+        rig
+    }
+
     /// A rig whose entries report `owner`.
     pub(in crate::server) fn owned(name: &str, built: Built, owner: (u32, u32)) -> Self {
         Self::made(name, built, (owner, TREE_LIST_RAM), true)
@@ -435,6 +450,7 @@ impl Rig {
             cache,
             runtime,
             mountpoint,
+            reads: None,
             work,
             dir,
         }

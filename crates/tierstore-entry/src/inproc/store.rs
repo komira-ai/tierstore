@@ -16,7 +16,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use tierstore_fetch_api::entry::{
     Entry, EntryError, EntryInfo, EntrySpec, EntryStore, HolderCounters,
 };
-use tierstore_fetch_api::ids::{HolderId, PackId};
+use tierstore_fetch_api::ids::{HolderId, PackId, PackKey, PackRoot};
 use tierstore_fetch_api::page::CounterRegion;
 use tierstore_journal::{BootId, DirFiles, EntryFiles, FileKind};
 
@@ -113,6 +113,23 @@ impl InProcStore {
     #[must_use]
     pub fn entry(&self, pack: &PackId) -> Option<Arc<InProcEntry>> {
         lock(&self.entries).open.get(pack).cloned()
+    }
+
+    /// The open entries of the object `key`, whatever their roots, in the order of their roots:
+    /// how a reader that names an object by its content, not by its generation, finds the bytes
+    /// the store holds of it.
+    #[must_use]
+    pub fn entries_of(&self, key: &PackKey) -> Vec<Arc<InProcEntry>> {
+        let first = PackId {
+            key: key.clone(),
+            root: PackRoot::Digest([0; 32]),
+        };
+        lock(&self.entries)
+            .open
+            .range(first..)
+            .take_while(|(pack, _)| pack.key == *key)
+            .map(|(_, entry)| Arc::clone(entry))
+            .collect()
     }
 
     /// The lock of the map of entries, taken once no let-go is closing an entry: every entry a

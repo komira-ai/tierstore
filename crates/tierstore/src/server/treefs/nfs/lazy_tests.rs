@@ -22,7 +22,7 @@ fn name(text: &str) -> nfsserve::nfs::filename3 {
 /// number of an entry it was not told of, for a stat, a lookup in it and a listing of it.
 #[tokio::test]
 async fn the_nfs_front_walks_lists_and_reads_a_tree_of_folder_records() {
-    let rig = Rig::new("nfs-lazy", Built::default());
+    let rig = Rig::reading("nfs-lazy", Built::default());
     let tree = testing_records::sample(&rig);
     let fs = fs_of(&rig, &NfsSettings::default(), endless());
     let root = fs

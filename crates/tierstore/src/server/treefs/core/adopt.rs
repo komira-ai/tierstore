@@ -102,9 +102,15 @@ impl Core {
     }
 
     /// The open of the file `ino`, as an open of it would make it: of its tree's session if the
-    /// tree is served from the read path (opened if it is not), else a cached open.
+    /// tree is served from the read path (opened if it is not), of the read path's entry of its
+    /// bytes in a tree of folder records, else a cached open.
     fn reopen(&self, ino: u64) -> Result<Handle, Errno> {
         let (loaded, number, entry) = self.entry_at(ino)?;
+        // A file of a tree of folder records: read from the read path (`core/lazy.rs`).
+        if let Some(lazy) = loaded.tree.lazily() {
+            // A read of a handle of the process before: not an open, not counted.
+            return self.lazy_open(lazy, ino, &entry, (self.now(), &mut Source::Cached));
+        }
         #[cfg(target_os = "linux")]
         if let Some(served) = self.served(&loaded, entry.index, ino)? {
             return Ok(Handle::Served(served));

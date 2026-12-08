@@ -8,8 +8,13 @@ use super::{
     Wire, attr_out, cstr, entry_out, listing, names, op, open_in, open_out, read_in, reads, request,
 };
 use crate::server::treefs::ino;
-use crate::server::treefs::testing::until;
+use crate::server::treefs::testing::{Rig, sample, until};
 use crate::server::treefs::testing_records::{self, C, asked_for};
+
+/// A [`Wire`] whose rig has a read path, which a tree of folder records is read through.
+fn reading(name: &str) -> Wire {
+    Wire::on(Rig::reading(name, sample()), name, false)
+}
 
 /// Asserts that the FUSE frontend serves a tree of folder records beside a tree of manifests (the
 /// one of [`Wire`], tree 1): a LOOKUP of `trees/<digest>`, then of `a`, `b` and `c`, each fetching
@@ -19,7 +24,7 @@ use crate::server::treefs::testing_records::{self, C, asked_for};
 /// that the kernel looks its path up again.
 #[test]
 fn a_tree_of_folder_records_is_served_lazily() {
-    let wire = Wire::new("nodefs-lazy");
+    let wire = reading("nodefs-lazy");
     let tree = testing_records::sample(&wire.rig);
     let digest = tree.root.to_string();
     let root = entry_out(&wire.ask(op::LOOKUP, ino::TREES, &cstr(digest.as_bytes())));
@@ -71,7 +76,7 @@ fn handled(wire: &Wire, opcode: u32, nodeid: u64, body: &[u8]) -> Handled {
 /// the node's cache, while a GETATTR of an inode of a tree of manifests is answered on the reader.
 #[test]
 fn stats_and_listings_of_a_lazy_tree_are_parked() {
-    let wire = Wire::new("nodefs-lazy-parked");
+    let wire = reading("nodefs-lazy-parked");
     let tree = testing_records::sample(&wire.rig);
     let digest = tree.root.to_string();
     let root = entry_out(&wire.ask(op::LOOKUP, ino::TREES, &cstr(digest.as_bytes()))).nodeid;

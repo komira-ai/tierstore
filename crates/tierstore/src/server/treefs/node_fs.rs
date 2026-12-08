@@ -432,6 +432,15 @@ impl Fs for NodeFs {
                 let ok = answer_open(&self.core, node, opened, replier);
                 self.core.open_ends(timing, ok);
             }
+            // A read of a file of a tree of folder records whose cells the evictor took since its
+            // open asks the read path for them again (`core/lazy.rs`).
+            Operation::Read(arg) if self.core.read_waits(arg.fh, arg.offset, arg.size) => {
+                return self.park(move |core| {
+                    let read = core.read(arg.fh, arg.offset, arg.size);
+                    send(replier, read.as_deref().map_err(|&error| errno(error)));
+                    core.request_ends(arrival, kind);
+                });
+            }
             Operation::Read(arg) => {
                 let replier = match self.read_served(node, &arg, replier) {
                     // A READ parked on the session is answered by a task, and not timed.
