@@ -1,0 +1,121 @@
+# The DuckDB example: short-lived DuckDB processes run a dashboard's queries over a Parquet
+# dataset through tierstore's S3 front.
+#
+# - setup installs DuckDB's httpfs extension from the file beside duckdb and stores the S3
+#   secret in the run's home directory, as a worker image would have them.
+# - load writes the dataset, eight day partitions, locally and through tierstore.
+# - local runs the queries over the local files: the results every other run must give.
+# - pass1 and pass2 are two fresh processes with DuckDB's own cache of remote files off: every
+#   footer and row group they read is a request to tierstore, which answers each from its disk
+#   cache, with no read of the cold tier.
+# - refresh rewrites the last day's partition, which tierstore refuses
+#   (komira-ai/tierstore#599); pass3 then still reads the old day.
+
+[client]
+program      = "duckdb"
+version_args = ["--version"]
+version      = "v2.0.1 (Cyanoptera) 8d78114e90"
+
+[[step]]
+name     = "setup"
+commands = [
+  { argv = ["duckdb", "-c", "INSTALL '${client_dir}/httpfs.duckdb_extension.gz'"] },
+  { argv = ["duckdb", "-c", "CREATE PERSISTENT SECRET tierstore (TYPE s3, KEY_ID '${access_key_id}', SECRET '${secret_access_key}', REGION 'us-east-1', ENDPOINT '${endpoint}', URL_STYLE 'path', USE_SSL false)"] },
+]
+
+[[step]]
+name     = "load"
+commands = [
+  { argv = ["duckdb", "-c", ".read ${example}/generate.sql"] },
+]
+
+[[step]]
+name     = "local"
+commands = [
+  { argv = ["duckdb", "-csv", "-c", "SET VARIABLE events = 'dataset/*/*.parquet'", "-c", ".read ${example}/queries.sql"], stdout = "local.csv" },
+]
+
+[[step]]
+name     = "pass1"
+commands = [
+  { argv = ["duckdb", "-csv", "-c", ".read ${example}/dashboard.sql", "-c", ".read ${example}/queries.sql"], stdout = "pass1.csv" },
+]
+
+[[step]]
+name     = "pass2"
+commands = [
+  { argv = ["duckdb", "-csv", "-c", ".read ${example}/dashboard.sql", "-c", ".read ${example}/queries.sql"], stdout = "pass2.csv" },
+]
+
+# `.bail off`: DuckDB goes on past the refused write and exits 0, so that the run reaches its
+# checks; the refusal is in logs/refresh.log.
+[[step]]
+name     = "refresh"
+commands = [
+  { argv = ["duckdb", "-c", ".bail off", "-c", ".read ${example}/refresh.sql"] },
+  { argv = ["duckdb", "-csv", "-c", "SET VARIABLE events = 'dataset/*/*.parquet'", "-c", ".read ${example}/queries.sql"], stdout = "local-refreshed.csv" },
+]
+
+[[step]]
+name     = "pass3"
+commands = [
+  { argv = ["duckdb", "-csv", "-c", ".read ${example}/dashboard.sql", "-c", ".read ${example}/queries.sql"], stdout = "pass3.csv" },
+]
+
+[[check]]
+name = "load.tierstore.puts"
+metric = { series = "tierstore_cache_upstream_puts_total", step = "load" }
+
+[[check]]
+name = "pass1.results"
+same = { a = "local.csv", b = "pass1.csv" }
+
+[[check]]
+name = "pass1.tierstore.hits"
+metric = { series = "tierstore_cache_hits_total", step = "pass1" }
+
+[[check]]
+name = "pass1.tierstore.upstream_gets"
+metric = { series = "tierstore_cache_upstream_reads_total{op=\"get\"}", step = "pass1" }
+
+[[check]]
+name = "pass2.results"
+same = { a = "local.csv", b = "pass2.csv" }
+
+[[check]]
+name = "pass2.tierstore.hits"
+metric = { series = "tierstore_cache_hits_total", step = "pass2" }
+
+[[check]]
+name = "pass2.tierstore.misses"
+metric = { series = "tierstore_cache_misses_total", step = "pass2" }
+
+[[check]]
+name = "pass2.tierstore.upstream_gets"
+metric = { series = "tierstore_cache_upstream_reads_total{op=\"get\"}", step = "pass2" }
+
+[[check]]
+name = "pass2.tierstore.upstream_heads"
+metric = { series = "tierstore_cache_upstream_reads_total{op=\"head\"}", step = "pass2" }
+
+[[check]]
+name = "pass2.tierstore.upstream_bytes"
+metric = { series = "tierstore_cache_upstream_bytes_read_total", step = "pass2" }
+
+[[check]]
+name = "pass2.tierstore.upstream_lists"
+metric = { series = "tierstore_cache_upstream_reads_total{op=\"list\"}", step = "pass2" }
+
+[[check]]
+name = "refresh.tierstore.rewrite_refused"
+metric = { series = "tierstore_cache_upstream_put_failures_total{reason=\"exists\"}", step = "refresh" }
+expected_failure = { issue = "komira-ai/tierstore#599", passing = "0" }
+
+[[check]]
+name = "pass3.results"
+same = { a = "local-refreshed.csv", b = "pass3.csv" }
+expected_failure = { issue = "komira-ai/tierstore#599", passing = "same, 1 files" }
+
+[[check]]
+name = "store.objects"
+objects = { prefix = "events/" }
