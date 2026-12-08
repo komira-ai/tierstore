@@ -83,7 +83,9 @@ async fn read_and_let_go(
     written_at(&data, seconds);
     looked();
     assert!(stack.pass().is_some());
-    assert_eq!(stack.store().let_go_unused().unwrap(), 1, "{key} let go");
+    // At most the entry read: one that a pass short of the free floor evicted is not there to let
+    // go (what the floor does to the fills beside the read path is asserted by the caller).
+    assert!(stack.store().let_go_unused().unwrap() <= 1, "{key} let go");
     looked();
     assert!(stack.pass().is_some());
     data
