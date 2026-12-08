@@ -401,7 +401,7 @@ impl Core {
     }
 
     /// What this process vouches for of the pages the kernel keeps of each file (`pages.rs`).
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(target_os = "linux")]
     pub(super) fn pages(&self) -> &Pages {
         &self.pages
     }
