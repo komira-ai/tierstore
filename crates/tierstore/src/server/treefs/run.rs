@@ -47,9 +47,9 @@ use crate::server::local_cache::SystemDisk;
 use crate::{MonotonicClock, SystemClock};
 
 /// Serves the put directory of `settings` from `core`, where `fs.put` is enabled, its puts made
-/// by the cache of `reach`: the stage opened and its journal replayed, the hand-over of the
-/// process before taken over (`handed`, none for a fresh mount or a start after a crash), and the
-/// sweep started. `generation` numbers the handles.
+/// by the cache of `reach`, which also makes room on the stage's volume: the stage opened and its
+/// journal replayed, the hand-over of the process before taken over (`handed`, none for a fresh
+/// mount or a start after a crash), and the sweep started. `generation` numbers the handles.
 ///
 /// # Errors
 /// [`StartError::Put`] for a stage that cannot be used, [`StartError::Io`] for the sweep's thread.
@@ -67,7 +67,7 @@ fn serve_put(
         &put.stage_dir,
         &settings.cache_path,
         Arc::new(SystemClock),
-        Arc::new(SystemDisk),
+        (Arc::new(SystemDisk), reach.cache.room()),
     )?;
     tracing::info!(?replayed, "tierstore fs: the put directory's stage is open");
     let clock = Arc::new(MonotonicClock::new());
