@@ -125,6 +125,9 @@ struct Log<F> {
     /// An I/O error of the journal left its state on disk unknown: no further commit, punch or
     /// fold, so nothing claims a durability the disk may not have. The entry is reopened.
     failed: bool,
+    /// The entry was removed from its store ([`EntryJournal::retire`]): its files are unlinked,
+    /// and their paths may name the files of the pack's next entry, so it writes nothing more.
+    retired: bool,
 }
 
 /// The journal and snapshot of one entry.
@@ -145,6 +148,14 @@ struct Log<F> {
 /// entry, whose open replays what reached the disk. A failed `fallocate` of a punch fails that
 /// call only: the `PUNCH` records are durable, so the cells are not restored, and their blocks
 /// leak until the cells are written again.
+///
+/// **Retired.** The store retires the journal of an entry it removes, before it unlinks the
+/// entry's files ([`EntryJournal::retire`]). The journal and the snapshot are written by path, and
+/// a reference to the removed entry may outlive the removal (a fill that still publishes into it,
+/// the committer's set of entries to commit): once the pack is opened again, those paths name the
+/// new entry's files, and a commit or a fold of the old entry would restore its cells `present`
+/// over the new entry's data file, which does not hold their bytes. So a retired journal commits,
+/// punches and folds nothing, and says it did nothing.
 #[derive(Debug)]
 pub struct EntryJournal<F> {
     log: Mutex<Log<F>>,
@@ -452,6 +463,7 @@ impl<F: EntryFiles> EntryJournal<F> {
             trusted: CellSet::new(cells),
             untrusted: CellSet::new(cells),
             failed: false,
+            retired: false,
         };
         let mut recovery = Recovery {
             cells: Vec::new(),
@@ -550,6 +562,9 @@ impl<F: EntryFiles> EntryJournal<F> {
     /// failed but does not fail this commit, whose records are durable.
     pub fn commit_batch(&self, cells: &dyn CellStates) -> Result<CommitReport, EntryError> {
         let mut log = lock(&self.log);
+        if log.retired {
+            return Ok(CommitReport::default());
+        }
         log.check_ok()?;
         let taken = std::mem::take(&mut *lock(&self.pending));
         log.apply_dropped(taken.dropped);
@@ -617,6 +632,9 @@ impl<F: EntryFiles> EntryJournal<F> {
         runs: &[CellRun],
     ) -> Result<PunchReport, EntryError> {
         let mut log = lock(&self.log);
+        if log.retired {
+            return Ok(PunchReport::default());
+        }
         log.check_ok()?;
         for cell in runs.iter().flat_map(|r| r.cells()) {
             match cells.load(cell) {
@@ -667,6 +685,9 @@ impl<F: EntryFiles> EntryJournal<F> {
     /// it: they stay pending for the next commit.
     pub fn fold(&self, last_use: u64) -> Result<(), EntryError> {
         let mut log = lock(&self.log);
+        if log.retired {
+            return Ok(());
+        }
         log.check_ok()?;
         let dropped = std::mem::take(&mut lock(&self.pending).dropped);
         log.apply_dropped(dropped);
@@ -702,5 +723,13 @@ impl<F: EntryFiles> EntryJournal<F> {
     #[must_use]
     pub fn failed(&self) -> bool {
         lock(&self.log).failed
+    }
+
+    /// Retires the journal of an entry its store removes, before the store unlinks its files (see
+    /// the type's docs): from now on [`EntryJournal::commit_batch`], [`EntryJournal::punch`] and
+    /// [`EntryJournal::fold`] write nothing and report nothing done. It waits for a commit, punch
+    /// or fold that is running, which ends on the entry's own files.
+    pub fn retire(&self) {
+        lock(&self.log).retired = true;
     }
 }

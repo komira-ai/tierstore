@@ -237,6 +237,13 @@ impl InProcEntry {
         self.journal.fold(Entry::last_use(self))
     }
 
+    /// Retires the entry's journal, before its store unlinks its files: a reference that outlives
+    /// the removal commits and folds nothing into the paths the pack's next entry takes
+    /// ([`EntryJournal::retire`]).
+    pub(crate) fn retire(&self) {
+        self.journal.retire();
+    }
+
     /// The region `holder` attached, if any.
     pub(crate) fn region_of(&self, holder: HolderId) -> Option<CounterRegion> {
         lock(&self.attached).get(&holder).map(|(r, _)| *r)

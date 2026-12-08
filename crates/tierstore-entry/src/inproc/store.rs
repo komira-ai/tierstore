@@ -559,6 +559,13 @@ impl EntryStore for InProcStore {
     /// A file already gone counts as unlinked; a failure leaves the entry listed, and a retry
     /// unlinks what is left. The lock of the old data file is released when the last reference to
     /// the entry drops; the next [`EntryStore::open`] of the pack makes new files.
+    ///
+    /// The entry's journal is retired first ([`InProcEntry::retire`]): a fill or a commit may
+    /// still hold the entry, and its journal and snapshot are written by path, which the pack's
+    /// next entry takes; a commit or fold of the removed entry would then mark its cells `present`
+    /// over the next entry's data file, a hole, read as zeros. A failure to unlink leaves the
+    /// entry listed and retired: what it publishes from then on is not made durable, and is
+    /// fetched again after a restart.
     fn remove(&self, pack: &PackId) -> Result<bool, EntryError> {
         let mut map = lock(&self.entries);
         let Some(entry) = map.open.get(pack) else {
@@ -567,6 +574,7 @@ impl EntryStore for InProcStore {
         if entry.holders() > 0 {
             return Ok(false);
         }
+        entry.retire();
         for file in FileKind::ALL {
             unlink(&entry.path(file)).map_err(|source| EntryError::Io {
                 pack: pack.clone(),
