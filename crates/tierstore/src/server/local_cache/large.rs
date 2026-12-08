@@ -72,6 +72,8 @@ mod committed_tests;
 #[cfg(test)]
 mod front_tests;
 #[cfg(test)]
+mod hand_over_tests;
+#[cfg(test)]
 mod pooled_tests;
 #[cfg(test)]
 mod routing_tests;
