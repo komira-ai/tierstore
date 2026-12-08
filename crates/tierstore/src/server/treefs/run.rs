@@ -3,9 +3,10 @@
 //!
 //! A start, in order: each mount of this file system that the kernel's table of mounts shows at
 //! the mount point, which no process serves at a fresh start (it holds the lock of the mount,
-//! `mount_lock.rs`), is aborted and detached, with no look at the mount point, and so is, with no
-//! abort, a FUSE mount of another type there (`fuse`, as a mount an earlier release made can show)
-//! whose connection is dead; the cache directory must be on a file system that is not stacked (the job's
+//! `mount_lock.rs`), is aborted and detached, with no look at the mount point; a FUSE mount of
+//! another type there (`fuse`, as a mount an earlier release made can show) is detached, with no
+//! abort, when its connection is dead (the kernel's directory of connections no longer shows it,
+//! or a `stat` of the mount point, bounded on a thread of its own, says `ENOTCONN`); the cache directory must be on a file system that is not stacked (the job's
 //! overlay above this mount must stay within the kernel's depth of stacking); the neutral start is
 //! done (`Setup`: a table of tree numbers afresh, the attachments made again, the thread started
 //! that tells the cache which trees are attached once the cache answers, the control socket

@@ -299,8 +299,8 @@ fn over_a_dead_fuse_mount() {
 }
 
 /// Asserts that a live mount of type `fuse` whose connection a process holds and does not read is
-/// left by the discard, with its connection up, though a `stat` of it never answers; and that once
-/// the connection is dead, the next discard detaches it. Catches a discard that waits for ever on
+/// left by the discard, with its connection up, though a `stat` of it never answers (the look gives
+/// up at once here); and that once the connection is dead, the real discard detaches it. Catches a discard that waits for ever on
 /// the `stat`, or detaches a mount another process serves.
 #[test]
 fn a_live_mount_of_type_fuse_is_left_and_detached_once_dead() {
@@ -311,7 +311,10 @@ fn live_then_dead_fuse_mount() {
     let rig = Rig::new("tfs-discard-real-live", sample());
     let settings = rig.settings();
     let kept = mount_fuse(&rig.mountpoint);
-    discard_unserved(&settings, &Kernel::real());
+    // The look waits for none of the `stat`, which never answers while nothing reads.
+    let detach = |_: &Path| -> std::io::Result<()> { panic!("a live mount is detached") };
+    let look = |path: &Path| look_within(path, std::time::Duration::ZERO, stat);
+    discard_with(&rig.mountpoint, &Kernel::real(), (&detach, &look));
     assert_eq!(shown_type(&rig.mountpoint).as_deref(), Some("fuse"));
     assert!(crate::server::treefs::health::connected(&kept).unwrap());
     drop(kept);
