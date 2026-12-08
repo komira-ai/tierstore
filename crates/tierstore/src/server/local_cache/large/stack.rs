@@ -140,6 +140,14 @@ pub(crate) const KEEP_OPEN: usize = 1024;
 /// is let go over passes.
 pub(crate) const LET_GO_PER_PASS: usize = 64;
 
+/// The most entries open at once, those a let-go is still closing included: an open never
+/// passes it (`InProcStore::with_open_most`); at it, an open lets go of the least recently used
+/// entry nothing uses, and is refused when every entry is in use. [`KEEP_OPEN`] is what the
+/// evictor's pass keeps; this is the ceiling between passes. Each entry holds one descriptor, so
+/// with the S3 client's connections (`objstore-s3`'s `CONNECTIONS_PER_ENDPOINT`) a Mac stays well
+/// under the 10,240 descriptors past which macOS starts no program.
+pub(crate) const OPEN_MOST: usize = KEEP_OPEN + 512;
+
 /// How often the evictor's loop runs a pass.
 pub(crate) const EVICT_EVERY: Duration = Duration::from_secs(1);
 
@@ -227,7 +235,18 @@ pub(in crate::server) fn for_cache_node(
     let tier = &settings.upstream;
     let bucket = tier.spec.strip_prefix("s3:").unwrap_or_default();
     let limits = (settings.s3_request_timeout, &settings.s3_client);
-    let backend = s3_backend("--cold", &tier.spec, bucket, &upstream_flags(tier), limits)?;
+    // The connections of the cache's own client of the cold store, when it is one: the two
+    // clients of the same endpoints take their connections from one pool of each endpoint.
+    let shared = cache.upstream_connections();
+    let flags = upstream_flags(tier);
+    let backend = s3_backend(
+        "--cold",
+        &tier.spec,
+        bucket,
+        &flags,
+        limits,
+        shared.as_ref(),
+    )?;
     let s3 = Arc::new(S3Upstream::new(Arc::new(backend)));
     let tags: TagOf = {
         let s3 = s3.clone();
@@ -412,7 +431,8 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         overlap_budget(parts.budget, &parts.legacy)
     };
     let store = InProcStore::new(&parts.root, parts.boot);
-    let store = Arc::new(store.map_err(|error| format!("the new cache: {error}"))?);
+    let store = store.map_err(|error| format!("the new cache: {error}"))?;
+    let store = Arc::new(store.with_open_most(OPEN_MOST));
     let committer = Arc::new(Committer::new(CommitPolicy::default()));
     let commits = Arc::new(Wake::default());
     let entries: Arc<dyn EntryStore> = Arc::new(Committed::new(
@@ -480,6 +500,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         copy: fetch.copy_generation,
         engine: engine.clone(),
         budget: client,
+        store: store.clone(),
         seen: Mutex::new(Stats::default()),
     };
     let large = LargeObjects::new(LargeParts {
@@ -849,6 +870,8 @@ pub(crate) struct Exported {
     copy: Arc<CopyGeneration>,
     engine: Arc<FetchEngine>,
     budget: ClientBudget,
+    /// The entry store, for its open entries against their bound.
+    store: Arc<InProcStore>,
     /// The engine's counts at the last time they were copied.
     seen: Mutex<Stats>,
 }
@@ -880,6 +903,7 @@ impl Exported {
             }
         }
         out.push_str(&super::wants_text::render(&self.engine.stats()));
+        out.push_str(&super::entries_open::render(self.store.open_counts()));
         out
     }
 

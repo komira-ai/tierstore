@@ -5,7 +5,7 @@ use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use futures::stream::BoxStream;
 #[cfg(feature = "s3")]
-use objstore_s3::s3::{OpTimes, RequestOp};
+use objstore_s3::s3::{Connections, OpTimes, RequestOp};
 
 use crate::{BodyDigests, Error, PutClaim, PutKind, Sha256Put, ShortObjects};
 use crate::{StoreCopy, Stub, TreeDigest};
@@ -188,6 +188,15 @@ pub trait Backend: Send + Sync {
     #[cfg(feature = "s3")]
     fn request_times(&self, _op: RequestOp) -> OpTimes {
         OpTimes::default()
+    }
+
+    /// The pools of the connections of the backend's S3 client to each of its endpoints
+    /// ([`S3Store::connections`](objstore_s3::s3::S3Store::connections)): what they are doing now,
+    /// for `/metricz`, and for another client of the same endpoints to share. None, the default,
+    /// for a backend that is not over an S3 client. With the feature `s3` alone.
+    #[cfg(feature = "s3")]
+    fn connections(&self) -> Option<Connections> {
+        None
     }
 
     /// Writes an object, only if the key does not exist (`If-None-Match: *`).

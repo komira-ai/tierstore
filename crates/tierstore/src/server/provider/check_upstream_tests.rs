@@ -396,6 +396,7 @@ async fn every_other_call_reaches_the_upstream_as_itself() {
     assert!(up.refuses_held_key_after_body());
     assert_eq!(up.single_put_max(), Some(7));
     assert_eq!(up.short_objects(), inner.short_objects());
+    assert!(up.connections().is_none());
     let meta = |tag: &str| Meta {
         size: 1,
         tag: tag.to_owned(),

@@ -72,6 +72,7 @@ mod parts;
 mod read_limit_tests;
 mod signed;
 mod sigv4;
+mod slots;
 mod streamed;
 mod tagged;
 mod timed;
@@ -94,6 +95,9 @@ pub use multipart::{
     MAX_PART_BYTES, MAX_PARTS, MIN_PART_BYTES, PART_BYTES, SINGLE_PUT_MAX, part_size, part_size_of,
 };
 pub use parts::{OpenUpload, PartsPage, StoredPart, UploadsPage};
+pub use slots::{
+    CONNECTIONS_PER_ENDPOINT, ConnectionCounts, Connections, NoConnection, REQUESTS_WAITING,
+};
 pub use streamed::{ObjectBody, ObjectRead, PutChecksums};
 pub use tagged::{ObjectHead, PutAnswer, StampedObject, StampedPage};
 pub use timed::{OpTimes, REQUEST_BOUNDS, RequestOp};
@@ -141,11 +145,13 @@ pub const WAIT_RETRY: Duration = Duration::from_millis(250);
 /// went out (`is_connect`) every timeout stays refused: the client's connect limit also
 /// ends as such an `io::Error`, and a store that does not answer a connect in time is
 /// slow or down, not a dead connection. So are [`Stalled`] and the per-request limit
-/// this module sets on the client, which put no such `io::Error` in the chain.
+/// this module sets on the client, which put no such `io::Error` in the chain. A request
+/// that got no connection ([`NoConnection`]: the store's queue was full, or its wait ran out)
+/// is not sent again either: a resend would wait in the same queue.
 fn is_retryable(e: &ObjectStoreError) -> bool {
     match e {
         ObjectStoreError::Transport(cause) => {
-            if cause.is::<Stalled>() {
+            if cause.is::<Stalled>() || cause.is::<NoConnection>() {
                 return false;
             }
             match cause.downcast_ref::<reqwest::Error>() {
@@ -258,6 +264,9 @@ pub enum S3ConfigError {
     /// The HTTP client could not be built.
     #[error("building the HTTP client")]
     Client(#[source] reqwest::Error),
+    /// [`S3Store::new_sharing`] was given endpoints that are not those of the connections shared.
+    #[error("the endpoints are not those of the connections shared")]
+    SharedConnections,
 }
 
 /// One S3 bucket.
@@ -294,6 +303,9 @@ struct Conn {
     answers: answer::Answers,
     /// The work after failed writes, in tasks of its own (`cleanup.rs`).
     cleaner: cleanup::Cleaner,
+    /// The places of the connections to each endpoint, and the queue of the requests waiting for
+    /// one (`slots.rs`); shared with the stores of [`S3Store::new_sharing`].
+    connections: slots::Connections,
 }
 
 impl fmt::Debug for S3Store {
@@ -341,7 +353,52 @@ impl S3Store {
         tuning: S3Tuning,
         also: &[String],
     ) -> Result<Self, S3ConfigError> {
-        Self::build(config, tuning, also, |builder| builder, system_roots)
+        Self::build(config, tuning, also, None, |builder| builder, system_roots)
+    }
+
+    /// As [`S3Store::new_rotating`], with the connections of `shared` (another store's,
+    /// [`S3Store::connections`]) in place of pools of its own: the requests of both stores to an
+    /// endpoint take their places from one pool and wait in one queue, so the stores together keep
+    /// to [`S3Tuning::connections_per_endpoint`] in use (each keeps its own idle ones). The sizes
+    /// of `shared` hold, not those of `tuning`. The endpoints must be those of `shared`, in the
+    /// same order.
+    ///
+    /// # Errors
+    /// As [`S3Store::new_rotating`], and [`S3ConfigError::SharedConnections`] for endpoints that
+    /// are not those of `shared`.
+    pub fn new_sharing(
+        config: S3Config,
+        tuning: S3Tuning,
+        also: &[String],
+        shared: &Connections,
+    ) -> Result<Self, S3ConfigError> {
+        let given = std::iter::once(&config.endpoint).chain(also);
+        if !given.map(String::as_str).eq(shared.endpoints()) {
+            return Err(S3ConfigError::SharedConnections);
+        }
+        Self::build(
+            config,
+            tuning,
+            also,
+            Some(shared.clone()),
+            |builder| builder,
+            system_roots,
+        )
+    }
+
+    /// The connections of the store, for another store of the same endpoints to share
+    /// ([`S3Store::new_sharing`]).
+    #[must_use]
+    pub fn connections(&self) -> Connections {
+        self.conn.connections.clone()
+    }
+
+    /// What the connections of the store (and of those sharing them) are doing now: the requests
+    /// that hold a connection of each endpoint, those waiting for one, and those refused because
+    /// the queue was full (`slots.rs`).
+    #[must_use]
+    pub fn connection_counts(&self) -> ConnectionCounts {
+        self.conn.connections.counts()
     }
 
     /// As [`S3Store::new_rotating`], with `client` given the client builder to change before it
@@ -351,6 +408,7 @@ impl S3Store {
         config: S3Config,
         tuning: S3Tuning,
         also: &[String],
+        shared: Option<Connections>,
         client: impl FnOnce(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
         roots: impl FnOnce() -> Vec<rustls::pki_types::CertificateDer<'static>>,
     ) -> Result<Self, S3ConfigError> {
@@ -375,8 +433,17 @@ impl S3Store {
             Vec::new()
         };
         let tls = tls_config(config.ca_pem.as_deref(), system)?;
+        let connections = shared.unwrap_or_else(|| {
+            let endpoints = targets.iter().map(|t| t.endpoint.clone()).collect();
+            Connections::new(
+                endpoints,
+                tuning.connections_per_endpoint,
+                tuning.requests_waiting,
+            )
+        });
         let (connect, idle) = (config.connect_timeout, tuning.pool_idle_timeout);
-        let builder = client_builder(connect, idle, tls.clone());
+        let builder = client_builder(connect, idle, tls.clone())
+            .pool_max_idle_per_host(connections.per_endpoint());
         let client = client(builder).build().map_err(S3ConfigError::Client)?;
         // The credential endpoints have a client of their own, which no proxy of the
         // environment is used for: the container and instance metadata endpoints are on the
@@ -415,6 +482,7 @@ impl S3Store {
             cut: cut_put::CutCounts::default(),
             answers: answer::Answers::new(),
             cleaner: cleanup::Cleaner::new(weak.clone()),
+            connections,
         };
         Ok(Self {
             conn: Arc::new_cyclic(conn),

@@ -184,6 +184,9 @@ pub(super) fn s3_client(server: &ServerTable) -> Result<S3Client, ConfigError> {
             part_bytes,
             // Not a setting: the wait before the look after a PUT that got no answer.
             cut_put_look_after: old.tuning.cut_put_look_after,
+            // Not settings: the connections of an endpoint, and the requests waiting for one.
+            connections_per_endpoint: old.tuning.connections_per_endpoint,
+            requests_waiting: old.tuning.requests_waiting,
         },
         ..old
     })

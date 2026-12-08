@@ -88,6 +88,7 @@ fn an_s3_tier_takes_its_chunks_waiting_from_the_settings() {
         "tier-test",
         &flags,
         (timeout, &deep),
+        None,
     );
     assert_eq!(built.unwrap().chunks_waiting(), 3);
     let plain = S3Client::default();
@@ -97,6 +98,7 @@ fn an_s3_tier_takes_its_chunks_waiting_from_the_settings() {
         "tier-test",
         &flags,
         (timeout, &plain),
+        None,
     );
     assert_eq!(built.unwrap().chunks_waiting(), plain.chunks_waiting);
 }
@@ -134,6 +136,7 @@ async fn an_s3_tier_sends_its_requests_to_its_endpoints_in_turn() {
         "tierstore-fake",
         &flags,
         (timeout, &client),
+        None,
     )
     .unwrap();
     for at in 0..6 {
@@ -146,6 +149,71 @@ async fn an_s3_tier_sends_its_requests_to_its_endpoints_in_turn() {
     assert_eq!(
         services[1].requests(),
         ["PUT /tierstore-fake/k1?", "PUT /tierstore-fake/k4?"]
+    );
+}
+
+/// Asserts that a backend opened with the connections of another of the same endpoints shares
+/// their pools (a read it holds shows in the other's counts), and that one whose endpoints are
+/// not those of the connections is refused, with the message exactly.
+#[tokio::test]
+async fn an_s3_tier_shares_the_connections_of_another_of_its_endpoints_only() {
+    let dir = TestDir::under(std::env::temp_dir(), "tierstore-tier-shared");
+    let credentials = dir.path().join("credentials");
+    std::fs::write(&credentials, "test-key\ntest-secret\n").unwrap();
+    std::fs::set_permissions(&credentials, Permissions::from_mode(0o600)).unwrap();
+    let services = [FakeS3::start().await, FakeS3::start().await];
+    let more = [services[1].endpoint().to_owned()];
+    let mut flags = S3Flags {
+        endpoint: Some(services[0].endpoint()),
+        more_endpoints: &more,
+        region: None,
+        credentials: Some(credentials.as_path()),
+        source: None,
+        conditional_delete: None,
+    };
+    let client = S3Client::default();
+    let limits = (Duration::from_secs(30), &client);
+    let first = s3_backend(
+        "--cold",
+        "s3:tierstore-fake",
+        "tierstore-fake",
+        &flags,
+        limits,
+        None,
+    )
+    .unwrap();
+    let pools = first.connections().unwrap();
+    let second = s3_backend(
+        "--cold",
+        "s3:tierstore-fake",
+        "tierstore-fake",
+        &flags,
+        limits,
+        Some(&pools),
+    )
+    .unwrap();
+    // The puts go to the two endpoints in turn, so both hold the key the read asks for.
+    for _ in 0..2 {
+        second.put("k", Bytes::from_static(b"x")).await.unwrap();
+    }
+    let held = second.get_stream("k", None).await.unwrap();
+    let shown = format!("{pools:?}");
+    // The read went to one of the two endpoints, in turn: that one has one connection in use.
+    assert_eq!(shown.matches("\", 1)").count(), 1, "{shown}");
+    drop(held);
+
+    flags.more_endpoints = &[];
+    let refused = s3_backend(
+        "--cold",
+        "s3:tierstore-fake",
+        "tierstore-fake",
+        &flags,
+        limits,
+        Some(&pools),
+    );
+    assert_eq!(
+        refused.err().unwrap(),
+        "--cold \"s3:tierstore-fake\": the endpoints are not those of the connections shared"
     );
 }
 
@@ -167,10 +235,10 @@ fn an_s3_tier_takes_its_credentials_from_a_source_or_a_file_not_both() {
         conditional_delete: None,
     };
     let limits = (Duration::from_secs(30), &S3Client::default());
-    assert!(s3_backend("--cold", "s3:tier-test", "tier-test", &flags, limits).is_ok());
+    assert!(s3_backend("--cold", "s3:tier-test", "tier-test", &flags, limits, None).is_ok());
     let file = std::path::Path::new("/nonexistent/credentials");
     flags.credentials = Some(file);
-    let refused = s3_backend("--cold", "s3:tier-test", "tier-test", &flags, limits);
+    let refused = s3_backend("--cold", "s3:tier-test", "tier-test", &flags, limits, None);
     assert_eq!(
         refused.err().unwrap(),
         "--cold \"s3:tier-test\": --cold-credentials-file is not for --cold-credential-source \
