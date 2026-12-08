@@ -3,6 +3,7 @@
 //!
 //! - `build_cache`: the compiler-cache example as it is, and over a cache that keeps nothing.
 //! - `duckdb_dashboards`: the DuckDB example as it is, and over a cache that keeps nothing.
+//! - `lancedb_vector`: the LanceDB example as it is, and over a cache that keeps nothing.
 //! - `runner`: the runner over small examples of the tests' own, whose client is the `tierstore`
 //!   binary itself (`--version` answers 0, an unknown flag 2): every kind of check, a report that
 //!   differs, an expected failure that passes, and each way a run ends with an error.
@@ -21,6 +22,7 @@
 
 mod build_cache;
 mod duckdb_dashboards;
+mod lancedb_vector;
 mod pages;
 mod parts;
 mod runner;

@@ -1,0 +1,26 @@
+create.version 2
+create.rows 4096
+create.tierstore.puts 7
+commit.first 3
+commit.stale_put 412
+commit.record_kept true
+commit.second 4
+commit.version 4
+commit.rows 4112
+commit.tierstore.refused 1
+query1.answers same, 1 files
+query1.tierstore.hits 513
+query1.tierstore.misses 0
+query1.tierstore.upstream_gets 0
+query1.tierstore.upstream_heads 0
+query1.tierstore.upstream_bytes 0
+query1.tierstore.upstream_lists 2
+query2.answers same, 1 files
+query2.tierstore.hits 513
+query2.tierstore.misses 0
+query2.tierstore.upstream_gets 0
+query2.tierstore.upstream_heads 0
+query2.tierstore.upstream_bytes 0
+query2.tierstore.upstream_lists 2
+store.objects 13
+tierstore.stop exit status: 0

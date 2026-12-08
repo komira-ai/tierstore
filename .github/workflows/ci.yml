@@ -144,6 +144,10 @@ jobs:
       EXAMPLE_DUCKDB_HTTPFS_SHA256: c88a9686336b93d2cde3ef574ad7101f1c7be5396a2af8a6eb53c9cad1db2dc2
       EXAMPLE_DUCKDB_SHA256: b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca
       EXAMPLE_DUCKDB_VERSION: 2.0.1
+      EXAMPLE_NODE_SHA256: cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8
+      EXAMPLE_NODE_VERSION: 22.23.5
+      EXAMPLE_NPM_SHA256: c80bd097147cce32e31010b791bab8c71a26a5e10668210ec9d2e7f4c7cea2a1
+      EXAMPLE_NPM_VERSION: 10.9.9
       EXAMPLE_SCCACHE_VERSION: 0.19.0
       EXAMPLE_SCCACHE_SHA256: aa73c7270c997894038c0d8f0d297865f57569e1687883322bc431713d4bb9dd
     steps:
@@ -178,6 +182,22 @@ jobs:
       # example's two tests say so on stderr and end.
       - name: Install sccache for the compiler-cache example (pinned version and checksum)
         run: cargo "+$COVERAGE_TOOLCHAIN" xtask fetch --url "https://github.com/mozilla/sccache/releases/download/v$EXAMPLE_SCCACHE_VERSION/sccache-v$EXAMPLE_SCCACHE_VERSION-x86_64-unknown-linux-musl.tar.gz" --sha256 "$EXAMPLE_SCCACHE_SHA256" --out "$HOME/.cargo/bin/sccache" --extract tar.gz --member "sccache-v$EXAMPLE_SCCACHE_VERSION-x86_64-unknown-linux-musl/sccache"
+      # The LanceDB example (examples/lancedb-vector), which crates/tierstore/tests/examples runs,
+      # drives LanceDB from Node against tierstore. The node binary of the Node release and npm's
+      # own package are each checked against their SHA-256; npm installs LanceDB and every package
+      # it needs from the example's package-lock.json, each checked against the integrity hash in
+      # it, beside that node, which the example calls `lancedb-node` and the last step puts on
+      # PATH. Without it on PATH the example's two tests say so on stderr and end.
+      - name: Install Node for the LanceDB example as lancedb-node (pinned version and checksum)
+        run: cargo "+$COVERAGE_TOOLCHAIN" xtask fetch --url "https://nodejs.org/dist/v$EXAMPLE_NODE_VERSION/node-v$EXAMPLE_NODE_VERSION-linux-x64.tar.xz" --sha256 "$EXAMPLE_NODE_SHA256" --out "$RUNNER_TEMP/lancedb/bin/lancedb-node" --extract tar.xz --member "node-v$EXAMPLE_NODE_VERSION-linux-x64/bin/node"
+      - name: Install npm for it (pinned version and checksum)
+        run: cargo "+$COVERAGE_TOOLCHAIN" xtask fetch --url "https://registry.npmjs.org/npm/-/npm-$EXAMPLE_NPM_VERSION.tgz" --sha256 "$EXAMPLE_NPM_SHA256" --out "$RUNNER_TEMP/npm" --extract tar.gz --tree
+      - name: Copy the LanceDB example's package files beside lancedb-node
+        run: cp examples/lancedb-vector/package.json examples/lancedb-vector/package-lock.json "$RUNNER_TEMP/lancedb/"
+      - name: Install LanceDB there (pinned versions and integrity hashes)
+        run: '"$RUNNER_TEMP/lancedb/bin/lancedb-node" "$RUNNER_TEMP/npm/bin/npm-cli.js" ci --prefix "$RUNNER_TEMP/lancedb" --omit=optional --ignore-scripts --no-audit --no-fund'
+      - name: Put lancedb-node on PATH
+        run: echo "$RUNNER_TEMP/lancedb/bin" >> "$GITHUB_PATH"
       # This job's own cache key: no other job's cache is restored here (the lint job's holds a
       # build without coverage instrumentation).
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
