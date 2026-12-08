@@ -191,25 +191,27 @@ async fn a_read_past_the_queue_is_refused_at_once_unsent_and_counted() {
 }
 
 /// Asserts that an answer whose body is held unread holds its connection: with one place, a read
-/// sent meanwhile waits the store's `request_timeout` and fails unsent with the exact text of a
-/// wait that ran out, counted; once the held answer is dropped, the next read takes the place.
-/// The held body never moves, so nothing races the limit.
+/// sent meanwhile (by a store sharing the place, whose `request_timeout` is short) waits that
+/// limit and fails unsent with the exact text of a wait that ran out, counted; once the held
+/// answer is dropped, the next read takes the place. The held body never moves, so nothing races
+/// the limit, and the store that puts and holds has the default limit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_answer_holds_its_connection_until_it_is_dropped() {
     let fake = FakeS3::start().await;
-    let mut config = fake.config(caps());
-    config.request_timeout = Duration::from_millis(300);
     let tuning = S3Tuning {
         connections_per_endpoint: 1,
         ..S3Tuning::default()
     };
-    let store = S3Store::new_tuned(config, tuning).unwrap();
+    let holder = S3Store::new_tuned(fake.config(caps()), tuning).unwrap();
+    let mut short = fake.config(caps());
+    short.request_timeout = Duration::from_millis(300);
+    let store = S3Store::new_sharing(short, tuning, &[], &holder.connections()).unwrap();
     let object = key(0);
-    store
+    holder
         .put_new(&object, Bytes::from_static(b"bytes"), None)
         .await
         .unwrap();
-    let held = store.get_stream(&object, None).await.unwrap();
+    let held = holder.get_stream(&object, None).await.unwrap();
     assert_eq!(store.connection_counts().in_use[0].1, 1);
 
     let error = store.get_range(&object, range()).await.unwrap_err();
@@ -227,6 +229,58 @@ async fn a_held_answer_holds_its_connection_until_it_is_dropped() {
 
     drop(held);
     assert_eq!(store.connection_counts().in_use[0].1, 0);
-    let read = store.get_range(&object, range()).await.unwrap();
+    let read = holder.get_range(&object, range()).await.unwrap();
     assert_eq!(&read[..], b"byte");
+}
+
+/// Asserts that two stores sharing their connections take them from one pool: with one place, an
+/// answer one store holds makes a read of the other wait and fail unsent, and the counts of both
+/// are the same; and that a store whose endpoints are not those of the connections is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stores_that_share_their_connections_take_them_from_one_pool() {
+    let fake = FakeS3::start().await;
+    let other = fake.start_front().await;
+    let config = fake.config(caps());
+    let mut short = config.clone();
+    short.request_timeout = Duration::from_millis(300);
+    let tuning = S3Tuning {
+        connections_per_endpoint: 1,
+        ..S3Tuning::default()
+    };
+    // The store that puts and holds has the default limit; the one refused waits a short one.
+    let first = S3Store::new_tuned(config.clone(), tuning).unwrap();
+    let second = S3Store::new_sharing(short, tuning, &[], &first.connections()).unwrap();
+    let object = key(0);
+    first
+        .put_new(&object, Bytes::from_static(b"bytes"), None)
+        .await
+        .unwrap();
+    let held = first.get_stream(&object, None).await.unwrap();
+    assert_eq!(second.connection_counts().in_use[0].1, 1);
+
+    let error = second.get_range(&object, range()).await.unwrap_err();
+    assert_eq!(
+        no_connection(&error),
+        Some(NoConnection::WaitedOut {
+            waited: Duration::from_millis(300)
+        })
+    );
+    assert_eq!(first.connection_counts(), second.connection_counts());
+    drop(held);
+    assert_eq!(
+        &first.get_range(&object, range()).await.unwrap()[..],
+        b"byte"
+    );
+
+    let refused = S3Store::new_sharing(
+        config,
+        tuning,
+        &[other.endpoint().to_owned()],
+        &first.connections(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "the endpoints are not those of the connections shared"
+    );
 }

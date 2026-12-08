@@ -4,6 +4,8 @@ use std::fmt::Write as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use objstore_s3::s3::Connections;
+
 use crate::{Error, ShortObjects};
 
 use super::stall::BusyLog;
@@ -506,6 +508,13 @@ impl Counters {
 }
 
 impl LocalCache {
+    /// The pools of the connections of the cache's client of its upstream, when the upstream is
+    /// an S3 store: for the other client of the same store (the read path's, `large::stack`) to
+    /// share.
+    pub(crate) fn upstream_connections(&self) -> Option<Connections> {
+        self.inner.upstream.connections()
+    }
+
     /// The text of `/metricz`: the counters, the bytes in the cache (the entries by extents counted
     /// by the bytes they have filled) and the free space of the file system now, then the counters
     /// of the entries by extents, then `tierstore_request_to_start_seconds` and the families of
@@ -535,6 +544,12 @@ impl LocalCache {
         let short = inner.upstream.short_objects();
         text.push_str(&short_objects(short));
         text.push_str(&super::upstream_answers::render(&short));
+        let connections = inner
+            .upstream
+            .connections()
+            .as_ref()
+            .map(Connections::counts);
+        text.push_str(&super::upstream_connections::render(connections));
         text.push_str(&inner.extents.counters.render(
             entries,
             filled,

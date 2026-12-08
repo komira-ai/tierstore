@@ -182,6 +182,7 @@ mod tee;
 pub(super) mod tree_lists;
 pub mod trees;
 mod upstream_answers;
+mod upstream_connections;
 mod write;
 
 #[cfg(test)]

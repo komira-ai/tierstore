@@ -168,6 +168,10 @@ impl Backend for CheckUpstream {
         self.inner.short_objects()
     }
 
+    fn connections(&self) -> Option<objstore_s3::s3::Connections> {
+        self.inner.connections()
+    }
+
     async fn put_stream_tagged(
         &self,
         key: &str,

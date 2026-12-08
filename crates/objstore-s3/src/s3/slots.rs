@@ -46,8 +46,9 @@ use crate::ObjectStoreError;
 pub const CONNECTIONS_PER_ENDPOINT: usize = 64;
 
 /// How many requests of a store wait for a connection at most, all endpoints together; one more
-/// is refused at once, as is one that waited the store's `request_timeout`. A waiting request holds a task and its request's headers, some KiB, so the
-/// queue holds some MiB at most. This is the default of [`S3Tuning::requests_waiting`].
+/// is refused at once, as is one that waited the store's `request_timeout`. A waiting request
+/// holds a task and its request's headers, some KiB, so the queue holds some MiB at most. This is
+/// the default of [`S3Tuning::requests_waiting`].
 ///
 /// [`S3Tuning::requests_waiting`]: super::S3Tuning::requests_waiting
 pub const REQUESTS_WAITING: usize = 4096;
@@ -237,14 +238,15 @@ impl Connections {
                 refused,
                 waiting = shared.most_waiting,
                 per_endpoint = shared.per_endpoint,
-                "a request got no connection to the store and is not sent: {why}"
+                "a request got no connection to the store: {why}"
             );
         }
         ObjectStoreError::Transport(Arc::new(why))
     }
 
-    /// What the connections are doing now.
-    pub(super) fn counts(&self) -> ConnectionCounts {
+    /// What the connections are doing now: those of every store that shares them.
+    #[must_use]
+    pub fn counts(&self) -> ConnectionCounts {
         let shared = &*self.shared;
         ConnectionCounts {
             per_endpoint: shared.per_endpoint,

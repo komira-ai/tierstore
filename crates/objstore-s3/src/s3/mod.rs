@@ -442,7 +442,8 @@ impl S3Store {
             )
         });
         let (connect, idle) = (config.connect_timeout, tuning.pool_idle_timeout);
-        let builder = client_builder(connect, idle, tls.clone());
+        let builder = client_builder(connect, idle, tls.clone())
+            .pool_max_idle_per_host(connections.per_endpoint());
         let client = client(builder).build().map_err(S3ConfigError::Client)?;
         // The credential endpoints have a client of their own, which no proxy of the
         // environment is used for: the container and instance metadata endpoints are on the
