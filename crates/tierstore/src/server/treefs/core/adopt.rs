@@ -67,14 +67,15 @@ impl Core {
     }
 
     /// Makes the open `fh` of the file `ino` again if an earlier process gave it out and no read
-    /// made it again yet (`Core::read_reopens`), as [`Core::read_open`] does; nothing for any
-    /// other handle.
+    /// made it again yet (`Core::read_reopens`), as [`Core::read_open`] does, and has the kernel
+    /// drop what it kept of the file unless this process vouches for it (`pages.rs`); nothing for
+    /// any other handle.
     ///
     /// # Errors
     /// Those of an open for the handle that is made again, but that it is never `ENOENT` or
     /// `ESTALE`: a handle whose tree is gone (its placement ended while the process was replaced),
     /// or of a file of a tree read lazily that this process was not told of, is `EIO`, said on
-    /// stderr, as a read of an open file that fails.
+    /// stderr, as a read of an open file that fails. An `EIO` has the kernel drop the file.
     pub(in crate::server::treefs) fn adopt_open(
         &self,
         ino: u64,
@@ -95,9 +96,18 @@ impl Core {
                            lazily, and no lookup of its path has reached this process since";
                 self.unreadable(ino, offset, why)
             }
+            Errno::Io => {
+                // A fill that failed or was refused: what the kernel kept of the file is not
+                // vouched for (`pages.rs`); the fill's failure is said where it is recorded.
+                let _ = self.pages.doubt(ino);
+                Errno::Io
+            }
             error => error,
         })?;
         self.handles.insert_if_absent(fh, handle);
+        // The pages the kernel kept of the file were read from the process before, which this one
+        // does not vouch for (`pages.rs`).
+        self.pages.distrust(ino);
         Ok(())
     }
 

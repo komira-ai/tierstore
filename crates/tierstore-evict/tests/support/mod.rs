@@ -115,6 +115,8 @@ pub struct TestStore {
     pub gone_at_get: Mutex<BTreeSet<PackId>>,
     /// Every removal asked for, in order.
     pub removals: Mutex<Vec<PackId>>,
+    /// The bytes of the closed entries the store says it has ([`EntryStore::closed_bytes`]).
+    pub closed: Mutex<u64>,
 }
 
 impl TestStore {
@@ -188,6 +190,10 @@ impl EntryStore for TestStore {
                 counts: e.counts(),
             })
             .collect()
+    }
+
+    fn closed_bytes(&self) -> u64 {
+        *self.closed.lock().unwrap()
     }
 
     fn register_holder(

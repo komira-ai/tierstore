@@ -50,6 +50,7 @@ use super::handle;
 use super::in_process::InProcess;
 use super::ino;
 use super::locked;
+use super::pages::Pages;
 #[cfg(target_os = "linux")]
 use super::put::space::PutSpace;
 use super::table::{TableError, TreeTable};
@@ -311,6 +312,8 @@ pub(in crate::server) struct Core {
     requests: requests::RequestTimes,
     /// The lines said about the requests that failed, and the counts not said (`core/said.rs`).
     lines: said::Lines,
+    /// What this process vouches for of the pages the kernel keeps of each file (`pages.rs`).
+    pages: Pages,
     /// What the trees in memory held at the last line that said it (`Core::say_memory`).
     memory_said: Mutex<Option<memory::Footprint>>,
     /// The tree lists mapped, under `fs.tree_list_ram_bytes` (`core/lists.rs`).
@@ -391,6 +394,7 @@ impl Core {
             opens: Arc::default(),
             requests: requests::RequestTimes::default(),
             lines: said::Lines::default(),
+            pages: Pages::default(),
             memory_said: Mutex::new(None),
             #[cfg(test)]
             served: Mutex::new(Vec::new()),
@@ -399,6 +403,12 @@ impl Core {
             #[cfg(test)]
             hooks: Hooks::default(),
         }
+    }
+
+    /// What this process vouches for of the pages the kernel keeps of each file (`pages.rs`).
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn pages(&self) -> &Pages {
+        &self.pages
     }
 
     /// The state, locked.

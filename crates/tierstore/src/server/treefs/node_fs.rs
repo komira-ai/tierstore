@@ -17,15 +17,22 @@
 //!   validity. A name that is not there is an entry of inode 0 valid for the core's time, which
 //!   the kernel keeps as a negative entry; a name that is not UTF-8 is not there (`ENOENT`).
 //!   READDIRPLUS counts a lookup of every entry it sends but `.` and `..`, as the kernel takes one.
-//! - OPEN: every open is a cached open (`FOPEN_KEEP_CACHE`): every read the page cache misses is
-//!   answered here, from the cache file of the blob or the span of the pack. On a connection an
-//!   earlier release answered with passthrough, the open of a blob that release registered a
-//!   backing id for is answered `FOPEN_PASSTHROUGH` with the id (`backing.rs`); this release never
-//!   asks for passthrough. OPEN and OPENDIR are never answered `ENOSYS`, so the `NO_OPEN` flags the
+//! - OPEN: every open is a cached open: every read the page cache misses is answered here, from
+//!   the cache file of the blob or the span of the pack. It keeps the pages the kernel holds of
+//!   the file (`FOPEN_KEEP_CACHE`) only where this process vouches for them (`pages.rs`): the
+//!   first open of a file in a process, and the first after a read or an open of it was answered
+//!   `EIO`, has the kernel drop the file's attributes (`FUSE_NOTIFY_INVAL_INODE`, inline) and is
+//!   answered without the flag, which drops its pages. On a connection an earlier release
+//!   answered with passthrough, the open of a blob that release registered a backing id for is
+//!   answered `FOPEN_PASSTHROUGH` with the id (`backing.rs`); this release never asks for
+//!   passthrough. OPEN and OPENDIR are never answered `ENOSYS`, so the `NO_OPEN` flags the
 //!   handshake grants change nothing. OPENDIR is answered `FOPEN_CACHE_DIR`.
 //! - READ, RELEASE, RELEASEDIR, STATFS (no blocks, blocks of 512, names of 255): as the core
 //!   says. A read or a release that names a handle an earlier process gave out is the core's to
-//!   make sense of (`core/adopt.rs`).
+//!   make sense of (`core/adopt.rs`). A READ is answered with every byte it asks for inside the
+//!   file, or `EIO`, never with fewer: the kernel would take a short answer as the end of the
+//!   file and keep it (`docs/design/tsfuse-kernel-findings.md`, K27). A READ answered `EIO` has
+//!   the kernel drop what it kept of the file, from a thread of its own (`pages.rs`).
 //! - FLUSH and FSYNC: `ENOSYS` (a tree is never written; the kernel stops sending them after the
 //!   first).
 //! - SETATTR, MKNOD, MKDIR, UNLINK, RMDIR, SYMLINK, RENAME, RENAME2, LINK, WRITE, CREATE, SETXATTR,
@@ -259,17 +266,33 @@ fn answer_open(
 ) -> bool {
     let (fh, out) = match opened {
         Err(error) => {
+            if error == core::Errno::Io {
+                // What the kernel kept of the file is not vouched for (`pages.rs`).
+                core.pages().doubt(node);
+            }
             send(replier, Err(errno(error)));
             return false;
         }
-        Ok(Opened::Cached(fh)) => (
-            fh,
-            OpenOut {
+        Ok(Opened::Cached(fh)) => {
+            // The pages the kernel keeps are kept only where this process vouches for them; else
+            // the open drops them, and the attributes are dropped first (`pages.rs`).
+            let keep = core.pages().keeps(node);
+            if !keep {
+                core.pages().drop_attrs(node);
+            }
+            let open_flags = if keep { fopen::KEEP_CACHE } else { 0 };
+            let out = OpenOut {
                 fh,
-                open_flags: fopen::KEEP_CACHE,
+                open_flags,
                 backing_id: 0,
-            },
-        ),
+            };
+            if !send(replier, Ok(out.as_bytes())) {
+                core.release(fh);
+            } else if !keep {
+                core.pages().vouch(node);
+            }
+            return true;
+        }
         Ok(Opened::Adopted { fh, id }) => {
             let backing = id
                 .downcast_ref::<BackingId>()

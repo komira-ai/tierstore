@@ -20,7 +20,7 @@ mod op;
 mod time;
 mod wire;
 
-pub use encode::{DirPushError, DirentBuf, DirentPlusBuf, EntryKind, NAME_MAX};
+pub use encode::{DirPushError, DirentBuf, DirentPlusBuf, EntryKind, NAME_MAX, inval_inode};
 pub use init::{InitConfig, InitError, InitFlags, InitOutcome, MountKind, Negotiated};
 pub use op::{Forgets, INIT_IN_COMPAT_SIZE, Operation, ParseError};
 pub use time::Timestamp;
@@ -63,6 +63,14 @@ pub mod fopen {
     /// `FOPEN_PASSTHROUGH`: reads and writes of this open go to the backing file of
     /// [`super::OpenOut::backing_id`], an id the server registered on the connection.
     pub const PASSTHROUGH: u32 = 1 << 7;
+}
+
+/// `FUSE_NOTIFY_*`: the codes of the notifications a server writes to the device, unasked (unique
+/// 0, the code in the error field of the out header).
+pub mod notify {
+    /// `FUSE_NOTIFY_INVAL_INODE`: the kernel drops what it cached of an inode
+    /// ([`super::inval_inode`]).
+    pub const INVAL_INODE: i32 = 2;
 }
 
 /// `FATTR_*`: the fields a SETATTR sets ([`SetattrIn::valid`]); the put directory takes a change
