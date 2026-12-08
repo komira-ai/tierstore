@@ -103,13 +103,21 @@ pub(crate) use book::KNOWN_LIMIT;
 use book::{Book, Known};
 use cells::Cells;
 
-/// The families of the fetch engine's wants on a cache that runs no engine: none wanted, none
-/// held, none declined, and the bound the engine would have (`wants_text`).
-pub(super) fn no_engine_wants() -> String {
-    wants_text::render(&tierstore_fetch::Stats {
+/// The families of the read path on a cache that runs none: the fetch engine's wants, none
+/// wanted, none held, none declined, and the bound the engine would have (`wants_text`); and the
+/// entry store's open entries, none open or refused, beside the bound it would have
+/// (`entries_open`).
+pub(super) fn no_read_path() -> String {
+    let mut text = wants_text::render(&tierstore_fetch::Stats {
         wants_limit: tierstore_fetch::MOST_WANTS,
         ..tierstore_fetch::Stats::default()
-    })
+    });
+    text.push_str(&entries_open::render(tierstore_entry::inproc::OpenCounts {
+        open: 0,
+        limit: stack::OPEN_MOST,
+        refused: 0,
+    }));
+    text
 }
 
 /// The bytes of a cell (1 MiB).
@@ -284,14 +292,14 @@ impl LargeObjects {
     }
 
     /// The text of the families of the pool of read buffers, then of the read path, if one is
-    /// exported (the engine's wants among them), or else the engine's wants at 0 with their bound,
-    /// as a cache with no engine shows them.
+    /// exported (the engine's wants and the open entries among them), or else those at 0 with
+    /// their bounds, as a cache with no read path shows them.
     #[must_use]
     pub(crate) fn metrics(&self) -> String {
         let mut text = read_buffers::render(&self.buffers, BUFFERS_IN_USE, BUFFER_WAITS);
         match self.exported.get() {
             Some(exported) => text.push_str(&exported.render()),
-            None => text.push_str(&no_engine_wants()),
+            None => text.push_str(&no_read_path()),
         }
         text
     }

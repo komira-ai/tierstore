@@ -577,7 +577,7 @@ impl LocalCache {
         text.push_str(&inner.index_bounds.render());
         match inner.large.get() {
             Some(large) => text.push_str(&large.metrics()),
-            None => text.push_str(&super::large::no_engine_wants()),
+            None => text.push_str(&super::large::no_read_path()),
         }
         text
     }

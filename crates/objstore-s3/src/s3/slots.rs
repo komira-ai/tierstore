@@ -13,7 +13,12 @@
 //! one of those idle joins them only if there is room, and is closed if not. Sending again to the
 //! next endpoint takes a place of that endpoint, after the place of the failed send was let go.
 //!
-//! A request that finds every place of its endpoint taken waits for one, in a queue shared by the
+//! A request that finds every place of its endpoint taken takes a free place of the next endpoint
+//! in turn that has one (not one set aside, `health.rs`), and is sent there: the endpoints serve
+//! the same objects, so the places of one whose requests stall (each holds its place until it
+//! fails) send the others' requests elsewhere rather than holding them in the queue. Only a
+//! request that finds no endpoint in turn with a free place waits for one of its own endpoint, in
+//! a queue shared by the
 //! endpoints of the store (and of the stores that share its connections,
 //! [`S3Store::new_sharing`](super::S3Store::new_sharing)), of at most `requests_waiting`, and for
 //! at most the store's `request_timeout`. A request that finds the queue full, or that waited that
@@ -37,8 +42,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::ObjectStoreError;
 
 /// How many connections to one endpoint a store carries requests on at once, and keeps idle at
-/// most besides. A Mac whose upstream has six endpoints then holds at most 384 connections in use
-/// and 384 idle for each client, well under the 10,240 descriptors past which macOS starts no
+/// most besides. A Mac whose upstream has five endpoints then holds at most 320 connections in use
+/// and 320 idle for each client, well under the 10,240 descriptors past which macOS starts no
 /// program, and a node still sends 64 requests at once to each endpoint. This is the default of
 /// [`S3Tuning::connections_per_endpoint`].
 ///
@@ -190,20 +195,40 @@ impl Connections {
         self.shared.per_endpoint
     }
 
-    /// A place of endpoint `index`: at once if one is free; else after a wait in the queue, if it
-    /// has room, of at most `wait` ([`NoConnection`] if it has none, or none came free).
+    /// A place of endpoint `index`, or of another, with the endpoint it is of: at once if one of
+    /// `index` is free; else at once one of the first endpoint after it, in their order, that
+    /// `aside` (asked only then: for each endpoint, whether it is set aside) does not set aside
+    /// and has one free; else one of `index` after a wait in the queue, if it has room, of at most
+    /// `wait` ([`NoConnection`] if it has none, or none came free).
     pub(super) async fn take(
         &self,
         index: usize,
+        aside: impl FnOnce() -> Vec<bool>,
         wait: Duration,
-    ) -> Result<Place, ObjectStoreError> {
+    ) -> Result<(usize, Place), ObjectStoreError> {
         let shared = &*self.shared;
-        let pool = Arc::clone(&shared.endpoints[index].1);
-        if let Ok(permit) = Arc::clone(&pool).try_acquire_owned() {
-            return Ok(Place {
-                _permit: Arc::new(permit),
-            });
+        let free = |at: usize| {
+            let pool = Arc::clone(&shared.endpoints[at].1);
+            pool.try_acquire_owned().ok().map(|permit| {
+                let place = Place {
+                    _permit: Arc::new(permit),
+                };
+                (at, place)
+            })
+        };
+        if let Some(taken) = free(index) {
+            return Ok(taken);
         }
+        let count = shared.endpoints.len();
+        let aside = aside();
+        let others = (1..count).map(|step| (index + step) % count);
+        let elsewhere = others
+            .filter(|&at| !aside.get(at).copied().unwrap_or(true))
+            .find_map(free);
+        if let Some(taken) = elsewhere {
+            return Ok(taken);
+        }
+        let pool = Arc::clone(&shared.endpoints[index].1);
         let before = shared.waiting.fetch_add(1, Ordering::AcqRel);
         let waiting = Waiting(&shared.waiting);
         if before >= shared.most_waiting {
@@ -217,11 +242,14 @@ impl Connections {
         drop(waiting);
         match waited {
             // The pools are never closed, so a wait that ends in time ends with a place.
-            Ok(permit) => Ok(Place {
-                _permit: Arc::new(
-                    permit.map_err(|closed| ObjectStoreError::Transport(Arc::new(closed)))?,
-                ),
-            }),
+            Ok(permit) => {
+                let permit =
+                    permit.map_err(|closed| ObjectStoreError::Transport(Arc::new(closed)))?;
+                let place = Place {
+                    _permit: Arc::new(permit),
+                };
+                Ok((index, place))
+            }
             Err(_) => {
                 Err(self.refuse(&shared.waited_out, NoConnection::WaitedOut { waited: wait }))
             }

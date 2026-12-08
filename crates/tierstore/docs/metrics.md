@@ -392,7 +392,8 @@ The path's entry store holds at most 1536 entries open at once, a constant of th
 open entry holds its pack's data file under `cache/packs-v2` open, so this bounds the cache's
 descriptors of packs. An open of a pack at the bound first lets go of the least recently used
 entry nothing uses; when every open entry is in use, it is refused, and the fill that asked for
-it fails (counted in the engine's failed fills) with nothing made. The evictor's pass keeps 1024
+it fails (counted in the engine's failed fills) with nothing made; a cache with no read path shows
+the families at 0, with the limit. The evictor's pass keeps 1024
 entries open when nothing uses them; the bound is the ceiling between its passes. A refusal is
 also logged as a warning, the first and each after it whose count is a power of two: `a pack's
 entry was not opened: <pack>: not opened: 1536 entries are open, the most the store holds, and
@@ -565,15 +566,18 @@ tierstore_provider_preparing >= tierstore_provider_preparing_limit
 The S3 client of a cache node's upstream (the `[cold_store]` of a Mac: the storage nodes' S3
 servers) keeps a fixed pool of connections for each endpoint of the upstream: at most 64 carry a
 request at once, and each request holds its connection until its answer, body and all, is read or
-dropped. A request that finds every connection of its endpoint in use waits for one, in a queue of
-at most 4096 requests for the whole upstream, and for at most `server.s3_request_timeout`. A
+dropped. A request that finds every connection of its endpoint in use is sent to the next endpoint
+in turn that has one free (the endpoints serve the same objects); only when none has, it waits for
+one of its own endpoint, in a queue of at most 4096 requests for the whole upstream, and for at
+most `server.s3_request_timeout`. A
 request that finds the queue full, or that waited that long, is not sent: it fails as a request to
 an upstream that does not answer does, and it is counted. The client keeps at most 64 idle connections of an endpoint
 besides, each closed once idle for `server.s3_pool_idle_timeout`. The read path of `[cache]`
 reaches the same upstream through a client of its own, which takes its connections from the same
 pools, so the series count both. Both bounds are constants of the release, not keys. So a cache
 node holds at most 64 connections in use to each endpoint, and 128 idle (64 for each client),
-whatever its clients do: a Mac whose upstream has six endpoints holds at most 1,152. An upstream
+whatever its clients do: a Mac whose upstream has five endpoints holds at most 320 in use and 960
+in all. An upstream
 that is not an S3 store shows each family with no endpoint and every value 0.
 
 | name | type | labels | value |

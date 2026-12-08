@@ -90,11 +90,14 @@ impl Conn {
                 unsent: true,
                 stalled: false,
             })?;
-            let index = self.pick();
-            // A place of the endpoint's connections, held in the answer until it is dropped
-            // (`slots.rs`); a request the queue has no room for is not sent, here or elsewhere.
+            let picked = self.pick();
+            // A place of the endpoint's connections, or of the next endpoint in turn with one
+            // free, held in the answer until it is dropped (`slots.rs`); a request the queue has
+            // no room for is not sent, here or elsewhere.
             let wait = self.request_timeout;
-            let place = (self.connections.take(index, wait).await).map_err(|error| Failed {
+            let aside = || self.health.aside();
+            let taken = self.connections.take(picked, aside, wait).await;
+            let (index, place) = taken.map_err(|error| Failed {
                 error,
                 unsent: true,
                 stalled: false,
