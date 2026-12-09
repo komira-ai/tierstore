@@ -6,6 +6,10 @@ and `tierstore-bench`, take `fake-s3` from beside their own binary under a root 
 into one directory and the driver's path in it is the program: the fake goes with the driver, and needs no package of its own. The `cases` of a
 `blackbox_driver` are the `--case` flags of its program: a driver of one case, which the runner calls with the root as the last argument. Its `flags`
 are further arguments of its program, after the cases and before the root.
+
+The runner calls the program with the root alone and refuses further arguments in its RunInfo, so the cases and flags of a `tierstore-blackbox`
+driver are not in its RunInfo: they are written, one per line, into `tierstore-blackbox.args` beside it, which the driver reads when it is given the
+root alone (src/driver.rs). Another program's flags stay in its RunInfo.
 """
 
 load("@buildrules//rules/blackbox:checks.bzl", "candidate_keys", "check_candidate")
@@ -21,13 +25,18 @@ def _impl(ctx):
         fail("{}: {} has no binary {} (it has {})".format(ctx.label, ctx.attrs.bins.label, ", ".join(missing), ", ".join(sorted(exes.keys()))))
     if ctx.attrs.main not in ctx.attrs.programs:
         fail("{}: the program to run, {}, is not among the programs {}".format(ctx.label, ctx.attrs.main, ", ".join(ctx.attrs.programs)))
-    bundle = ctx.actions.copied_dir(ctx.label.name, {name: exes[name] for name in ctx.attrs.programs})
     flags = []
     for case in ctx.attrs.cases:
         flags += ["--case", case]
+    files = {name: exes[name] for name in ctx.attrs.programs}
+    args = flags + ctx.attrs.flags
+    if ctx.attrs.main == "tierstore-blackbox" and args:
+        files["tierstore-blackbox.args"] = ctx.actions.write(ctx.label.name + ".args", "".join([arg + "\n" for arg in args]))
+        args = []
+    bundle = ctx.actions.copied_dir(ctx.label.name, files)
     return [
         DefaultInfo(default_output = bundle),
-        RunInfo(args = cmd_args([bundle.project(ctx.attrs.main)] + flags + ctx.attrs.flags, hidden = bundle)),
+        RunInfo(args = cmd_args([bundle.project(ctx.attrs.main)] + args, hidden = bundle)),
     ]
 
 blackbox_driver = rule(

@@ -50,6 +50,10 @@ fn every_case_has_its_name() {
             "restart-held",
             "upstream-errors",
             "disk-full",
+            "fuse-handover",
+            "fuse-stalled",
+            "fuse-lost-reply",
+            "fuse-ways",
             "switch"
         ]
     );
@@ -66,7 +70,7 @@ fn every_case_has_its_name() {
 async fn every_case_passes_against_a_healthy_node() {
     for case in Case::ALL
         .into_iter()
-        .filter(|case| !matches!(case, Case::NoFs | Case::Switch))
+        .filter(|case| !matches!(case, Case::NoFs | Case::Switch) && case.during().is_none())
     {
         let mut model = Model::healthy();
         let out = against(case, &mut model).await;
@@ -147,7 +151,7 @@ async fn a_release_that_keeps_the_place_fails_t1_and_t2() {
 
     for case in Case::ALL
         .into_iter()
-        .filter(|case| !matches!(case, Case::NoFs | Case::Switch))
+        .filter(|case| !matches!(case, Case::NoFs | Case::Switch) && case.during().is_none())
     {
         let out = against(case, &mut keeps()).await;
         assert!(
@@ -589,7 +593,8 @@ async fn a_tree_that_comes_past_its_deadline_fails() {
 }
 
 /// Asserts that a tree the cases cannot make (a shape out of bounds) fails each case as a
-/// failure of the rig, naming the shape, before anything is asked of the node.
+/// failure of the rig, naming the shape, before anything is asked of the node (the `fuse-` cases,
+/// whose trees have numbers of their own, in `during_tests.rs`).
 #[tokio::test]
 async fn a_tree_that_cannot_be_made_fails_the_case() {
     let params = Params {
@@ -598,7 +603,7 @@ async fn a_tree_that_cannot_be_made_fails_the_case() {
         disk_files: 0,
         ..Params::defaults()
     };
-    for case in Case::ALL {
+    for case in Case::ALL.into_iter().filter(|case| case.during().is_none()) {
         let mut model = Model::healthy();
         let out = with(case, &mut model, &params).await;
         assert_eq!(out.failures.len(), 1, "{}: {:?}", case.name(), out.failures);
