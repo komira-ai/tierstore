@@ -18,6 +18,7 @@ use super::super::testing::{FakeDisk, Rig, digest, pattern};
 use super::stack::{self, Held, Stack, StackParts};
 use super::stack_tests::{Front, gone, holding, parts, settled};
 use super::testing::{MIB, generation, object, pack_id};
+use crate::server::handoff::testing::within;
 use crate::server::local_cache::reconcile::Reconciled;
 use crate::server::local_cache::{LocalCache, Mode, Tick, locked};
 use crate::server::lock::Received;
@@ -122,6 +123,9 @@ async fn blob(rig: &Rig, len: usize) -> String {
 /// its steps (the offer, `ready`, the end of the old instance's writes and the write of its saved
 /// index, the take). Then, while the old instance still runs and is still the evictor:
 ///
+/// - the new instance's read path counts closed what the files of the old one's entries take,
+///   all of which the old one let go of: the take counted them, so its admission counts them as
+///   room the device can give;
 /// - the new instance's index holds the old one's objects, the same count and bytes: the take
 ///   loaded the saved index, and a check of the directory that the cache stops at its first name
 ///   (its line says 0 objects added, 0 loaded entries checked, stopped) takes none of them out;
@@ -187,6 +191,17 @@ async fn a_live_hand_over_keeps_the_index_and_the_count_and_answers_every_read()
     old.writes_ended().await;
     assert_eq!(new.take_handed(received).unwrap(), Tick::Took);
     assert_eq!(new.mode(), Mode::ReadWrite);
+    // The take counts what the old instance let go of, which it still runs beside as the
+    // evictor: the files of every entry in `packs-v2/`, none of which it has open.
+    within("the take's count", new_stack.served().counted(1)).await;
+    assert!(!new_stack.is_evictor());
+    let let_go = entry_bytes(&root.join("packs-v2"));
+    assert!(let_go > 0);
+    assert_eq!(
+        new_stack.store().closed_bytes(),
+        let_go,
+        "counted at the take"
+    );
     assert_eq!(new.held(), old.held(), "the old instance's objects");
     assert_eq!(new.held().1, small.len());
     // The take loaded the saved index the old instance wrote at the end of its writes: its

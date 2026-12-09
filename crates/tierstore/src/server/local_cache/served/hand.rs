@@ -164,6 +164,24 @@ impl ServedTrees {
         count
     }
 
+    /// The successor's step of the take of the write role (`LocalCache::take_handed`): counts, in
+    /// the work lane of the blocking calls, the entries the instance taken over from let go of.
+    /// It does not wait.
+    pub(in crate::server) fn took_over(self: &Arc<Self>) {
+        let counts = self.counts.clone();
+        drop(self.runtime.spawn(async move {
+            counts.send_modify(|count| *count += 1);
+        }));
+    }
+
+    /// Returns once `count` counts of [`Self::took_over`] have ended.
+    #[cfg(test)]
+    pub(in crate::server) async fn counted(&self, count: u64) {
+        let mut counts = self.counts.subscribe();
+        // The sender is this value's own: it is not dropped while this waits.
+        let _ = counts.wait_for(|ended| *ended >= count).await;
+    }
+
     /// [`ServeError::Handed`] once the trees are handed over.
     pub(super) fn refuse_handed(&self) -> Result<(), ServeError> {
         if self.is_handed() {

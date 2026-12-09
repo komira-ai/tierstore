@@ -282,3 +282,68 @@ fn the_entries_an_earlier_process_left_are_counted_once_and_removed_first() {
     assert!(stray.exists());
     assert!(in_use.path(FileKind::Data).exists());
 }
+
+/// Removes every file of the entry whose data file is `data`, as another process's evictor does.
+fn remove_entry(data: &Path) {
+    for kind in FileKind::ALL {
+        let _ = std::fs::remove_file(file_of(data, *kind));
+    }
+}
+
+/// Asserts that a count again of the entries an earlier process left looks again at those it
+/// counted before: an entry another process opened since (its data file locked: the instance an
+/// update takes over from serves it again) leaves the count, so does one removed since (that
+/// instance's evictor removed it), and one written since is counted by the bytes its files take
+/// now; an entry neither touched is counted as before, and none of these is a new count. Catches a
+/// count, made while the instance taken over from still runs, that keeps the bytes of entries it
+/// can no longer free, or misses what they grew by, until the process ends.
+#[test]
+fn a_count_again_looks_again_at_the_entries_left_it_counted() {
+    let dir = scratch("inproc-closed-recount");
+    let earlier = store(&dir, Some(BOOT));
+    let [reopened, removed, grown, kept] =
+        ["reopened", "removed", "grown", "kept"].map(|name| closed_one(&earlier, name));
+    let s = store(&dir, Some(BOOT));
+    let first = s.count_left();
+    let before: u64 = [&reopened, &removed, &grown, &kept]
+        .iter()
+        .map(|data| on_disk(data))
+        .sum();
+    assert_eq!(
+        first,
+        ClosedEntries {
+            entries: 4,
+            bytes: before
+        }
+    );
+    assert_eq!(s.closed_bytes(), before);
+
+    let in_use = open(&earlier, "reopened", 2 * MIB);
+    remove_entry(&removed);
+    let e = open(&earlier, "grown", 2 * MIB);
+    publish(&e, 1, 9);
+    e.commit_batch().unwrap();
+    drop(e);
+    assert_eq!(
+        earlier.let_go_unused().unwrap(),
+        1,
+        "the grown entry let go"
+    );
+    assert!(
+        on_disk(&grown) > on_disk(&kept),
+        "the second cell takes its blocks"
+    );
+
+    assert_eq!(s.count_left(), ClosedEntries::default(), "nothing new");
+    assert_eq!(s.closed_bytes(), on_disk(&grown) + on_disk(&kept));
+    assert_eq!(
+        s.remove_closed(u64::MAX),
+        ClosedEntries {
+            entries: 2,
+            bytes: on_disk(&grown) + on_disk(&kept)
+        },
+        "the two counted are the two it can remove"
+    );
+    assert!(reopened.exists(), "the entry open in the other store stays");
+    drop(in_use);
+}
