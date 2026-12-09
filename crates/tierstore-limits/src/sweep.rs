@@ -1,7 +1,12 @@
 //! The sweep: for each resource above the high mark, let go of the least recently used items
 //! that are not in use and free it, until it is at or below the low mark.
 
-use crate::kind::{Kind, LetGo};
+use std::collections::BTreeMap;
+use std::iter;
+use std::sync::Arc;
+
+use crate::kind::{ItemRef, Kind, KindId, LetGo};
+use crate::lru::Taken;
 use crate::manager::Manager;
 use crate::resource::Resource;
 
@@ -35,8 +40,111 @@ pub struct SweepReport {
 }
 
 impl Manager {
-    /// Lets go of items to bring each resource above the high mark down to the low mark.
+    /// Lets go of items to bring each resource above [`HIGH_PERMILLE`] of its budget to
+    /// [`LOW_PERMILLE`] or below, least recently used first, never one in use.
+    ///
+    /// For each such resource it runs the kinds' census (the sampled part of `in_use`), then takes
+    /// batches of items whose charge names the resource, from the resource's cursor on (wrapping
+    /// to the front once), at most [`SCAN_CAP`] examined. Each batch is marked leaving under the
+    /// manager's lock; the lock is dropped; each kind is asked [`Kind::in_use`] of its items and
+    /// [`Kind::let_go`] once for those not in use; the lock is taken again to settle. A pass that
+    /// frees nothing makes the sweep of the resource back off until a release, an item turning
+    /// unused ([`Manager::note_unused`]), a budget change or a new item. A resource another sweep
+    /// is already letting go of is passed over. Dead slots are taken off the list first when they
+    /// are many.
+    ///
+    /// Call it with no lock of a caller or a kind held, and not on a thread of an async runtime:
+    /// the kinds' callbacks take their own locks and may block.
     pub fn sweep(&self) -> SweepReport {
-        todo!()
+        let mut report = SweepReport::default();
+        self.shared.reap();
+        for resource in Resource::ALL {
+            let account = self.shared.account(resource);
+            if !account.above(HIGH_PERMILLE) {
+                continue;
+            }
+            if account.is_stuck() {
+                report.stuck.push(resource);
+                continue;
+            }
+            if account.begin_sweep() {
+                self.pass(resource, &mut report);
+                account.end_sweep();
+            }
+        }
+        report
+    }
+
+    /// One pass of the sweep of `resource`.
+    fn pass(&self, resource: Resource, report: &mut SweepReport) {
+        let account = self.shared.account(resource);
+        account.probe();
+        self.census(resource);
+        let mut scan = self.shared.scan(resource, SCAN_CAP);
+        let let_go = report.let_go;
+        let mut freed = 0u64;
+        while account.above(LOW_PERMILLE) {
+            let (batch, kinds) = self
+                .shared
+                .take_batch(&mut scan, account.excess(LOW_PERMILLE));
+            if batch.is_empty() {
+                break;
+            }
+            let before = account.held();
+            answer(&batch, &kinds, resource, report);
+            freed = freed.saturating_add(before.saturating_sub(account.held()));
+            self.shared.settle(batch);
+        }
+        report.examined += scan.examined;
+        report.freed.push((resource, freed));
+        if account.end_probe(freed == 0 && report.let_go == let_go) {
+            report.stuck.push(resource);
+        }
+    }
+
+    /// Sets the sampled in-use part of `resource` to what the kinds' census says.
+    fn census(&self, resource: Resource) {
+        let in_use = self.shared.kinds().iter().fold(0u64, |sum, kind| {
+            sum.saturating_add(kind.census(resource).get(resource))
+        });
+        self.set_in_use(resource, in_use);
+    }
+}
+
+/// Asks each kind of the batch which of its items are in use and lets go of the others, one
+/// `let_go` call per kind, with no lock of the manager held.
+fn answer(batch: &[Taken], kinds: &[Arc<dyn Kind>], resource: Resource, report: &mut SweepReport) {
+    let mut groups: BTreeMap<KindId, Vec<ItemRef>> = BTreeMap::new();
+    for taken in batch {
+        groups
+            .entry(taken.kind)
+            .or_default()
+            .push(taken.item.clone());
+    }
+    for (id, items) in groups {
+        let Some(kind) = kinds.get(id.index()) else {
+            // A kind this manager does not know (an id of another manager's): nothing to ask.
+            report.kept += items.len() as u64;
+            continue;
+        };
+        let (busy, free): (Vec<ItemRef>, Vec<ItemRef>) = items
+            .into_iter()
+            .partition(|item| kind.in_use(item, resource));
+        report.skipped_in_use += busy.len() as u64;
+        if free.is_empty() {
+            continue;
+        }
+        let outcomes = kind
+            .let_go(&free, resource)
+            .into_iter()
+            .chain(iter::repeat(LetGo::Kept))
+            .take(free.len());
+        for outcome in outcomes {
+            match outcome {
+                LetGo::Gone => report.let_go += 1,
+                LetGo::Kept => report.kept += 1,
+                LetGo::Busy => report.skipped_in_use += 1,
+            }
+        }
     }
 }

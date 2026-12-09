@@ -45,7 +45,8 @@ pub struct Row {
     pub refusals: u64,
     /// The carve-outs taken from the budget, all users.
     pub carved: u64,
-    /// Whether the sweep backs off from the resource.
+    /// Whether the sweep backs off from the resource: its last pass freed nothing, and nothing
+    /// that could change that has happened since.
     pub sweep_stuck: bool,
 }
 
@@ -110,6 +111,13 @@ impl Snapshot {
             (REFUSALS, "counter"),
             "The requests refused for want of each resource.",
             |row| row.refusals,
+        );
+        self.family(
+            &mut text,
+            (SWEEP_STUCK, "gauge"),
+            "1 while the sweep of each resource backs off: its last pass let go of nothing, and \
+             no release, item turning unused, budget change or new item has come since; else 0.",
+            |row| u64::from(row.sweep_stuck),
         );
         if !self.carves.is_empty() {
             header(

@@ -11,7 +11,25 @@
 //!   names the resource, its budget, what is held and what was needed.
 //! - A [`Reservation`] holds a request's charge before its items exist; a fixed [`Lease`] holds
 //!   the charge of an item that is never let go. Dropping either releases it with atomics alone.
+//! - Items that can be let go are on one list, ordered by when each was last used: a [`Kind`]
+//!   registers each of its items with [`Manager::register`], and a [`Lease::touch`] marks a use.
+//!   [`Manager::sweep`] lets go of the least recently used items that are not in use and free a
+//!   resource above [`HIGH_PERMILLE`] of its budget, down to [`LOW_PERMILLE`]; it never lets go of
+//!   an item in use, never re-orders the list by its own scan, examines at most [`SCAN_CAP`]
+//!   items a pass, and backs off from a resource whose pass freed nothing.
 //! - The accounts are exported per resource by [`Manager::render`].
+//!
+//! # Lock order
+//!
+//! The manager has one mutex (its `Inner`: the list, the kinds, the budget sources, carve-outs
+//! and gauges). It is always the last lock taken: a caller's locks, then a kind's locks, then the
+//! manager's. No callback runs with it held: [`Kind`]'s methods, the gauges of
+//! [`Manager::watch`] and the [`Pressure`] callback are called after it is dropped, so each may
+//! take its own locks and call the manager back. A charge ([`Manager::try_reserve`],
+//! [`Manager::fixed`]), a release, a [`Lease`]'s changes, its touch and its drop take no lock,
+//! so they may run under any caller's lock. [`Manager::register`] and [`Manager::register_kind`]
+//! take the manager's lock briefly. [`Manager::sweep`] runs with no lock of a caller or a kind
+//! held.
 
 #![forbid(unsafe_code)]
 
@@ -19,6 +37,7 @@ mod account;
 mod charge;
 mod kind;
 mod lease;
+mod lru;
 mod manager;
 mod refusal;
 mod resource;
@@ -36,10 +55,10 @@ pub use snapshot::{
 };
 pub use sweep::{HIGH_PERMILLE, LOW_PERMILLE, SCAN_CAP, SweepReport};
 
-/// The bytes of memory the manager's own bookkeeping takes per item an adopter keeps on its list
-/// (a slot and a node of the order of recency). Nothing in this crate charges it yet: the list
-/// adds it to the [`Resource::Memory`] part of each item's charge, so that the manager's own
-/// overhead is counted too.
+/// The bytes of memory the manager's own bookkeeping takes per item on its list (a slot and a
+/// node of the order of recency). [`Manager::register`] charges it to [`Resource::Memory`] beside
+/// the item's own charge, so that the manager's own overhead is counted too, and a sweep of memory
+/// counts it as freed by letting the item go.
 pub const MANAGER_ITEM_BYTES: u64 = 64;
 
 #[cfg(test)]

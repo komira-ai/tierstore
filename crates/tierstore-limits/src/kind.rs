@@ -47,8 +47,11 @@ pub enum LetGo {
 pub struct KindId(usize);
 
 impl KindId {
-    /// The kind's position (a stub until the list exists).
-    pub fn stub_index(self) -> usize {
+    pub(crate) fn new(index: usize) -> KindId {
+        KindId(index)
+    }
+
+    pub(crate) fn index(self) -> usize {
         self.0
     }
 }
@@ -58,7 +61,6 @@ impl KindId {
 pub struct ItemId(u64);
 
 impl ItemId {
-    #[cfg(test)]
     pub(crate) fn new(n: u64) -> ItemId {
         ItemId(n)
     }
@@ -75,7 +77,6 @@ pub struct ItemRef {
 }
 
 impl ItemRef {
-    #[cfg(test)]
     pub(crate) fn new(id: ItemId, handle: Weak<dyn Any + Send + Sync>) -> ItemRef {
         ItemRef { id, handle }
     }
@@ -87,7 +88,8 @@ impl ItemRef {
 
     /// The item, when it is still alive and of type `T`.
     pub fn get<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
-        let _ = &self.handle;
-        todo!()
+        self.handle
+            .upgrade()
+            .and_then(|item| item.downcast::<T>().ok())
     }
 }
