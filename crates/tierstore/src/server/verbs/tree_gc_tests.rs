@@ -156,6 +156,28 @@ async fn an_expired_tree_is_deleted_and_what_it_shares_with_a_tree_in_use_is_kep
     assert!(actor.said().is_empty());
 }
 
+/// Asserts that a name under `l2/` that is not a tree's digest (a file someone left there) is no
+/// manifest: the collection counts the two trees alone, deletes what it deletes of the expired one,
+/// keeps that name and says nothing. It would catch a collection that ends at such a name, or one
+/// that deletes it as an object no tree names.
+#[tokio::test(start_paused = true)]
+async fn a_name_under_l2_that_is_not_a_digest_is_passed_over_and_kept() {
+    let pair = pair("tree-gc-stray");
+    let clock = Virtual::at(T0);
+    let store = Store::new(&clock);
+    let actor = Actor::new(&store, &clock, 1);
+    pair.put(&actor).await;
+    store.insert("cas/l2/notes.txt", b"not a manifest");
+    clock.jump(2 * HOUR + 1);
+    let plan = actor.gc(true).await.unwrap();
+    assert_eq!((plan.trees, plan.in_use, plan.expired), (2, 1, 1));
+    let mut kept = b_alone(&pair);
+    kept.push("cas/l2/notes.txt".to_owned());
+    kept.sort();
+    assert_eq!(store.keys(), kept);
+    assert!(actor.said().is_empty());
+}
+
 /// Asserts which trees a collection keeps whole: one whose root is a minute ahead, one with the
 /// root `never`, one with no root (a manifest of a writer that writes none), one whose root passed
 /// 59 minutes ago and one whose root passed exactly an hour ago; and that one whose root passed an

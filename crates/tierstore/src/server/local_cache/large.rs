@@ -78,6 +78,8 @@ mod pooled_tests;
 #[cfg(test)]
 mod routing_tests;
 #[cfg(test)]
+mod stack_gauges_tests;
+#[cfg(test)]
 mod stack_tests;
 #[cfg(test)]
 pub(in crate::server) mod testing;

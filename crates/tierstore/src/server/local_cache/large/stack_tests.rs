@@ -71,6 +71,11 @@ impl Front {
         }
     }
 
+    /// The cache's `/metricz` page, with the read path's families after its own.
+    pub(super) fn page(&self) -> String {
+        self.rig.cache.metrics()
+    }
+
     /// A signed GET of `key`: the status and the body.
     pub(super) async fn get(&self, key: &str) -> (StatusCode, Vec<u8>) {
         let uri = format!("/{BUCKET}/{key}");

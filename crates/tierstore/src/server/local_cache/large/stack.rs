@@ -23,7 +23,9 @@
 //!   the local cache holds, when the two share `local_cache.budget`: see the overlap below), or
 //!   less when the file system of `cache.root` has less free space than `local_cache.free_floor`
 //!   percent of its size, by as much as is missing (`Evicting::target_of`); while it has less, the
-//!   closed entries removed free at least what is missing. A writer beside
+//!   closed entries removed free at least what is missing. The budget and the floor are the
+//!   gauges `cache_budget_bytes` and `cache_free_floor_ratio`, and the start says them on stderr.
+//!   A writer beside
 //!   the cache on the same file system (the put directory) asks for room through the local cache
 //!   ([`LocalCache::make_room`](crate::server::local_cache::LocalCache::make_room)), which calls
 //!   [`Stack::room`]: the same pass, with the free space the writer needs in place of the floor
@@ -534,7 +536,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         disk: parts.disk,
         free_floor: parts.free_floor,
         committer: committer.clone(),
-        cache,
+        cache: cache.clone(),
         evictor: Mutex::new(None),
         served: served.clone(),
     });
@@ -547,9 +549,15 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
             }
         })
     };
+    cache.cache_budget_bytes.set((), budget as f64);
+    let floor = parts.free_floor;
+    cache
+        .cache_free_floor_ratio
+        .set((), f64::from(floor) / 100.0);
     let is_evictor = evicting.take_lock();
     tracing::info!(
-        "tierstore: new cache at {}: budget {budget} bytes, evictor: {is_evictor}",
+        "tierstore: new cache at {}: budget {budget} bytes, free floor {floor} percent of the \
+         file system, evictor: {is_evictor}",
         store.dir().display()
     );
     let passes = Arc::new(Wake::default());

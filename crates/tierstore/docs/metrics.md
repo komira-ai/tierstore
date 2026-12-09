@@ -362,6 +362,13 @@ another generation, and the budget's ceiling, parts in flight and reason are cop
 the page is read; the evictor counts into its families as it runs. A family no part of this
 release counts into yet stays at 0.
 
+The node cache's `cache_budget_bytes` is the budget the evictor keeps `packs-v2/` within:
+`cache.budget`, halved while a file of the release before's layout is under `local_cache.path`;
+without `[cache]`, `local_cache.budget`, not halved, of which the evictor keeps `packs-v2/` to what
+the local cache leaves. `cache_free_floor_ratio` is `local_cache.free_floor` as a share (0.1 for 10
+percent): the share of the file system of `packs-v2/` the evictor keeps free. The start says both
+on stderr.
+
 The node cache's `closed_bytes` is the bytes on the disk of the entries of `packs-v2/` that no
 process has open (let go of, or left by an earlier process): they count against the budget and the
 eviction removes them first. A value that stays high while `tierstore_cache_fs_free_bytes` is below the free
