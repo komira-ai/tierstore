@@ -413,7 +413,10 @@ fn a_full_open_entry_budget_carries_its_three_numbers_after_its_code() {
 fn each_refusal_says_its_name_and_a_full_budget_says_how_full() {
     let cases = [
         (RefusalCode::Version, "Version"),
-        (RefusalCode::ListVersionUnsupported, "ListVersionUnsupported"),
+        (
+            RefusalCode::ListVersionUnsupported,
+            "ListVersionUnsupported",
+        ),
         (RefusalCode::UnknownPack, "UnknownPack"),
         (RefusalCode::UnknownHandle, "UnknownHandle"),
         (RefusalCode::BadRegion, "BadRegion"),
