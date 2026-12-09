@@ -209,24 +209,39 @@ async fn a_request_that_finds_the_cache_read_only_fails_and_the_announcement_sta
     drop(rest);
 }
 
-/// Asserts that a core whose successor is taking over sends no announcement: `settled` is
-/// `Unavailable` while the hold is on, and the hold of the earlier start is not ended. A hand-over
-/// that did not complete lets the hold go, and the thread, which rested meanwhile, sends the
+/// Asserts that a core whose successor is taking over sends no announcement: its thread finds the
+/// hold on and rests (the test waits for that rest, so the thread's look at the hold is made while
+/// it is on), `settled` is `Unavailable` while the hold is on, and the hold of the earlier start is
+/// not ended. A hand-over that did not complete lets the hold go, and the thread sends the
 /// announcement, once.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_held_core_sends_no_announcement_until_the_hold_is_let_go() {
     let live = Live::new("tfs-live-held").await;
     let created = held_placement(&live);
-    live.core.hold(true);
-    live.core.tell_live_later().unwrap();
-    assert_eq!(live.core.settled(), Err(AskError::Unavailable));
+    let (resting, rested) = mpsc::channel::<()>();
+    let resting = Mutex::new(resting);
+    let pause = Arc::new(move |_: Duration| {
+        let _ = resting.lock().unwrap().send(());
+    });
+    let core = core_over(&live, pause);
+    core.hold(true);
+    core.tell_live_later().unwrap();
+    let rested = tokio::task::spawn_blocking(move || rested.recv());
+    within("the thread rested while the core is held", rested)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(core.settled(), Err(AskError::Unavailable));
     assert_eq!(held(&live, &created), 1);
-    live.core.hold(false);
+    core.hold(false);
     until("the announcement ends the hold", || {
         held(&live, &created) == 0
     })
     .await;
-    live.on_core(|core| core.settled().unwrap()).await;
+    let settled = Arc::clone(&core);
+    tokio::task::spawn_blocking(move || settled.settled().unwrap())
+        .await
+        .unwrap();
 }
 
 /// Asserts that the sending of the announcement ends when the core is gone, with nothing sent: the
