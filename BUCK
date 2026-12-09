@@ -24,6 +24,7 @@ cargo_workspace(
         "crates/tierstore-hashpool",
         "crates/tierstore-index",
         "crates/tierstore-journal",
+        "crates/tierstore-limits",
         "crates/tierstore-list",
         "crates/tierstore-measure",
         "crates/tierstore-metrics",
