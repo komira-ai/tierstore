@@ -520,8 +520,7 @@ fn deploy_waits_for_the_linux_suite_alone_and_deploy_mac_for_the_macos_test_alon
     // the Mac test, a `deploy-mac` that waits for the Linux suite, and another job that waits for
     // either test; and a `deploy-mac` under `deploy`'s condition.
     // Catches: the build nodes sent a release whose black-box suite failed, was skipped or never
-    // ran (the gap of the release that shipped the update of 2026-12-03, which left two build nodes
-    // unplaced); and the build nodes held back by a test of the Macs.
+    // ran; and the build nodes held back by a test of the Macs.
     use super::desired::{DEPLOY_IF, DEPLOY_MAC_IF};
     use super::lint::names;
     let text = text_of("release.yml");

@@ -68,15 +68,15 @@ pub const LINUX_TARGETS: [&str; 1] = ["//crates/tierstore-blackbox:released"];
 pub const LINUX_WAITING: [(&str, &str); 3] = [
     (
         "//crates/tierstore-blackbox:contract",
-        "the farm passes no /dev/fuse to a job yet (komira-ai/kbf#2483)",
+        "the farm passes no /dev/fuse to a job yet",
     ),
     (
         "//crates/tierstore-blackbox:fuse_during_update_released",
-        "the farm passes no /dev/fuse to a job yet (komira-ai/kbf#2483)",
+        "the farm passes no /dev/fuse to a job yet",
     ),
     (
         "//crates/tierstore-blackbox:switch",
-        "the farm passes no /dev/fuse to a job yet (komira-ai/kbf#2483)",
+        "the farm passes no /dev/fuse to a job yet",
     ),
 ];
 

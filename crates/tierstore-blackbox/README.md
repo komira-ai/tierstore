@@ -259,7 +259,7 @@ so a new test of that kind is in the gate or fails that test:
 
 A waiting target (`LINUX_WAITING`) mounts the node and asks for `/dev/fuse` (`devices = ["fuse"]`),
 which no farm job gets until the build farm passes the request on to the job service
-(komira-ai/kbf#2483; buildrules' `rules/blackbox` README, "A FUSE mount"). Until then it is not
+(buildrules' `rules/blackbox` README, "A FUSE mount"). Until then it is not
 run, since it would be red for that reason alone in every release, and the step's log names each
 one with that reason (`waiting: <target> is not run: ...`). When the farm passes the device, each
 moves to `LINUX_TARGETS` and the gate runs it.

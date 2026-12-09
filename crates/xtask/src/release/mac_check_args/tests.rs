@@ -399,7 +399,7 @@ fn the_linux_check_gives_its_targets_the_debian_package_as_tierstore_and_names_w
         Sha256::of(DEB_BYTES),
         DEB_BYTES.len(),
     );
-    let fuse = "is not run: the farm passes no /dev/fuse to a job yet (komira-ai/kbf#2483)";
+    let fuse = "is not run: the farm passes no /dev/fuse to a job yet";
     assert_eq!(
         mac_check_args(&a),
         Ok(vec![

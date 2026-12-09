@@ -156,7 +156,7 @@ fn the_linux_check_prints_its_target_the_debian_package_and_each_waiting_target(
         "{said}"
     );
     assert!(!lines[0].contains("buildrules_re."), "{said}");
-    let fuse = "is not run: the farm passes no /dev/fuse to a job yet (komira-ai/kbf#2483)";
+    let fuse = "is not run: the farm passes no /dev/fuse to a job yet";
     assert_eq!(
         lines[1..],
         [
