@@ -1,6 +1,6 @@
 //! What the rig asks of the operating system, of this crate's `fake-s3` program as the process
 //! it starts and stops: the start line, `/proc/<pid>/status`, the signals, the logs; and the
-//! size of the test's own file system. Its name ends in `_integration`: it reads `/proc`.
+//! size of the test's own file system; the limit of open files. Its name ends in `_integration`: it reads `/proc`.
 
 #![cfg(target_os = "linux")]
 #![allow(
@@ -263,4 +263,31 @@ fn a_program_is_waited_for_without_being_signalled_and_reads_the_input_it_is_giv
         std::thread::sleep(Duration::from_millis(10));
     };
     assert!(status.success());
+}
+
+/// Asserts that the soft limit of open files is raised to the hard one, which a program the rig
+/// starts inherits, and that a soft limit above the hard one is refused with what was asked.
+#[test]
+fn the_open_files_are_raised_to_the_hard_limit_and_past_it_refused() {
+    let hard = rustix::process::getrlimit(rustix::process::Resource::Nofile).maximum;
+    assert_eq!(os::open_files(None).unwrap(), hard);
+    let limits = Command::new("/bin/sh")
+        .args(["-c", "ulimit -Sn; ulimit -Hn"])
+        .output()
+        .unwrap();
+    let both = String::from_utf8(limits.stdout).unwrap();
+    let mut lines = both.lines();
+    assert_eq!(lines.next(), lines.next(), "{both}");
+    let above = hard.unwrap() + 1;
+    let refused = os::open_files(Some(above)).unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        format!(
+            "the soft limit of open files to Some({above}) of {hard:?}: Invalid argument (os error 22)"
+        )
+    );
+    assert_eq!(
+        rustix::process::getrlimit(rustix::process::Resource::Nofile).current,
+        hard
+    );
 }

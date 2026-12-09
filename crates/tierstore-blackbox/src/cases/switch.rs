@@ -140,9 +140,9 @@ async fn job<R: Rig>(
     got.map_err(|why| format!("{}: {why}", how.name()))
 }
 
-/// Waits, at most the agent's budget, until exactly one instance runs: fails the way otherwise,
-/// naming the instances that run.
-async fn one_runs<R: Rig>(rig: &mut R, p: &Params, out: &mut Outcome, how: Switch) {
+/// Waits, at most the agent's budget, until exactly one instance runs: fails `name` (a way, or
+/// the end of a case) otherwise, naming the instances that run.
+pub(super) async fn one_runs<R: Rig>(rig: &mut R, p: &Params, out: &mut Outcome, name: &str) {
     let until = rig.now() + p.tree_wait;
     loop {
         let running = rig.running();
@@ -157,8 +157,7 @@ async fn one_runs<R: Rig>(rig: &mut R, p: &Params, out: &mut Outcome, how: Switc
                 names.join(" and ")
             };
             out.fail(format!(
-                "{}: {} instances run at the end, not one ({list})",
-                how.name(),
+                "{name}: {} instances run at the end, not one ({list})",
                 running.len()
             ));
             return;
@@ -334,6 +333,6 @@ async fn way<R: Rig>(
     {
         out.note(format!("{name}: the Release of {}: {refusal}", asked.run));
     }
-    one_runs(rig, p, out, how).await;
+    one_runs(rig, p, out, name).await;
     Ok(())
 }

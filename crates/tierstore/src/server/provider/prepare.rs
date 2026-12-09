@@ -21,13 +21,23 @@
 //!
 //! A tree whose sidecar is not there (the store answers it has no such object) is placed from the
 //! list `<prefix>l/<id>` the ref names, as the release before the sidecar placed every tree: the
-//! list is read through the cache within the same bounds, and a version 1 list
+//! list is read through the cache in the same way, and a version 1 list
 //! ([`parse_tree_list`], which checks that its bytes hash to the id) is built into records and
 //! placed with [`TreeStore::create`], its spans read each alone; a
 //! version 2 list is placed as the projection of a sidecar is, once its bytes hash to the id. Each
 //! such preparation counts once in `tierstore_l2_sidecar_missing_total`, and each tree so placed
 //! once in `tierstore_l2_sidecar_fallback_total`. A tree so placed is remembered (module
 //! `missing`): a preparation of it again reads its list at once and asks for no sidecar.
+//!
+//! The read of the sidecar, or of the list, has no bound of its own, and neither has the listing
+//! of the tree's roots beside it or the write of its root (module `roots`). Each call of the store
+//! is bounded by the store's client, whose `request_timeout` bounds the wait for a connection, the
+//! wait for the answer and each piece of the body after the one before, and fails the call when it
+//! passes. The reads and the listing are also ended at once by a release of their source (the
+//! agent's `Release` once it gives up on the start, or a `Sweep`). So a read the store answers
+//! slowly but steadily is not cut while the agent still asks: each `Mount` meanwhile is "not
+//! ready", and the tree is placed once the store has answered, from the one read. Only
+//! `params.fetch_timeout` bounds the read of a file's bytes.
 //!
 //! Each step is timed on the cache's clock as it ends (module `timings`), from the `Prepare` that
 //! began the preparation: the wait for a turn, the read of the sidecar, the read of the list, the
@@ -510,8 +520,8 @@ fn stage_of(why: CreateError) -> Stage {
     }
 }
 
-/// The bytes of the L2 sidecar of tree `digest`, read through the cache within the list's bound,
-/// or none if the store has no such object.
+/// The bytes of the L2 sidecar of tree `digest`, read through the cache, or none if the store has
+/// no such object.
 pub(super) async fn read_sidecar(
     shared: &Shared,
     digest: &TreeDigest,
@@ -521,28 +531,26 @@ pub(super) async fn read_sidecar(
         .config()
         .content_addressed
         .cell_index_key(digest);
-    read_bounded(shared, &key, &format!("the L2 sidecar {key}")).await
+    read_object(shared, &key, &format!("the L2 sidecar {key}")).await
 }
 
-/// The bytes of the tree list `key`, read through the cache within the list's bound.
+/// The bytes of the tree list `key`, read through the cache.
 async fn read_list(shared: &Shared, key: &str) -> Result<Vec<u8>, Stage> {
-    read_bounded(shared, key, "the tree list")
+    read_object(shared, key, "the tree list")
         .await?
         .ok_or_else(|| Stage::Refused(format!("no tree list at {key}")))
 }
 
 /// The bytes of the object `key`, which a refusal or a failure calls `what`, read through the
-/// cache within the list's bound, or none if the store has no such object.
-async fn read_bounded(shared: &Shared, key: &str, what: &str) -> Result<Option<Vec<u8>>, Stage> {
-    let bound = shared.settings.list_timeout;
-    match tokio::time::timeout(bound, read_whole(shared, key)).await {
-        Err(_) => Err(Stage::Failed(format!(
-            "{what} was not read within {bound:?}"
-        ))),
-        Ok(Err(Error::NotFound(_))) => Ok(None),
-        Ok(Err(why)) => Err(Stage::Failed(format!("{what} was not read: {why}"))),
-        Ok(Ok(Some(bytes))) => Ok(Some(bytes)),
-        Ok(Ok(None)) => Err(Stage::Refused(format!(
+/// cache, or none if the store has no such object. The read has no bound of its own (module
+/// docs): it goes on while the store answers within its client's `request_timeout`, and ends when
+/// the store fails it or the source is released.
+async fn read_object(shared: &Shared, key: &str, what: &str) -> Result<Option<Vec<u8>>, Stage> {
+    match read_whole(shared, key).await {
+        Err(Error::NotFound(_)) => Ok(None),
+        Err(why) => Err(Stage::Failed(format!("{what} was not read: {why}"))),
+        Ok(Some(bytes)) => Ok(Some(bytes)),
+        Ok(None) => Err(Stage::Refused(format!(
             "{what} is over {} bytes",
             shared.settings.max_list_bytes
         ))),
