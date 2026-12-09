@@ -1,6 +1,7 @@
 //! The closed entries of an [`InProcStore`](super::InProcStore): the entries a let-go or a drop
-//! took out of the map of open entries, and those an earlier process left on the volume
-//! ([`InProcStore::count_left`](super::InProcStore::count_left)). Their files stay until the
+//! took out of the map of open entries, and those another process left on the volume
+//! ([`InProcStore::count_left`](super::InProcStore::count_left), which looks at them again at each
+//! count). Their files stay until the
 //! evictor removes them, so they take the volume's space as an open entry does; the store counts
 //! them, by the blocks of their files, until a pack is opened again or its entry removed.
 //!
@@ -54,9 +55,22 @@ impl Closed {
         self.bytes
     }
 
-    /// The stems of the entries counted.
-    pub(super) fn stems(&self) -> impl Iterator<Item = &PathBuf> {
-        self.stems.keys()
+    /// The stems of the entries counted that an earlier process left.
+    pub(super) fn left_stems(&self) -> impl Iterator<Item = &PathBuf> {
+        self.of_kind(LEFT)
+    }
+
+    /// The stems of the entries counted that this store closed.
+    pub(super) fn closed_stems(&self) -> impl Iterator<Item = &PathBuf> {
+        self.of_kind(CLOSED)
+    }
+
+    /// The stems of the entries counted of `kind`.
+    fn of_kind(&self, kind: u8) -> impl Iterator<Item = &PathBuf> {
+        self.stems
+            .iter()
+            .filter(move |(_, rank)| rank.0 == kind)
+            .map(|(stem, _)| stem)
     }
 
     /// Counts the entry of `stem`, whose files take `bytes`, as this store's newest close.

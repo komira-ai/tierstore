@@ -162,10 +162,11 @@ async fn an_entry_in_use_at_the_hand_over_is_let_go_once_its_use_has_ended() {
     assert_eq!(mounted, Ok(Rig::path_of("js.2", 0)));
 }
 
-/// Asserts that an entry still in use at the hand-over, whose journal cannot be folded at the
-/// later let-go that lets it go (a directory where its new snapshot would be written), is let go
-/// all the same, as a crash leaves it, and the second instance mounts the tree. Catches a let-go
-/// that keeps an entry locked because its close failed.
+/// Asserts that an entry still in use at the hand-over, whose journal could not be folded (a
+/// directory where its new snapshot would be written), is let go by the later let-go all the same,
+/// and counted: that let-go folds nothing, it drops the entry as a crash leaves it; the second
+/// instance then mounts the tree. Catches a let-go that keeps an entry locked because a fold of
+/// its journal failed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_entry_whose_close_fails_is_let_go_all_the_same() {
     let first_served = Served::new("prov-handed-fold-first-served", 1 << 30, 1 << 40);
@@ -185,8 +186,8 @@ async fn an_entry_whose_close_fails_is_let_go_all_the_same() {
     drop(in_use);
     assert_eq!(
         first_served.trees.let_go(),
-        0,
-        "the failed close is reported as none"
+        1,
+        "dropped, with no fold tried"
     );
     assert!(first_served.store.packs().is_empty());
     std::fs::remove_dir_all(&blocker).expect("removed");

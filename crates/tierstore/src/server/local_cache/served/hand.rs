@@ -26,14 +26,27 @@
 //! `written`, which the successor waits for before it takes the cache's write role, waits for
 //! these ([`ServedTrees::letting_go`] is one of the writes `LocalCache::writes_ended` waits
 //! for); the log says how many entries were dropped and how long the commit and the drop took.
-//! An entry still in use then is let go, with a fold, by a later let-go once it is not: the
-//! evictor's loop lets go at the start of each pass (`large/stack.rs`). Such a use is the read of a GET of
-//! the S3 front that drains, or a fill of the engine under way, which the hand-over does not
-//! cancel (the engine has no way to): a Prepare's fill keeps its pack until the fill ends. Until
-//! then the successor's `open-pack` of that pack is refused, and the provider's next `Mount` of
-//! the tree opens it again.
+//! An entry still in use then is let go by a later let-go once it is not, dropped the same way,
+//! with no fold ([`ServedTrees::let_go`]): the evictor's loop lets go at the start of each pass
+//! (`large/stack.rs`). Such a use is the read of a GET of the S3 front that drains, or a fill of
+//! the engine under way, which the hand-over does not cancel (the engine has no way to): a
+//! Prepare's fill keeps its pack until the fill ends. Until then the successor's `open-pack` of
+//! that pack is refused, and the provider's next `Mount` of the tree opens it again. A let-go that
+//! folded each entry, one after the other, kept every entry it had not reached yet locked: two
+//! thousand entries took one pass 14 s, through which the successor's opens of a tree's packs were
+//! refused one pack further on at each try.
+//!
+//! **The take.** The successor counts as room for its admission what this instance let go of: when
+//! it takes the cache's write role (`LocalCache::take_handed`), after `written`, its
+//! [`ServedTrees::took_over`] counts the entries on the volume whose data file no process holds
+//! locked ([`InProcStore::count_left`]). Until then its store counted only what it opened or closed
+//! itself, and the entries this instance left were counted at its exit alone, when the successor
+//! takes the evictor lock: through the overlap, its admission refused jobs as more than the device
+//! could give while the cache held what would make the room. This instance stays the evictor until
+//! it exits.
 //!
 //! [`InProcStore::drop_unused`]: tierstore_entry::inproc::InProcStore::drop_unused
+//! [`InProcStore::count_left`]: tierstore_entry::inproc::InProcStore::count_left
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -101,29 +114,20 @@ impl ServedTrees {
         self.letting_go.load(Ordering::SeqCst)
     }
 
-    /// Commits the cells published so far, then lets the store go of every entry nothing uses
-    /// ([`tierstore_entry::inproc::InProcStore::let_go_unused`]): how many. Blocks for the
-    /// commit's and the closes' file work.
+    /// The let-go of the passes after the hand-over: commits the cells published so far, then drops
+    /// every entry nothing uses without folding its journal, as the hand-over's own let-go does
+    /// ([`tierstore_entry::inproc::InProcStore::drop_unused`]; see the module): how many. Blocks
+    /// for the commit's file work and the close of each entry's descriptors.
     pub(in crate::server) fn let_go(&self) -> usize {
         say_round(Some(self.committer.commit_now()));
-        match self.store.let_go_unused() {
-            Ok(count) => {
-                if count > 0 {
-                    tracing::info!(
-                        "tierstore: hand-off: the new cache let go of {count} entries for the \
-                         instance that took over"
-                    );
-                }
-                count
-            }
-            Err(why) => {
-                tracing::warn!(
-                    "tierstore: hand-off: the new cache let go of its unused entries, one of \
-                     whose journals was not folded (its next open replays it): {why}"
-                );
-                0
-            }
+        let count = self.store.drop_unused();
+        if count > 0 {
+            tracing::info!(
+                "tierstore: hand-off: the new cache let go of {count} entries for the instance \
+                 that took over, their journals not folded (the next open replays them)"
+            );
         }
+        count
     }
 
     /// Lets the store go of the entries nothing uses past `keep` open entries, at most `most` of
@@ -164,12 +168,25 @@ impl ServedTrees {
         count
     }
 
-    /// The successor's step of the take of the write role (`LocalCache::take_handed`): counts, in
-    /// the work lane of the blocking calls, the entries the instance taken over from let go of.
-    /// It does not wait.
+    /// The successor's step of the take of the write role (`LocalCache::take_handed`; see the
+    /// module): counts, in the work lane of the blocking calls, the entries on the volume no
+    /// process holds locked, those the instance taken over from let go of included
+    /// ([`InProcStore::count_left`](tierstore_entry::inproc::InProcStore::count_left)), and says
+    /// how many it counted. It does not wait: the take is not made longer by a walk of the
+    /// volume's entries.
     pub(in crate::server) fn took_over(self: &Arc<Self>) {
-        let counts = self.counts.clone();
+        let (store, counts) = (self.store.clone(), self.counts.clone());
         drop(self.runtime.spawn(async move {
+            // Only a count that panicked is an error here: it counted nothing.
+            let counted = crate::blocking::work(move || store.count_left())
+                .await
+                .unwrap_or_default();
+            tracing::info!(
+                "tierstore: hand-off: this cache counted {} entries the instance it took over \
+                 from let go of ({} bytes), as room its admission can give",
+                counted.entries,
+                counted.bytes
+            );
             counts.send_modify(|count| *count += 1);
         }));
     }

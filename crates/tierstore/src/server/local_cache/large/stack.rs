@@ -35,7 +35,9 @@
 //!   process under its budget. When the lock is taken, the entries left on disk by an earlier
 //!   process that no process has open (their data file is not locked) are counted against the
 //!   target ([`InProcStore::count_left`]), and the oldest of them are removed until the target
-//!   holds them;
+//!   holds them. The successor of a live update counts them before that, when it takes the
+//!   cache's write role (`served/hand.rs`), so that its admission counts them as room while the
+//!   process it took over from still runs and holds the lock;
 //! - **closed entries.** An entry the pass lets go of (past [`KEEP_OPEN`], or every unused one
 //!   after the hand-over) keeps its files on the volume. The store counts it closed, by the blocks
 //!   of its files ([`InProcStore::closed_bytes`]), until its pack is opened again; the evictor
@@ -778,7 +780,7 @@ impl Evicting {
         let removed = self.packs.remove_closed(used.saturating_sub(target));
         tracing::info!(
             "tierstore: new cache: the evictor, after removing {} entries no process had open \
-             ({} bytes), of {} an earlier process left ({} bytes)",
+             ({} bytes), of {} more an earlier process left that it counted ({} bytes)",
             removed.entries,
             removed.bytes,
             left.entries,
@@ -800,8 +802,8 @@ impl Evicting {
     }
 
     /// One pass: the let-go of the entries nothing uses any more, every one once the served trees
-    /// are handed over (an entry a fill or a read still used at the hand-over is let go by the
-    /// first pass after), and before, the least recently used past [`KEEP_OPEN`], at most
+    /// are handed over, dropped with no fold (an entry a fill or a read still used at the
+    /// hand-over is let go by the first pass after; `served/hand.rs`), and before, the least recently used past [`KEEP_OPEN`], at most
     /// [`LET_GO_PER_PASS`] of them; then the eviction of [`evict_for`](Self::evict_for), for the
     /// floor alone, after which `tierstore_closed_bytes` is set. Its commit comes first so that no
     /// round of the committer writes the journal of an entry the pass removed, which would be left
