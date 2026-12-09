@@ -660,19 +660,15 @@ fn dead(
     }
 }
 
+/// A call on the mount point: the detach of the mount there, or the look at it.
+type OnPath<'a> = &'a dyn Fn(&Path) -> std::io::Result<()>;
+
 /// [`discard_unserved`] with the call that detaches a mount and the look at the mount point given.
 /// The table is read again after each detach, since a detach uncovers the mount below; the discard
 /// ends at a mount it leaves, at a mount the table still shows after it was detached, or when no
 /// mount is there. Neither a connection that cannot be aborted nor a mount that cannot be
 /// detached stops the start: each is said, and so is each detach.
-fn discard_with(
-    mountpoint: &Path,
-    kernel: &Kernel,
-    (detach, look): (
-        &dyn Fn(&Path) -> std::io::Result<()>,
-        &dyn Fn(&Path) -> std::io::Result<()>,
-    ),
-) {
+fn discard_with(mountpoint: &Path, kernel: &Kernel, (detach, look): (OnPath<'_>, OnPath<'_>)) {
     let ours = format!("fuse.{}", super::serving::NAME);
     let shown = mountpoint.display();
     let mut detached = None;
