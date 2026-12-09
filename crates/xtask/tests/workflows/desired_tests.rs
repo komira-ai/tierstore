@@ -783,8 +783,8 @@ const DEPLOY_DEFECTS: &[(&str, &str, &str, &str)] = &[
     // The call: whatever deploy-check said, to another group, with other targets or another pin.
     (
         "deploy",
-        " && needs.deploy-check.outputs.set == 'true' }}",
-        " }}",
+        " && needs.deploy-check.outputs.set == 'true'",
+        "",
         "deploy: `if` is Some(",
     ),
     (

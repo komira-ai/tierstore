@@ -94,13 +94,13 @@ const FILE_DEFECTS: &[(&str, &str, &str)] = &[
         "mac-check.yml: `on` is not exactly `workflow_call` with the three required string inputs `check`, `commit` and `tag`",
     ),
     (
-        "      check:\n        description: \"The test: mac (the macOS build) or examples (the examples on a clean install)\"\n        type: string\n        required: true\n",
+        "      check:\n        description: \"The test: mac (the macOS build), examples (the examples on a clean install) or linux (the black-box suite of the .deb)\"\n        type: string\n        required: true\n",
         "",
         "mac-check.yml: `on` is not exactly `workflow_call` with the three required string inputs `check`, `commit` and `tag`",
     ),
     (
-        "      check:\n        description: \"The test: mac (the macOS build) or examples (the examples on a clean install)\"\n        type: string\n        required: true\n",
-        "      check:\n        description: \"The test: mac (the macOS build) or examples (the examples on a clean install)\"\n        type: string\n        required: false\n",
+        "      check:\n        description: \"The test: mac (the macOS build), examples (the examples on a clean install) or linux (the black-box suite of the .deb)\"\n        type: string\n        required: true\n",
+        "      check:\n        description: \"The test: mac (the macOS build), examples (the examples on a clean install) or linux (the black-box suite of the .deb)\"\n        type: string\n        required: false\n",
         "mac-check.yml: `on` is not exactly `workflow_call` with the three required string inputs `check`, `commit` and `tag`",
     ),
     (
