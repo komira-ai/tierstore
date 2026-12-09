@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::Resource::Descriptors;
 use crate::{Builder, Charge, ItemId, ItemRef, Kind, KindId, Lease, LetGo, Manager, Resource};
@@ -52,7 +52,7 @@ impl Store {
 
     /// Registers a new item of `kind` charged `charge`, last used at `stamp`.
     pub(super) fn add(&self, m: &Manager, kind: KindId, charge: Charge, stamp: u64) -> ItemId {
-        let item = Arc::new_cyclic(|weak| Item {
+        let item: Arc<Item> = Arc::new_cyclic(|weak: &Weak<Item>| Item {
             lease: m.register(kind, weak.clone(), charge, stamp),
             hot: AtomicBool::new(false),
         });
