@@ -39,8 +39,7 @@
 //!   cache's write role (`served/hand.rs`), so that its admission counts them as room while the
 //!   process it took over from still runs and holds the lock. The entries no process has open also
 //!   give way, whether or not this process is the evictor, to a fill beside the cache refused for
-//!   its floor and, in a process that has not the lock, for the free space kept; a tree the
-//!   admission refuses for the device has those left counted (`leftovers.rs`);
+//!   its floor and, in a process that has not the lock, for the free space kept (`leftovers.rs`);
 //! - **closed entries.** An entry the pass lets go of (past [`KEEP_OPEN`], or every unused one
 //!   after the hand-over) keeps its files on the volume. The store counts it closed, by the blocks
 //!   of its files ([`InProcStore::closed_bytes`]), until its pack is opened again; the evictor
@@ -499,7 +498,6 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
     let served_parts = ServedParts {
         entries: entries.clone(),
         store: store.clone(),
-        leftovers: leftovers.clone(),
         committer: committer.clone(),
         engine: engine.clone(),
         upstream: parts.upstream.clone(),

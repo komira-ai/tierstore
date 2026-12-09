@@ -4,9 +4,6 @@
 //! - a fill of the cache beside the read path that finds the file system short of its floor has
 //!   them removed first, oldest first and for no more than it lacks, at once
 //!   ([`Leftovers::room`], through [`LocalCache::share_leftovers`]);
-//! - a tree the admission refuses for the device has the entries left counted
-//!   ([`Leftovers::count`]): the admission counts the room of the entries the store counts closed
-//!   as its own, and an entry left is counted only by a count;
 //! - a process that is not the evictor (the instance an update starts, until the one it took
 //!   over from stops and lets the evictor lock go) removes them, in each pass of its loop, for
 //!   what the file system lacks of the free space kept ([`Leftovers::bytes`]).
@@ -88,6 +85,7 @@ impl Leftovers {
     /// Counts closed the entries an earlier process left that the store does not count yet, unless
     /// they were counted within [`COUNT_EVERY_MS`]: what it counted. It waits for a removal or a
     /// count that runs.
+    #[cfg(test)]
     pub(in crate::server) fn count(&self) -> ClosedEntries {
         let mut counted = locked(&self.counted);
         self.count_now(&mut counted)
@@ -111,7 +109,7 @@ impl Leftovers {
 
     /// The removal of [`room`](Self::room) and [`bytes`](Self::bytes), with its lock (`counted`)
     /// held: the entries the store counts closed first, then, if they do not cover `need`, those
-    /// left that it counts now ([`count`](Self::count)). `short` says what lacked the bytes, in the
+    /// left that it counts now (at most once in [`COUNT_EVERY_MS`]). `short` says what lacked the bytes, in the
     /// line that says what was removed.
     fn remove(
         &self,

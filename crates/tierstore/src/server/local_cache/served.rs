@@ -97,7 +97,6 @@ use tierstore_plan::plan::{Backlog, Needed, PlanInput, plan};
 #[cfg(target_os = "linux")]
 use tierstore_tree::{Image, ImageOptions, TouchMetrics, Tree, TreeConfig, TreeError};
 
-use super::large::leftovers::Leftovers;
 use crate::TreeDigest;
 
 #[cfg(any(target_os = "macos", test))]
@@ -120,9 +119,6 @@ pub(in crate::server) struct ServedParts {
     /// lets go of the entries nothing uses once the trees are handed over
     /// ([`ServedTrees::hand_over`]).
     pub store: Arc<InProcStore>,
-    /// The entries of the store that no process has open, counted for a tree the admission
-    /// refuses for the device ([`ServedTrees::reserve`]).
-    pub leftovers: Arc<Leftovers>,
     /// The committer of the store's published cells, whose pending cells are committed before
     /// the store lets its entries go.
     pub committer: Arc<Committer>,
@@ -197,7 +193,6 @@ pub(in crate::server) struct ServedTrees {
     reads: Reads,
     entries: Arc<dyn EntryStore>,
     store: Arc<InProcStore>,
-    leftovers: Arc<Leftovers>,
     committer: Arc<Committer>,
     /// Set once the trees are handed over ([`ServedTrees::hand_over`]).
     handed: AtomicBool,
@@ -486,7 +481,6 @@ impl ServedTrees {
             reads,
             entries: parts.entries,
             store: parts.store,
-            leftovers: parts.leftovers,
             committer: parts.committer,
             handed: AtomicBool::new(false),
             letting_go: Arc::default(),
@@ -754,7 +748,7 @@ impl ServedTrees {
         let image =
             Image::open(file, list.tree_id(), ImageOptions::default()).map_err(image_error)?;
         let held: u64 = image.packs().iter().map(|pack| pack.size).sum();
-        let reserved = self.reserve(held).await?;
+        let reserved = self.admission.reserve(held)?;
         let pack_client = PackClient::start(
             holder,
             Arc::new(connect::InProcess {
@@ -798,7 +792,7 @@ impl ServedTrees {
             .filter_map(|pack| list.pack_record(pack))
             .map(|record| record.pack_size)
             .sum();
-        let reserved = self.reserve(held).await?;
+        let reserved = self.admission.reserve(held)?;
         let parts = in_process::TreeParts {
             list: list.clone(),
             store: store.clone(),
@@ -899,22 +893,6 @@ impl ServedTrees {
         };
         self.forget(&mut state, &digest, path);
         true
-    }
-
-    /// The tree's `bytes` reserved from the admission. A tree refused for the device
-    /// ([`ReserveError::Enospc`]) first has the entries an earlier process left counted
-    /// ([`Leftovers::count`]): the admission counts the room of the entries the store counts closed
-    /// as the device's, and this process counts those left only when it takes the evictor lock,
-    /// which the instance an update took over from holds until it stops. The admission is then asked
-    /// once more; each refusal is counted.
-    async fn reserve(&self, bytes: u64) -> Result<Reservation, ReserveError> {
-        match self.admission.reserve(bytes) {
-            Err(ReserveError::Enospc { .. }) => {}
-            answered => return answered,
-        }
-        let leftovers = self.leftovers.clone();
-        let _ = crate::blocking::work(move || leftovers.count()).await;
-        self.admission.reserve(bytes)
     }
 
     /// The bytes the sessions reserve from the admission now.

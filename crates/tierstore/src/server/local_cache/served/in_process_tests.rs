@@ -347,11 +347,10 @@ fn leftover(served: &Served, n: u64) -> std::path::PathBuf {
 
 /// Asserts the hand-over of an update over a node whose packs take what the device has free:
 /// the instance taken over from lets go of its entries at the hand-over and goes on running, and
-/// the instance that took over, which has counted none of them (the evictor lock is still the
-/// other's), serves a tree at once and answers its read. Its admission first refuses the tree for
-/// the device, then has the entries nobody has open counted, whose room is the device's, and
-/// admits it; none is removed for it. Before, the tree was refused while those entries took the
-/// device, and every read of it failed until the other instance stopped.
+/// the instance that took over (the evictor lock is still the other's) serves a tree at once,
+/// once it took the cache's write role, and answers its read: its take counts the entries
+/// nobody has open, whose room is the device's, and its admission admits the tree; none is
+/// removed for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_instance_that_takes_over_serves_a_tree_over_the_entries_the_other_let_go() {
     let first = Served::in_process("served-inproc-leftovers", 1 << 30, 1 << 40);
@@ -360,6 +359,8 @@ async fn the_instance_that_takes_over_serves_a_tree_over_the_entries_the_other_l
     wait_until("the hand-over lets go", || !first.trees.letting_go()).await;
     assert!(first.store.packs().is_empty(), "every entry is let go");
     let second = first.beside_in_process(1 << 30, 0);
+    second.trees.took_over();
+    second.trees.counted(1).await;
     let pack = pack();
     let (digest, list) = list(&pack, &[]);
     second.trees.known(digest, "jobs", list.clone());
