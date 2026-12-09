@@ -18,6 +18,8 @@ pub const WAITS: &str = "tierstore_resource_waits_total";
 pub const REFUSALS: &str = "tierstore_resource_refusals_total";
 /// The family of the carve-outs taken from a budget, by user.
 pub const CARVED: &str = "tierstore_resource_carved";
+/// The family of whether the sweep of each resource backs off.
+pub const SWEEP_STUCK: &str = "tierstore_resource_sweep_stuck";
 
 /// The numbers of one resource at one moment.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +45,8 @@ pub struct Row {
     pub refusals: u64,
     /// The carve-outs taken from the budget, all users.
     pub carved: u64,
+    /// Whether the sweep backs off from the resource.
+    pub sweep_stuck: bool,
 }
 
 /// The numbers of every exported resource (one that has an adopter), in the order of

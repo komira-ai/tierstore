@@ -4,6 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::charge::Charge;
+use crate::kind::ItemId;
 use crate::manager::Shared;
 use crate::resource::Resource;
 
@@ -26,6 +27,16 @@ impl Lease {
     /// What the lease holds.
     pub fn charge(&self) -> Charge {
         self.charge
+    }
+
+    /// The item's id on the list, or `None` for a fixed lease.
+    pub fn id(&self) -> Option<ItemId> {
+        todo!()
+    }
+
+    /// Notes that the item was used at `now`.
+    pub fn touch(&self, _now: u64) {
+        todo!()
     }
 
     /// Sets what the lease holds of `resource` to `n`, charging or releasing the difference

@@ -1,12 +1,14 @@
 //! The manager: one account per resource, shared by every holder through an `Arc`, and the
 //! reservations a request holds before its items exist.
 
+use std::any::Any;
 use std::fmt;
 use std::mem;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use crate::account::{Account, WHOLE};
 use crate::charge::Charge;
+use crate::kind::{Kind, KindId};
 use crate::lease::Lease;
 use crate::refusal::Over;
 use crate::resource::Resource;
@@ -16,6 +18,9 @@ use crate::snapshot::{Row, Snapshot};
 /// resource and what of that is in use, as `(held, in_use)`. For a resource whose holders already
 /// count themselves (a semaphore), so that its hot path makes no call to the manager.
 pub type Source = Arc<dyn Fn() -> (u64, u64) + Send + Sync>;
+
+/// What is called when what is held of a resource crosses the high mark of its budget.
+pub type Pressure = Arc<dyn Fn(Resource) + Send + Sync>;
 
 /// The admission limit of a resource unless the builder sets another: whole-tree reservations
 /// may fill 900 thousandths of the cache bytes, the rest of the resources their whole budget.
@@ -33,6 +38,9 @@ pub(crate) struct Shared {
     /// The manager's one lock: what changes rarely and is read when exporting. Never taken by a
     /// charge or a release.
     inner: Mutex<Inner>,
+    /// The leases of items on the list dropped and not yet taken off it.
+    #[cfg(test)]
+    pub(crate) dead: std::sync::atomic::AtomicU64,
     /// How many times `inner` was taken (the tests that prove a path takes no lock).
     #[cfg(test)]
     pub(crate) inner_locks: std::sync::atomic::AtomicU64,
@@ -119,6 +127,12 @@ impl Builder {
         self
     }
 
+    /// Calls `pressure` at each crossing of the high mark.
+    #[must_use]
+    pub fn on_pressure(self, _pressure: Pressure) -> Builder {
+        todo!()
+    }
+
     /// The manager.
     pub fn build(self) -> Manager {
         let accounts = std::array::from_fn(|i| Account::new(self.budgets[i], self.admit[i]));
@@ -131,6 +145,8 @@ impl Builder {
                     watches: Vec::new(),
                 }),
                 #[cfg(test)]
+                dead: std::sync::atomic::AtomicU64::new(0),
+                #[cfg(test)]
                 inner_locks: std::sync::atomic::AtomicU64::new(0),
             }),
         }
@@ -140,7 +156,7 @@ impl Builder {
 /// The process's one resource manager: a cheap handle (`Clone` shares it).
 #[derive(Clone)]
 pub struct Manager {
-    shared: Arc<Shared>,
+    pub(crate) shared: Arc<Shared>,
 }
 
 impl Manager {
@@ -226,6 +242,27 @@ impl Manager {
         Lease::new(Arc::clone(&self.shared), charge)
     }
 
+    /// Registers a kind of item the sweep may let go.
+    pub fn register_kind(&self, _kind: Arc<dyn Kind>) -> KindId {
+        todo!()
+    }
+
+    /// Puts an item of `kind` on the list, last used at `now`, charged `charge`.
+    pub fn register(
+        &self,
+        _kind: KindId,
+        _handle: Weak<dyn Any + Send + Sync>,
+        _charge: Charge,
+        _now: u64,
+    ) -> Lease {
+        todo!()
+    }
+
+    /// Ends the back-off of the sweep of every resource.
+    pub fn note_unused(&self) {
+        todo!()
+    }
+
     /// The numbers of `resource` now, its external gauges read.
     pub fn row(&self, resource: Resource) -> Row {
         let (sources, watches) = self.exported();
@@ -286,7 +323,18 @@ impl Manager {
             waits: numbers.waits,
             refusals: numbers.refusals,
             carved: numbers.carved,
+            sweep_stuck: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inner_held(&self) -> bool {
+        todo!()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keys(&self) -> Vec<(u64, crate::ItemId)> {
+        todo!()
     }
 
     #[cfg(test)]

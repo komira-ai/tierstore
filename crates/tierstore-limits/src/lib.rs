@@ -17,20 +17,24 @@
 
 mod account;
 mod charge;
+mod kind;
 mod lease;
 mod manager;
 mod refusal;
 mod resource;
 mod snapshot;
+mod sweep;
 
 pub use charge::{Charge, MAX_PARTS};
+pub use kind::{ItemId, ItemRef, Kind, KindId, LetGo};
 pub use lease::Lease;
-pub use manager::{Builder, Manager, Reservation, Source};
+pub use manager::{Builder, Manager, Pressure, Reservation, Source};
 pub use refusal::{Over, Refusal, Why};
 pub use resource::{Overlap, Resource};
 pub use snapshot::{
-    BUDGET, CARVED, HELD, IN_USE, IN_USE_PEAK, REFUSALS, Row, Snapshot, UNUSED, WAITS,
+    BUDGET, CARVED, HELD, IN_USE, IN_USE_PEAK, REFUSALS, Row, SWEEP_STUCK, Snapshot, UNUSED, WAITS,
 };
+pub use sweep::{HIGH_PERMILLE, LOW_PERMILLE, SCAN_CAP, SweepReport};
 
 /// The bytes of memory the manager's own bookkeeping takes per item an adopter keeps on its list
 /// (a slot and a node of the order of recency). Nothing in this crate charges it yet: the list
