@@ -3,11 +3,13 @@
 
 use std::collections::BTreeMap;
 use std::iter;
+use std::mem;
 use std::sync::Arc;
 
+use crate::account::Account;
 use crate::kind::{ItemRef, Kind, KindId, LetGo};
 use crate::lru::Taken;
-use crate::manager::Manager;
+use crate::manager::{Manager, Shared};
 use crate::resource::Resource;
 
 /// The thousandths of a budget above which the sweep lets go of items (and the pressure callback
@@ -27,7 +29,8 @@ pub struct SweepReport {
     /// The items left on the list because they were in use: by [`Kind::in_use`], or taken into
     /// use before [`Kind::let_go`] ([`LetGo::Busy`]).
     pub skipped_in_use: u64,
-    /// The items a kind kept though not in use ([`LetGo::Kept`], or no answer).
+    /// The items a kind kept though not in use ([`LetGo::Kept`], or no answer), and the items of
+    /// a kind this manager does not know.
     pub kept: u64,
     /// The items examined, every pass together.
     pub examined: u64,
@@ -68,8 +71,8 @@ impl Manager {
                 continue;
             }
             if account.begin_sweep() {
+                let _sweeping = Sweeping(account);
                 self.pass(resource, &mut report);
-                account.end_sweep();
             }
         }
         report
@@ -91,9 +94,13 @@ impl Manager {
                 break;
             }
             let before = account.held();
-            answer(&batch, &kinds, resource, report);
+            let out = Out {
+                shared: &self.shared,
+                batch,
+            };
+            answer(&out.batch, &kinds, resource, report);
             freed = freed.saturating_add(before.saturating_sub(account.held()));
-            self.shared.settle(batch);
+            drop(out);
         }
         report.examined += scan.examined;
         report.freed.push((resource, freed));
@@ -108,6 +115,29 @@ impl Manager {
             sum.saturating_add(kind.census(resource).get(resource))
         });
         self.set_in_use(resource, in_use);
+    }
+}
+
+/// Gives a resource back when its sweep ends, also when a kind's callback panics (else no sweep
+/// would take it again).
+struct Sweeping<'a>(&'a Account);
+
+impl Drop for Sweeping<'_> {
+    fn drop(&mut self) {
+        self.0.end_sweep();
+    }
+}
+
+/// A batch out to its kinds: settled when dropped, also when a kind's callback panics (else its
+/// items would stay marked leaving, never to be let go).
+struct Out<'a> {
+    shared: &'a Shared,
+    batch: Vec<Taken>,
+}
+
+impl Drop for Out<'_> {
+    fn drop(&mut self) {
+        self.shared.settle(mem::take(&mut self.batch));
     }
 }
 

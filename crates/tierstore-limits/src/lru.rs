@@ -4,7 +4,7 @@
 //! the least recently used item as last indexed. A touch does not move an item: it raises the
 //! stamp in the item's [`Cell`] with one `fetch_max`, and the scan re-indexes an item it meets
 //! whose stamp is newer than its key (a second chance). An item the scan finds in use keeps its
-//! key: the scan never re-orders the list by itself. Each resource has a cursor, the key of the
+//! key: the scan moves an item only to the stamp of a later touch. Each resource has a cursor, the key of the
 //! last item its sweep examined, so the next pass starts after the items found in use and wraps
 //! to the front once it reaches the end. A lease's drop only marks its cell dead; the scan and
 //! [`Lru::reap_if_many`] take the dead slots out, under the manager's lock.
@@ -258,8 +258,11 @@ impl Lru {
             // state its lease or another pass gave it (a dead one is taken out later).
             let stamp = met.cell.stamp.load(Ordering::Acquire);
             let amount = met.cell.amount(scan.resource);
-            if stamp > met.key.0 || amount == 0 {
-                self.reindex(met.key, stamp);
+            let touched = stamp > met.key.0;
+            if touched || amount == 0 {
+                if touched {
+                    self.reindex(met.key, stamp);
+                }
                 continue;
             }
             match met.cell.state.compare_exchange(

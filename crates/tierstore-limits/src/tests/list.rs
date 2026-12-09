@@ -255,6 +255,23 @@ fn a_sweep_from_a_callback_skips_the_resource_being_swept_and_its_batch() {
     assert_eq!(held(&m, CacheDisk), 60);
 }
 
+/// A kind's callback that panics ends that sweep but leaves the resource and the batch's items as
+/// they were: the next sweep takes the resource again and lets go of items. Catches a resource
+/// left marked as being swept (no sweep would take it again) and items left marked leaving.
+#[test]
+fn a_panic_in_a_kind_callback_leaves_the_resource_and_its_batch_sweepable() {
+    let (m, store, kind) = setup(10);
+    let ids = store.fill(&m, kind, 10, 1);
+    store.on_let_go(Arc::new(|_: &[ItemRef]| panic!("the kind failed")));
+    let swept = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| m.sweep()));
+    assert!(swept.is_err());
+    assert_eq!(m.keys().len(), 10);
+    let report = m.sweep();
+    assert_eq!(report.let_go, 2);
+    assert_eq!(held(&m, Descriptors), 8);
+    assert!(store.has(ids[0]) && store.has(ids[1]));
+}
+
 /// An item handle finds the item while it lives and is of the type asked, and nothing else.
 /// Catches a handle that outlives its item or answers the wrong type.
 #[test]

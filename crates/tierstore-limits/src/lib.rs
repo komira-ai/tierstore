@@ -15,7 +15,8 @@
 //!   registers each of its items with [`Manager::register`], and a [`Lease::touch`] marks a use.
 //!   [`Manager::sweep`] lets go of the least recently used items that are not in use and free a
 //!   resource above [`HIGH_PERMILLE`] of its budget, down to [`LOW_PERMILLE`]; it never lets go of
-//!   an item in use, never re-orders the list by its own scan, examines at most [`SCAN_CAP`]
+//!   an item in use, moves an item only to the stamp of a later touch (an item it finds in use
+//!   keeps its place), examines at most [`SCAN_CAP`]
 //!   items a pass, and backs off from a resource whose pass freed nothing.
 //! - The accounts are exported per resource by [`Manager::render`].
 //!
@@ -55,8 +56,8 @@ pub use snapshot::{
 };
 pub use sweep::{HIGH_PERMILLE, LOW_PERMILLE, SCAN_CAP, SweepReport};
 
-/// The bytes of memory the manager's own bookkeeping takes per item on its list (a slot and a
-/// node of the order of recency). [`Manager::register`] charges it to [`Resource::Memory`] beside
+/// An estimate of the bytes of memory the manager's own bookkeeping takes per item on its list (a
+/// slot and a node of the order of recency). [`Manager::register`] charges it to [`Resource::Memory`] beside
 /// the item's own charge, so that the manager's own overhead is counted too, and a sweep of memory
 /// counts it as freed by letting the item go.
 pub const MANAGER_ITEM_BYTES: u64 = 64;

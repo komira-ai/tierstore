@@ -361,9 +361,8 @@ impl Manager {
     /// [`MANAGER_ITEM_BYTES`](crate::MANAGER_ITEM_BYTES) of memory for its place on the list.
     /// The sweep hands the kind `handle` to find the item; the list keeps it weak, so it never
     /// keeps the item alive. A new item ends the back-off of the sweep of each resource it is
-    /// charged. Takes the manager's lock briefly, so it is not called under a kind's lock that
-    /// a sweep's callback takes after the manager's (no callback runs with the manager's lock
-    /// held, so a kind's own lock is always the outer one).
+    /// charged. Takes the manager's lock briefly; a kind may call it under its own lock (the
+    /// manager's lock is always the last one taken, and no callback runs with it held).
     ///
     /// # Panics
     ///
