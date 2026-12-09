@@ -465,6 +465,8 @@ pub(super) struct Inner {
     passes: Mutex<()>,
     /// The room the read path beside this cache makes on the same file system, once attached.
     room: std::sync::OnceLock<Room>,
+    /// The room the entries of the read path beside it that no process has open leave there.
+    leftovers: std::sync::OnceLock<Room>,
     /// Whether this cache may write to its directory, and the lock that says so.
     hold: Hold,
     /// Where the S3 front's GETs of large objects that miss go, once attached (see `large`).
@@ -597,6 +599,7 @@ impl LocalCache {
             evicting: AtomicBool::new(false),
             passes: Mutex::new(()),
             room: std::sync::OnceLock::new(),
+            leftovers: std::sync::OnceLock::new(),
             hold: Hold::new(standing, opened.snapshot),
             large: std::sync::OnceLock::new(),
             served: std::sync::OnceLock::new(),

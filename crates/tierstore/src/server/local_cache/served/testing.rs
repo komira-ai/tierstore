@@ -58,13 +58,6 @@ pub(in crate::server) struct Served {
     /// The clock of the trees: their Prepares are stamped on it.
     pub clock: ManualClock,
     /// The directory of the read path, shared with every [`Served::beside`] of these trees.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        expect(
-            dead_code,
-            reason = "kept for its drop; only the Linux `beside` reads it"
-        )
-    )]
     dir: Arc<TestDir>,
 }
 
@@ -101,6 +94,18 @@ impl Served {
     pub(in crate::server) fn in_process(name: &str, budget: u64, free: u64) -> Self {
         let dir = Arc::new(TestDir::under(std::env::temp_dir(), name));
         Self::with(dir, budget, free, usize::MAX, ServedTrees::in_process)
+    }
+
+    /// Trees served in this process as [`Served::in_process`] makes them, by a second instance
+    /// over the read path of these, as [`Served::beside`] makes it.
+    pub(in crate::server) fn beside_in_process(&self, budget: u64, free: u64) -> Self {
+        Self::with(
+            self.dir.clone(),
+            budget,
+            free,
+            usize::MAX,
+            ServedTrees::in_process,
+        )
     }
 
     /// Trees made by `make` over a read path in `dir` as [`Served::new`] says, whose store keeps

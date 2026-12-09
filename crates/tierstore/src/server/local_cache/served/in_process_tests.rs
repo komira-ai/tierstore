@@ -324,3 +324,60 @@ async fn trees_read_in_this_process_let_go_of_their_packs_at_the_hand_over() {
     ));
     assert!(served.store.packs().is_empty(), "nothing was opened again");
 }
+
+/// The data file of an entry of a pack of its own (`cas/left/<n>`) that `served` opens and fills
+/// a cell of, and that nothing uses once this returns.
+fn leftover(served: &Served, n: u64) -> std::path::PathBuf {
+    let pack = Pack::new(&format!("cas/left/{n}"), &[1000, 2000, 3000]);
+    let (_, list) = list(&pack, &[]);
+    let spec = EntrySpec {
+        pack: packs(&list)[0].clone(),
+        size: list.pack_record(0).unwrap().pack_size,
+    };
+    let entry = served.store.open(&spec).unwrap();
+    for cell in entry.claim(CellRun { first: 0, count: 1 }) {
+        entry.publish(cell, pack.bytes()).unwrap();
+    }
+    served
+        .store
+        .entry(&spec.pack)
+        .unwrap()
+        .path(tierstore_journal::FileKind::Data)
+}
+
+/// Asserts the hand-over of an update over a node whose packs take what the device has free:
+/// the instance taken over from lets go of its entries at the hand-over and goes on running, and
+/// the instance that took over (the evictor lock is still the other's) serves a tree at once,
+/// once it took the cache's write role, and answers its read: its take counts the entries
+/// nobody has open, whose room is the device's, and its admission admits the tree; none is
+/// removed for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_instance_that_takes_over_serves_a_tree_over_the_entries_the_other_let_go() {
+    let first = Served::in_process("served-inproc-leftovers", 1 << 30, 1 << 40);
+    let left: Vec<_> = (0..4).map(|n| leftover(&first, n)).collect();
+    first.trees.hand_over();
+    wait_until("the hand-over lets go", || !first.trees.letting_go()).await;
+    assert!(first.store.packs().is_empty(), "every entry is let go");
+    let second = first.beside_in_process(1 << 30, 0);
+    second.trees.took_over();
+    second.trees.counted(1).await;
+    let pack = pack();
+    let (digest, list) = list(&pack, &[]);
+    second.trees.known(digest, "jobs", list.clone());
+    let session = second.trees.open(&digest).await.unwrap();
+    assert!(second.trees.reserved() > 0);
+    assert!(
+        second.store.closed_bytes() > 0,
+        "the entries let go of are counted"
+    );
+    assert!(left.iter().all(|data| data.exists()), "and none is removed");
+    let entry = second.store.entry(&packs(&list)[0]).unwrap();
+    for cell in entry.claim(CellRun { first: 0, count: 1 }) {
+        entry.publish(cell, pack.bytes()).unwrap();
+    }
+    let tool = node(&list, "bin/tool");
+    assert_eq!(
+        session.read(tool, 0, 16).await.unwrap(),
+        pack.content(0)[..16].to_vec()
+    );
+}

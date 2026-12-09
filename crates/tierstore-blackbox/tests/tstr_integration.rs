@@ -39,7 +39,7 @@ use tierstore::{
     BlobSource, BuiltTree, ContentStore as _, ExtraBlob, Mode, NewEntry, NewKind, TreeDigest,
     TreeLimits, build_tree, input_tree, tree_record_key, write_tree_records,
 };
-use tierstore_blackbox::live::{Live, Setup};
+use tierstore_blackbox::live::{Live, Setup, Tuning};
 use tierstore_blackbox::provider::source;
 use tierstore_blackbox::rig::Rig as _;
 use tierstore_blackbox::tree::Tree;
@@ -235,6 +235,7 @@ async fn start(name: &str) -> Option<Rig> {
         handover_wait: Duration::from_secs(30),
         farm: false,
         job: Vec::new(),
+        tuning: Tuning::default(),
     };
     let command = Box::new(move |file: &Path| {
         let mut command = Command::new(&binary);
