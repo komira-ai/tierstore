@@ -16,6 +16,10 @@
 //!   (one batch of `PUNCH` records, one journal `fsync`, then the hole punches) and CAS
 //!   `evicting -> absent`. The storage tier is not told: it does not evict for capacity, so a
 //!   hold sends no `touch` (7, 10.5).
+//! - [`Evictor::evict_to`]`(unheld_target, target)`: the same, with whole unheld entries removed
+//!   down to the lower of the two targets and held cells punched only past `target`, so a caller
+//!   lets go of what nothing holds down to a low water mark without punching a held cell while
+//!   the cache is within its budget.
 //! - [`Admission::reserve`]`(estimate)`: the question a scheduler asks before it assigns work to this node. The
 //!   estimate is the cells the work needs minus those already `present`, in bytes. It is refused
 //!   (`oversize`) when it exceeds the budget, (`budget`) when the bytes already reserved plus it

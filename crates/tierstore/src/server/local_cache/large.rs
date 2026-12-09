@@ -57,6 +57,7 @@ mod book;
 mod cells;
 mod committed;
 mod entries_open;
+mod marks;
 pub(crate) mod stack;
 pub(crate) mod upstream;
 mod wants_text;
