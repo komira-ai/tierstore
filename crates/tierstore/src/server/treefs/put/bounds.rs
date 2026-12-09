@@ -54,9 +54,24 @@ pub(super) const MOST_COMMITTED: usize = 262_144;
 /// directories), from which a request by its number or a lookup of its path tells of it again as
 /// it was, under the number it had. Only when no directory may go is a lookup of a new one
 /// answered that the name is not there (`ENOENT`), a `mkdir` `EDQUOT`; a directory already told
-/// of is never refused.
+/// of is never refused. The bound is the backstop of a burst between two sweeps: a sweep that finds
+/// the table above its high mark ([`PUT_DIRS_HIGH_PERCENT`]) first lets go of the least recently
+/// named directories that may go, however far back, down to its low mark
+/// ([`PUT_DIRS_LOW_PERCENT`]).
 #[cfg(any(target_os = "linux", test))]
 pub(super) const MOST_PUT_DIRS: usize = 65_536;
+
+/// The share of the directories' bound, in percent, above which a sweep lets go of the least
+/// recently named directories that may go (`space_dirs.rs`): 90, so 58,982 of [`MOST_PUT_DIRS`].
+/// The table keeps room below its bound this way, so that a job start between two sweeps neither
+/// lets go of a directory under the lock nor finds the bound with none that may go.
+#[cfg(any(target_os = "linux", test))]
+pub(super) const PUT_DIRS_HIGH_PERCENT: usize = 90;
+
+/// The share of the directories' bound, in percent, that a sweep above the high mark
+/// ([`PUT_DIRS_HIGH_PERCENT`]) brings the table down to: 80, so 52,428 of [`MOST_PUT_DIRS`].
+#[cfg(any(target_os = "linux", test))]
+pub(super) const PUT_DIRS_LOW_PERCENT: usize = 80;
 
 /// What one bounded table holds now.
 #[cfg(any(target_os = "linux", test))]

@@ -5,10 +5,15 @@
 //! until its bound refused every new job's directory. So the table lets go of a directory the
 //! kernel may still hold when one of these is true:
 //!
-//! - it is the least recently named directory that may go, and a new directory finds the table at
-//!   its bound (`MOST_PUT_DIRS`, `bounds.rs`);
 //! - no request named it for the stage TTL (`fs.put.stage_ttl_secs`, longer than any job), at a
-//!   sweep.
+//!   sweep;
+//! - it is among the least recently named directories that may go, and a sweep finds the table
+//!   above its high mark (`PUT_DIRS_HIGH_PERCENT` of `MOST_PUT_DIRS`, `bounds.rs`): the sweep walks
+//!   the table from the least recently named on, as far as it must, and lets go of those that may
+//!   go until the table is at its low mark (`PUT_DIRS_LOW_PERCENT`), so that a job start finds
+//!   room;
+//! - it is the least recently named directory that may go, and a new directory finds the table at
+//!   its bound (`MOST_PUT_DIRS`): the backstop of a burst between two sweeps.
 //!
 //! A directory may go only when its answer stays the same once it is gone ([`PutSpace::may_let_go`]):
 //! it is at or under a prefix and not the prefix itself, no name of the store is at or below it,
@@ -27,12 +32,32 @@
 //! request names a directory when it looks it up or asks by its number, so the one a running job
 //! uses is the last to go.
 
+use super::super::bounds::{PUT_DIRS_HIGH_PERCENT, PUT_DIRS_LOW_PERCENT};
 use super::{Dir, PutSpace, State, parent_of};
 use crate::server::treefs::locked;
 
 /// The most directories a new directory at the bound looks at, the least recently named first,
 /// for one that may go. One that may not go is counted as named now, so the next looks past it.
-const MOST_LOOKED_AT: usize = 64;
+pub(super) const MOST_LOOKED_AT: usize = 64;
+
+/// The high and low marks of a table of `most` directories ([`PUT_DIRS_HIGH_PERCENT`] and
+/// [`PUT_DIRS_LOW_PERCENT`] of it, rounded down).
+pub(super) fn marks(most: usize) -> (usize, usize) {
+    (
+        most * PUT_DIRS_HIGH_PERCENT / 100,
+        most * PUT_DIRS_LOW_PERCENT / 100,
+    )
+}
+
+/// What a sweep's trim of a table above its high mark did.
+#[derive(Debug, Default)]
+struct Trim {
+    /// The directories it let go of.
+    gone: u64,
+    /// When it walked the whole table and stayed above the low mark: the directories it found
+    /// that may not go.
+    short: Option<u64>,
+}
 
 /// When a request last named a directory.
 #[derive(Clone, Copy, Debug)]
@@ -120,6 +145,31 @@ impl PutSpace {
         false
     }
 
+    /// Lets go of the least recently named directories that may go, at `now`, while the table is
+    /// above its low mark, when it is above its high mark (see the module).
+    fn trim(&self, state: &mut State, now: u64) -> Trim {
+        let (high, low) = marks(state.most_dirs);
+        let mut trim = Trim::default();
+        if state.dirs.len() <= high {
+            return trim;
+        }
+        let oldest: Vec<u64> = state.by_use.iter().map(|&(_, ino)| ino).collect();
+        let mut oldest = oldest.into_iter();
+        let mut kept = 0_u64;
+        while state.dirs.len() > low {
+            let Some(ino) = oldest.next() else {
+                trim.short = Some(kept);
+                break;
+            };
+            if self.try_let_go(state, ino, now) {
+                trim.gone += 1;
+            } else {
+                kept += 1;
+            }
+        }
+        trim
+    }
+
     /// Tells of the directory `ino` again, as the record of those let go of kept it, at `now`:
     /// whether the record had it. At the bound it first lets go of another that may go; when none
     /// may, the table holds one more than its bound, a directory the record held (so the two hold
@@ -142,9 +192,10 @@ impl PutSpace {
         true
     }
 
-    /// Lets go of the directories no request named for the stage TTL that may go, forgets those
-    /// let go of `LET_GO_KEPT` (`let_go.rs`) before, and says what changed
-    /// since the sweep before.
+    /// Lets go of the directories no request named for the stage TTL that may go, then, above the
+    /// high mark, of the least recently named that may go down to the low mark, forgets those let
+    /// go of `LET_GO_KEPT` (`let_go.rs`) before, and says what changed since the sweep before (and,
+    /// when the trim stayed above the low mark, how many directories may not go).
     pub(super) fn sweep_dirs(&self) {
         let now = self.clock.now();
         let ttl = super::millis(self.store.settings.stage_ttl);
@@ -161,6 +212,7 @@ impl PutSpace {
                 idle_gone += 1;
             }
         }
+        let trim = self.trim(&mut state, now);
         let _ = state.let_go.expire(now);
         let full_gone = state.dirs_let_go_full - state.dirs_said_full;
         state.dirs_said_full = state.dirs_let_go_full;
@@ -170,12 +222,25 @@ impl PutSpace {
         state.dirs_said_forgotten = state.let_go.forgotten();
         let (held, most, kept) = (state.dirs.len(), state.most_dirs, state.let_go.gauge().held);
         drop(state);
-        if idle_gone > 0 || full_gone > 0 || recalled > 0 || forgotten > 0 {
+        let (high, low) = marks(most);
+        let trimmed = trim.gone;
+        let short = trim.short.map_or_else(String::new, |stuck| {
+            format!(", above its low mark as {stuck} it holds may not go")
+        });
+        if idle_gone > 0
+            || trimmed > 0
+            || trim.short.is_some()
+            || full_gone > 0
+            || recalled > 0
+            || forgotten > 0
+        {
             tracing::info!(
                 "tierstore fs: the put directory let go of {idle_gone} directories the kernel \
-                 holds and no request named for the stage TTL and {full_gone} at its bound of \
-                 {most}, told of {recalled} again that a request named, and forgot {forgotten} it \
-                 had let go of, since the last sweep: it holds {held} and keeps {kept} let go of"
+                 holds and no request named for the stage TTL, {trimmed} of the least recently \
+                 named above its high mark of {high} down to its low mark of {low}, and \
+                 {full_gone} at its bound of {most}, told of {recalled} again that a request \
+                 named, and forgot {forgotten} it had let go of, since the last sweep: it holds \
+                 {held}{short} and keeps {kept} let go of"
             );
         }
     }
