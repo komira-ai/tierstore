@@ -180,6 +180,7 @@ async fn an_entry_whose_close_fails_is_let_go_all_the_same() {
         .path(FileKind::SnapshotTemp);
     std::fs::create_dir(&blocker).expect("a directory");
     std::fs::write(blocker.join("x"), b"x").expect("a file in it");
+    // A fold of the entry's journal would fail on the blocker: the let-go tries none.
     let in_use = first_served.store.entry(&pack).expect("the pack's entry");
     hand_over(&first).await;
     assert_eq!(first_served.store.packs(), vec![pack.clone()]);

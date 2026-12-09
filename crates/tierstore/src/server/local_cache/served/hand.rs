@@ -32,9 +32,9 @@
 //! the engine under way, which the hand-over does not cancel (the engine has no way to): a
 //! Prepare's fill keeps its pack until the fill ends. Until then the successor's `open-pack` of
 //! that pack is refused, and the provider's next `Mount` of the tree opens it again. A let-go that
-//! folded each entry, one after the other, kept every entry it had not reached yet locked: two
-//! thousand entries took one pass 14 s, through which the successor's opens of a tree's packs were
-//! refused one pack further on at each try.
+//! folded each entry, one after the other (a snapshot written and synced each), kept every entry
+//! it had not reached yet locked, so the successor's opens of a tree's packs were refused one pack
+//! further on at each try until its last fold.
 //!
 //! **The take.** The successor counts as room for its admission what this instance let go of: when
 //! it takes the cache's write role (`LocalCache::take_handed`), after `written`, its

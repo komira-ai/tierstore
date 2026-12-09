@@ -803,8 +803,8 @@ impl Evicting {
 
     /// One pass: the let-go of the entries nothing uses any more, every one once the served trees
     /// are handed over, dropped with no fold (an entry a fill or a read still used at the
-    /// hand-over is let go by the first pass after; `served/hand.rs`), and before, the least recently used past [`KEEP_OPEN`], at most
-    /// [`LET_GO_PER_PASS`] of them; then the eviction of [`evict_for`](Self::evict_for), for the
+    /// hand-over is let go by the first pass after; `served/hand.rs`), and before, the least
+    /// recently used past [`KEEP_OPEN`], at most [`LET_GO_PER_PASS`] of them; then the eviction of [`evict_for`](Self::evict_for), for the
     /// floor alone, after which `tierstore_closed_bytes` is set. Its commit comes first so that no
     /// round of the committer writes the journal of an entry the pass removed, which would be left
     /// without its data. An entry let go of keeps its files, and is counted closed until it is

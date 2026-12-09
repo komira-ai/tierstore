@@ -121,6 +121,9 @@ pub struct InProcStore {
     /// Notified each time a let-go has closed an entry and taken its pack out of
     /// [`Entries::closing`].
     closed: Condvar,
+    /// Held by a [`Self::count_left`] for the whole of its count: two walks at once would each
+    /// find the data file the other is looking at locked, and forget an entry counted.
+    counting: Mutex<()>,
     holders: Mutex<BTreeMap<HolderId, Arc<dyn HolderCounters>>>,
     /// The most entries open at once, those closing included (module docs).
     open_most: usize,
@@ -146,6 +149,7 @@ impl InProcStore {
             punch,
             entries: Mutex::new(Entries::default()),
             closed: Condvar::new(),
+            counting: Mutex::new(()),
             holders: Mutex::new(BTreeMap::new()),
             open_most: usize::MAX,
             refused: AtomicU64::new(0),
@@ -349,7 +353,8 @@ impl InProcStore {
     /// of its files (under the map), to count it closed. It is what a crash leaves: the next open
     /// of a pack replays its journal, whose committed cells come back, and folds it then. The
     /// process an update takes over from calls it while its successor waits for the node's writes
-    /// to end; a fold per entry, of thousands, is minutes of `fdatasync` there. What a fold would
+    /// to end, and at each pass of its evictor after that, for the entries in use then; a fold per
+    /// entry, of thousands, is minutes of `fdatasync` there. What a fold would
     /// have recorded and the journal does not is lost: the entry's last use since its last fold,
     /// and a failed recheck, which is checked again. How many were dropped.
     ///
@@ -394,9 +399,10 @@ impl InProcStore {
     /// takes the write role, while the process it took over from still runs (what that one let go
     /// of at the hand-over is then unlocked), and the evictor when it takes the evictor lock. The
     /// directory is read, and each data file locked and let go, without the map of entries; the
-    /// entries found are counted under it, so an entry opened meanwhile is not. What it counted
-    /// that was not counted before.
+    /// entries found are counted under it, so an entry opened meanwhile is not. One count runs at
+    /// a time. What it counted that was not counted before.
     pub fn count_left(&self) -> ClosedEntries {
+        let _counting = lock(&self.counting);
         let own = self.own();
         let found = closed::unlocked_in(&self.dir, &own);
         let mut map = lock(&self.entries);
