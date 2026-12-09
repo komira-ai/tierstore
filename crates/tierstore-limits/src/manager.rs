@@ -13,6 +13,7 @@ use crate::charge::Charge;
 use crate::kind::{Kind, KindId};
 use crate::lease::Lease;
 use crate::lru::{Cell, Lru, Scan, Taken};
+use crate::queue::Blocking;
 use crate::refusal::Over;
 use crate::resource::Resource;
 use crate::snapshot::{Row, Snapshot};
@@ -227,6 +228,18 @@ impl Builder {
     pub fn on_pressure(mut self, pressure: Pressure) -> Builder {
         self.pressure = pressure;
         self
+    }
+
+    /// Runs the room-making of [`Manager::admit`] on `blocking` (not yet written).
+    #[must_use]
+    pub fn blocking(self, _blocking: Arc<dyn Blocking>) -> Builder {
+        todo!()
+    }
+
+    /// Sets the most requests that wait in one queue of [`Manager::admit`] (not yet written).
+    #[must_use]
+    pub fn queue_limit(self, _n: usize) -> Builder {
+        todo!()
     }
 
     /// The manager.
@@ -477,6 +490,12 @@ impl Manager {
     #[cfg(test)]
     pub(crate) fn keys(&self) -> Vec<(u64, crate::ItemId)> {
         self.shared.inner().lru.keys()
+    }
+
+    /// How many requests wait in the queues, and what they need of `resource` together.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self, _resource: Resource) -> (u64, u64) {
+        todo!()
     }
 }
 

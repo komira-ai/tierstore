@@ -40,8 +40,11 @@ mod kind;
 mod lease;
 mod lru;
 mod manager;
+mod pool;
+mod queue;
 mod refusal;
 mod resource;
+mod room;
 mod snapshot;
 mod sweep;
 
@@ -49,8 +52,11 @@ pub use charge::{Charge, MAX_PARTS};
 pub use kind::{ItemId, ItemRef, Kind, KindId, LetGo};
 pub use lease::Lease;
 pub use manager::{Builder, Manager, Pressure, Reservation, Source};
+pub use pool::Owner;
+pub use queue::{Blocking, BoxFuture};
 pub use refusal::{Over, Refusal, Why};
 pub use resource::{Overlap, Resource};
+pub use room::{INLINE_BATCH, RoomResult};
 pub use snapshot::{
     BUDGET, CARVED, HELD, IN_USE, IN_USE_PEAK, REFUSALS, Row, SWEEP_STUCK, Snapshot, UNUSED, WAITS,
 };
