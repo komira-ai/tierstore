@@ -371,6 +371,9 @@ pub struct FdStore {
     entries: Mutex<BTreeMap<PackId, Arc<FdEntry>>>,
     /// `open` fails with an I/O error.
     pub fail_open: AtomicBool,
+    /// When not 0, `open` is refused as by a store that holds this many entries open, every one
+    /// in use.
+    pub full_at: AtomicUsize,
     /// Entries are made without descriptors (as the in-process store's are).
     pub no_fds: AtomicBool,
     /// `register_holder` fails.
@@ -405,6 +408,13 @@ impl EntryStore for FdStore {
                 pack: spec.pack.clone(),
                 op: "open",
                 source: io::Error::from(io::ErrorKind::PermissionDenied),
+            });
+        }
+        let full_at = self.full_at.load(Ordering::SeqCst);
+        if full_at != 0 {
+            return Err(EntryError::TooManyOpen {
+                pack: spec.pack.clone(),
+                open: full_at,
             });
         }
         let inner = self.inner.open(spec)?;

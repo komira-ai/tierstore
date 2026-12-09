@@ -11,6 +11,8 @@
 //! - a frame accepted with the wrong descriptor count, magic, version or an unknown kind;
 //! - a truncated frame that decodes, or reports the wrong number of bytes needed;
 //! - a body of more than `MAX_BODY` bytes accepted either way, or the exact maximum refused;
+//! - a full open-entry budget sent without its three numbers, or with them in another order, or
+//!   words of it that do not say how full the budget is;
 //! - an unknown class, wait outcome or refusal code accepted, a non-UTF-8 tree accepted, bytes
 //!   after the body ignored, a body that ends inside a field read past its end;
 //! - a tree reference of more than 65535 bytes truncated instead of refused;
@@ -109,6 +111,17 @@ fn all_messages() -> Vec<Message> {
         RefusalCode::UnknownHandle,
         RefusalCode::BadRegion,
         RefusalCode::NotHandshaken,
+        RefusalCode::OpenEntriesFull {
+            budget: 1536,
+            held: 1536,
+            needed: 1,
+        },
+        RefusalCode::OpenEntriesFull {
+            budget: u64::MAX,
+            held: 0,
+            needed: u64::MAX,
+        },
+        RefusalCode::EntryFailed,
     ] {
         v.push(Message::Refused { code });
     }
@@ -362,11 +375,63 @@ fn an_unknown_wait_outcome_is_refused() {
 
 #[test]
 fn an_unknown_refusal_code_is_refused() {
-    for code in [0u16, 7, 0x100, u16::MAX] {
+    for code in [0u16, 9, 0x100, u16::MAX] {
         assert_eq!(
             Frame::decode(&raw(134, 0, &code.to_le_bytes())),
             Err(WireError::Invalid("unknown refusal code"))
         );
+    }
+}
+
+/// Asserts the bytes of the refusals after the code: none for a refusal with no numbers, and for
+/// a full open-entry budget its budget, what it holds and what the request needed, a `u64` each
+/// in that order. Catches a full budget sent as its code alone, or its numbers in another order.
+#[test]
+fn a_full_open_entry_budget_carries_its_three_numbers_after_its_code() {
+    let body_of = |code| {
+        let bytes = frame(Message::Refused { code }).encode().expect("encodes");
+        bytes[4 + FRAME_HEADER_LEN..].to_vec()
+    };
+    let mut want = 7u16.to_le_bytes().to_vec();
+    for n in [1536u64, 1530, 2] {
+        want.extend_from_slice(&n.to_le_bytes());
+    }
+    let full = RefusalCode::OpenEntriesFull {
+        budget: 1536,
+        held: 1530,
+        needed: 2,
+    };
+    assert_eq!(body_of(full), want);
+    assert_eq!(body_of(RefusalCode::EntryFailed), 8u16.to_le_bytes());
+    assert_eq!(body_of(RefusalCode::UnknownPack), 3u16.to_le_bytes());
+}
+
+/// Asserts the words of every refusal, by exact equality: its name, and for a full open-entry
+/// budget the budget, what it holds, what the request needed and that it may be asked again.
+/// Catches a full budget whose words do not say which budget, or how full.
+#[test]
+fn each_refusal_says_its_name_and_a_full_budget_says_how_full() {
+    let cases = [
+        (RefusalCode::Version, "Version"),
+        (RefusalCode::ListVersionUnsupported, "ListVersionUnsupported"),
+        (RefusalCode::UnknownPack, "UnknownPack"),
+        (RefusalCode::UnknownHandle, "UnknownHandle"),
+        (RefusalCode::BadRegion, "BadRegion"),
+        (RefusalCode::NotHandshaken, "NotHandshaken"),
+        (RefusalCode::EntryFailed, "EntryFailed"),
+        (
+            RefusalCode::OpenEntriesFull {
+                budget: 1536,
+                held: 1536,
+                needed: 1,
+            },
+            "OpenEntriesFull: the open-entry budget of the server's store is full: 1536 entries \
+             of 1536 held, every one in use, and the request needs 1 more; ask again once holders \
+             let go",
+        ),
+    ];
+    for (code, words) in cases {
+        assert_eq!(code.to_string(), words);
     }
 }
 

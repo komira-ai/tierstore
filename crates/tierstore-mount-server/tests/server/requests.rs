@@ -7,7 +7,7 @@
 //! engine with its class, client and rank and its runs clipped to the pack, and not at all when none
 //! is inside; every refusal of `open-pack` has its exact code (unknown tree, a list that is not L2,
 //! no such pack, another cell size, a bad or changed region, an entry that cannot be opened or has
-//! no descriptors, another holder) and takes no hold; another holder's handle is refused; two
+//! no descriptors, a full open-entry budget with its numbers, another holder) and takes no hold; another holder's handle is refused; two
 //! concurrent `open-pack`s of one pack get one handle and one hold; a listening socket serves
 //! connections.
 
@@ -280,19 +280,46 @@ async fn each_open_pack_refusal_has_its_code_and_takes_no_hold() {
     assert_eq!(fx.store.holders_of(0), 1);
 }
 
+/// Asserts that an entry the store fails to open (an I/O error) is refused `EntryFailed`, not as
+/// a pack that does not exist, and one with no descriptors `UnknownPack`; neither takes a hold.
+/// Catches a failing store told to the mount as a missing pack.
 #[tokio::test]
 async fn an_entry_that_cannot_be_opened_or_has_no_descriptors_is_refused() {
     let fx = Fixture::new();
     let (mount, mut conn) = mounted(&fx, 1).await;
     fx.store.fail_open.store(true, Ordering::SeqCst);
     let (reply, _) = conn.call(mount.open(0, 0), &[]).await;
-    assert_eq!(reply.message, refused(RefusalCode::UnknownPack));
+    assert_eq!(reply.message, refused(RefusalCode::EntryFailed));
     fx.store.fail_open.store(false, Ordering::SeqCst);
     fx.store.no_fds.store(true, Ordering::SeqCst);
     let (reply, fds) = conn.call(mount.open(1, 0), &[]).await;
     assert_eq!(reply.message, refused(RefusalCode::UnknownPack));
     assert!(fds.is_empty());
     assert_eq!(fx.store.holders_of(1), 0);
+}
+
+/// Asserts that an `open-pack` the store refuses because every entry it keeps open is in use is
+/// refused `OpenEntriesFull` with the store's budget, the entries it holds and the one more the
+/// open needs, takes no hold and passes no descriptor; and that the same request, asked again once
+/// the store has room, opens the pack. Catches a full budget refused as `UnknownPack`, or a
+/// refusal that leaves the holder unable to open the pack later.
+#[tokio::test]
+async fn an_open_at_a_full_open_entry_budget_is_refused_with_the_budget_and_opens_later() {
+    let fx = Fixture::new();
+    let (mount, mut conn) = mounted(&fx, 1).await;
+    fx.store.full_at.store(4, Ordering::SeqCst);
+    let (reply, fds) = conn.call(mount.open(0, 0), &[]).await;
+    let full = RefusalCode::OpenEntriesFull {
+        budget: 4,
+        held: 4,
+        needed: 1,
+    };
+    assert_eq!(reply.message, refused(full));
+    assert!(fds.is_empty());
+    assert_eq!(fx.store.holders_of(0), 0);
+    fx.store.full_at.store(0, Ordering::SeqCst);
+    open(&mut conn, &mount, 0).await;
+    assert_eq!(fx.store.holders_of(0), 1);
 }
 
 #[tokio::test]

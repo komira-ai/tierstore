@@ -346,13 +346,12 @@ async fn with_none_the_first_read_is_timed_from_the_prepare_not_the_mount() {
     assert_eq!(served.touched(), ((1, 0), (1, 0.5)));
 }
 
-/// The pack of the rig's tree, with an entry of it opened in the read path's store at another
-/// size than the tree's list says: an open of the tree's session fails on it until it is removed.
+/// The pack of the rig's tree, the only one, and its size, as the tree's list names them.
 #[expect(
     clippy::expect_used,
     reason = "a test helper: the module is cfg(all(test, linux)), which allow-expect-in-tests does not see"
 )]
-fn unopenable(rig: &Rig, served: &Served) -> PackId {
+fn pack_of(rig: &Rig) -> (PackId, u64) {
     let v2 = super::testing::list_of(&rig.bench.pack)
         .encode_v2()
         .expect("a list");
@@ -363,9 +362,20 @@ fn unopenable(rig: &Rig, served: &Served) -> PackId {
         key: record.key,
         root: l2.pack_root(0).expect("the pack's root"),
     };
+    (pack, record.pack_size)
+}
+
+/// The pack of the rig's tree, with an entry of it opened in the read path's store at another
+/// size than the tree's list says: an open of the tree's session fails on it until it is removed.
+#[expect(
+    clippy::expect_used,
+    reason = "a test helper: the module is cfg(all(test, linux)), which allow-expect-in-tests does not see"
+)]
+fn unopenable(rig: &Rig, served: &Served) -> PackId {
+    let (pack, size) = pack_of(rig);
     let spec = EntrySpec {
         pack: pack.clone(),
-        size: record.pack_size + 1,
+        size: size + 1,
     };
     served.store.open(&spec).expect("an entry of another size");
     pack
@@ -420,6 +430,49 @@ async fn a_session_that_cannot_be_opened_is_unavailable_and_the_next_mount_prepa
         1
     );
     assert_eq!(unavailable(&rig, "store_failed"), "1");
+}
+
+/// Asserts that a tree whose pack the read path's store cannot open because every entry it keeps
+/// open (one here) is in use is answered `UNAVAILABLE` (`store_failed`, a failure that may pass)
+/// with words that name the open-entry budget, the entries it holds and the one more the open
+/// needs, holds no entry of the tree; and that once the entry in use is let go, the next `Mount`
+/// opens the tree. Catches a full budget answered as a pack that does not exist (`UnknownPack`),
+/// or one the provider does not ask again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_open_entry_budget_is_unavailable_with_its_numbers_and_the_next_mount_opens_the_tree()
+{
+    let rig = Rig::with("prov-served-full", TreesConfig::default(), |_| {}).await;
+    let served = Served::open_most("prov-served-full-served", 1 << 30, 1 << 40, 1);
+    assert!(rig.bench.rig.cache.serve_trees(served.trees.clone()));
+    let other = EntrySpec {
+        pack: PackId {
+            key: tierstore_fetch_api::ids::PackKey("cas/other".to_owned()),
+            root: tierstore_fetch_api::ids::PackRoot::Digest([1; 32]),
+        },
+        size: 1,
+    };
+    let in_use = served.store.open(&other).expect("the entry in use");
+    let (pack, _) = pack_of(&rig);
+    rig.prepared("js.1", 0);
+    let Err(ProviderError::Unavailable(why)) = rig.provider.mount(source("js.1", 0)).await else {
+        panic!("a tree whose pack is refused at the budget is mounted");
+    };
+    assert_eq!(
+        why,
+        format!(
+            "the tree could not be opened: tree pack 0: the server refused open-pack of {pack:?}: \
+             OpenEntriesFull: the open-entry budget of the server's store is full: 1 entries of 1 \
+             held, every one in use, and the request needs 1 more; ask again once holders let go"
+        )
+    );
+    assert_eq!(unavailable(&rig, "store_failed"), "1");
+    assert_eq!(holders(&served, &pack), 0);
+    drop(in_use);
+    rig.provider
+        .mount(source("js.1", 0))
+        .await
+        .expect("mounted");
+    assert_eq!(holders(&served, &pack), 1);
 }
 
 /// Asserts that with `trees.prepare_prefetch = "none"`, a first `Mount` that cannot open the
