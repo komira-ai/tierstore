@@ -47,7 +47,7 @@ mod pause;
 mod protocol;
 mod space;
 
-pub use admission::{Admission, Reservation, ReserveError};
+pub use admission::{Admission, Reservation, ReserveError, Room};
 pub use config::{CELL_BYTES, EvictConfig};
 pub use evictor::{EvictError, EvictFailure, EvictReport, Evictor};
 pub use lock::{EVICTOR_LOCK, EvictorLock, LockError};

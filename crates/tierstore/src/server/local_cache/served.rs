@@ -900,6 +900,12 @@ impl ServedTrees {
     pub(in crate::server) fn reserved(&self) -> u64 {
         self.admission.held_bytes()
     }
+
+    /// The admission the sessions reserve their bytes from.
+    #[cfg(test)]
+    pub(in crate::server) fn admission(&self) -> Admission {
+        self.admission.clone()
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

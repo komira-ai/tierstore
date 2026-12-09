@@ -62,6 +62,8 @@ pub(crate) mod upstream;
 mod wants_text;
 
 #[cfg(test)]
+mod admission_room_tests;
+#[cfg(test)]
 mod book_tests;
 #[cfg(test)]
 mod cells_tests;

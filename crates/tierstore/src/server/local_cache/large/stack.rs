@@ -664,6 +664,13 @@ impl Stack {
         self.evicting.budget
     }
 
+    /// The node cache's families of the read path's registry.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn cache_metrics(&self) -> &Cache {
+        &self.evicting.cache
+    }
+
     /// Whether this process holds the evictor lock.
     #[cfg(test)]
     #[must_use]

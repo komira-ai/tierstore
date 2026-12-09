@@ -1,7 +1,7 @@
 //! [`Admission`]: `reserve` at job assignment (section 7).
 
 use std::io;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use tierstore_fetch_api::entry::EntryStore;
 use tierstore_metrics::Cache;
@@ -69,6 +69,12 @@ impl ReserveError {
     }
 }
 
+/// Room asked of what else holds bytes on the cache device and can let go of them (the object
+/// cache beside this one): called with the bytes the device is to have free, it lets go of what
+/// nothing uses, the least recently used first, until the device has them free or it has nothing
+/// left that it may let go of. What it made is read from the device after it.
+pub type Room = Arc<dyn Fn(u64) + Send + Sync>;
+
 struct Inner {
     config: EvictConfig,
     store: Arc<dyn EntryStore>,
@@ -76,6 +82,8 @@ struct Inner {
     metrics: Arc<Cache>,
     /// The bytes of every live [`Reservation`].
     held: Mutex<u64>,
+    /// The room asked before a refusal for `enospc`, once attached.
+    room: OnceLock<Room>,
 }
 
 impl Inner {
@@ -141,8 +149,15 @@ impl Admission {
                 device,
                 metrics,
                 held: Mutex::new(0),
+                room: OnceLock::new(),
             }),
         }
+    }
+
+    /// Asks `room` for the free bytes the device lacks before a refusal for `enospc`. Once only:
+    /// whether this call attached it.
+    pub fn share_room(&self, room: Room) -> bool {
+        self.inner.room.set(room).is_ok()
     }
 
     /// The bytes every live reservation holds.
