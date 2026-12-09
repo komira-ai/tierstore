@@ -335,12 +335,14 @@ fn a_count_again_looks_again_at_the_entries_left_it_counted() {
     );
 
     assert_eq!(s.count_left(), ClosedEntries::default(), "nothing new");
-    assert_eq!(s.closed_bytes(), on_disk(&grown) + on_disk(&kept));
+    // Measured before the removal below, which takes the files away.
+    let counted = on_disk(&grown) + on_disk(&kept);
+    assert_eq!(s.closed_bytes(), counted);
     assert_eq!(
         s.remove_closed(u64::MAX),
         ClosedEntries {
             entries: 2,
-            bytes: on_disk(&grown) + on_disk(&kept)
+            bytes: counted
         },
         "the two counted are the two it can remove"
     );
