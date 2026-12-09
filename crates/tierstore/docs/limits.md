@@ -1,14 +1,10 @@
 # Limits
 
-This page has two parts. The first part is how tierstore bounds what it holds: the policy (the
-end state), the table of every bound of descriptors, disk and counts, how the policy works, the
-order of the work, and the open questions. The second part is what tierstore does not do, so that you can decide
-before you depend on it.
+This page has two parts. The first part is how tierstore bounds what it holds: the policy (the end state), what is true now, the table of every bound of descriptors, disk and counts, how it works, the order of the work, and the open questions. The second part is what tierstore does not do, so that you can decide before you depend on it.
 
 How a number is known:
 
-- **measured**: read on the nine nodes of the build farm, in single reads over four minutes of one
-  day. These are samples. Nobody read a peak.
+- **measured**: read on the nine nodes of the build farm, in single reads over four minutes of one day. These are samples. Nobody read a peak.
 - **inferred**: not read on a host. The text says where the number comes from.
 - **estimate**: from the code: the bytes of one item times the bound.
 - **fixed**: set by a protocol, a format or the kernel. It does not change.
@@ -16,232 +12,69 @@ How a number is known:
 
 ## The policy
 
-This is the end state. Most of it is not built yet. [The order of work](#the-order-of-work) says
-what comes first.
+This is the end state, decided and not built yet. Every limit is a criterion of one LRU, kept by one resource-budget manager. The [design](https://github.com/komira-ai/tierstore/blob/main/docs/design/resource-budgets.md) says how it works and lists the order of the work.
 
-1. **A bound guards a real limit, and this page names that limit.** At start, tierstore reads the
-   real limit and logs it: the open-file limit of the process (`getrlimit`; on macOS the lower of
-   the soft limit and `kern.maxfilesperproc`), the memory and the disk. A budget comes from the
-   real limit, not from a constant. Nobody sets a share of a pool (for example, half of the
-   descriptors for packs) until the peak of what is in use is measured. Until then the bound of
-   open pack entries is the open-file limit on Linux, and a conservative fixed bound on macOS. A
-   limit of a format, a protocol or the kernel (the length of an S3 key, 253 descriptors in one
-   message, 2^24 entries in a tree) stays a constant, marked as fixed.
-2. **Each item is unused or in use.** An item is *in use* when a request, a mount, a job or a run
-   holds it now. An item is *unused* when nothing holds it: tierstore can let it go and get it
-   again later, at a cost of time only.
-3. **Unused items go by LRU, in the background, from 90% down to 80%.** When what is held passes
-   90% of the budget, a background sweep lets go of the least recently used unused items until
-   what is held is 80% of the budget. When an insert would pass the budget between two sweeps, the
-   same step runs inline, on the thread of the insert. It picks its items from an index ordered by
-   last use, not from a sort of all items under a lock.
-4. **Items in use are never let go of, and work in use is never refused with a wrong error.** A
-   sweep frees nothing when all items are in use, so a bound of items in use needs admission, not
-   LRU. A mount is admitted all or nothing: before it opens its first pack, it reserves the count
-   of all the packs of its tree. When the reservation does not fit, tierstore refuses the mount at
-   once, with an error that names the budget, its config key, what is held and what is needed (or
-   the mount waits, as a whole, for room). There is no wait queue for each pack: two mounts that
-   each hold part of their packs and wait for the rest wait for ever.
-5. **Each budget has its gauges.** Held, budget, in use, evictable, the peak of in use since the
-   start, the count of waits and the count of refusals. Today most bounds export a limit and a
-   count of refusals only.
-6. **A budget fits in memory and in the maps of the process.** Before a pack budget goes above
-   about 100,000, a check compares the bytes and the memory maps of one open entry, times the
-   budget, with the RAM and with `vm.max_map_count`.
-7. **A budget says how it splits during a hand-over.** During a hand-over, two tierstore processes
-   run on one volume, under one set of limits of the node.
-8. **Demand goes down when packs open on their first read.** Today a mount opens every pack of its
-   tree at once. Opening a pack at its first read needs its own design and measurement first (see
-   [change 12](#the-order-of-work)).
+1. **Every bounded resource is registered with the manager.** The disk bytes of the cache, open pack entries and all the descriptors of the process, memory, the put folders told to the kernel, staged files, committed names, S3 and front connections, tree placements, sources, attachments and the smaller tables. A limit of a format, a protocol or the kernel (the length of an S3 key, 253 descriptors in one message, 2^24 entries in a tree) stays a constant, marked as fixed.
+2. **Each budget comes from the real limit, read at start and logged.** The open-file limit of the process (`getrlimit`; on macOS the lower of that and `kern.maxfilesperproc`; on Linux also `fs.file-max`), the RAM and a cgroup memory limit, and the cache volume. Users bounded by their own constants (S3 and front connections, staged files) are carved out of the descriptors at start.
+3. **Each item is charged for everything it holds.** An open pack entry is three descriptors on Linux, its memory and its disk bytes; a put folder is one slot of its table. Each resource exports its budget, what is held, what is in use, what is unused, the peak of in use, the waits and the refusals.
+4. **When any resource passes 90% of its budget, the LRU lets go of the least recently used unused items that free that resource, until it is under 80%.** This runs in the background, and inline at the bound for the smallest amount that fits. An item is *in use* when a request, a mount, a job or a run holds it now; an item is *unused* when nothing holds it, so tierstore can let it go and get it again later, at a cost of time only.
+5. **An item in use is never let go of, and work is never refused with a misleading error.** When only items in use could make room, a new request is admitted whole (a mount reserves all its packs before it opens the first) or waits in a bounded queue. A refusal names the resource, the budget, what is held and what is needed. There is never a wait for each item: two mounts that each hold part of their packs and wait for the rest would wait for ever.
+6. **The two processes of a hand-over share each budget**, as the design states for each resource. Memory and the system's file cap are split; the cache's bytes are the volume's.
 
-### What is true now
+## What is true now
 
-- **The bound of 1536 open pack entries is not a file limit.** It was written for macOS and is
-  applied on Linux too. On Linux the unit lets tierstore open 1,048,576 files (`LimitNOFILE`,
-  measured), and the busiest node held 4,015 to 7,871 descriptors in three reads (measured): below
-  1% of the limit. The highest read, 7,871, is about 1/130 of the limit; it is a single read, not a
-  peak. The bound is about 680 times below the limit of the operating system, and on Linux it
-  guards nothing. komira-ai/tierstore#821 (open) takes it off on Linux.
-- **The macOS figure of 10,240 is a range check in `posix_spawn`, not a limit on open files.**
-  `posix_spawn_file_actions_adddup2` refuses (`EBADF`) a descriptor numbered 10,240 (`OPEN_MAX`) or
-  more (inferred: read in the source of xnu and libc, not reproduced on a host). So it stops only a
-  program that a process holding a descriptor above that number starts. Since
-  komira-ai/tierstore#771, the mount commands run from the helper (`tierstore command-helper`), a
-  process of its own with few descriptors, so the descriptors of the node do not stop them. The
-  comments on `OPEN_MOST` and `KEEP_OPEN` (`crates/tierstore/src/server/local_cache/large/stack.rs`)
-  and on `CONNECTIONS_PER_ENDPOINT` (`crates/objstore-s3/src/s3/slots.rs`) still give the 10,240 as
-  the reason for their bounds. That reason is out of date ([change 13](#the-order-of-work)).
-- **The macOS limit of open files is higher than 10,240.** The kernel caps a process at 245,760
-  (inferred: `kern.maxfilesperproc` was read, the limit of the running process was not) and the
-  machine at 491,520 (`kern.maxfiles`, measured). The launchd file asks for 1,048,576
-  (`NumberOfFiles` in `packaging/macos-pkg/tierstore.plist`), which is above the cap.
-- **The resource that fails is items in use, not unused items.** A mount opens every pack of its
-  tree at once (`Tree::open` in `crates/tierstore-tree/src/tree.rs`) and holds all of them until
-  its client lets them go. The Linux nodes held 79% to 100% of the 1536 (measured; these are
-  snapshots: one node read 1472, then 1024). The counter of refused opens was 254,000 to 317,000 on
-  each node and rose about 145 a second on one node (measured). That counter counts opens that are
-  tried again, not mounts that failed. The Macs held 67% to 89%, with about 450 refusals each
-  (measured), so their mounts are probably smaller (inferred). Nobody measured the count of packs
-  in a tree. Nobody read the result of a Linux job in these reads, so they do not show whether
-  jobs fail (see the open questions).
-- **The refusal reaches the mount client with a wrong error.** `attach_refusal` in
-  `crates/tierstore-mount-server/src/server.rs` gives `UnknownPack` for every entry error it does
-  not name, `TooManyOpen` included. A new error variant goes the same way, because the match has a
-  wildcard arm.
-- **No production code reads the limit of open files.** Only test code calls `getrlimit`
-  (`fsbench`, `tierstore-blackbox` and some test modules). `process_open_fds` shows the descriptors open now; nothing shows the limit.
-  About 6,000 descriptors of the busiest Linux node are not pack entries, and nobody has said what
-  they are.
+- **The bound of 1536 open pack entries was not a file limit.** It was written for macOS and was applied on Linux too. On Linux the unit lets tierstore open 1,048,576 files (`LimitNOFILE`, measured), and the busiest node held 4,015 to 7,871 descriptors in three reads (measured): below 1% of the limit. The highest read, 7,871, is about 1/130 of the limit; it is a single read, not a peak. komira-ai/tierstore#821 took the bound off on Linux; macOS keeps it.
+- **The macOS figure of 10,240 is a range check in `posix_spawn`, not a limit on open files.** `posix_spawn_file_actions_adddup2` refuses (`EBADF`) a descriptor numbered 10,240 (`OPEN_MAX`) or more (inferred: read in the source of xnu and libc, not reproduced on a host). So it stops only a program that a process holding a descriptor above that number starts. Since komira-ai/tierstore#771, the mount commands run from the helper (`tierstore command-helper`), a process of its own with few descriptors, so the descriptors of the node do not stop them. The comments on `OPEN_MOST` and `KEEP_OPEN` (`crates/tierstore/src/server/local_cache/large/stack.rs`) and on `CONNECTIONS_PER_ENDPOINT` (`crates/objstore-s3/src/s3/slots.rs`) still give the 10,240 as the reason for their bounds. That reason is out of date.
+- **The macOS limit of open files is higher than 10,240.** The kernel caps a process at 245,760 (inferred: `kern.maxfilesperproc` was read, the limit of the running process was not) and the machine at 491,520 (`kern.maxfiles`, measured). The launchd file asks for 1,048,576 (`NumberOfFiles` in `packaging/macos-pkg/tierstore.plist`), which is above the cap.
+- **The resource that failed was items in use, not unused items.** A mount opens every pack of its tree at once (`Tree::open` in `crates/tierstore-tree/src/tree.rs`) and holds all of them until its client lets them go. Before komira-ai/tierstore#821 the Linux nodes held 79% to 100% of the 1536 (measured; snapshots: one node read 1472, then 1024), and the counter of refused opens was 254,000 to 317,000 on each node, rising about 145 a second on one node (measured). That counter counts opens that are tried again, not mounts that failed. The Macs held 67% to 89%, with about 450 refusals each (measured), so their mounts are probably smaller (inferred). Nobody measured the count of packs in a tree, and nobody read the result of a Linux job in these reads.
+- **A refusal at the bound reaches the mount client with a wrong error.** `attach_refusal` in `crates/tierstore-mount-server/src/server.rs` gives `UnknownPack` for every entry error it does not name, `TooManyOpen` included.
+- **No production code reads the limit of open files.** Only test code calls `getrlimit` (`fsbench`, `tierstore-blackbox` and some test modules). `process_open_fds` shows the descriptors open now; nothing shows the limit. About 6,000 descriptors of the busiest Linux node are not pack entries (measured), and nobody has said what they are.
+- **Each bound today is a mechanism of its own.** The disk cache of packs chases one byte target each second, with no band; open pack entries keep 1024 unused open and close at most 64 a second; the put folders let go of the first of the 64 least recently named that may go. The object cache already evicts from 90% to 75% of its budget, with its own index; it keeps its own marks.
 
 ## The bounds
 
-One row for each bound of descriptors, disk and counts. "Gauges now" are on `/metricz` today
-([metrics](metrics.md)). "Gauges planned" are the names the changes below add; they do not exist
-yet. `cargo test -p xtask --test limits_md` checks the identifiers and both gauge columns against
-the code. The other bounds of memory (the S3 front's reads and bodies, the fetch engine's wants,
-the fs core's maps, the hand-off socket and more) are in [How each bound works
-today](#how-each-bound-works-today).
+One row for each bound of descriptors, disk and counts, as the code has it now. "Gauges now" are on `/metricz` today ([metrics](metrics.md)). "Resource of the manager" is the account the bound becomes in the end state. A test of the xtask crate (`limits_md`) checks each identifier and each gauge of this table against the code. The other bounds of memory (the S3 front's reads and bodies, the fetch engine's wants, the fs core's maps, the hand-off socket and more) are in the items under "How each bound works today", below.
 
-| Bound | One unit | Real limit it guards | Our bound now, and where it is set | At the bound | Unused or in use | Gauges now | Gauges planned |
+| Bound | One unit | Real limit it guards | Our bound now, and where it is set | At the bound | Unused or in use | Gauges now | Resource of the manager |
 |---|---|---|---|---|---|---|---|
-| Open pack entries | one open entry of a pack: its data file open and locked, one descriptor | open files of the process: Linux 1,048,576 (measured); macOS 245,760 (inferred) | 1536 on every OS, `OPEN_MOST` in `crates/tierstore/src/server/local_cache/large/stack.rs`; 1024 kept open when unused, `KEEP_OPEN` in `crates/tierstore/src/server/local_cache/large/stack.rs`; a constant, not a key | an open lets go of the least recently used unused entry first; when every entry is in use the open is refused (`TooManyOpen`), and the mount server answers it as `UnknownPack` | both: a pass each second closes at most 64 unused entries above 1024; an entry a mount holds is never closed | `tierstore_cache_entries_open`, `tierstore_cache_entries_open_limit`, `tierstore_cache_entries_open_refused_total` | `tierstore_cache_entries_open_in_use`, `tierstore_cache_entries_open_evictable`, `tierstore_cache_entries_open_in_use_peak` |
-| Packs of one mount | one pack a mount opens and holds | none of its own: it draws on the open pack entries; not measured, smaller on the Macs (inferred) | no bound: `open` in `crates/tierstore-tree/src/tree.rs` opens every pack of the tree at once | the first pack that fails to open fails the mount (`TreeError::Open`), with no partial tree | in use: until the client lets the tree go, or its process ends | none | `tierstore_mount_packs`, `tierstore_mounts_live` |
-| Descriptors of the process | one open file descriptor of the tierstore process | Linux 1,048,576 (measured); macOS 245,760 for a process (inferred) and 491,520 for the machine (measured) | none in code: nothing reads the limit; Linux sets it, `LimitNOFILE` in `packaging/tierstore.service`; macOS asks 1,048,576, `NumberOfFiles` in `packaging/macos-pkg/tierstore.plist` | the call that opens a descriptor fails (`EMFILE`) with the error of its caller; nothing counts it | both: the sum of all the rows of descriptors; mostly in use (inferred) | `process_open_fds` | `process_max_fds`, `tierstore_process_fds` |
-| macOS start of a program | one descriptor number in the process that starts the program | `posix_spawn` refuses a descriptor numbered 10,240 or more (fixed; read in the source, not reproduced on a host) | the mount commands run from the helper, `Helper` in `crates/tierstore/src/server/treefs/nfs/helper.rs`, since komira-ai/tierstore#771 | the program does not start (`EBADF`); the helper has few descriptors, so its commands start | fixed: not a count of items | `process_open_fds` | none |
-| S3 client connections | one connection to one endpoint of the upstream store | a share of the descriptors of the process (inferred) | 64 in use for each endpoint, and 64 more idle for each client, `CONNECTIONS_PER_ENDPOINT` in `crates/objstore-s3/src/s3/slots.rs`; a constant, not a key | a request goes to the next endpoint with a free connection; when none has one it waits in the queue (next row) | both: an idle connection closes after `server.s3_pool_idle_timeout` (15 s); one in use is held until its answer is read | `tierstore_upstream_connections_in_use`, `tierstore_upstream_connections_limit` | `tierstore_upstream_connections_in_use_peak` |
-| S3 client waiting requests | one request that waits for a connection | memory: a task each (inferred) | 4096 for the store, `REQUESTS_WAITING` in `crates/objstore-s3/src/s3/slots.rs`; a constant, not a key | refused at once as an unavailable upstream (`queue_full`); a request that waits longer than `server.s3_request_timeout` fails (`waited_out`) | in use: a request waits until it has a connection or its time ends | `tierstore_upstream_requests_waiting`, `tierstore_upstream_requests_waiting_limit`, `tierstore_upstream_requests_refused_total{reason="queue_full"}` | none |
-| S3 front connections | one client connection of the S3 front, idle ones included | a share of the descriptors of the process (inferred); some tens of KiB each when idle (estimate) | `server.max_connections`, 8192, `MAX_CONNECTIONS` in `crates/tierstore/src/server/bounds.rs` | the front accepts no more until one closes; a client waits in the listen queue; nothing is refused | both: an idle connection counts as one in use, and closes after `server.header_timeout` (60 s) | `tierstore_s3_connections_open`, `tierstore_s3_connections_limit` | none |
-| Staged files of the put directory | one file a job wrote and has not committed: one descriptor | one eighth of the 1,048,576 of Linux (set by a constant); more than half of the 245,760 of a macOS process (inferred) | 131,072, `MOST_STAGED` in `crates/tierstore/src/server/treefs/put/bounds.rs`; a constant, not a key | a create is refused with `EDQUOT` (a disk-quota error, for a bound of descriptors) before it writes anything | in use: a file goes only by unlink, commit, or the sweep at `fs.put.stage_ttl_secs` (12 h) after its create | `tierstore_fs_holder_held{holder="put_staged"}`, `tierstore_fs_holder_limit{holder="put_staged"}`, `tierstore_fs_holder_refused_total{holder="put_staged"}` | none |
-| Disk cache of packs (packs-v2) | one byte of `packs-v2/`: a cell of an open entry counts as 1 MiB, a closed entry its blocks on disk | the volume (set by the operator's budget); free floor `local_cache.free_floor`, 10%; disks of the nodes 36% to 90% full with no evictions (measured) | `cache.budget` (or `local_cache.budget` with no `[cache]` table, less what the object cache holds), halved while the old layout holds a file; floor `free_floor` in `crates/tierstore/src/server/local_cache/large/stack.rs` | a pass each second evicts down to the budget: closed entries oldest first, then whole unheld entries least recently used first, then the coldest cells of held entries; no band from 90% to 80% | both: closed and unheld entries are unused; a held entry loses cells, never the entry | `tierstore_closed_bytes`, `tierstore_evictions_total`, `tierstore_punched_bytes_total` | `tierstore_packs_budget_bytes`, `tierstore_packs_used_bytes`, `tierstore_packs_floor_bytes` |
-| Admission of jobs to the disk cache of packs | one byte a job reserves: the cells it needs less those present | the budget of `packs-v2/` (set by the operator) and the free bytes of its device, read at each reservation | 0.9 of the budget, `ADMIT_PERMILLE` in `crates/tierstore-evict/src/config.rs`; a constant, not a key | the reservation is refused, with the reason `budget`, `enospc` or `oversize`, and the message names what is held, what is needed and the limit | in use: a reservation is held until its job releases it | `tierstore_held_bytes`, `tierstore_admission_refusals_total` | none |
-| Object cache bytes (`obj/`) | one byte of an object in the cache | the volume (set by the operator's budget); free floor `local_cache.free_floor`, 10% | `local_cache.budget`; above `local_cache.high_water` (90%) a pass evicts down to `local_cache.low_water` (75%); a fill past `local_cache.critical` (95%) is skipped; `high_water` in `crates/tierstore/src/server/local_cache/cache_config.rs` | a fill past 95% is skipped and the read is served from the upstream; nothing is refused | both: least recently used first; an object with more than one link, or pinned by a tree, is skipped | `tierstore_cache_bytes`, `tierstore_cache_evictions_total`, `tierstore_cache_fills_skipped_total`, `tierstore_cache_pinned_skips_total`, `tierstore_cache_pin_skips_total` | `tierstore_cache_bytes_limit` |
-| Object cache objects | one object or entry by extents in the index | memory: about 430 bytes each, 6.7 GiB at the bound (estimate) | 16,777,216, `MOST_CACHE_OBJECTS` in `crates/tierstore/src/server/local_cache/index_bounds.rs`; a constant, not a key | above 90% a pass evicts down to 75%, as for bytes; nothing is refused | unused: least recently used first; linked and pinned objects are skipped | `tierstore_cache_objects`, `tierstore_cache_objects_limit`, `tierstore_cache_evictions_total{reason="count"}` | none |
-| Pinned bytes of the object cache | one byte of a blob a tree pins, counted once | a share of the object cache budget (set by a key) | `local_cache.pin_limit`, half of the budget by default, `pin_limit` in `crates/tierstore/src/server/local_cache/cache_config.rs` | a pin past it is refused: the blob stays, kept by recency only, and no job stops; the refusal is not counted | in use: a pinned blob is not evicted until its tree unpins it | none | `tierstore_cache_pinned_bytes`, `tierstore_cache_pinned_bytes_limit`, `tierstore_cache_pins_refused_total` |
-| Pin edges of the object cache | one pair of an owner and a blob it pins | memory: about 120 bytes each, 480 MiB at the bound (estimate) | 4,194,304, `MOST_PIN_EDGES` in `crates/tierstore/src/server/local_cache/pin_set.rs`; a constant, not a key | a pin of a new pair is refused as for `pin_limit`; a pair held already is never refused | in use | `tierstore_cache_pin_edges`, `tierstore_cache_pin_edges_limit`, `tierstore_cache_pin_edges_refused_total` | none |
-| Put directories the kernel knows | one directory of the put directory that the kernel was told of | memory: about 13 MiB at the bound (estimate) | 65,536, `MOST_PUT_DIRS` in `crates/tierstore/src/server/treefs/put/bounds.rs`; a constant, not a key | a new directory lets go of the first of the 64 least recently named that may go (it is kept in a record and told of again when asked); when none of them may go, a lookup of a new directory is `ENOENT` and a `mkdir` is `EDQUOT`; a directory told of already is never refused | both: a directory with a staged or committed name below it never goes; the others go at the bound and after the stage TTL | `tierstore_fs_holder_held{holder="put_dirs"}`, `tierstore_fs_holder_limit{holder="put_dirs"}`, `tierstore_fs_holder_refused_total{holder="put_dirs"}`, `tierstore_fs_holder_held{holder="put_dirs_let_go"}` | none |
-| Committed names of the put directory | one committed name shown until its TTL | memory: about 80 MiB at the bound (estimate) | 262,144, `MOST_COMMITTED` in `crates/tierstore/src/server/treefs/put/bounds.rs`; a constant, not a key | a commit evicts the oldest committed name and is never refused; a lookup of the evicted name is `ENOENT`, as of one that expired | unused: the oldest goes first, whether a job still looks for it or not; all go after `fs.put.committed_ttl_secs` (10 min) | `tierstore_fs_holder_held{holder="put_committed"}`, `tierstore_fs_holder_limit{holder="put_committed"}`, `tierstore_fs_holder_refused_total{holder="put_committed"}` | none |
-| Tree placements | one placement of a tree at its locations | memory (inferred); about 300 job starts a minute on a node (inferred) | `trees.max_placements`, 1024, `max_placements` in `crates/tierstore/src/server/local_cache/trees/config.rs` | a new placement is refused, and its `Mount` is answered `UNAVAILABLE`; a refresh of one held already is never refused | in use: while a hold or an attachment has it, or its lease is live (`trees.ttl`, 4 h; the mount provider renews it to `trees.ttl_max`, 24 h) | `tierstore_provider_unavailable_total{reason="store_failed"}` | `tierstore_trees_placements`, `tierstore_trees_placements_limit` |
-| Sources of the mount provider | one source a `Prepare` made | memory: about 1 KiB each (estimate) | `trees.max_sources`, 16,384, `max_sources` in `crates/tierstore/src/server/local_cache/trees/config.rs` | a `Prepare` of a new source is answered `UNAVAILABLE` and counted | in use: until a `Release` or a sweep | `tierstore_provider_sources`, `tierstore_provider_sources_limit`, `tierstore_provider_prepare_refused_total` | none |
-| Attachments of runs to trees | one tree one run attached | memory: about 10 MB at the bound; the file is written again whole at each change, about 6 MB (estimate) | 65,536, `MOST_ATTACHMENTS` in `crates/tierstore/src/server/treefs/attach.rs`; a constant, not a key | an attach is refused with an error that names the bound; the executor then copies the job's inputs | in use: an attachment goes only when its run detaches | `tierstore_fs_holder_held{holder="attachments"}`, `tierstore_fs_holder_limit{holder="attachments"}`, `tierstore_fs_holder_refused_total{holder="attachments"}` | none |
-| Spans of one tree | one file of a placed tree whose span the tree keeps | memory: about 80 bytes each, 5 MiB a tree (estimate) | 65,536, `MOST_SPANS` in `crates/tierstore/src/server/treefs/core/loaded.rs`; a constant, not a key | a span past it is not kept; the next open of the file asks the node again | in use: the tree's own record | `tierstore_fs_holder_held{holder="tree_spans"}`, `tierstore_fs_holder_limit{holder="tree_spans"}` | none |
-| Pins of one tree | one blob a tree of manifests recorded as pinned | memory: about 48 bytes each, 12 MiB a tree (estimate) | 262,144, `MOST_PINNED` in `crates/tierstore/src/server/treefs/core/loaded.rs`; a constant, not a key | a pin past it is not kept; the next open of the blob asks the pin again | in use: the tree's own record | `tierstore_fs_holder_held{holder="tree_pins"}`, `tierstore_fs_holder_limit{holder="tree_pins"}` | none |
-| Idle trees in memory | one byte of heap of a tree no run holds | memory (set by a constant) | 4 GiB, `MOST_IDLE_TREE_BYTES` in `crates/tierstore/src/server/treefs/core/loaded.rs`; a constant, not a key | the idle tree named least recently leaves memory until the rest fit; a read is always admitted | unused: a tree a run attached, one a request is on, or one named in the last 60 s never leaves for the bound | `tierstore_fs_holder_held{holder="idle_tree_bytes"}`, `tierstore_fs_holder_limit{holder="idle_tree_bytes"}` | none |
-| Blocking threads | one blocking thread of the runtime | threads and memory of the machine (set by a key) | `server.max_blocking_threads`, 64 (16 to 4096), `DEFAULT` in `crates/tierstore/src/blocking.rs` | a blocking call waits for a slot of its lane; nothing is refused | in use: a slot is held for one call | `tierstore_blocking_threads`, `tierstore_blocking_threads_limit`, `tierstore_blocking_calls_running`, `tierstore_blocking_calls_waiting`, `tierstore_blocking_calls_limit` | none |
-| Range fills of the cache | one fill of a range of a pack that runs now | memory: about 1.5 KiB each (estimate) | 8192, `FLIGHTS_MAX` in `crates/tierstore/src/server/local_cache/extents/fill.rs`; a constant, not a key | a request that would start one more is answered busy (503 `SlowDown` on the S3 front); a request for a range being filled joins it | in use: a fill runs until it ends | `tierstore_cache_extent_flights`, `tierstore_cache_extent_flights_refused_total` | `tierstore_cache_extent_flights_limit` |
+| Open pack entries | one open entry of a pack: its data file open and locked, one descriptor | open files of the process: Linux 1,048,576 (measured); macOS 245,760 (inferred) | no bound on Linux (`OPEN_MOST` is `usize::MAX`) and 1536 on macOS, `OPEN_MOST` in `crates/tierstore/src/server/local_cache/large/stack.rs`; 1024 kept open when unused, `KEEP_OPEN` in `crates/tierstore/src/server/local_cache/large/stack.rs`; a constant, not a key | an open lets go of the least recently used unused entry first; on macOS, when every entry is in use, the open is refused (`TooManyOpen`), and the mount server answers it as `UnknownPack` | both: a pass each second closes at most 64 unused entries above 1024; an entry a mount holds is never closed | `tierstore_cache_entries_open`, `tierstore_cache_entries_open_limit`, `tierstore_cache_entries_open_refused_total` | `Descriptors`, `Memory`, `CacheDisk` |
+| Packs of one mount | one pack a mount opens and holds | none of its own: it draws on the open pack entries; not measured, smaller on the Macs (inferred) | no bound: `open` in `crates/tierstore-tree/src/tree.rs` opens every pack of the tree at once | the first pack that fails to open fails the mount (`TreeError::Open`), with no partial tree | in use: until the client lets the tree go, or its process ends | none | `Descriptors` (a whole mount is admitted at once) |
+| Descriptors of the process | one open file descriptor of the tierstore process | Linux 1,048,576 (measured); macOS 245,760 for a process (inferred) and 491,520 for the machine (measured) | none in code: nothing reads the limit; Linux sets it, `LimitNOFILE` in `packaging/tierstore.service`; macOS asks 1,048,576, `NumberOfFiles` in `packaging/macos-pkg/tierstore.plist` | the call that opens a descriptor fails (`EMFILE`) with the error of its caller; nothing counts it | both: the sum of all the rows of descriptors; mostly in use (inferred) | `process_open_fds` | `Descriptors` and its carve-outs |
+| macOS start of a program | one descriptor number in the process that starts the program | `posix_spawn` refuses a descriptor numbered 10,240 or more (fixed; read in the source, not reproduced on a host) | the mount commands run from the helper, `Helper` in `crates/tierstore/src/server/treefs/nfs/helper.rs`, since komira-ai/tierstore#771 | the program does not start (`EBADF`); the helper has few descriptors, so its commands start | fixed: not a count of items | `process_open_fds` | none (fixed) |
+| S3 client connections | one connection to one endpoint of the upstream store | a share of the descriptors of the process (inferred) | 64 in use for each endpoint, and 64 more idle for each client, `CONNECTIONS_PER_ENDPOINT` in `crates/objstore-s3/src/s3/slots.rs`; a constant, not a key | a request goes to the next endpoint with a free connection; when none has one it waits in the queue (next row) | both: an idle connection closes after `server.s3_pool_idle_timeout` (15 s); one in use is held until its answer is read | `tierstore_upstream_connections_in_use`, `tierstore_upstream_connections_limit` | `S3Connections` |
+| S3 client waiting requests | one request that waits for a connection | memory: a task each (inferred) | 4096 for the store, `REQUESTS_WAITING` in `crates/objstore-s3/src/s3/slots.rs`; a constant, not a key | refused at once as an unavailable upstream (`queue_full`); a request that waits longer than `server.s3_request_timeout` fails (`waited_out`) | in use: a request waits until it has a connection or its time ends | `tierstore_upstream_requests_waiting`, `tierstore_upstream_requests_waiting_limit`, `tierstore_upstream_requests_refused_total{reason="queue_full"}` | `S3Connections` (its queue) |
+| S3 front connections | one client connection of the S3 front, idle ones included | a share of the descriptors of the process (inferred); some tens of KiB each when idle (estimate) | `server.max_connections`, 8192, `MAX_CONNECTIONS` in `crates/tierstore/src/server/bounds.rs` | the front accepts no more until one closes; a client waits in the listen queue; nothing is refused | both: an idle connection counts as one in use, and closes after `server.header_timeout` (60 s) | `tierstore_s3_connections_open`, `tierstore_s3_connections_limit` | `FrontConnections` |
+| Staged files of the put directory | one file a job wrote and has not committed: one descriptor | one eighth of the 1,048,576 of Linux (set by a constant); more than half of the 245,760 of a macOS process (inferred) | 131,072, `MOST_STAGED` in `crates/tierstore/src/server/treefs/put/bounds.rs`; a constant, not a key | a create is refused with `EDQUOT` (a disk-quota error, for a bound of descriptors) before it writes anything | in use: a file goes only by unlink, commit, or the sweep at `fs.put.stage_ttl_secs` (12 h) after its create | `tierstore_fs_holder_held{holder="put_staged"}`, `tierstore_fs_holder_limit{holder="put_staged"}`, `tierstore_fs_holder_refused_total{holder="put_staged"}` | `StagedFiles` |
+| Disk cache of packs (packs-v2) | one byte of `packs-v2/`: a cell of an open entry counts as 1 MiB, a closed entry its blocks on disk | the volume (set by the operator's budget); free floor `local_cache.free_floor`, 10%; disks of the nodes 36% to 90% full with no evictions (measured) | `cache.budget` (or `local_cache.budget` with no `[cache]` table, less what the object cache holds), halved while the old layout holds a file; floor `free_floor` in `crates/tierstore/src/server/local_cache/large/stack.rs` | a pass each second evicts down to the budget: closed entries oldest first, then whole unheld entries least recently used first, then the coldest cells of held entries; no band from 90% to 80% | both: closed and unheld entries are unused; a held entry loses cells, never the entry | `closed_bytes`, `evictions_total`, `punched_bytes_total` | `CacheDisk` |
+| Admission of jobs to the disk cache of packs | one byte a job reserves: the cells it needs less those present | the budget of `packs-v2/` (set by the operator) and the free bytes of its device, read at each reservation | 0.9 of the budget, `ADMIT_PERMILLE` in `crates/tierstore-evict/src/config.rs`; a constant, not a key | the reservation is refused, with the reason `budget`, `enospc` or `oversize`, and the message names what is held, what is needed and the limit | in use: a reservation is held until its job releases it | `held_bytes`, `admission_refusals_total` | `CacheReserved` |
+| Object cache bytes (`obj/`) | one byte of an object in the cache | the volume (set by the operator's budget); free floor `local_cache.free_floor`, 10% | `local_cache.budget`; above `local_cache.high_water` (90%) a pass evicts down to `local_cache.low_water` (75%); a fill past `local_cache.critical` (95%) is skipped; `high_water` in `crates/tierstore/src/server/local_cache/cache_config.rs` | a fill past 95% is skipped and the read is served from the upstream; nothing is refused | both: least recently used first; an object with more than one link, or pinned by a tree, is skipped | `tierstore_cache_bytes`, `tierstore_cache_evictions_total`, `tierstore_cache_fills_skipped_total`, `tierstore_cache_pinned_skips_total`, `tierstore_cache_pin_skips_total` | none: it keeps its own marks |
+| Object cache objects | one object or entry by extents in the index | memory: about 430 bytes each, 6.7 GiB at the bound (estimate) | 16,777,216, `MOST_CACHE_OBJECTS` in `crates/tierstore/src/server/local_cache/index_bounds.rs`; a constant, not a key | above 90% a pass evicts down to 75%, as for bytes; nothing is refused | unused: least recently used first; linked and pinned objects are skipped | `tierstore_cache_objects`, `tierstore_cache_objects_limit`, `tierstore_cache_evictions_total{reason="count"}` | none: it keeps its own marks |
+| Pinned bytes of the object cache | one byte of a blob a tree pins, counted once | a share of the object cache budget (set by a key) | `local_cache.pin_limit`, half of the budget by default, `pin_limit` in `crates/tierstore/src/server/local_cache/cache_config.rs` | a pin past it is refused: the blob stays, kept by recency only, and no job stops; the refusal is not counted | in use: a pinned blob is not evicted until its tree unpins it | none | none: it keeps its own marks |
+| Pin edges of the object cache | one pair of an owner and a blob it pins | memory: about 120 bytes each, 480 MiB at the bound (estimate) | 4,194,304, `MOST_PIN_EDGES` in `crates/tierstore/src/server/local_cache/pin_set.rs`; a constant, not a key | a pin of a new pair is refused as for `pin_limit`; a pair held already is never refused | in use | `tierstore_cache_pin_edges`, `tierstore_cache_pin_edges_limit`, `tierstore_cache_pin_edges_refused_total` | none: it keeps its own marks |
+| Put directories the kernel knows | one directory of the put directory that the kernel was told of | memory: about 13 MiB at the bound (estimate) | 65,536, `MOST_PUT_DIRS` in `crates/tierstore/src/server/treefs/put/bounds.rs`; a constant, not a key | a new directory lets go of the first of the 64 least recently named that may go (it is kept in a record and told of again when asked); when none of them may go, a lookup of a new directory is `ENOENT` and a `mkdir` is `EDQUOT`; a directory told of already is never refused | both: a directory with a staged or committed name below it never goes; the others go at the bound and after the stage TTL | `tierstore_fs_holder_held{holder="put_dirs"}`, `tierstore_fs_holder_limit{holder="put_dirs"}`, `tierstore_fs_holder_refused_total{holder="put_dirs"}`, `tierstore_fs_holder_held{holder="put_dirs_let_go"}` | `PutDirs` |
+| Committed names of the put directory | one committed name shown until its TTL | memory: about 80 MiB at the bound (estimate) | 262,144, `MOST_COMMITTED` in `crates/tierstore/src/server/treefs/put/bounds.rs`; a constant, not a key | a commit evicts the oldest committed name and is never refused; a lookup of the evicted name is `ENOENT`, as of one that expired | unused: the oldest goes first, whether a job still looks for it or not; all go after `fs.put.committed_ttl_secs` (10 min) | `tierstore_fs_holder_held{holder="put_committed"}`, `tierstore_fs_holder_limit{holder="put_committed"}`, `tierstore_fs_holder_refused_total{holder="put_committed"}` | `CommittedNames` |
+| Tree placements | one placement of a tree at its locations | memory (inferred); about 300 job starts a minute on a node (inferred) | `trees.max_placements`, 1024, `max_placements` in `crates/tierstore/src/server/local_cache/trees/config.rs` | a new placement is refused, and its `Mount` is answered `UNAVAILABLE`; a refresh of one held already is never refused | in use: while a hold or an attachment has it, or its lease is live (`trees.ttl`, 4 h; the mount provider renews it to `trees.ttl_max`, 24 h) | `tierstore_provider_unavailable_total{reason="store_failed"}` | `Placements` |
+| Sources of the mount provider | one source a `Prepare` made | memory: about 1 KiB each (estimate) | `trees.max_sources`, 16,384, `max_sources` in `crates/tierstore/src/server/local_cache/trees/config.rs` | a `Prepare` of a new source is answered `UNAVAILABLE` and counted | in use: until a `Release` or a sweep | `tierstore_provider_sources`, `tierstore_provider_sources_limit`, `tierstore_provider_prepare_refused_total` | `Sources` |
+| Attachments of runs to trees | one tree one run attached | memory: about 10 MB at the bound; the file is written again whole at each change, about 6 MB (estimate) | 65,536, `MOST_ATTACHMENTS` in `crates/tierstore/src/server/treefs/attach.rs`; a constant, not a key | an attach is refused with an error that names the bound; the executor then copies the job's inputs | in use: an attachment goes only when its run detaches | `tierstore_fs_holder_held{holder="attachments"}`, `tierstore_fs_holder_limit{holder="attachments"}`, `tierstore_fs_holder_refused_total{holder="attachments"}` | `Attachments` |
+| Spans of one tree | one file of a placed tree whose span the tree keeps | memory: about 80 bytes each, 5 MiB a tree (estimate) | 65,536, `MOST_SPANS` in `crates/tierstore/src/server/treefs/core/loaded.rs`; a constant, not a key | a span past it is not kept; the next open of the file asks the node again | in use: the tree's own record | `tierstore_fs_holder_held{holder="tree_spans"}`, `tierstore_fs_holder_limit{holder="tree_spans"}` | `TreeSpans` |
+| Pins of one tree | one blob a tree of manifests recorded as pinned | memory: about 48 bytes each, 12 MiB a tree (estimate) | 262,144, `MOST_PINNED` in `crates/tierstore/src/server/treefs/core/loaded.rs`; a constant, not a key | a pin past it is not kept; the next open of the blob asks the pin again | in use: the tree's own record | `tierstore_fs_holder_held{holder="tree_pins"}`, `tierstore_fs_holder_limit{holder="tree_pins"}` | `TreePins` |
+| Idle trees in memory | one byte of heap of a tree no run holds | memory (set by a constant) | 4 GiB, `MOST_IDLE_TREE_BYTES` in `crates/tierstore/src/server/treefs/core/loaded.rs`; a constant, not a key | the idle tree named least recently leaves memory until the rest fit; a read is always admitted | unused: a tree a run attached, one a request is on, or one named in the last 60 s never leaves for the bound | `tierstore_fs_holder_held{holder="idle_tree_bytes"}`, `tierstore_fs_holder_limit{holder="idle_tree_bytes"}` | `IdleTreeBytes` |
+| Blocking threads | one blocking thread of the runtime | threads and memory of the machine (set by a key) | `server.max_blocking_threads`, 64 (16 to 4096), `DEFAULT` in `crates/tierstore/src/blocking.rs` | a blocking call waits for a slot of its lane; nothing is refused | in use: a slot is held for one call | `tierstore_blocking_threads`, `tierstore_blocking_threads_limit`, `tierstore_blocking_calls_running`, `tierstore_blocking_calls_waiting`, `tierstore_blocking_calls_limit` | none: read at scrape time |
+| Range fills of the cache | one fill of a range of a pack that runs now | memory: about 1.5 KiB each (estimate) | 8192, `FLIGHTS_MAX` in `crates/tierstore/src/server/local_cache/extents/fill.rs`; a constant, not a key | a request that would start one more is answered busy (503 `SlowDown` on the S3 front); a request for a range being filled joins it | in use: a fill runs until it ends | `tierstore_cache_extent_flights`, `tierstore_cache_extent_flights_refused_total` | none |
 | Fill sockets of the cache | one fill of a blob, manifest or range that the fs core asks for | the upstream and the disk (set by a key) | `local_cache.fill_socket_concurrency`, 16, `FILL_SOCKET_CONCURRENCY` in `crates/tierstore/src/server/local_cache/mod.rs` | a request waits up to `local_cache.fill_socket_wait` (60 s), then is answered busy | in use: held for the whole fill | `tierstore_cache_fill_socket_running`, `tierstore_cache_fill_socket_waiting`, `tierstore_cache_fill_socket_busy_total` | none |
-| Length of an S3 key | one byte of a key | 1024 bytes (fixed by S3) | `S3_MAX_KEY_BYTES` in `crates/objstore-s3/src/key_rules.rs` | the request is answered 400 `KeyTooLongError` | fixed | none | none |
-| Descriptors in one message | one descriptor sent with `SCM_RIGHTS` | 253 (fixed by the kernel, `SCM_MAX_FD`) | `MAX_FDS` in `crates/tierstore/src/server/handoff/wire.rs`; the same 253 in `MOST_FDS` in `crates/tierstore/src/server/treefs/sd.rs` | a hand-over of more sockets is refused before it starts | fixed | none | none |
-| Entries of a tree | one entry below the root of a tree | 2^24 - 1 (fixed by the format) | `trees.max_entries`, at most 16,777,215, `MAX_ENTRIES` in `crates/tierstore/src/tree_manifest.rs` | the walk or the flattening of the tree fails with an error that names the bound | fixed | none | none |
-| Parts of an S3 upload | one part of a multipart upload | 10,000 parts of 5 MiB to 5 GiB (fixed by S3) | `MAX_PARTS` in `crates/objstore-s3/src/s3/multipart.rs`; `server.s3_part_bytes` grows the part to fit | an object larger than 10,000 parts of 5 GiB is refused before its upload | fixed | none | none |
+| Length of an S3 key | one byte of a key | 1024 bytes (fixed by S3) | `S3_MAX_KEY_BYTES` in `crates/objstore-s3/src/key_rules.rs` | the request is answered 400 `KeyTooLongError` | fixed | none | none (fixed) |
+| Descriptors in one message | one descriptor sent with `SCM_RIGHTS` | 253 (fixed by the kernel, `SCM_MAX_FD`) | `MAX_FDS` in `crates/tierstore/src/server/handoff/wire.rs`; the same 253 in `MOST_FDS` in `crates/tierstore/src/server/treefs/sd.rs` | a hand-over of more sockets is refused before it starts | fixed | none | none (fixed) |
+| Entries of a tree | one entry below the root of a tree | 2^24 - 1 (fixed by the format) | `trees.max_entries`, at most 16,777,215, `MAX_ENTRIES` in `crates/tierstore/src/tree_manifest.rs` | the walk or the flattening of the tree fails with an error that names the bound | fixed | none | none (fixed) |
+| Parts of an S3 upload | one part of a multipart upload | 10,000 parts of 5 MiB to 5 GiB (fixed by S3) | `MAX_PARTS` in `crates/objstore-s3/src/s3/multipart.rs`; `server.s3_part_bytes` grows the part to fit | an object larger than 10,000 parts of 5 GiB is refused before its upload | fixed | none | none (fixed) |
 
 ## How it works
 
-### Unused items: the sweep from 90% to 80%
+The [design](https://github.com/komira-ai/tierstore/blob/main/docs/design/resource-budgets.md) gives the manager's types and entry points, the table of each resource, the split in a hand-over and the risks. In short:
 
-The object cache has a band today: above `local_cache.high_water` (90%) a pass evicts the least
-recently used objects down to `local_cache.low_water` (75%), for bytes and for the count of objects,
-and a fill past `local_cache.critical` (95%) is skipped. Its low mark is 75%, below the 80% of the
-policy; that is allowed, because the policy sets the most a sweep keeps, and the keys stay as they
-are. Job admission keeps its reservations under
-0.9 of the budget. The other bounds of unused items do not meet the policy yet:
-
-- **Open pack entries.** A pass each second (`EVICT_EVERY`) keeps 1024 unused entries open and
-  closes at most 64 more (`LET_GO_PER_PASS`). So 10,000 unused entries take about
-  (10,000 - 1,024) / 64 = 140 s to drain. Each close folds the journal of the entry: a write and a
-  sync. An open at the bound lets go of unused entries itself: it sorts all unused entries by last
-  use while it holds the lock of the map of entries (`let_go_unused_past` in
-  `crates/tierstore-entry/src/inproc/store.rs`), which costs O(n log n) for each open at the bound.
-  End state: the 90% to 80% band; a pass whose size grows with what is above 80% but has a cap on
-  syncs a second; an index ordered by last use, so that the inline step takes the oldest without a
-  sort.
-- **Disk cache of packs.** A pass each second evicts down to the budget, with no band. The disks
-  of the nodes were 36% to 90% full and no node had evicted anything (measured). That can be
-  correct when the budget is above what the cache holds: on one node the cells and closed entries
-  held 187.6 GB of a 225 GB device (measured). The budget is in a file that only root can read, so
-  nobody has compared them yet. No gauge shows the budget or the floor ([change 9](#the-order-of-work)).
-- **Put directories.** At the bound, a new directory lets go of one directory (komira-ai/tierstore#794).
-  komira-ai/tierstore#820 (open) adds a sweep from 90% to 80%. One node held 46,176 of 65,536,
-  70% (measured).
-- **Tree placements.** Nothing sweeps idle placements. A placement goes when it is released, or when
-  its lease ends. Gauges come first; a sweep comes only if the peak shows a need.
-
-### Items in use: admission for each mount
-
-A mount holds every pack of its tree: `Tree::open` opens them all at once and keeps them until the
-client lets the tree go (or the process of the client ends). No sweep can free them. The end state:
-
-1. Before the first open, the mount reserves the count of its packs against the budget of open
-   entries, all or nothing.
-2. When the reservation fits, the mount opens its packs. It never holds part of its packs while it
-   waits for the rest.
-3. When the reservation does not fit, the mount is refused at once, with an error that names the
-   budget, its config key, what is held and what is needed. Or the mount waits as a whole, holding
-   nothing, until another mount ends.
-4. The reservation is given back when the mount ends, when its client dies (the lifeline of the
-   client), and it is carried over in a hand-over.
-5. Every entry error has its own refusal code in the mount server. The match in `attach_refusal`
-   has no wildcard arm, so a new variant does not build until it has a code.
-
-A wait queue for each pack is not allowed. `Tree::open` waits for the opens of all packs while it
-holds the packs that are open. Two mounts that each hold part of their packs and wait for the rest
-wait for ever.
-
-### Budgets from the real limit
-
-Today nothing reads the limit. End state ([change 5](#the-order-of-work)): at start, tierstore reads
-the open-file limit of the process (`getrlimit`; on macOS the lower of the soft limit and
-`kern.maxfilesperproc`) and logs it. On macOS, it says so when the soft limit is above the kernel
-cap.
-
-The descriptors of the process are shared: open pack entries, S3 client connections, S3 front
-connections, staged files of the put directory, and the memfds of counters, sockets and journals.
-Nobody has split them by kind yet. About 6,000 descriptors of the busiest Linux node are not pack
-entries (measured). Until a gauge counts each kind and a peak is known, nobody sets a share: on
-Linux, open pack entries have no bound below the limit of the process (komira-ai/tierstore#821); on
-macOS they keep a conservative fixed bound. End state: after the peaks are known, each share is a
-function of the limit, and the sum of all bounds of descriptors stays at or below 80% of the limit.
-
-The mount client holds its own descriptors for each pack, under its own limit (inferred: a data
-file and a counter file for each pack; not checked in the code of the client). A budget counts
-them too.
-
-A budget of open entries also fits in memory and in the maps of the process. Each open entry holds
-the state of its journal, a map of its counters and maps of its cells, and the kernel memory of its
-file. On one node `vm.max_map_count` is 1,048,576 (measured), and a pack takes at least one map
-(inferred). Nobody has measured the bytes of one entry. So no pack budget goes above about 100,000
-before that measurement ([change 6](#the-order-of-work)).
-
-### Gauges
-
-Today the "Gauges now" column of [the table](#the-bounds) is what exists. End state
-([change 3](#the-order-of-work)): each budget exports held, budget, in use, evictable, the peak of
-in use since the start, the count of waits and the count of refusals. The mount server also exports
-the packs of each mount and the count of live mounts. The process exports its descriptors by kind,
-and its limit of open files. The planned names are in the "Gauges planned" column.
-
-### Hand-over
-
-During a hand-over, the old and the new tierstore both hold entries on one volume, under the limits
-of one node. Today:
-
-- the evictor of the disk cache of packs runs only in the process that holds `packs-v2/.lock`; the
-  other process does not evict;
-- the budget of the disk cache is halved only while the old layout holds a file, not for a
-  hand-over;
-- the put directory carries the directories of the process before over, not counted against its
-  bound.
-
-End state: each budget says how it splits during the overlap, so that the sum of both processes
-stays under the limit of the node, and a sweep of one process never lets go of what the other
-holds in use.
-
-### Lazy open of packs
-
-A tree has many packs, and a job reads few of them (inferred; not measured). If a pack opens at its
-first read, the server and the mount client hold fewer descriptors. But this changes the contract
-of a mount: today `Tree::open` finds a missing pack when the mount starts; then a job finds it in the
-middle of its run. A cold first read gets a round trip and a replay of the journal, and the
-descriptors sent with `SCM_RIGHTS` move. It needs its own design and measurement before it ships.
+- **One LRU.** One ordered set of items for all kinds, by the item's own stamp of last use. A touch is one atomic write. A sweep takes the oldest; an item in use keeps its place and the scan moves past it, so a scan never changes the order. A sweep lets go in batches until the resource is under 80%.
+- **Letting go.** Each kind of item says whether an item is in use and how to let it go for a given resource: to free descriptors an entry is closed without folding its journal, so no `fsync` runs on the thread of an open; to free disk bytes the `Evictor` removes unheld entries and punches cold cells of held ones, as it does today.
+- **Admission.** A request reserves its whole charge before it takes any item. When the charge does not fit and only items in use hold the resource, the request waits in a first-in, first-out queue for that resource, or is refused with the numbers. A grant goes to the head of the queue, so small requests cannot take the room first.
+- **Export.** One family for each figure, with a `resource` label: budget, held, in use, unused, peak of in use, waits and refusals. The gauges in the table stay until the new families replace them.
 
 ### How each bound works today
 
@@ -264,83 +97,17 @@ descriptors sent with `SCM_RIGHTS` move. It needs its own design and measurement
 
 ## The order of work
 
-First stop the outage, then fix the wrong error, add gauges, measure the peaks and the shares of
-descriptors, admit each mount, then derive the budgets and sweep, then open packs lazily. Each
-change lands with a test that fails before it.
-
-1. **Take the bound of open pack entries off on Linux** (now; komira-ai/tierstore#821). On Linux
-   the limit is 1,048,576 and the use is below 1% (measured). macOS keeps a conservative bound
-   until change 5 measures the demand; it does not get the Linux value. Test: with the Linux
-   setting, open and hold 2,000 entries; the 2,000th succeeds (today the 1,537th is refused). A
-   mount of a tree of 2,000 packs on Linux succeeds (today it fails with `UnknownPack`). With the
-   macOS setting, the open at the bound is still refused, with the error of change 2.
-2. **Give each refusal its exact error** (now). Take the wildcard arm out of `attach_refusal`, so
-   that a new `EntryError` variant does not build until it has its own refusal code. A refusal at
-   the bound names the budget and its config key. Test: for every `EntryError` variant, only a pack
-   that is missing gives `UnknownPack`; `TooManyOpen` gives a code of a full budget whose text names
-   the budget and its key.
-3. **Add the gauges** (now): held, budget, in use, evictable, peak of in use, waits and refusals for
-   each budget; the packs of each mount and the live mounts; the descriptors of the process by
-   kind. Test: hold 10 entries, open and let go of 5 more; then in use is 10, evictable is 0 and the
-   peak of in use is at least 10. A mount of 1,500 packs shows 1,500 packs. The descriptors by kind
-   add up to `process_open_fds`, within a small margin.
-4. **Admit each mount all or nothing** (next). Test: two mounts of 60 packs each, against a budget
-   of 100, start together. One mount succeeds; the other is refused at once, or waits and then
-   succeeds after the first ends. What is held never passes 100, and no mount holds part of its
-   packs while it waits. When the client is killed in the middle of its mount, the reservation comes
-   back.
-5. **Read the real limit at start, log it, and derive the budgets after the peaks are known**
-   (next). Count the descriptors of the mount client and its own limit too. Test: the function of
-   the budgets, given a limit of 1,048,576 and one of 245,760, gives two different answers, and in
-   each the sum of all bounds of descriptors is at most 80% of the limit. The start logs the limit;
-   on macOS it says so when the soft limit is above the kernel cap. The shares themselves are
-   proposals until the peaks of change 3 are read on the farm; the test checks only the rule of the
-   sum.
-6. **Check memory and maps before any pack budget above about 100,000** (next). Test (on the
-   farm): open 100,000 entries; print the bytes and the maps of one entry; the maps stay below half
-   of `vm.max_map_count`. The function of the budgets refuses a budget whose maps pass that.
-7. **Sweep unused pack entries from 90% to 80%, at a stated rate, with a cheap pick** (next).
-   Test: with a budget of 100, open 95 unused entries; after one pass at most 80 are open. With
-   400,000 entries, an inline open at the bound does not sort under the lock of the map. A burst of
-   5,000 opens never passes the budget.
-8. **Say how each budget splits in a hand-over** (next). Test: with both processes running, the
-   open entries, the descriptors and the bytes of the cache of both stay under the figure of the
-   node, and neither sweep lets go of an entry the other holds in use.
-9. **Read the budget of the disk cache of packs, export it, then decide** (next). Test: the gauges
-   of the budget and of the floor exist. Only if the budget is below the use: fill to 91% of the
-   budget; after a pass the cache holds at most 80%.
-10. **On macOS, raise the kernel limits at boot, and ask in the launchd file only for what the
-    kernel gives** (later). This changes a host, so it is a script the owner runs, with a dry run by
-    default. Test: the dry run prints the values and changes nothing; the start logs the limit
-    (change 5).
-11. **Put directories: land komira-ai/tierstore#820, then name the bound in the error** (later).
-    Test: with the 64 least recently named directories all held, the lookup of a new directory
-    gives an error that names the bound, and idle directories past those 64 go.
-12. **Open packs lazily: design and measure first** (design). Test, after the design: open a tree
-    of 1,500 packs and read one file; the server and the client hold one pack, not 1,500. A missing
-    pack gives a defined error at its first read. A cold first read is timed against today.
-13. **Derive the other budgets of connections and memory from the machine, and correct the
-    comments about 10,240** (later). Test: for each budget, a function given two machines (Linux
-    with 256 GiB, macOS with 96 GiB) gives two different values. The comments in `stack.rs` and
-    `slots.rs` state the `posix_spawn` fact. The test of the helper of the Mac check stays.
+The [design](https://github.com/komira-ai/tierstore/blob/main/docs/design/resource-budgets.md) lists 21 pull requests, each with a test that fails first. In order: the manager's crate, its LRU and its admission; the real budgets read at start; open pack entries charged, then bounded by the descriptor budget with the exact refusal; the cache's bytes and reservations on accounts; admission of a whole mount (the fix of the outage proper); the cost shown with counters; the guessed constants retired; the disk sweep from 90% to 80%; the hand-over split; the put folders, staged files and committed names; the connections; placements, sources and attachments; the other tables; and last, the old gauges retired.
 
 ## Open questions
 
-- What are the budget and the floor of the disk cache of packs on the nodes? They are in a file
-  only root reads. They decide whether disks at 86% to 90% with no evictions are correct.
-- What is the peak of open pack entries in use, and of the packs of one mount, on Linux and on
-  macOS? No peak exists until change 3.
+- What are the budget and the floor of the disk cache of packs on the nodes? They are in a file only root reads. They decide whether disks at 86% to 90% with no evictions are correct.
+- What is the peak of open pack entries in use, and of the packs of one mount, on Linux and on macOS? No peak exists until the entries are charged.
 - What are the about 6,000 descriptors of the busiest Linux node that are not pack entries?
-- Is the limit of the tierstore process on macOS really 245,760? It needs root, or the log of
-  change 5.
-- Does a program that the node process starts without the helper meet the range check of
-  `posix_spawn` on macOS? The lookup of groups (`dscacheutil`, in
-  `crates/tierstore/src/server/treefs/groups.rs`) runs when the config is read: at the start of the
-  server, and in the verbs that read the config. The hand-over and the update hook also start
-  programs from the node process.
+- Is the limit of the tierstore process on macOS really 245,760? It needs root, or the log of the budgets at start.
+- Does a program that the node process starts without the helper meet the range check of `posix_spawn` on macOS? The lookup of groups (`dscacheutil`, in `crates/tierstore/src/server/treefs/groups.rs`) runs when the config is read: at the start of the server, and in the verbs that read the config. The hand-over and the update hook also start programs from the node process.
 - How many descriptors and maps does the mount client hold for each pack, and what is its limit?
-- May the owner run a script at boot that raises `kern.maxfilesperproc` and `kern.maxfiles` on the
-  Macs? It changes a host, so it is a script with a dry run by default (change 10).
+- May the owner run a script at boot that raises `kern.maxfilesperproc` and `kern.maxfiles` on the Macs? It changes a host, so it is a script with a dry run by default.
 - Do Linux jobs fail now, or do they try again until they pass? No job result was read.
 
 ## What tierstore does not do

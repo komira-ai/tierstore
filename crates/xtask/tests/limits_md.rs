@@ -9,16 +9,16 @@
 //!   not do;
 //! - a table whose columns are not the ones the policy needs (what one unit is, the real limit,
 //!   our bound and where it is set, what happens at the bound, unused or in use, the gauges now
-//!   and the gauges planned);
+//!   and the resource of the manager the bound becomes);
 //! - a row whose real limit says neither measured, inferred, estimated, fixed nor set, a row whose
 //!   real limit says fixed (a protocol, a format or the kernel) whose kind is not `fixed`, or whose
 //!   unused-or-in-use cell is not one of `unused`, `in use`, `both` or `fixed`;
 //! - a row whose bound names no identifier in a tracked file, or names one the file no longer
 //!   holds (a constant renamed or moved without the page);
-//! - a gauge the table says exists that no production source file names, and a gauge the table
-//!   says is planned that a source file names already (it landed and the page was not moved). A
-//!   name counts as named when the source holds it whole or without its `tierstore_` prefix,
-//!   which the registry of `tierstore-metrics` adds when it renders a family;
+//! - a gauge the table says exists that no production source file names. A name counts as named
+//!   when the source holds it whole or without its `tierstore_` prefix, which the registry of
+//!   `tierstore-metrics` adds when it renders a family;
+//! - a resource of the manager the table names that the design (`DESIGN`) does not name;
 //! - a page that drops the fact about macOS's 10,240 (a range check of `posix_spawn`, not a limit
 //!   on open files) or about the mount commands that run from the helper, or that keeps the stale
 //!   reason the code comments still give.
@@ -29,6 +29,9 @@ use std::process::Command;
 
 /// The page, by its path from the root.
 const PAGE: &str = "crates/tierstore/docs/limits.md";
+
+/// The design of the resource-budget manager, whose resources the table names.
+const DESIGN: &str = "docs/design/resource-budgets.md";
 
 /// The sections of the page, in the order the page has them: the end state first.
 const SECTIONS: &[&str] = &[
@@ -48,7 +51,7 @@ const COLUMNS: &[&str] = &[
     "At the bound",
     "Unused or in use",
     "Gauges now",
-    "Gauges planned",
+    "Resource of the manager",
 ];
 
 /// The words one of which a cell of the real limit holds, to say how its number is known.
@@ -276,9 +279,8 @@ fn names_metric(text: &str, name: &str) -> bool {
 }
 
 /// What is wrong with the gauges of the rows, each as `bound: what`: a gauge of the column now
-/// that `production` (the text of every production source) does not name, and a gauge of the
-/// column planned that `all` (the text of every source) names already.
-fn gauge_faults(rows: &[Vec<String>], production: &str, all: &str) -> Vec<String> {
+/// that `production` (the text of every production source) does not name.
+fn gauge_faults(rows: &[Vec<String>], production: &str) -> Vec<String> {
     let mut faults = Vec::new();
     for row in rows.iter().filter(|r| r.len() == COLUMNS.len()) {
         for gauge in ticked(&row[6]) {
@@ -296,17 +298,23 @@ fn gauge_faults(rows: &[Vec<String>], production: &str, all: &str) -> Vec<String
                 }
             }
         }
-        for gauge in ticked(&row[7]) {
-            let name = &gauge_words(gauge)[0];
-            if names_metric(all, name) {
-                faults.push(format!(
-                    "{}: gauge planned {gauge}: a source names {name} already",
-                    row[0]
-                ));
-            }
-        }
     }
     faults
+}
+
+/// What is wrong with the resources of the rows, each as `bound: what`: a resource in backticks
+/// in the last column that `design` (the text of the design) does not name as a whole word.
+fn resource_faults(rows: &[Vec<String>], design: &str) -> Vec<String> {
+    rows.iter()
+        .filter(|r| r.len() == COLUMNS.len())
+        .flat_map(|row| {
+            ticked(&row[7])
+                .into_iter()
+                .filter(|name| !has_word(design, name))
+                .map(|name| format!("{}: the design names no resource {name}", row[0]))
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 /// The facts of `FACTS` the page does not state and the reasons of `STALE` it gives.
@@ -326,20 +334,16 @@ fn fact_faults(page: &str) -> Vec<String> {
     faults
 }
 
-/// The texts of the tracked Rust files: production ones, and all.
-fn sources() -> (String, String) {
+/// The text of the tracked production Rust files.
+fn production_sources() -> String {
     let mut production = String::new();
-    let mut all = String::new();
     for path in tracked("crates/*.rs") {
-        let text = read(&path);
         if !is_test_path(&path) {
-            production.push_str(&text);
+            production.push_str(&read(&path));
             production.push('\n');
         }
-        all.push_str(&text);
-        all.push('\n');
     }
-    (production, all)
+    production
 }
 
 #[test]
@@ -358,9 +362,15 @@ fn every_bound_of_the_limits_page_names_its_evidence_kind_and_source() {
 #[test]
 fn the_gauges_of_the_limits_page_match_the_code() {
     let rows = bound_rows(&read(PAGE)).unwrap_or_else(|e| panic!("{e}"));
-    let (production, all) = sources();
-    let faults = gauge_faults(&rows, &production, &all);
+    let faults = gauge_faults(&rows, &production_sources());
     assert!(faults.is_empty(), "gauges of {PAGE}: {faults:#?}");
+}
+
+#[test]
+fn the_resources_of_the_limits_page_are_the_design_s() {
+    let rows = bound_rows(&read(PAGE)).unwrap_or_else(|e| panic!("{e}"));
+    let faults = resource_faults(&rows, &read(DESIGN));
+    assert!(faults.is_empty(), "resources of {PAGE}: {faults:#?}");
 }
 
 #[test]
@@ -545,12 +555,11 @@ fn a_row_without_evidence_kind_or_a_held_identifier_is_named() {
     );
 }
 
-/// Asserts that a gauge now must be named by production code (a label value too), and that a
-/// gauge planned must be named by no source yet, whole or without its `tierstore_` prefix.
+/// Asserts that a gauge now must be named by production code (a label value too), whole or
+/// without its `tierstore_` prefix, and that a short row is skipped.
 #[test]
 fn a_gauge_the_code_does_not_match_is_named() {
     let production = "\"tierstore_x_held\" holder=\"put_dirs\" \"bare_bytes\"";
-    let all = "\"tierstore_x_held\" \"tierstore_test_only\" \"tierstore_x_peak\" \"y_due\" \"bare_bytes\"";
     let rows = [
         row([
             "fine",
@@ -560,7 +569,7 @@ fn a_gauge_the_code_does_not_match_is_named() {
             "",
             "",
             "`tierstore_x_held{holder=\"put_dirs\"}`, `tierstore_bare_bytes`",
-            "`tierstore_x_in_use`, `x_due`",
+            "",
         ]),
         row([
             "stale",
@@ -570,28 +579,45 @@ fn a_gauge_the_code_does_not_match_is_named() {
             "",
             "",
             "`tierstore_test_only`, `tierstore_x_held{holder=\"put_files\"}`, `tierstore_x`",
-            "`tierstore_x_peak{kind=\"a\"}`, `tierstore_y_due`",
+            "",
         ]),
-        row([
-            "skipped",
-            "",
-            "",
-            "",
-            "",
-            "",
-            "`nowhere`",
-            "`tierstore_x_held`",
-        ])[..7]
-            .to_vec(),
+        row(["skipped", "", "", "", "", "", "`nowhere`", ""])[..7].to_vec(),
     ];
     assert_eq!(
-        gauge_faults(&rows, production, all),
+        gauge_faults(&rows, production),
         vec![
             "stale: gauge now tierstore_test_only: no production source names tierstore_test_only".to_owned(),
             "stale: gauge now tierstore_x_held{holder=\"put_files\"}: no production source names put_files".to_owned(),
             "stale: gauge now tierstore_x: no production source names tierstore_x".to_owned(),
-            "stale: gauge planned tierstore_x_peak{kind=\"a\"}: a source names tierstore_x_peak already".to_owned(),
-            "stale: gauge planned tierstore_y_due: a source names tierstore_y_due already".to_owned(),
+        ]
+    );
+}
+
+/// Asserts that a resource must be a whole word of the design, that several in one cell are each
+/// checked, that a cell with none has no fault, and that a short row is skipped.
+#[test]
+fn a_resource_the_design_does_not_name_is_named() {
+    let design = "`Descriptors`, `Memory`, `CacheDisk`";
+    let rows = [
+        row(["fine", "", "", "", "", "", "", "`Descriptors`, `CacheDisk`"]),
+        row(["none", "", "", "", "", "", "", "none (fixed)"]),
+        row([
+            "typo",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "`Descriptor`, `Memory`, `Disk`",
+        ]),
+        row(["skipped", "", "", "", "", "", "", "`Nowhere`"])[..7].to_vec(),
+    ];
+    assert_eq!(
+        resource_faults(&rows, design),
+        vec![
+            "typo: the design names no resource Descriptor".to_owned(),
+            "typo: the design names no resource Disk".to_owned(),
         ]
     );
 }
