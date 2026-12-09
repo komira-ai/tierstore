@@ -665,15 +665,36 @@ fn opened(handle: PackHandle, open: &OpenPack, region: CounterRegion) -> (Messag
     }
 }
 
-/// The refusal of an `open-pack` whose entry could not be opened or attached.
+/// The refusal of an `open-pack` whose entry could not be opened or attached. Every error has its
+/// own arm, so an error the store gains has no refusal until one is chosen for it: only a missing
+/// entry is `UnknownPack`.
 fn attach_refusal(e: &EntryError) -> RefusalCode {
     match e {
         // A region the store refuses, or one past what the server can map of the memfd.
         EntryError::BadRegion { .. } | EntryError::CountersMap { .. } => RefusalCode::BadRegion,
         // The holder ended while the pack was opened.
         EntryError::UnknownHolder { .. } => RefusalCode::NotHandshaken,
-        // The pack cannot be cached here (too large, another size under the same id, or I/O).
-        _ => RefusalCode::UnknownPack,
+        // The entry opened is gone before the holder attached it.
+        EntryError::UnknownPack { .. } => RefusalCode::UnknownPack,
+        // Every entry the store keeps open is in use: this open needs one more.
+        EntryError::TooManyOpen { open, .. } => {
+            let open = u64::try_from(*open).unwrap_or(u64::MAX);
+            RefusalCode::OpenEntriesFull {
+                budget: open,
+                held: open,
+                needed: 1,
+            }
+        }
+        // The pack cannot be cached here (too large, another size under the same id, I/O), or an
+        // error of the cells, which neither `open` nor `attach` gives.
+        EntryError::TooLarge { .. }
+        | EntryError::SizeMismatch { .. }
+        | EntryError::Io { .. }
+        | EntryError::CellOutOfRange { .. }
+        | EntryError::CellLength { .. }
+        | EntryError::NotClaimed { .. }
+        | EntryError::NotEvicting { .. }
+        | EntryError::NotReadable { .. } => RefusalCode::EntryFailed,
     }
 }
 
