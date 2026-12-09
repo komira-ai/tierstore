@@ -10,9 +10,9 @@
 //! the caller gave, or, for an entry of the S3 front's range reads, read from answers that name
 //! the object of the sidecar's size and tag (module `front`); the bytes outside them are holes
 //! or unchecked and are never served. The
-//! data file is written before the sidecar says its ranges are filled, so a crash of the
-//! process leaves a sidecar that is behind the file, never ahead of it. An entry whose file has
-//! not the size its sidecar says (a file cut short) is dropped at start.
+//! data file is written and synced before the sidecar says its ranges are filled, so a crash of
+//! the process or of the machine leaves a sidecar that is behind the file, never ahead of it. An
+//! entry whose file has not the size its sidecar says (a file cut short) is dropped at start.
 //!
 //! `digest-v1` (`obj/`) holds whole objects only, as every release has read it; a release that
 //! does not know this directory does not read it.
@@ -82,6 +82,21 @@ pub(in crate::server::local_cache) fn remove(root: &Path, hex: &str) {
     let _ = std::fs::remove_file(data_of(root, hex));
     let _ = std::fs::remove_file(meta_of(root, hex));
     let _ = std::fs::remove_file(meta_new_of(root, hex));
+}
+
+/// Removes the sidecars of `hex`, the one in place and the one a write left; what is not there
+/// is passed over.
+///
+/// # Errors
+/// What the system said of a sidecar that is there and was not removed.
+pub(in crate::server::local_cache) fn remove_sidecars(root: &Path, hex: &str) -> io::Result<()> {
+    for path in [meta_of(root, hex), meta_new_of(root, hex)] {
+        match std::fs::remove_file(path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// An entry the scan found whole: a data file of the size its sidecar says, with ranges.

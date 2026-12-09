@@ -17,7 +17,7 @@ use crate::server::local_cache::trees::{
     CreateRequest, FetchError, Location, OpenFile, PlacementId, ReadError, Resolved, TreeStore,
     TreesConfig,
 };
-use crate::server::local_cache::{RangeError, Span};
+use crate::server::local_cache::{RangeError, Span, SpanError};
 use crate::server::request::Query;
 use crate::server::testing::{BUCKET, Rig, checksum, texts};
 use crate::server::time::http_date;
@@ -871,8 +871,9 @@ fn a_failed_fill_is_slow_down_when_a_retry_can_mend_it_and_an_error_otherwise() 
 
 /// Asserts how a body is made of what the store gives for a file: none (an ordinary key) for a
 /// placement that ended; `500` for a damaged tree; `404 NoSuchKey` for a path that is not a file;
-/// the fill's answer for a fill that failed; `503 SlowDown` for a range gone from the cache, or a
-/// cache file gone before it was opened; and no bytes for a file with no span.
+/// the fill's answer for a fill that failed; `503 SlowDown` for a range gone from the cache, a span
+/// that did not hold its file's bytes once filled again, or a cache file gone before it was
+/// opened; and no bytes for a file with no span.
 #[tokio::test]
 async fn a_file_body_answers_each_way_a_file_is_not_had() {
     let fx = Fixture::new("placed-body").await;
@@ -893,6 +894,11 @@ async fn a_file_body_answers_each_way_a_file_is_not_had() {
     assert_eq!(mismatch.code(), "InternalError");
     let lost = file_body("k", Err(FetchError::Lost), 0, 1).err();
     assert_eq!(lost.expect("an error").code(), "SlowDown");
+    let zeros = Err(FetchError::Span(SpanError::Mismatch));
+    assert_eq!(
+        file_body("k", zeros, 0, 1).err().expect("an error").code(),
+        "SlowDown"
+    );
     let open = |span| OpenFile {
         mode: Mode::FILE,
         size: 10,

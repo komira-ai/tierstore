@@ -12,6 +12,7 @@ use crate::Meta;
 use super::extents::ExtentTable;
 use super::layout::{Origin, Whole};
 use super::pin_set::PinSet;
+use super::span_checks::SpanChecks;
 
 /// One object.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,6 +72,9 @@ pub(super) struct Index {
     /// The names removed while a check of the directory runs (`reconcile`), which it does not put
     /// back: none while no check runs.
     pub(super) removed_since: Option<HashSet<String>>,
+    /// The ranges of the entries this process has seen to hash to the digests of their files
+    /// (`span_checks`), forgotten with the entry.
+    pub(super) span_checks: SpanChecks,
 }
 
 impl Index {
@@ -290,6 +294,7 @@ impl Index {
     /// Takes the object out of the entries and the order, and leaves its pins.
     fn detach(&mut self, hex: &str) -> Option<Entry> {
         let entry = self.entries.remove(hex)?;
+        self.span_checks.forget(hex);
         self.order.remove(&entry.used);
         self.touched.remove(hex);
         self.bytes -= entry.size;

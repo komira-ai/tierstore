@@ -112,6 +112,23 @@ impl LocalCache {
     /// An entry loaded from the saved index is checked first, on this thread (`loaded`): the
     /// span is a path that is read as it is, so its ranges are the ones its manifest says.
     pub fn span_of(&self, pack: &str, offset: u64, len: u64) -> Option<Span> {
+        self.span_where(pack, offset, len, false)
+    }
+
+    /// [`span_of`](Self::span_of), if this process has seen the bytes of the range hash to the
+    /// digest of the file they hold (`span_checks`): filled them, or hashed them from the disk
+    /// ([`check_span`](Self::check_span)). What a read answered at once, with no check, is given.
+    pub(in crate::server) fn checked_span(
+        &self,
+        pack: &str,
+        offset: u64,
+        len: u64,
+    ) -> Option<Span> {
+        self.span_where(pack, offset, len, true)
+    }
+
+    /// [`span_of`](Self::span_of), of a range checked in this process only if `checked` says so.
+    fn span_where(&self, pack: &str, offset: u64, len: u64, checked: bool) -> Option<Span> {
         let inner = &self.inner;
         let name = inner.cacheable(pack)?;
         let end = offset.checked_add(len).filter(|_| len > 0)?;
@@ -121,6 +138,9 @@ impl LocalCache {
             return None;
         }
         let mut index = locked(&inner.index);
+        if checked && !index.span_checks.covers(&name.hex, offset, end) {
+            return None;
+        }
         let now = inner.clock.now();
         if index.get(&name.hex).is_some_and(|entry| end <= entry.size) {
             let _ = index.used(&name.hex, now);

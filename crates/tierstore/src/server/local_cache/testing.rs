@@ -7,7 +7,7 @@ use std::io;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
@@ -25,6 +25,7 @@ use crate::{
 
 use super::disk::ROOMY;
 use super::layout::{data_path, name_of};
+pub(in crate::server) use super::testing_gate::BlockingGate;
 use super::{CacheConfig, Disk, LocalCache, Space, SystemDisk};
 
 /// What a listing of a directory tree says of one entry.
@@ -579,6 +580,11 @@ pub(in crate::server) enum Quirk {
     LinkFails(io::ErrorKind),
     /// `space` fails, as a `statvfs` that the system refuses.
     SpaceFails,
+    /// `sync_data` fails, as an `fdatasync` that reports a writeback error.
+    SyncFails,
+    /// `sync_data` says the bytes are on the drive, and every byte of the file reads as zero
+    /// after it: a drive that lost the writes and does not say so.
+    SyncLoses,
 }
 
 /// The file system of the machine, with the answers a test changes; its space is [`ROOMY`].
@@ -590,6 +596,8 @@ pub(in crate::server) struct FakeDisk {
     pub(in crate::server) touched: Mutex<Vec<(PathBuf, u64)>>,
     /// The number of calls of `finish_stage`.
     finished: AtomicU64,
+    /// The number of calls of `sync_data`.
+    synced: AtomicU64,
     /// The number of calls of `link`.
     links_made: Mutex<u32>,
     /// The gate that holds every write to a stage file, once set.
@@ -613,6 +621,7 @@ impl FakeDisk {
             space: Mutex::new(None),
             touched: Mutex::new(Vec::new()),
             finished: AtomicU64::new(0),
+            synced: AtomicU64::new(0),
             links_made: Mutex::new(0),
             write_gate: Mutex::new(None),
             link_gate: Mutex::new(None),
@@ -663,6 +672,11 @@ impl FakeDisk {
         self.finished.load(Ordering::SeqCst)
     }
 
+    /// How many times the data file of an entry by extents was synced.
+    pub(in crate::server) fn synced(&self) -> u64 {
+        self.synced.load(Ordering::SeqCst)
+    }
+
     /// How many calls of `space` wait at the gate of [`hold_space`](Self::hold_space).
     pub(in crate::server) fn space_waiting(&self) -> u64 {
         self.space_waiting.load(Ordering::SeqCst)
@@ -679,38 +693,6 @@ impl FakeDisk {
 
     fn quirk(&self) -> Quirk {
         *self.quirk.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// A gate that a thread (not a task) waits at until a test opens it: the calls of `Disk` that
-/// are made on threads that may block.
-pub(in crate::server) struct BlockingGate {
-    open: Mutex<bool>,
-    changed: Condvar,
-}
-
-impl BlockingGate {
-    fn new() -> Self {
-        Self {
-            open: Mutex::new(false),
-            changed: Condvar::new(),
-        }
-    }
-
-    fn wait(&self) {
-        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-        while !*open {
-            open = self
-                .changed
-                .wait(open)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-
-    /// Lets every thread at the gate go, and every one that comes.
-    pub(in crate::server) fn open(&self) {
-        *self.open.lock().unwrap_or_else(PoisonError::into_inner) = true;
-        self.changed.notify_all();
     }
 }
 
@@ -797,6 +779,19 @@ impl Disk for FakeDisk {
             tokio::io::AsyncWriteExt::write_all(file, bytes).await
         }
         .boxed()
+    }
+
+    fn sync_data(&self, file: &std::fs::File) -> io::Result<()> {
+        let _ = self.synced.fetch_add(1, Ordering::SeqCst);
+        match self.quirk() {
+            Quirk::SyncFails => Err(io::Error::from_raw_os_error(5)),
+            Quirk::SyncLoses => {
+                let len = file.metadata()?.len();
+                file.set_len(0)?;
+                file.set_len(len)
+            }
+            _ => SystemDisk.sync_data(file),
+        }
     }
 
     fn links(&self, path: &Path) -> io::Result<u64> {

@@ -24,7 +24,10 @@
 //!
 //! A file of a placed tree is a span of a cached pack: an open asks the node's cache for the span
 //! (`span`), which fills it if the cache does not hold it, and reads the pack's own file at the
-//! span's offset. It is never answered with a backing id an earlier release registered
+//! span's offset. The cache gives a span only once its process has seen the bytes hash to the
+//! file's digest, which the entry carries: an open answered at once (`span_held`) takes only such
+//! a span, and any other open asks, so the first read of a span the process did not fill waits
+//! for its hash, and a span that does not match is filled again, never read as it was. It is never answered with a backing id an earlier release registered
 //! (`backing.rs`), since the kernel would map the whole pack onto the file, and the core pins nothing for it: the tree store pins the packs of its trees.
 
 use std::fs::File;
@@ -646,6 +649,10 @@ mod permit_tests;
 #[cfg(test)]
 #[path = "placed_release_tests.rs"]
 mod release_tests;
+
+#[cfg(test)]
+#[path = "placed_zeros_tests.rs"]
+mod zeros_tests;
 
 #[cfg(test)]
 #[path = "tree_read_tests.rs"]

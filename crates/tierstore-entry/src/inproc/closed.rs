@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 use tierstore_journal::FileKind;
 
+use super::holes::REMOVAL_ORDER;
 use crate::layout::unlink;
 
 /// Where a closed entry stands in the evictor's order: its kind ([`LEFT`] before [`CLOSED`]),
@@ -149,7 +150,7 @@ pub(super) fn remove_files(stem: &Path) -> bool {
         Data::Gone => None,
         Data::Kept => return false,
     };
-    FileKind::ALL
+    REMOVAL_ORDER
         .iter()
         .all(|kind| unlink(&file_of(stem, *kind)).is_ok())
 }
