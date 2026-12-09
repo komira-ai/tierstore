@@ -209,7 +209,7 @@ fn the_stop_of_the_readers_reports_the_opens_once_they_are_answered() {
     assert_eq!(hand(&wire, op::OPEN, node(TOOL), &device), Handled::Parked);
     wire.rig.upstream.wait_for_verb("fill", 1);
     wire.rig.upstream.permit_verb("fill", 1);
-    wire.fs.drain();
+    wire.fs.drain(true);
     // The report was made as the readers stopped: the cache has the open, and none waiting.
     assert_eq!(wire.metric("tierstore_fs_opens_waiting"), 0);
     let filled = "outcome=\"ok\",source=\"filled\"";

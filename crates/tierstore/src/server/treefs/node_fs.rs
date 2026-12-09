@@ -65,6 +65,7 @@
 use std::io;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tsfuse::abi::{
     Attr, AttrOut, DirPushError, DirentBuf, DirentPlusBuf, EntryKind, EntryOut, Kstatfs, OpenOut,
@@ -201,6 +202,18 @@ fn send(replier: Replier, result: Result<&[u8], Errno>) -> bool {
     matches!(completion, Completion::Written)
 }
 
+/// [`send`] of an answer of a request that may have been parked: an error is not written while
+/// the core leaves the errors of the requests still parked to a successor (`core/handing.rs`),
+/// which the kernel sends them to again.
+fn answer(core: &Core, replier: Replier, result: Result<&[u8], Errno>) -> bool {
+    if result.is_err() && core.leaves() {
+        // Dropped after the readers' hand-over: it writes nothing.
+        drop(replier);
+        return false;
+    }
+    send(replier, result)
+}
+
 /// The filesystem the kernel sees.
 pub(super) struct NodeFs {
     core: Arc<Core>,
@@ -237,21 +250,21 @@ fn lookup_asks(core: &Core, parent: u64, name: &[u8]) -> bool {
 /// LOOKUP of `name` in `parent`, answered from `core`.
 fn lookup(core: &Core, parent: u64, name: &[u8], replier: Replier) {
     let Ok(name) = std::str::from_utf8(name) else {
-        send(replier, Err(ENOENT));
+        answer(core, replier, Err(ENOENT));
         return;
     };
     match core.lookup(parent, name) {
         Ok(Looked::Found(found)) => {
-            if !send(replier, Ok(entry(&found).as_bytes())) {
+            if !answer(core, replier, Ok(entry(&found).as_bytes())) {
                 core.forget(found.attr.ino, 1);
             }
         }
         Ok(Looked::Absent(ttl)) => {
             let absent = EntryOut::new(0, 0, ttl, ttl, attr(&ABSENT));
-            send(replier, Ok(absent.as_bytes()));
+            answer(core, replier, Ok(absent.as_bytes()));
         }
         Err(error) => {
-            send(replier, Err(errno(error)));
+            answer(core, replier, Err(errno(error)));
         }
     }
 }
@@ -270,7 +283,7 @@ fn answer_open(
                 // What the kernel kept of the file is not vouched for (`pages.rs`).
                 core.pages().doubt(node);
             }
-            send(replier, Err(errno(error)));
+            answer(core, replier, Err(errno(error)));
             return false;
         }
         Ok(Opened::Cached(fh)) => {
@@ -297,7 +310,7 @@ fn answer_open(
                 open_flags,
                 backing_id: 0,
             };
-            if !send(replier, Ok(out.as_bytes())) {
+            if !answer(core, replier, Ok(out.as_bytes())) {
                 core.release(fh);
                 if !keep {
                     // The kernel did not take the answer, so it dropped nothing.
@@ -320,7 +333,7 @@ fn answer_open(
                          earlier release is not one this process can answer with"
                     )
                 });
-                send(replier, Err(Errno::EIO));
+                answer(core, replier, Err(Errno::EIO));
                 return false;
             };
             (
@@ -333,7 +346,7 @@ fn answer_open(
             )
         }
     };
-    if !send(replier, Ok(out.as_bytes())) {
+    if !answer(core, replier, Ok(out.as_bytes())) {
         core.release(fh);
     }
     true
@@ -382,14 +395,30 @@ impl NodeFs {
         read_served(self.reads.as_ref(), &self.core, (ino, arg), replier)
     }
 
-    /// Waits until every request parked on the fetches is answered (`Fetches::drain`), then tells
-    /// the node of the opens (`core/opens.rs`), of the requests (`core/requests.rs`) and of the
-    /// tree lists (`core/lists.rs`): the stop of the readers for a hand-over or a restart, after
-    /// which this process answers no more opens.
-    pub(super) fn drain(&self) {
-        self.fetches.drain();
-        if let Some(reads) = &self.reads {
-            reads.drain();
+    /// Settles the requests parked, while the readers still serve: waits until none is parked,
+    /// at most `fs.fetch_timeout` from the start of the hand-over's settle, by which each parked
+    /// before it, and each that parks from then on, is answered (`core/handing.rs`). Whether none
+    /// was left parked.
+    pub(super) fn settle(&self) -> bool {
+        let end = self.core.settle_begins();
+        let rest = || Duration::from_millis(end.saturating_sub(self.core.now()));
+        let fetched = self.fetches.settle(&rest);
+        let read = self.reads.as_ref().is_none_or(|reads| reads.settle(&rest));
+        fetched && read
+    }
+
+    /// With `parked`, waits until every request parked on the fetches is answered
+    /// (`Fetches::drain`), and every READ parked (`TreeReads::drain`); without, waits for none (the
+    /// next process asks the kernel for them again). Then tells the node of the opens
+    /// (`core/opens.rs`), of the requests (`core/requests.rs`) and of the tree lists
+    /// (`core/lists.rs`): the stop of the readers for a hand-over or a restart, after which this
+    /// process reads no more requests.
+    pub(super) fn drain(&self, parked: bool) {
+        if parked {
+            self.fetches.drain();
+            if let Some(reads) = &self.reads {
+                reads.drain();
+            }
         }
         self.core.report_opens();
         self.core.report_requests();
@@ -473,7 +502,11 @@ impl Fs for NodeFs {
             Operation::Read(arg) if self.core.read_waits(arg.fh, arg.offset, arg.size) => {
                 return self.park(move |core| {
                     let read = core.read(arg.fh, arg.offset, arg.size);
-                    send(replier, read.as_deref().map_err(|&error| errno(error)));
+                    answer(
+                        core,
+                        replier,
+                        read.as_deref().map_err(|&error| errno(error)),
+                    );
                     core.request_ends(arrival, kind);
                 });
             }
@@ -509,7 +542,11 @@ impl Fs for NodeFs {
                                 }
                             }
                         };
-                        send(replier, read.as_deref().map_err(|&error| errno(error)));
+                        answer(
+                            core,
+                            replier,
+                            read.as_deref().map_err(|&error| errno(error)),
+                        );
                         core.request_ends(arrival, kind);
                     });
                 }
@@ -590,7 +627,11 @@ impl Fs for NodeFs {
 fn getattr(core: &Core, node: u64, replier: Replier) {
     let got = core.getattr(node).map_err(errno);
     let out = got.map(|found| AttrOut::new(found.ttl, attr(&found.attr)));
-    send(replier, out.as_ref().map(AttrOut::as_bytes).map_err(|&e| e));
+    answer(
+        core,
+        replier,
+        out.as_ref().map(AttrOut::as_bytes).map_err(|&e| e),
+    );
 }
 
 /// READDIR, or READDIRPLUS with `plus`, of `node` from the offset of `arg`.
@@ -630,7 +671,7 @@ fn readdir(core: &Core, node: u64, arg: &ReadIn, plus: bool, replier: Replier) {
         }
     });
     if let Err(error) = listed {
-        send(replier, Err(errno(error)));
+        answer(core, replier, Err(errno(error)));
         return;
     }
     if unnamed {
@@ -642,7 +683,7 @@ fn readdir(core: &Core, node: u64, arg: &ReadIn, plus: bool, replier: Replier) {
                  name the kernel refuses"
             )
         });
-        send(replier, Err(Errno::EIO));
+        answer(core, replier, Err(Errno::EIO));
         return;
     }
     // Counted before the answer, so that a FORGET of an entry, which can follow the answer at
@@ -655,7 +696,7 @@ fn readdir(core: &Core, node: u64, arg: &ReadIn, plus: bool, replier: Replier) {
     } else {
         plain.as_bytes()
     };
-    if !send(replier, Ok(bytes)) {
+    if !answer(core, replier, Ok(bytes)) {
         for ino in counted {
             core.forget(ino, 1);
         }

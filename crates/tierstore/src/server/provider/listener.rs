@@ -8,9 +8,13 @@
 //! - a cache that handed its writes over keeps the socket it had, answering every call
 //!   `UNAVAILABLE` at once, until its successor's file replaces it at the path (the bind renames
 //!   over it, so the path answers at every moment); it looks each [`REBIND_PAUSE`] and then
-//!   closes the socket and its connections, and leaves the newer file;
+//!   closes the socket, and leaves the newer file;
 //! - any other cache (read-only, waiting for the lock) binds none and closes the one it has.
 //!
+//! A socket closes as [`Listening::close`] says: it accepts no more, and each of its connections
+//! says it goes away (HTTP/2 `GOAWAY`), answers the calls in flight on it, and ends; one still open
+//! [`CALL_WAIT`] later, the longest a call waits, is cut. So no call is cut by a hand-over, and a
+//! client told a connection goes away sends its next call on a new one, to the socket at the path.
 //! Each removes its own file when it goes if the name still leads to it. The agent asks again
 //! when it finds the socket closed or is answered `UNAVAILABLE`.
 //!
@@ -22,6 +26,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use hyper::body::Incoming;
 use hyper::http::uri::{PathAndQuery, Uri};
@@ -31,20 +36,29 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tierstore_trees_api::provider::v1::mount_provider_server::MountProviderServer;
 use tierstore_trees_api::provider::{LEGACY_PACKAGE, SERVICE, path as current_path};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinSet;
 use tonic::codegen::Service as _;
 
 use super::super::ACCEPT_PAUSE;
 use super::super::local_cache::{LocalCache, SocketRole};
-use super::Provider;
 use super::service::ProviderFront;
 use super::socket::{REBIND_PAUSE, SocketFile, bind_socket, pause_if};
+use super::{MOUNT_WAIT, Provider, WRITER_WAIT};
+
+/// The longest a call of the provider waits before it is answered: the wait for the write role
+/// and a `Mount`'s wait for its tree, below the 30 s the contract gives a `Mount`. A socket that is
+/// closed gives each call in flight on its connections this long to be answered
+/// ([`Listening::close`]).
+pub(super) const CALL_WAIT: Duration = WRITER_WAIT.saturating_add(MOUNT_WAIT);
 
 /// A socket that is bound, and the connections it has accepted.
 struct Listening {
     listener: UnixListener,
     connections: JoinSet<()>,
+    /// Told when the socket closes: each connection then says it goes away (`GOAWAY`), answers
+    /// the calls in flight, and ends.
+    closing: watch::Sender<bool>,
     /// Dropped after the listener and the connections: the file goes last.
     file: SocketFile,
 }
@@ -55,7 +69,8 @@ impl Listening {
         tokio::select! {
             accepted = self.listener.accept() => match accepted {
                 Ok((stream, _)) => {
-                    let _ = self.connections.spawn(connection(stream, service.clone()));
+                    let closing = self.closing.subscribe();
+                    let _ = self.connections.spawn(connection(stream, service.clone(), closing));
                 }
                 Err(why) => {
                     tracing::warn!("tierstore: the mount provider's socket cannot accept: {why}");
@@ -65,10 +80,43 @@ impl Listening {
             Some(_) = self.connections.join_next() => {}
         }
     }
+
+    /// Closes the socket: it accepts no more, each connection says it goes away and ends once the
+    /// calls in flight on it are answered, and a connection still open `bound` later is cut. The
+    /// client of a connection told it goes away sends its next call on a connection of its own, to
+    /// the socket at the path. The file is removed last, if its name still leads to it.
+    async fn close(self, bound: Duration) {
+        let Self {
+            listener,
+            mut connections,
+            closing,
+            file,
+        } = self;
+        drop(listener);
+        let _ = closing.send_replace(true);
+        let ended = tokio::time::timeout(bound, async {
+            while connections.join_next().await.is_some() {}
+        })
+        .await;
+        if ended.is_err() {
+            tracing::warn!(
+                "tierstore: the mount provider's socket closed {} connection(s) with calls not \
+                 answered within {bound:?}",
+                connections.len()
+            );
+        }
+        drop(connections);
+        drop(file);
+    }
 }
 
-/// One connection, served until it closes.
-async fn connection(stream: UnixStream, service: MountProviderServer<ProviderFront>) {
+/// One connection, served until it closes or `closing` says the socket closes: it then says it goes
+/// away and ends once the calls in flight are answered.
+async fn connection(
+    stream: UnixStream,
+    service: MountProviderServer<ProviderFront>,
+    mut closing: watch::Receiver<bool>,
+) {
     let service = service_fn(move |mut request: hyper::Request<Incoming>| {
         if let Some(renamed) = renamed(request.uri()) {
             *request.uri_mut() = renamed;
@@ -76,10 +124,16 @@ async fn connection(stream: UnixStream, service: MountProviderServer<ProviderFro
         let mut service = service.clone();
         async move { service.call(request).await }
     });
-    let _ = http2::Builder::new(TokioExecutor::new())
+    let serving = http2::Builder::new(TokioExecutor::new())
         .timer(TokioTimer::new())
-        .serve_connection(TokioIo::new(stream), service)
-        .await;
+        .serve_connection(TokioIo::new(stream), service);
+    tokio::pin!(serving);
+    tokio::select! {
+        _ = serving.as_mut() => return,
+        _ = closing.wait_for(|closing| *closing) => {}
+    }
+    serving.as_mut().graceful_shutdown();
+    let _ = serving.await;
 }
 
 /// The URI of a call that names the service under [`LEGACY_PACKAGE`], naming it under the current
@@ -109,6 +163,7 @@ fn bind(path: &Path) -> Option<Listening> {
             Some(Listening {
                 listener,
                 connections: JoinSet::new(),
+                closing: watch::Sender::new(false),
                 file,
             })
         }
@@ -124,8 +179,8 @@ fn bind(path: &Path) -> Option<Listening> {
 
 /// Serves `provider` on the socket at `path` until `halt` is notified, as the cache's role says
 /// (see the module): it is looked at again whenever the cache's mode changes, and each
-/// [`REBIND_PAUSE`] while a bind failed or a socket lingers. At the halt the connections are
-/// closed and the reads of files not begun are not made.
+/// [`REBIND_PAUSE`] while a bind failed or a socket lingers. At the halt the socket is closed (its
+/// calls in flight answered, within [`CALL_WAIT`]) and the reads of files not begun are not made.
 pub(in crate::server) async fn serve(
     provider: Provider,
     cache: &LocalCache,
@@ -137,6 +192,8 @@ pub(in crate::server) async fn serve(
     });
     let mut modes = cache.watch_mode();
     let mut socket: Option<Listening> = None;
+    // The sockets being closed: their connections answer the calls in flight.
+    let mut closed = JoinSet::new();
     loop {
         let _ = modes.borrow_and_update();
         let role = cache.provider_socket();
@@ -150,10 +207,10 @@ pub(in crate::server) async fn serve(
                          successor's; this instance's is closed",
                         path.display()
                     );
-                    socket = None;
+                    close(&mut closed, socket.take());
                 }
             }
-            SocketRole::Off => socket = None,
+            SocketRole::Off => close(&mut closed, socket.take()),
         }
         let look = match role {
             SocketRole::Serve => socket.is_none(),
@@ -166,7 +223,17 @@ pub(in crate::server) async fn serve(
             _ = modes.changed() => {}
             () = pause_if(look, REBIND_PAUSE) => {}
             () = step(socket.as_mut(), &service) => {}
+            Some(_) = closed.join_next() => {}
         }
     }
+    close(&mut closed, socket.take());
+    while closed.join_next().await.is_some() {}
     provider.halt();
+}
+
+/// Closes `socket`, if there is one, on a task of `closed` ([`Listening::close`]).
+fn close(closed: &mut JoinSet<()>, socket: Option<Listening>) {
+    if let Some(socket) = socket {
+        let _ = closed.spawn(socket.close(CALL_WAIT));
+    }
 }

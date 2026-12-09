@@ -213,6 +213,44 @@ impl TreeReads {
         self.answered.load(Ordering::Relaxed)
     }
 
+    /// Waits until no READ is parked, or until `rest`, the time left of a hand-over's settle, is
+    /// none: whether none is parked. Meanwhile each READ is answered by the sooner of its bound
+    /// from when it parked and its drain's bound from when it saw the settle, as in a drain; one
+    /// parked after this returns waits by its first bound again.
+    pub(in crate::server) fn settle(&self, rest: &dyn Fn() -> std::time::Duration) -> bool {
+        let mut count = self
+            .parked
+            .count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut draining = false;
+        let settled = loop {
+            if *count == 0 {
+                break true;
+            }
+            let left = rest();
+            if left.is_zero() {
+                break false;
+            }
+            if !draining {
+                // Only while the settle waits: one with no time left cuts no wait.
+                draining = true;
+                self.draining.send_replace(true);
+            }
+            count = self
+                .parked
+                .none
+                .wait_timeout(count, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        };
+        drop(count);
+        if draining {
+            self.draining.send_replace(false);
+        }
+        settled
+    }
+
     /// Returns once no READ is parked: each is answered by its bound from when it parked, or by
     /// its drain's bound from now, whichever is sooner, if it has one. A READ parked after this
     /// returns waits by its first bound again.

@@ -17,6 +17,8 @@
 //!   parked READ whose bound passed; a READ answered with its bytes, `EISDIR` or `ENOENT` is not.
 //! - a drain of the READs answers a parked READ by the drain's bound when that is sooner than its
 //!   own, and says so.
+//! - a settle of the READs returns settled at once with none parked, unsettled once its time is
+//!   gone with a READ still parked, and settled once the READ is answered by the drain's bound.
 //!
 //! Catches: a splice reply with the wrong length or header, a short read at the end of a file
 //! that is padded or dropped, a parked read answered twice or never, a lost pack that frees only
@@ -477,4 +479,26 @@ fn a_drain_answers_a_parked_read_by_the_drains_bound_and_says_so() {
     assert_eq!(h.fs.stats().parked_answered, 1);
     let why = "the fetch of its cells did not answer within 0ns of the drain of the reads";
     assert_eq!(said.take(), [(cc, 0, why.to_owned())]);
+}
+
+/// Asserts a settle of the READs: settled at once with none parked; with a READ parked and no time
+/// left, unsettled at once and the READ still parked; with time left, settled once the READ is
+/// answered by the drain's bound.
+#[test]
+fn a_settle_waits_for_the_parked_reads_only_while_time_is_left() {
+    let mut h = Harness::new("settle", &sample());
+    let hour = Duration::from_secs(3600);
+    h.fs.say_into((Some(hour), Some(Duration::ZERO)), Said::default().hook());
+    assert!(h.fs.reads.settle(&|| Duration::ZERO));
+
+    let cc = h.resolve("bin/cc").nodeid;
+    let (unique, handled) = h.submit(READ, cc, &read_body(0, 4096));
+    assert!(matches!(handled, Handled::Parked));
+    h.rig.until_parked(0, 1);
+    assert!(!h.fs.reads.settle(&|| Duration::ZERO));
+    assert_eq!(h.fs.stats().parked_answered, 0);
+    assert!(h.fs.reads.settle(&|| hour));
+    let msg = h.recv();
+    assert_eq!((msg.unique, msg.errno()), (unique, EIO));
+    assert_eq!(h.fs.stats().parked_answered, 1);
 }

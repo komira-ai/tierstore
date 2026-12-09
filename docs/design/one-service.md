@@ -458,8 +458,11 @@ new (tierstore@b)                                              old (tierstore@a,
  | the runtime state loads (tree table, INIT record)?
  | puts /dev/fuse in its store (FDSTORE=1, FDNAME=fuse), waits for the barrier
  | "ack" (else "nak": the old goes on as it was) ────────────────▶ |
- |                                                                | quiesces the file system: each reader answers
- |                                                                | the request it holds and stops; the control socket
+ |                                                                | quiesces the file system: settles the requests
+ |                                                                | it parked, readers serving (at most fetch_timeout);
+ |                                                                | each reader answers the request it holds and
+ |                                                                | stops (what is still parked is left to the new
+ |                                                                | process where FUSE_HAS_RESEND); the control socket
  |                                                                | is paused; no table or attachment write; the put
  |                                                                | directory's commits end (put-handover written);
  |                                                                | removes its hand-over socket file. S3 and OCI go on.
@@ -487,7 +490,7 @@ Where each step comes from:
 |---|---|
 | request `take 1`, the offer's peer check, one taker at a time, `offer` with `<front> <address>` lines, the covers check, `ack`/`nak`, the old removes its socket file at `ack`, the taker binds it after `done` | `take 1` (`server/handoff/offer.rs`, `take.rs`) |
 | `ready` and `bye`, the old serves on until `ready` and gives up a taker silent past the wait, so the two never serve together | the `ready` step of the NFS front (tierstore-handover.md section 0; `offer.rs`: `awaits_ready`) |
-| `fuse` and `control` lines and descriptors, the check that the runtime state loads before `ack` (`Prepared::load` in the take's callback, `server/treefs/launch.rs`), the successor stores the device before `ack`, the quiesce at `ack` (readers answer what they hold, `core.hold(true)`, `hand_put`), the old resumes if the taker goes away before `ready`, and exits at once after (`mem::forget` of its state) | `take-fs 1` (`server/treefs/handover.rs`, `run.rs`: `quiesce`, `resume`; `launch.rs`) |
+| `fuse` and `control` lines and descriptors, the check that the runtime state loads before `ack` (`Prepared::load` in the take's callback, `server/treefs/launch.rs`), the successor stores the device before `ack`, the quiesce at `ack` (the parked requests settled while the readers serve, readers answer what they hold, the rest left to the successor's `FUSE_NOTIFY_RESEND` at `bye` where the kernel offers it, `core.hold(true)`, `hand_put`), the old resumes if the taker goes away before `ready`, and exits at once after (`mem::forget` of its state) | `take-fs 1` (`server/treefs/handover.rs`, `run.rs`: `quiesce`, `resume`; `launch.rs`) |
 | the `mount` request line, the `lock` line and descriptor, the `written` frame; the taker's own peer check and the check of each descriptor's kind; the device read only after `bye`; the old's store entry removed at `ready` | new, sections 3.1 and 3.2 |
 
 - **Additive on the wire.** A frame is lines and descriptors (`server/handoff/wire.rs`, at most 253 descriptors); a taker
@@ -611,8 +614,9 @@ long. So the lock passes in the hand-over:
   exits; the new holds it in its store from before `ack` and in the process from `done`, reading it from `bye`), each handle names its inode and
   generation (`server/treefs/handle.rs`), and the new process answers any inode of the table of tree numbers, which it reads
   from the runtime directory (the table is reused on a take: `TreeTable::open`).
-- **Lookups and opens** between `ack` and `bye` wait in the kernel's queue: the old process's quiesce (seconds; at most
-  `params.handoff_wait`) and what the new one does between `done` and `ready` (seconds: it opened its cache and made its
+- **Lookups and opens** between `ack` and `bye` are answered by the old process while it settles the requests it parked
+  (at most `fs.fetch_timeout`, each parked one answered by then), and then wait in the kernel's queue: the rest of the
+  old process's quiesce (seconds; at most `params.handoff_wait`) and what the new one does between `done` and `ready` (seconds: it opened its cache and made its
   attachments before it asked, 2.2). A `stat` of the mount by any process waits the same.
 - **Fills** wait from `ready` to `written` (3.2).
 - **The mount provider** socket answers at every moment: the old process keeps its socket from `ready`, answering every

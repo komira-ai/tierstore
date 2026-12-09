@@ -354,7 +354,7 @@ fn identity(path: &Path) -> (u64, u64) {
 
 /// Asserts that an instance that handed its writes over keeps its socket at the path, answering
 /// every call `UNAVAILABLE` with [`HANDED_OVER`] at once, through pauses of its look; that once
-/// another socket replaces its file it closes its socket and the connections it had; and that at
+/// another socket replaces its file it closes its socket, and the connections it had end; and that at
 /// its halt it leaves the newer file. The clock is paused and moves when every task waits. It
 /// would catch an old instance that removes the socket at `ready` (the path has none until the
 /// successor binds), that serves a call it can no longer answer, or that takes the successor's
@@ -414,6 +414,48 @@ async fn a_handed_instance_answers_unavailable_until_its_successor_replaces_its_
     served.stop().await;
     assert_eq!(identity(&place.path), newer, "the newer file is left");
     drop(newer_file);
+}
+
+/// Asserts that a call in flight when the socket closes is answered: a `Mount` waiting for its tree
+/// when the provider halts gets the tree's directory once the tree is placed, on the connection it
+/// was sent on, and the halt ends after it. It would catch a close that cuts the calls of its
+/// connections, which the agent counts as a provider that did not answer.
+#[tokio::test]
+async fn a_call_in_flight_when_the_socket_closes_is_answered() {
+    let rig = Rig::new("prov-socket-close").await;
+    let place = Place::new("prov-socket-close");
+    let sidecar = super::testing::sidecar_key_of(&rig.key);
+    let gate = rig.bench.rig.tamper.hold_key(&sidecar);
+    let served = Served::start(&rig.provider, &rig.bench.rig.cache, &place.path);
+    let mut client = Client::connect(&place.path).await;
+    let prepare = PrepareRequest {
+        source: source("js.1", 0),
+        r#ref: rig.key.clone(),
+        mode: READ_ONLY,
+        host: "host-1".into(),
+    };
+    let _: PrepareResponse = client.call("Prepare", &prepare).await.unwrap();
+    let mount = MountRequest {
+        source: source("js.1", 0),
+    };
+    let mounting = tokio::spawn(async move { client.call::<MountResponse>("Mount", &mount).await });
+    until("the tree's sidecar is being read", || {
+        rig.bench.rig.calls_on(Op::Get, &sidecar) == 1
+    })
+    .await;
+    let stopping = tokio::spawn(served.stop());
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!mounting.is_finished());
+    assert!(!stopping.is_finished(), "the halt waits for the call");
+    gate.add_permits(1);
+    let mounted = mounting.await.unwrap().unwrap();
+    assert_eq!(
+        mounted.path,
+        Rig::path_of("js.1", 0).to_string_lossy().into_owned()
+    );
+    stopping.await.unwrap();
 }
 
 /// Asserts that a read-only instance promised the write role at a hand-over's `ready` binds the
