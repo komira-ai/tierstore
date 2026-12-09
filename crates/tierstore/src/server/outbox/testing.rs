@@ -1,9 +1,11 @@
 //! What the outbox's tests share: the lane files on the crash-modelling file system of
 //! `tierstore-journal` ([`MemFs`]), lane files whose syncs a test holds and releases
-//! ([`HeldSyncs`]), and records to write.
+//! ([`HeldSyncs`]), lane files whose directory is not there until it is made ([`Unmade`]), and
+//! records to write.
 
 use std::io;
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use tierstore_journal::fake::MemFs;
@@ -171,6 +173,73 @@ impl LaneFiles for HeldSyncs {
     }
 
     fn make_dir(&self) -> io::Result<()> {
+        LaneFiles::make_dir(&self.fs)
+    }
+
+    fn remove(&self, name: LaneName) -> io::Result<()> {
+        LaneFiles::remove(&self.fs, name)
+    }
+
+    fn read_floor(&self) -> io::Result<Option<Vec<u8>>> {
+        LaneFiles::read_floor(&self.fs)
+    }
+
+    fn write_floor(&self, bytes: &[u8]) -> io::Result<()> {
+        LaneFiles::write_floor(&self.fs, bytes)
+    }
+}
+
+/// The files of a [`MemFs`] whose directory is not there until [`LaneFiles::make_dir`] makes it:
+/// a listing is `NotFound` before, as a [`DirLaneFiles`](super::files::DirLaneFiles) of a path
+/// that does not exist.
+pub(super) struct Unmade {
+    pub(super) fs: MemFs<LaneName>,
+    made: AtomicBool,
+}
+
+impl Unmade {
+    pub(super) fn new(fs: MemFs<LaneName>) -> Self {
+        Self {
+            fs,
+            made: AtomicBool::new(false),
+        }
+    }
+}
+
+impl LaneFiles for Unmade {
+    fn list(&self) -> io::Result<Vec<LaneName>> {
+        if !self.made.load(Ordering::SeqCst) {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        self.fs.list()
+    }
+
+    fn create(&self, name: LaneName) -> io::Result<()> {
+        LaneFiles::create(&self.fs, name)
+    }
+
+    fn len(&self, name: LaneName) -> io::Result<u64> {
+        LaneFiles::len(&self.fs, name)
+    }
+
+    fn read_at(&self, name: LaneName, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        LaneFiles::read_at(&self.fs, name, offset, len)
+    }
+
+    fn write_at(&self, name: LaneName, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        LaneFiles::write_at(&self.fs, name, offset, bytes)
+    }
+
+    fn sync_data(&self, name: LaneName) -> io::Result<()> {
+        LaneFiles::sync_data(&self.fs, name)
+    }
+
+    fn sync_dir(&self) -> io::Result<()> {
+        LaneFiles::sync_dir(&self.fs)
+    }
+
+    fn make_dir(&self) -> io::Result<()> {
+        self.made.store(true, Ordering::SeqCst);
         LaneFiles::make_dir(&self.fs)
     }
 

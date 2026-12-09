@@ -15,13 +15,14 @@ use super::format::{Level, Outcome};
 use super::lanes::LaneConfig;
 use super::node::{Behind, Found, OpenPrefix, Outbox, OutboxSettings, Reserve, Slot};
 use super::replay_tests::{raw_fields, raw_record};
+use super::testing::Unmade;
 use crate::outbox_copier::CopierConfig;
 use crate::server::local_cache::testing::wait_until;
 use crate::{Backend, MemoryBackend, TestClock, TokioSleeper};
 
-/// An outbox over `fs` whose keys under `wb/` may be written behind, copying to `upstream`: at
-/// most `max_records` records, lanes of `lane_bytes`.
-fn outbox(fs: &MemFs<LaneName>, upstream: &Arc<MemoryBackend>, max_records: usize) -> Outbox {
+/// An outbox over `files` whose keys under `wb/` may be written behind, copying to `upstream`: at
+/// most `max_records` records, lanes of one byte.
+fn outbox(files: Arc<dyn LaneFiles>, upstream: &Arc<MemoryBackend>, max_records: usize) -> Outbox {
     let settings = OutboxSettings {
         path: "/unused".into(),
         lanes: LaneConfig {
@@ -35,7 +36,6 @@ fn outbox(fs: &MemFs<LaneName>, upstream: &Arc<MemoryBackend>, max_records: usiz
             max_records: NonZeroUsize::new(max_records).unwrap(),
         },
     };
-    let files: Arc<dyn LaneFiles> = Arc::new(fs.clone());
     let upstream: Arc<dyn Backend> = upstream.clone();
     let open = vec![OpenPrefix {
         prefix: "wb/".to_owned(),
@@ -95,12 +95,16 @@ fn files_with_bytes(fs: &MemFs<LaneName>) -> usize {
 #[tokio::test]
 async fn a_lane_file_is_removed_once_its_records_pass_unless_a_read_holds_it() {
     let fs = MemFs::<LaneName>::default();
+    let unmade = Arc::new(Unmade::new(fs.clone()));
     let upstream = Arc::new(MemoryBackend::new());
-    let outbox = Arc::new(outbox(&fs, &upstream, 10));
-    assert!(
-        LaneFiles::list(&fs).unwrap().is_empty(),
-        "no record, no file"
+    let outbox = Arc::new(outbox(unmade.clone(), &upstream, 10));
+    let none = unmade.list().unwrap_err();
+    assert_eq!(
+        none.kind(),
+        std::io::ErrorKind::NotFound,
+        "no record, no directory"
     );
+    assert!(fs.names().is_empty(), "no record, no file");
     for key in ["wb/a", "wb/b", "wb/c"] {
         put(&outbox, key, b"bytes").await;
     }
@@ -133,7 +137,7 @@ async fn a_lane_file_is_removed_once_its_records_pass_unless_a_read_holds_it() {
 async fn a_write_past_max_records_goes_through_or_is_held_by_its_key() {
     let fs = MemFs::<LaneName>::default();
     let upstream = Arc::new(MemoryBackend::new());
-    let outbox = outbox(&fs, &upstream, 1);
+    let outbox = outbox(Arc::new(fs), &upstream, 1);
     drop(slot(&outbox, "wb/a"));
     put(&outbox, "wb/a", b"one").await;
     assert!(matches!(outbox.reserve("wb/b"), Reserve::Through));
@@ -152,7 +156,7 @@ async fn a_record_the_outbox_cannot_read_holds_the_floor_and_sends_writes_throug
     fs.sync_file(LaneName(1)).unwrap();
     fs.sync_names().unwrap();
     let upstream = Arc::new(MemoryBackend::new());
-    let outbox = outbox(&fs, &upstream, 10);
+    let outbox = outbox(Arc::new(fs.clone()), &upstream, 10);
     assert!(matches!(outbox.reserve("wb/a"), Reserve::Through));
     outbox.settle().await;
     assert_eq!(outbox.floor(), 6);

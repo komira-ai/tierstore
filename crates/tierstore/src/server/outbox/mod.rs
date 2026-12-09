@@ -50,6 +50,8 @@ pub(crate) mod replay;
 #[cfg(test)]
 mod replay_tests;
 #[cfg(test)]
+mod start_tests;
+#[cfg(test)]
 mod testing;
 
 use std::io;
