@@ -144,19 +144,7 @@ impl Evictor {
     /// (a `claimed` cell is a fetch in flight, a `recheck` cell waits for its hash).
     ///
     /// Before the grace window has passed it does nothing and returns [`EvictError::Grace`].
-    /// It is [`evict_to`](Self::evict_to)`(target, target)`.
     pub fn evict(&self, target: u64) -> Result<EvictReport, EvictError> {
-        self.evict_to(target, target)
-    }
-
-    /// [`evict`](Self::evict) with a target of its own for the whole unheld entries: they are
-    /// removed by LRU until the use is at most the lower of `unheld_target` and `target`, and
-    /// the cells of held entries are punched only while it is still above `target`. A caller
-    /// that lets go of what nothing holds below the budget (a low water mark) passes the mark
-    /// and the budget, and no held cell is punched while the use is within the budget.
-    ///
-    /// Before the grace window has passed it does nothing and returns [`EvictError::Grace`].
-    pub fn evict_to(&self, unheld_target: u64, target: u64) -> Result<EvictReport, EvictError> {
         let now_ms = self.clock.now_ms();
         if now_ms < self.grace_until_ms {
             return Err(EvictError::Grace {
@@ -173,9 +161,8 @@ impl Evictor {
             ..EvictReport::default()
         };
         let mut used = report.used_before;
-        let unheld_target = unheld_target.min(target);
-        if used > unheld_target {
-            used = self.remove_unheld(infos, used, unheld_target, &mut report);
+        if used > target {
+            used = self.remove_unheld(infos, used, target, &mut report);
         }
         if used > target {
             used = self.punch_groups(used - target, used, &mut report);

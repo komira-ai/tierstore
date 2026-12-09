@@ -22,12 +22,10 @@
 //!   entries by age, then punches cells of held ones, down to its target: the budget (less what
 //!   the local cache holds, when the two share `local_cache.budget`: see the overlap below), or
 //!   less when the file system of `cache.root` has less free space than `local_cache.free_floor`
-//!   percent of its size, by as much as is missing (`Evicting::targets`); while it has less, the
-//!   closed entries removed free at least what is missing. Past 90 percent of that budget, the
-//!   closed and unheld entries (nothing uses them) are let go down to 80 percent of it
-//!   ([`marks`](super::marks)); the cells of held entries are punched only past the target
-//!   itself. The budget and the floor are the gauges `cache_budget_bytes` and
-//!   `cache_free_floor_ratio`, and the start says them on stderr. A writer beside
+//!   percent of its size, by as much as is missing (`Evicting::target_of`); while it has less, the
+//!   closed entries removed free at least what is missing. The budget and the floor are the
+//!   gauges `cache_budget_bytes` and `cache_free_floor_ratio`, and the start says them on stderr.
+//!   A writer beside
 //!   the cache on the same file system (the put directory) asks for room through the local cache
 //!   ([`LocalCache::make_room`](crate::server::local_cache::LocalCache::make_room)), which calls
 //!   [`Stack::room`]: the same pass, with the free space the writer needs in place of the floor
@@ -106,7 +104,6 @@ use tierstore_metrics::labels::GetKind as GetLabel;
 use tierstore_metrics::{Cache, CopyGeneration, Fetch, FetchEngineConfig, Metrics};
 
 use super::committed::{Committed, Wake};
-use super::marks::{self, START_TENTHS, STOP_TENTHS};
 use super::upstream::S3Upstream;
 use super::{LargeObjects, LargeParts, TagOf};
 use crate::ContentAddressed;
@@ -549,11 +546,9 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         .cache_free_floor_ratio
         .set((), f64::from(floor) / 100.0);
     let is_evictor = evicting.take_lock();
-    let (start_mark, stop_mark) = (START_TENTHS * 10, STOP_TENTHS * 10);
     tracing::info!(
         "tierstore: new cache at {}: budget {budget} bytes, free floor {floor} percent of the \
-         file system; past {start_mark} percent of the budget a pass lets go of the entries \
-         nothing uses down to {stop_mark} percent; evictor: {is_evictor}",
+         file system, evictor: {is_evictor}",
         store.dir().display()
     );
     let passes = Arc::new(Wake::default());
@@ -726,31 +721,27 @@ impl Evicting {
             .saturating_add(self.packs.closed_bytes())
     }
 
-    /// What a pass brings the cells of held entries down to, for the floor alone: the target of
-    /// [`targets`](Self::targets) for what the store takes now.
+    /// What a pass brings the store down to, for the floor alone: [`target_of`](Self::target_of)
+    /// what the store takes now.
     #[cfg(test)]
     fn target(&self) -> u64 {
-        self.targets(self.used(), self.lacking(0)).1
+        self.target_of(self.used(), self.lacking(0))
     }
 
     /// What a pass brings a store that takes `used` bytes down to, on a file system that lacks
-    /// `lacking` bytes of the free space kept ([`lacking`](Self::lacking)): first the entries
-    /// nothing uses, then the cells of held ones. The second is the target: the budget (less what
+    /// `lacking` bytes of the free space kept ([`lacking`](Self::lacking)): the budget (less what
     /// the local cache holds, when the two share it), less what is lacking, and never more than
     /// the store takes less that. A file system whose space cannot be read lacks nothing, and is
-    /// judged by the budget alone. The first is the target, or less past the start mark of that
-    /// budget: its stop mark ([`marks::unused_target`]).
-    fn targets(&self, used: u64, lacking: u64) -> (u64, u64) {
+    /// judged by the budget alone.
+    fn target_of(&self, used: u64, lacking: u64) -> u64 {
         let budget = self
             .beside
             .as_ref()
             .map_or(self.budget, |held| self.budget.saturating_sub(held()));
-        let target = if lacking == 0 {
-            budget
-        } else {
-            budget.min(used.saturating_sub(lacking))
-        };
-        (target.min(marks::unused_target(budget, used)), target)
+        if lacking == 0 {
+            return budget;
+        }
+        budget.min(used.saturating_sub(lacking))
     }
 
     /// What the file system of the root lacks of `free_floor` percent of its size free, or of
@@ -774,9 +765,8 @@ impl Evicting {
         };
         let left = self.packs.count_left();
         let used = self.used();
-        // Nothing uses the entries an earlier process left: they go down to the stop mark.
-        let (unused, _) = self.targets(used, self.lacking(0));
-        let removed = self.packs.remove_closed(used.saturating_sub(unused));
+        let target = self.target_of(used, self.lacking(0));
+        let removed = self.packs.remove_closed(used.saturating_sub(target));
         tracing::info!(
             "tierstore: new cache: the evictor, after removing {} entries no process had open \
              ({} bytes), of {} an earlier process left ({} bytes)",
@@ -827,12 +817,10 @@ impl Evicting {
 
     /// The eviction of a pass, with `free` the bytes the file system is to have free (0: the floor
     /// alone): the lock if it is not held yet, then the cells published so far committed, then the
-    /// closed entries removed, oldest first, for what the store takes past the target of the
-    /// entries nothing uses (and at least what the file system lacks of the free space kept), then
-    /// the unheld open entries evicted down to what the closed ones left leave of that target, and
-    /// the cells of held ones down to what they leave of the target ([`targets`](Self::targets)).
-    /// One at a time: the pass of the loop and the room a writer asks for each hold the evictor
-    /// for the whole of it.
+    /// closed entries removed, oldest first, for what the store takes past the target (and at
+    /// least what the file system lacks of the free space kept), then the open entries evicted
+    /// down to what the closed ones left leave of the target. One at a time: the pass of the loop
+    /// and the room a writer asks for each hold the evictor for the whole of it.
     fn evict_for(&self, free: u64) -> Option<EvictReport> {
         if !self.take_lock() {
             return None;
@@ -840,10 +828,10 @@ impl Evicting {
         say_round(Some(self.committer.commit_now()));
         let evictor = locked(&self.evictor);
         let (used, lacking) = (self.used(), self.lacking(free));
-        let (unused, target) = self.targets(used, lacking);
+        let target = self.target_of(used, lacking);
         let removed = self
             .packs
-            .remove_closed(used.saturating_sub(unused).max(lacking));
+            .remove_closed(used.saturating_sub(target).max(lacking));
         if lacking > 0 && removed.entries > 0 {
             tracing::info!(
                 "tierstore: new cache: removed {} entries no process had open ({} bytes), \
@@ -853,10 +841,9 @@ impl Evicting {
             );
         }
         // The closed entries left could not be removed (another process has them open), and
-        // their files take the volume still: the open entries get what they leave of the targets.
-        let closed = self.packs.closed_bytes();
-        let (unheld, open) = (unused.saturating_sub(closed), target.saturating_sub(closed));
-        evictor.as_ref()?.evict_to(unheld, open).ok()
+        // their files take the volume still: the open entries get what they leave of the target.
+        let open = target.saturating_sub(self.packs.closed_bytes());
+        evictor.as_ref()?.evict(open).ok()
     }
 }
 

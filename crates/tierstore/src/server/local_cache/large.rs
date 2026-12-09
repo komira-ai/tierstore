@@ -57,7 +57,6 @@ mod book;
 mod cells;
 mod committed;
 mod entries_open;
-mod marks;
 pub(crate) mod stack;
 pub(crate) mod upstream;
 mod wants_text;
@@ -79,7 +78,7 @@ mod pooled_tests;
 #[cfg(test)]
 mod routing_tests;
 #[cfg(test)]
-mod stack_marks_tests;
+mod stack_gauges_tests;
 #[cfg(test)]
 mod stack_tests;
 #[cfg(test)]

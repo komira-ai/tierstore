@@ -361,14 +361,9 @@ release counts into yet stays at 0.
 The node cache's `cache_budget_bytes` is the budget the evictor keeps `packs-v2/` within:
 `cache.budget`, halved while a file of the release before's layout is under `local_cache.path`;
 without `[cache]`, `local_cache.budget`, not halved, of which the evictor keeps `packs-v2/` to what
-the local cache leaves.
-`cache_free_floor_ratio` is `local_cache.free_floor` as a share (0.1 for 10 percent): the share of
-the file system of `packs-v2/` the evictor keeps free. The start says both on stderr. Past 90
-percent of the budget, a pass removes the entries nothing uses (closed ones first, then the
-unheld open ones, least recently used first) until at most 80 percent of it is left; the cells of
-entries a mount or a read holds are punched only past the budget itself. So a volume whose
-`packs-v2/` stays between 80 and 90 percent of its budget with no eviction counted is within
-it.
+the local cache leaves. `cache_free_floor_ratio` is `local_cache.free_floor` as a share (0.1 for 10
+percent): the share of the file system of `packs-v2/` the evictor keeps free. The start says both
+on stderr.
 
 The node cache's `closed_bytes` is the bytes on the disk of the entries of `packs-v2/` that no
 process has open (let go of, or left by an earlier process): they count against the budget and the
