@@ -293,19 +293,27 @@ fn remove_entry(data: &Path) {
 /// Asserts that a count again of the entries an earlier process left looks again at those it
 /// counted before: an entry another process opened since (its data file locked: the instance an
 /// update takes over from serves it again) leaves the count, so does one removed since (that
-/// instance's evictor removed it), and one written since is counted by the bytes its files take
-/// now; an entry neither touched is counted as before, and none of these is a new count. Catches a
-/// count, made while the instance taken over from still runs, that keeps the bytes of entries it
-/// can no longer free, or misses what they grew by, until the process ends.
+/// instance's evictor removed it), and one whose files changed since is counted by the bytes they
+/// take now; an entry neither touched is counted as before, and none of these is a new count.
+/// Catches a count, made while the instance taken over from still runs, that keeps the bytes of
+/// entries it can no longer free, or keeps what their files took before they changed, until the
+/// process ends.
+///
+/// The change is the entry opened again at a shorter length (an open at a length other than its
+/// data file's drops the journal state beside the file and sets the file to that length, and a
+/// file holds no block past its end), not a second cell written into it: how many blocks a
+/// written cell adds is the filesystem's choice (on macOS an entry with two cells written was seen
+/// to take no more blocks than one with one), while a cut to a shorter length frees blocks on
+/// every filesystem.
 #[test]
 fn a_count_again_looks_again_at_the_entries_left_it_counted() {
     let dir = scratch("inproc-closed-recount");
     let earlier = store(&dir, Some(BOOT));
-    let [reopened, removed, grown, kept] =
-        ["reopened", "removed", "grown", "kept"].map(|name| closed_one(&earlier, name));
+    let [reopened, removed, remade, kept] =
+        ["reopened", "removed", "remade", "kept"].map(|name| closed_one(&earlier, name));
     let s = store(&dir, Some(BOOT));
     let first = s.count_left();
-    let before: u64 = [&reopened, &removed, &grown, &kept]
+    let before: u64 = [&reopened, &removed, &remade, &kept]
         .iter()
         .map(|data| on_disk(data))
         .sum();
@@ -320,23 +328,25 @@ fn a_count_again_looks_again_at_the_entries_left_it_counted() {
 
     let in_use = open(&earlier, "reopened", 2 * MIB);
     remove_entry(&removed);
-    let e = open(&earlier, "grown", 2 * MIB);
-    publish(&e, 1, 9);
+    let remade_before = on_disk(&remade);
+    let e = open(&earlier, "remade", MIB / 16);
+    publish(&e, 0, 9);
     e.commit_batch().unwrap();
     drop(e);
     assert_eq!(
         earlier.let_go_unused().unwrap(),
         1,
-        "the grown entry let go"
+        "the remade entry let go"
     );
+    let remade_now = on_disk(&remade);
     assert!(
-        on_disk(&grown) > on_disk(&kept),
-        "the second cell takes its blocks"
+        remade_now < remade_before,
+        "the shorter file takes fewer blocks: {remade_now} after {remade_before}"
     );
 
     assert_eq!(s.count_left(), ClosedEntries::default(), "nothing new");
     // Measured before the removal below, which takes the files away.
-    let counted = on_disk(&grown) + on_disk(&kept);
+    let counted = remade_now + on_disk(&kept);
     assert_eq!(s.closed_bytes(), counted);
     assert_eq!(
         s.remove_closed(u64::MAX),
