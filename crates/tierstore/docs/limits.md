@@ -1,14 +1,250 @@
 # Limits
 
-What tierstore does not do, so that you can decide before you depend on it.
+This page has two parts. The first part is how tierstore bounds what it holds: the policy (the
+end state), the table of every bound of descriptors, disk and counts, how the policy works, the
+order of the work, and the open questions. The second part is what tierstore does not do, so that you can decide
+before you depend on it.
 
-- **Moving a store onto the markers and back is a pause of writes, and the old release must be fenced.** `tierstore format-epoch --activate-marks` needs the store drained (writes answer 503 while the release that knows markers is rolled), the marks bucket made by the operator, and the credential of the release before the markers rotated; the verb takes the last on the operator's word (`--old-release-fenced`). Going back is `--drain` over `active-marks`, which waits for every marker to be run to its end and has no time limit. There is no pause-free path ([Rolling out the markers](operations.md#rolling-out-the-markers-and-going-back)). The entry protocol is still in this release; a later one removes it.
-- **TLS on the S3 listener is optional, and a tier's endpoint trusts the system's CA certificates alone.** `server.tls_cert_file` and `server.tls_key_file` make the S3 listener serve HTTPS; without them it serves plain HTTP and, off loopback, the start prints a warning. An S3 tier's endpoint may be `https://`; its certificate is verified against the system's CA certificates, and a tier has no key for a CA file of its own, so a cache node can use an HTTPS front as its upstream only when the system's store trusts the front's certificate. (The OCI front has its own, `params.tls_cert_file` and `params.tls_key_file`.)
-- **One bucket, SigV4 in the header, virtual-hosted-style only for the domains you list.** A request is path-style (`/<bucket>/<key>`) unless its `Host` is `<bucket>.<domain>` for a domain in `server.domains`, which is empty by default. tierstore does not make the DNS names or the certificates: the names `<bucket>.<domain>` must resolve to the server (a wildcard record), and a TLS listener needs a certificate that covers `*.<domain>`. The one bucket must be reachable by a DNS-style name for a client to use it virtual-hosted. On a bucket's host the paths `/healthz`, `/readyz`, `/usagez` and `/metricz` are keys, not probes. No session tokens, no STS. GetBucketLocation answers with `server.region` (an empty constraint for `us-east-1`, as S3 does). ListBuckets lists that one bucket, with the time `_tiering/format` was last written as its creation date (the time the format change was made active; a store with no such object gets the time the server started; the server is not told when the bucket was made, and stores nothing for it) and `tierstore` as the owner, to the full key and read-only keys only; A bucket of another name is `NoSuchBucket` for HeadBucket, CreateBucket and DeleteBucket: there is one bucket per process, set by `server.bucket`, and no call makes or removes one. HeadBucket carries `x-amz-bucket-region`. CreateBucket of the bucket answers as S3 answers a create of a bucket you own (200 in `us-east-1`, 409 `BucketAlreadyOwnedByYou` in any other region), and a `LocationConstraint` other than `server.region` is 400 `IllegalLocationConstraintException`. DeleteBucket is 409 `BucketNotEmpty` while the bucket has an object and 403 `AccessDenied` when it has none (S3 would delete it); the bucket and its objects are never touched. **A bucket has no settings.** Versioning, object lock, ACL, policy, lifecycle, CORS, encryption, tags, replication, website, notification, acceleration, logging, request payment, ownership controls and public access block cannot be set (the writes are 501); a read answers as S3 does for a bucket with none: an empty document (versioning, notification, acceleration, logging), the payer `BucketOwner`, the ACL with the owner's `FULL_CONTROL`, or the 404 code S3 gives (`NoSuchBucketPolicy`, `ObjectLockConfigurationNotFoundError`, `NoSuchLifecycleConfiguration`, `NoSuchCORSConfiguration`, `ServerSideEncryptionConfigurationNotFoundError`, `NoSuchTagSet`, ...). Amazon S3 itself now reports default SSE-S3 encryption for every bucket; tierstore does not encrypt what it stores and so does not claim to. Versions, analytics, metrics, inventory and intelligent-tiering configurations are 501. Presigned GET and PUT URLs are the one exception to signing in the header.
-- **DeleteObjects is for the full key, and has no versions.** `POST /<bucket>?delete` (up to 1000 keys, `Quiet`, a hash of the document in `Content-MD5` or an `x-amz-checksum-*` header (CRC-64/NVMe included), as S3 requires) deletes each key as a single DeleteObject does and answers for each key. A read-only, scoped, GC or presigning key is refused with 403: the keys are in the body, and a scoped key's prefixes are not checked key by key. A key of the proxy (`_journal/`, `_tiering/`, `_entries/`) is an `AccessDenied` of that key alone, and a key with a `VersionId` is a `NotImplemented` of that key alone. A document is read whole, up to what 1000 keys of the longest key fill (about 6 MiB). `server.delete_concurrency` bounds how many of its deletes run together.
-- **A multipart upload stays in the tier it began in.** It is made in the hot tier when that has room, and in the cold tier when it is full; a part is never moved. A hot tier that fills up in the middle of an upload answers the part (or the completion) 503 `SlowDown` and keeps the upload; the client retries, or aborts and starts again (see [Multipart uploads](operations.md#multipart-uploads)). The parts of uploads in flight are not in the usage the budget is compared with. An upload nobody completes is kept until its client aborts it, as in S3, and its parts hold hot-tier space until then; `hot_store.abandoned_upload_after` makes the reconciler abort uploads older than a limit you choose (off by default).
-- **Whether a key can be overwritten depends on the format phase.** On a store on the entry format (`active`) a put is create-only and there is no overwrite; on the marker format (`active-marks`) a plain put replaces the key, `If-None-Match: *` still creates only, and `If-Match` replaces conditionally on a put only with `hot_store.stable_etags` on (its ETag is the object's write token; otherwise, and for the completion of an upload, it is 501 `NotImplemented`, see [configuration](configuration.md)) ([operations](operations.md#the-format-object-and-the-pause-of-writes)). Scoped and presigned writes are create-only under either. There is no copy. A delete removes both tiers' copies. The bucket is not versioned: ListObjectVersions lists each object as one version with the id `null` (`IsLatest` true, no delete markers), and a GET, HEAD or DELETE of an object may name `versionId=null`; any other version id is 404 `NoSuchVersion`, so a delete is permanent and there is no undelete.
-- **Bodies are streamed, with limits.** A put or part is passed on as it arrives and never held whole, but it is bounded by `server.max_request_bytes` (256 MiB by default); a larger object needs the key raised, a multipart upload or a presigned PUT. Every other body is read whole and is at most 8 MiB (a DeleteObjects document, what 1000 keys fill), over which it is refused with 413 `EntityTooLarge`: a CompleteMultipartUpload of 10,000 parts, each with its ETag and every checksum, is under 5 MiB. A put with a condition the front does not serve is refused before its body is read. At most `server.max_concurrent_puts` bodies, streamed or read whole, are taken at once. A manifest served by the OCI front is read whole (at most 4 MiB).
+How a number is known:
+
+- **measured**: read on the nine nodes of the build farm, in single reads over four minutes of one
+  day. These are samples. Nobody read a peak.
+- **inferred**: not read on a host. The text says where the number comes from.
+- **estimate**: from the code: the bytes of one item times the bound.
+- **fixed**: set by a protocol, a format or the kernel. It does not change.
+- **set**: set by tierstore: a constant of the release, or a key the operator writes.
+
+## The policy
+
+This is the end state. Most of it is not built yet. [The order of work](#the-order-of-work) says
+what comes first.
+
+1. **A bound guards a real limit, and this page names that limit.** At start, tierstore reads the
+   real limit and logs it: the open-file limit of the process (`getrlimit`; on macOS the lower of
+   the soft limit and `kern.maxfilesperproc`), the memory and the disk. A budget comes from the
+   real limit, not from a constant. Nobody sets a share of a pool (for example, half of the
+   descriptors for packs) until the peak of what is in use is measured. Until then the bound of
+   open pack entries is the open-file limit on Linux, and a conservative fixed bound on macOS. A
+   limit of a format, a protocol or the kernel (the length of an S3 key, 253 descriptors in one
+   message, 2^24 entries in a tree) stays a constant, marked as fixed.
+2. **Each item is unused or in use.** An item is *in use* when a request, a mount, a job or a run
+   holds it now. An item is *unused* when nothing holds it: tierstore can let it go and get it
+   again later, at a cost of time only.
+3. **Unused items go by LRU, in the background, from 90% down to 80%.** When what is held passes
+   90% of the budget, a background sweep lets go of the least recently used unused items until
+   what is held is 80% of the budget. When an insert would pass the budget between two sweeps, the
+   same step runs inline, on the thread of the insert. It picks its items from an index ordered by
+   last use, not from a sort of all items under a lock.
+4. **Items in use are never let go of, and work in use is never refused with a wrong error.** A
+   sweep frees nothing when all items are in use, so a bound of items in use needs admission, not
+   LRU. A mount is admitted all or nothing: before it opens its first pack, it reserves the count
+   of all the packs of its tree. When the reservation does not fit, tierstore refuses the mount at
+   once, with an error that names the budget, its config key, what is held and what is needed (or
+   the mount waits, as a whole, for room). There is no wait queue for each pack: two mounts that
+   each hold part of their packs and wait for the rest wait for ever.
+5. **Each budget has its gauges.** Held, budget, in use, evictable, the peak of in use since the
+   start, the count of waits and the count of refusals. Today most bounds export a limit and a
+   count of refusals only.
+6. **A budget fits in memory and in the maps of the process.** Before a pack budget goes above
+   about 100,000, a check compares the bytes and the memory maps of one open entry, times the
+   budget, with the RAM and with `vm.max_map_count`.
+7. **A budget says how it splits during a hand-over.** During a hand-over, two tierstore processes
+   run on one volume, under one set of limits of the node.
+8. **Demand goes down when packs open on their first read.** Today a mount opens every pack of its
+   tree at once. Opening a pack at its first read needs its own design and measurement first (see
+   [change 12](#the-order-of-work)).
+
+### What is true now
+
+- **The bound of 1536 open pack entries is not a file limit.** It was written for macOS and is
+  applied on Linux too. On Linux the unit lets tierstore open 1,048,576 files (`LimitNOFILE`,
+  measured), and the busiest node held 4,015 to 7,871 descriptors in three reads (measured): below
+  1% of the limit. The highest read, 7,871, is about 1/130 of the limit; it is a single read, not a
+  peak. The bound is about 680 times below the limit of the operating system, and on Linux it
+  guards nothing. komira-ai/tierstore#821 (open) takes it off on Linux.
+- **The macOS figure of 10,240 is a range check in `posix_spawn`, not a limit on open files.**
+  `posix_spawn_file_actions_adddup2` refuses (`EBADF`) a descriptor numbered 10,240 (`OPEN_MAX`) or
+  more (inferred: read in the source of xnu and libc, not reproduced on a host). So it stops only a
+  program that a process holding a descriptor above that number starts. Since
+  komira-ai/tierstore#771, the mount commands run from the helper (`tierstore command-helper`), a
+  process of its own with few descriptors, so the descriptors of the node do not stop them. The
+  comments on `OPEN_MOST` and `KEEP_OPEN` (`crates/tierstore/src/server/local_cache/large/stack.rs`)
+  and on `CONNECTIONS_PER_ENDPOINT` (`crates/objstore-s3/src/s3/slots.rs`) still give the 10,240 as
+  the reason for their bounds. That reason is out of date ([change 13](#the-order-of-work)).
+- **The macOS limit of open files is higher than 10,240.** The kernel caps a process at 245,760
+  (inferred: `kern.maxfilesperproc` was read, the limit of the running process was not) and the
+  machine at 491,520 (`kern.maxfiles`, measured). The launchd file asks for 1,048,576
+  (`NumberOfFiles` in `packaging/macos-pkg/tierstore.plist`), which is above the cap.
+- **The resource that fails is items in use, not unused items.** A mount opens every pack of its
+  tree at once (`Tree::open` in `crates/tierstore-tree/src/tree.rs`) and holds all of them until
+  its client lets them go. The Linux nodes held 79% to 100% of the 1536 (measured; these are
+  snapshots: one node read 1472, then 1024). The counter of refused opens was 254,000 to 317,000 on
+  each node and rose about 145 a second on one node (measured). That counter counts opens that are
+  tried again, not mounts that failed. The Macs held 67% to 89%, with about 450 refusals each
+  (measured), so their mounts are probably smaller (inferred). Nobody measured the count of packs
+  in a tree. Nobody read the result of a Linux job in these reads, so they do not show whether
+  jobs fail (see the open questions).
+- **The refusal reaches the mount client with a wrong error.** `attach_refusal` in
+  `crates/tierstore-mount-server/src/server.rs` gives `UnknownPack` for every entry error it does
+  not name, `TooManyOpen` included. A new error variant goes the same way, because the match has a
+  wildcard arm.
+- **No production code reads the limit of open files.** Only test code calls `getrlimit`
+  (`fsbench`, `tierstore-blackbox` and some test modules). `process_open_fds` shows the descriptors open now; nothing shows the limit.
+  About 6,000 descriptors of the busiest Linux node are not pack entries, and nobody has said what
+  they are.
+
+## The bounds
+
+One row for each bound of descriptors, disk and counts. "Gauges now" are on `/metricz` today
+([metrics](metrics.md)). "Gauges planned" are the names the changes below add; they do not exist
+yet. `cargo test -p xtask --test limits_md` checks the identifiers and both gauge columns against
+the code. The other bounds of memory (the S3 front's reads and bodies, the fetch engine's wants,
+the fs core's maps, the hand-off socket and more) are in [How each bound works
+today](#how-each-bound-works-today).
+
+| Bound | One unit | Real limit it guards | Our bound now, and where it is set | At the bound | Unused or in use | Gauges now | Gauges planned |
+|---|---|---|---|---|---|---|---|
+| Open pack entries | one open entry of a pack: its data file open and locked, one descriptor | open files of the process: Linux 1,048,576 (measured); macOS 245,760 (inferred) | 1536 on every OS, `OPEN_MOST` in `crates/tierstore/src/server/local_cache/large/stack.rs`; 1024 kept open when unused, `KEEP_OPEN` in `crates/tierstore/src/server/local_cache/large/stack.rs`; a constant, not a key | an open lets go of the least recently used unused entry first; when every entry is in use the open is refused (`TooManyOpen`), and the mount server answers it as `UnknownPack` | both: a pass each second closes at most 64 unused entries above 1024; an entry a mount holds is never closed | `tierstore_cache_entries_open`, `tierstore_cache_entries_open_limit`, `tierstore_cache_entries_open_refused_total` | `tierstore_cache_entries_open_in_use`, `tierstore_cache_entries_open_evictable`, `tierstore_cache_entries_open_in_use_peak` |
+| Packs of one mount | one pack a mount opens and holds | none of its own: it draws on the open pack entries; not measured, smaller on the Macs (inferred) | no bound: `open` in `crates/tierstore-tree/src/tree.rs` opens every pack of the tree at once | the first pack that fails to open fails the mount (`TreeError::Open`), with no partial tree | in use: until the client lets the tree go, or its process ends | none | `tierstore_mount_packs`, `tierstore_mounts_live` |
+| Descriptors of the process | one open file descriptor of the tierstore process | Linux 1,048,576 (measured); macOS 245,760 for a process (inferred) and 491,520 for the machine (measured) | none in code: nothing reads the limit; Linux sets it, `LimitNOFILE` in `packaging/tierstore.service`; macOS asks 1,048,576, `NumberOfFiles` in `packaging/macos-pkg/tierstore.plist` | the call that opens a descriptor fails (`EMFILE`) with the error of its caller; nothing counts it | both: the sum of all the rows of descriptors; mostly in use (inferred) | `process_open_fds` | `process_max_fds`, `tierstore_process_fds` |
+| macOS start of a program | one descriptor number in the process that starts the program | `posix_spawn` refuses a descriptor numbered 10,240 or more (fixed; read in the source, not reproduced on a host) | the mount commands run from the helper, `Helper` in `crates/tierstore/src/server/treefs/nfs/helper.rs`, since komira-ai/tierstore#771 | the program does not start (`EBADF`); the helper has few descriptors, so its commands start | fixed: not a count of items | `process_open_fds` | none |
+| S3 client connections | one connection to one endpoint of the upstream store | a share of the descriptors of the process (inferred) | 64 in use for each endpoint, and 64 more idle for each client, `CONNECTIONS_PER_ENDPOINT` in `crates/objstore-s3/src/s3/slots.rs`; a constant, not a key | a request goes to the next endpoint with a free connection; when none has one it waits in the queue (next row) | both: an idle connection closes after `server.s3_pool_idle_timeout` (15 s); one in use is held until its answer is read | `tierstore_upstream_connections_in_use`, `tierstore_upstream_connections_limit` | `tierstore_upstream_connections_in_use_peak` |
+| S3 client waiting requests | one request that waits for a connection | memory: a task each (inferred) | 4096 for the store, `REQUESTS_WAITING` in `crates/objstore-s3/src/s3/slots.rs`; a constant, not a key | refused at once as an unavailable upstream (`queue_full`); a request that waits longer than `server.s3_request_timeout` fails (`waited_out`) | in use: a request waits until it has a connection or its time ends | `tierstore_upstream_requests_waiting`, `tierstore_upstream_requests_waiting_limit`, `tierstore_upstream_requests_refused_total{reason="queue_full"}` | none |
+| S3 front connections | one client connection of the S3 front, idle ones included | a share of the descriptors of the process (inferred); some tens of KiB each when idle (estimate) | `server.max_connections`, 8192, `MAX_CONNECTIONS` in `crates/tierstore/src/server/bounds.rs` | the front accepts no more until one closes; a client waits in the listen queue; nothing is refused | both: an idle connection counts as one in use, and closes after `server.header_timeout` (60 s) | `tierstore_s3_connections_open`, `tierstore_s3_connections_limit` | none |
+| Staged files of the put directory | one file a job wrote and has not committed: one descriptor | one eighth of the 1,048,576 of Linux (set by a constant); more than half of the 245,760 of a macOS process (inferred) | 131,072, `MOST_STAGED` in `crates/tierstore/src/server/treefs/put/bounds.rs`; a constant, not a key | a create is refused with `EDQUOT` (a disk-quota error, for a bound of descriptors) before it writes anything | in use: a file goes only by unlink, commit, or the sweep at `fs.put.stage_ttl_secs` (12 h) after its create | `tierstore_fs_holder_held{holder="put_staged"}`, `tierstore_fs_holder_limit{holder="put_staged"}`, `tierstore_fs_holder_refused_total{holder="put_staged"}` | none |
+| Disk cache of packs (packs-v2) | one byte of `packs-v2/`: a cell of an open entry counts as 1 MiB, a closed entry its blocks on disk | the volume (set by the operator's budget); free floor `local_cache.free_floor`, 10%; disks of the nodes 36% to 90% full with no evictions (measured) | `cache.budget` (or `local_cache.budget` with no `[cache]` table, less what the object cache holds), halved while the old layout holds a file; floor `free_floor` in `crates/tierstore/src/server/local_cache/large/stack.rs` | a pass each second evicts down to the budget: closed entries oldest first, then whole unheld entries least recently used first, then the coldest cells of held entries; no band from 90% to 80% | both: closed and unheld entries are unused; a held entry loses cells, never the entry | `tierstore_closed_bytes`, `tierstore_evictions_total`, `tierstore_punched_bytes_total` | `tierstore_packs_budget_bytes`, `tierstore_packs_used_bytes`, `tierstore_packs_floor_bytes` |
+| Admission of jobs to the disk cache of packs | one byte a job reserves: the cells it needs less those present | the budget of `packs-v2/` (set by the operator) and the free bytes of its device, read at each reservation | 0.9 of the budget, `ADMIT_PERMILLE` in `crates/tierstore-evict/src/config.rs`; a constant, not a key | the reservation is refused, with the reason `budget`, `enospc` or `oversize`, and the message names what is held, what is needed and the limit | in use: a reservation is held until its job releases it | `tierstore_held_bytes`, `tierstore_admission_refusals_total` | none |
+| Object cache bytes (`obj/`) | one byte of an object in the cache | the volume (set by the operator's budget); free floor `local_cache.free_floor`, 10% | `local_cache.budget`; above `local_cache.high_water` (90%) a pass evicts down to `local_cache.low_water` (75%); a fill past `local_cache.critical` (95%) is skipped; `high_water` in `crates/tierstore/src/server/local_cache/cache_config.rs` | a fill past 95% is skipped and the read is served from the upstream; nothing is refused | both: least recently used first; an object with more than one link, or pinned by a tree, is skipped | `tierstore_cache_bytes`, `tierstore_cache_evictions_total`, `tierstore_cache_fills_skipped_total`, `tierstore_cache_pinned_skips_total`, `tierstore_cache_pin_skips_total` | `tierstore_cache_bytes_limit` |
+| Object cache objects | one object or entry by extents in the index | memory: about 430 bytes each, 6.7 GiB at the bound (estimate) | 16,777,216, `MOST_CACHE_OBJECTS` in `crates/tierstore/src/server/local_cache/index_bounds.rs`; a constant, not a key | above 90% a pass evicts down to 75%, as for bytes; nothing is refused | unused: least recently used first; linked and pinned objects are skipped | `tierstore_cache_objects`, `tierstore_cache_objects_limit`, `tierstore_cache_evictions_total{reason="count"}` | none |
+| Pinned bytes of the object cache | one byte of a blob a tree pins, counted once | a share of the object cache budget (set by a key) | `local_cache.pin_limit`, half of the budget by default, `pin_limit` in `crates/tierstore/src/server/local_cache/cache_config.rs` | a pin past it is refused: the blob stays, kept by recency only, and no job stops; the refusal is not counted | in use: a pinned blob is not evicted until its tree unpins it | none | `tierstore_cache_pinned_bytes`, `tierstore_cache_pinned_bytes_limit`, `tierstore_cache_pins_refused_total` |
+| Pin edges of the object cache | one pair of an owner and a blob it pins | memory: about 120 bytes each, 480 MiB at the bound (estimate) | 4,194,304, `MOST_PIN_EDGES` in `crates/tierstore/src/server/local_cache/pin_set.rs`; a constant, not a key | a pin of a new pair is refused as for `pin_limit`; a pair held already is never refused | in use | `tierstore_cache_pin_edges`, `tierstore_cache_pin_edges_limit`, `tierstore_cache_pin_edges_refused_total` | none |
+| Put directories the kernel knows | one directory of the put directory that the kernel was told of | memory: about 13 MiB at the bound (estimate) | 65,536, `MOST_PUT_DIRS` in `crates/tierstore/src/server/treefs/put/bounds.rs`; a constant, not a key | a new directory lets go of the first of the 64 least recently named that may go (it is kept in a record and told of again when asked); when none of them may go, a lookup of a new directory is `ENOENT` and a `mkdir` is `EDQUOT`; a directory told of already is never refused | both: a directory with a staged or committed name below it never goes; the others go at the bound and after the stage TTL | `tierstore_fs_holder_held{holder="put_dirs"}`, `tierstore_fs_holder_limit{holder="put_dirs"}`, `tierstore_fs_holder_refused_total{holder="put_dirs"}`, `tierstore_fs_holder_held{holder="put_dirs_let_go"}` | none |
+| Committed names of the put directory | one committed name shown until its TTL | memory: about 80 MiB at the bound (estimate) | 262,144, `MOST_COMMITTED` in `crates/tierstore/src/server/treefs/put/bounds.rs`; a constant, not a key | a commit evicts the oldest committed name and is never refused; a lookup of the evicted name is `ENOENT`, as of one that expired | unused: the oldest goes first, whether a job still looks for it or not; all go after `fs.put.committed_ttl_secs` (10 min) | `tierstore_fs_holder_held{holder="put_committed"}`, `tierstore_fs_holder_limit{holder="put_committed"}`, `tierstore_fs_holder_refused_total{holder="put_committed"}` | none |
+| Tree placements | one placement of a tree at its locations | memory (inferred); about 300 job starts a minute on a node (inferred) | `trees.max_placements`, 1024, `max_placements` in `crates/tierstore/src/server/local_cache/trees/config.rs` | a new placement is refused, and its `Mount` is answered `UNAVAILABLE`; a refresh of one held already is never refused | in use: while a hold or an attachment has it, or its lease is live (`trees.ttl`, 4 h; the mount provider renews it to `trees.ttl_max`, 24 h) | `tierstore_provider_unavailable_total{reason="store_failed"}` | `tierstore_trees_placements`, `tierstore_trees_placements_limit` |
+| Sources of the mount provider | one source a `Prepare` made | memory: about 1 KiB each (estimate) | `trees.max_sources`, 16,384, `max_sources` in `crates/tierstore/src/server/local_cache/trees/config.rs` | a `Prepare` of a new source is answered `UNAVAILABLE` and counted | in use: until a `Release` or a sweep | `tierstore_provider_sources`, `tierstore_provider_sources_limit`, `tierstore_provider_prepare_refused_total` | none |
+| Attachments of runs to trees | one tree one run attached | memory: about 10 MB at the bound; the file is written again whole at each change, about 6 MB (estimate) | 65,536, `MOST_ATTACHMENTS` in `crates/tierstore/src/server/treefs/attach.rs`; a constant, not a key | an attach is refused with an error that names the bound; the executor then copies the job's inputs | in use: an attachment goes only when its run detaches | `tierstore_fs_holder_held{holder="attachments"}`, `tierstore_fs_holder_limit{holder="attachments"}`, `tierstore_fs_holder_refused_total{holder="attachments"}` | none |
+| Spans of one tree | one file of a placed tree whose span the tree keeps | memory: about 80 bytes each, 5 MiB a tree (estimate) | 65,536, `MOST_SPANS` in `crates/tierstore/src/server/treefs/core/loaded.rs`; a constant, not a key | a span past it is not kept; the next open of the file asks the node again | in use: the tree's own record | `tierstore_fs_holder_held{holder="tree_spans"}`, `tierstore_fs_holder_limit{holder="tree_spans"}` | none |
+| Pins of one tree | one blob a tree of manifests recorded as pinned | memory: about 48 bytes each, 12 MiB a tree (estimate) | 262,144, `MOST_PINNED` in `crates/tierstore/src/server/treefs/core/loaded.rs`; a constant, not a key | a pin past it is not kept; the next open of the blob asks the pin again | in use: the tree's own record | `tierstore_fs_holder_held{holder="tree_pins"}`, `tierstore_fs_holder_limit{holder="tree_pins"}` | none |
+| Idle trees in memory | one byte of heap of a tree no run holds | memory (set by a constant) | 4 GiB, `MOST_IDLE_TREE_BYTES` in `crates/tierstore/src/server/treefs/core/loaded.rs`; a constant, not a key | the idle tree named least recently leaves memory until the rest fit; a read is always admitted | unused: a tree a run attached, one a request is on, or one named in the last 60 s never leaves for the bound | `tierstore_fs_holder_held{holder="idle_tree_bytes"}`, `tierstore_fs_holder_limit{holder="idle_tree_bytes"}` | none |
+| Blocking threads | one blocking thread of the runtime | threads and memory of the machine (set by a key) | `server.max_blocking_threads`, 64 (16 to 4096), `DEFAULT` in `crates/tierstore/src/blocking.rs` | a blocking call waits for a slot of its lane; nothing is refused | in use: a slot is held for one call | `tierstore_blocking_threads`, `tierstore_blocking_threads_limit`, `tierstore_blocking_calls_running`, `tierstore_blocking_calls_waiting`, `tierstore_blocking_calls_limit` | none |
+| Range fills of the cache | one fill of a range of a pack that runs now | memory: about 1.5 KiB each (estimate) | 8192, `FLIGHTS_MAX` in `crates/tierstore/src/server/local_cache/extents/fill.rs`; a constant, not a key | a request that would start one more is answered busy (503 `SlowDown` on the S3 front); a request for a range being filled joins it | in use: a fill runs until it ends | `tierstore_cache_extent_flights`, `tierstore_cache_extent_flights_refused_total` | `tierstore_cache_extent_flights_limit` |
+| Fill sockets of the cache | one fill of a blob, manifest or range that the fs core asks for | the upstream and the disk (set by a key) | `local_cache.fill_socket_concurrency`, 16, `FILL_SOCKET_CONCURRENCY` in `crates/tierstore/src/server/local_cache/mod.rs` | a request waits up to `local_cache.fill_socket_wait` (60 s), then is answered busy | in use: held for the whole fill | `tierstore_cache_fill_socket_running`, `tierstore_cache_fill_socket_waiting`, `tierstore_cache_fill_socket_busy_total` | none |
+| Length of an S3 key | one byte of a key | 1024 bytes (fixed by S3) | `S3_MAX_KEY_BYTES` in `crates/objstore-s3/src/key_rules.rs` | the request is answered 400 `KeyTooLongError` | fixed | none | none |
+| Descriptors in one message | one descriptor sent with `SCM_RIGHTS` | 253 (fixed by the kernel, `SCM_MAX_FD`) | `MAX_FDS` in `crates/tierstore/src/server/handoff/wire.rs`; the same 253 in `MOST_FDS` in `crates/tierstore/src/server/treefs/sd.rs` | a hand-over of more sockets is refused before it starts | fixed | none | none |
+| Entries of a tree | one entry below the root of a tree | 2^24 - 1 (fixed by the format) | `trees.max_entries`, at most 16,777,215, `MAX_ENTRIES` in `crates/tierstore/src/tree_manifest.rs` | the walk or the flattening of the tree fails with an error that names the bound | fixed | none | none |
+| Parts of an S3 upload | one part of a multipart upload | 10,000 parts of 5 MiB to 5 GiB (fixed by S3) | `MAX_PARTS` in `crates/objstore-s3/src/s3/multipart.rs`; `server.s3_part_bytes` grows the part to fit | an object larger than 10,000 parts of 5 GiB is refused before its upload | fixed | none | none |
+
+## How it works
+
+### Unused items: the sweep from 90% to 80%
+
+The object cache has a band today: above `local_cache.high_water` (90%) a pass evicts the least
+recently used objects down to `local_cache.low_water` (75%), for bytes and for the count of objects,
+and a fill past `local_cache.critical` (95%) is skipped. Its low mark is 75%, below the 80% of the
+policy; that is allowed, because the policy sets the most a sweep keeps, and the keys stay as they
+are. Job admission keeps its reservations under
+0.9 of the budget. The other bounds of unused items do not meet the policy yet:
+
+- **Open pack entries.** A pass each second (`EVICT_EVERY`) keeps 1024 unused entries open and
+  closes at most 64 more (`LET_GO_PER_PASS`). So 10,000 unused entries take about
+  (10,000 - 1,024) / 64 = 140 s to drain. Each close folds the journal of the entry: a write and a
+  sync. An open at the bound lets go of unused entries itself: it sorts all unused entries by last
+  use while it holds the lock of the map of entries (`let_go_unused_past` in
+  `crates/tierstore-entry/src/inproc/store.rs`), which costs O(n log n) for each open at the bound.
+  End state: the 90% to 80% band; a pass whose size grows with what is above 80% but has a cap on
+  syncs a second; an index ordered by last use, so that the inline step takes the oldest without a
+  sort.
+- **Disk cache of packs.** A pass each second evicts down to the budget, with no band. The disks
+  of the nodes were 36% to 90% full and no node had evicted anything (measured). That can be
+  correct when the budget is above what the cache holds: on one node the cells and closed entries
+  held 187.6 GB of a 225 GB device (measured). The budget is in a file that only root can read, so
+  nobody has compared them yet. No gauge shows the budget or the floor ([change 9](#the-order-of-work)).
+- **Put directories.** At the bound, a new directory lets go of one directory (komira-ai/tierstore#794).
+  komira-ai/tierstore#820 (open) adds a sweep from 90% to 80%. One node held 46,176 of 65,536,
+  70% (measured).
+- **Tree placements.** Nothing sweeps idle placements. A placement goes when it is released, or when
+  its lease ends. Gauges come first; a sweep comes only if the peak shows a need.
+
+### Items in use: admission for each mount
+
+A mount holds every pack of its tree: `Tree::open` opens them all at once and keeps them until the
+client lets the tree go (or the process of the client ends). No sweep can free them. The end state:
+
+1. Before the first open, the mount reserves the count of its packs against the budget of open
+   entries, all or nothing.
+2. When the reservation fits, the mount opens its packs. It never holds part of its packs while it
+   waits for the rest.
+3. When the reservation does not fit, the mount is refused at once, with an error that names the
+   budget, its config key, what is held and what is needed. Or the mount waits as a whole, holding
+   nothing, until another mount ends.
+4. The reservation is given back when the mount ends, when its client dies (the lifeline of the
+   client), and it is carried over in a hand-over.
+5. Every entry error has its own refusal code in the mount server. The match in `attach_refusal`
+   has no wildcard arm, so a new variant does not build until it has a code.
+
+A wait queue for each pack is not allowed. `Tree::open` waits for the opens of all packs while it
+holds the packs that are open. Two mounts that each hold part of their packs and wait for the rest
+wait for ever.
+
+### Budgets from the real limit
+
+Today nothing reads the limit. End state ([change 5](#the-order-of-work)): at start, tierstore reads
+the open-file limit of the process (`getrlimit`; on macOS the lower of the soft limit and
+`kern.maxfilesperproc`) and logs it. On macOS, it says so when the soft limit is above the kernel
+cap.
+
+The descriptors of the process are shared: open pack entries, S3 client connections, S3 front
+connections, staged files of the put directory, and the memfds of counters, sockets and journals.
+Nobody has split them by kind yet. About 6,000 descriptors of the busiest Linux node are not pack
+entries (measured). Until a gauge counts each kind and a peak is known, nobody sets a share: on
+Linux, open pack entries have no bound below the limit of the process (komira-ai/tierstore#821); on
+macOS they keep a conservative fixed bound. End state: after the peaks are known, each share is a
+function of the limit, and the sum of all bounds of descriptors stays at or below 80% of the limit.
+
+The mount client holds its own descriptors for each pack, under its own limit (inferred: a data
+file and a counter file for each pack; not checked in the code of the client). A budget counts
+them too.
+
+A budget of open entries also fits in memory and in the maps of the process. Each open entry holds
+the state of its journal, a map of its counters and maps of its cells, and the kernel memory of its
+file. On one node `vm.max_map_count` is 1,048,576 (measured), and a pack takes at least one map
+(inferred). Nobody has measured the bytes of one entry. So no pack budget goes above about 100,000
+before that measurement ([change 6](#the-order-of-work)).
+
+### Gauges
+
+Today the "Gauges now" column of [the table](#the-bounds) is what exists. End state
+([change 3](#the-order-of-work)): each budget exports held, budget, in use, evictable, the peak of
+in use since the start, the count of waits and the count of refusals. The mount server also exports
+the packs of each mount and the count of live mounts. The process exports its descriptors by kind,
+and its limit of open files. The planned names are in the "Gauges planned" column.
+
+### Hand-over
+
+During a hand-over, the old and the new tierstore both hold entries on one volume, under the limits
+of one node. Today:
+
+- the evictor of the disk cache of packs runs only in the process that holds `packs-v2/.lock`; the
+  other process does not evict;
+- the budget of the disk cache is halved only while the old layout holds a file, not for a
+  hand-over;
+- the put directory carries the directories of the process before over, not counted against its
+  bound.
+
+End state: each budget says how it splits during the overlap, so that the sum of both processes
+stays under the limit of the node, and a sweep of one process never lets go of what the other
+holds in use.
+
+### Lazy open of packs
+
+A tree has many packs, and a job reads few of them (inferred; not measured). If a pack opens at its
+first read, the server and the mount client hold fewer descriptors. But this changes the contract
+of a mount: today `Tree::open` finds a missing pack when the mount starts; then a job finds it in the
+middle of its run. A cold first read gets a round trip and a replay of the journal, and the
+descriptors sent with `SCM_RIGHTS` move. It needs its own design and measurement before it ships.
+
+### How each bound works today
+
 - **What the requests of the S3 front and of the mount provider hold in memory is bounded, and a request past a bound waits or is refused.** Each bound has its gauge on `/metricz`, and its limit a second gauge beside it, so that what is held near the limit shows before a refusal (`tierstore_s3_connections_open` and `tierstore_s3_connections_limit`, `tierstore_s3_reads_in_flight` and `tierstore_s3_reads_limit`, `tierstore_s3_bodies_in_flight` and `tierstore_s3_bodies_limit`; [metrics](metrics.md)). The process's own resident memory is `process_resident_memory_bytes`. The S3 front holds at most `server.max_connections` (8192) connections open, some tens of KiB each when idle; past it the front accepts no more until one closes, and a client waits in the listen queue. It streams at most `server.max_concurrent_reads` (512) GETs of objects at once, each holding up to two chunks of its read (two of `local_cache.fill_chunk`, 8 MiB, on a cache node: at most 8 GiB there); past it a GET is answered 503 `SlowDown` with `Retry-After: 1`. It takes at most `server.max_concurrent_puts` (32) request bodies at once, a streamed one holding a few pieces and an S3 tier's part, one read whole at most 8 MiB and the tree it parses to (bounded by the count of nodes its document may have); past it a body waits for a slot, holding its connection and no body memory, and is answered 503 `SlowDown` once `server.put_permit_wait` passes with no slot freed.
 - **The calls a client's leaving does not end are bounded, and so are the chunks of an upload.** A DeleteObject, a DeleteObjects, a CompleteMultipartUpload and a copy of the S3 front, and the pushes (a chunk, the end of an upload, a manifest) and the fills of a blob from the upstream of the OCI front, run on a task of their own that the client's leaving does not stop. Each front takes at most 1024 of them at once (a constant, not a setting: a node sends about 300 job starts and some thousand requests a minute, and these calls last a second or two); a request past it is answered 503 `SlowDown` (S3) or 503 `UNAVAILABLE` (OCI), with `Retry-After: 1`, before it calls the store. An upload to the OCI front holds at most 50000 chunks (a listing of them is a few MiB; 250 GiB at 5 MiB a chunk): a `PATCH` past it is answered 400 `BLOB_UPLOAD_INVALID`, stores nothing, and the upload can still be ended with a `PUT`. Gauges: `tierstore_s3_detached_in_flight`, `tierstore_oci_detached_in_flight` and `tierstore_oci_upload_chunks_most`; counters of the refusals: `tierstore_s3_detached_refused_total`, `tierstore_oci_detached_refused_total` and `tierstore_oci_upload_chunks_refused_total` ([metrics](metrics.md)).
 - **The mount provider's preparations and sources are bounded the same way.** At most `trees.prepare_concurrency` (8) preparations hold their tree's list (at most 256 MiB) and its walk at once; the others wait for a turn with nothing of their list, and a `Mount` waits for them as for any preparation. At most `trees.max_sources` (16384) sources are held, about a KiB each; past it a `Prepare` of a new source is answered `UNAVAILABLE`. The reads the provider queues hold at most 256 MiB, past which a source's files are read when first opened. Each of the three has a gauge of what is held and one of its limit (`tierstore_provider_preparing` and `tierstore_provider_preparing_limit`, `tierstore_provider_sources` and `tierstore_provider_sources_limit`, `tierstore_provider_prefetch_queued_bytes` and `tierstore_provider_prefetch_queued_bytes_limit`). The tree store keeps for each placed tree of records (version 1) where its records are and where its files' bytes come from, and bounds the estimate of those bytes (64 per record, 96 per distinct file, 128 per pack) at 4 GiB, a constant of the release; a tree of records the store does not hold yet that would pass it is not placed, and a `Prepare` of it is answered `UNAVAILABLE` as one past `trees.max_placements` is, while a tree the store holds already, a refreshed lease and every version 2 image are taken at the bound, and the bytes of a tree are freed when its last placement ends (`tierstore_trees_record_bytes`, `tierstore_trees_record_bytes_limit` and `tierstore_trees_record_refused_total`, [metrics](metrics.md#cache-node-the-trees-of-records-of-the-tree-store)). The bounds of the other in-memory holders are in the items below; the copier and the tiers, the OCI front's tag listings and manifests, and the put ingest's ledger and scan are not bounded this way yet (a Linux build node runs none of them).
@@ -25,6 +261,97 @@ What tierstore does not do, so that you can decide before you depend on it.
 - **The S3 client's connections to each endpoint are a fixed pool.** At most 64 connections to one endpoint carry a request at once, each held by its request until the answer, body and all, is read or dropped, and at most 64 more are kept idle by each client of the store, each closed once idle for `server.s3_pool_idle_timeout`. A request that finds them all in use is sent to the next endpoint in turn with one free; when no endpoint has one, it waits, in a queue of at most 4096 requests for the store, for at most `server.s3_request_timeout`; past either it is not sent, fails as an unavailable upstream, and is counted in `tierstore_upstream_requests_refused_total{reason}` (not in a release yet). On a cache node the two clients of its upstream share the pools. The bounds are constants of the release, not keys.
 - **The cache's open entries of packs are bounded at 1536, and an open past the bound with every entry in use is refused.** Each open entry holds its pack's data file open, one descriptor; the evictor's pass keeps 1024 open when nothing uses them, and between passes an open at the bound lets go of the least recently used entry nothing uses first. When every open entry is in use the open is refused, nothing is made, and the fill that asked fails as any failed fill does; a constant of the release, not a key. Gauges and counter: `tierstore_cache_entries_open`, `tierstore_cache_entries_open_limit` and `tierstore_cache_entries_open_refused_total` ([metrics](metrics.md#the-read-path-of-cache)).
 - **What the S3 client reads of an answer is bounded by its kind, and an answer past the bound is refused.** A listing page (ListObjectsV2, ListParts, ListMultipartUploads) is read up to 16 MiB (a page of 1000 keys is about 1 MB), the answer to creating or completing a multipart upload and to a copy up to 1 MiB, and the whole object of a `get_all` (the lease, the usage record, an entry's record, the format marker) up to 256 MiB. The client stops reading at the bound: the call fails as an unavailable upstream and `tierstore_upstream_answers_refused_total{kind}` counts it, beside the bound as `tierstore_upstream_answer_limit_bytes{kind}`. The body of an error answer is read up to 64 KiB and cut there, never refused. The bounds are constants of the release, not keys.
+
+## The order of work
+
+First stop the outage, then fix the wrong error, add gauges, measure the peaks and the shares of
+descriptors, admit each mount, then derive the budgets and sweep, then open packs lazily. Each
+change lands with a test that fails before it.
+
+1. **Take the bound of open pack entries off on Linux** (now; komira-ai/tierstore#821). On Linux
+   the limit is 1,048,576 and the use is below 1% (measured). macOS keeps a conservative bound
+   until change 5 measures the demand; it does not get the Linux value. Test: with the Linux
+   setting, open and hold 2,000 entries; the 2,000th succeeds (today the 1,537th is refused). A
+   mount of a tree of 2,000 packs on Linux succeeds (today it fails with `UnknownPack`). With the
+   macOS setting, the open at the bound is still refused, with the error of change 2.
+2. **Give each refusal its exact error** (now). Take the wildcard arm out of `attach_refusal`, so
+   that a new `EntryError` variant does not build until it has its own refusal code. A refusal at
+   the bound names the budget and its config key. Test: for every `EntryError` variant, only a pack
+   that is missing gives `UnknownPack`; `TooManyOpen` gives a code of a full budget whose text names
+   the budget and its key.
+3. **Add the gauges** (now): held, budget, in use, evictable, peak of in use, waits and refusals for
+   each budget; the packs of each mount and the live mounts; the descriptors of the process by
+   kind. Test: hold 10 entries, open and let go of 5 more; then in use is 10, evictable is 0 and the
+   peak of in use is at least 10. A mount of 1,500 packs shows 1,500 packs. The descriptors by kind
+   add up to `process_open_fds`, within a small margin.
+4. **Admit each mount all or nothing** (next). Test: two mounts of 60 packs each, against a budget
+   of 100, start together. One mount succeeds; the other is refused at once, or waits and then
+   succeeds after the first ends. What is held never passes 100, and no mount holds part of its
+   packs while it waits. When the client is killed in the middle of its mount, the reservation comes
+   back.
+5. **Read the real limit at start, log it, and derive the budgets after the peaks are known**
+   (next). Count the descriptors of the mount client and its own limit too. Test: the function of
+   the budgets, given a limit of 1,048,576 and one of 245,760, gives two different answers, and in
+   each the sum of all bounds of descriptors is at most 80% of the limit. The start logs the limit;
+   on macOS it says so when the soft limit is above the kernel cap. The shares themselves are
+   proposals until the peaks of change 3 are read on the farm; the test checks only the rule of the
+   sum.
+6. **Check memory and maps before any pack budget above about 100,000** (next). Test (on the
+   farm): open 100,000 entries; print the bytes and the maps of one entry; the maps stay below half
+   of `vm.max_map_count`. The function of the budgets refuses a budget whose maps pass that.
+7. **Sweep unused pack entries from 90% to 80%, at a stated rate, with a cheap pick** (next).
+   Test: with a budget of 100, open 95 unused entries; after one pass at most 80 are open. With
+   400,000 entries, an inline open at the bound does not sort under the lock of the map. A burst of
+   5,000 opens never passes the budget.
+8. **Say how each budget splits in a hand-over** (next). Test: with both processes running, the
+   open entries, the descriptors and the bytes of the cache of both stay under the figure of the
+   node, and neither sweep lets go of an entry the other holds in use.
+9. **Read the budget of the disk cache of packs, export it, then decide** (next). Test: the gauges
+   of the budget and of the floor exist. Only if the budget is below the use: fill to 91% of the
+   budget; after a pass the cache holds at most 80%.
+10. **On macOS, raise the kernel limits at boot, and ask in the launchd file only for what the
+    kernel gives** (later). This changes a host, so it is a script the owner runs, with a dry run by
+    default. Test: the dry run prints the values and changes nothing; the start logs the limit
+    (change 5).
+11. **Put directories: land komira-ai/tierstore#820, then name the bound in the error** (later).
+    Test: with the 64 least recently named directories all held, the lookup of a new directory
+    gives an error that names the bound, and idle directories past those 64 go.
+12. **Open packs lazily: design and measure first** (design). Test, after the design: open a tree
+    of 1,500 packs and read one file; the server and the client hold one pack, not 1,500. A missing
+    pack gives a defined error at its first read. A cold first read is timed against today.
+13. **Derive the other budgets of connections and memory from the machine, and correct the
+    comments about 10,240** (later). Test: for each budget, a function given two machines (Linux
+    with 256 GiB, macOS with 96 GiB) gives two different values. The comments in `stack.rs` and
+    `slots.rs` state the `posix_spawn` fact. The test of the helper of the Mac check stays.
+
+## Open questions
+
+- What are the budget and the floor of the disk cache of packs on the nodes? They are in a file
+  only root reads. They decide whether disks at 86% to 90% with no evictions are correct.
+- What is the peak of open pack entries in use, and of the packs of one mount, on Linux and on
+  macOS? No peak exists until change 3.
+- What are the about 6,000 descriptors of the busiest Linux node that are not pack entries?
+- Is the limit of the tierstore process on macOS really 245,760? It needs root, or the log of
+  change 5.
+- Does a program that the node process starts without the helper meet the range check of
+  `posix_spawn` on macOS? The lookup of groups (`dscacheutil`, in
+  `crates/tierstore/src/server/treefs/groups.rs`) runs when the config is read: at the start of the
+  server, and in the verbs that read the config. The hand-over and the update hook also start
+  programs from the node process.
+- How many descriptors and maps does the mount client hold for each pack, and what is its limit?
+- May the owner run a script at boot that raises `kern.maxfilesperproc` and `kern.maxfiles` on the
+  Macs? It changes a host, so it is a script with a dry run by default (change 10).
+- Do Linux jobs fail now, or do they try again until they pass? No job result was read.
+
+## What tierstore does not do
+
+- **Moving a store onto the markers and back is a pause of writes, and the old release must be fenced.** `tierstore format-epoch --activate-marks` needs the store drained (writes answer 503 while the release that knows markers is rolled), the marks bucket made by the operator, and the credential of the release before the markers rotated; the verb takes the last on the operator's word (`--old-release-fenced`). Going back is `--drain` over `active-marks`, which waits for every marker to be run to its end and has no time limit. There is no pause-free path ([Rolling out the markers](operations.md#rolling-out-the-markers-and-going-back)). The entry protocol is still in this release; a later one removes it.
+- **TLS on the S3 listener is optional, and a tier's endpoint trusts the system's CA certificates alone.** `server.tls_cert_file` and `server.tls_key_file` make the S3 listener serve HTTPS; without them it serves plain HTTP and, off loopback, the start prints a warning. An S3 tier's endpoint may be `https://`; its certificate is verified against the system's CA certificates, and a tier has no key for a CA file of its own, so a cache node can use an HTTPS front as its upstream only when the system's store trusts the front's certificate. (The OCI front has its own, `params.tls_cert_file` and `params.tls_key_file`.)
+- **One bucket, SigV4 in the header, virtual-hosted-style only for the domains you list.** A request is path-style (`/<bucket>/<key>`) unless its `Host` is `<bucket>.<domain>` for a domain in `server.domains`, which is empty by default. tierstore does not make the DNS names or the certificates: the names `<bucket>.<domain>` must resolve to the server (a wildcard record), and a TLS listener needs a certificate that covers `*.<domain>`. The one bucket must be reachable by a DNS-style name for a client to use it virtual-hosted. On a bucket's host the paths `/healthz`, `/readyz`, `/usagez` and `/metricz` are keys, not probes. No session tokens, no STS. GetBucketLocation answers with `server.region` (an empty constraint for `us-east-1`, as S3 does). ListBuckets lists that one bucket, with the time `_tiering/format` was last written as its creation date (the time the format change was made active; a store with no such object gets the time the server started; the server is not told when the bucket was made, and stores nothing for it) and `tierstore` as the owner, to the full key and read-only keys only; A bucket of another name is `NoSuchBucket` for HeadBucket, CreateBucket and DeleteBucket: there is one bucket per process, set by `server.bucket`, and no call makes or removes one. HeadBucket carries `x-amz-bucket-region`. CreateBucket of the bucket answers as S3 answers a create of a bucket you own (200 in `us-east-1`, 409 `BucketAlreadyOwnedByYou` in any other region), and a `LocationConstraint` other than `server.region` is 400 `IllegalLocationConstraintException`. DeleteBucket is 409 `BucketNotEmpty` while the bucket has an object and 403 `AccessDenied` when it has none (S3 would delete it); the bucket and its objects are never touched. **A bucket has no settings.** Versioning, object lock, ACL, policy, lifecycle, CORS, encryption, tags, replication, website, notification, acceleration, logging, request payment, ownership controls and public access block cannot be set (the writes are 501); a read answers as S3 does for a bucket with none: an empty document (versioning, notification, acceleration, logging), the payer `BucketOwner`, the ACL with the owner's `FULL_CONTROL`, or the 404 code S3 gives (`NoSuchBucketPolicy`, `ObjectLockConfigurationNotFoundError`, `NoSuchLifecycleConfiguration`, `NoSuchCORSConfiguration`, `ServerSideEncryptionConfigurationNotFoundError`, `NoSuchTagSet`, ...). Amazon S3 itself now reports default SSE-S3 encryption for every bucket; tierstore does not encrypt what it stores and so does not claim to. Versions, analytics, metrics, inventory and intelligent-tiering configurations are 501. Presigned GET and PUT URLs are the one exception to signing in the header.
+- **DeleteObjects is for the full key, and has no versions.** `POST /<bucket>?delete` (up to 1000 keys, `Quiet`, a hash of the document in `Content-MD5` or an `x-amz-checksum-*` header (CRC-64/NVMe included), as S3 requires) deletes each key as a single DeleteObject does and answers for each key. A read-only, scoped, GC or presigning key is refused with 403: the keys are in the body, and a scoped key's prefixes are not checked key by key. A key of the proxy (`_journal/`, `_tiering/`, `_entries/`) is an `AccessDenied` of that key alone, and a key with a `VersionId` is a `NotImplemented` of that key alone. A document is read whole, up to what 1000 keys of the longest key fill (about 6 MiB). `server.delete_concurrency` bounds how many of its deletes run together.
+- **A multipart upload stays in the tier it began in.** It is made in the hot tier when that has room, and in the cold tier when it is full; a part is never moved. A hot tier that fills up in the middle of an upload answers the part (or the completion) 503 `SlowDown` and keeps the upload; the client retries, or aborts and starts again (see [Multipart uploads](operations.md#multipart-uploads)). The parts of uploads in flight are not in the usage the budget is compared with. An upload nobody completes is kept until its client aborts it, as in S3, and its parts hold hot-tier space until then; `hot_store.abandoned_upload_after` makes the reconciler abort uploads older than a limit you choose (off by default).
+- **Whether a key can be overwritten depends on the format phase.** On a store on the entry format (`active`) a put is create-only and there is no overwrite; on the marker format (`active-marks`) a plain put replaces the key, `If-None-Match: *` still creates only, and `If-Match` replaces conditionally on a put only with `hot_store.stable_etags` on (its ETag is the object's write token; otherwise, and for the completion of an upload, it is 501 `NotImplemented`, see [configuration](configuration.md)) ([operations](operations.md#the-format-object-and-the-pause-of-writes)). Scoped and presigned writes are create-only under either. There is no copy. A delete removes both tiers' copies. The bucket is not versioned: ListObjectVersions lists each object as one version with the id `null` (`IsLatest` true, no delete markers), and a GET, HEAD or DELETE of an object may name `versionId=null`; any other version id is 404 `NoSuchVersion`, so a delete is permanent and there is no undelete.
+- **Bodies are streamed, with limits.** A put or part is passed on as it arrives and never held whole, but it is bounded by `server.max_request_bytes` (256 MiB by default); a larger object needs the key raised, a multipart upload or a presigned PUT. Every other body is read whole and is at most 8 MiB (a DeleteObjects document, what 1000 keys fill), over which it is refused with 413 `EntityTooLarge`: a CompleteMultipartUpload of 10,000 parts, each with its ETag and every checksum, is under 5 MiB. A put with a condition the front does not serve is refused before its body is read. At most `server.max_concurrent_puts` bodies, streamed or read whole, are taken at once. A manifest served by the OCI front is read whole (at most 4 MiB).
 - **Keys follow S3's rules, with three exceptions, listed in the next three items.** A key is any UTF-8 text of 1 to 1024 bytes: spaces, `+`, `%`, `&`, `<`, `?`, `#`, parentheses, non-ASCII text, dots in a name (`a..b`, `...`), `//` and a leading or trailing `/` all work, over every tier and through a cache, a storage node and an S3 tier in a chain, and the S3 client escapes them. A key over 1024 bytes is answered 400 `KeyTooLongError`, as S3 does. The three items that follow are what S3 takes and tierstore does not.
 - **A dot segment** (a path segment, the text between `/`, that is exactly `.` or `..`, as in `a/../b`) is refused by an S3 tier, 400 `InvalidArgument` with a message that names the rule (it is not a length error). It is a limit of the store, and of the HTTP client of the tier: the client removes such segments from a path before it sends the request, so the request would name another object, and the farm's MinIO refuses such a name itself (measured on `RELEASE.2025-09-07T16-13-09Z` with the path sent as written: 400 `XMinioInvalidResourceName`, "Resource name contains bad components", for a PUT and a GET of `a/../c`, `a/./d` and `x/%2e%2e/e`). Amazon S3 takes the key; whether another store does was not measured. A directory tier takes such a key, but a proxy with an S3 cold tier cannot copy it there, as before. A presigned or scoped-key grant refuses the same segments and nothing more: `a..b` is a name.
 - **A path segment over 255 bytes** is refused by MinIO (measured on `RELEASE.2025-09-07T16-13-09Z`: 400 `XMinioInvalidObjectName` for a segment of 256 bytes, for `k` repeated 1024 times, and for 341 three-byte characters in one segment). It is MinIO's limit and not tierstore's: the front's own checks take any key of up to 1024 bytes, and tierstore does not check segment lengths itself. So on a MinIO tier a key of up to 1024 bytes works if no segment is over 255 bytes; for text of 3-byte characters that is 85 characters in a segment. What tierstore maps MinIO's 400 to was not checked.
@@ -42,18 +369,18 @@ What tierstore does not do, so that you can decide before you depend on it.
 - **The first update to this release is a restart.** `tierstore update-hook` is the contract of hostkeeper, which runs its steps as root ([the update hook](update-hook.md#the-shape-of-an-update)). A hand-over needs both releases to list the capability `handoff-socket-v1` and a `handoff_socket` key in the `[server]` table. This binary is the first to list it, so the update to it from an earlier release is a restart with a gap. A node with a `[local_cache]` table also needs both releases to list `handoff-cache-v1`, so the first update to this release of such a node is a restart too, and its params must say `mode = "restart"`, since its configuration cannot have the key while the earlier release runs; later updates hand over ([the hand-over socket](update-hook.md#the-hand-over-socket)).
 - **Release tarballs for Linux (x86_64, arm64) and macOS (Apple silicon).** The example unit and its account are for Linux. On macOS tierstore runs as one LaunchDaemon, a cache node on loopback. The update hook updates it by the hand-over to the next image of its process (SIGUSR2) when both releases list `handoff-exec-v1`, and by a restart with a gap otherwise ([The update hook](update-hook.md#on-a-mac)). The hand-over keeps the listening sockets and the NFS mount, but it has a pause that Linux has not: nothing is answered from the drain of the NFS connections until the next image serves (connections that come meanwhile wait in the sockets' backlog). The next image serves before it makes the attachments of the file again, so the pause holds no read of a tree; the mount's dead timeout must outlast it, and the load refuses a `params.nfs.dead_timeout` that is not more than `params.nfs.drain_wait` and `params.fetch_timeout` together ([the Mac's mount](operations.md#the-macs-mount-a-dead-server-a-stop-and-an-update)).
 
-## Not in a release yet
+### Not in a release yet
 
 - `local_cache.revalidate_after`, a bound on how long a cache node serves an object that another process deleted or wrote over. Unset, the default, a hit is served from the disk until the entry is evicted. Set to a duration T, a hit whose entry is older than T (since it was filled or last checked) is checked first by one HEAD to the upstream, and the body is never read for it: a changed or missing object drops the entry and the read goes upstream, and the object is served stale for at most T after the change plus the HEAD that finds it. If that HEAD fails, the cached copy is served and the failure is logged and counted, so the bound is also "while the upstream answers". The check compares the tag and the size, so a same-size overwrite is seen, also over a proxy of two tiers; there the tag is the tag of the tier that answers, so an object that the other tier answers for since the fill (the hot copy was evicted, say) may have another tag and is read once more, after which the entry holds the new tag. A node's own writes and deletes drop the entry at once whatever the setting. A `[[policy]]` with `cache = true` may set `revalidate_after` for its own keys (`0s`: every hit is checked, so two nodes caching a key that both write read it as the upstream holds it, at one HEAD a hit), and an object named by its hash (`<prefix>l/<hex>`) is never checked.
 - A plain `PUT` through a cache that writes through (no `If-None-Match`) replaces the object only where the upstream does: a proxy on `active-marks` or an S3 bucket. The cache sends it as a plain put with no HEAD before it, keeps the new copy under the upstream's tag, and forgets its older copy even if the upstream refuses the put. A put that replaces on a tag (`If-Match`) and a copy are refused by the cache. Other nodes' caches still serve their older copy of the key until it is evicted or the key's `revalidate_after` (of its `[[policy]]`, or of `[local_cache]`) has passed: at once with `0s`. Two puts of one key at once on one cache, one of them plain, leave the key uncached (the next read fills it), because the order in which the upstream took them is not known to the cache.
 - `local_cache.head_before_put`, left out by default: a create-only put through a cache sends a HEAD of the key to the upstream before the body only when the upstream is a proxy of two tiers in the process under the entry protocol (no marks bucket, or a format that says entries); a proxy on markers refuses a key it holds before the body, or by its hot store's own write with a HEAD of its own first for a body above `hot_store.create_head_min_bytes`, and is sent none. With `false`, or left out over an `s3` upstream, a put of a key the upstream holds sends the whole body first and is refused by the upstream (S3 refuses by `If-None-Match: *`; a proxy in the entry protocol behind an `s3` upstream only at the end of the body, so set `true` there).
 - A background scrub of a cache-node cache: it re-reads each cached object at `local_cache.scrub_rate` and drops one whose bytes no longer hash to the digest the cache recorded, so the next read fills it again. A storage node's objects are not scrubbed.
 
-## A storage node with a local cache
+### A storage node with a local cache
 
 A file with `[hot_store]`, `[cold_store]` and `[local_cache]` serves reads from a disk cache in front of the node's own proxy. What it does not do:
 
-- **A kept object is not checked again.** (Unless `local_cache.revalidate_after`, or a `[[policy]]` `revalidate_after` for the key, is set, which is not in a release yet; see below.) A key that another process deletes or re-puts, over the same tiers, is served by this cache as it was until it is evicted, and its listing and the cache's hits can disagree. Several such nodes over the same tiers, or a storage node without a cache beside one, are for prefixes that are never rewritten (`cache = true` only on content-addressed prefixes, as for a cache node).
+- **A kept object is not checked again.** (Unless `local_cache.revalidate_after`, or a `[[policy]]` `revalidate_after` for the key, is set, which is not in a release yet; see above.) A key that another process deletes or re-puts, over the same tiers, is served by this cache as it was until it is evicted, and its listing and the cache's hits can disagree. Several such nodes over the same tiers, or a storage node without a cache beside one, are for prefixes that are never rewritten (`cache = true` only on content-addressed prefixes, as for a cache node).
 - **Versions are compared by size.** Over two tiers an object's tag moves with the tier, so a fill and a long read of a key that is not named by its content (`cas/l/<digest>` keys are hash-checked) cannot tell two same-size versions apart: another process deleting and re-putting such a key with other bytes of the same size during one fill is not detected.
 - **The ETag of a hit may differ from the ETag of a miss.** A hit gives the tag the cache recorded at its fill, a miss the tag of the tier that answers; a client that sends `If-Match` or `If-None-Match` with a tag it read before the fill can be refused for it.
 - **A fill of a cold-only object is not copied up.** The cache reads an object in ranged chunks (8 MiB), and the proxy answers a ranged read that misses the hot tier from the cold tier for that range alone, so a fill holds one chunk in memory whatever the size of the object, and the hot tier gets no copy. Only a read without a range (a client of the proxy without a cache) reads a cold-only object whole and copies it up.
