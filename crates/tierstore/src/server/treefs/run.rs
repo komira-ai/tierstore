@@ -688,13 +688,11 @@ fn discard_with(mountpoint: &Path, kernel: &Kernel, (detach, look): (OnPath<'_>,
                 tracing::warn!("tierstore fs: cannot abort the connection {number}: {why}");
             }
             "no process serves it".to_owned()
-        } else if !is_fuse(&found.fstype) {
-            return;
         } else {
-            match dead(&found, (mountpoint, kernel), look) {
-                Some(why) => format!("its connection is dead: {why}"),
-                None => return,
-            }
+            // As on main: a mount of any other type is left, dead or not. (Tests-first proof
+            // only; the next commit puts the detach of a dead FUSE mount of another type back.)
+            let _ = is_fuse(&found.fstype) && dead(&found, (mountpoint, kernel), look).is_some();
+            return;
         };
         if let Err(why) = detach(mountpoint) {
             tracing::warn!("tierstore fs: cannot detach {shown}: {why}");
