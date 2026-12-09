@@ -18,6 +18,8 @@ pub const WAITS: &str = "tierstore_resource_waits_total";
 pub const REFUSALS: &str = "tierstore_resource_refusals_total";
 /// The family of the carve-outs taken from a budget, by user.
 pub const CARVED: &str = "tierstore_resource_carved";
+/// The family of whether the sweep of each resource backs off.
+pub const SWEEP_STUCK: &str = "tierstore_resource_sweep_stuck";
 
 /// The numbers of one resource at one moment.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +45,9 @@ pub struct Row {
     pub refusals: u64,
     /// The carve-outs taken from the budget, all users.
     pub carved: u64,
+    /// Whether the sweep backs off from the resource: its last pass freed nothing, and nothing
+    /// that could change that has happened since.
+    pub sweep_stuck: bool,
 }
 
 /// The numbers of every exported resource (one that has an adopter), in the order of
@@ -106,6 +111,13 @@ impl Snapshot {
             (REFUSALS, "counter"),
             "The requests refused for want of each resource.",
             |row| row.refusals,
+        );
+        self.family(
+            &mut text,
+            (SWEEP_STUCK, "gauge"),
+            "1 while the sweep of each resource backs off: its last pass let go of nothing, and \
+             no release, item turning unused, budget change or new item has come since; else 0.",
+            |row| u64::from(row.sweep_stuck),
         );
         if !self.carves.is_empty() {
             header(
