@@ -272,7 +272,10 @@ role). The predecessor restores its full shares when the taker dies before it is
 
 What is not enforced: during the overlap each process's cache account counts only its own open
 entries and the closed entries it can lock, so the two together can reach up to two times the byte
-budget for the length of the overlap. The only guard across both is the free floor of the volume
+budget for the length of the overlap. The successor counts the closed entries it can lock from its
+take of the write role, when the predecessor has let go of every entry nothing uses (today's
+`ServedTrees::took_over`), not from the predecessor's exit, and counts them again when it takes
+the evictor lock. The only guard across both is the free floor of the volume
 (`statvfs`), which each process checks. This is stated and tested, not hidden. An open of a pack
 that the other process holds locked is its own error (`HeldByOtherProcess`), not `UnknownPack`.
 

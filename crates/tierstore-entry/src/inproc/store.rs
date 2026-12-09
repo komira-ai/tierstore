@@ -12,8 +12,9 @@
 //! **Closed entries.** An entry a let-go or a drop takes out of the map keeps its files on the
 //! volume, so the store counts it closed (`closed.rs`), by the blocks of its files, until its
 //! pack is opened again or the evictor removes it ([`InProcStore::remove_closed`], under the map,
-//! one entry at a time); the entries an earlier process left are counted the same way once
-//! ([`InProcStore::count_left`]). [`InProcStore::closed_bytes`] is what they take.
+//! one entry at a time); the entries another process left are counted the same way, and looked at
+//! again at each count ([`InProcStore::count_left`]). [`InProcStore::closed_bytes`] is what they
+//! take.
 //!
 //! **The bound of the open entries.** Each open entry holds its data file's descriptor, and an
 //! entry a let-go took out of the map holds it until its close ends. A store made
@@ -120,6 +121,9 @@ pub struct InProcStore {
     /// Notified each time a let-go has closed an entry and taken its pack out of
     /// [`Entries::closing`].
     closed: Condvar,
+    /// Held by a [`Self::count_left`] for the whole of its count: two walks at once would each
+    /// find the data file the other is looking at locked, and forget an entry counted.
+    counting: Mutex<()>,
     holders: Mutex<BTreeMap<HolderId, Arc<dyn HolderCounters>>>,
     /// The most entries open at once, those closing included (module docs).
     open_most: usize,
@@ -145,6 +149,7 @@ impl InProcStore {
             punch,
             entries: Mutex::new(Entries::default()),
             closed: Condvar::new(),
+            counting: Mutex::new(()),
             holders: Mutex::new(BTreeMap::new()),
             open_most: usize::MAX,
             refused: AtomicU64::new(0),
@@ -348,7 +353,8 @@ impl InProcStore {
     /// of its files (under the map), to count it closed. It is what a crash leaves: the next open
     /// of a pack replays its journal, whose committed cells come back, and folds it then. The
     /// process an update takes over from calls it while its successor waits for the node's writes
-    /// to end; a fold per entry, of thousands, is minutes of `fdatasync` there. What a fold would
+    /// to end, and at each pass of its evictor after that, for the entries in use then; a fold per
+    /// entry, of thousands, is minutes of `fdatasync` there. What a fold would
     /// have recorded and the journal does not is lost: the entry's last use since its last fold,
     /// and a failed recheck, which is checked again. How many were dropped.
     ///
@@ -384,40 +390,51 @@ impl InProcStore {
         lock(&self.entries).closed.bytes()
     }
 
-    /// Counts closed the entries an earlier process left in the store's directory: each entry
-    /// whose data file no open file holds the lock of, that this store neither has open nor counts
-    /// yet. They come first in the order of [`Self::remove_closed`], the least recently written
-    /// first. The evictor calls it once, when it takes the evictor lock. The directory is read,
-    /// and each data file locked and let go, without the map of entries; the entries found are
-    /// counted under it, so an entry opened meanwhile is not. What it counted.
+    /// Counts closed the entries another process left in the store's directory: each entry whose
+    /// data file no open file holds the lock of, that this store neither has open nor closed
+    /// itself. They come first in the order of [`Self::remove_closed`], the least recently written
+    /// first. A count again looks again at the entries counted so before: one another process has
+    /// opened since (its data file locked) or removed since leaves the count, and one written since
+    /// is counted by the bytes its files take now. The successor of an update calls it when it
+    /// takes the write role, while the process it took over from still runs (what that one let go
+    /// of at the hand-over is then unlocked), and the evictor when it takes the evictor lock. The
+    /// directory is read, and each data file locked and let go, without the map of entries; the
+    /// entries found are counted under it, so an entry opened meanwhile is not. One count runs at
+    /// a time. What it counted that was not counted before.
     pub fn count_left(&self) -> ClosedEntries {
-        let known = self.known();
-        let found = closed::unlocked_in(&self.dir, &known);
+        let _counting = lock(&self.counting);
+        let own = self.own();
+        let found = closed::unlocked_in(&self.dir, &own);
         let mut map = lock(&self.entries);
-        let known = Self::known_in(&map);
+        let own = Self::own_in(&map);
+        let before: BTreeSet<PathBuf> = map.closed.left_stems().cloned().collect();
+        let mut seen = BTreeSet::new();
         let mut counted = ClosedEntries::default();
-        for (stem, written, bytes) in found
-            .into_iter()
-            .filter(|(stem, _, _)| !known.contains(stem))
-        {
-            map.closed.left(stem, written, bytes);
-            counted.entries += 1;
-            counted.bytes = counted.bytes.saturating_add(bytes);
+        for (stem, written, bytes) in found.into_iter().filter(|(stem, _, _)| !own.contains(stem)) {
+            if !before.contains(&stem) {
+                counted.entries += 1;
+                counted.bytes = counted.bytes.saturating_add(bytes);
+            }
+            map.closed.left(stem.clone(), written, bytes);
+            seen.insert(stem);
+        }
+        for stem in before.difference(&seen) {
+            map.closed.forget(stem);
         }
         counted
     }
 
-    /// The stems of the entries the store has open or counts closed.
-    fn known(&self) -> BTreeSet<PathBuf> {
-        Self::known_in(&lock(&self.entries))
+    /// The stems of the entries the store has open or closed itself.
+    fn own(&self) -> BTreeSet<PathBuf> {
+        Self::own_in(&lock(&self.entries))
     }
 
-    /// The stems of the entries `map` has open or counts closed.
-    fn known_in(map: &Entries) -> BTreeSet<PathBuf> {
+    /// The stems of the entries `map` has open or counts closed by this store.
+    fn own_in(map: &Entries) -> BTreeSet<PathBuf> {
         map.open
             .values()
             .map(|e| closed::stem_of(&e.path(FileKind::Data)))
-            .chain(map.closed.stems().cloned())
+            .chain(map.closed.closed_stems().cloned())
             .collect()
     }
 

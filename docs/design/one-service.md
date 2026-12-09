@@ -570,9 +570,11 @@ long. So the lock passes in the hand-over:
   it) without folding its journal: a fold per entry (a snapshot written and synced, the journal reset and synced) of
   thousands of entries took minutes, all inside the read-only window; the successor's open replays the journal, as after
   a crash, and folds it then. `written` waits for that let-go, which the old process logs with its count and its time;
-  an entry still in use then (a fill, a drained GET's read) is let go, with a fold, by the evictor's next pass once it is
-  not. So the successor, which takes the write role at `written`, opens the packs of the trees the old one served rather
-  than having its `open-pack` refused until the old process exits.
+  an entry still in use then (a fill, a drained GET's read) is dropped the same way, with no fold, by the evictor's next
+  pass once it is not. So the successor, which takes the write role at `written`, opens the packs of the trees the old one
+  served rather than having its `open-pack` refused until the old process exits. At its take of the write role the
+  successor counts the entries on the volume that no process holds locked, those the old one let go of included, as
+  room its admission can give.
 - **A successor that dies after `ready`.** Its descriptor of the lock closes with it, and the old process, which writes
   nothing new any more, is the lock's only holder. The old keeps the connection open until it exits; when it ends early,
   the old lets its cache writes in flight end (as before `written`) and then unlocks (the only `flock(LOCK_UN)` of the

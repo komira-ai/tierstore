@@ -162,10 +162,11 @@ async fn an_entry_in_use_at_the_hand_over_is_let_go_once_its_use_has_ended() {
     assert_eq!(mounted, Ok(Rig::path_of("js.2", 0)));
 }
 
-/// Asserts that an entry still in use at the hand-over, whose journal cannot be folded at the
-/// later let-go that lets it go (a directory where its new snapshot would be written), is let go
-/// all the same, as a crash leaves it, and the second instance mounts the tree. Catches a let-go
-/// that keeps an entry locked because its close failed.
+/// Asserts that an entry still in use at the hand-over, whose journal could not be folded (a
+/// directory where its new snapshot would be written), is let go by the later let-go all the same,
+/// and counted: that let-go folds nothing, it drops the entry as a crash leaves it; the second
+/// instance then mounts the tree. Catches a let-go that keeps an entry locked because a fold of
+/// its journal failed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_entry_whose_close_fails_is_let_go_all_the_same() {
     let first_served = Served::new("prov-handed-fold-first-served", 1 << 30, 1 << 40);
@@ -179,14 +180,15 @@ async fn an_entry_whose_close_fails_is_let_go_all_the_same() {
         .path(FileKind::SnapshotTemp);
     std::fs::create_dir(&blocker).expect("a directory");
     std::fs::write(blocker.join("x"), b"x").expect("a file in it");
+    // A fold of the entry's journal would fail on the blocker: the let-go tries none.
     let in_use = first_served.store.entry(&pack).expect("the pack's entry");
     hand_over(&first).await;
     assert_eq!(first_served.store.packs(), vec![pack.clone()]);
     drop(in_use);
     assert_eq!(
         first_served.trees.let_go(),
-        0,
-        "the failed close is reported as none"
+        1,
+        "dropped, with no fold tried"
     );
     assert!(first_served.store.packs().is_empty());
     std::fs::remove_dir_all(&blocker).expect("removed");
@@ -264,4 +266,95 @@ async fn the_hand_over_lets_the_entries_go_without_folding_their_journals() {
     let second = rig_of("prov-handed-unfolded-second", &second_served).await;
     assert_eq!(mount_of(&second, "js.2").await, Ok(Rig::path_of("js.2", 0)));
     assert_eq!(pack_at(&second_served, "js.2", 0), pack);
+}
+
+/// Asserts that the instance that takes over counts as room the entries the first one let go of at
+/// the hand-over, once it took the write role, while the first still runs and is still the
+/// evictor: on a device with no byte free, whose space the first's entries take, the second's
+/// `Mount` of the tree is refused by its admission before its take ("the cache cannot hold the
+/// tree", what its store counted being none of those entries), and after the take its store counts
+/// what their files take and the `Mount` is admitted. Catches a successor whose admission counts
+/// only what it opened or closed itself until the first instance exits, and refuses jobs
+/// for want of space the cache could free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_its_take_the_second_instance_counts_what_the_first_let_go_of_as_room() {
+    let first_served = Served::new("prov-handed-room-first-served", 1 << 30, 1 << 40);
+    let first = rig_of("prov-handed-room-first", &first_served).await;
+    first.mounted("js.1", 0).await;
+    let session = first_served
+        .trees
+        .at(&Rig::place_of("js.1", 0))
+        .expect("the tree is served");
+    let tree = std::sync::Arc::clone(session.tree().expect("mounted"));
+    drop(session);
+    first_served.publish_first(&tree, first.bench.pack.bytes());
+    let needed: u64 = tree.image().packs().iter().map(|pack| pack.size).sum();
+    drop(tree);
+    hand_over(&first).await;
+    assert!(first_served.store.packs().is_empty(), "the entry is let go");
+    let left = first_served.store.closed_bytes();
+    assert!(
+        left >= needed,
+        "{left} bytes on the volume, {needed} needed"
+    );
+
+    let second_served = first_served.beside(1 << 30, 0);
+    let second = rig_of("prov-handed-room-second", &second_served).await;
+    assert_eq!(
+        mount_of(&second, "js.2").await,
+        Err(ProviderError::Unavailable(format!(
+            "the cache cannot hold the tree: 0 bytes held and {needed} bytes needed exceed the 0 \
+             bytes the cache device can give"
+        )))
+    );
+    second_served.trees.took_over();
+    within("the take's count", second_served.trees.counted(1)).await;
+    assert_eq!(second_served.store.closed_bytes(), left);
+    assert_eq!(
+        second.provider.mount(source("js.2", 0)).await,
+        Ok(Rig::path_of("js.2", 0))
+    );
+}
+
+/// Asserts that an entry still in use at the hand-over, which the second instance's open of its
+/// pack is refused for (`EntryFailed`: the first holds its data file's lock), is let go by the next
+/// let-go once its use has ended without a fold of its journal, as the hand-over's own let-go
+/// drops the entries: its snapshot is the one it had, and the second instance then mounts the
+/// tree. Catches a let-go after the hand-over that folds each entry it lets go, one after the
+/// other (a snapshot written and synced each), so that each entry not reached yet stays locked,
+/// and the successor's opens of the packs of a tree of thousands of entries are refused one pack
+/// further on each try, until the last fold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_entry_in_use_at_the_hand_over_is_let_go_after_it_without_a_fold() {
+    let first_served = Served::new("prov-handed-nofold-first-served", 1 << 30, 1 << 40);
+    let first = rig_of("prov-handed-nofold-first", &first_served).await;
+    first.mounted("js.1", 0).await;
+    let pack = pack_at(&first_served, "js.1", 0);
+    let in_use = first_served.store.entry(&pack).expect("the pack's entry");
+    let snapshot = in_use.path(FileKind::Snapshot);
+    hand_over(&first).await;
+    assert_eq!(first_served.store.packs(), vec![pack.clone()], "in use");
+    let before = std::fs::read(&snapshot).ok();
+
+    let second_served = first_served.beside(1 << 30, 1 << 40);
+    let second = rig_of("prov-handed-nofold-second", &second_served).await;
+    assert_eq!(
+        mount_of(&second, "js.2").await,
+        Err(ProviderError::Unavailable(format!(
+            "the tree could not be opened: tree pack 0: the server refused open-pack of {pack:?}: \
+             EntryFailed"
+        )))
+    );
+    drop(in_use);
+    assert_eq!(first_served.trees.let_go(), 1);
+    assert!(first_served.store.packs().is_empty(), "let go");
+    assert_eq!(
+        std::fs::read(&snapshot).ok(),
+        before,
+        "the entry's journal is not folded"
+    );
+    assert_eq!(
+        second.provider.mount(source("js.2", 0)).await,
+        Ok(Rig::path_of("js.2", 0))
+    );
 }
