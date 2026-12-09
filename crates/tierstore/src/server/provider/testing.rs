@@ -50,6 +50,18 @@ pub(super) fn settings() -> Settings {
     }
 }
 
+/// Gives `settings` the bounds a node's provider has: a `Mount` waits [`MOUNT_WAIT`], and a read of
+/// a file is given [`DEFAULT_FETCH_TIMEOUT`], the interface's `params.fetch_timeout` when it says
+/// none.
+///
+/// [`MOUNT_WAIT`]: super::MOUNT_WAIT
+/// [`DEFAULT_FETCH_TIMEOUT`]: super::DEFAULT_FETCH_TIMEOUT
+pub(super) fn node_bounds(settings: &mut Settings) {
+    settings.list_timeout = super::DEFAULT_FETCH_TIMEOUT;
+    settings.fill_timeout = super::DEFAULT_FETCH_TIMEOUT;
+    settings.mount_wait = super::MOUNT_WAIT;
+}
+
 /// The source `index` of the run `run` of [`AGENT`], naming no attempt.
 pub(in crate::server) fn source(run: &str, index: u32) -> Option<Source> {
     attempt_of(run, index, 0)
