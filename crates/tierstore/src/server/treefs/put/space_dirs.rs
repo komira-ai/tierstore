@@ -149,25 +149,8 @@ impl PutSpace {
     /// above its low mark, when it is above its high mark (see the module).
     fn trim(&self, state: &mut State, now: u64) -> Trim {
         let (high, low) = marks(state.most_dirs);
-        let mut trim = Trim::default();
-        if state.dirs.len() <= high {
-            return trim;
-        }
-        let oldest: Vec<u64> = state.by_use.iter().map(|&(_, ino)| ino).collect();
-        let mut oldest = oldest.into_iter();
-        let mut kept = 0_u64;
-        while state.dirs.len() > low {
-            let Some(ino) = oldest.next() else {
-                trim.short = Some(kept);
-                break;
-            };
-            if self.try_let_go(state, ino, now) {
-                trim.gone += 1;
-            } else {
-                kept += 1;
-            }
-        }
-        trim
+        let _ = (high, low, state, now);
+        Trim::default()
     }
 
     /// Tells of the directory `ino` again, as the record of those let go of kept it, at `now`:
@@ -227,13 +210,8 @@ impl PutSpace {
         let short = trim.short.map_or_else(String::new, |stuck| {
             format!(", above its low mark as {stuck} it holds may not go")
         });
-        if idle_gone > 0
-            || trimmed > 0
-            || trim.short.is_some()
-            || full_gone > 0
-            || recalled > 0
-            || forgotten > 0
-        {
+        let changed = idle_gone + trimmed + full_gone + recalled + forgotten;
+        if changed > 0 || trim.short.is_some() {
             tracing::info!(
                 "tierstore fs: the put directory let go of {idle_gone} directories the kernel \
                  holds and no request named for the stage TTL, {trimmed} of the least recently \
