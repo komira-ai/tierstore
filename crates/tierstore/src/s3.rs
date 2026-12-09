@@ -159,7 +159,7 @@ use bytes::{Bytes, BytesMut};
 use futures::StreamExt;
 use futures::future;
 use futures::stream;
-use objstore_s3::s3::{OpTimes, RequestOp, S3Store};
+use objstore_s3::s3::{Connections, OpTimes, RequestOp, S3Store};
 use objstore_s3::{
     BodyStream, KeyError, KeyPrefix, ObjectKey, ObjectStore, ObjectStoreError, PageSize,
 };
@@ -242,9 +242,25 @@ impl S3Backend {
     /// # Errors
     /// [`S3ConfigError`] if an endpoint (one given twice included) or the bucket name is refused.
     pub fn new_rotating(
+        config: S3Config,
+        tuning: S3Tuning,
+        also: &[String],
+    ) -> Result<Self, S3ConfigError> {
+        Self::new_sharing(config, tuning, also, None)
+    }
+
+    /// As [`S3Backend::new_rotating`], with the connections of `shared`, another client's of the
+    /// same endpoints, when it is given ([`S3Store::new_sharing`]): the requests of both to an
+    /// endpoint then take their connections from one pool and wait in one queue.
+    ///
+    /// # Errors
+    /// As [`S3Backend::new_rotating`], and [`S3ConfigError::SharedConnections`] for endpoints
+    /// that are not those of `shared`.
+    pub fn new_sharing(
         mut config: S3Config,
         tuning: S3Tuning,
         also: &[String],
+        shared: Option<&Connections>,
     ) -> Result<Self, S3ConfigError> {
         config.capabilities = Capabilities {
             conditional_put: true,
@@ -252,7 +268,10 @@ impl S3Backend {
         };
         let directory = config.bucket.ends_with(DIRECTORY_BUCKET_SUFFIX);
         Ok(Self {
-            store: S3Store::new_rotating(config, tuning, also)?,
+            store: match shared {
+                Some(shared) => S3Store::new_sharing(config, tuning, also, shared)?,
+                None => S3Store::new_rotating(config, tuning, also)?,
+            },
             conditional_delete: false,
             chunks_waiting: CHUNKS_WAITING,
             directory,
@@ -508,6 +527,11 @@ impl Backend for S3Backend {
     /// The times of the requests of `op` the client has sent ([`S3Store::request_times`]).
     fn request_times(&self, op: RequestOp) -> OpTimes {
         self.store.request_times(op)
+    }
+
+    /// The pools of the client's connections ([`S3Store::connections`]).
+    fn connections(&self) -> Option<Connections> {
+        Some(self.store.connections())
     }
 
     /// A directory bucket's tags are random, not the MD5 of the bytes ("not MD5 checksums").

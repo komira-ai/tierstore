@@ -8,7 +8,9 @@
 use std::path::{Path, PathBuf};
 
 use super::*;
-use crate::mac::model::{CONFIG, FRONT, IDS, Model, PID, POINT, ROOT, START_LINE, UPSTREAM};
+use crate::mac::model::{
+    CONFIG, FRONT, IDS, MOUNTED_FROM, Model, PID, POINT, ROOT, START_LINE, UPSTREAM,
+};
 use crate::mac::{FARM, Reads};
 
 /// The check on `mac`: whether it passed, and its lines.
@@ -77,8 +79,12 @@ pub(super) fn digest(budget: &str) -> String {
     tierstore::TreeDigest::of(text.as_bytes()).to_string()
 }
 
-fn image_line() -> String {
-    format!("/dev/disk4s1 on {POINT} (hfs, local, nodev, nosuid, mounted by mac-check)")
+/// The command line of the check's mount of its other file system, the node's NFS server on the
+/// model's port 49153.
+fn cover_command() -> String {
+    format!(
+        "/sbin/mount_nfs -o vers=3,tcp,ro,soft,intr,locallocks,port=49153,mountport=49153 127.0.0.1:/trees {POINT}"
+    )
 }
 
 /// Asserts that a release that keeps its mount passes every step, in order, each with its exact
@@ -128,7 +134,7 @@ fn a_release_that_keeps_its_mount_passes_every_step() {
             format!("PASS serves after the mount came back: {}", read(25)),
             format!(
                 "PASS another file system at the mount point: /readyz 503 not tierstore's mount: {POINT} has {}; then {POINT} mounted and /readyz 200 after 5s",
-                image_line()
+                Model::cover_line()
             ),
             format!("PASS serves after the other file system left: {}", read(26)),
             format!(
@@ -174,10 +180,11 @@ fn a_release_that_keeps_its_mount_passes_every_step() {
         mac.signals,
         [Signal::Usr2, Signal::Usr2, Signal::Term, Signal::Term]
     );
-    // The mount taken away, and taken away with the descriptors held.
+    // The mount taken away, tierstore's mount and then the other file system at the other file
+    // system's step, and the mount taken away with the descriptors held.
     assert_eq!(
         mac.ran_of("/sbin/umount"),
-        vec![format!("/sbin/umount -f {POINT}"); 3]
+        vec![format!("/sbin/umount -f {POINT}"); 4]
     );
     let away = format!("{POINT}.away");
     assert_eq!(
@@ -189,15 +196,11 @@ fn a_release_that_keeps_its_mount_passes_every_step() {
     );
     assert_eq!(mac.ran_of("/bin/rm"), [format!("/bin/rm {POINT}")]);
     assert!(!mac.files.contains_key(Path::new(POINT)));
-    let image = format!("{ROOT}/n/other.dmg");
-    assert_eq!(
-        mac.ran_of("/usr/bin/hdiutil"),
-        [
-            format!("/usr/bin/hdiutil create -size 8m -fs HFS+ -volname mac-check -ov {image}"),
-            format!("/usr/bin/hdiutil attach -nobrowse -noverify -mountpoint {POINT} {image}"),
-            format!("/usr/bin/hdiutil detach -force {POINT}"),
-        ]
-    );
+    // The other file system is the node's own export of `trees`, on the port the node recorded:
+    // no disk image, which a farm Mac job may not make.
+    assert_eq!(mac.ran_of("/bin/cat"), [format!("/bin/cat {MOUNTED_FROM}")]);
+    assert_eq!(mac.ran_of("/sbin/mount_nfs"), [cover_command()]);
+    assert_eq!(mac.ran_of("/usr/bin/hdiutil"), Vec::<String>::new());
 }
 
 /// Asserts that the check writes the farm's file moved below the root, as `node::derive` makes
@@ -324,7 +327,7 @@ fn release_0_3_215_fails_when_its_mount_is_taken_away() {
 }
 
 /// Asserts that a release that answers `/readyz` 200 with another file system at its mount point
-/// fails, naming it, and that the image is detached and the node stopped.
+/// fails, naming it, and that the other file system is unmounted and the node stopped.
 #[test]
 fn a_release_that_answers_200_over_another_file_system_fails() {
     let mut mac = Model::healthy();
@@ -333,22 +336,24 @@ fn a_release_that_answers_200_over_another_file_system_fails() {
         failed(&mut mac),
         format!(
             "FAIL another file system at the mount point: /readyz answered 200 ready read-only for 60s while {POINT} held another file system ({})",
-            image_line()
+            Model::cover_line()
         )
     );
+    // Step 6's, tierstore's mount at step 7, and the other file system after the failure.
     assert_eq!(
-        mac.ran_of("/usr/bin/hdiutil detach"),
-        [format!("/usr/bin/hdiutil detach -force {POINT}")]
+        mac.ran_of("/sbin/umount"),
+        vec![format!("/sbin/umount -f {POINT}"); 3]
     );
+    assert!(!mac.covered());
     assert_eq!(mac.signals, [Signal::Usr2, Signal::Usr2, Signal::Term]);
 }
 
-/// Asserts that when tierstore's watch mounts again before the image is attached, the image is
-/// detached and attached again; that after three tries the check gives up naming both file
-/// systems, the image detached; and that a try that finds nothing mounted attaches without an
-/// unmount.
+/// Asserts that when tierstore's watch mounts again before the other file system is mounted, the
+/// other is unmounted and mounted again; that after three tries the check gives up naming both
+/// file systems, the other unmounted; and that a try that finds nothing mounted mounts the other
+/// without an unmount of tierstore's.
 #[test]
-fn an_image_over_tierstores_mount_is_tried_again() {
+fn another_file_system_over_tierstores_mount_is_tried_again() {
     let mut mac = Model::healthy();
     // The umount of the mount taken away is a plain one; the first try's is followed by a mount
     // again.
@@ -356,8 +361,9 @@ fn an_image_over_tierstores_mount_is_tried_again() {
     mac.eager_remounts = 1;
     let (passed, lines) = checked(&mut mac);
     assert!(passed, "{lines:#?}");
-    assert_eq!(mac.ran_of("/usr/bin/hdiutil attach").len(), 2);
-    assert_eq!(mac.ran_of("/usr/bin/hdiutil detach").len(), 2);
+    assert_eq!(mac.ran_of("/sbin/mount_nfs"), vec![cover_command(); 2]);
+    // Step 6's; at each of the two tries tierstore's mount, then the other file system; step 8's.
+    assert_eq!(mac.ran_of("/sbin/umount").len(), 6);
 
     let mut mac = Model::healthy();
     mac.plain_umounts = 1;
@@ -367,22 +373,71 @@ fn an_image_over_tierstores_mount_is_tried_again() {
     assert_eq!(
         failed(&mut mac),
         format!(
-            "FAIL another file system at the mount point: the image never covered {POINT} alone in 3 tries: 2 file systems: {nfs}; {}",
-            image_line()
+            "FAIL another file system at the mount point: 127.0.0.1:/trees never covered {POINT} alone in 3 tries: 2 file systems: {nfs}; {}",
+            Model::cover_line()
         )
     );
-    assert_eq!(mac.ran_of("/usr/bin/hdiutil attach").len(), 3);
-    assert_eq!(mac.ran_of("/usr/bin/hdiutil detach").len(), 3);
+    assert_eq!(mac.ran_of("/sbin/mount_nfs").len(), 3);
+    // Step 6's; tierstore's mount at each of the three tries and the other file system after
+    // each, the third's after the failure.
+    assert_eq!(mac.ran_of("/sbin/umount").len(), 7);
+    assert!(!mac.covered());
 
     let mut mac = Model::healthy();
     mac.plain_umounts = 1;
     mac.eager_remounts = 1;
-    mac.detach_takes_all = true;
+    mac.uncover_takes_all = true;
     let (passed, lines) = checked(&mut mac);
     assert!(passed, "{lines:#?}");
-    // The one of the mount taken away and the first try's (the second try found nothing), and
-    // the one of the mount taken away with the descriptors held.
-    assert_eq!(mac.ran_of("/sbin/umount").len(), 3);
+    assert_eq!(mac.ran_of("/sbin/mount_nfs").len(), 2);
+    // Step 6's; the first try's of tierstore's mount (the second try found nothing); the other
+    // file system after each try; step 8's.
+    assert_eq!(mac.ran_of("/sbin/umount").len(), 5);
+}
+
+/// Asserts that the port of the node's NFS server is read from the file the node records it in,
+/// and that a file that cannot be read, or that holds no port of the loopback address, fails the
+/// step naming the file and what it holds, before anything is mounted.
+#[test]
+fn the_port_of_the_nfs_server_comes_from_the_nodes_record() {
+    let mut mac = Model::healthy();
+    mac.mounted_from = None;
+    assert_eq!(
+        failed(&mut mac),
+        format!(
+            "FAIL another file system at the mount point: /bin/cat {MOUNTED_FROM} exited Some(1): cat: {MOUNTED_FROM}: No such file or directory"
+        )
+    );
+    assert_eq!(mac.ran_of("/sbin/mount_nfs"), Vec::<String>::new());
+    for (held, said) in [
+        ("", "\"\""),
+        ("127.0.0.1", "\"127.0.0.1\""),
+        ("127.0.0.1:", "\"127.0.0.1:\""),
+        ("127.0.0.1:nfs", "\"127.0.0.1:nfs\""),
+        ("127.0.0.1:65536", "\"127.0.0.1:65536\""),
+        ("192.0.2.7:2049", "\"192.0.2.7:2049\""),
+        ("127.0.0.10:2049", "\"127.0.0.10:2049\""),
+    ] {
+        let mut mac = Model::healthy();
+        mac.mounted_from = Some(format!("{held}\n"));
+        assert_eq!(
+            failed(&mut mac),
+            format!(
+                "FAIL another file system at the mount point: {MOUNTED_FROM} holds {said}, not 127.0.0.1:<port> of the node's NFS server"
+            )
+        );
+        assert_eq!(mac.ran_of("/sbin/mount_nfs"), Vec::<String>::new());
+    }
+    let mut mac = Model::healthy();
+    mac.mounted_from = Some("127.0.0.1:2049\n".to_owned());
+    let (passed, lines) = checked(&mut mac);
+    assert!(passed, "{lines:#?}");
+    assert_eq!(
+        mac.ran_of("/sbin/mount_nfs"),
+        [format!(
+            "/sbin/mount_nfs -o vers=3,tcp,ro,soft,intr,locallocks,port=2049,mountport=2049 127.0.0.1:/trees {POINT}"
+        )]
+    );
 }
 
 /// Asserts that a mount that is back at the first look is taken at once: the wait ends with no
@@ -553,6 +608,19 @@ fn a_provider_that_answers_not_now_is_asked_again_within_the_bound() {
     );
 }
 
+/// Asserts that a Release answered "not now" is asked again a second later, and that one never
+/// answered fails the step only once the agent's 120 s are spent, naming the last answer.
+#[test]
+fn a_release_answered_not_now_is_asked_again_within_the_bound() {
+    let mut mac = Model::healthy();
+    mac.release_fails = true;
+    assert_eq!(
+        failed(&mut mac),
+        "FAIL serves after the start: the Release of js.tierstore-mac-check-1: not now (no answer within 5s)"
+    );
+    assert!(mac.now() >= TREE_WITHIN, "{:?}", mac.now());
+}
+
 /// Asserts that a start that cannot be done fails it, naming what, each with its exact line: a
 /// farm file that cannot be used (and then nothing is started and no log printed), the upstream
 /// refusing the tree, a directory or a file that cannot be made, and a node that ends before its
@@ -657,8 +725,9 @@ fn the_stop_fails_when_the_node_does_not_end_as_asked() {
             Signal::Kill
         ]
     );
-    // The killed node's mount is taken away.
-    assert_eq!(mac.ran_of("/sbin/umount").len(), 4);
+    // The killed node's mount is taken away (after step 6's, and tierstore's and the other file
+    // system's at step 7, and step 8's).
+    assert_eq!(mac.ran_of("/sbin/umount").len(), 5);
     assert!(!mac.mounted());
     let mut mac = Model::healthy();
     mac.term_ends = Some(Exit::Code(1));
@@ -672,11 +741,11 @@ fn the_stop_fails_when_the_node_does_not_end_as_asked() {
         failed(&mut mac),
         format!("FAIL stop: the node exited 0 and left {POINT} with tierstore's mount")
     );
-    // The mount left behind is taken away after the failure: the three of the steps, then this
-    // one.
+    // The mount left behind is taken away after the failure: the four of the steps (step 7's
+    // two), then this one.
     assert_eq!(
         mac.ran_of("/sbin/umount"),
-        vec![format!("/sbin/umount -f {POINT}"); 4]
+        vec![format!("/sbin/umount -f {POINT}"); 5]
     );
     assert!(!mac.mounted());
     // The node that ends at the last look before the stop: the first count of looks at its
@@ -700,8 +769,8 @@ fn the_stop_fails_when_the_node_does_not_end_as_asked() {
 }
 
 /// Asserts that a command of the steps that fails is named with its line, status and standard
-/// error: the listing of the mounts, `umount`, and `hdiutil` `create`, `attach` and `detach`
-/// (the plain detach, and the retry's).
+/// error: the listing of the mounts, `umount`, the mount of the other file system, and the
+/// unmount of it (the plain one, and the retry's).
 #[test]
 fn a_command_of_the_steps_that_fails_is_named() {
     let mut mac = Model::healthy();
@@ -722,35 +791,31 @@ fn a_command_of_the_steps_that_fails_is_named() {
         failed(&mut mac),
         format!("FAIL mount taken away: /sbin/umount -f {POINT} exited Some(1): umount: busy")
     );
-    let image = format!("{ROOT}/n/other.dmg");
     let mut mac = Model::healthy();
-    mac.fail("/usr/bin/hdiutil create", "hdiutil: create failed");
+    mac.fail(
+        "/sbin/mount_nfs",
+        "mount_nfs: can't mount /trees from 127.0.0.1",
+    );
     assert_eq!(
         failed(&mut mac),
         format!(
-            "FAIL another file system at the mount point: /usr/bin/hdiutil create -size 8m -fs HFS+ -volname mac-check -ov {image} exited Some(1): hdiutil: create failed"
+            "FAIL another file system at the mount point: {} exited Some(1): mount_nfs: can't mount /trees from 127.0.0.1",
+            cover_command()
         )
     );
-    let mut mac = Model::healthy();
-    mac.fail("/usr/bin/hdiutil attach", "hdiutil: attach failed");
-    assert_eq!(
-        failed(&mut mac),
-        format!(
-            "FAIL another file system at the mount point: /usr/bin/hdiutil attach -nobrowse -noverify -mountpoint {POINT} {image} exited Some(1): hdiutil: attach failed"
-        )
-    );
-    let detach = format!(
-        "FAIL another file system at the mount point: /usr/bin/hdiutil detach -force {POINT} exited Some(1): hdiutil: busy"
+    assert!(!mac.covered());
+    let uncover = format!(
+        "FAIL another file system at the mount point: /sbin/umount -f {POINT} exited Some(1): umount: busy"
     );
     let mut mac = Model::healthy();
-    mac.fail("/usr/bin/hdiutil detach", "hdiutil: busy");
-    assert_eq!(failed(&mut mac), detach);
+    mac.uncover_fails = Some("umount: busy".to_owned());
+    assert_eq!(failed(&mut mac), uncover);
     let mut mac = Model::healthy();
     mac.plain_umounts = 1;
     mac.eager_remounts = 1;
-    mac.fail("/usr/bin/hdiutil detach", "hdiutil: busy");
-    assert_eq!(failed(&mut mac), detach);
-    assert_eq!(mac.ran_of("/usr/bin/hdiutil attach").len(), 1);
+    mac.uncover_fails = Some("umount: busy".to_owned());
+    assert_eq!(failed(&mut mac), uncover);
+    assert_eq!(mac.ran_of("/sbin/mount_nfs").len(), 1);
 }
 
 /// Asserts that each step called without what an earlier step makes says what is missing.
@@ -766,7 +831,7 @@ fn a_step_without_what_an_earlier_one_makes_says_so() {
         tree: None,
         layout: None,
         front: None,
-        image: None,
+        cover: None,
         held: None,
         asked: 0,
     };

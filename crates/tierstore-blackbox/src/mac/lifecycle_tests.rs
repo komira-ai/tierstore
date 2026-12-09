@@ -122,6 +122,20 @@ fn the_config_update_under_load_fails_a_node_that_is_not_ready_after_it() {
     );
 }
 
+/// Asserts that a node whose hand-over closes the connection the check keeps to its provider, as
+/// the exec of the next image does on a Mac, passes every step: the Prepare after the config
+/// update and the Release after the config update under load are each the first call after a
+/// hand-over, get no answer, and are asked again on a new connection. Catches a Release that is
+/// not asked again, which failed the config update under load on a farm Mac.
+#[test]
+fn a_hand_over_that_closes_the_providers_connection_passes_every_step() {
+    let mut mac = Model::healthy();
+    mac.handover_closes_connection = true;
+    let (passed, lines) = checked(&mut mac);
+    assert!(passed, "{lines:#?}");
+    assert_eq!(mac.closed_calls, 2);
+}
+
 /// Asserts that the mount taken away is taken away again when tierstore mounted again before
 /// its directory was set aside, and that after three tries the check gives up, naming `mv`'s
 /// refusal, with nothing to put back.
@@ -131,9 +145,9 @@ fn a_mount_point_that_tierstore_mounts_again_is_tried_again() {
     mac.eager_remounts = 2;
     let (passed, lines) = checked(&mut mac);
     assert!(passed, "{lines:#?}");
-    // Three of the mount taken away, one of the other file system, one of the mount taken away
-    // with the descriptors held.
-    assert_eq!(mac.ran_of("/sbin/umount").len(), 5);
+    // Three of the mount taken away; at the other file system's step, tierstore's mount and then
+    // the other; one of the mount taken away with the descriptors held.
+    assert_eq!(mac.ran_of("/sbin/umount").len(), 6);
     assert_eq!(mac.ran_of("/bin/mv").len(), 4);
 
     let mut mac = Model::healthy();

@@ -1,3 +1,7 @@
 load("//:buildrules.bzl", "cargo_package")
 
-cargo_package(path = ".")
+# What this package reads beyond src/: the examples of examples/, which src/bundled.rs compiles in.
+cargo_package(
+    path = ".",
+    extra_srcs = ["//:examples"],
+)

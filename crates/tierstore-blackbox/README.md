@@ -6,7 +6,7 @@ provider. None of the node's runtime is linked in (the driver links the tree-lis
 trees, and the provider's messages): it sees the node's provider socket, its mount, the `/metricz`
 of its S3 front, its process (`/proc/<pid>/status`, signals) and the files of its cache directory.
 
-Four programs:
+Five programs:
 
 - `tierstore-blackbox`, the driver. It runs the cases below, each against a node of its own in
   `<scratch>/<case>`, prints `PASS <case>: ...` or `FAIL <case>: ...` for each, and exits 0 when
@@ -16,6 +16,9 @@ Four programs:
   (`src/fake.rs` has its commands; `stats` also counts the requests it has handled by method). It serves on `--listen <address>`, or a free loopback port, and holds every answer `--answer-delay-ms <n>` milliseconds when asked (0 otherwise). The node is pointed at it by its file (`[cold_store] endpoint`).
 - `tierstore-mac-check`, the driver of the black-box test of the release's macOS build on a farm
   Mac ([The Mac check](#the-mac-check)).
+- `tierstore-examples-check`, the driver of the examples on a clean install of the release, on
+  Linux and on a farm Mac ([The examples on a clean install](#the-examples-on-a-clean-install));
+  its code is `tierstore_examples::installed`.
 - `tierstore-bench`, the passthrough bench: one client through a node and the same client straight
   to its upstream ([The passthrough bench](#the-passthrough-bench)); with `--pass heap`, the heap
   bench ([The heap bench](#the-heap-bench)).
@@ -389,7 +392,8 @@ runner puts two packages onto a fresh root there, `<job directory>/blackbox-root
 
 - the release's `tierstore-<commit>-macos-arm64.tar.gz`: `tierstore` and its licence notice;
 - the release's `tierstore-mac-check-<commit>-macos-arm64.tar.gz`: this program and its licence
-  notice, in `tierstore-mac-check/`, built by the release's macOS build beside `tierstore`;
+  notice, in `tierstore-mac-check/`, built by the release's macOS build beside `tierstore` (with
+  `tierstore-examples-check`, which this test does not run);
 
 and runs `<root>/tierstore-mac-check/tierstore-mac-check <root>`. The test is its status. The check
 starts the node with an empty PATH: a job's PATH, unlike launchd's, may lack `/usr/sbin`, so a node
@@ -442,14 +446,14 @@ the node is stopped:
 |---|---|---|
 | `upstream` | a loopback S3 service of its own (`objstore_s3::s3::fake`) and a tree of 16 files to put in it | - |
 | `start` | the tree put into the upstream; the node file, its key files (mode 0600) and its directories written below `<root>/n`; `<root>/tierstore --config <root>/n/etc/tierstore.toml` started, its output in `<root>/n/log/` | the file names a path the check does not move, or a socket too long; a file or directory cannot be made; the node prints no start line within 60 s, or ends first; its mount is not listed with `/readyz` 200 within 180 s; the node ends |
-| `serves after the start` | the mount listing at the mount point, `<mount point>/trees`, `/readyz`, and a tree prepared and mounted on the provider's socket, listed and read through the mount, then released | the mount is not listed, is not tierstore's (`127.0.0.1:/ on <point> (nfs`) or is not alone; `trees` is not a directory; `/readyz` is not 200; the provider refuses, answers "not now" for 120 s, or answers a directory outside the mount; the listing or a file is not the tree's |
+| `serves after the start` | the mount listing at the mount point, `<mount point>/trees`, `/readyz`, and a tree prepared and mounted on the provider's socket, listed and read through the mount, then released | the mount is not listed, is not tierstore's (`127.0.0.1:/ on <point> (nfs`) or is not alone; `trees` is not a directory; `/readyz` is not 200; the provider refuses, answers "not now" to a Prepare, a Mount or a Release for 120 s, or answers a directory outside the mount; the listing or a file is not the tree's |
 | `config update` | the file with another cache budget written at the node's `--config`, then `SIGUSR2` | the node ends; `/metricz` does not name the digest of the new file within 180 s |
 | `serves after the config update` | as after the start | as after the start: a hand-over that lost the mount |
 | `config update under load` | 20 trees of 32 files (more than the 16 a start makes again at once) put into the upstream, which then holds each answer 250 ms, so every first read waits for a slow fill; each prepared and mounted under a source of its own; 8 readers reading them all, again and again; then the file with another budget and `SIGUSR2`; the upstream set back once each reader read every tree again; the 20 sources released | at any look from `SIGUSR2` until every reader read every tree again, tierstore's mount is not listed at the mount point (the line names `/readyz`'s answer) or a read through the mount failed; `/metricz` does not name the new file within 180 s; a reader does not read every tree again within 300 s; `/readyz` is not 200 after it |
 | `serves after the config update under load` | as after the start | as after the start |
 | `mount taken away` | 2 readers reading a tree through the mount; `umount -f`, the mount point's directory set aside (`mv` to `<point>.away`; tried again, at most 3 times, when tierstore's watch mounted first) and an empty file put in its place, so no mount can be made there; once `/readyz` says so and has stayed not 200 for 12 looks more (two looks of tierstore's watch), the file removed and the directory put back | `/readyz` is not non-200 `not mounted: <point>...` within 60 s, or answers 200 at one of the 12 looks; the mount is not back with `/readyz` 200 within 180 s of the directory's return; a reader does not read the tree whole again within 120 s of it |
 | `serves after the mount came back` | as after the start | as after the start |
-| `another file system at the mount point` | a disk image attached at the mount point (tried again when tierstore's watch mounted first) | `/readyz` is not 503 `not tierstore's mount: ...` within 60 s; the mount is not back with 200 within 180 s of the image's detach |
+| `another file system at the mount point` | the `trees` directory of the node's own NFS export mounted at the mount point (`mount_nfs ... 127.0.0.1:/trees <point>`, read-only and soft, on the port of the address the node records in `<root>/n/f/nfs-mounted`; tried again when tierstore's watch mounted first): tierstore takes only `127.0.0.1:/` for its own mount. A farm Mac job may mount an NFS export of the loopback address below its directory, and may not make a disk image (`hdiutil create` is `Operation not permitted` to it) | the node's record holds no `127.0.0.1:<port>`; the mount fails; `/readyz` is not 503 `not tierstore's mount: ...` within 60 s; the mount is not back with 200 within 180 s of the other's unmount |
 | `serves after the other file system left` | as after the start | as after the start |
 | `mount taken away while the node holds more than 10240 descriptors` | 10,400 idle connections to the node's S3 front, each held by the check at a descriptor numbered 10240 or more (so that its own commands start); once `/metricz`'s `process_open_fds` counts more than 10240, `umount -f`; once the mount is back, a tree prepared, mounted, read through it and released; the connections let go | a connection cannot be made (the line names the check's limit); `/metricz` does not count more than 10240 descriptors within 60 s; the mount is not back with `/readyz` 200 within 180 s; the tree is not read as after the start |
 | `stop` | `SIGTERM` | the node does not end within 210 s (launchd's `ExitTimeOut`), ends with another status than 0, or leaves something mounted at its mount point |
@@ -471,6 +475,58 @@ or a read failed. Every wait is a bound on a state the check looks at once a sec
 passes because time went by. The steps are tested against a model of a Mac and a node (`src/mac/model.rs`), which
 is each of those releases by a switch. The real Mac's parts are tested on any system
 (`src/mac/real_tests.rs`).
+
+## The examples on a clean install
+
+`tierstore-examples-check <root>` runs the examples of `examples/` (the runner of
+`crates/tierstore-examples`) against the `tierstore` a release's package put below `<root>`, before
+the release is promoted (docs/ci-and-release.md, "The examples on a clean install"). The examples
+are compiled into the program, so the repository is not needed where it runs; a test of
+`crates/tierstore` holds them equal to `examples/`, each example compiled in or left out by name.
+Left out are `duckdb-dashboards` and `lancedb-vector`, whose clients the clean systems below do not
+carry yet (`tierstore_examples::bundled::LEFT_OUT`, komira-ai/tierstore#805). It is the driver of
+two `blackbox_test`s:
+
+- `//crates/tierstore-blackbox:examples_linux_x86_64`: a container of the farm's bare Ubuntu 24.04
+  image, as an ordinary user, with loopback alone, and unpacked onto its root `/`: the release's
+  `tierstore_<version>_amd64.deb` (`release_file` `tierstore_deb`, given by
+  `-c blackbox.tierstore_deb_url/_sha256/_size`); sccache, the client of the compiler-cache example,
+  as a package of its own (`sccache_linux_x86_64`: the program alone at `usr/bin/sccache`, taken
+  from sccache's release archive, pinned by URL, SHA-256 and size); and the Ubuntu packages `gcc`
+  and `make` and what they depend on (`ubuntu.bzl`, pinned at a snapshot of the archive). The
+  driver, `:examples_driver`, is built for the farm's Linux.
+- `//crates/tierstore-blackbox:examples_macos_arm64`: a fresh account on a farm Mac
+  (`platform = "macos-arm64"`, `access = ["loopback"]`: sccache binds a Unix socket below the
+  job's directory), with the release's tarball of `tierstore`, the tarball of the Mac check
+  (which holds this program, run from it as `driver_in_package`) and sccache
+  (`sccache_macos_arm64`) unpacked below `<job directory>/blackbox-root`; `cc` and `make` are the
+  Mac's own, its Command Line Tools' in `/usr/bin` (the job gives the program no `PATH`, so it
+  searches `/usr/bin:/bin`).
+
+What it takes from the root (`src/installed.rs` of `crates/tierstore-examples`):
+
+- `tierstore` where the system's release package puts it: `usr/libexec/tierstore/tierstore` on
+  Linux (the Debian package), `tierstore` on a Mac (the top of the release's tarball);
+- the client and its tools from `<root>/usr/bin`, searched before the program's own `PATH`, or
+  before the system's `/usr/bin:/bin` when the program has no `PATH` (or an empty one);
+- on Linux, `cc`: Debian's `gcc` makes `/usr/bin/cc` in its maintainer script, which the runner
+  does not run, so when `<root>/usr/bin` has `gcc` and no `cc` the program makes the link the script
+  makes, `<root>/e/alternatives/cc`, and searches it first.
+
+It writes below `<root>/e` alone, which must not exist: each example's files, its work directory,
+and `e/t`, the commands' `TMPDIR`, short enough for a Unix socket on macOS. It prints `PASS <name>`
+and the report of each example that passed on standard output, `FAIL <name>` and what differs (or
+why the run ended) on standard error, and runs the next. It exits 0 when every example passed, 1
+when one did not or the root cannot be used (no `tierstore` there, `e` there already), and 2 when
+its arguments are not one absolute path or the system is one no release is packaged for.
+
+```sh
+buck2 test //crates/tierstore-blackbox:examples_linux_x86_64 \
+    -c blackbox.tierstore_deb_url=<url> -c blackbox.tierstore_deb_sha256=<sha256> -c blackbox.tierstore_deb_size=<bytes>
+```
+
+`release.yml`'s `check-examples` runs both with the release's files (`mac-check.yml` with
+`check: examples`), and `promote-check` waits for it.
 
 ## The Mac update check
 

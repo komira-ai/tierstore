@@ -74,6 +74,12 @@ const DEFECTS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "promote-check",
+        "check-brew, check-examples, check-install-sh,",
+        "check-brew, check-install-sh,",
+        "promote-check: needs are not",
+    ),
+    (
+        "promote-check",
         "!cancelled() && !failure() && ",
         "",
         "promote-check: `if` is not",
@@ -330,6 +336,12 @@ const DEFECTS: &[(&str, &str, &str, &str)] = &[
         " --result \"check-apt=$CHECK_APT\"",
         "",
         "promote-check: the decision is not given --result \"check-apt=$CHECK_APT\"",
+    ),
+    (
+        "promote-check",
+        " --result \"check-examples=$CHECK_EXAMPLES\"",
+        "",
+        "promote-check: the decision is not given --result \"check-examples=$CHECK_EXAMPLES\"",
     ),
     (
         "promote-check",

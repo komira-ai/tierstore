@@ -90,6 +90,7 @@ pub fn main(
                 work,
                 tmp,
                 config,
+                path_before: Vec::new(),
             })
             .map(|report| {
                 if report.passed() {

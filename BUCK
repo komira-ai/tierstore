@@ -53,6 +53,7 @@ _READ_BY_CRATES = [
     "docs/design/fetch-cache-serve.md",
     "docs/design/tierstore-handover.md",
     "docs/measurements",
+    "examples",
     "packaging",
 ]
 

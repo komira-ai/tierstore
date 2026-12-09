@@ -8,12 +8,14 @@
 //! process vouches only for what it served itself, and for no file a read of which it could not
 //! answer whole:
 //!
-//! - A file is *vouched for* once this process answered an open of it without `KEEP_CACHE`, which
+//! - A file is *vouched for* once this process answers an open of it without `KEEP_CACHE`, which
 //!   drops its pages (the kernel does so in the opener, before any of its reads), after it had the
 //!   kernel drop the file's attributes, so that a size a short READ left is asked again
 //!   ([`Pages::drop_attrs`], a `FUSE_NOTIFY_INVAL_INODE` of the attributes alone: it waits on no
-//!   page, so it is written inline, on the thread that answers the open). Every later open of it
-//!   keeps the cache. A process starts vouching for none: what the kernel kept from the process
+//!   page, so it is written inline, on the thread that answers the open). It is vouched for before
+//!   the answer is written, since the opener may open the file again as soon as the kernel has it,
+//!   and no longer if the kernel does not take the answer ([`Pages::unvouch`]). Every later open of
+//!   it keeps the cache. A process starts vouching for none: what the kernel kept from the process
 //!   before (a restart, a hand-over, a cache that lost its index) is dropped at the first open of
 //!   each file.
 //! - A file is *doubted* once a read or an open of it is answered `EIO` ([`Pages::doubt`]): it is
@@ -30,9 +32,13 @@
 //! that were right.
 
 use std::collections::HashMap;
+#[cfg(target_os = "linux")]
 use std::io;
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::Mutex;
+#[cfg(target_os = "linux")]
+use std::sync::{Arc, Condvar, mpsc};
 
+#[cfg(target_os = "linux")]
 use tsfuse::ReplyDevice;
 
 use super::locked;
@@ -57,6 +63,7 @@ enum Mark {
 #[derive(Default)]
 pub(super) struct Pages {
     shards: [Mutex<HashMap<u64, Mark>>; SHARDS],
+    #[cfg(target_os = "linux")]
     notifier: Mutex<Option<Notifier>>,
 }
 
@@ -67,6 +74,7 @@ impl std::fmt::Debug for Pages {
 }
 
 /// The notifications not written yet, which [`Pages::settled`] waits for.
+#[cfg(target_os = "linux")]
 #[derive(Default)]
 struct Pending {
     count: Mutex<u64>,
@@ -75,6 +83,7 @@ struct Pending {
 
 /// Writes `FUSE_NOTIFY_INVAL_INODE` to the connection: of the attributes alone inline, and of the
 /// pages and attributes from a thread of its own, which ends when the notifier is dropped.
+#[cfg(target_os = "linux")]
 struct Notifier {
     device: Arc<dyn ReplyDevice>,
     queue: mpsc::Sender<u64>,
@@ -84,10 +93,12 @@ struct Notifier {
 /// Has the kernel drop what `device`'s connection keeps of the inode `ino` from `off` (a negative
 /// `off`: its attributes alone). A connection that holds no such inode answers `ENOENT`, and one
 /// that is gone fails: there is nothing to drop either way.
+#[cfg(target_os = "linux")]
 fn inval(device: &dyn ReplyDevice, ino: u64, off: i64) {
     let _ = device.send(&[&tsfuse::abi::inval_inode(ino, off, 0)]);
 }
 
+#[cfg(target_os = "linux")]
 impl Notifier {
     /// A notifier writing to `device`, whose thread is started.
     fn start(device: Arc<dyn ReplyDevice>) -> io::Result<Self> {
@@ -125,6 +136,7 @@ impl Pages {
     ///
     /// # Errors
     /// What the system said when the thread could not be started.
+    #[cfg(target_os = "linux")]
     pub(super) fn notify_through(&self, device: Arc<dyn ReplyDevice>) -> io::Result<()> {
         let notifier = Notifier::start(device)?;
         *locked(&self.notifier) = Some(notifier);
@@ -154,6 +166,7 @@ impl Pages {
 
     /// Has the kernel drop the attributes of `ino`, now, on this thread: before the answer to an
     /// open of it that does not keep its pages. It waits on no page.
+    #[cfg(target_os = "linux")]
     pub(super) fn drop_attrs(&self, ino: u64) {
         let device = locked(&self.notifier)
             .as_ref()
@@ -163,11 +176,23 @@ impl Pages {
         }
     }
 
-    /// The kernel took the answer to an open of `ino` that did not keep its pages, after
-    /// [`Pages::drop_attrs`]: it has dropped them, and every page of it from now on is one this
-    /// process served.
+    /// An answer to an open of `ino` that does not keep its pages is about to be written, after
+    /// [`Pages::drop_attrs`]: once the kernel takes it, it drops them, and every page of it from
+    /// then on is one this process served. Another open of it answered from now on keeps its
+    /// pages, even one whose answer the kernel takes before this one's: what it reads before the
+    /// opener of this one has the pages dropped may be what the kernel kept, as when the other
+    /// open is answered after this one is taken and before that opener drops them.
     pub(super) fn vouch(&self, ino: u64) {
         self.mark(ino, Mark::Vouched);
+    }
+
+    /// The kernel did not take the answer to the open of `ino` [`Pages::vouch`] was for: it dropped
+    /// nothing, and this process vouches for its pages no longer. A doubt since is kept.
+    pub(super) fn unvouch(&self, ino: u64) {
+        let mut shard = locked(self.shard(ino));
+        if shard.get(&ino) == Some(&Mark::Vouched) {
+            let _ = shard.remove(&ino);
+        }
     }
 
     /// A read or an open of `ino` was answered `EIO`: this process vouches for its pages no
@@ -190,14 +215,20 @@ impl Pages {
     }
 
     /// Has the thread drop the pages and the attributes of `ino`, if there is one.
+    #[cfg(target_os = "linux")]
     fn queue(&self, ino: u64) {
         if let Some(notifier) = locked(&self.notifier).as_ref() {
             notifier.queue(ino);
         }
     }
 
+    /// Off Linux there is no FUSE connection to tell: macOS serves NFS, and only the marks are
+    /// kept.
+    #[cfg(not(target_os = "linux"))]
+    fn queue(&self, _ino: u64) {}
+
     /// Returns once every notification asked for has been written.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn settled(&self) {
         let Some(pending) = locked(&self.notifier)
             .as_ref()
@@ -213,6 +244,9 @@ impl Pages {
     }
 }
 
+// The tests tell through a `tsfuse` descriptor, which is Linux's alone. `cfg(test)` stands alone,
+// as in `treefs/mod.rs`, so that clippy takes the module for tests.
 #[cfg(test)]
+#[cfg(target_os = "linux")]
 #[path = "pages_tests.rs"]
 mod tests;

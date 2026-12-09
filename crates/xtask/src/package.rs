@@ -1,5 +1,5 @@
-//! `package --binary <path> [--sbom <path>] [--licenses <path>] [--dir <prefix>] --platform
-//! <platform> --commit <sha> --out <dir>`: one binary as a release asset.
+//! `package --binary <path> [--also <path>]... [--sbom <path>] [--licenses <path>] [--dir
+//! <prefix>] --platform <platform> --commit <sha> --out <dir>`: one binary as a release asset.
 //!
 //! It writes, in `<out>`:
 //!
@@ -14,6 +14,11 @@
 //! and appends the lines of the files it wrote to `<out>/SHA256SUMS.<platform>` ([`crate::sums`]).
 //! Neither asset may exist already, and the sums file may not list either yet.
 //!
+//! Each `--also` is one more program in the tarball, after the binary and before the notice, named
+//! by its file name, with the binary's mode: a tarball of the programs of a test that runs them
+//! from one archive (the Mac check's, whose archive also holds the check of the examples). The
+//! asset is named after `--binary` alone. A name that two entries would have is refused.
+//!
 //! With `--dir <prefix>` the entries of the tarball are `<prefix>/<name>` and
 //! `<prefix>/THIRD-PARTY-LICENSES.txt`, so a tarball that is unpacked beside another one (the
 //! black-box runner refuses two packages that ship the same path) does not collide with it.
@@ -26,7 +31,7 @@
 //! it holds exactly those entries ([`check_tarball`], [`check_entries`]).
 
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use flate2::Compression;
 
@@ -306,11 +311,45 @@ fn check_prefix(dir: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// The `package` verb: the lines to print. `sbom` is the SBOM to copy beside the tarball, when
-/// given. `licenses` is the notice file to put in the tarball beside the binary, when given.
-/// `dir` is the directory the entries of the tarball are below, when given.
+/// The programs of a tarball: `binary`, which names the asset, then each of `also`.
+#[derive(Clone, Copy, Debug)]
+pub struct Programs<'a> {
+    /// The binary the asset is named after.
+    pub binary: &'a Path,
+    /// The programs beside it (`--also`).
+    pub also: &'a [PathBuf],
+}
+
+/// The file name of `program`, which is its name in the tarball.
+fn name_of(program: &Path) -> Result<&str, Error> {
+    program.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        Error::Failed(format!(
+            "{} has no file name to package it as",
+            program.display()
+        ))
+    })
+}
+
+/// The `package` verb with one binary: the lines to print. `sbom` is the SBOM to copy beside the
+/// tarball, when given. `licenses` is the notice file to put in the tarball beside the binary,
+/// when given. `dir` is the directory the entries of the tarball are below, when given.
 pub fn package_with(
     binary: &Path,
+    sbom: Option<&Path>,
+    licenses: Option<&Path>,
+    dir: Option<&str>,
+    platform: Platform,
+    commit: &str,
+    out: &Path,
+) -> Result<Vec<String>, Error> {
+    let programs = Programs { binary, also: &[] };
+    package_programs(programs, sbom, licenses, dir, platform, commit, out)
+}
+
+/// The `package` verb: the lines to print. [`package_with`], with `programs.also` in the tarball
+/// after the binary.
+pub fn package_programs(
+    programs: Programs<'_>,
     sbom: Option<&Path>,
     licenses: Option<&Path>,
     dir: Option<&str>,
@@ -321,12 +360,21 @@ pub fn package_with(
     if !build_commit::is_commit(commit) {
         return Err(Error::NotACommit(commit.to_owned()));
     }
-    let Some(name) = binary.file_name().and_then(|n| n.to_str()) else {
-        return Err(Error::Failed(format!(
-            "{} has no file name to package it as",
-            binary.display()
-        )));
-    };
+    let binary = programs.binary;
+    let name = name_of(binary)?;
+    let mut also: Vec<(&str, Vec<u8>)> = Vec::new();
+    for program in programs.also {
+        let named = name_of(program)?;
+        let taken =
+            named == name || named == LICENSES_NAME || also.iter().any(|(n, _)| *n == named);
+        if taken {
+            return Err(Error::Failed(format!(
+                "--also {}: the tarball has an entry named {named} already",
+                program.display()
+            )));
+        }
+        also.push((named, read(program)?));
+    }
     if let Some(dir) = dir {
         check_prefix(dir)?;
     }
@@ -367,7 +415,11 @@ pub fn package_with(
     let entry_name = |file: &str| dir.map_or_else(|| file.to_owned(), |d| format!("{d}/{file}"));
     let binary_entry = entry_name(name);
     let licenses_entry = entry_name(LICENSES_NAME);
+    let also_entries: Vec<String> = also.iter().map(|(n, _)| entry_name(n)).collect();
     let mut expected = vec![(binary_entry.as_str(), MODE, &bytes[..])];
+    for (entry, (_, held)) in also_entries.iter().zip(&also) {
+        expected.push((entry.as_str(), MODE, &held[..]));
+    }
     if let Some(notice) = &notice {
         expected.push((licenses_entry.as_str(), LICENSES_MODE, &notice[..]));
     }

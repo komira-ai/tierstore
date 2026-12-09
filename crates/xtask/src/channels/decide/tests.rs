@@ -119,7 +119,8 @@ fn a_failed_or_cancelled_stage_is_refused_and_every_such_stage_is_named() {
 
 #[test]
 fn only_the_stages_that_may_be_skipped_may_be_skipped() {
-    // Catches: a testing publish or the lab's gate skipped and read as nothing to do.
+    // Catches: a testing publish, the lab's gate or the examples on a clean install skipped and
+    // read as nothing to do.
     for stage in MAY_SKIP {
         assert!(
             decide(&results(&[(stage, "skipped")]), "true", None).is_ok(),
@@ -127,10 +128,11 @@ fn only_the_stages_that_may_be_skipped_may_be_skipped() {
         );
     }
     for stage in [
-        "testing-upload",
+        "check-examples",
+        "farm-check",
         "testing-apt-write",
         "testing-rpm-write",
-        "farm-check",
+        "testing-upload",
     ] {
         let problems = refusal(&results(&[(stage, "skipped")]), "true");
         assert_eq!(

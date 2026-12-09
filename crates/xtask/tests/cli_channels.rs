@@ -719,6 +719,7 @@ fn decide_latest_and_the_install_checks_are_dispatched_and_report_what_fails() {
             "testing-rpm-write-3=skipped",
             "check-rpm=success",
             "check-brew=success",
+            "check-examples=success",
             "check-install-sh=success",
             "farm-check=success",
             "farm=success",
