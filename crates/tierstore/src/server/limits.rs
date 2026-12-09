@@ -73,68 +73,74 @@ pub(in crate::server) struct RealOs {
 impl RealOs {
     /// The operating system of this process.
     pub(in crate::server) fn host() -> RealOs {
-        todo!("tests first: limits.rs is the next commit")
+        RealOs::at(PathBuf::from("/"))
     }
 
     /// The operating system with its files under `root`.
     pub(in crate::server) fn at(root: PathBuf) -> RealOs {
-        todo!("tests first: limits.rs is the next commit")
+        RealOs { root }
     }
 
     /// The text of the file at `path` under the root, if it can be read.
     fn read(&self, path: &str) -> Option<String> {
-        todo!("tests first: limits.rs is the next commit")
+        std::fs::read_to_string(self.root.join(path)).ok()
     }
 }
 
 impl Os for RealOs {
     fn nofile_soft(&self) -> io::Result<u64> {
-        todo!("tests first: limits.rs is the next commit")
+        let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+        Ok(limit.current.unwrap_or(u64::MAX))
     }
 
     #[cfg(target_os = "macos")]
     fn max_files_per_proc(&self) -> Option<u64> {
-        todo!("tests first: limits.rs is the next commit")
+        kernel_number("kern.maxfilesperproc").ok()
     }
 
     #[cfg(not(target_os = "macos"))]
     fn max_files_per_proc(&self) -> Option<u64> {
-        todo!("tests first: limits.rs is the next commit")
+        None
     }
 
     fn system_file_cap(&self) -> Option<u64> {
-        todo!("tests first: limits.rs is the next commit")
+        file_cap(&|path| self.read(path))
     }
 
     #[cfg(target_os = "linux")]
     fn ram_bytes(&self) -> io::Result<u64> {
-        todo!("tests first: limits.rs is the next commit")
+        let info = rustix::system::sysinfo();
+        ram_of(info.totalram, info.mem_unit)
     }
 
     #[cfg(target_os = "macos")]
     fn ram_bytes(&self) -> io::Result<u64> {
-        todo!("tests first: limits.rs is the next commit")
+        kernel_number("hw.memsize").map_err(io::Error::other)
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn ram_bytes(&self) -> io::Result<u64> {
-        todo!("tests first: limits.rs is the next commit")
+        Err(io::Error::other("the RAM is read on Linux and macOS alone"))
     }
 
     fn memory_cgroup_limit(&self) -> Option<u64> {
-        todo!("tests first: limits.rs is the next commit")
+        cgroup_limit(&|path| self.read(path))
     }
 }
 
 /// The kernel's number `name`, read in this process.
 #[cfg(target_os = "macos")]
 fn kernel_number(name: &str) -> Result<u64, String> {
-    todo!("tests first: limits.rs is the next commit")
+    use sysctl::Sysctl as _;
+    let text = sysctl::Ctl::new(name)
+        .and_then(|ctl| ctl.value_string())
+        .map_err(|why| format!("sysctl {name}: {why}"))?;
+    number(&text).ok_or_else(|| format!("sysctl {name}: {text:?} is not a number"))
 }
 
 /// The number a file or a value of the kernel holds, spaces and the newline left out.
 pub(in crate::server) fn number(text: &str) -> Option<u64> {
-    todo!("tests first: limits.rs is the next commit")
+    text.trim().parse().ok()
 }
 
 #[cfg_attr(
@@ -146,19 +152,45 @@ pub(in crate::server) fn number(text: &str) -> Option<u64> {
 )]
 /// The RAM `sysinfo(2)` says: `total` units of `unit` bytes, or an error when that overflows.
 pub(in crate::server) fn ram_of(total: u64, unit: u32) -> io::Result<u64> {
-    todo!("tests first: limits.rs is the next commit")
+    total
+        .checked_mul(u64::from(unit.max(1)))
+        .ok_or_else(|| io::Error::other(format!("sysinfo: {total} units of {unit} bytes overflow")))
 }
 
 /// The lower of `fs.file-max` and `fs.nr_open` that `read` can read.
 pub(in crate::server) fn file_cap(read: &dyn Fn(&str) -> Option<String>) -> Option<u64> {
-    todo!("tests first: limits.rs is the next commit")
+    ["proc/sys/fs/file-max", "proc/sys/fs/nr_open"]
+        .into_iter()
+        .filter_map(|path| read(path).as_deref().and_then(number))
+        .min()
 }
 
 /// The memory limit of the process's cgroup that `read` finds: the lowest `memory.max` (v2) or
 /// `memory.limit_in_bytes` (v1) of the process's cgroup and of each cgroup above it, or `None`
 /// when no limit is set (`max`, or a v1 value that stands for none).
 pub(in crate::server) fn cgroup_limit(read: &dyn Fn(&str) -> Option<String>) -> Option<u64> {
-    todo!("tests first: limits.rs is the next commit")
+    let table = read("proc/self/cgroup")?;
+    let (base, path, file) = table.lines().find_map(|line| {
+        let mut fields = line.splitn(3, ':');
+        let (id, controllers, path) = (fields.next()?, fields.next()?, fields.next()?);
+        if id == "0" && controllers.is_empty() {
+            Some(("sys/fs/cgroup", path, "memory.max"))
+        } else if controllers.split(',').any(|c| c == "memory") {
+            Some(("sys/fs/cgroup/memory", path, "memory.limit_in_bytes"))
+        } else {
+            None
+        }
+    })?;
+    let mut dirs = vec![base.to_owned()];
+    let mut dir = base.to_owned();
+    for part in path.split('/').filter(|part| !part.is_empty()) {
+        dir = format!("{dir}/{part}");
+        dirs.push(dir.clone());
+    }
+    dirs.iter()
+        .filter_map(|dir| read(&format!("{dir}/{file}")).as_deref().and_then(number))
+        .filter(|&limit| limit < CGROUP_V1_UNLIMITED)
+        .min()
 }
 
 /// Where a budget was read.
@@ -179,8 +211,15 @@ pub(in crate::server) enum Source {
 }
 
 impl fmt::Display for Source {
-    fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!("tests first: limits.rs is the next commit")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Source::Rlimit => f.write_str("rlimit"),
+            Source::MaxFilesPerProc => f.write_str("maxfilesperproc"),
+            Source::FileMax => f.write_str("file-max"),
+            Source::Cgroup => f.write_str("cgroup"),
+            Source::Ram => f.write_str("ram"),
+            Source::Fallback(why) => write!(f, "fallback (unread: {why})"),
+        }
     }
 }
 
@@ -203,28 +242,78 @@ pub(in crate::server) struct Fixed {
 /// The connection slots of an S3 tier `spec` reached at `endpoint` and `more`, `per_endpoint`
 /// slots each; none for a tier that is not S3.
 fn slots(spec: &str, endpoint: Option<&String>, more: &[String], per_endpoint: usize) -> u64 {
-    todo!("tests first: limits.rs is the next commit")
+    if !spec.starts_with("s3:") {
+        return 0;
+    }
+    let endpoints = (usize::from(endpoint.is_some()) + more.len()).max(1);
+    let slots = endpoints.saturating_mul(per_endpoint.max(1));
+    u64::try_from(slots).unwrap_or(u64::MAX)
 }
 
 /// The OCI front's bound: `most` (64 when the file leaves it out) if the front listens at all.
 fn oci_bound(listen: &[std::net::SocketAddr], most: Option<u32>) -> u64 {
-    todo!("tests first: limits.rs is the next commit")
+    if listen.is_empty() {
+        0
+    } else {
+        u64::from(most.unwrap_or(crate::server::cli_oci::DEFAULT_OCI_CONNECTIONS))
+    }
 }
 
 /// `n` as a count of descriptors.
 fn count(n: usize) -> u64 {
-    todo!("tests first: limits.rs is the next commit")
+    u64::try_from(n).unwrap_or(u64::MAX)
 }
 
 impl Fixed {
     /// The users of descriptors bounded by a constant of the role `settings` start.
     pub(in crate::server) fn of(settings: &Settings) -> Fixed {
-        todo!("tests first: limits.rs is the next commit")
+        match settings {
+            Settings::Storage(cli) => Fixed::node(cli),
+            Settings::Combined(combined) => Fixed::node(&combined.node),
+            Settings::Cache(cache) => {
+                let up = &cache.upstream;
+                let per = cache.s3_client.tuning.connections_per_endpoint;
+                Fixed {
+                    s3_slots: slots(&up.spec, up.endpoint.as_ref(), &up.more_endpoints, per),
+                    front: count(cache.front.io.max_connections),
+                    oci_front: oci_bound(&cache.oci.listen, cache.oci.max_connections),
+                    handoff: cache.handoff.is_some(),
+                    staged: cache.fs.as_ref().is_some_and(|fs| fs.put.is_some()),
+                }
+            }
+            Settings::Cold(cold) => {
+                let up = &cold.cold;
+                let per = cold.s3_client.tuning.connections_per_endpoint;
+                Fixed {
+                    s3_slots: slots(&up.spec, up.endpoint.as_ref(), &up.more_endpoints, per),
+                    front: count(cold.front.io.max_connections),
+                    oci_front: oci_bound(&cold.oci.listen, cold.oci.max_connections),
+                    handoff: cold.handoff.is_some(),
+                    staged: false,
+                }
+            }
+        }
     }
 
     /// A storage node's: its hot, marks and cold tiers each a pool of their own.
     fn node(cli: &crate::server::cli::Cli) -> Fixed {
-        todo!("tests first: limits.rs is the next commit")
+        let per = cli.s3_client.tuning.connections_per_endpoint;
+        let hot = (cli.hot_endpoint.as_ref(), cli.hot_more_endpoints.as_slice());
+        let cold = (
+            cli.cold_endpoint.as_ref(),
+            cli.cold_more_endpoints.as_slice(),
+        );
+        let s3_slots = [(&cli.hot, hot), (&cli.hot_marks, hot), (&cli.cold, cold)]
+            .into_iter()
+            .map(|(spec, (endpoint, more))| slots(spec, endpoint, more, per))
+            .fold(0u64, u64::saturating_add);
+        Fixed {
+            s3_slots,
+            front: count(cli.io_tuning.max_connections),
+            oci_front: oci_bound(&cli.oci_listen, cli.oci_max_connections),
+            handoff: cli.handoff.is_some(),
+            staged: false,
+        }
     }
 }
 
@@ -254,53 +343,178 @@ pub(in crate::server) struct Machine {
 
 /// The sum of the carve-outs `carves`.
 fn sum(carves: &[(&'static str, u64)]) -> u64 {
-    todo!("tests first: limits.rs is the next commit")
+    carves.iter().fold(0, |sum, (_, n)| sum.saturating_add(*n))
 }
 
 /// The lower of `(total, source)` and `cap` (with its source); a tie keeps `total`'s source.
 fn lower(total: (u64, Source), cap: Option<u64>, source: Source) -> (u64, Source) {
-    todo!("tests first: limits.rs is the next commit")
+    match cap {
+        Some(cap) if cap < total.0 => (cap, source),
+        _ => total,
+    }
 }
 
 /// The budgets `os` gives a process whose fixed users are `fixed`.
 pub(in crate::server) fn read(os: &dyn Os, fixed: &Fixed) -> Machine {
-    todo!("tests first: limits.rs is the next commit")
+    let soft = match os.nofile_soft() {
+        Ok(soft) => (soft, Source::Rlimit),
+        Err(why) => (
+            FALLBACK_DESCRIPTORS,
+            Source::Fallback(format!("getrlimit: {why}")),
+        ),
+    };
+    let total = lower(soft, os.max_files_per_proc(), Source::MaxFilesPerProc);
+    let (total, source) = lower(total, os.system_file_cap(), Source::FileMax);
+    let sessions = count(crate::server::handoff::MOST_SESSIONS);
+    let carves: Vec<(&'static str, u64)> = [
+        ("s3", fixed.s3_slots.saturating_mul(2)),
+        ("front", fixed.front),
+        ("oci_front", fixed.oci_front),
+        ("handoff", u64::from(fixed.handoff) * sessions),
+        (
+            "staged_files",
+            u64::from(fixed.staged) * MOST_STAGED.min(total / 8),
+        ),
+    ]
+    .into_iter()
+    .filter(|&(_, n)| n > 0)
+    .collect();
+    let carved = sum(&carves);
+    let headroom = HEADROOM_FLOOR.max(total / 100);
+    let budget = total
+        .saturating_sub(carved)
+        .saturating_sub(headroom)
+        .max(DESCRIPTORS_FLOOR);
+    let ram = match os.ram_bytes() {
+        Ok(ram) => (ram, Source::Ram),
+        Err(why) => (FALLBACK_RAM, Source::Fallback(format!("RAM: {why}"))),
+    };
+    let (memory, memory_source) = lower(ram, os.memory_cgroup_limit(), Source::Cgroup);
+    let half =
+        u64::try_from(u128::from(memory) * u128::from(MEMORY_PERMILLE) / 1000).unwrap_or(memory);
+    Machine {
+        descriptors: Read {
+            total,
+            budget,
+            source,
+        },
+        carves,
+        headroom,
+        memory: Read {
+            total: memory,
+            budget: half,
+            source: memory_source,
+        },
+    }
 }
 
 impl Machine {
     /// The sum of the carve-outs.
     pub(in crate::server) fn carved(&self) -> u64 {
-        todo!("tests first: limits.rs is the next commit")
+        sum(&self.carves)
     }
 
     /// Logs one line for each budget and each carve-out, and a warning when the carve-outs take
     /// more than half of the descriptors.
     pub(in crate::server) fn log(&self) {
-        todo!("tests first: limits.rs is the next commit")
+        let d = &self.descriptors;
+        tracing::info!(
+            resource = Resource::Descriptors.label(),
+            budget = d.budget,
+            unit = Resource::Descriptors.unit(),
+            source = %d.source,
+            total = d.total,
+            headroom = self.headroom,
+            "tierstore: the budget of a resource"
+        );
+        let m = &self.memory;
+        tracing::info!(
+            resource = Resource::Memory.label(),
+            budget = m.budget,
+            unit = Resource::Memory.unit(),
+            source = %m.source,
+            total = m.total,
+            "tierstore: the budget of a resource"
+        );
+        for (user, n) in &self.carves {
+            tracing::info!(
+                resource = Resource::Descriptors.label(),
+                user = *user,
+                carved = *n,
+                "tierstore: a carve-out of a budget"
+            );
+        }
+        if self.carved() > d.total / 2 {
+            tracing::warn!(
+                carved = self.carved(),
+                total = d.total,
+                "tierstore: the carve-outs take more than half of the descriptors"
+            );
+        }
     }
 
     /// The manager of these budgets, with the carve-outs taken.
     pub(in crate::server) fn manager(&self) -> Manager {
-        todo!("tests first: limits.rs is the next commit")
+        let d = &self.descriptors;
+        // The manager takes the carve-outs out of the budget it is given, so it is given them
+        // back on top: what is left is the budget of the elastic pool, floor included.
+        let manager = Manager::builder()
+            .budget(
+                Resource::Descriptors,
+                d.budget.saturating_add(self.carved()),
+                d.source.to_string(),
+            )
+            .budget(
+                Resource::Memory,
+                self.memory.budget,
+                self.memory.source.to_string(),
+            )
+            .build();
+        for (user, n) in &self.carves {
+            manager.carve(Resource::Descriptors, user, *n);
+        }
+        manager
     }
 }
 
 /// Reads the budgets of the role `settings` start, logs them, and makes the process's manager of
 /// them, once, before any role starts; a second call gives the manager of the first.
 pub(in crate::server) fn install(settings: &Settings) -> &'static Manager {
-    todo!("tests first: limits.rs is the next commit")
+    MANAGER.get_or_init(|| {
+        let machine = read(&RealOs::host(), &Fixed::of(settings));
+        machine.log();
+        machine.manager()
+    })
 }
 
 /// The process's manager: the one [`install`] made, or one that bounds nothing.
 pub(crate) fn manager() -> &'static Manager {
-    todo!("tests first: limits.rs is the next commit")
+    MANAGER.get_or_init(Manager::unlimited)
 }
+
+static MANAGER: OnceLock<Manager> = OnceLock::new();
 
 /// The families of `manager` that `/metricz` shows now: the budgets of the descriptors and the
 /// memory (`tierstore_resource_budget`) and the carve-outs (`tierstore_resource_carved`). Nothing
 /// is charged against them yet, so what is held is not shown.
 pub(in crate::server) fn render(manager: &Manager) -> String {
-    todo!("tests first: limits.rs is the next commit")
+    let mut text = format!(
+        "# HELP {BUDGET} The budget of each resource: the limit read at start, less the \
+         carve-outs and the headroom.\n# TYPE {BUDGET} gauge\n"
+    );
+    for resource in [Resource::Descriptors, Resource::Memory] {
+        let budget = manager.row(resource).budget;
+        text.push_str(&format!("{BUDGET}{{resource=\"{resource}\"}} {budget}\n"));
+    }
+    let carves = manager.snapshot().carves;
+    text.push_str(
+        &Snapshot {
+            rows: Vec::new(),
+            carves,
+        }
+        .render(),
+    );
+    text
 }
 
 #[cfg(test)]

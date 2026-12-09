@@ -690,6 +690,30 @@ tierstore_blocking_calls_waiting > 0
 tierstore_blocking_calls_running >= tierstore_blocking_calls_limit
 ```
 
+### The budgets of the resources
+
+A start reads the real limits of the machine once, before any role starts, and makes them the
+budgets of the process's resources (`src/server/limits.rs`): the descriptors are the soft
+`RLIMIT_NOFILE`, or the lower `kern.maxfilesperproc` (macOS) or `fs.file-max` and `fs.nr_open`
+(Linux), less the carve-outs and a headroom of 1% (256 at least), 64 at the least; the memory is
+half the lower of the RAM and the cgroup's memory limit. A value that cannot be read falls back to
+1,024 descriptors or 1 GiB of RAM, and the start's log line of that budget says `fallback (unread:
+<why>)`. The carve-outs are the descriptors of users bounded by a constant, which are never let
+go: two per S3 connection slot of every store (`s3`), the S3 front's `server.max_connections`
+(`front`), the OCI front's `max_connections` (`oci_front`), the hand-off's 16 sessions
+(`handoff`) and the put directory's staged files, the lower of 131,072 and an eighth of the
+descriptors (`staged_files`). Nothing is charged against the budgets yet, so only the budgets and
+the carve-outs are shown. Every process started by the binary has these series.
+
+| name | type | labels | value |
+|---|---|---|---|
+| `tierstore_resource_budget` | gauge | `resource` (`descriptors`, `memory`) | the budget of the resource: what is left of the limit read at start after the carve-outs and the headroom (descriptors), half the lower of RAM and the cgroup's limit (memory, bytes) |
+| `tierstore_resource_carved` | gauge | `resource` (`descriptors`), `user` (`s3`, `front`, `oci_front`, `handoff`, `staged_files`) | what is taken out of the budget for the user; a user the process does not have has no series |
+
+The descriptors the process really has open, `process_open_fds`, stay under the soft
+limit; what the budget's account holds may be above or below that count, since a reservation is
+held before its descriptors are open.
+
 ### The requests of the stores
 
 A storage node (one with a proxy) times every request its S3 client sends to each of its stores,

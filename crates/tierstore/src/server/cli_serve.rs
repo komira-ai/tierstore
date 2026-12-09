@@ -176,6 +176,7 @@ pub async fn run_handing(
     let oci_backend: Arc<dyn Backend> = proxy.clone();
     let listen = built.server.listen;
     built.server.blocking = Some(Arc::clone(crate::blocking::slots()));
+    built.server.limits = Some(crate::server::runtime::limits::manager().clone());
     let server = Server::with_process(proxy, built.server, Source::own());
     let Bound {
         s3: listeners,
