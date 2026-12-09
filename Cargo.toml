@@ -209,9 +209,6 @@ tierstore-list = { path = "crates/tierstore-list" }
 # The fetch engine of a cache node: the `Engine` of the read path.
 tierstore-fetch = { path = "crates/tierstore-fetch" }
 tierstore-budget = { path = "crates/tierstore-budget" }
-# The one resource manager of a process: every bounded resource's account, charges, leases,
-# refusals and their export.
-tierstore-limits = { path = "crates/tierstore-limits" }
 tierstore-plan = { path = "crates/tierstore-plan" }
 # The breadth-first explorer of the protocol models (its `explore` module).
 tierstore-model = { path = "crates/tierstore-model" }
