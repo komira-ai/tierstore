@@ -20,6 +20,7 @@ use crate::{ByteRange, Meta};
 use super::super::fill::{Published, publish, tagged};
 use super::super::layout::{Name, Origin, Sidecar, is_digest};
 use super::super::metrics::{add, bump};
+use super::super::spans::SpanWalk;
 use super::super::{Inner, LocalCache, locked};
 use super::counts::ExtentCounters;
 use super::error::RangeError;
@@ -124,6 +125,8 @@ pub(in crate::server::local_cache) struct ExtentState {
     pub(in crate::server::local_cache) forgets: AtomicU64,
     /// Held while a sidecar is written, so that the last to write has the latest ranges.
     writing: Mutex<()>,
+    /// What gives the scrub the spans of the trees (`spans`).
+    pub(in crate::server::local_cache) spans: SpanWalk,
 }
 
 impl Default for ExtentState {
@@ -134,6 +137,7 @@ impl Default for ExtentState {
             counters: ExtentCounters::default(),
             forgets: AtomicU64::new(0),
             writing: Mutex::new(()),
+            spans: SpanWalk::default(),
         }
     }
 }
@@ -568,11 +572,21 @@ impl Inner {
         if checked.is_empty() {
             return Err(RangeError::Mismatch);
         }
+        // The bytes are on the drive before any range of them is recorded: a write the drive did
+        // not take (a writeback error, which only a sync reports) fails the fill here.
+        self.sync_extent(file).await?;
         let (mut added, mut whole) = (0, false);
         for part in &checked {
-            let Some((more, now_whole)) = locked(&self.index).extent_add(hex, serial, *part) else {
+            let mut index = locked(&self.index);
+            let Some((more, now_whole)) = index.extent_add(hex, serial, *part) else {
                 return Err(RangeError::Changed);
             };
+            // Its bytes hashed to the file's digest on their way to the disk, if this fill wrote
+            // all of them: a part that a range held before overlaps is checked at its first read.
+            let (start, end) = *part;
+            if gaps.iter().any(|(from, to)| *from <= start && end <= *to) {
+                index.span_checks.filled(hex, *part);
+            }
             added += more;
             whole |= now_whole;
         }
@@ -589,6 +603,13 @@ impl Inner {
             return Err(RangeError::Mismatch);
         }
         Ok(())
+    }
+
+    /// Makes what was written to the data file `file` of an entry durable (the disk's
+    /// `sync_data`), before a range of it is recorded.
+    pub(super) async fn sync_extent(&self, file: Arc<File>) -> Result<(), RangeError> {
+        let disk = Arc::clone(&self.disk);
+        blocking(move || disk.sync_data(&file)).await
     }
 
     /// The data file of the entry, opened for writing, made as a sparse file of `size` bytes if
@@ -709,12 +730,16 @@ impl Inner {
         match published {
             Ok(Published::New) if same => {
                 index.insert_from(hex, kept, Some(self.clock.now()), Origin::Object);
+                // The file of `obj/` is the entry's own, linked: what was checked of it holds.
+                let checked = index.span_checks.take(hex);
                 let _ = index.extent_take(hex);
+                index.span_checks.restore(hex, checked);
                 files::remove(&self.config.path, hex);
                 bump(&self.extents.counters.promotions);
             }
             Ok(Published::New) => self.remove_linked(hex),
             Ok(Published::Existed) if same => {
+                // The file of `obj/` is not the one that was checked: `extent_take` forgets it.
                 let _ = index.extent_take(hex);
                 files::remove(&self.config.path, hex);
             }

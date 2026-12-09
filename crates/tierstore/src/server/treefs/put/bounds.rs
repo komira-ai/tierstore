@@ -9,7 +9,8 @@
 //! Each is a constant of the release, not a key of the file. At a bound nothing is dropped
 //! silently: a listing stops at a short page that is not the end, a create is refused with the
 //! errno of the directory's own quota (`EDQUOT`), a commit evicts the oldest committed name, and a
-//! lookup of a new directory is told `ENOENT` (a `mkdir`, `EDQUOT`); each is counted.
+//! new directory lets go of the least recently named one that may go, or, when none may, is told
+//! `ENOENT` (a `mkdir`, `EDQUOT`); each is counted.
 
 #[cfg(any(target_os = "linux", test))]
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -43,14 +44,34 @@ pub(super) const MOST_STAGED: usize = 131_072;
 /// for it.
 pub(super) const MOST_COMMITTED: usize = 262_144;
 
-/// The most directories the kernel is told of at once: 65,536, each about 120 bytes (8 MiB in all,
-/// inferred). The kernel sends a FORGET for a directory it no longer holds, so a count this high
-/// needs a process that keeps that many directories referenced. A lookup of a new directory past
-/// it is answered that the name is not there (`ENOENT`), a `mkdir` `EDQUOT`; a directory already
-/// told of is never refused, and none the kernel holds is dropped (a later request for it would
-/// be `ESTALE`).
+/// The most directories the kernel is told of at once: 65,536, each about 200 bytes with the order
+/// of its last naming (13 MiB in all, inferred). The kernel sends a FORGET for a directory only
+/// when it evicts it, which a node with free memory may never do, so the table does not wait for
+/// one: a new directory past the bound lets go of the least recently named directory whose answer
+/// stays the same without it (nothing of the store at or below it, not the prefix or above it;
+/// `space_dirs.rs`), and a sweep lets go of those no request named for the stage TTL. A directory
+/// let go of is kept in a record of its own (`let_go.rs`, bounded by 48 hours and 524,288
+/// directories), from which a request by its number or a lookup of its path tells of it again as
+/// it was, under the number it had. Only when no directory may go is a lookup of a new one
+/// answered that the name is not there (`ENOENT`), a `mkdir` `EDQUOT`; a directory already told
+/// of is never refused. The bound is the backstop of a burst between two sweeps: a sweep that finds
+/// the table above its high mark ([`PUT_DIRS_HIGH_PERCENT`]) first lets go of the least recently
+/// named directories that may go, however far back, down to its low mark
+/// ([`PUT_DIRS_LOW_PERCENT`]).
 #[cfg(any(target_os = "linux", test))]
 pub(super) const MOST_PUT_DIRS: usize = 65_536;
+
+/// The share of the directories' bound, in percent, above which a sweep lets go of the least
+/// recently named directories that may go (`space_dirs.rs`): 90, so 58,982 of [`MOST_PUT_DIRS`].
+/// The table keeps room below its bound this way, so that a job start between two sweeps neither
+/// lets go of a directory under the lock nor finds the bound with none that may go.
+#[cfg(any(target_os = "linux", test))]
+pub(super) const PUT_DIRS_HIGH_PERCENT: usize = 90;
+
+/// The share of the directories' bound, in percent, that a sweep above the high mark
+/// ([`PUT_DIRS_HIGH_PERCENT`]) brings the table down to: 80, so 52,428 of [`MOST_PUT_DIRS`].
+#[cfg(any(target_os = "linux", test))]
+pub(super) const PUT_DIRS_LOW_PERCENT: usize = 80;
 
 /// What one bounded table holds now.
 #[cfg(any(target_os = "linux", test))]

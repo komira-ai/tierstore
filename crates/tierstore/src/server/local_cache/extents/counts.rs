@@ -39,6 +39,15 @@ pub(in crate::server::local_cache) struct ExtentCounters {
     pub flights_refused: AtomicU64,
     /// Fills that left nothing, by reason.
     failures: [AtomicU64; LABELS.len()],
+    /// Spans hashed from the disk before their first read in this process (`spans`), and the
+    /// bytes read for them.
+    pub span_checks: AtomicU64,
+    pub span_check_bytes: AtomicU64,
+    /// Spans the scrub hashed again.
+    pub scrubbed_spans: AtomicU64,
+    /// Spans that did not hash to the digest of their file, and whose entry was dropped, by
+    /// what found them: `[open, scrub]`.
+    pub span_mismatches: [AtomicU64; 2],
 }
 
 impl ExtentCounters {
@@ -122,6 +131,23 @@ impl ExtentCounters {
         let _ = writeln!(text, "# TYPE {name} counter");
         for (label, value) in LABELS.iter().zip(&self.failures) {
             let _ = writeln!(text, "{name}{{reason=\"{label}\"}} {}", read(value));
+        }
+        let spans = [
+            ("tierstore_cache_span_checks_total", &self.span_checks),
+            (
+                "tierstore_cache_span_check_bytes_total",
+                &self.span_check_bytes,
+            ),
+            ("tierstore_cache_scrubbed_spans_total", &self.scrubbed_spans),
+        ];
+        for (name, value) in spans {
+            let _ = writeln!(text, "# TYPE {name} counter");
+            let _ = writeln!(text, "{name} {}", read(value));
+        }
+        let name = "tierstore_cache_span_mismatches_total";
+        let _ = writeln!(text, "# TYPE {name} counter");
+        for (label, value) in ["open", "scrub"].iter().zip(&self.span_mismatches) {
+            let _ = writeln!(text, "{name}{{by=\"{label}\"}} {}", read(value));
         }
         text
     }

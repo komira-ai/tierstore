@@ -71,6 +71,11 @@ impl Front {
         }
     }
 
+    /// The cache's `/metricz` page, with the read path's families after its own.
+    pub(super) fn page(&self) -> String {
+        self.rig.cache.metrics()
+    }
+
     /// A signed GET of `key`: the status and the body.
     pub(super) async fn get(&self, key: &str) -> (StatusCode, Vec<u8>) {
         let uri = format!("/{BUCKET}/{key}");
@@ -692,6 +697,41 @@ async fn after_the_hand_over_a_pass_lets_go_of_an_entry_once_it_is_not_in_use() 
     second.store().open(&spec).unwrap();
     assert!(first.pass().is_some());
     assert!(first.store().packs().is_empty());
+}
+
+/// Asserts that the store of a started stack, on every system, opens, and holds at once, the
+/// entries of 2,000 distinct packs, as a mount does for every pack of its tree for the mount's
+/// life, with none refused and no bound shown; and that a pass lets go of none of them while they
+/// are in use. 0.3.252 to 0.3.254 refused the 1,537th open (`TooManyOpen`) on Linux, and macOS did
+/// until its bound went too, which the mount server answered as an unknown pack, so no job whose
+/// tree had more packs than that mounted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_store_holds_the_entries_of_a_tree_of_two_thousand_packs_at_once() {
+    let dir = TestDir::under(std::env::temp_dir(), "tsstack-no-bound");
+    let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
+    let upstream = holding(&[]);
+    let stack = stack::start(parts(&root, 8 * MIB, &legacy, &upstream)).unwrap();
+    let held: Vec<_> = (0..2_000)
+        .map(|n| {
+            let spec = EntrySpec {
+                pack: pack_id(&format!("tree/p{n:05}"), generation(1)),
+                size: MIB,
+            };
+            stack.store().open(&spec).unwrap()
+        })
+        .collect();
+    let counts = stack.store().open_counts();
+    assert_eq!(
+        counts,
+        tierstore_entry::inproc::OpenCounts {
+            open: 2_000,
+            limit: usize::MAX,
+            refused: 0,
+        }
+    );
+    assert!(stack.pass().is_some());
+    assert_eq!(stack.store().packs().len(), 2_000, "none let go while held");
+    drop(held);
 }
 
 /// Asserts that a pass, with no hand-over, lets go of the entries nothing uses past the bound of

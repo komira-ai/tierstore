@@ -1,13 +1,14 @@
 //! Fixtures of the tests of the tree store: a cache over an upstream with a pack in it, the entries
 //! of a small tree whose files are members of the pack, and the requests that make it.
 
+use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
 use std::sync::Arc;
 
 use bytes::Bytes;
 
 use super::super::pack_testing::Pack;
-use super::super::testing::Rig;
-use super::super::{CacheConfig, LocalCache, RangeWant};
+use super::super::testing::{Rig, until};
+use super::super::{CacheConfig, LocalCache, RangeWant, Span};
 use super::{
     CreateRequest, FlatError, FlatTree, ImageRequest, Location, MountTree, PlacementId, TreeStore,
     TreesConfig,
@@ -200,6 +201,31 @@ impl Bench {
             self.fill(blob).await;
         }
     }
+
+    /// The bench as after a restart of the node: its cache and its tree store opened again over
+    /// the directory, the saved index written first if `saved` says so.
+    pub(in crate::server) async fn restarted(mut self, saved: bool) -> Self {
+        if saved {
+            until("the stage is empty", || self.rig.staged_files() == 0).await;
+            self.rig.cache.tick().expect("the saved index");
+        }
+        self.rig.cache = self.rig.reopen();
+        self.store = Self::reopen(self.rig.cache.clone());
+        self
+    }
+}
+
+/// Writes zeros over the `len` bytes of `span`, in place: the file keeps its inode, its size and
+/// every name it has, as a file whose writes the drive lost does.
+pub(in crate::server) fn zero(span: &Span, len: u64) {
+    let mode = std::fs::Permissions::from_mode(0o644);
+    std::fs::set_permissions(&span.path, mode).expect("a mode");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&span.path)
+        .expect("the pack's file");
+    let zeros = vec![0; usize::try_from(len).expect("a length")];
+    file.write_all_at(&zeros, span.offset).expect("zeros");
 }
 
 /// The image of the tree list `bytes`, opened under the default limits.

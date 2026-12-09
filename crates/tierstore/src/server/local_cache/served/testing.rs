@@ -74,8 +74,15 @@ impl Served {
     /// of the caller.
     #[cfg(target_os = "linux")]
     pub(in crate::server) fn new(name: &str, budget: u64, free: u64) -> Self {
+        Self::open_most(name, budget, free, usize::MAX)
+    }
+
+    /// Trees served as [`Served::new`] makes them, over a store that keeps at most `most` entries
+    /// open at once (`InProcStore::with_open_most`).
+    #[cfg(target_os = "linux")]
+    pub(in crate::server) fn open_most(name: &str, budget: u64, free: u64, most: usize) -> Self {
         let dir = Arc::new(TestDir::under(std::env::temp_dir(), name));
-        Self::with(dir, budget, free, |parts| {
+        Self::with(dir, budget, free, most, |parts| {
             ServedTrees::new(parts).expect("served trees")
         })
     }
@@ -85,7 +92,7 @@ impl Served {
     /// `packs-v2/`, as the instance that an update starts has beside the one it takes over from.
     #[cfg(target_os = "linux")]
     pub(in crate::server) fn beside(&self, budget: u64, free: u64) -> Self {
-        Self::with(self.dir.clone(), budget, free, |parts| {
+        Self::with(self.dir.clone(), budget, free, usize::MAX, |parts| {
             ServedTrees::new(parts).expect("served trees")
         })
     }
@@ -93,17 +100,23 @@ impl Served {
     /// Trees served in this process (the NFS front, 5.6), as [`Served::new`] makes them.
     pub(in crate::server) fn in_process(name: &str, budget: u64, free: u64) -> Self {
         let dir = Arc::new(TestDir::under(std::env::temp_dir(), name));
-        Self::with(dir, budget, free, ServedTrees::in_process)
+        Self::with(dir, budget, free, usize::MAX, ServedTrees::in_process)
     }
 
-    /// Trees made by `make` over a read path in `dir` as [`Served::new`] says.
+    /// Trees made by `make` over a read path in `dir` as [`Served::new`] says, whose store keeps
+    /// at most `most` entries open at once.
     fn with(
         dir: Arc<TestDir>,
         budget: u64,
         free: u64,
+        most: usize,
         make: impl FnOnce(ServedParts) -> ServedTrees,
     ) -> Self {
-        let store = Arc::new(InProcStore::new(dir.path(), None).expect("an entry store"));
+        let store = Arc::new(
+            InProcStore::new(dir.path(), None)
+                .expect("an entry store")
+                .with_open_most(most),
+        );
         let engine = Arc::new(FakeEngine::new());
         let committer = Arc::new(Committer::new(CommitPolicy::default()));
         let registry = Metrics::new("test");

@@ -247,8 +247,9 @@ blackbox_test(
 
 # The examples on a clean install of the release on a farm Mac (`buck2 test`; README.md, "The examples on a clean install"): a fresh account's
 # root with the release's macOS tarball (`tierstore`), the archive of the Mac check (which holds `tierstore-examples-check`) and sccache; `cc` and
-# `make` are the Mac's own (its Command Line Tools). `loopback`: sccache binds a Unix socket below its TMPDIR when it starts its server. release.yml's
-# `check-examples` runs it with the release's two files, as `released_macos_arm64` takes them.
+# `make` are the Mac's own (its Command Line Tools, in /usr/bin, which the driver searches since the job gives it no PATH). `loopback`: sccache
+# binds a Unix socket below its TMPDIR when it starts its server. release.yml's `check-examples` runs it with the release's two files, as
+# `released_macos_arm64` takes them.
 blackbox_test(
     name = "examples_macos_arm64",
     platform = "macos-arm64",

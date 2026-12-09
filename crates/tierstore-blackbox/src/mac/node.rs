@@ -78,6 +78,8 @@ pub(crate) struct Layout {
     pub socket: PathBuf,
     /// The `fs` interface's mount point, which is the provider's root too.
     pub mountpoint: PathBuf,
+    /// The `fs` interface's runtime directory.
+    pub runtime: PathBuf,
     /// Every key file the file names: the S3 front's access key, its read-only keys, and the key
     /// the node signs its upstream requests with.
     pub keys: Vec<PathBuf>,
@@ -339,7 +341,7 @@ fn layout(file: &Table, dir: &Path, socket: PathBuf, runtime: PathBuf) -> Result
     )?));
     let mut dirs = vec![
         mountpoint.clone(),
-        runtime,
+        runtime.clone(),
         PathBuf::from(text(&root, &["local_cache", "path"])?),
     ];
     if let Ok(put) = text(&root, &["local_cache", "put_ingest"]) {
@@ -350,6 +352,7 @@ fn layout(file: &Table, dir: &Path, socket: PathBuf, runtime: PathBuf) -> Result
         logs: dir.join("log"),
         socket,
         mountpoint,
+        runtime,
         keys,
         bucket: text(&root, &["cold_store", "bucket"])?.to_owned(),
         dirs,

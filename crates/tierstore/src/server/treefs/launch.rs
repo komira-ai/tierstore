@@ -19,7 +19,9 @@
 //!    this file system that the kernel's table of mounts shows at the mount point has no process
 //!    serving it by then (the start holds the lock of the mount, `mount_lock.rs`, which the
 //!    process that serves a mount holds): each is aborted and detached first, and the mount point
-//!    is not looked at (`run.rs`).
+//!    is not looked at; a FUSE mount of another type there (`fuse`, as a mount an earlier release
+//!    made can show) is detached when its connection is dead, and left when it may be live
+//!    (`run.rs`).
 //!
 //! None of these waits for the announcement of the mount's pins and placements to the node's
 //! cache: a thread of the core tells it the pins once the cache takes the write role

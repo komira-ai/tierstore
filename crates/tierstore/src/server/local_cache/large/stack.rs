@@ -23,7 +23,9 @@
 //!   the local cache holds, when the two share `local_cache.budget`: see the overlap below), or
 //!   less when the file system of `cache.root` has less free space than `local_cache.free_floor`
 //!   percent of its size, by as much as is missing (`Evicting::target_of`); while it has less, the
-//!   closed entries removed free at least what is missing. A writer beside
+//!   closed entries removed free at least what is missing. The budget and the floor are the
+//!   gauges `cache_budget_bytes` and `cache_free_floor_ratio`, and the start says them on stderr.
+//!   A writer beside
 //!   the cache on the same file system (the put directory) asks for room through the local cache
 //!   ([`LocalCache::make_room`](crate::server::local_cache::LocalCache::make_room)), which calls
 //!   [`Stack::room`]: the same pass, with the free space the writer needs in place of the floor
@@ -33,7 +35,9 @@
 //!   process under its budget. When the lock is taken, the entries left on disk by an earlier
 //!   process that no process has open (their data file is not locked) are counted against the
 //!   target ([`InProcStore::count_left`]), and the oldest of them are removed until the target
-//!   holds them;
+//!   holds them. The successor of a live update counts them before that, when it takes the
+//!   cache's write role (`served/hand.rs`), so that its admission counts them as room while the
+//!   process it took over from still runs and holds the lock;
 //! - **closed entries.** An entry the pass lets go of (past [`KEEP_OPEN`], or every unused one
 //!   after the hand-over) keeps its files on the volume. The store counts it closed, by the blocks
 //!   of its files ([`InProcStore::closed_bytes`]), until its pack is opened again; the evictor
@@ -128,9 +132,9 @@ pub(crate) const FRONT: HolderId = HolderId(1);
 /// The open entries of the entry store a pass keeps when nothing uses them
 /// ([`InProcStore::let_go_unused_past`]): each holds its data file open and locked, so a node that
 /// kept every entry it opened held a descriptor per pack it ever served (0.3.230: past 10240 on a
-/// Mac of the farm, where no command starts then). A pass lets go of the least recently used past
-/// it, at most [`LET_GO_PER_PASS`] of them; an entry in use is kept, and let go by the first pass
-/// past the bound after its use ends.
+/// Mac of the farm, where that release then started no command). A pass lets go of the least
+/// recently used past it, at most [`LET_GO_PER_PASS`] of them; an entry in use is kept, and let go
+/// by the first pass past the bound after its use ends.
 pub(crate) const KEEP_OPEN: usize = 1024;
 
 /// The most entries one pass lets go of past [`KEEP_OPEN`]: each is a fold of its journal (a
@@ -143,10 +147,20 @@ pub(crate) const LET_GO_PER_PASS: usize = 64;
 /// The most entries open at once, those a let-go is still closing included: an open never
 /// passes it (`InProcStore::with_open_most`); at it, an open lets go of the least recently used
 /// entry nothing uses, and is refused when every entry is in use. [`KEEP_OPEN`] is what the
-/// evictor's pass keeps; this is the ceiling between passes. Each entry holds one descriptor, so
-/// with the S3 client's connections (`objstore-s3`'s `CONNECTIONS_PER_ENDPOINT`) a Mac stays well
-/// under the 10,240 descriptors past which macOS starts no program.
-pub(crate) const OPEN_MOST: usize = KEEP_OPEN + 512;
+/// evictor's pass keeps; this is the ceiling between passes.
+///
+/// There is none (`usize::MAX`), on every system: a mount opens every pack of its tree at once
+/// and holds each entry for its life, so two mounts of trees of 1,000 packs or more passed a
+/// bound of 1,536 (on Linux until komira-ai/tierstore#821, on macOS after it), and every open
+/// after was refused. The ceiling is the process's limit of open files. The 10,240 descriptors that
+/// macOS's bound stayed under were not a limit of files but of the programs a process starts
+/// through `posix_spawn`, and the server starts none once its cache opens entries: the mount
+/// commands run in the command helper (`treefs/nfs/helper.rs`), which the server forks and
+/// executes rather than `posix_spawn`s; the boot id is read through `sysctl`
+/// (`boot_source.rs`); the one lookup it runs itself, of the names of users and groups
+/// (`treefs/groups.rs`), runs while the configuration is read, before its cache opens an entry;
+/// and a hand-over replaces the process (`handoff/exec.rs`) rather than starting one.
+pub(crate) const OPEN_MOST: usize = usize::MAX;
 
 /// How often the evictor's loop runs a pass.
 pub(crate) const EVICT_EVERY: Duration = Duration::from_secs(1);
@@ -525,7 +539,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         disk: parts.disk,
         free_floor: parts.free_floor,
         committer: committer.clone(),
-        cache,
+        cache: cache.clone(),
         evictor: Mutex::new(None),
         served: served.clone(),
     });
@@ -538,9 +552,15 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
             }
         })
     };
+    cache.cache_budget_bytes.set((), budget as f64);
+    let floor = parts.free_floor;
+    cache
+        .cache_free_floor_ratio
+        .set((), f64::from(floor) / 100.0);
     let is_evictor = evicting.take_lock();
     tracing::info!(
-        "tierstore: new cache at {}: budget {budget} bytes, evictor: {is_evictor}",
+        "tierstore: new cache at {}: budget {budget} bytes, free floor {floor} percent of the \
+         file system, evictor: {is_evictor}",
         store.dir().display()
     );
     let passes = Arc::new(Wake::default());
@@ -761,7 +781,7 @@ impl Evicting {
         let removed = self.packs.remove_closed(used.saturating_sub(target));
         tracing::info!(
             "tierstore: new cache: the evictor, after removing {} entries no process had open \
-             ({} bytes), of {} an earlier process left ({} bytes)",
+             ({} bytes), of {} more an earlier process left that it counted ({} bytes)",
             removed.entries,
             removed.bytes,
             left.entries,
@@ -783,9 +803,9 @@ impl Evicting {
     }
 
     /// One pass: the let-go of the entries nothing uses any more, every one once the served trees
-    /// are handed over (an entry a fill or a read still used at the hand-over is let go by the
-    /// first pass after), and before, the least recently used past [`KEEP_OPEN`], at most
-    /// [`LET_GO_PER_PASS`] of them; then the eviction of [`evict_for`](Self::evict_for), for the
+    /// are handed over, dropped with no fold (an entry a fill or a read still used at the
+    /// hand-over is let go by the first pass after; `served/hand.rs`), and before, the least
+    /// recently used past [`KEEP_OPEN`], at most [`LET_GO_PER_PASS`] of them; then the eviction of [`evict_for`](Self::evict_for), for the
     /// floor alone, after which `tierstore_closed_bytes` is set. Its commit comes first so that no
     /// round of the committer writes the journal of an entry the pass removed, which would be left
     /// without its data. An entry let go of keeps its files, and is counted closed until it is

@@ -76,6 +76,7 @@ mod life;
 mod location;
 mod mapped;
 mod read;
+mod spans;
 mod start;
 mod state;
 mod table;
@@ -105,11 +106,15 @@ mod read_tests;
 #[cfg(test)]
 mod renew_tests;
 #[cfg(test)]
+mod spans_tests;
+#[cfg(test)]
 mod start_tests;
 #[cfg(test)]
 mod table_tests;
 #[cfg(test)]
 pub(in crate::server) mod testing;
+#[cfg(test)]
+mod zeros_tests;
 
 use std::io;
 use std::sync::atomic::AtomicU64;
@@ -171,6 +176,7 @@ impl TreeStore {
                 })
             }));
             store.load()?;
+            store.give_spans();
         }
         Ok(store)
     }

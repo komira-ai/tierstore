@@ -33,6 +33,19 @@
 //! round (one filled meanwhile under a name before the cursor is visited the next round). At least `min_round` ticks (an hour by default) lie
 //! between the starts of two rounds, so a small cache is not read over and over at the rate.
 //!
+//! # Spans
+//!
+//! A pack the tree store's trees read from is not an object of `obj/` while the cache holds only
+//! some of its ranges (`extents-v1/`), and a whole pack's sidecar digest is of the pack, not of
+//! its files. So after the names of each round the scrub walks the spans of the files of the
+//! trees (module `spans`: the tree store gives them, `SCRUB_BATCH` at a time), and hashes each
+//! span the cache holds against the SHA-256 of its file, at the same rate and from the same
+//! credit as the objects; a span that does not match drops its pack's entry, is counted in
+//! `tierstore_cache_span_mismatches_total{by="scrub"}` and named on the standard error stream. A
+//! span of an entry a fill writes to, or loaded from the saved index and not checked since (its
+//! first read hashes it), is left for the next round. A span held by several trees is hashed
+//! once for each, and one that matches is noted checked for the reads of this process.
+//!
 //! A cache that is read-only (a second process over the directory, see the module `hold`) runs no
 //! pass: its ticks do nothing until it takes the lock, and a cache that loses the lock stops
 //! dropping at once.
@@ -69,6 +82,7 @@ use tokio::time::{Interval, MissedTickBehavior};
 
 use super::layout::{Sidecar, data_path, meta_path, name_in};
 use super::metrics::{add, bump};
+use super::spans::{ScrubSpan, SpanCursor};
 use super::{Inner, LocalCache, locked};
 
 /// The bytes a second the binary scrubs at unless the settings say otherwise.
@@ -132,6 +146,12 @@ pub struct Scrubber {
     cursor: Option<String>,
     /// Whether a round is running: the names after `cursor` are still to be taken.
     round_open: bool,
+    /// Whether the objects of the round are all taken: its spans are walked now.
+    objects_done: bool,
+    /// The spans of the batch of this round that are still to visit, in order, and the place of
+    /// the last one taken (see `spans`).
+    spans: VecDeque<ScrubSpan>,
+    span_cursor: Option<SpanCursor>,
     /// The bytes that may be read now; negative while an object bigger than a tick's worth is paid
     /// for.
     credit: i128,
@@ -153,6 +173,9 @@ impl Scrubber {
             queue: VecDeque::new(),
             cursor: None,
             round_open: false,
+            objects_done: false,
+            spans: VecDeque::new(),
+            span_cursor: None,
             credit: 0,
             ticks: 0,
             round_at: None,
@@ -232,7 +255,7 @@ impl Scrubber {
 
 impl Inner {
     /// Whether a fill of `hex` is running.
-    fn filling(&self, hex: &str) -> bool {
+    pub(super) fn filling(&self, hex: &str) -> bool {
         locked(&self.flights).contains_key(hex)
     }
 
@@ -362,16 +385,42 @@ impl Inner {
         let mut pass = ScrubPass::default();
         let mut started = false;
         while state.credit > 0 && !state.stop.load(Ordering::SeqCst) {
+            if let Some(span) = state.spans.pop_front() {
+                let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.scrub_span(&span, &state.stop, chunk)
+                }));
+                let (bytes, dropped) = match checked.unwrap_or_else(|_| self.scrub_error()) {
+                    Verdict::Intact(bytes) => (bytes, false),
+                    Verdict::Dropped(bytes) => (bytes, true),
+                    Verdict::Left => continue,
+                    Verdict::Stopped => break,
+                };
+                state.credit -= i128::from(bytes);
+                pass.scrubbed += 1;
+                pass.bytes += bytes;
+                pass.dropped += usize::from(dropped);
+                add(&self.counters.scrubbed_bytes, bytes);
+                continue;
+            }
             let Some(hex) = state.queue.pop_front() else {
                 // The batch is done: the next of the round, if it has one, in the order of the
-                // names, `SCRUB_BATCH` at a time.
+                // names, `SCRUB_BATCH` at a time; then the spans of the trees, as many at a time.
                 if state.round_open {
                     let most = self.index_bounds.scrub_batch();
-                    let names = locked(&self.index).names_after(state.cursor.as_deref(), most);
-                    if !names.is_empty() {
-                        self.index_bounds.note_scrub_names(names.len());
-                        state.cursor = names.last().cloned();
-                        state.queue = names.into();
+                    if !state.objects_done {
+                        let names = locked(&self.index).names_after(state.cursor.as_deref(), most);
+                        if !names.is_empty() {
+                            self.index_bounds.note_scrub_names(names.len());
+                            state.cursor = names.last().cloned();
+                            state.queue = names.into();
+                            continue;
+                        }
+                        state.objects_done = true;
+                    }
+                    let spans = self.extents.spans.after(state.span_cursor, most);
+                    if let Some((last, _)) = spans.last() {
+                        state.span_cursor = Some(*last);
+                        state.spans = spans.into_iter().map(|(_, span)| span).collect();
                         continue;
                     }
                     state.round_open = false;
@@ -384,6 +433,8 @@ impl Inner {
                 state.round_at = Some(state.ticks);
                 state.round_open = true;
                 state.cursor = None;
+                state.objects_done = false;
+                state.span_cursor = None;
                 continue;
             };
             // An object whose check panics is counted and skipped for this round, and the walk

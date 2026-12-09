@@ -4,9 +4,14 @@
 
 use std::time::Duration;
 
+use tierstore_fetch_api::entry::Entry as _;
+use tierstore_fetch_api::ids::PackKey;
+
 use super::super::{Core, DirItem, Entry, Errno, Kind, Looked, TREE_TTL};
 use crate::server::treefs::ino;
-use crate::server::treefs::testing::{Built, Logged, Rig, logged, open_cached, sample, sha};
+use crate::server::treefs::testing::{
+    Built, Logged, Rig, TREE_IDLE, logged, open_cached, sample, sha,
+};
 use crate::server::treefs::testing_image::image_bytes;
 use crate::server::treefs::testing_records::{
     self, C, ONE, Sample, asked_for, file, folder, put, record,
@@ -573,4 +578,67 @@ fn an_earlier_processs_handle_of_a_lazy_file_is_read_once_its_path_is_looked_up(
     );
     let said: Vec<String> = log.text().lines().map(str::to_owned).collect();
     assert_eq!(said, [stale, told], "{}", log.text());
+}
+
+/// The holds of the entries of the object `key` of the read path of `rig`, by any generation: one
+/// for each session that holds one of them.
+fn holds(rig: &Rig, key: &str) -> u32 {
+    let reads = rig.reads.as_ref().unwrap();
+    let entries = reads.store().entries_of(&PackKey(key.to_owned()));
+    entries.iter().map(|entry| entry.holders()).sum()
+}
+
+/// The bytes the sessions of the read path of `rig` reserve from its admission now.
+fn reserved(rig: &Rig) -> u64 {
+    rig.reads.as_ref().unwrap().served().reserved()
+}
+
+/// Asserts that a tree of folder records attached by a run holds the entry of each file it read,
+/// and reserves its bytes, once, while the file is open and after its close while the tree's
+/// session keeps it; that its records are held only while they are read; that the detach of its
+/// run leaves both to the tree, which a lookup of the kernel still counts, until it leaves memory
+/// once no request has named it for `fs.tree_idle_secs`, and that this lets go of the hold and the
+/// bytes of every file it kept; and that a file still open then is held until its close, and let
+/// go at it. Catches a hold or a reservation that outlives the tree, which would keep the file's
+/// entry from the evictor and its bytes from the admission for as long as the process runs.
+#[test]
+fn a_lazy_tree_lets_go_of_the_holds_and_bytes_of_its_files_when_it_leaves_memory() {
+    let (rig, tree) = rig("tfs-lazy-no-leak");
+    let _ = rig.core.attach(&tree.root.to_string(), "run-1").unwrap();
+    let (c, one) = (format!("cas/l/{}", sha(C)), format!("cas/l/{}", sha(ONE)));
+    let c_ino = walk(&rig.core, ROOT, &["a", "b", "c"]);
+    let one_ino = found(&rig.core, ROOT, "one.txt").attr.ino;
+    assert_eq!(reserved(&rig), 0, "the records read hold nothing");
+
+    let fh = open_cached(&rig.core, c_ino, false).unwrap();
+    assert_eq!(&*rig.core.read(fh, 0, 100).unwrap(), C);
+    let again = open_cached(&rig.core, c_ino, false).unwrap();
+    assert_eq!((holds(&rig, &c), reserved(&rig)), (1, C.len() as u64));
+    rig.core.release(fh);
+    rig.core.release(again);
+    assert_eq!(
+        (holds(&rig, &c), reserved(&rig)),
+        (1, C.len() as u64),
+        "closed, and kept by the tree's session"
+    );
+    let open = open_cached(&rig.core, one_ino, false).unwrap();
+    let both = (C.len() + ONE.len()) as u64;
+    assert_eq!((holds(&rig, &one), reserved(&rig)), (1, both));
+
+    assert!(rig.core.detach("run-1").is_some());
+    assert_eq!(rig.core.trees_in_memory(), 1, "its lookups are counted");
+    assert_eq!(
+        (holds(&rig, &c), holds(&rig, &one), reserved(&rig)),
+        (1, 1, both)
+    );
+    rig.clock.advance(TREE_IDLE);
+    let _ = rig.core.detach_idle();
+    assert_eq!(rig.core.trees_in_memory(), 0);
+    assert_eq!(
+        (holds(&rig, &c), holds(&rig, &one), reserved(&rig)),
+        (0, 1, ONE.len() as u64),
+        "the file kept closed let go, the open one held"
+    );
+    rig.core.release(open);
+    assert_eq!((holds(&rig, &one), reserved(&rig)), (0, 0));
 }

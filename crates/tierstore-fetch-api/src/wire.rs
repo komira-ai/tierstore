@@ -70,6 +70,10 @@ pub enum FdRole {
 }
 
 /// Why the server refused a request.
+///
+/// On the wire a refusal is its `u16` code, and [`RefusalCode::OpenEntriesFull`] its three
+/// numbers after it (`u64` each). A code a release does not know is refused as a frame
+/// ([`WireError::Invalid`]), never read as another refusal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RefusalCode {
     /// The protocol version is not one the server speaks.
@@ -84,6 +88,21 @@ pub enum RefusalCode {
     BadRegion,
     /// A request before the handshake, or a holder that is not this connection's.
     NotHandshaken,
+    /// The server's store already holds the most entries it keeps open, every one in use, so the
+    /// pack's entry was not opened: nothing was held. It may pass once other holders let go, so
+    /// the caller may ask again later.
+    OpenEntriesFull {
+        /// The most entries the store keeps open.
+        budget: u64,
+        /// The entries open, every one in use.
+        held: u64,
+        /// The entries the refused request needed open beside them.
+        needed: u64,
+    },
+    /// The pack's entry could not be opened or attached in the server's store for a reason other
+    /// than a missing pack, a bad region, an ended holder or a full budget: an I/O failure, an
+    /// entry of another size under the pack's id, a pack too large for the store.
+    EntryFailed,
 }
 
 impl RefusalCode {
@@ -95,19 +114,49 @@ impl RefusalCode {
             Self::UnknownHandle => 4,
             Self::BadRegion => 5,
             Self::NotHandshaken => 6,
+            Self::OpenEntriesFull { .. } => 7,
+            Self::EntryFailed => 8,
         }
     }
 
-    fn from_code(code: u16) -> Option<Self> {
-        Some(match code {
+    /// The refusal whose code is `code`, its numbers read from `r`; `None` for a code this
+    /// release does not know.
+    fn read(code: u16, r: &mut Reader<'_>) -> Result<Option<Self>, WireError> {
+        Ok(Some(match code {
             1 => Self::Version,
             2 => Self::ListVersionUnsupported,
             3 => Self::UnknownPack,
             4 => Self::UnknownHandle,
             5 => Self::BadRegion,
             6 => Self::NotHandshaken,
-            _ => return None,
-        })
+            7 => Self::OpenEntriesFull {
+                budget: r.u64()?,
+                held: r.u64()?,
+                needed: r.u64()?,
+            },
+            8 => Self::EntryFailed,
+            _ => return Ok(None),
+        }))
+    }
+}
+
+/// The name of the refusal; for [`RefusalCode::OpenEntriesFull`], the budget, what it holds and
+/// what the request needed.
+impl std::fmt::Display for RefusalCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OpenEntriesFull {
+                budget,
+                held,
+                needed,
+            } => write!(
+                f,
+                "OpenEntriesFull: the open-entry budget of the server's store is full: {held} \
+                 entries of {budget} held, every one in use, and the request needs {needed} more; \
+                 ask again once holders let go"
+            ),
+            other => std::fmt::Debug::fmt(other, f),
+        }
     }
 }
 
@@ -420,7 +469,19 @@ impl Frame {
                 }
                 WaitOutcome::Lost => b.u8(2),
             },
-            Message::Refused { code } => b.u16(code.code()),
+            Message::Refused { code } => {
+                b.u16(code.code());
+                if let RefusalCode::OpenEntriesFull {
+                    budget,
+                    held,
+                    needed,
+                } = code
+                {
+                    b.u64(*budget);
+                    b.u64(*held);
+                    b.u64(*needed);
+                }
+            }
         }
         if b.buf.len() > MAX_BODY {
             return Err(WireError::TooLong(b.buf.len()));
@@ -542,10 +603,13 @@ impl Frame {
             }),
             132 => Message::Ensured,
             133 => Message::Released,
-            134 => Message::Refused {
-                code: RefusalCode::from_code(r.u16()?)
-                    .ok_or(WireError::Invalid("unknown refusal code"))?,
-            },
+            134 => {
+                let code = r.u16()?;
+                Message::Refused {
+                    code: RefusalCode::read(code, &mut r)?
+                        .ok_or(WireError::Invalid("unknown refusal code"))?,
+                }
+            }
             _ => return Err(WireError::UnknownKind(kind)),
         };
         r.end()?;

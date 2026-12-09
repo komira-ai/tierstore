@@ -324,6 +324,10 @@ pub(in crate::server) struct Core {
     /// The requests served, by name, for the tests that count what reaches the core.
     #[cfg(test)]
     pub(super) served: Mutex<Vec<&'static str>>,
+    /// The opens the frontend answered and the reads served, in order, for the tests that check
+    /// what the kernel was told.
+    #[cfg(test)]
+    pub(super) answered: Mutex<Vec<super::testing::Answered>>,
     /// The times the state lock was taken.
     #[cfg(test)]
     state_locks: AtomicU64,
@@ -398,6 +402,8 @@ impl Core {
             memory_said: Mutex::new(None),
             #[cfg(test)]
             served: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            answered: Mutex::new(Vec::new()),
             #[cfg(test)]
             state_locks: AtomicU64::new(0),
             #[cfg(test)]
@@ -887,6 +893,8 @@ impl Core {
     pub(super) fn read(&self, fh: u64, offset: u64, size: u32) -> Result<ReadBuffer, Errno> {
         #[cfg(test)]
         self.note("read");
+        #[cfg(test)]
+        locked(&self.answered).push(super::testing::Answered::Read { fh, offset, size });
         let handle = self.handles.get(fh).ok_or(Errno::Inval)?;
         let (bytes, ino) = match handle.as_ref() {
             Handle::Cached { bytes, ino } => (bytes, *ino),

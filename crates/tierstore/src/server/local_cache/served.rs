@@ -198,6 +198,9 @@ pub(in crate::server) struct ServedTrees {
     handed: AtomicBool,
     /// Set from the hand-over until its first let-go of the store's entries has ended.
     letting_go: Arc<AtomicBool>,
+    /// The counts of the entries left on the volume that the takes of the write role made
+    /// ([`ServedTrees::took_over`]): how many have ended.
+    counts: tokio::sync::watch::Sender<u64>,
     engine: Arc<dyn Engine>,
     upstream: Arc<dyn Upstream>,
     admission: Admission,
@@ -481,6 +484,7 @@ impl ServedTrees {
             committer: parts.committer,
             handed: AtomicBool::new(false),
             letting_go: Arc::default(),
+            counts: tokio::sync::watch::Sender::new(0),
             engine: parts.engine,
             upstream: parts.upstream,
             admission: parts.admission,
