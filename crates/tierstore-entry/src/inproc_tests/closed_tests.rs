@@ -286,7 +286,7 @@ fn the_entries_an_earlier_process_left_are_counted_once_and_removed_first() {
 /// Removes every file of the entry whose data file is `data`, as another process's evictor does.
 fn remove_entry(data: &Path) {
     for kind in FileKind::ALL {
-        let _ = std::fs::remove_file(file_of(data, *kind));
+        let _ = std::fs::remove_file(file_of(data, kind));
     }
 }
 
