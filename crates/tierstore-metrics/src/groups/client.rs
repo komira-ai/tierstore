@@ -123,6 +123,10 @@ group! {
         journal_records: HistogramVec<()> = "journal_records",
             "Records in one batch of the cache journal.",
             COUNT;
+        cache_budget_bytes: GaugeVec<()> = "cache_budget_bytes",
+            "The cache's byte budget: the configured one, halved during the overlap.";
+        cache_free_floor_ratio: GaugeVec<()> = "cache_free_floor_ratio",
+            "The share of its file system the cache's evictor keeps free, as configured.";
         held_bytes: GaugeVec<()> = "held_bytes",
             "Bytes of the cache held by clients.";
         closed_bytes: GaugeVec<()> = "closed_bytes",

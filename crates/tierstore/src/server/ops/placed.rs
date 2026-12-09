@@ -176,7 +176,7 @@ pub(super) fn file_body(
         Err(FetchError::Read(error)) => return unanswered(key, error).map_or(Ok(None), Err),
         Err(FetchError::NotAFile(_)) => return Err(no_such_key(key)),
         Err(FetchError::Fill(error)) => return Err(unfilled(key, &error)),
-        Err(FetchError::Lost) => return Err(slow_down()),
+        Err(FetchError::Lost | FetchError::Span(_)) => return Err(slow_down()),
     };
     let Some(span) = open.span else {
         return Ok(Some(stream::empty().boxed()));

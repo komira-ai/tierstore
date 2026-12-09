@@ -173,7 +173,8 @@ fn a_closed_entry_another_process_has_open_is_kept_and_counted() {
 
 /// Asserts that a closed entry whose files cannot all be removed (a directory stands where its
 /// journal is) or whose data file cannot be opened (a link to itself stands there) is kept and
-/// counted, and the removal goes on to the next; and that an entry whose data file is already gone
+/// counted, and the removal goes on to the next, the data file of the one in the way kept (it is
+/// unlinked last, after the journal state); and that an entry whose data file is already gone
 /// leaves the count, its other files removed. Neither failure depends on the account's rights.
 #[test]
 fn a_closed_entry_that_cannot_be_removed_is_kept_and_one_already_gone_leaves_the_count() {
@@ -206,6 +207,10 @@ fn a_closed_entry_that_cannot_be_removed_is_kept_and_one_already_gone_leaves_the
     );
     assert!(gone(&vanished) && gone(&last));
     assert!(journal.is_dir(), "the entry in the way is kept");
+    assert!(
+        fixed.exists() && !file_of(&fixed, FileKind::Snapshot).exists(),
+        "its data file is unlinked last, so it is kept, and its snapshot is not"
+    );
     assert!(
         sealed.symlink_metadata().is_ok(),
         "the entry not opened is kept"

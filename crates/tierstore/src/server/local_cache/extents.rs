@@ -48,10 +48,18 @@
 //!   loads takes the ranges its sidecar says at its first use, before any of them is served or
 //!   filled (`loaded`). A read-only cache reads none: the holder of the lock owns the directory.
 //!
-//! What a power cut can leave: the cache does not sync, so a sidecar may list a range whose
-//! bytes did not reach the disk. The data is written before the sidecar, so a crash of the
-//! process cannot. A range that failed its hash leaves its bytes in the file, outside any range,
-//! until the entry goes; an entry that has no range at the end of its last fill is removed.
+//! The order of a fill: the bytes are written, then synced (`fdatasync`, the disk's
+//! `sync_data`), and only then is the range recorded, in memory and in the sidecar. A write the
+//! drive did not take is reported by the sync alone (a writeback error, as of a loop device over
+//! a file system that is full), and fails the fill as `io`: nothing is recorded over bytes that
+//! are not there, by the fill of a range, of parts, of the S3 front's tee or of its cells. The
+//! sidecar itself is not synced: one that is lost is behind the file, never ahead of it. What the
+//! drive loses after a sync said it had it, the record cannot know; a read of a span hashes it
+//! once a process before it is first served (`spans`), and the scrub hashes the spans of the
+//! trees again. A range that failed its hash leaves its bytes in the file, outside any range,
+//! until the entry goes; an entry that has no range at the end of its last fill is removed. The
+//! data file of a new entry made over the files an old entry of the name left takes the old
+//! sidecar away first (module `front`), so that no sidecar lists ranges of a file of zeros.
 
 mod counts;
 mod error;
@@ -74,6 +82,8 @@ mod fill_tests;
 mod map_tests;
 #[cfg(test)]
 mod read_tests;
+#[cfg(test)]
+mod sync_tests;
 #[cfg(test)]
 mod table_tests;
 

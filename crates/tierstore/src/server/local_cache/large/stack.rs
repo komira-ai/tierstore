@@ -23,7 +23,9 @@
 //!   the local cache holds, when the two share `local_cache.budget`: see the overlap below), or
 //!   less when the file system of `cache.root` has less free space than `local_cache.free_floor`
 //!   percent of its size, by as much as is missing (`Evicting::target_of`); while it has less, the
-//!   closed entries removed free at least what is missing. A writer beside
+//!   closed entries removed free at least what is missing. The budget and the floor are the
+//!   gauges `cache_budget_bytes` and `cache_free_floor_ratio`, and the start says them on stderr.
+//!   A writer beside
 //!   the cache on the same file system (the put directory) asks for room through the local cache
 //!   ([`LocalCache::make_room`](crate::server::local_cache::LocalCache::make_room)), which calls
 //!   [`Stack::room`]: the same pass, with the free space the writer needs in place of the floor
@@ -143,9 +145,18 @@ pub(crate) const LET_GO_PER_PASS: usize = 64;
 /// The most entries open at once, those a let-go is still closing included: an open never
 /// passes it (`InProcStore::with_open_most`); at it, an open lets go of the least recently used
 /// entry nothing uses, and is refused when every entry is in use. [`KEEP_OPEN`] is what the
-/// evictor's pass keeps; this is the ceiling between passes. Each entry holds one descriptor, so
+/// evictor's pass keeps; this is the ceiling between passes.
+///
+/// On Linux there is none (`usize::MAX`): a mount opens every pack of its tree at once and holds
+/// each entry for its life, so two mounts of trees of 1,000 packs or more passed a bound of 1,536
+/// and every open after was refused.
+#[cfg(target_os = "linux")]
+pub(crate) const OPEN_MOST: usize = usize::MAX;
+
+/// The most entries open at once (the Linux constant's docs). Each entry holds one descriptor, so
 /// with the S3 client's connections (`objstore-s3`'s `CONNECTIONS_PER_ENDPOINT`) a Mac stays well
 /// under the 10,240 descriptors past which macOS starts no program.
+#[cfg(not(target_os = "linux"))]
 pub(crate) const OPEN_MOST: usize = KEEP_OPEN + 512;
 
 /// How often the evictor's loop runs a pass.
@@ -525,7 +536,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         disk: parts.disk,
         free_floor: parts.free_floor,
         committer: committer.clone(),
-        cache,
+        cache: cache.clone(),
         evictor: Mutex::new(None),
         served: served.clone(),
     });
@@ -538,9 +549,15 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
             }
         })
     };
+    cache.cache_budget_bytes.set((), budget as f64);
+    let floor = parts.free_floor;
+    cache
+        .cache_free_floor_ratio
+        .set((), f64::from(floor) / 100.0);
     let is_evictor = evicting.take_lock();
     tracing::info!(
-        "tierstore: new cache at {}: budget {budget} bytes, evictor: {is_evictor}",
+        "tierstore: new cache at {}: budget {budget} bytes, free floor {floor} percent of the \
+         file system, evictor: {is_evictor}",
         store.dir().display()
     );
     let passes = Arc::new(Wake::default());

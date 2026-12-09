@@ -665,15 +665,36 @@ fn opened(handle: PackHandle, open: &OpenPack, region: CounterRegion) -> (Messag
     }
 }
 
-/// The refusal of an `open-pack` whose entry could not be opened or attached.
+/// The refusal of an `open-pack` whose entry could not be opened or attached. Every error has its
+/// own arm, so an error the store gains has no refusal until one is chosen for it: only a missing
+/// entry is `UnknownPack`.
 fn attach_refusal(e: &EntryError) -> RefusalCode {
     match e {
         // A region the store refuses, or one past what the server can map of the memfd.
         EntryError::BadRegion { .. } | EntryError::CountersMap { .. } => RefusalCode::BadRegion,
         // The holder ended while the pack was opened.
         EntryError::UnknownHolder { .. } => RefusalCode::NotHandshaken,
-        // The pack cannot be cached here (too large, another size under the same id, or I/O).
-        _ => RefusalCode::UnknownPack,
+        // The entry opened is gone before the holder attached it.
+        EntryError::UnknownPack { .. } => RefusalCode::UnknownPack,
+        // Every entry the store keeps open is in use: this open needs one more.
+        EntryError::TooManyOpen { open, .. } => {
+            let open = u64::try_from(*open).unwrap_or(u64::MAX);
+            RefusalCode::OpenEntriesFull {
+                budget: open,
+                held: open,
+                needed: 1,
+            }
+        }
+        // The pack cannot be cached here (too large, another size under the same id, I/O), or an
+        // error of the cells, which neither `open` nor `attach` gives.
+        EntryError::TooLarge { .. }
+        | EntryError::SizeMismatch { .. }
+        | EntryError::Io { .. }
+        | EntryError::CellOutOfRange { .. }
+        | EntryError::CellLength { .. }
+        | EntryError::NotClaimed { .. }
+        | EntryError::NotEvicting { .. }
+        | EntryError::NotReadable { .. } => RefusalCode::EntryFailed,
     }
 }
 
@@ -703,8 +724,37 @@ mod tests {
         );
     }
 
+    /// The variants of [`EntryError`], as many as the arms of [`variant`].
+    const VARIANTS: usize = 13;
+
+    /// The name of each error of the store: an arm per variant, so an error the store gains
+    /// fails to build here; once it has an arm (and [`VARIANTS`] counts it), the test below fails
+    /// until it lists one of it.
+    fn variant(e: &EntryError) -> &'static str {
+        match e {
+            EntryError::CellOutOfRange { .. } => "CellOutOfRange",
+            EntryError::CellLength { .. } => "CellLength",
+            EntryError::NotClaimed { .. } => "NotClaimed",
+            EntryError::SizeMismatch { .. } => "SizeMismatch",
+            EntryError::TooLarge { .. } => "TooLarge",
+            EntryError::NotEvicting { .. } => "NotEvicting",
+            EntryError::NotReadable { .. } => "NotReadable",
+            EntryError::UnknownPack { .. } => "UnknownPack",
+            EntryError::UnknownHolder { .. } => "UnknownHolder",
+            EntryError::BadRegion { .. } => "BadRegion",
+            EntryError::CountersMap { .. } => "CountersMap",
+            EntryError::TooManyOpen { .. } => "TooManyOpen",
+            EntryError::Io { .. } => "Io",
+        }
+    }
+
+    /// Asserts the refusal of every error of the store, one of each variant: only a missing
+    /// entry is `UnknownPack`; a full open-entry budget is `OpenEntriesFull` with the budget,
+    /// what it holds and the one more the open needs; the failures of a pack that cannot be
+    /// cached here are `EntryFailed`. Catches a full budget, or an I/O failure, told to the mount
+    /// as a pack that does not exist.
     #[test]
-    fn each_entry_error_is_refused_with_its_code() {
+    fn every_entry_error_is_refused_with_its_own_code() {
         let pack = PackId {
             key: tierstore_fetch_api::ids::PackKey("k".into()),
             root: tierstore_fetch_api::ids::PackRoot::Digest([0; 32]),
@@ -714,12 +764,65 @@ mod tests {
             groups: 1,
         };
         let io = || std::io::Error::from(std::io::ErrorKind::Other);
+        let p = || pack.clone();
         let cases = [
             (
-                EntryError::BadRegion {
-                    pack: pack.clone(),
-                    region,
+                EntryError::CellOutOfRange {
+                    pack: p(),
+                    cell: 9,
+                    cells: 1,
                 },
+                RefusalCode::EntryFailed,
+            ),
+            (
+                EntryError::CellLength {
+                    pack: p(),
+                    cell: 0,
+                    expected: 2,
+                    got: 1,
+                },
+                RefusalCode::EntryFailed,
+            ),
+            (
+                EntryError::NotClaimed { pack: p(), cell: 0 },
+                RefusalCode::EntryFailed,
+            ),
+            (
+                EntryError::SizeMismatch {
+                    pack: p(),
+                    size: 1,
+                    existing: 2,
+                },
+                RefusalCode::EntryFailed,
+            ),
+            (
+                EntryError::TooLarge { pack: p(), size: 1 },
+                RefusalCode::EntryFailed,
+            ),
+            (
+                EntryError::NotEvicting { pack: p(), cell: 0 },
+                RefusalCode::EntryFailed,
+            ),
+            (
+                EntryError::NotReadable {
+                    pack: p(),
+                    cell: 0,
+                    state: tierstore_fetch_api::cell::CellByte(0),
+                },
+                RefusalCode::EntryFailed,
+            ),
+            (
+                EntryError::UnknownPack { pack: p() },
+                RefusalCode::UnknownPack,
+            ),
+            (
+                EntryError::UnknownHolder {
+                    holder: HolderId(1),
+                },
+                RefusalCode::NotHandshaken,
+            ),
+            (
+                EntryError::BadRegion { pack: p(), region },
                 RefusalCode::BadRegion,
             ),
             (
@@ -730,30 +833,37 @@ mod tests {
                 RefusalCode::BadRegion,
             ),
             (
-                EntryError::UnknownHolder {
-                    holder: HolderId(1),
+                EntryError::TooManyOpen {
+                    pack: p(),
+                    open: 1536,
                 },
-                RefusalCode::NotHandshaken,
-            ),
-            (
-                EntryError::TooLarge {
-                    pack: pack.clone(),
-                    size: 1,
+                RefusalCode::OpenEntriesFull {
+                    budget: 1536,
+                    held: 1536,
+                    needed: 1,
                 },
-                RefusalCode::UnknownPack,
             ),
             (
                 EntryError::Io {
-                    pack,
+                    pack: p(),
                     op: "open",
                     source: io(),
                 },
-                RefusalCode::UnknownPack,
+                RefusalCode::EntryFailed,
             ),
         ];
-        for (e, code) in cases {
-            assert_eq!(attach_refusal(&e), code, "{e}");
+        let mut seen = std::collections::BTreeSet::new();
+        for (e, code) in &cases {
+            assert_eq!(attach_refusal(e), *code, "{e}");
+            assert!(seen.insert(variant(e)), "{e} is listed twice");
         }
+        let unknown: Vec<&str> = cases
+            .iter()
+            .filter(|(e, _)| attach_refusal(e) == RefusalCode::UnknownPack)
+            .map(|(e, _)| variant(e))
+            .collect();
+        assert_eq!(unknown, ["UnknownPack"]);
+        assert_eq!(seen.len(), VARIANTS, "every variant is listed once");
     }
 
     #[test]

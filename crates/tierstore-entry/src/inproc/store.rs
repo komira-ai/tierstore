@@ -42,6 +42,7 @@ use tierstore_journal::{BootId, DirFiles, EntryFiles, FileKind};
 use super::closed::{self, Closed};
 #[cfg(test)]
 use super::fold_hooks::{FoldHooks, Step};
+use super::holes::REMOVAL_ORDER;
 use super::{InProcEntry, lock};
 use crate::layout::{StoreError, entry_dir, packs_dir, region_end, unlink};
 
@@ -556,25 +557,47 @@ impl EntryStore for InProcStore {
     }
 
     /// Removes an unheld entry from the store and unlinks its data file, journal and snapshot.
-    /// A file already gone counts as unlinked; a failure leaves the entry listed, and a retry
-    /// unlinks what is left. The lock of the old data file is released when the last reference to
-    /// the entry drops; the next [`EntryStore::open`] of the pack makes new files.
+    /// A file already gone counts as unlinked; a failure puts the entry back in the map, listed,
+    /// and a retry unlinks what is left. The lock of the old data file is released when the last
+    /// reference to the entry drops; the next [`EntryStore::open`] of the pack makes new files.
+    ///
+    /// The entry's journal is retired before the unlinks ([`InProcEntry::retire`]): a fill or the
+    /// committer may still hold the entry, and its journal and snapshot are written by path, which
+    /// the pack's next entry takes; a commit or fold of the removed entry would then mark its cells
+    /// `present` over the next entry's data file, a hole, read as zeros. The retirement waits for a
+    /// commit that is running, its `fdatasync`s included, so it runs as a let-go's fold does:
+    /// without the map, the entry out of it and its pack marked closing ([`Entries::closing`]), so
+    /// an open of the pack waits for the removal and every other call of the store goes on. An
+    /// entry put back after a failed unlink stays retired: what it publishes from then on is not
+    /// made durable, and is fetched again after a restart.
     fn remove(&self, pack: &PackId) -> Result<bool, EntryError> {
-        let mut map = lock(&self.entries);
-        let Some(entry) = map.open.get(pack) else {
-            return Ok(false);
+        let entry = {
+            let mut map = lock(&self.entries);
+            let btree_map::Entry::Occupied(slot) = map.open.entry(pack.clone()) else {
+                return Ok(false);
+            };
+            if slot.get().holders() > 0 {
+                return Ok(false);
+            }
+            let entry = slot.remove();
+            map.closing.insert(pack.clone());
+            entry
         };
-        if entry.holders() > 0 {
-            return Ok(false);
+        let _closing = Closing {
+            store: self,
+            pack: pack.clone(),
+        };
+        entry.retire();
+        for file in REMOVAL_ORDER {
+            if let Err(source) = unlink(&entry.path(file)) {
+                lock(&self.entries).open.insert(pack.clone(), entry);
+                return Err(EntryError::Io {
+                    pack: pack.clone(),
+                    op: "unlink entry file",
+                    source,
+                });
+            }
         }
-        for file in FileKind::ALL {
-            unlink(&entry.path(file)).map_err(|source| EntryError::Io {
-                pack: pack.clone(),
-                op: "unlink entry file",
-                source,
-            })?;
-        }
-        map.open.remove(pack);
         Ok(true)
     }
 

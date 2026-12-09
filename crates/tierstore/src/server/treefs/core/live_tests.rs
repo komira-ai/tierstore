@@ -209,29 +209,30 @@ async fn a_request_that_finds_the_cache_read_only_fails_and_the_announcement_sta
     drop(rest);
 }
 
-/// Asserts that a core whose successor is taking over sends no announcement: its thread finds the
-/// hold on and rests (the test waits for that rest, so the thread's look at the hold is made while
-/// it is on), `settled` is `Unavailable` while the hold is on, and the hold of the earlier start is
-/// not ended. A hand-over that did not complete lets the hold go, and the thread sends the
-/// announcement, once.
+/// Asserts that a core whose successor is taking over sends no announcement: `settled` is
+/// `Unavailable` while the hold is on, and the thread rests (at least once, which the test waits
+/// for before it lets the hold go) without ending the hold of the earlier start. A hand-over that
+/// did not complete lets the hold go, and the thread sends the announcement, once.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_held_core_sends_no_announcement_until_the_hold_is_let_go() {
     let live = Live::new("tfs-live-held").await;
     let created = held_placement(&live);
-    let (resting, rested) = mpsc::channel::<()>();
-    let resting = Mutex::new(resting);
-    let pause = Arc::new(move |_: Duration| {
-        let _ = resting.lock().unwrap().send(());
-    });
+    let rests = Arc::new(AtomicUsize::new(0));
+    let pause = {
+        let rests = Arc::clone(&rests);
+        Arc::new(move |_: Duration| {
+            rests.fetch_add(1, Ordering::SeqCst);
+            std::thread::yield_now();
+        })
+    };
     let core = core_over(&live, pause);
     core.hold(true);
     core.tell_live_later().unwrap();
-    let rested = tokio::task::spawn_blocking(move || rested.recv());
-    within("the thread rested while the core is held", rested)
-        .await
-        .unwrap()
-        .unwrap();
     assert_eq!(core.settled(), Err(AskError::Unavailable));
+    until("the thread rests while the core is held", || {
+        rests.load(Ordering::SeqCst) > 0
+    })
+    .await;
     assert_eq!(held(&live, &created), 1);
     core.hold(false);
     until("the announcement ends the hold", || {
@@ -242,6 +243,40 @@ async fn a_held_core_sends_no_announcement_until_the_hold_is_let_go() {
     tokio::task::spawn_blocking(move || settled.settled().unwrap())
         .await
         .unwrap();
+}
+
+/// Asserts that the thread of a core whose successor is taking over rests while the hold is on and
+/// sends nothing then: its first pause is reached with the hold on (the thread rests on
+/// `Unavailable`, not on a failed attempt), the hold of the earlier start is still there, and once
+/// the hold is let go the thread sends the announcement, which ends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_thread_of_a_held_core_rests_until_the_hold_is_let_go() {
+    let live = Live::new("tfs-live-held-rests").await;
+    let created = held_placement(&live);
+    let (entering, entered) = mpsc::channel::<()>();
+    let entering = Mutex::new(Some(entering));
+    // The first pause says the thread rested; every pause gives the processor back, as the
+    // thread tries again at once.
+    let pause = Arc::new(move |_: Duration| {
+        if let Some(entering) = entering.lock().unwrap().take() {
+            let _ = entering.send(());
+        }
+        std::thread::yield_now();
+    });
+    let core = core_over(&live, pause);
+    core.hold(true);
+    core.tell_live_later().unwrap();
+    let rested = tokio::task::spawn_blocking(move || entered.recv());
+    within("the thread rested while the core was held", rested)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(held(&live, &created), 1);
+    core.hold(false);
+    until("the announcement ends the hold", || {
+        held(&live, &created) == 0
+    })
+    .await;
 }
 
 /// Asserts that the sending of the announcement ends when the core is gone, with nothing sent: the

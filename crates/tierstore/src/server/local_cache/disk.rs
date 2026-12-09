@@ -1,6 +1,7 @@
 //! The calls the local cache makes on the file system that a test must be able to replace: the
 //! free space (so that a test sets how full the disk is), the create-only link, the link count
-//! and the time of a file, and the write of a chunk of a put to its stage file. Everything else
+//! and the time of a file, the write of a chunk of a put to its stage file, and the sync of the
+//! data file of an entry by extents before its range is recorded. Everything else
 //! the cache does with `std::fs` on a directory of its own.
 
 use std::io;
@@ -74,6 +75,18 @@ pub trait Disk: Send + Sync {
     /// ends of fills.
     fn finish_stage<'a>(&'a self, file: &'a mut tokio::fs::File) -> BoxFuture<'a, io::Result<()>> {
         async move { tokio::io::AsyncWriteExt::flush(file).await }.boxed()
+    }
+
+    /// Makes what was written to the data file `file` of an entry by extents durable
+    /// (`fdatasync`), before its range is recorded as filled: a write the kernel failed to put on
+    /// the drive after `pwrite` returned (a writeback error, which only a sync reports) is then a
+    /// failed fill, not a range recorded over bytes that are not there. It is a call of the disk
+    /// so that a test can make it fail, or lose what was written.
+    ///
+    /// # Errors
+    /// What the system said: the bytes may not be on the drive.
+    fn sync_data(&self, file: &std::fs::File) -> io::Result<()> {
+        file.sync_data()
     }
 }
 

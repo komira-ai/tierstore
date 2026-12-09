@@ -163,10 +163,11 @@ async fn s3_get_of_a_large_object_goes_through_the_engine_in_a_started_server() 
         1,
         "{page}"
     );
-    assert!(
-        page.contains("tierstore_cache_entries_open_limit 1536\n"),
-        "{page}"
+    let limit = format!(
+        "tierstore_cache_entries_open_limit {}\n",
+        crate::server::local_cache::large::stack::OPEN_MOST
     );
+    assert!(page.contains(&limit), "{page}");
     assert!(
         page.contains("tierstore_upstream_connections_limit 64\n"),
         "{page}"

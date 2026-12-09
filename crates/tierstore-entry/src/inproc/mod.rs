@@ -40,6 +40,7 @@ mod closed;
 mod entry;
 #[cfg(test)]
 pub(crate) mod fold_hooks;
+mod holes;
 mod read;
 mod store;
 

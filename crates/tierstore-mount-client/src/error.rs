@@ -37,14 +37,16 @@ pub enum ClientError {
     #[error("the holder was released")]
     Released,
     /// The server refused the handshake: the client serves no request any more.
-    #[error("the server refused the handshake: {0:?}")]
+    #[error("the server refused the handshake: {0}")]
     HandshakeRefused(RefusalCode),
     /// The server refused `release`.
-    #[error("the server refused release: {0:?}")]
+    #[error("the server refused release: {0}")]
     ReleaseRefused(RefusalCode),
     /// The server refused `open-pack` (an unknown tree or pack, a list that is not L2, a pack of
-    /// another cell size, a region it would not attach): the reader's miss path.
-    #[error("the server refused open-pack of {pack:?}: {code:?}")]
+    /// another cell size, a region it would not attach, an entry its store could not open): the
+    /// reader's miss path; or its store's open-entry budget is full
+    /// ([`RefusalCode::OpenEntriesFull`]), which may pass, and the words say how full.
+    #[error("the server refused open-pack of {pack:?}: {code}")]
     OpenRefused {
         /// The pack.
         pack: PackId,

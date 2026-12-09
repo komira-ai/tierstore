@@ -43,7 +43,7 @@ fn pack_at(served: &Served, run: &str, index: u32) -> PackId {
 /// the second once the first has handed its writes over: the second's `Mount` is answered with the
 /// tree's directory, through a session that holds the pack in the second's store, not
 /// `UNAVAILABLE` "the tree could not be opened: tree pack 0: the server refused open-pack of ...:
-/// UnknownPack"; and the first holds no entry of the pack any more. Catches a successor that cannot
+/// EntryFailed"; and the first holds no entry of the pack any more. Catches a successor that cannot
 /// open a pack until the instance it took over from has exited.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn after_the_hand_over_the_second_instance_mounts_a_tree_whose_pack_the_first_had_open() {
@@ -130,7 +130,8 @@ async fn after_the_hand_over_the_first_instance_opens_no_tree_again() {
 
 /// Asserts that an entry still in use when the first instance hands over (here a reference the
 /// test keeps, as a fill under way keeps one) stays locked: the second instance's `Mount` is
-/// answered `UNAVAILABLE` with the `open-pack` refusal, and once the use has ended and a let-go
+/// answered `UNAVAILABLE` with the `open-pack` refusal `EntryFailed` (the data file is locked: an
+/// I/O failure, not a pack that does not exist), and once the use has ended and a let-go
 /// has run (the evictor's pass runs one), the next `Mount` of the second instance mounts the tree.
 /// Catches a let-go that unlocks an entry still in use, or a successor that never retries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -151,7 +152,7 @@ async fn an_entry_in_use_at_the_hand_over_is_let_go_once_its_use_has_ended() {
     assert_eq!(
         why,
         format!(
-            "the tree could not be opened: tree pack 0: the server refused open-pack of {pack:?}: UnknownPack"
+            "the tree could not be opened: tree pack 0: the server refused open-pack of {pack:?}: EntryFailed"
         )
     );
     drop(in_use);
