@@ -1,11 +1,11 @@
 //! The calls the local cache makes on the file system that a test must be able to replace: the
 //! free space (so that a test sets how full the disk is), the create-only link, the link count
-//! and the time of a file, the write of a chunk of a put to its stage file, and the sync of the
-//! data file of an entry by extents before its range is recorded. Everything else
-//! the cache does with `std::fs` on a directory of its own.
+//! and the time of a file, the making of a stage file, the write of a chunk of a put to its stage
+//! file, and the sync of the data file of an entry by extents before its range is recorded.
+//! Everything else the cache does with `std::fs` on a directory of its own.
 
 use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt as _};
 use std::path::Path;
 
 use futures::FutureExt as _;
@@ -57,6 +57,26 @@ pub trait Disk: Send + Sync {
     /// # Errors
     /// What the system said.
     fn touch(&self, path: &Path, millis: u64) -> io::Result<()>;
+
+    /// Makes the stage file `path`, which must not exist yet, read-only for everyone (mode 0444
+    /// whatever the umask: the descriptor that made it can still write), for a fill, the copy of a
+    /// read or a put to be written to. The default makes it; it is a call of the disk so that a
+    /// test can make it wait or fail.
+    fn create_stage<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, io::Result<tokio::fs::File>> {
+        async move {
+            let file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o444)
+                .open(path)
+                .await?;
+            // The mode given to `open` is cut by the umask: set it, so that it is 0444 for any.
+            file.set_permissions(std::fs::Permissions::from_mode(0o444))
+                .await?;
+            Ok(file)
+        }
+        .boxed()
+    }
 
     /// Appends `bytes` to the stage file `file`, which the copy of a put is written to. The
     /// default writes it; it is a call of the disk so that a test can make a write wait or fail.

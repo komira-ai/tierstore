@@ -379,7 +379,8 @@ async fn a_reader_that_goes_away_mid_body_leaves_no_entry() {
     for _ in 0..3 {
         let _ = body.next().await.unwrap().unwrap();
     }
-    assert_eq!(tee.staged(), 1);
+    // The copy's writer makes its stage file off the reader's way.
+    until("the copy has its stage file", || tee.staged() == 1).await;
     drop(body);
     tee.settled().await;
     assert_eq!(tee.cache.held(), (0, 0));
@@ -932,6 +933,9 @@ async fn a_body_that_does_not_hash_is_cut_on_the_wire_before_its_length() {
 
 #[path = "tee_failure_tests.rs"]
 mod failures;
+
+#[path = "tee_stage_tests.rs"]
+mod stage;
 
 #[path = "tee_verify_tests.rs"]
 mod verify;
