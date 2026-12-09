@@ -8,19 +8,19 @@ use std::time::Duration;
 use bytes::Bytes;
 use sha2::{Digest as _, Sha256};
 use tierstore_fetch_api::clock::ManualClock;
-use tierstore_fetch_api::entry::{EntrySpec, EntryStore as _};
+use tierstore_fetch_api::entry::{Entry as _, EntrySpec, EntryStore as _};
 use tierstore_fetch_api::fake::{FakeObject, FakeUpstream};
 use tierstore_fetch_api::ids::{PackId, PackKey, PackRoot};
 use tierstore_fetch_api::upstream::{Located, Location, NotDefinitive, UpstreamError};
 use tierstore_format::ids::Generation;
-use tierstore_journal::BootId;
+use tierstore_journal::{BootId, FileKind};
 use tierstore_testkit::dir::TestDir;
 
 use super::super::super::large::stack::{self, Stack, StackParts};
 use super::super::super::large::testing::{MIB, hot};
 use super::super::super::large::upstream::STORE;
 use super::super::super::testing::FakeDisk;
-use super::{ObjectError, ObjectSession, RECORD_LIMIT};
+use super::{FILES_KEPT, ObjectError, ObjectFile, ObjectSession, RECORD_LIMIT};
 
 /// The generation every object of these tests is stored at.
 const GENERATION: Generation = Generation([3; 16]);
@@ -266,6 +266,44 @@ async fn a_file_that_does_not_hash_is_refused_and_its_entry_removed() {
     assert_eq!(rig.gets(), ["cas/l/b", "cas/l/b"]);
 }
 
+/// Asserts that a file whose bytes do not hash is refused, and holds nothing after, when its entry
+/// cannot be removed: the entry stays listed with the bytes it was filled with, and the next check
+/// reads them from it with no part of the cold store, is refused again, and removes it once it can.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_does_not_hash_is_refused_when_its_entry_cannot_be_removed() {
+    let rig = Rig::new("objects-file-bad-kept");
+    rig.put("cas/l/b", b"other");
+    let want = digest(b"right");
+    let store = rig.stack.store();
+    let id = Rig::id("cas/l/b");
+    store
+        .open(&EntrySpec {
+            pack: id.clone(),
+            size: 5,
+        })
+        .unwrap();
+    // A non-empty directory where the snapshot's temporary file would be cannot be unlinked.
+    let blocker = store.entry(&id).unwrap().path(FileKind::SnapshotTemp);
+    std::fs::create_dir(&blocker).unwrap();
+    std::fs::write(blocker.join("x"), b"x").unwrap();
+
+    let refused = rig.session.file("cas/l/b", 5, &want).await;
+    assert!(matches!(
+        refused,
+        Err(ObjectError::Mismatch { size: 5, .. })
+    ));
+    assert!(rig.session.kept("cas/l/b").is_none());
+    assert!(store.get(&id).is_some(), "the entry is still listed");
+    assert_eq!((holders(&rig, "cas/l/b"), reserved(&rig.stack)), (0, 0));
+
+    std::fs::remove_dir_all(&blocker).unwrap();
+    let refused = rig.session.file("cas/l/b", 5, &want).await;
+    assert!(matches!(refused, Err(ObjectError::Mismatch { .. })));
+    assert_eq!(rig.gets(), ["cas/l/b"], "read again from its entry");
+    assert!(store.get(&id).is_none());
+    assert_eq!(reserved(&rig.stack), 0);
+}
+
 /// Asserts that a file of no bytes asks the cold store nothing, and reads nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_of_no_bytes_asks_nothing() {
@@ -446,4 +484,169 @@ async fn a_file_lost_at_its_fill_fails_its_read() {
     );
     assert!(rig.session.kept("cas/l/l").is_none());
     assert!(rig.gets().is_empty());
+}
+
+/// The holders of the entry of the object `key` in the store of `rig`; none when it has no entry
+/// of it.
+fn holders(rig: &Rig, key: &str) -> u32 {
+    let entry = rig.stack.store().entry(&Rig::id(key));
+    entry.map_or(0, |entry| entry.holders())
+}
+
+/// The bytes the sessions of the read path of `stack` reserve from its admission now.
+fn reserved(stack: &Stack) -> u64 {
+    stack.served().reserved()
+}
+
+/// The key of the `n`th file of [`a_file_holds_its_entry_and_bytes_once_until_closed_and_let_go`].
+fn nth(n: usize) -> String {
+    format!("cas/l/{n}")
+}
+
+/// The bytes of the `n`th file there: eight, its number.
+fn nth_bytes(n: usize) -> Vec<u8> {
+    format!("{n:08}").into_bytes()
+}
+
+/// Checks the `n`th file there through `session`.
+async fn check_nth(session: &ObjectSession, n: usize) -> Arc<ObjectFile> {
+    let bytes = nth_bytes(n);
+    let size = bytes.len() as u64;
+    session.file(&nth(n), size, &digest(&bytes)).await.unwrap()
+}
+
+/// Asserts that a file holds its entry, and reserves its bytes, once however often it is checked,
+/// while it is open and after its close while the session keeps it among the [`FILES_KEPT`]; that
+/// the check of the file one past the bound lets go of the hold and the bytes of the one used
+/// longest ago, at once when it is closed and at its close when it is still open; and that the
+/// end of the session (its tree leaving memory) lets go of every hold and every byte. Catches a
+/// hold or a reservation that outlives the file, which would keep its entry from the evictor and
+/// its bytes from the admission for as long as the process runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_holds_its_entry_and_bytes_once_until_closed_and_let_go() {
+    const SIZE: u64 = 8;
+    let rig = Rig::new("objects-no-leak");
+    for n in 0..=FILES_KEPT + 1 {
+        rig.put(&nth(n), &nth_bytes(n));
+    }
+    let open = check_nth(&rig.session, 0).await;
+    let again = check_nth(&rig.session, 0).await;
+    assert!(Arc::ptr_eq(&open, &again));
+    assert_eq!((holders(&rig, &nth(0)), reserved(&rig.stack)), (1, SIZE));
+    drop((open, again));
+    assert_eq!(
+        (holders(&rig, &nth(0)), reserved(&rig.stack)),
+        (1, SIZE),
+        "closed, and kept"
+    );
+
+    let one = check_nth(&rig.session, 1).await;
+    for n in 2..FILES_KEPT {
+        drop(check_nth(&rig.session, n).await);
+    }
+    let kept = FILES_KEPT as u64 * SIZE;
+    assert_eq!((holders(&rig, &nth(0)), reserved(&rig.stack)), (1, kept));
+    drop(check_nth(&rig.session, FILES_KEPT).await);
+    assert_eq!(
+        (holders(&rig, &nth(0)), reserved(&rig.stack)),
+        (0, kept),
+        "the closed file used longest ago let go"
+    );
+    drop(check_nth(&rig.session, FILES_KEPT + 1).await);
+    assert!(rig.session.kept(&nth(1)).is_none());
+    assert_eq!(
+        (holders(&rig, &nth(1)), reserved(&rig.stack)),
+        (1, kept + SIZE),
+        "the open file no longer kept, held until its close"
+    );
+    drop(one);
+    assert_eq!((holders(&rig, &nth(1)), reserved(&rig.stack)), (0, kept));
+
+    let Rig {
+        session,
+        stack,
+        _dir: dir,
+        ..
+    } = rig;
+    drop(session);
+    assert_eq!(reserved(&stack), 0);
+    let held: Vec<usize> = (0..=FILES_KEPT + 1)
+        .filter(|n| {
+            let entry = stack.store().entry(&Rig::id(&nth(*n)));
+            entry.is_some_and(|entry| entry.holders() > 0)
+        })
+        .collect();
+    assert!(held.is_empty(), "still held: {held:?}");
+    drop(stack);
+    drop(dir);
+}
+
+/// Asserts that a record holds its entry and its bytes only while it is read, and that a check that
+/// fails (bytes that are not the digest's, an object lost at its fill, one the cache cannot hold)
+/// leaves no hold and no byte reserved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_read_and_a_failed_check_hold_nothing_after() {
+    let rig = Rig::budget("objects-no-leak-failed", 8 * MIB);
+    let record = b"a folder record".as_slice();
+    rig.put("trees/r", record);
+    let _ = rig
+        .session
+        .record("trees/r", &digest(record))
+        .await
+        .unwrap();
+    assert_eq!((holders(&rig, "trees/r"), reserved(&rig.stack)), (0, 0));
+
+    rig.put("cas/l/b", b"other");
+    let refused = rig.session.file("cas/l/b", 5, &digest(b"right")).await;
+    assert!(matches!(refused, Err(ObjectError::Mismatch { .. })));
+    assert_eq!((holders(&rig, "cas/l/b"), reserved(&rig.stack)), (0, 0));
+
+    rig.put("cas/l/l", b"lost");
+    let key = PackKey("cas/l/l".to_owned());
+    let location = Location {
+        generation: GENERATION,
+        size: Some(4),
+        sources: vec![hot(4)],
+        conflicts: Vec::new(),
+    };
+    rig.upstream
+        .script_locate(key.clone(), Ok(Located::Found(location)));
+    rig.upstream.script_locate(key, Ok(Located::DefinitiveMiss));
+    let lost = rig.session.file("cas/l/l", 4, &digest(b"lost")).await;
+    assert!(matches!(lost, Err(ObjectError::Read { .. })));
+    assert_eq!((holders(&rig, "cas/l/l"), reserved(&rig.stack)), (0, 0));
+
+    rig.put_sized("cas/l/huge", b"", 9 * MIB);
+    let refused = rig.session.file("cas/l/huge", 9 * MIB, &[0; 32]).await;
+    assert!(matches!(refused, Err(ObjectError::Refused { .. })));
+    assert_eq!(reserved(&rig.stack), 0);
+}
+
+/// Asserts that two checks of one file at once, however they interleave (both fetch it, or the
+/// second finds the first's), leave once both are closed one hold of its entry and its bytes
+/// reserved once, by the file the session keeps; and that the end of the session lets go of both.
+/// Catches a hold or a reservation of the check that is not kept outliving its file.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_checks_of_one_file_at_once_leave_one_hold_and_its_bytes_once() {
+    let rig = Rig::new("objects-no-leak-twice");
+    let bytes = nth_bytes(0);
+    let size = bytes.len() as u64;
+    rig.put(&nth(0), &bytes);
+    let (first, second) = tokio::join!(check_nth(&rig.session, 0), check_nth(&rig.session, 0));
+    assert_eq!(first.read(0, size).await.unwrap(), bytes);
+    assert_eq!(second.read(0, size).await.unwrap(), bytes);
+    drop((first, second));
+    assert_eq!((holders(&rig, &nth(0)), reserved(&rig.stack)), (1, size));
+    let Rig {
+        session,
+        stack,
+        _dir: dir,
+        ..
+    } = rig;
+    drop(session);
+    assert_eq!(reserved(&stack), 0);
+    let entry = stack.store().entry(&Rig::id(&nth(0)));
+    assert!(entry.is_none_or(|entry| entry.holders() == 0));
+    drop(stack);
+    drop(dir);
 }
