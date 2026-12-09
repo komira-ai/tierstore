@@ -71,6 +71,11 @@ impl Front {
         }
     }
 
+    /// The cache's `/metricz` page, with the read path's families after its own.
+    pub(super) fn page(&self) -> String {
+        self.rig.cache.metrics()
+    }
+
     /// A signed GET of `key`: the status and the body.
     pub(super) async fn get(&self, key: &str) -> (StatusCode, Vec<u8>) {
         let uri = format!("/{BUCKET}/{key}");
@@ -536,7 +541,7 @@ async fn entries_left_by_an_earlier_process_are_removed_oldest_first_past_the_bu
 
 /// Opens the pack `key` of `cells` cells in the store of `stack` and publishes every cell, as a
 /// fill does: the path of its data file. Nothing holds the entry or uses it once this returns.
-fn written(stack: &Stack, key: &str, cells: u32) -> PathBuf {
+pub(super) fn written(stack: &Stack, key: &str, cells: u32) -> PathBuf {
     let spec = EntrySpec {
         pack: pack_id(key, generation(1)),
         size: u64::from(cells) * MIB,

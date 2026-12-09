@@ -1,6 +1,6 @@
-//! `evict(target)` (section 7, 5.1, 8): whole unheld entries by LRU, then cell-group eviction of
-//! held entries, the reader wait and its timeout, one journaled punch per entry, and the grace
-//! window.
+//! `evict(target)` and `evict_to` (section 7, 5.1, 8): whole unheld entries by LRU, then
+//! cell-group eviction of held entries, the reader wait and its timeout, one journaled punch per
+//! entry, and the grace window.
 //!
 //! Section 14 rows: "Live reader stuck beyond `evict_wait`: won cells restored `present`, nothing
 //! journaled, `evict_timeouts_total` increments"; "Crash after a batched PUNCH fsync and
@@ -82,6 +82,45 @@ fn nothing_is_evicted_when_use_is_at_the_target() {
     assert!(store.removals.lock().unwrap().is_empty());
     assert_eq!((r.used_before, r.used_after), (12 * MIB, 12 * MIB));
     assert_eq!(rig.metrics.evictions_total.with(()).get(), 0);
+}
+
+/// Asserts that `evict_to(unheld_target, target)` removes whole unheld entries by LRU down to
+/// the lower target and punches no held cell while the use is at most `target`; that once the
+/// unheld entries are gone, a use past `target` is punched down to it and no further; and that an
+/// `unheld_target` above `target` removes unheld entries down to `target`, as `evict` does.
+/// Catches a caller's low water mark that punches the cells of held entries (in use by a mount)
+/// below the budget, and one that stops removing unheld entries at the budget.
+#[test]
+fn evict_to_removes_unheld_entries_to_the_lower_target_and_held_cells_past_the_higher() {
+    let store = TestStore::new();
+    three_unheld(&store);
+    let held = mem(4, 16, 0..16);
+    held.hold(HOLDER);
+    store.insert(held.clone());
+    let rig = Rig::plain(store.clone());
+
+    // 28 cells used: the unheld entries go down to 14 (all three, least recently used first), and
+    // the 16 cells of the held entry stay, within the target of 20.
+    let r = rig.evictor.evict_to(14 * MIB, 20 * MIB).unwrap();
+    assert_eq!(*store.removals.lock().unwrap(), [pack(2), pack(3), pack(1)]);
+    assert_eq!((r.entries_removed, r.removed_bytes), (3, 12 * MIB));
+    assert_eq!((r.used_before, r.used_after), (28 * MIB, 16 * MIB));
+    assert_eq!((r.cells_punched, r.journal_syncs), (0, 0));
+    assert_eq!(states(held.as_ref(), 0..16), [Present; 16]);
+
+    // Past the target, the held entry's one group is punched.
+    let r = rig.evictor.evict_to(0, 8 * MIB).unwrap();
+    assert_eq!((r.entries_removed, r.cells_punched), (0, 16));
+    assert_eq!((r.used_before, r.used_after), (16 * MIB, 0));
+    assert_eq!(states(held.as_ref(), 0..16), [Absent; 16]);
+
+    // An unheld target above the target is the target.
+    let store = TestStore::new();
+    three_unheld(&store);
+    let rig = Rig::plain(store.clone());
+    let r = rig.evictor.evict_to(12 * MIB, 4 * MIB).unwrap();
+    assert_eq!(*store.removals.lock().unwrap(), [pack(2), pack(3)]);
+    assert_eq!((r.used_before, r.used_after), (12 * MIB, 4 * MIB));
 }
 
 #[test]
