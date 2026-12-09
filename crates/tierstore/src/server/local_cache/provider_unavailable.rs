@@ -17,8 +17,9 @@
 //!   placement of (the process started after the source's `Prepare`).
 //! - `tree_gone`: a `Mount` whose source's placement had ended without a release; it is prepared
 //!   again.
-//! - `read_failed`: a `Mount` whose preparation could not read the tree's sidecar or list (an
-//!   upstream error, or no answer within `fetch_timeout`); it is begun again.
+//! - `read_failed`: a `Mount` whose preparation could not read the tree's sidecar or list, list its
+//!   roots or write its root (the store failed the call, or its client's `request_timeout`
+//!   passed); it is begun again.
 //! - `store_failed`: a `Mount` whose preparation the tree store could not make now (too many
 //!   placements, trees off or read-only, a disk error); it is begun again.
 //! - `not_released`: a `Release` or a `Sweep` whose placement the store could not remove now.
