@@ -724,8 +724,12 @@ mod tests {
         );
     }
 
+    /// The variants of [`EntryError`], as many as the arms of [`variant`].
+    const VARIANTS: usize = 13;
+
     /// The name of each error of the store: an arm per variant, so an error the store gains
-    /// fails to build here until the test below lists it.
+    /// fails to build here; once it has an arm (and [`VARIANTS`] counts it), the test below fails
+    /// until it lists one of it.
     fn variant(e: &EntryError) -> &'static str {
         match e {
             EntryError::CellOutOfRange { .. } => "CellOutOfRange",
@@ -859,6 +863,7 @@ mod tests {
             .map(|(e, _)| variant(e))
             .collect();
         assert_eq!(unknown, ["UnknownPack"]);
+        assert_eq!(seen.len(), VARIANTS, "every variant is listed once");
     }
 
     #[test]

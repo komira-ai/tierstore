@@ -7,9 +7,9 @@
 //! engine with its class, client and rank and its runs clipped to the pack, and not at all when none
 //! is inside; every refusal of `open-pack` has its exact code (unknown tree, a list that is not L2,
 //! no such pack, another cell size, a bad or changed region, an entry that cannot be opened or has
-//! no descriptors, a full open-entry budget with its numbers, another holder) and takes no hold; another holder's handle is refused; two
-//! concurrent `open-pack`s of one pack get one handle and one hold; a listening socket serves
-//! connections.
+//! no descriptors, a full open-entry budget with its numbers, another holder) and takes no hold;
+//! another holder's handle is refused; two concurrent `open-pack`s of one pack get one handle and
+//! one hold; a listening socket serves connections.
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
