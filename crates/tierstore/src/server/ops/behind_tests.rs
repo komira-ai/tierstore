@@ -39,6 +39,11 @@ struct Node {
 
 /// The node over `cache`, its outbox in the rig's directory, opened as a start opens it.
 fn node(rig: &Rig, cache: &LocalCache) -> Node {
+    node_with(rig, cache, 100)
+}
+
+/// The same, with at most `max_records` records not yet passed.
+fn node_with(rig: &Rig, cache: &LocalCache, max_records: usize) -> Node {
     let settings = OutboxSettings {
         path: rig.dir.path().join("outbox"),
         lanes: LaneConfig {
@@ -49,7 +54,7 @@ fn node(rig: &Rig, cache: &LocalCache) -> Node {
             copy_parallel: NonZeroUsize::MIN,
             retry_min: Duration::from_millis(1),
             retry_max: Duration::from_millis(1),
-            max_records: NonZeroUsize::MIN.saturating_add(99),
+            max_records: NonZeroUsize::new(max_records).unwrap(),
         },
     };
     let files: Arc<dyn LaneFiles> = Arc::new(DirLaneFiles::new(settings.path.clone()));
@@ -295,6 +300,7 @@ async fn a_listing_on_the_writing_node_shows_its_own_writes() {
     let reply = node.call("DELETE", "/wb/c", &[PAGE], b"").await;
     assert_eq!(reply.status, StatusCode::NO_CONTENT);
     assert_eq!(node.listed("").await, ["wb/a", "wb/b", "wb/d", "wb/e"]);
+    assert_eq!(node.listed("&max-keys=1").await, ["wb/a"]);
     assert_eq!(node.listed("&max-keys=2").await, ["wb/a", "wb/b"]);
     let rest = node.listed("&max-keys=2&start-after=wb%2Fb").await;
     assert_eq!(rest, ["wb/d", "wb/e"]);
@@ -370,11 +376,88 @@ async fn a_write_through_of_a_key_with_a_record_not_yet_passed_is_503() {
         .put("other/copy", &[("x-amz-copy-source", &source)], b"")
         .await;
     assert_eq!(copy.status, StatusCode::SERVICE_UNAVAILABLE);
+    let complete = node.call("POST", "/wb/o?uploadId=u1", &[], b"").await;
+    assert_eq!(complete.status, StatusCode::SERVICE_UNAVAILABLE);
+    rig.put("other/plain", b"plain").await;
+    let plain_source = format!("/{BUCKET}/other/plain");
+    let free = node
+        .put("other/copy", &[("x-amz-copy-source", &plain_source)], b"")
+        .await;
+    assert_eq!(free.status, StatusCode::OK, "{}", free.body);
+    let bad = node
+        .put("other/bad", &[("x-amz-copy-source", "no-bucket-here")], b"")
+        .await;
+    assert!(bad.status.is_client_error(), "{} {}", bad.status, bad.body);
     gate.add_permits(1);
     node.copied().await;
     let later = node.put("wb/o", &[], b"through").await;
     assert_eq!(later.status, StatusCode::OK, "{}", later.body);
     assert_eq!(later.header("x-tierstore-ack"), "");
+    node.stop().await;
+}
+
+/// Past `max_records`, a write behind of a key with a record not yet passed is 503, one of another
+/// key goes through and is answered at the upstream's level; and DeleteObjects, under no policy
+/// level, deletes through a key with no record and answers SlowDown for one with a record.
+#[tokio::test]
+async fn past_the_bound_a_write_goes_through_or_is_503_by_its_key() {
+    let rig = rig("tsbehind-bound");
+    rig.put("other/x", b"up").await;
+    let _gate = rig.tamper.hold_puts();
+    let node = node_with(&rig, &rig.cache, 1);
+    let reply = node.put("wb/a", &[DISK, CREATE], b"first").await;
+    assert_eq!(reply.header("x-tierstore-ack"), "disk");
+    let again = node.put("wb/a", &[DISK], b"second").await;
+    assert_eq!(
+        again.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        again.body
+    );
+    assert_eq!(again.code(), "SlowDown");
+    let other = node.put("wb/b", &[DISK], b"through").await;
+    assert_eq!(other.status, StatusCode::OK, "{}", other.body);
+    assert_eq!(other.header("x-tierstore-ack"), "hot");
+    assert_eq!(
+        rig.tamper.memory.get("wb/b", None).await.unwrap(),
+        "through"
+    );
+    let doc =
+        "<Delete><Object><Key>wb/a</Key></Object><Object><Key>other/x</Key></Object></Delete>";
+    let md5 = checksum("content-md5", doc.as_bytes());
+    let deleted = node
+        .call("POST", "?delete", &[("content-md5", &md5)], doc.as_bytes())
+        .await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.body);
+    assert_eq!(
+        texts(&deleted.body, "Code"),
+        ["SlowDown"],
+        "{}",
+        deleted.body
+    );
+    assert!(rig.tamper.memory.head("other/x").await.is_err());
+    assert_eq!(node.outbox.unpassed(), 1);
+    node.stop().await;
+}
+
+/// A put behind whose body its Content-MD5 refuses is answered BadDigest and leaves no record;
+/// its slot is free for the next write of the key.
+#[tokio::test]
+async fn a_put_behind_whose_body_is_refused_leaves_no_record() {
+    let rig = rig("tsbehind-refused");
+    let _gate = rig.tamper.hold_puts();
+    let node = node_with(&rig, &rig.cache, 1);
+    let wrong = checksum("content-md5", b"another body");
+    let refused = node
+        .put("wb/m", &[DISK, ("content-md5", &wrong)], b"the body")
+        .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    assert_eq!(refused.code(), "BadDigest");
+    assert_eq!(node.outbox.unpassed(), 0);
+    assert_eq!(node.get("wb/m", &[]).await.status, StatusCode::NOT_FOUND);
+    let reply = node.put("wb/m", &[DISK], b"the body").await;
+    assert_eq!(reply.header("x-tierstore-ack"), "disk", "{}", reply.body);
+    assert_eq!(node.outbox.unpassed(), 1);
     node.stop().await;
 }
 

@@ -269,22 +269,28 @@ impl Shared {
         state.reserved -= 1;
         let file = state.files.entry(stored.at.file).or_default();
         file.max_seq = file.max_seq.max(stored.seq);
-        if let Err(error) = state.index.insert(index_record(header, stored)) {
-            tracing::error!(
-                "tierstore: outbox: record {} not indexed: {error}",
-                stored.seq
-            );
-        }
+        // The slots keep the index below its bound, so this logs only a fault of the outbox.
+        let _ = state
+            .index
+            .insert(index_record(header, stored))
+            .inspect_err(|error| {
+                tracing::error!(
+                    "tierstore: outbox: record {} not indexed: {error}",
+                    stored.seq
+                );
+            });
         state
             .held
             .insert(stored.seq, held(header, stored, modified));
         // The copier takes every record the slots allowed, in sequence order.
-        if let Err(error) = copier.commit(copy_record(header, group, stored)) {
-            tracing::error!(
-                "tierstore: outbox: record {} not queued: {error}",
-                stored.seq
-            );
-        }
+        let _ = copier
+            .commit(copy_record(header, group, stored))
+            .inspect_err(|error| {
+                tracing::error!(
+                    "tierstore: outbox: record {} not queued: {error}",
+                    stored.seq
+                );
+            });
     }
 
     /// Takes the records `passed` out of the index, notes the files `left`, writes the floor
@@ -342,23 +348,18 @@ impl Shared {
     }
 }
 
-/// Takes the passed records out of the index in the order it allows: a record whose key has an
-/// older record not yet passed waits for it.
+/// Takes the passed records out of the index, oldest first, so a record passes after the older
+/// records of its key that passed with it; one whose key has an older record not yet passed waits
+/// for it, to the next settling.
 fn take_out(state: &mut State) {
-    loop {
-        let before = state.passed.len();
-        let mut waiting = Vec::new();
-        for seq in std::mem::take(&mut state.passed) {
-            match state.index.pass(IndexSeq(seq)) {
-                Ok(_) | Err(IndexError::UnknownSeq { .. }) => {
-                    state.held.remove(&seq);
-                }
-                Err(_) => waiting.push(seq),
+    let mut passed = std::mem::take(&mut state.passed);
+    passed.sort_unstable();
+    for seq in passed {
+        match state.index.pass(IndexSeq(seq)) {
+            Ok(_) | Err(IndexError::UnknownSeq { .. }) => {
+                state.held.remove(&seq);
             }
-        }
-        state.passed = waiting;
-        if state.passed.is_empty() || state.passed.len() == before {
-            return;
+            Err(_) => state.passed.push(seq),
         }
     }
 }
@@ -445,7 +446,9 @@ impl Outbox {
         let max_records = settings.copier.max_records.get();
         let now = clock.now();
         let mut state = State {
-            index: OutboxIndex::new(max_records),
+            // What the replay found was acknowledged: the index takes all of it, as the copier
+            // does below, even past a bound lowered since the records were written.
+            index: OutboxIndex::new(max_records.max(replay.records.len())),
             held: BTreeMap::new(),
             reserved: 0,
             passed: Vec::new(),
@@ -480,8 +483,8 @@ impl Outbox {
                 stored,
             ));
         }
-        // What the replay found was acknowledged: the copier takes all of it, even past a bound
-        // lowered since, and the slots take no new record until the records are below it again.
+        // The copier takes all of it too, and the slots take no new record until the records are
+        // below the bound again.
         let copier_config = CopierConfig {
             max_records: settings
                 .copier
@@ -500,9 +503,10 @@ impl Outbox {
         let bodies = Arc::new(LaneBodies(Arc::clone(&shared)));
         let copier = Copier::new(upstream, bodies, clock, sleeper, copier_config);
         for record in records {
-            if let Err(error) = copier.commit(record) {
+            // The copier's bound counts every replayed record, so this logs only a fault.
+            let _ = copier.commit(record).inspect_err(|error| {
                 tracing::error!("tierstore: outbox: a replayed record not queued: {error}");
-            }
+            });
         }
         if !replay.records.is_empty() || !replay.kept.is_empty() {
             tracing::info!(

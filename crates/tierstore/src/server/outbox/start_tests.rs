@@ -1,5 +1,6 @@
 //! A cache node started from a file with `[local_cache.outbox]` over an outbox directory that
-//! holds a record not yet copied: the start replays it and the copier it runs puts it upstream.
+//! holds a record not yet copied: the start replays it and the copier it runs puts it upstream;
+//! and a cache that does not hold its lock opens no outbox.
 
 use std::sync::Arc;
 
@@ -13,7 +14,7 @@ use super::node::{Behind, OpenPrefix, Outbox, OutboxSettings, Reserve};
 use crate::server::cache_cli_tests::{Node, serving};
 use crate::server::handoff::testing::within;
 use crate::server::local_cache::Disk;
-use crate::server::local_cache::testing::{FakeDisk, pattern};
+use crate::server::local_cache::testing::{FakeDisk, Rig, pattern};
 use crate::{Backend, FaultyBackend, MemoryBackend, Op, SystemClock, TokioSleeper};
 
 /// Writes `body` as a `disk` record of `key` into the outbox at `settings.path`, and drops the
@@ -84,4 +85,21 @@ async fn a_node_started_with_an_outbox_replays_its_record_and_copies_it_upstream
         .unwrap();
     assert_eq!(memory.get("wb/pending", None).await.unwrap(), body);
     assert_eq!(upstream.calls_on(Op::Put, "wb/pending"), 1);
+}
+
+/// Of two caches over one directory with an outbox, the one that holds the lock opens it and the
+/// one that waits read-only does not, and writes through: no outbox is attached to it.
+#[tokio::test]
+async fn a_cache_without_its_lock_opens_no_outbox() {
+    let rig = Rig::with("tsoutbox-readonly", |config| {
+        config.write_through = true;
+        let path = config.path.with_file_name("outbox");
+        config.outbox = Some(OutboxSettings::at(path));
+    });
+    let holder = rig.locked();
+    let reader = rig.locked();
+    holder.open_outbox().await.unwrap();
+    reader.open_outbox().await.unwrap();
+    assert!(holder.outbox().is_some());
+    assert!(reader.outbox().is_none());
 }

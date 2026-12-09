@@ -191,17 +191,24 @@ impl LaneFiles for HeldSyncs {
 
 /// The files of a [`MemFs`] whose directory is not there until [`LaneFiles::make_dir`] makes it:
 /// a listing is `NotFound` before, as a [`DirLaneFiles`](super::files::DirLaneFiles) of a path
-/// that does not exist.
+/// that does not exist, or another error a directory can give.
 pub(super) struct Unmade {
     pub(super) fs: MemFs<LaneName>,
     made: AtomicBool,
+    unlisted: io::ErrorKind,
 }
 
 impl Unmade {
     pub(super) fn new(fs: MemFs<LaneName>) -> Self {
+        Self::refusing(fs, io::ErrorKind::NotFound)
+    }
+
+    /// A directory whose listing fails with `unlisted` until it is made.
+    pub(super) fn refusing(fs: MemFs<LaneName>, unlisted: io::ErrorKind) -> Self {
         Self {
             fs,
             made: AtomicBool::new(false),
+            unlisted,
         }
     }
 }
@@ -209,7 +216,7 @@ impl Unmade {
 impl LaneFiles for Unmade {
     fn list(&self) -> io::Result<Vec<LaneName>> {
         if !self.made.load(Ordering::SeqCst) {
-            return Err(io::ErrorKind::NotFound.into());
+            return Err(self.unlisted.into());
         }
         self.fs.list()
     }
