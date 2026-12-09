@@ -173,7 +173,8 @@ fn a_closed_entry_another_process_has_open_is_kept_and_counted() {
 
 /// Asserts that a closed entry whose files cannot all be removed (a directory stands where its
 /// journal is) or whose data file cannot be opened (a link to itself stands there) is kept and
-/// counted, and the removal goes on to the next; and that an entry whose data file is already gone
+/// counted, and the removal goes on to the next, the data file of the one in the way kept (it is
+/// unlinked last, after the journal state); and that an entry whose data file is already gone
 /// leaves the count, its other files removed. Neither failure depends on the account's rights.
 #[test]
 fn a_closed_entry_that_cannot_be_removed_is_kept_and_one_already_gone_leaves_the_count() {
@@ -206,6 +207,10 @@ fn a_closed_entry_that_cannot_be_removed_is_kept_and_one_already_gone_leaves_the
     );
     assert!(gone(&vanished) && gone(&last));
     assert!(journal.is_dir(), "the entry in the way is kept");
+    assert!(
+        fixed.exists() && !file_of(&fixed, FileKind::Snapshot).exists(),
+        "its data file is unlinked last, so it is kept, and its snapshot is not"
+    );
     assert!(
         sealed.symlink_metadata().is_ok(),
         "the entry not opened is kept"
@@ -276,4 +281,81 @@ fn the_entries_an_earlier_process_left_are_counted_once_and_removed_first() {
     assert_eq!(s.closed_bytes(), bw, "open again, it leaves the count");
     assert!(stray.exists());
     assert!(in_use.path(FileKind::Data).exists());
+}
+
+/// Removes every file of the entry whose data file is `data`, as another process's evictor does.
+fn remove_entry(data: &Path) {
+    for kind in FileKind::ALL {
+        let _ = std::fs::remove_file(file_of(data, kind));
+    }
+}
+
+/// Asserts that a count again of the entries an earlier process left looks again at those it
+/// counted before: an entry another process opened since (its data file locked: the instance an
+/// update takes over from serves it again) leaves the count, so does one removed since (that
+/// instance's evictor removed it), and one whose files changed since is counted by the bytes they
+/// take now; an entry neither touched is counted as before, and none of these is a new count.
+/// Catches a count, made while the instance taken over from still runs, that keeps the bytes of
+/// entries it can no longer free, or keeps what their files took before they changed, until the
+/// process ends.
+///
+/// The change is the entry opened again at a shorter length (an open at a length other than its
+/// data file's drops the journal state beside the file and sets the file to that length, and a
+/// file holds no block past its end), not a second cell written into it: how many blocks a
+/// written cell adds is the filesystem's choice (on macOS an entry with two cells written was seen
+/// to take no more blocks than one with one), while a cut to a shorter length frees blocks on
+/// every filesystem.
+#[test]
+fn a_count_again_looks_again_at_the_entries_left_it_counted() {
+    let dir = scratch("inproc-closed-recount");
+    let earlier = store(&dir, Some(BOOT));
+    let [reopened, removed, remade, kept] =
+        ["reopened", "removed", "remade", "kept"].map(|name| closed_one(&earlier, name));
+    let s = store(&dir, Some(BOOT));
+    let first = s.count_left();
+    let before: u64 = [&reopened, &removed, &remade, &kept]
+        .iter()
+        .map(|data| on_disk(data))
+        .sum();
+    assert_eq!(
+        first,
+        ClosedEntries {
+            entries: 4,
+            bytes: before
+        }
+    );
+    assert_eq!(s.closed_bytes(), before);
+
+    let in_use = open(&earlier, "reopened", 2 * MIB);
+    remove_entry(&removed);
+    let remade_before = on_disk(&remade);
+    let e = open(&earlier, "remade", MIB / 16);
+    publish(&e, 0, 9);
+    e.commit_batch().unwrap();
+    drop(e);
+    assert_eq!(
+        earlier.let_go_unused().unwrap(),
+        1,
+        "the remade entry let go"
+    );
+    let remade_now = on_disk(&remade);
+    assert!(
+        remade_now < remade_before,
+        "the shorter file takes fewer blocks: {remade_now} after {remade_before}"
+    );
+
+    assert_eq!(s.count_left(), ClosedEntries::default(), "nothing new");
+    // Measured before the removal below, which takes the files away.
+    let counted = remade_now + on_disk(&kept);
+    assert_eq!(s.closed_bytes(), counted);
+    assert_eq!(
+        s.remove_closed(u64::MAX),
+        ClosedEntries {
+            entries: 2,
+            bytes: counted
+        },
+        "the two counted are the two it can remove"
+    );
+    assert!(reopened.exists(), "the entry open in the other store stays");
+    drop(in_use);
 }

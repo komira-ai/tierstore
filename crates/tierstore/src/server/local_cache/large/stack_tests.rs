@@ -38,7 +38,7 @@ use crate::server::{Server, ServerConfig};
 const BOOT: BootId = BootId([9; 16]);
 
 /// A cache read through the S3 front, with the read path of a stack attached.
-struct Front {
+pub(super) struct Front {
     rig: Rig,
     server: Arc<Server>,
     config: ServerConfig,
@@ -47,7 +47,7 @@ struct Front {
 impl Front {
     /// A cache in a directory called `name`, whose `whole_fill_limit` is one cell, with `stack`
     /// attached.
-    fn over(name: &str, stack: &Stack) -> Self {
+    pub(super) fn over(name: &str, stack: &Stack) -> Self {
         let rig = Rig::with(name, |cache| cache.whole_limit = LIMIT);
         rig.clock.set(NOW);
         assert!(rig.cache.route_large(stack.large()));
@@ -65,14 +65,19 @@ impl Front {
 
     /// Puts `objects` in the cache's own upstream, whose GET the front's read sends first (the
     /// stack's upstream is the engine's; in production both are one store).
-    async fn holds(&self, objects: &[(&str, &Bytes)]) {
+    pub(super) async fn holds(&self, objects: &[(&str, &Bytes)]) {
         for (key, bytes) in objects {
             self.rig.put(key, bytes).await;
         }
     }
 
+    /// The cache's `/metricz` page, with the read path's families after its own.
+    pub(super) fn page(&self) -> String {
+        self.rig.cache.metrics()
+    }
+
     /// A signed GET of `key`: the status and the body.
-    async fn get(&self, key: &str) -> (StatusCode, Vec<u8>) {
+    pub(super) async fn get(&self, key: &str) -> (StatusCode, Vec<u8>) {
         let uri = format!("/{BUCKET}/{key}");
         let request: Request<Full<Bytes>> = sign(&self.config, "GET", &uri, &[], b"");
         let response = self.server.handle(request).await;
@@ -83,7 +88,7 @@ impl Front {
 }
 
 /// The fake upstream with `key` stored as `bytes` at `g`, with a hot copy.
-fn holding(objects: &[(&str, &Bytes, Generation)]) -> Arc<FakeUpstream> {
+pub(super) fn holding(objects: &[(&str, &Bytes, Generation)]) -> Arc<FakeUpstream> {
     let upstream = Arc::new(FakeUpstream::new());
     for (key, bytes, g) in objects {
         let size = bytes.len() as u64;
@@ -112,7 +117,12 @@ fn disk(total: u64, free: u64) -> Arc<FakeDisk> {
 
 /// The parts of a stack at `root` with `budget`, the layout of the release before in `legacy`,
 /// on a file system of 1 TiB that is half free.
-fn parts(root: &Path, budget: u64, legacy: &Path, upstream: &Arc<FakeUpstream>) -> StackParts {
+pub(super) fn parts(
+    root: &Path,
+    budget: u64,
+    legacy: &Path,
+    upstream: &Arc<FakeUpstream>,
+) -> StackParts {
     StackParts {
         root: root.to_owned(),
         budget,
@@ -132,12 +142,12 @@ fn parts(root: &Path, budget: u64, legacy: &Path, upstream: &Arc<FakeUpstream>) 
 
 /// Waits until nothing holds the store any more: the stack, the engine and the cache are gone,
 /// and with them every lock of the store's data files.
-async fn gone(store: Weak<InProcStore>) {
+pub(super) async fn gone(store: Weak<InProcStore>) {
     wait_until("the store is dropped", || store.upgrade().is_none()).await;
 }
 
 /// Waits until no entry of `stack` is held (the engine's fills and the front's reads are done).
-async fn settled(stack: &Stack) {
+pub(super) async fn settled(stack: &Stack) {
     let free = || stack.store().entries().iter().all(|info| info.holders == 0);
     wait_until("no entry is held", free).await;
 }
@@ -687,6 +697,41 @@ async fn after_the_hand_over_a_pass_lets_go_of_an_entry_once_it_is_not_in_use() 
     second.store().open(&spec).unwrap();
     assert!(first.pass().is_some());
     assert!(first.store().packs().is_empty());
+}
+
+/// Asserts that the store of a started stack, on every system, opens, and holds at once, the
+/// entries of 2,000 distinct packs, as a mount does for every pack of its tree for the mount's
+/// life, with none refused and no bound shown; and that a pass lets go of none of them while they
+/// are in use. 0.3.252 to 0.3.254 refused the 1,537th open (`TooManyOpen`) on Linux, and macOS did
+/// until its bound went too, which the mount server answered as an unknown pack, so no job whose
+/// tree had more packs than that mounted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_store_holds_the_entries_of_a_tree_of_two_thousand_packs_at_once() {
+    let dir = TestDir::under(std::env::temp_dir(), "tsstack-no-bound");
+    let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
+    let upstream = holding(&[]);
+    let stack = stack::start(parts(&root, 8 * MIB, &legacy, &upstream)).unwrap();
+    let held: Vec<_> = (0..2_000)
+        .map(|n| {
+            let spec = EntrySpec {
+                pack: pack_id(&format!("tree/p{n:05}"), generation(1)),
+                size: MIB,
+            };
+            stack.store().open(&spec).unwrap()
+        })
+        .collect();
+    let counts = stack.store().open_counts();
+    assert_eq!(
+        counts,
+        tierstore_entry::inproc::OpenCounts {
+            open: 2_000,
+            limit: usize::MAX,
+            refused: 0,
+        }
+    );
+    assert!(stack.pass().is_some());
+    assert_eq!(stack.store().packs().len(), 2_000, "none let go while held");
+    drop(held);
 }
 
 /// Asserts that a pass, with no hand-over, lets go of the entries nothing uses past the bound of

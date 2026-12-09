@@ -195,6 +195,10 @@ impl LocalCache {
         inner.promote()?;
         inner.hold.inherited.store(true, Ordering::SeqCst);
         *standing = Standing::Holding(received.into_writer());
+        drop(standing);
+        if let Some(served) = inner.served.get() {
+            served.took_over();
+        }
         Ok(Tick::Took)
     }
 

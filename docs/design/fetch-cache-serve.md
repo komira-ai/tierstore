@@ -1146,6 +1146,7 @@ The device is the cache node's local SSD that holds the cache (on the farm's six
 | `verify_seconds`, `verify_queue_depth`, `verify_lag_seconds`, `verify_failures_total`, `poisoned_cells`, `recheck_cells` | histogram, gauge, counter | Hash cost, integrity |
 | `journal_commit_seconds`, `fdatasync_seconds`, `journal_records` | histogram | Durability cost |
 | `held_bytes`, `holds`, `admission_refusals_total` by reason, `punched_bytes_total`, `evictions_total`, `evict_timeouts_total`, `holder_lifeline_hangups_total` | gauge, counter | Eviction pressure and liveness |
+| `cache_budget_bytes`, `cache_free_floor_ratio` | gauge | The budget the evictor keeps the cache within (halved during the overlap of 13) and the share of the cache's file system it keeps free, as configured |
 | `closed_bytes` | gauge | Bytes on the cache device of closed entries (let go of, or left by an earlier process, and open in none): counted against the budget and evicted first |
 | `dirty_bytes`, `writeback_stall_seconds` | gauge, histogram | Cache device pressure |
 | `blocking_pool_queue_len`, `hash_pool_busy` | gauge | Runtime saturation |

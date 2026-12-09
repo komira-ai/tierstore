@@ -3,7 +3,10 @@
 //!
 //! A start, in order: each mount of this file system that the kernel's table of mounts shows at
 //! the mount point, which no process serves at a fresh start (it holds the lock of the mount,
-//! `mount_lock.rs`), is aborted and detached, with no look at the mount point; the cache directory must be on a file system that is not stacked (the job's
+//! `mount_lock.rs`), is aborted and detached, with no look at the mount point; a FUSE mount of
+//! another type there (`fuse`, as a mount an earlier release made can show) is detached, with no
+//! abort, when its connection is dead (the kernel's directory of connections no longer shows it,
+//! or a `stat` of the mount point, bounded on a thread of its own, says `ENOTCONN`); the cache directory must be on a file system that is not stacked (the job's
 //! overlay above this mount must stay within the kernel's depth of stacking); the neutral start is
 //! done (`Setup`: a table of tree numbers afresh, the attachments made again, the thread started
 //! that tells the cache which trees are attached once the cache answers, the control socket
@@ -24,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use rustix::mount::UnmountFlags;
+use tsfuse::mount::{Mount, MountMethod, Mounter};
 
 use super::backing::{self, Saved};
 use super::config::FsSettings;
@@ -219,7 +223,8 @@ impl Running {
     /// Does what a start does, up to and including the mount, with a core that asks the node's
     /// cache and tree store by `reach`: a mount of this file system that `kernel` shows at the
     /// mount point is aborted and detached (no process serves it: nothing answered the hand-over
-    /// and the store held nothing), the state of an earlier mount is replaced, the control socket
+    /// and the store held nothing), and a FUSE mount of another type there whose connection is dead
+    /// is detached ([`discard_unserved`]), the state of an earlier mount is replaced, the control socket
     /// is bound and the mount is made.
     ///
     /// # Errors
@@ -551,31 +556,119 @@ impl Kernel {
     }
 }
 
-/// Aborts and detaches each mount of this file system (type `fuse.tierstore-fs`) that `kernel`
-/// shows at `fs.mountpoint`, as a fresh start finds them: no process serves them, since nothing
-/// answered the hand-over, the service manager's store held nothing, and this start holds the
-/// lock of the mount, which the process that serves a mount holds (`mount_lock.rs`). Every request
-/// waiting on them then fails, and the mount point is free for a new mount. The mounts are found in
-/// the kernel's table of mounts and the mount point is not looked at: a `stat` of a mount whose
-/// descriptor a process holds and does not read waits for ever (`docs/design/one-service.md`,
-/// decision 2). A mount of another file system there is left, and so is what it covers.
+/// Clears the mount point of the mounts that `kernel` shows there and no process serves, as a fresh
+/// start finds them: nothing answered the hand-over, the service manager's store held nothing, and
+/// this start holds the lock of the mount, which the process that serves a mount holds
+/// (`mount_lock.rs`). A mount of this file system (type `fuse.tierstore-fs`) is aborted and
+/// detached. A FUSE mount of another type (`fuse`, which a mount made by an earlier release can
+/// show, or `fuse.<subtype>`) is detached only when its connection is dead ([`dead`]); a live one is
+/// left, and so is a mount of any other file system, and what each covers. Every request waiting
+/// on a detached mount then fails, and the mount point is free for a new mount. The mounts are
+/// found in the kernel's table of mounts: a `stat` of a mount whose descriptor a process holds and
+/// does not read waits for ever (`docs/design/one-service.md`, decision 2), so the mount point is
+/// looked at only for a FUSE mount of another type whose connection the kernel still shows, and
+/// then on a thread of its own for at most [`LOOK_WAIT`] ([`look`]).
 fn discard_unserved(settings: &FsSettings, kernel: &Kernel) {
-    let detach = |path: &Path| {
-        rustix::mount::unmount(path, UnmountFlags::DETACH).map_err(std::io::Error::from)
-    };
-    discard_with(&settings.mountpoint, kernel, &detach);
+    let look = |path: &Path| look_within(path, LOOK_WAIT, stat);
+    discard_with(&settings.mountpoint, kernel, (&detach, &look));
+}
+
+/// Detaches the mount at `path` (a lazy unmount): by `umount2`, or, where the process may not
+/// (`EPERM`: no `CAP_SYS_ADMIN`, as a mount the start made through `fusermount3`), by
+/// `fusermount3 -u -z`, which unmounts a FUSE mount of the user who runs it.
+fn detach(path: &Path) -> std::io::Result<()> {
+    match rustix::mount::unmount(path, UnmountFlags::DETACH) {
+        Err(errno) if errno == rustix::io::Errno::PERM => {
+            Mount::adopt(path, MountMethod::Fusermount, &Mounter::default())
+                .unmount(true)
+                .map_err(std::io::Error::other)
+        }
+        done => done.map_err(std::io::Error::from),
+    }
 }
 
 /// The most mounts a fresh start detaches at the mount point, one after the other: more than
 /// starts of two instances leave there.
 const MOST_DISCARDED: usize = 16;
 
-/// [`discard_unserved`] with the call that detaches a mount given. The table is read again after
-/// each detach, since a detach uncovers the mount below; the discard ends at a mount of another
-/// file system, at a mount the table still shows after it was detached, or when no mount is
-/// there. Neither a connection that cannot be aborted nor a mount that cannot be detached stops
-/// the start: each is said.
-fn discard_with(mountpoint: &Path, kernel: &Kernel, detach: &dyn Fn(&Path) -> std::io::Result<()>) {
+/// How long a fresh start waits for a `stat` of a FUSE mount of another type at the mount point
+/// before it takes the mount for live and leaves it: a live connection that nothing reads never
+/// answers.
+const LOOK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A `stat` of `path`.
+fn stat(path: &Path) -> std::io::Result<()> {
+    std::fs::metadata(path).map(|_| ())
+}
+
+/// What `stat` says of `path`, from a thread of its own, or `TimedOut` when it has not answered
+/// within `wait` (the thread is then left to end with the process).
+fn look_within(
+    path: &Path,
+    wait: std::time::Duration,
+    stat: fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let (said, answer) = std::sync::mpsc::channel();
+    let path = path.to_owned();
+    std::thread::Builder::new()
+        .name("tierstore-fs-look".to_owned())
+        .spawn(move || {
+            let _ = said.send(stat(&path));
+        })?;
+    answer.recv_timeout(wait).unwrap_or_else(|_| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the stat did not answer",
+        ))
+    })
+}
+
+/// Whether `fstype` is a FUSE mount's: `fuse` or `fuse.<subtype>`.
+fn is_fuse(fstype: &str) -> bool {
+    fstype == "fuse" || fstype.starts_with("fuse.")
+}
+
+/// Why the FUSE mount `found` at `mountpoint` is dead, or `None` when it may be live: the kernel's
+/// directory of connections shows connections and none for its connection, or a look at the mount
+/// point (`look`, the `stat` of [`look_within`]) says `ENOTCONN`. A directory of connections that
+/// shows none says nothing (it is empty where `fusectl` is not mounted on it), and neither does
+/// one that is not there or cannot be read, nor a look that says anything else or does not
+/// answer.
+fn dead(
+    found: &recover::Shown,
+    (mountpoint, kernel): (&Path, &Kernel),
+    look: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> Option<String> {
+    let missing = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    };
+    if let Some(number) = found.minor
+        && std::fs::read_dir(&kernel.connections).is_ok_and(|mut shown| shown.next().is_some())
+        && missing(&kernel.connections.join(number.to_string()))
+    {
+        return Some(format!(
+            "{} has no connection {number}",
+            kernel.connections.display()
+        ));
+    }
+    match look(mountpoint) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotConnected => {
+            Some(format!("a stat of it says: {error}"))
+        }
+        _ => None,
+    }
+}
+
+/// A call on the mount point: the detach of the mount there, or the look at it.
+type OnPath<'a> = &'a dyn Fn(&Path) -> std::io::Result<()>;
+
+/// [`discard_unserved`] with the call that detaches a mount and the look at the mount point given.
+/// The table is read again after each detach, since a detach uncovers the mount below; the discard
+/// ends at a mount it leaves, at a mount the table still shows after it was detached, or when no
+/// mount is there. Neither a connection that cannot be aborted nor a mount that cannot be
+/// detached stops the start: each is said, and so is each detach.
+fn discard_with(mountpoint: &Path, kernel: &Kernel, (detach, look): (OnPath<'_>, OnPath<'_>)) {
     let ours = format!("fuse.{}", super::serving::NAME);
     let shown = mountpoint.display();
     let mut detached = None;
@@ -584,22 +677,33 @@ fn discard_with(mountpoint: &Path, kernel: &Kernel, detach: &dyn Fn(&Path) -> st
         let Some(found) = recover::shown_at(&info, mountpoint) else {
             return;
         };
-        if found.fstype != ours {
-            return;
-        }
         if found.minor.is_some() && found.minor == detached {
             tracing::error!("tierstore fs: {shown} is still mounted after its detach");
             return;
         }
-        if let Some(number) = found.minor
-            && let Err(why) = recover::Connection::new(&kernel.connections, number).abort()
-        {
-            tracing::warn!("tierstore fs: cannot abort the connection {number}: {why}");
-        }
+        let why = if found.fstype == ours {
+            if let Some(number) = found.minor
+                && let Err(why) = recover::Connection::new(&kernel.connections, number).abort()
+            {
+                tracing::warn!("tierstore fs: cannot abort the connection {number}: {why}");
+            }
+            "no process serves it".to_owned()
+        } else if !is_fuse(&found.fstype) {
+            return;
+        } else {
+            match dead(&found, (mountpoint, kernel), look) {
+                Some(why) => format!("its connection is dead: {why}"),
+                None => return,
+            }
+        };
         if let Err(why) = detach(mountpoint) {
             tracing::warn!("tierstore fs: cannot detach {shown}: {why}");
             return;
         }
+        tracing::warn!(
+            "tierstore fs: detached the mount of type {} at {shown} ({why})",
+            found.fstype
+        );
         detached = found.minor;
     }
     tracing::error!("tierstore fs: {shown} still has mounts after {MOST_DISCARDED} detaches");
@@ -608,3 +712,7 @@ fn discard_with(mountpoint: &Path, kernel: &Kernel, detach: &dyn Fn(&Path) -> st
 #[cfg(test)]
 #[path = "run_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "discard_tests.rs"]
+mod discard_tests;

@@ -15,7 +15,6 @@ use std::task::{Context, Poll};
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, OptionFuture, Shared};
 use sha2::{Digest, Sha256};
-use tokio::fs::OpenOptions;
 use tokio::io::AsyncWriteExt as _;
 use tokio::sync::{OwnedSemaphorePermit, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -330,19 +329,10 @@ impl Staged {
     }
 
     /// A new file, read-only for everyone once it is made (mode 0444: the descriptor that made
-    /// it can still write).
+    /// it can still write), made by the cache's disk ([`Disk::create_stage`](super::Disk)).
     pub(super) async fn create(inner: &Arc<Inner>) -> io::Result<Self> {
         let (path, sidecar) = Self::names(inner);
-        let mut options = OpenOptions::new();
-        let file = options
-            .write(true)
-            .create_new(true)
-            .mode(0o444)
-            .open(&path)
-            .await?;
-        // The mode given to `open` is cut by the umask: set it, so that it is 0444 for any.
-        file.set_permissions(std::fs::Permissions::from_mode(0o444))
-            .await?;
+        let file = inner.disk.create_stage(&path).await?;
         let _ = inner.counters.staging_files.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
             inner: Arc::clone(inner),

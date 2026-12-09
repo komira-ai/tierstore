@@ -133,8 +133,9 @@ async fn a_mount_that_cannot_be_made_again_keeps_the_node_not_ready() {
     running.leave(Leaving::Signal).await.unwrap();
 }
 
-/// Asserts that a mount point where another file system is mounted (a disk image, or an NFS mount
-/// of another address) makes the node not ready, with the reason `not tierstore's mount: <mount
+/// Asserts that a mount point where another file system is mounted (a disk image, an NFS mount
+/// of another address, or a directory of this node's own export, as the Mac check's
+/// `127.0.0.1:/trees`) makes the node not ready, with the reason `not tierstore's mount: <mount
 /// point> has <line>`, and that the look leaves it alone: no unmount, no mount over it, nothing but
 /// the listing run; and that once the export is listed there again the reason ends. Catches a
 /// readiness that only asks whether something is mounted at the mount root.
@@ -148,6 +149,10 @@ async fn a_mount_point_with_another_file_system_keeps_the_node_not_ready() {
         format!("/dev/disk9s1 on {point} (apfs, local, nodev, nosuid)"),
         format!("192.0.2.7:/ on {point} (nfs, nodev, nosuid, read-only)"),
         format!("{}:/ on {point} (smbfs, nodev)", running.address.ip()),
+        format!(
+            "{}:/trees on {point} (nfs, nodev, nosuid, read-only)",
+            running.address.ip()
+        ),
     ] {
         runner.lists(&format!("{other}\n"));
         let before = runner.programs().len();

@@ -67,6 +67,13 @@ impl Live {
         Self::made(bench, name, (cache, fetch_timeout)).await
     }
 
+    /// A core that calls the cache and the tree store of `bench`, made by the test: one over a
+    /// cache and a store opened again over the directory, as after a restart.
+    pub(in crate::server) async fn over(bench: Bench, name: &str) -> Self {
+        let cache = bench.rig.cache.clone();
+        Self::made(bench, name, (cache, FETCH_TIMEOUT)).await
+    }
+
     async fn made(
         bench: Bench,
         name: &str,

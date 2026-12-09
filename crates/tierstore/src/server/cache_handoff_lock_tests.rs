@@ -388,7 +388,7 @@ async fn free_lock(lock: &Path) {
 
 /// Asserts (T12), for a cache node over a warm cache directory, what the successor does to the
 /// directory while the old instance holds its lock and has a fill in flight, and when it takes
-/// the lock. The old instance (slot 9411) has a fill of `cas/late` held at the upstream, and a
+/// the lock. The old instance (slot 9411) has a fill of `cas/late` held mid-body upstream, and a
 /// request of its own held half sent, which keeps it draining, and so holding the lock, until the
 /// test lets it go: a successor takes the lock at its first tick after the old one has exited,
 /// and only then sees what the old one published. The successor (slot 9412) takes the sockets
@@ -438,15 +438,20 @@ async fn a_cache_node_successor_over_a_warm_directory_writes_nothing_until_the_o
             let (status, text) = probe(shared, "/readyz").await;
             assert_eq!((status, text.as_str()), (200, "ready read-write"));
 
-            // The old instance starts a fill and the upstream holds it after reading the object.
-            let gate = tamper.hold_key_after_read("cas/late");
+            // The old instance starts a fill, and the upstream holds it after the first half of
+            // the body; the copy's writer makes its stage file meanwhile.
+            let gate = tamper.mid_body.hold("cas/late");
             let to_old = pin(shared, 9411).await;
             let filling = {
                 let at = to_old.at;
                 tokio::spawn(async move { read(at, "cas/late").await })
             };
             wait_until("the fill of the old instance reached the upstream", || {
-                tamper.parked() == 1
+                tamper.mid_body.parked() == 1
+            })
+            .await;
+            wait_until("the fill of the old instance has its stage file", || {
+                staged(&root).len() == 1
             })
             .await;
             assert_eq!(upstream.calls_on(Op::Get, "cas/late"), 1);

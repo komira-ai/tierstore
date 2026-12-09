@@ -182,6 +182,22 @@ impl Shared {
             .unwrap_or_default()
     }
 
+    /// Pins `pack` again for each tree whose files it holds: its entry was dropped (its bytes
+    /// did not hash to a file's digest, `fetch.rs`), which took its pins with it, and the range
+    /// filled since is an entry that no tree pinned.
+    pub(super) fn pin_pack(&self, pack: &str) {
+        let trees: Vec<Arc<TreeInfo>> = self
+            .lock()
+            .trees
+            .values()
+            .filter(|tree| tree.packs().contains(&pack))
+            .cloned()
+            .collect();
+        for tree in trees {
+            let _ = self.pin(&tree);
+        }
+    }
+
     /// Takes away the pins of `tree`; the packs stay in the cache, to be evicted in their turn.
     pub(super) fn unpin(&self, tree: &TreeDigest) {
         let owner = Owner {

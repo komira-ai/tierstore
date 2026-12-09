@@ -218,6 +218,8 @@ impl Inner {
                 let _ = queued.fetch_sub(len, Ordering::SeqCst);
                 at += len;
             }
+            // On the drive before it is recorded: a range whose sync failed is not held.
+            inner.sync_extent(file).await.ok()?;
             let hex = &region.name.hex;
             let (added, _) = locked(&inner.index).extent_add(hex, serial, (start, end))?;
             drop(reservation);
@@ -335,6 +337,7 @@ impl Inner {
                 let job = (Arc::clone(&file), at, bytes);
                 blocking(move || std::os::unix::fs::FileExt::write_all_at(&*job.0, &job.2, job.1))
                     .await?;
+                self.sync_extent(Arc::clone(&file)).await?;
                 let recorded = locked(&self.index).extent_add(hex, region.serial, (at, at + want));
                 let (added, now_whole) = recorded.ok_or(RangeError::Changed)?;
                 bump(&self.extents.counters.fills);
@@ -460,9 +463,11 @@ impl Inner {
 }
 
 /// Makes the data file of a new entry `hex`, of `size` bytes, readable by all as the entry
-/// files are.
-fn make_data(root: &Path, hex: &str, size: u64) -> std::io::Result<()> {
+/// files are. The sidecar an entry of the name left (the index did not know it) is removed
+/// first: it says the ranges of the file it was of are filled, and the file is now all zeros.
+pub(super) fn make_data(root: &Path, hex: &str, size: u64) -> std::io::Result<()> {
     files::make(root, hex)?;
+    files::remove_sidecars(root, hex)?;
     let path = data_of(root, hex);
     let file = File::options()
         .write(true)

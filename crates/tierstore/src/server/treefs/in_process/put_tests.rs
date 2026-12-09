@@ -354,6 +354,22 @@ async fn a_read_of_the_staged_file_that_fails_is_stage() {
     assert_eq!(missing, Error::NotFound("cas/b/k".to_owned()));
 }
 
+/// Asserts that a staged file whose read fails (a directory, opened as a file: its first read is
+/// `EISDIR`) makes the answer `stage` with no object made, through the file reader the put of a
+/// staged path uses.
+#[tokio::test]
+async fn a_staged_file_whose_first_read_fails_is_stage() {
+    let rig = Rig::writing("tfs-put-read-fails");
+    let _log = quiet();
+    let dir = rig.dir.path().join("dir.part");
+    std::fs::create_dir(&dir).unwrap();
+    let file = tokio::fs::File::from_std(std::fs::File::open(&dir).unwrap());
+    let got = send(&rig.cache, ("cas/b/k", sha(b"abc"), 3), file, None).await;
+    assert_eq!(got, failed("stage"));
+    let missing = rig.tamper.get("cas/b/k", None).await.unwrap_err();
+    assert_eq!(missing, Error::NotFound("cas/b/k".to_owned()));
+}
+
 /// Asserts that an empty staged file with the digest of no bytes is put as an empty object
 /// (`created: true`, then `created: false`), which reads back empty through the cache.
 #[tokio::test]

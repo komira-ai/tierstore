@@ -230,8 +230,14 @@ impl Write for Warnings {
 
 /// Logs the warnings of this thread to the [`Warnings`] given back, until the guard drops.
 pub(super) fn warnings() -> (DefaultGuard, Warnings) {
+    logs(Level::WARN)
+}
+
+/// Logs the lines of this thread at `level` and above to the [`Warnings`] given back, until the
+/// guard drops.
+pub(super) fn logs(level: Level) -> (DefaultGuard, Warnings) {
     let warnings = Warnings::default();
-    let guard = set_default(LineLog::new(warnings.clone(), Level::WARN));
+    let guard = set_default(LineLog::new(warnings.clone(), level));
     (guard, warnings)
 }
 

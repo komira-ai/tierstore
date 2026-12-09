@@ -1,17 +1,21 @@
 //! What a preparation asks of the store, and when: the sidecar, and the list of a tree with none,
 //! each read with one GET and no HEAD, and kept so that a preparation of the tree again asks for
 //! nothing; and the reads of the tree's files made only once the source is placed, none for a tree
-//! the store did not make.
+//! the store did not make, and a tree the store no longer has when they end not pinned.
 
-use std::sync::Arc;
+use std::io::{self, Write};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::watch;
+use tracing::Level;
+use tracing::subscriber::set_default;
 
 use super::names::SourceId;
 use super::prepare::{Job, run};
 use super::sources::Stage;
 use super::testing::{AGENT, Rig, list_of, member, sidecar_key_of};
 use crate::Op;
+use crate::server::build_info::stderr_log::LineLog;
 use crate::server::local_cache::testing::{settled, until};
 use crate::server::local_cache::trees::{PreparePrefetch, TreesConfig};
 
@@ -117,6 +121,62 @@ async fn the_reads_of_the_files_begin_once_the_source_is_placed() {
     gate.add_permits(64);
     preparing.await.expect("the preparation ends");
     rig.filled().await;
+}
+
+/// The lines a test's log writes.
+#[derive(Clone, Default)]
+struct Lines(Arc<Mutex<Vec<u8>>>);
+
+impl Lines {
+    /// What was written so far.
+    fn text(&self) -> String {
+        let bytes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+impl Write for Lines {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        held.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Asserts that a preparation whose tree the store no longer has once its files are read (its
+/// placement released at the store while the reads wait at the upstream) ends all the same, says
+/// that the packs of the tree were not pinned and why, and leaves no tree in the store.
+#[tokio::test]
+async fn a_tree_gone_from_the_store_when_its_reads_end_is_not_pinned_and_the_log_says_so() {
+    let rig = Rig::new("prov-reads-unpinned").await;
+    let lines = Lines::default();
+    let _log = set_default(LineLog::new(lines.clone(), Level::WARN));
+    let gate = rig.bench.rig.tamper.hold_key(&rig.bench.pack.key);
+    let before = pack_calls(&rig);
+    let (job, seen) = held(&rig, "js.1", &rig.key);
+    let preparing = tokio::spawn(run(Arc::clone(&rig.provider.shared), job));
+    until("a file of the tree is asked for", || {
+        pack_calls(&rig) > before
+    })
+    .await;
+    assert_eq!(*seen.borrow(), Stage::Placed);
+    let store = &rig.bench.store;
+    let located = store.locate_fs(&Rig::place_of("js.1", 0)).unwrap();
+    store.release_now(&located.placement).unwrap();
+    assert_eq!(store.sizes(), (0, 0), "the placement and its tree are gone");
+    gate.add_permits(64);
+    preparing.await.expect("the preparation ends");
+    let warned = format!(
+        "tierstore: mount provider: the packs of {} were not pinned: no such tree",
+        located.tree
+    );
+    let text = lines.text();
+    assert!(text.lines().any(|line| line == warned), "{text}");
+    assert_eq!(store.sizes(), (0, 0));
 }
 
 /// Asserts that a tree the store does not make (no placement is free) asks the store for none of

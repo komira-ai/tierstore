@@ -138,7 +138,9 @@ fn parts(root: &Path, legacy: &Path, disk: Arc<dyn Disk>) -> StackParts {
 /// left ([`LEFT`] of them) fill to its floor, the read path attached to the cache as on a node.
 struct Node {
     rig: Rig,
-    stack: stack::Stack,
+    /// Kept only to keep the read path running: the cache holds its room of the entries left
+    /// weakly ([`stack::Stack::leftovers`]), which does nothing once the stack is dropped.
+    _stack: stack::Stack,
     left: Vec<PathBuf>,
 }
 
@@ -168,7 +170,11 @@ impl Node {
             "at its floor, a pass removes none"
         );
         stack::attach(&rig.cache, &stack, true);
-        Self { rig, stack, left }
+        Self {
+            rig,
+            _stack: stack,
+            left,
+        }
     }
 }
 

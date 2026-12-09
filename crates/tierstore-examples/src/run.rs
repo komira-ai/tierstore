@@ -40,7 +40,8 @@ pub struct Options {
     pub config: Option<PathBuf>,
     /// Directories the commands search for a program before the runner's own `PATH`, in order:
     /// where a package put the client and its tools when that `PATH` does not name the place
-    /// (`installed`, a check of the packages unpacked under a root). Empty: the runner's `PATH`.
+    /// (`installed`, a check of the packages unpacked under a root). Empty: the runner's `PATH`
+    /// (`/usr/bin:/bin` when it has none).
     pub path_before: Vec<PathBuf>,
 }
 

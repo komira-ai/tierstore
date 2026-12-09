@@ -3,7 +3,7 @@
 //! data file's descriptor, and the store never holds more than `OPEN_MOST` of them, those a
 //! let-go is still closing included; an open at the bound lets go of the least recently used
 //! entry nothing uses, and is refused when every entry is in use (`tierstore-entry`'s
-//! `InProcStore::with_open_most`).
+//! `InProcStore::with_open_most`). The read path sets no bound, on any system, and the limit shown is `usize::MAX`.
 //!
 //! - `tierstore_cache_entries_open` (a gauge): the entries whose data file is open now.
 //! - `tierstore_cache_entries_open_limit` (a gauge): the bound of those.

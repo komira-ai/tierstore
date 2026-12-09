@@ -260,9 +260,9 @@ fn a_data_file_of_another_length_is_sized_to_the_pack_at_open() {
 }
 
 /// Asserts that the cells a journal or snapshot names are not trusted over a data file that is
-/// not the one they were written for: with the data file removed (an evictor's sweep unlinks it
-/// first, and another process opens the pack before the journal and snapshot are unlinked: its
-/// open makes a new, empty data file) or cut to 10 bytes (a power loss), an entry committed and
+/// not the one they were written for: with the data file removed (a sweep of an older release
+/// unlinked it first, and another process opened the pack before the journal and snapshot were
+/// unlinked: its open makes a new, empty data file) or cut to 10 bytes (a power loss), an entry committed and
 /// then crashed (journal only) or closed (snapshot) opens with every cell absent, and none comes
 /// back at the open after it. Trusted, the cells would be read from the new file's hole: zeros,
 /// at full length and with no error.

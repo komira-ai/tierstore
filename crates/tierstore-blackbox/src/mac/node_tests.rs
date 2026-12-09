@@ -20,8 +20,8 @@ fn derived(farm: &str) -> Result<(String, Layout), String> {
 }
 
 /// Asserts what the check reads from the file it writes: the node file's place, the logs', the
-/// provider's socket, the mount point, every key file and the bucket, and the directories it
-/// makes, all below its directory.
+/// provider's socket, the mount point, the runtime directory, every key file and the bucket, and
+/// the directories it makes, all below its directory.
 #[test]
 fn the_layout_is_below_the_checks_directory() {
     let (_, layout) = derived(FARM).unwrap();
@@ -32,6 +32,7 @@ fn the_layout_is_below_the_checks_directory() {
             logs: PathBuf::from(format!("{DIR}/log")),
             socket: PathBuf::from(format!("{DIR}/p.sock")),
             mountpoint: PathBuf::from(format!("{DIR}/mnt")),
+            runtime: PathBuf::from(format!("{DIR}/f")),
             keys: vec![
                 PathBuf::from(format!("{DIR}/etc/access.key")),
                 PathBuf::from(format!("{DIR}/etc/daemons.key")),

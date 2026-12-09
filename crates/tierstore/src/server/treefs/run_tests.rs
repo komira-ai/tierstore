@@ -274,6 +274,11 @@ fn kernel_of(rig: &Rig, info: &str) -> Kernel {
     }
 }
 
+/// A look at the mount point that answers, as the `stat` of a live mount does.
+fn live(_: &std::path::Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Asserts that a fresh start finds a mount no process serves in the kernel's table of mounts, and
 /// never looks at the mount point: the mount point here is not there at all (a look at it would
 /// say `ENOENT`, which the look of the release before took for a mount point with no dead mount,
@@ -297,7 +302,7 @@ fn a_fresh_start_finds_a_dead_mount_in_mountinfo_without_touching_it() {
         detached.borrow_mut().push(path.to_owned());
         Ok(())
     };
-    discard_with(&mountpoint, &kernel, &detach);
+    discard_with(&mountpoint, &kernel, (&detach, &live));
     assert_eq!(
         std::fs::read_to_string(kernel.connections.join("45/abort")).unwrap(),
         "1"
@@ -313,10 +318,14 @@ fn a_fresh_start_finds_a_dead_mount_in_mountinfo_without_touching_it() {
     );
     let other = kernel_of(&rig, &sshfs);
     std::fs::create_dir_all(other.connections.join("44")).unwrap();
-    discard_with(&mountpoint, &other, &detach);
+    discard_with(&mountpoint, &other, (&detach, &live));
     assert!(!other.connections.join("44/abort").exists());
     let elsewhere = kernel_of(&rig, &info);
-    discard_with(std::path::Path::new("/elsewhere"), &elsewhere, &detach);
+    discard_with(
+        std::path::Path::new("/elsewhere"),
+        &elsewhere,
+        (&detach, &live),
+    );
     assert_eq!(detached.borrow().len(), 1);
 }
 
@@ -341,8 +350,8 @@ fn a_mount_that_cannot_be_aborted_or_detached_is_said_and_the_start_goes_on() {
         tried.set(tried.get() + 1);
         Err(std::io::Error::other("busy"))
     };
-    discard_with(&rig.mountpoint, &kernel, &failing);
-    discard_with(&rig.mountpoint, &kernel, &failing);
+    discard_with(&rig.mountpoint, &kernel, (&failing, &live));
+    discard_with(&rig.mountpoint, &kernel, (&failing, &live));
     drop(guard);
     assert_eq!(
         tried.get(),
@@ -449,7 +458,7 @@ fn a_fresh_start_detaches_every_dead_mount_stacked_at_the_mount_point() {
         let _ = table.pop();
         std::fs::write(&kernel.mountinfo, table.concat())
     };
-    discard_with(&rig.mountpoint, &kernel, &detach);
+    discard_with(&rig.mountpoint, &kernel, (&detach, &live));
     for number in ["44", "45"] {
         let abort = kernel.connections.join(number).join("abort");
         assert_eq!(std::fs::read_to_string(abort).unwrap(), "1", "{number}");
@@ -479,7 +488,7 @@ fn a_discard_ends_at_a_mount_that_stays_and_is_bounded() {
         tried.set(tried.get() + 1);
         Ok(())
     };
-    discard_with(&rig.mountpoint, &kernel, &stays);
+    discard_with(&rig.mountpoint, &kernel, (&stays, &live));
     assert_eq!(
         tried.get(),
         1,
@@ -496,7 +505,7 @@ fn a_discard_ends_at_a_mount_that_stays_and_is_bounded() {
             format!("36 24 0:{n} / {point} rw - fuse.tierstore-fs x rw\n"),
         )
     };
-    discard_with(&rig.mountpoint, &kernel, &endless);
+    discard_with(&rig.mountpoint, &kernel, (&endless, &live));
     assert_eq!(
         usize::try_from(uncovered.get() - 100).unwrap(),
         MOST_DISCARDED
@@ -521,7 +530,7 @@ fn a_dead_mount_with_no_connection_number_is_detached_without_an_abort() {
         detached.set(detached.get() + 1);
         std::fs::write(&kernel.mountinfo, "")
     };
-    discard_with(&rig.mountpoint, &kernel, &detach);
+    discard_with(&rig.mountpoint, &kernel, (&detach, &live));
     assert_eq!(detached.get(), 1);
     assert_eq!(std::fs::read_dir(&kernel.connections).unwrap().count(), 0);
 }

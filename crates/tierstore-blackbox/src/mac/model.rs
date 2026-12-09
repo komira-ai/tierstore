@@ -53,6 +53,12 @@ pub(crate) const FRONT: &str = "127.0.0.1:49152";
 pub(crate) const START_LINE: &str =
     "tierstore 0.3.230 listen=127.0.0.1:49152 mode=read-cache commit=0123456789ab";
 
+/// The file in which the node records the address its mount was made from.
+pub(crate) const MOUNTED_FROM: &str = "/job/blackbox-root/n/f/nfs-mounted";
+
+/// The address of the node's NFS server.
+pub(crate) const NFS: &str = "127.0.0.1:49153";
+
 /// The job's account.
 pub(crate) const IDS: (u32, u32) = (502, 20);
 
@@ -95,6 +101,7 @@ pub(crate) struct Model {
     /// Whether the node's binary can mount its NFS export at all.
     pub can_mount: bool,
     nfs: bool,
+    /// Whether the check's other file system is mounted over the mount point.
     other: bool,
     /// tierstore's watch of its mount.
     pub watch: bool,
@@ -104,8 +111,14 @@ pub(crate) struct Model {
     pub eager_remounts: u32,
     /// The umounts, before those, after which it does not.
     pub plain_umounts: u32,
-    /// Whether a detach of the image takes tierstore's mount below it too.
-    pub detach_takes_all: bool,
+    /// Whether the unmount of the check's other file system takes tierstore's mount below it
+    /// too, so that the check's next try finds nothing at the mount point.
+    pub uncover_takes_all: bool,
+    /// What the node records as the address its mount was made from ([`MOUNTED_FROM`]); `None`:
+    /// it records nothing.
+    pub mounted_from: Option<String>,
+    /// The standard error of an unmount of the check's other file system that fails.
+    pub uncover_fails: Option<String>,
     next_look: Duration,
     not_ready: Option<String>,
     /// Whether the mount point's `trees` is a directory while tierstore's mount is there.
@@ -242,7 +255,9 @@ impl Model {
             notices_other: true,
             eager_remounts: 0,
             plain_umounts: 0,
-            detach_takes_all: false,
+            uncover_takes_all: false,
+            mounted_from: Some(NFS.to_owned()),
+            uncover_fails: None,
             next_look: WATCH_EVERY,
             not_ready: None,
             trees_dir: true,
@@ -364,8 +379,9 @@ impl Model {
         format!("127.0.0.1:/ on {POINT} (nfs, nodev, nosuid, read-only, mounted by mac-check)")
     }
 
-    fn image_line() -> String {
-        format!("/dev/disk4s1 on {POINT} (hfs, local, nodev, nosuid, mounted by mac-check)")
+    /// The line of the check's other file system.
+    pub(crate) fn cover_line() -> String {
+        format!("127.0.0.1:/trees on {POINT} (nfs, nodev, nosuid, read-only, mounted by mac-check)")
     }
 
     /// The digest of the node file as it is now.
@@ -410,6 +426,10 @@ impl Model {
         } else if self.can_mount {
             self.nfs = true;
             self.not_ready = None;
+            if let Some(from) = &self.mounted_from {
+                let record = (from.clone().into_bytes(), 0o644);
+                self.files.insert(PathBuf::from(MOUNTED_FROM), record);
+            }
         } else {
             self.not_ready = Some(format!("not mounted: {POINT}"));
         }
@@ -475,7 +495,7 @@ impl Model {
             (false, true) if self.notices_other => {
                 self.not_ready = Some(format!(
                     "not tierstore's mount: {POINT} has {}",
-                    Self::image_line()
+                    Self::cover_line()
                 ));
             }
             _ => self.not_ready = None,
@@ -485,6 +505,11 @@ impl Model {
     /// Whether tierstore's mount is at the mount point.
     pub fn mounted(&self) -> bool {
         self.nfs
+    }
+
+    /// Whether the check's other file system is mounted over the mount point.
+    pub fn covered(&self) -> bool {
+        self.other
     }
 
     /// Whether the node runs.
@@ -541,7 +566,7 @@ impl Mac for Model {
                     listing.push('\n');
                 }
                 if self.other {
-                    listing.push_str(&Self::image_line());
+                    listing.push_str(&Self::cover_line());
                     listing.push('\n');
                 }
                 if self.empty_mounted {
@@ -551,7 +576,22 @@ impl Mac for Model {
                 }
                 ok(listing)
             }
-            // The check unmounts only tierstore's mount, alone at the point.
+            // The check's other file system is the top one at the point, so an unmount takes it.
+            ("/sbin/umount", _) if self.other => {
+                if let Some(stderr) = &self.uncover_fails {
+                    return Ok(Ran {
+                        code: Some(1),
+                        stdout: String::new(),
+                        stderr: stderr.clone(),
+                    });
+                }
+                self.other = false;
+                if self.uncover_takes_all {
+                    self.nfs = false;
+                }
+                ok(String::new())
+            }
+            // Otherwise it unmounts only tierstore's mount, alone at the point.
             ("/sbin/umount", _) if self.plain_umounts > 0 => {
                 self.plain_umounts -= 1;
                 self.nfs = false;
@@ -584,16 +624,17 @@ impl Mac for Model {
                 self.files.remove(Path::new(path));
                 ok(String::new())
             }
-            ("/usr/bin/hdiutil", "attach") => {
+            ("/bin/cat", path) => match self.files.get(Path::new(path)) {
+                Some((bytes, _)) => ok(String::from_utf8_lossy(bytes).into_owned()),
+                None => Ran {
+                    code: Some(1),
+                    stdout: String::new(),
+                    stderr: format!("cat: {path}: No such file or directory\n"),
+                },
+            },
+            // The check mounts its other file system over the mount point.
+            ("/sbin/mount_nfs", _) => {
                 self.other = true;
-                ok(String::new())
-            }
-            // The check detaches only the image it attached.
-            ("/usr/bin/hdiutil", "detach") => {
-                self.other = false;
-                if self.detach_takes_all {
-                    self.nfs = false;
-                }
                 ok(String::new())
             }
             _ => ok(String::new()),
