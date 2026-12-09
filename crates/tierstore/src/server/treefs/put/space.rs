@@ -746,8 +746,9 @@ impl PutSpace {
         }
     }
 
-    /// Runs the sweep of the store and of the directories no request named for the stage TTL
-    /// (`space_dirs.rs`), unless held.
+    /// Runs the sweep of the store and of the directories no request named for the stage TTL and,
+    /// above the high mark, the least recently named down to the low mark (`space_dirs.rs`),
+    /// unless held.
     pub(in crate::server) fn sweep(&self) {
         let _sweeping = locked(&self.sweeping);
         if self.held.load(Ordering::Acquire) {
@@ -910,3 +911,6 @@ mod dirs_tests;
 #[cfg(test)]
 #[path = "space_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "space_trim_tests.rs"]
+mod trim_tests;

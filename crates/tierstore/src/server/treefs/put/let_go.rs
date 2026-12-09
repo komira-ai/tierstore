@@ -20,9 +20,10 @@ use super::bounds::Gauge;
 pub(super) const MOST_LET_GO: usize = 524_288;
 
 /// How long the record keeps a directory after it was let go of: 48 hours, in milliseconds.
-/// A directory is let go of only when nothing of the store is at or below it, at the bound when it
-/// is the least recently named or at a sweep when no request named it for the stage TTL, so a job
-/// that holds it and writes nothing for this long is not one the record waits for.
+/// A directory is let go of only when nothing of the store is at or below it: at a sweep when no
+/// request named it for the stage TTL, at a sweep above the high mark when it is among the least
+/// recently named, or at the bound when it is the least recently named. A job that holds it and
+/// writes nothing for this long is not one the record waits for.
 pub(super) const LET_GO_KEPT: u64 = 48 * 3_600_000;
 
 /// What the record keeps of a directory let go of.

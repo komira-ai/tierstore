@@ -15,14 +15,14 @@ use super::{PutSpace, dir_ino};
 use crate::server::treefs::{ino, locked};
 
 /// The stage TTL of a rig, in milliseconds (`testing::settings`).
-const STAGE_TTL_MS: u64 = 43_200_000;
+pub(super) const STAGE_TTL_MS: u64 = 43_200_000;
 
 /// The committed TTL of a rig, in milliseconds (`testing::settings`).
 const COMMITTED_TTL_MS: u64 = 600_000;
 
 /// The inode number of the directory `path`, looked up from `put/` name by name, as the kernel
 /// does: none when a name of it is not there.
-fn walked(space: &PutSpace, path: &str) -> Result<Option<u64>, Errno> {
+pub(super) fn walked(space: &PutSpace, path: &str) -> Result<Option<u64>, Errno> {
     let mut ino = ino::PUT;
     for name in path.split('/') {
         let Some(attr) = space.lookup(ino, name)? else {
@@ -35,7 +35,7 @@ fn walked(space: &PutSpace, path: &str) -> Result<Option<u64>, Errno> {
 }
 
 /// The inode number of the directory `path`, which must be there.
-fn walk(space: &PutSpace, path: &str) -> u64 {
+pub(super) fn walk(space: &PutSpace, path: &str) -> u64 {
     walked(space, path).unwrap().unwrap()
 }
 
@@ -53,43 +53,52 @@ fn commit(space: &PutSpace, dir: u64, name: &str) {
 }
 
 /// The held, limit and refused values the node shows of the directories the kernel was told of.
-fn shown(rig: &SpaceRig) -> (u64, u64, u64) {
+pub(super) fn shown(rig: &SpaceRig) -> (u64, u64, u64) {
     super::bounds_tests::shown(rig, "put_dirs")
 }
 
 /// The held, limit and refused values the node shows of the directories let go of.
-fn shown_let_go(rig: &SpaceRig) -> (u64, u64, u64) {
+pub(super) fn shown_let_go(rig: &SpaceRig) -> (u64, u64, u64) {
     super::bounds_tests::shown(rig, "put_dirs_let_go")
 }
 
 /// The directories the put directory holds now.
-fn held(space: &PutSpace) -> usize {
+pub(super) fn held(space: &PutSpace) -> usize {
     locked(&space.state).dirs.len()
 }
 
 /// Whether the put directory holds the directory `ino` now (not let go of), asked without a
 /// request, which would tell of it again.
-fn told(space: &PutSpace, ino: u64) -> bool {
+pub(super) fn told(space: &PutSpace, ino: u64) -> bool {
     locked(&space.state).dirs.contains_key(&ino)
 }
 
-/// The line a sweep says of what changed since the sweep before.
-fn line(
-    went: (u64, u64, u64),
+/// The line a sweep says of what changed since the sweep before: `went` is the directories let
+/// go of idle, by the trim above the high mark and at the bound, and those told of again; `short`
+/// the directories that may not go when the trim stayed above the low mark. The marks are 90 % and
+/// 80 % of the bound `most`, rounded down.
+pub(super) fn line(
+    went: (u64, u64, u64, u64),
     forgotten: u64,
     (most, held, kept): (usize, usize, usize),
+    short: Option<usize>,
 ) -> String {
-    let (idle, full, recalled) = went;
+    let (idle, trimmed, full, recalled) = went;
+    let (high, low) = (most * 9 / 10, most * 8 / 10);
+    let short = short.map_or_else(String::new, |stuck| {
+        format!(", above its low mark as {stuck} it holds may not go")
+    });
     format!(
         "tierstore fs: the put directory let go of {idle} directories the kernel holds and no \
-         request named for the stage TTL and {full} at its bound of {most}, told of {recalled} \
-         again that a request named, and forgot {forgotten} it had let go of, since the last \
-         sweep: it holds {held} and keeps {kept} let go of"
+         request named for the stage TTL, {trimmed} of the least recently named above its high \
+         mark of {high} down to its low mark of {low}, and {full} at its bound of {most}, told of \
+         {recalled} again that a request named, and forgot {forgotten} it had let go of, since \
+         the last sweep: it holds {held}{short} and keeps {kept} let go of"
     )
 }
 
 /// The lines the sweeps said, of what changed among the directories (the line of `line`).
-fn said(lines: &testing::Warnings) -> Vec<String> {
+pub(super) fn said(lines: &testing::Warnings) -> Vec<String> {
     lines
         .text()
         .lines()
@@ -100,10 +109,11 @@ fn said(lines: &testing::Warnings) -> Vec<String> {
 
 /// Asserts that once jobs have looked up and finished more directories than the bound (each
 /// committed a file, the name went past the committed TTL, and the kernel forgot nothing), the
-/// directory of a new job is still found and takes a file: the bound lets go of the least recently
-/// used directory that holds nothing, the table stays at the bound, nothing is refused, the node
-/// is shown each directory let go in a gauge of its own, and each sweep says how many went at the
-/// bound.
+/// directory of a new job is still found and takes a file: each sweep that finds the table above
+/// its high mark (7 of 8) lets go of the least recently named directories that hold nothing down
+/// to its low mark (6), so a job's two directories fit below the bound, the table stays within it,
+/// nothing is refused, the node is shown each directory let go in a gauge of its own, and each
+/// sweep says how many it let go of.
 #[test]
 fn a_new_job_directory_is_found_after_the_bound_of_finished_ones_the_kernel_never_forgets() {
     let (_guard, lines) = logs(Level::INFO);
@@ -128,12 +138,14 @@ fn a_new_job_directory_is_found_after_the_bound_of_finished_ones_the_kernel_neve
     let dir = walk(space, "cas/b/build-new/job-new");
     commit(space, dir, "out");
     // `cas`, `cas/b`, then two directories for each of 33 jobs: 68 told of, 8 held, 60 let go.
+    // The new job met no bound: its commit shows the node the table at 8, nothing refused.
+    assert_eq!(held(space), 8);
     assert_eq!(shown(&rig), (8, 8, 0));
     assert_eq!(shown_let_go(&rig), (60, MOST_LET_GO as u64, 60));
-    // From the fourth job on (29 of the 32 in the loop), each job's two directories let go of two
-    // at the bound, and the sweep after it says so; the new job's two are said at the next sweep.
-    let expected: Vec<String> = (1..=29)
-        .map(|sweep| line((0, 2, 0), 0, (8, 8, 2 * sweep)))
+    // From the third job on (30 of the 32 in the loop), each job's two directories take the table
+    // to 8, above its high mark, and the sweep after it lets go of two, down to 6, and says so.
+    let expected: Vec<String> = (1..=30)
+        .map(|sweep| line((0, 2, 0, 0), 0, (8, 6, 2 * sweep), None))
         .collect();
     assert_eq!(said(&lines), expected);
 }
@@ -178,7 +190,10 @@ fn a_running_jobs_directory_let_go_of_is_still_served_by_its_number() {
     );
     assert_eq!(
         said(&lines),
-        [line((2, 1, 0), 0, (4, 2, 3)), line((1, 0, 1), 2, (4, 2, 1))]
+        [
+            line((2, 0, 1, 0), 0, (4, 2, 3), None),
+            line((1, 0, 0, 1), 2, (4, 2, 1), None)
+        ]
     );
 }
 
@@ -349,5 +364,5 @@ fn a_sweep_lets_go_of_the_directories_no_request_named_for_the_stage_ttl() {
     assert_eq!(shown_let_go(&rig), (2, MOST_LET_GO as u64, 2));
     space.sweep();
     space.release(open);
-    assert_eq!(said(&lines), [line((2, 0, 0), 0, (65_536, 6, 2))]);
+    assert_eq!(said(&lines), [line((2, 0, 0, 0), 0, (65_536, 6, 2), None)]);
 }
