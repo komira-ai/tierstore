@@ -129,10 +129,42 @@ fn the_examples_check_names_its_two_targets_and_another_check_is_a_usage_error()
         said.ends_with(" -c buildrules_re.macos_loopback_properties=loopback=true\n"),
         "{said}"
     );
-    let out = run_check(dir.path(), "linux", "loopback=true");
+    let out = run_check(dir.path(), "windows", "loopback=true");
     assert_eq!(out.status.code(), Some(2));
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("'linux'"),
+        String::from_utf8_lossy(&out.stderr).contains("'windows'"),
         "{out:?}"
     );
+}
+
+#[test]
+fn the_linux_check_prints_its_target_the_debian_package_and_each_waiting_target() {
+    // Asserts that `--check linux` exits 0, prints the `args=` line of the suite (its one run
+    // target and the release's .deb as the candidate `tierstore`, no property) and then one
+    // `waiting:` line for each target the farm cannot run yet, and appends the `args=` line alone
+    // to the output file.
+    let dir = dist("cli-mac-check-args-linux");
+    let out = run_check(dir.path(), "linux", "");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    let lines: Vec<&str> = said.lines().collect();
+    assert_eq!(lines.len(), 4, "{said}");
+    assert!(
+        lines[0].starts_with(
+            "args=test //crates/tierstore-blackbox:released -c blackbox.tierstore_url=https://github.com/example/tierstore/releases/download/v0.4.0/tierstore_0.4.0_amd64.deb -c blackbox.tierstore_sha256="
+        ),
+        "{said}"
+    );
+    assert!(!lines[0].contains("buildrules_re."), "{said}");
+    let fuse = "is not run: the farm passes no /dev/fuse to a job yet (komira-ai/kbf#2483)";
+    assert_eq!(
+        lines[1..],
+        [
+            format!("waiting: //crates/tierstore-blackbox:contract {fuse}"),
+            format!("waiting: //crates/tierstore-blackbox:fuse_during_update_released {fuse}"),
+            format!("waiting: //crates/tierstore-blackbox:switch {fuse}"),
+        ]
+    );
+    let written = std::fs::read_to_string(dir.path().join("output.txt")).expect("output");
+    assert_eq!(written, format!("{}\n", lines[0]));
 }

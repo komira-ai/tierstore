@@ -350,7 +350,7 @@ fn a_step_out_of_order_or_without_its_own_bound_is_refused() {
 
 #[test]
 fn the_write_scope_and_the_komira_pins_are_held_to_this_file_and_its_caller() {
-    // Asserts: the tailnet token is held by `check-mac` and `check-examples` of release.yml under
+    // Asserts: the tailnet token is held by each caller of mac-check.yml in release.yml under
     // their exact condition and by `check` of mac-check.yml on main alone, and by no other job of
     // those files or of a file of another name; the unversioned komira pins are allowed in this file and not in
     // another; a local call is allowed to release.yml's callers and to no other file.
@@ -407,14 +407,14 @@ fn the_write_scope_and_the_komira_pins_are_held_to_this_file_and_its_caller() {
 
 #[test]
 fn each_way_of_changing_the_call_of_the_check_is_named() {
-    // Asserts: each of `check-mac` and `check-examples` is exactly a call of mac-check.yml that
+    // Asserts: each of `check-mac`, `check-examples` and `check-linux` is exactly a call of mac-check.yml that
     // needs `plan` and `publish`, under the release's condition, with `contents: read` and
     // `id-token: write`, handing on the plan's tag and commit and its own `check`; a missing job,
     // another workflow, other needs, another condition, other rights, other inputs (the other
     // job's check among them), a secret or a key a call has not are each named.
     let text = text_of("release.yml");
     for (caller, check) in CALLERS {
-        let other = if check == "mac" { "examples" } else { "mac" };
+        let other = if check == "mac" { "linux" } else { "mac" };
         let with = format!("      check: {check}\n");
         let defects: [(&str, String, String); 11] = [
             (
@@ -511,14 +511,17 @@ fn each_way_of_changing_the_call_of_the_check_is_named() {
 }
 
 #[test]
-fn deploy_does_not_wait_for_the_macos_test_and_deploy_mac_does() {
-    // Asserts: the Linux `deploy` has `needs: [deploy-check]` and the `if:` it had before the
-    // test of the macOS build existed, `deploy-mac` needs `check-mac` and `deploy-check` and runs
-    // only when `check-mac` succeeded; a `deploy` made to wait for `check-mac` is refused twice,
-    // as a wrong set of needs and as a job other than `deploy-mac` that waits for it; another job
-    // that waits for it is refused; the `if:` without the result test is refused.
-    // Catches: the build nodes held back by a test of the Macs, and the Macs sent the release
-    // after a failed or skipped test.
+fn deploy_waits_for_the_linux_suite_alone_and_deploy_mac_for_the_macos_test_alone() {
+    // Asserts: the Linux `deploy` needs `check-linux` and `deploy-check` and runs only when
+    // `check-linux` succeeded; `deploy-mac` needs `check-mac` and `deploy-check` and runs only
+    // when `check-mac` succeeded; the two conditions differ only in which test passed. A `deploy`
+    // without `check-linux` in its needs, or whose `if` drops the result test or accepts any result
+    // but success (a skipped or cancelled suite), is refused; so is a `deploy` that also waits for
+    // the Mac test, a `deploy-mac` that waits for the Linux suite, and another job that waits for
+    // either test; and a `deploy-mac` under `deploy`'s condition.
+    // Catches: the build nodes sent a release whose black-box suite failed, was skipped or never
+    // ran (the gap of the release that shipped the update of 2026-12-03, which left two build nodes
+    // unplaced); and the build nodes held back by a test of the Macs.
     use super::desired::{DEPLOY_IF, DEPLOY_MAC_IF};
     use super::lint::names;
     let text = text_of("release.yml");
@@ -526,43 +529,90 @@ fn deploy_does_not_wait_for_the_macos_test_and_deploy_mac_does() {
     let jobs = entry(&doc, "jobs").expect("jobs");
     let job = |name: &str| entry(jobs, name).expect(name);
     let at = |name: &str, key: &str| entry(job(name), key).and_then(|n| n.as_str());
-    assert_eq!(names(entry(job("deploy"), "needs")), ["deploy-check"]);
+    assert_eq!(deploy(&text), Vec::<String>::new());
+    assert_eq!(
+        names(entry(job("deploy"), "needs")),
+        ["check-linux", "deploy-check"]
+    );
     assert_eq!(at("deploy", "if"), Some(DEPLOY_IF));
     assert_eq!(
         names(entry(job("deploy-mac"), "needs")),
         ["check-mac", "deploy-check"]
     );
     assert_eq!(at("deploy-mac", "if"), Some(DEPLOY_MAC_IF));
+    let linux = " && needs.check-linux.result == 'success' }}";
+    let mac = " && needs.check-mac.result == 'success' }}";
     assert_eq!(
-        DEPLOY_MAC_IF,
-        format!(
-            "{} && needs.check-mac.result == 'success' }}}}",
-            DEPLOY_IF.strip_suffix(" }}").expect("an expression")
-        )
+        DEPLOY_IF.strip_suffix(linux),
+        DEPLOY_MAC_IF.strip_suffix(mac)
     );
+    assert!(DEPLOY_IF.strip_suffix(linux).is_some());
+    let needs = "    needs: [check-linux, deploy-check]\n";
+    let wanted = "not [\"check-linux\", \"deploy-check\"]";
+    let unheld = in_job(&text, "deploy", needs, "    needs: [deploy-check]\n");
+    assert_eq!(
+        deploy(&unheld),
+        vec![format!("deploy: needs are [\"deploy-check\"], {wanted}")]
+    );
+    for weaker in [
+        " }}",
+        " && needs.check-linux.result != 'failure' }}",
+        " && (needs.check-linux.result == 'success' || needs.check-linux.result == 'skipped') }}",
+    ] {
+        let spoiled = in_job(&text, "deploy", linux, weaker);
+        let condition = format!("{}{weaker}", DEPLOY_IF.strip_suffix(linux).expect("ends"));
+        assert_eq!(
+            deploy(&spoiled),
+            vec![format!(
+                "deploy: `if` is Some({condition:?}), not {DEPLOY_IF}"
+            )],
+            "{weaker}"
+        );
+    }
     let held = in_job(
         &text,
         "deploy",
-        "    needs: [deploy-check]\n",
-        "    needs: [check-mac, deploy-check]\n",
+        needs,
+        "    needs: [check-linux, check-mac, deploy-check]\n",
     );
     assert_eq!(
         deploy(&held),
         vec![
-            "deploy: needs are [\"check-mac\", \"deploy-check\"], not [\"deploy-check\"]"
-                .to_owned(),
+            format!(
+                "deploy: needs are [\"check-linux\", \"check-mac\", \"deploy-check\"], {wanted}"
+            ),
             "deploy: needs check-mac; only deploy-mac waits for it".to_owned()
         ]
     );
-    let tied = once(
+    let crossed = in_job(
         &text,
-        "  tap:\n    needs: [plan, promote-check, formula]\n",
-        "  tap:\n    needs: [plan, promote-check, formula, check-mac]\n",
+        "deploy-mac",
+        "    needs: [check-mac, deploy-check]\n",
+        "    needs: [check-linux, check-mac, deploy-check]\n",
     );
     assert_eq!(
-        deploy(&tied),
-        vec!["tap: needs check-mac; only deploy-mac waits for it".to_owned()]
+        deploy(&crossed),
+        vec![
+            "deploy-mac: needs are [\"check-linux\", \"check-mac\", \"deploy-check\"], not [\"check-mac\", \"deploy-check\"]".to_owned(),
+            "deploy-mac: needs check-linux; only deploy waits for it".to_owned()
+        ]
     );
+    for test in ["check-mac", "check-linux"] {
+        let tied = once(
+            &text,
+            "  tap:\n    needs: [plan, promote-check, formula]\n",
+            &format!("  tap:\n    needs: [plan, promote-check, formula, {test}]\n"),
+        );
+        let waiter = if test == "check-mac" {
+            "deploy-mac"
+        } else {
+            "deploy"
+        };
+        assert_eq!(
+            deploy(&tied),
+            vec![format!("tap: needs {test}; only {waiter} waits for it")]
+        );
+    }
     let after = in_job(
         &text,
         "deploy-mac",

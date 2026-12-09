@@ -42,7 +42,8 @@ bench_deb(
 
 # The released package as a black-box test on the farm (`buck2 test`, never `buck2 build`, which runs nothing): its .deb unpacked onto the farm's
 # base image and the driver run with that root, as an ordinary user with no capabilities, no /dev/fuse and no network but loopback. So it runs the
-# cases that need no mount (`start-without-fs`, README.md). A release passes the package it is about to publish with
+# cases that need no mount (`start-without-fs`, README.md). It is in the release's gate: `deploy` of release.yml waits for it (README.md, "The
+# release's gate"). A release passes the package it is about to publish with
 # `-c blackbox.tierstore_url=... -c blackbox.tierstore_sha256=... -c blackbox.tierstore_size=...`; without them, the pin below.
 blackbox_test(
     name = "released",
@@ -102,7 +103,8 @@ blackbox_driver(
 # fails while /readyz answers 200 (a dead mount behind a ready node), or when no tree is read within the agent's budget. The node opens /dev/fuse and
 # mounts in a user and a mount namespace the driver makes for it (`unshare --user --map-root-user --mount`), so the job is an ordinary user with
 # `devices = ["fuse"]` and nothing else. The farm does not yet pass /dev/fuse to a job (buildrules' rules/blackbox README, "A FUSE mount"; the farm's
-# `fuse-jobs`), so until it does this target is red on the farm for that reason, and it is in no workflow. Its pin is the latest release's .deb
+# `fuse-jobs`), so until it does this target is red on the farm for that reason, and the release's gate names it as waiting and does not run it
+# (README.md, "The release's gate"). Its pin is the latest release's .deb
 # (v0.3.231), which fails the `force` way (the second instance started at once aborts and detaches the first one's mount, which goes on to answer
 # /readyz 200); a release passes its own package with `-c blackbox.tierstore_url=... -c blackbox.tierstore_sha256=... -c blackbox.tierstore_size=...`.
 blackbox_test(
@@ -140,7 +142,7 @@ blackbox_driver(
 # commits to the cold store (`presentation`); the bounded gauges within their limits while the cold store stalls (`t3-stall`); a burst served after
 # the Releases of `max_placements` held mounts (`release-burst`); and mounts held across a restart and a crash (`restart-held`). Every case mounts,
 # so the job needs /dev/fuse (`devices = ["fuse"]`), which the farm does not yet pass to a job (as `:switch`): until it does this target waits on
-# the farm and is red there for that reason alone, and it is in no workflow. Its pin is the latest release's .deb (v0.3.244); a release passes its
+# the farm and is red there for that reason alone, and the release's gate names it as waiting and does not run it. Its pin is the latest release's .deb (v0.3.244); a release passes its
 # own package with `-c blackbox.tierstore_url=... -c blackbox.tierstore_sha256=... -c blackbox.tierstore_size=...`.
 blackbox_test(
     name = "contract",
@@ -188,7 +190,8 @@ blackbox_driver(
 # after each. The node is `crates/tierstore-node` built from this commit (`:tierstore_node_deb`), at fs.threads 16 (`fuse_during_update`) and 64
 # (`fuse_during_update_64`); `fuse_during_update_released` runs the same against the latest release's .deb (v0.3.244), the code before the
 # fixes of the hand-over. Like `:switch`, each needs /dev/fuse in the job (`devices = ["fuse"]`), which the farm does not yet pass, so they
-# are red on the farm for that reason until it does, and in no workflow (they have no labels). Run by hand with `buck2 test` of each.
+# are red on the farm for that reason until it does. The first two are in no workflow (they have no labels); `fuse_during_update_released`,
+# which takes a release's package as `:switch` does, waits in the release's gate as `:switch` does. Run by hand with `buck2 test` of each.
 blackbox_test(
     name = "fuse_during_update",
     image = "docker://docker.io/library/ubuntu@sha256:f610ab94648195aa356059f5b41d6085c9d4d903c072430cdd1af7bdb646106b",
