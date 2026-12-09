@@ -13,7 +13,7 @@ use tierstore_fetch_api::fake::{FakeObject, FakeUpstream};
 use tierstore_fetch_api::ids::{PackId, PackKey, PackRoot};
 use tierstore_fetch_api::upstream::{Located, Location, NotDefinitive, UpstreamError};
 use tierstore_format::ids::Generation;
-use tierstore_journal::BootId;
+use tierstore_journal::{BootId, FileKind};
 use tierstore_testkit::dir::TestDir;
 
 use super::super::super::large::stack::{self, Stack, StackParts};
@@ -264,6 +264,44 @@ async fn a_file_that_does_not_hash_is_refused_and_its_entry_removed() {
     assert!(rig.stack.store().get(&Rig::id("cas/l/b")).is_none());
     let _ = rig.session.file("cas/l/b", 5, &want).await.err().unwrap();
     assert_eq!(rig.gets(), ["cas/l/b", "cas/l/b"]);
+}
+
+/// Asserts that a file whose bytes do not hash is refused, and holds nothing after, when its entry
+/// cannot be removed: the entry stays listed with the bytes it was filled with, and the next check
+/// reads them from it with no part of the cold store, is refused again, and removes it once it can.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_does_not_hash_is_refused_when_its_entry_cannot_be_removed() {
+    let rig = Rig::new("objects-file-bad-kept");
+    rig.put("cas/l/b", b"other");
+    let want = digest(b"right");
+    let store = rig.stack.store();
+    let id = Rig::id("cas/l/b");
+    store
+        .open(&EntrySpec {
+            pack: id.clone(),
+            size: 5,
+        })
+        .unwrap();
+    // A non-empty directory where the snapshot's temporary file would be cannot be unlinked.
+    let blocker = store.entry(&id).unwrap().path(FileKind::SnapshotTemp);
+    std::fs::create_dir(&blocker).unwrap();
+    std::fs::write(blocker.join("x"), b"x").unwrap();
+
+    let refused = rig.session.file("cas/l/b", 5, &want).await;
+    assert!(matches!(
+        refused,
+        Err(ObjectError::Mismatch { size: 5, .. })
+    ));
+    assert!(rig.session.kept("cas/l/b").is_none());
+    assert!(store.get(&id).is_some(), "the entry is still listed");
+    assert_eq!((holders(&rig, "cas/l/b"), reserved(&rig.stack)), (0, 0));
+
+    std::fs::remove_dir_all(&blocker).unwrap();
+    let refused = rig.session.file("cas/l/b", 5, &want).await;
+    assert!(matches!(refused, Err(ObjectError::Mismatch { .. })));
+    assert_eq!(rig.gets(), ["cas/l/b"], "read again from its entry");
+    assert!(store.get(&id).is_none());
+    assert_eq!(reserved(&rig.stack), 0);
 }
 
 /// Asserts that a file of no bytes asks the cold store nothing, and reads nothing.
