@@ -3,6 +3,7 @@
 //! items the sweep may let go.
 
 use std::any::Any;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::mem;
 use std::sync::atomic::AtomicU64;
@@ -13,7 +14,8 @@ use crate::charge::Charge;
 use crate::kind::{Kind, KindId};
 use crate::lease::Lease;
 use crate::lru::{Cell, Lru, Scan, Taken};
-use crate::queue::Blocking;
+use crate::pool::Owner;
+use crate::queue::{Blocking, Inline, Line, QUEUE_LIMIT, Queues};
 use crate::refusal::Over;
 use crate::resource::Resource;
 use crate::snapshot::{Row, Snapshot};
@@ -50,13 +52,20 @@ pub(crate) struct Shared {
     pub(crate) dead: AtomicU64,
     /// The callback of a crossing of the high mark.
     pressure: Pressure,
+    /// What the queues of waiting requests show without the lock: how many wait, what they
+    /// need, and the need of each queue's head.
+    pub(crate) line: Line,
+    /// Where `admit` makes room, off the async runtime's threads.
+    pub(crate) blocking: Arc<dyn Blocking>,
+    /// The most requests one queue holds.
+    pub(crate) queue_limit: u64,
     /// How many times `inner` was taken (the tests that prove a path takes no lock).
     #[cfg(test)]
     pub(crate) inner_locks: AtomicU64,
 }
 
 /// What the manager's lock guards.
-struct Inner {
+pub(crate) struct Inner {
     /// Where each resource's budget came from, by [`Resource::index`].
     sources: Vec<String>,
     /// The carve-outs, one per resource and user.
@@ -67,6 +76,10 @@ struct Inner {
     kinds: Vec<Registered>,
     /// The items that can be let go.
     lru: Lru,
+    /// The queues of the requests that wait for room, one per resource.
+    pub(crate) queues: Queues,
+    /// What each owner's pool holds.
+    pub(crate) pools: BTreeMap<Owner, Charge>,
 }
 
 /// A registered kind, and the most items of it one batch takes (asked once, at registration, so
@@ -81,7 +94,7 @@ impl Shared {
         &self.accounts[resource.index()]
     }
 
-    fn inner(&self) -> MutexGuard<'_, Inner> {
+    pub(crate) fn inner(&self) -> MutexGuard<'_, Inner> {
         #[cfg(test)]
         let _counted = self
             .inner_locks
@@ -106,13 +119,15 @@ impl Shared {
         self.check_pressure(resource);
     }
 
-    /// Releases `n` of `resource` charged the same way: ends the sweep's back-off and arms the
-    /// pressure callback again once below the high mark.
+    /// Releases `n` of `resource` charged the same way: ends the sweep's back-off, arms the
+    /// pressure callback again once below the high mark, and grants the room to the head of a
+    /// queue it lets fit (taking the manager's lock only then).
     pub(crate) fn release(&self, resource: Resource, n: u64, listed: bool) {
         let account = self.account(resource);
         account.release(n, listed);
         account.unstick();
         account.rearm(HIGH_PERMILLE);
+        self.wake();
     }
 
     /// Charges every part of `charge` whatever the budgets.
@@ -148,11 +163,12 @@ impl Shared {
         self.inner().lru.scan(resource, cap)
     }
 
-    /// The next batch of the pass, that frees `need` of its resource, and the kinds to ask.
+    /// The next batch of the pass, that frees `need` of its resource with at most `most` items,
+    /// and the kinds to ask.
     pub(crate) fn take_batch(
         &self,
         scan: &mut Scan,
-        need: u64,
+        want: (u64, usize),
     ) -> (Vec<Taken>, Vec<Arc<dyn Kind>>) {
         let mut guard = self.inner();
         let inner = &mut *guard;
@@ -162,7 +178,7 @@ impl Shared {
                 .get(kind.index())
                 .map_or(1, |registered| registered.max)
         };
-        let batch = inner.lru.take_batch(scan, need, limit, &self.dead);
+        let batch = inner.lru.take_batch(scan, want, limit, &self.dead);
         let kinds = kinds
             .iter()
             .map(|registered| Arc::clone(&registered.kind))
@@ -175,24 +191,31 @@ impl Shared {
         self.inner().lru.settle(batch, &self.dead);
     }
 
-    /// Charges every part of `charge` within its admission limit, or none of them; the peaks are
-    /// raised only when all of it holds.
-    fn try_charge_all(&self, charge: &Charge) -> Result<(), Over> {
+    /// Charges every part of `charge` within its admission limit, or none of them. Counts no
+    /// refusal, raises no peak and calls no callback, so it may run under the manager's lock;
+    /// [`Shared::charged`] does the rest once the lock is dropped. When a part does not fit, the
+    /// parts charged before it are released again and returned with the numbers of the part.
+    pub(crate) fn charge_within(&self, charge: &Charge) -> Result<(), (Over, Charge)> {
         let mut done = Charge::EMPTY;
         for (r, n) in charge.parts() {
             if let Err(over) = self.account(r).try_charge(r, n) {
                 for (back, m) in done.parts() {
                     self.account(back).release(m, false);
                 }
-                return Err(over);
+                return Err((over, done));
             }
             done = done.and(r, n);
         }
+        Ok(())
+    }
+
+    /// Raises the peaks of the resources of `charge`, charged whole, and calls the pressure
+    /// callback for each it took across the high mark.
+    pub(crate) fn charged(&self, charge: &Charge) {
         for (r, _) in charge.parts() {
             self.account(r).note_peak();
             self.check_pressure(r);
         }
-        Ok(())
     }
 }
 
@@ -203,6 +226,8 @@ pub struct Builder {
     sources: Vec<String>,
     admit: [u32; Resource::COUNT],
     pressure: Pressure,
+    blocking: Arc<dyn Blocking>,
+    queue_limit: usize,
 }
 
 impl Builder {
@@ -230,16 +255,22 @@ impl Builder {
         self
     }
 
-    /// Runs the room-making of [`Manager::admit`] on `blocking` (not yet written).
+    /// Runs the room-making of [`Manager::admit`] on `blocking` (see [`Blocking`]). Unless set,
+    /// it runs on the thread that polls `admit`, which suits only a manager whose kinds never
+    /// block.
     #[must_use]
-    pub fn blocking(self, _blocking: Arc<dyn Blocking>) -> Builder {
-        todo!()
+    pub fn blocking(mut self, blocking: Arc<dyn Blocking>) -> Builder {
+        self.blocking = blocking;
+        self
     }
 
-    /// Sets the most requests that wait in one queue of [`Manager::admit`] (not yet written).
+    /// Sets the most requests that wait in one queue of [`Manager::admit`] (1024 unless set); a
+    /// request that finds its queue this long is refused ([`Why::QueueFull`](crate::Why)). 0
+    /// refuses every request that would wait.
     #[must_use]
-    pub fn queue_limit(self, _n: usize) -> Builder {
-        todo!()
+    pub fn queue_limit(mut self, n: usize) -> Builder {
+        self.queue_limit = n;
+        self
     }
 
     /// The manager.
@@ -254,9 +285,14 @@ impl Builder {
                     watches: Vec::new(),
                     kinds: Vec::new(),
                     lru: Lru::new(),
+                    queues: Queues::new(),
+                    pools: BTreeMap::new(),
                 }),
                 dead: AtomicU64::new(0),
                 pressure: self.pressure,
+                line: Line::new(),
+                blocking: self.blocking,
+                queue_limit: self.queue_limit as u64,
                 #[cfg(test)]
                 inner_locks: AtomicU64::new(0),
             }),
@@ -278,6 +314,8 @@ impl Manager {
             sources: vec![String::from("unlimited"); Resource::COUNT],
             admit: Resource::ALL.map(default_admit),
             pressure: Arc::new(|_: Resource| {}),
+            blocking: Arc::new(Inline),
+            queue_limit: QUEUE_LIMIT,
         }
     }
 
@@ -286,16 +324,21 @@ impl Manager {
         Manager::builder().build()
     }
 
-    /// Sets the budget of `resource` (before its share and its carve-outs).
+    /// Sets the budget of `resource` (before its share and its carve-outs). A budget raised
+    /// grants its room to the waiting requests it lets fit, and every queue's head tries again to
+    /// make room.
     pub fn set_budget(&self, resource: Resource, n: u64) {
         self.shared.account(resource).set_budget(n);
         self.shared.check_pressure(resource);
+        self.shared.kick();
     }
 
-    /// Sets the thousandths of the budget of `resource` this process uses (at most 1000).
+    /// Sets the thousandths of the budget of `resource` this process uses (at most 1000). Wakes
+    /// the waiting requests as [`Manager::set_budget`] does.
     pub fn set_share(&self, resource: Resource, permille: u32) {
         self.shared.account(resource).set_share(permille);
         self.shared.check_pressure(resource);
+        self.shared.kick();
     }
 
     /// Takes `n` of the budget of `resource` out for `user`, a user whose use is bounded by a
@@ -304,6 +347,7 @@ impl Manager {
     pub fn carve(&self, resource: Resource, user: &'static str, n: u64) {
         self.carve_locked(resource, user, n);
         self.shared.check_pressure(resource);
+        self.shared.kick();
     }
 
     fn carve_locked(&self, resource: Resource, user: &'static str, n: u64) {
@@ -344,14 +388,28 @@ impl Manager {
 
     /// Charges the whole of `charge` within each resource's admission limit, or nothing: on the
     /// first resource over, what was charged of the others is released, one refusal of that
-    /// resource is counted and its numbers are returned. Takes no lock, so a caller may hold its
-    /// own.
+    /// resource is counted and its numbers are returned. Takes no lock (unless a release of the
+    /// parts charged before the one over lets a waiting request fit), so a caller may hold its
+    /// own. It lets nothing go and does not look at the queues of [`Manager::admit`]: a caller
+    /// that may wait or make room calls [`Manager::reserve`] or [`Manager::admit`] instead, which
+    /// leave the room waiting requests need to them.
     pub fn try_reserve(&self, charge: &Charge) -> Result<Reservation, Over> {
-        self.shared.try_charge_all(charge)?;
-        Ok(Reservation {
-            shared: Arc::clone(&self.shared),
-            charge: *charge,
-        })
+        match self.shared.charge_within(charge) {
+            Ok(()) => {
+                self.shared.charged(charge);
+                Ok(self.reservation(*charge))
+            }
+            Err((over, _)) => {
+                self.shared.account(over.resource).refuse();
+                self.shared.wake();
+                Err(over)
+            }
+        }
+    }
+
+    /// A reservation of `charge`, which is already charged.
+    pub(crate) fn reservation(&self, charge: Charge) -> Reservation {
+        Reservation::new(Arc::clone(&self.shared), charge)
     }
 
     /// Charges `charge` whatever the budgets, as a fixed lease: what a process must keep, such as
@@ -401,12 +459,15 @@ impl Manager {
         Lease::listed(Arc::clone(&self.shared), charge, id, cell)
     }
 
-    /// Ends the back-off of the sweep of every resource: an item turned unused (its last holder
-    /// let go of it), so a pass may free room again. Takes no lock.
+    /// Notes that an item turned unused (its last holder let go of it), so that room may be made
+    /// again: ends the back-off of the sweep of every resource, and asks the head of each queue of
+    /// waiting requests to try again to make room for itself. Takes no lock while no request
+    /// waits; otherwise takes the manager's lock briefly, so a kind may call it under its own lock.
     pub fn note_unused(&self) {
         for resource in Resource::ALL {
             self.shared.account(resource).unstick();
         }
+        self.shared.kick();
     }
 
     /// The numbers of `resource` now, its external gauges read.
@@ -494,8 +555,8 @@ impl Manager {
 
     /// How many requests wait in the queues, and what they need of `resource` together.
     #[cfg(test)]
-    pub(crate) fn waiting(&self, _resource: Resource) -> (u64, u64) {
-        todo!()
+    pub(crate) fn waiting(&self, resource: Resource) -> (u64, u64) {
+        self.shared.line.waiting(resource)
     }
 }
 
@@ -507,6 +568,15 @@ pub struct Reservation {
 }
 
 impl Reservation {
+    pub(crate) fn new(shared: Arc<Shared>, charge: Charge) -> Reservation {
+        Reservation { shared, charge }
+    }
+
+    /// What the reservation holds, kept charged and no longer the reservation's to release.
+    pub(crate) fn into_charge(mut self) -> Charge {
+        mem::take(&mut self.charge)
+    }
+
     /// What the reservation holds.
     pub fn charge(&self) -> Charge {
         self.charge
@@ -525,10 +595,7 @@ impl Reservation {
             return None;
         }
         self.charge = self.charge.saturating_sub(part);
-        Some(Reservation {
-            shared: Arc::clone(&self.shared),
-            charge: *part,
-        })
+        Some(Reservation::new(Arc::clone(&self.shared), *part))
     }
 
     /// Releases `part` of the reservation now (no more of a resource than it holds).

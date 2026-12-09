@@ -112,8 +112,41 @@ impl Account {
     }
 
     /// The most a reservation may bring `held` to.
-    fn limit(&self) -> u64 {
+    pub(crate) fn limit(&self) -> u64 {
         permille(self.effective(), self.admit)
+    }
+
+    /// Whether `n` more would keep `held` within the admission limit now.
+    pub(crate) fn fits(&self, n: u64) -> bool {
+        self.held()
+            .checked_add(n)
+            .is_some_and(|total| total <= self.limit())
+    }
+
+    /// The numbers of a request for `n` of `resource` that does not fit, as they are now.
+    pub(crate) fn over(&self, resource: Resource, n: u64) -> Over {
+        self.over_at(resource, self.held(), n)
+    }
+
+    /// The numbers of a request for `n` of `resource` that did not fit when `held` was held.
+    fn over_at(&self, resource: Resource, held: u64, n: u64) -> Over {
+        Over {
+            resource,
+            budget: self.limit(),
+            held,
+            needed: n,
+            in_use: self.in_use(),
+        }
+    }
+
+    /// Counts one refusal of a request for want of this resource.
+    pub(crate) fn refuse(&self) {
+        self.refusals.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts one request that waits for this resource.
+    pub(crate) fn wait(&self) {
+        self.waits.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Marks the resource as having an adopter.
@@ -122,8 +155,9 @@ impl Account {
     }
 
     /// Charges `n` as in use if `held` stays within the admission limit, without raising the peak
-    /// ([`Account::note_peak`] does, once the whole charge holds); otherwise charges nothing,
-    /// counts one refusal and says what was over.
+    /// ([`Account::note_peak`] does, once the whole charge holds); otherwise charges nothing and
+    /// says what was over. A refusal is counted by the caller ([`Account::refuse`]), once per
+    /// request refused, not once per try.
     pub(crate) fn try_charge(&self, resource: Resource, n: u64) -> Result<(), Over> {
         self.mark();
         let limit = self.limit();
@@ -138,16 +172,7 @@ impl Account {
                 self.in_use.fetch_add(n, Ordering::AcqRel);
                 Ok(())
             }
-            Err(held) => {
-                self.refusals.fetch_add(1, Ordering::Relaxed);
-                Err(Over {
-                    resource,
-                    budget: limit,
-                    held,
-                    needed: n,
-                    in_use: self.in_use(),
-                })
-            }
+            Err(held) => Err(self.over_at(resource, held, n)),
         }
     }
 
