@@ -380,9 +380,10 @@ fn the_queue_limit_is_per_resource_and_its_refusal_names_the_queue_that_is_full(
         .build();
     let _descriptors = m.try_reserve(&d(100)).unwrap();
     let _memory = m.try_reserve(&Charge::of(Memory, 1000)).unwrap();
-    let mut on_descriptors = Task::new(m.admit(&d(10), never()));
+    let (ten, hundred) = (d(10), Charge::of(Memory, 100));
+    let mut on_descriptors = Task::new(m.admit(&ten, never()));
     on_descriptors.pending();
-    let mut on_memory = Task::new(m.admit(&Charge::of(Memory, 100), never()));
+    let mut on_memory = Task::new(m.admit(&hundred, never()));
     on_memory.pending();
     let refusal = Task::new(m.admit(&Charge::of(Memory, 50), never()))
         .ready()
