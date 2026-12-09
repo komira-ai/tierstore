@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use super::held;
 use super::queue::{d, manager, two};
-use super::store::setup;
+use super::store::{setup, with};
 use super::task::{GiveUp, Held, Lost, Task, never};
 use crate::Resource::{Descriptors, Memory};
 use crate::{Charge, Manager, Why};
@@ -261,4 +261,145 @@ fn try_reserve_does_not_look_at_the_queues() {
     assert_eq!((m.inner_locks(), held(&m, Descriptors)), (locks, 60));
     drop(ten);
     waiting.pending();
+}
+
+/// A request whose room-making found none, but for which room came before it joined its queue,
+/// is granted as it joins: it never waits for a wake-up that will not come. Catches a join that
+/// does not try the request it queues.
+#[test]
+fn a_request_for_which_room_came_while_its_room_was_made_is_granted_as_it_joins() {
+    let runner = Arc::new(Held::default());
+    let m = Manager::builder()
+        .budget(Descriptors, 100, "test")
+        .blocking(runner.clone())
+        .build();
+    let hold = m.try_reserve(&d(100)).unwrap();
+    let ten = d(10);
+    let mut waiting = Task::new(m.admit(&ten, never()));
+    waiting.pending();
+    runner.run_all();
+    drop(hold);
+    assert_eq!(held(&m, Descriptors), 0);
+    let got = waiting.ready().unwrap();
+    assert_eq!(got.charge(), ten);
+    assert_eq!(m.waiting(Descriptors), (0, 0));
+    let row = m.row(Descriptors);
+    assert_eq!((row.held, row.waits, row.refusals), (10, 1, 0));
+}
+
+/// A request granted and given up on before it is polled again is admitted: the grant wins the
+/// tie, and nothing is refused. Catches a give-up polled before the grant, which would release a
+/// charge already granted and refuse a request that was let in.
+#[test]
+fn a_grant_and_a_give_up_seen_in_one_poll_admit_the_request() {
+    let m = manager(100);
+    let hold = m.try_reserve(&d(100)).unwrap();
+    let give_up = GiveUp::new();
+    let ten = d(10);
+    let mut waiting = Task::new(m.admit(&ten, give_up.future()));
+    waiting.pending();
+    give_up.fire();
+    drop(hold);
+    assert_eq!(waiting.wakes(), 1);
+    let got = waiting.ready().unwrap();
+    assert_eq!(got.charge(), ten);
+    let row = m.row(Descriptors);
+    assert_eq!((row.held, row.waits, row.refusals), (10, 1, 0));
+}
+
+/// A younger head that needs none of what an older head of another queue needs is granted as
+/// soon as it fits, while the older one goes on waiting. Catches the queues of several resources
+/// served as one queue.
+#[test]
+fn a_younger_head_needing_none_of_what_an_older_head_needs_is_not_held_back() {
+    let m = two();
+    let descriptors = m.try_reserve(&d(100)).unwrap();
+    let memory = m.try_reserve(&Charge::of(Memory, 1000)).unwrap();
+    let large = Charge::of(Memory, 100);
+    let mut older = Task::new(m.admit(&large, never()));
+    older.pending();
+    let ten = d(10);
+    let mut younger = Task::new(m.admit(&ten, never()));
+    younger.pending();
+    drop(descriptors);
+    assert_eq!((older.wakes(), younger.wakes()), (0, 1));
+    assert_eq!(younger.ready().unwrap().charge(), ten);
+    assert_eq!(m.waiting(Memory), (1, 100));
+    older.pending();
+    drop(memory);
+    assert_eq!(older.ready().unwrap().charge(), large);
+}
+
+/// A request whose room-making frees its first resource and finds its second held by items in
+/// use waits in the queue of the second, and giving up is refused with the second's numbers.
+/// Catches a refusal that names the resource the request lacked at first rather than the one
+/// it waited for.
+#[test]
+fn a_request_that_gives_up_waiting_for_its_second_resource_is_refused_with_its_numbers() {
+    let builder = Manager::builder()
+        .budget(Descriptors, 100, "test")
+        .budget(Memory, 1000, "test");
+    let (m, store, kind) = with(builder, 64);
+    store.fill(&m, kind, 100, 1);
+    let _memory = m.try_reserve(&Charge::of(Memory, 1000)).unwrap();
+    let give_up = GiveUp::new();
+    let both = d(10).and(Memory, 100);
+    let mut waiting = Task::new(m.admit(&both, give_up.future()));
+    waiting.pending();
+    assert_eq!(m.waiting(Memory), (1, 100));
+    assert_eq!((m.row(Descriptors).waits, m.row(Memory).waits), (0, 1));
+    // The 10 descriptors it lacked and the batch of 16 more were let go; none is held for it.
+    assert_eq!(held(&m, Descriptors), 74);
+    give_up.fire();
+    let refusal = waiting.ready().unwrap_err();
+    assert_eq!(
+        (
+            refusal.resource,
+            refusal.budget,
+            refusal.held,
+            refusal.needed
+        ),
+        (Memory, 1000, 1000, 100)
+    );
+    assert_eq!(refusal.why, Why::WaitedOut);
+    assert_eq!(
+        (m.row(Descriptors).refusals, m.row(Memory).refusals),
+        (0, 1)
+    );
+}
+
+/// Each resource's queue has its own limit: a full queue of descriptors does not refuse a request
+/// that waits for memory, and a full queue of memory refuses a request lacking memory alone, with
+/// memory's numbers. Catches one limit for all queues, and a refusal naming the wrong resource.
+#[test]
+fn the_queue_limit_is_per_resource_and_its_refusal_names_the_queue_that_is_full() {
+    let m = Manager::builder()
+        .budget(Descriptors, 100, "test")
+        .budget(Memory, 1000, "test")
+        .queue_limit(1)
+        .build();
+    let _descriptors = m.try_reserve(&d(100)).unwrap();
+    let _memory = m.try_reserve(&Charge::of(Memory, 1000)).unwrap();
+    let mut on_descriptors = Task::new(m.admit(&d(10), never()));
+    on_descriptors.pending();
+    let mut on_memory = Task::new(m.admit(&Charge::of(Memory, 100), never()));
+    on_memory.pending();
+    let refusal = Task::new(m.admit(&Charge::of(Memory, 50), never()))
+        .ready()
+        .unwrap_err();
+    assert_eq!(
+        (refusal.resource, refusal.held, refusal.needed),
+        (Memory, 1000, 50)
+    );
+    assert_eq!(
+        refusal.why,
+        Why::QueueFull {
+            waiting: 1,
+            limit: 1
+        }
+    );
+    assert_eq!(
+        (m.row(Descriptors).refusals, m.row(Memory).refusals),
+        (0, 1)
+    );
 }

@@ -88,9 +88,10 @@ impl GiveUp {
     }
 }
 
-/// A give-up future that never fires.
-pub(super) fn never() -> std::future::Pending<()> {
-    std::future::pending()
+/// A give-up future that never fires. It is of the type of [`GiveUp::future`], so that every
+/// test drives the one instantiation of [`Manager::admit`](crate::Manager::admit).
+pub(super) fn never() -> impl Future<Output = ()> + use<> {
+    GiveUp::new().future()
 }
 
 /// A job and the flag that says it ran.

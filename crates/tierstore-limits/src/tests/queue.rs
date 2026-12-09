@@ -32,8 +32,9 @@ pub(super) fn two() -> Manager {
 
 /// Two requests of 60% each: the first is admitted, the second waits holding none of either
 /// resource, and is granted the whole of it when the first is released, before it is polled
-/// again. Catches a request that holds the part that fitted while it waits (which deadlocks two
-/// such requests), and a wake-up with no grant.
+/// again. Catches a wake-up with no grant, and a grant of one resource of the two. (A waiter
+/// that keeps the part that fitted is caught by
+/// `a_request_lacking_only_its_second_resource_holds_none_of_the_first_while_it_waits`.)
 #[test]
 fn two_requests_of_60_percent_the_second_waits_whole_and_neither_holds_part() {
     let m = two();

@@ -19,7 +19,8 @@
 //! atomics, so a release with no request waiting takes no lock, and one takes the lock only when
 //! what it freed lets the head of a queue fit in every resource of its charge. A head that does
 //! not fit is woken to make room for itself when an item turns unused
-//! ([`Manager::note_unused`]), a budget is raised or a share set, and at each sweep.
+//! ([`Manager::note_unused`]), a budget, share or carve-out changes, at each sweep, and when it
+//! becomes head behind a request granted or gone.
 
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
@@ -338,6 +339,10 @@ impl Shared {
             fence(Ordering::SeqCst);
             if !blocked {
                 match self.charge_within(&head.charge) {
+                    // Charged before its claim is dropped, so that no request takes the room
+                    // between; a take that reads both meanwhile counts the head twice and is told
+                    // `Claimed` once, a few instructions' wide window it shares with any race of
+                    // a release.
                     Ok(()) => {
                         self.line.leave(&head);
                         let mut state = lock(&head.state);
@@ -408,12 +413,15 @@ impl Shared {
             self.account(queue).wait();
             (self.grant(queues), waiter)
         };
-        pass.finish(self);
-        Ok(Ticket {
+        // The ticket first: should a callback of `finish` panic, its drop takes the request out
+        // of its queue, and releases its grant.
+        let ticket = Ticket {
             shared: Arc::clone(self),
             waiter,
             settled: false,
-        })
+        };
+        pass.finish(self);
+        Ok(ticket)
     }
 
     /// Takes a request out of its queue: one that gave up or whose future was dropped. A grant it
@@ -440,8 +448,9 @@ impl Shared {
             }
             (pass, back)
         };
-        pass.finish(self);
+        // The grant given back first, so that a callback of `finish` that panics does not leak it.
         self.release_all(&back, false);
+        pass.finish(self);
     }
 
     /// Counts one refusal of a request for `charge` for want of `resource`, and its numbers.
@@ -531,8 +540,8 @@ impl Manager {
     ///
     /// A request that does not wait takes only room the waiting requests do not claim. While it
     /// waits, the head of its queue is granted its charge as soon as a release lets it fit, and
-    /// tries again to make room for itself when an item turns unused, a budget is raised and at
-    /// each sweep. `give_up` is the caller's own deadline (or any other end of its patience).
+    /// tries again to make room for itself when an item turns unused, a budget, share or
+    /// carve-out changes, and at each sweep. `give_up` is the caller's own deadline (or any other end of its patience).
     /// A request for more than the budget now allows waits too, since a budget or a share may be
     /// raised again (a hand-over halves a share for a while); its queue's limit and its
     /// `give_up` bound that wait like any other.

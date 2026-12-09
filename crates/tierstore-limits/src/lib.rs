@@ -6,8 +6,8 @@
 //!   what is held of it, what of that is in use, the highest in use seen, and its waits and
 //!   refusals.
 //! - Every item or request is charged for everything it holds, as one [`Charge`] of a few
-//!   resources: [`Manager::try_reserve`] charges all of it or none of it, takes no lock, and a
-//!   charge that does not fit is told [`Over`], which a caller turns into a [`Refusal`] that
+//!   resources: [`Manager::try_reserve`] charges all of it or none of it, takes no lock while no
+//!   request waits, and a charge that does not fit is told [`Over`], which a caller turns into a [`Refusal`] that
 //!   names the resource, its budget, what is held and what was needed.
 //! - A [`Reservation`] holds a request's charge before its items exist; a fixed [`Lease`] holds
 //!   the charge of an item that is never let go. Dropping either releases it with atomics alone.
@@ -34,13 +34,14 @@
 //!
 //! The manager has one mutex (its `Inner`: the list, the kinds, the budget sources, carve-outs,
 //! gauges, queues and pools; each waiting request has a small lock of its own, taken after it and
-//! under which nothing else is taken). It is always the last lock taken: a caller's locks, then a kind's locks, then the
-//! manager's. No callback runs with it held: [`Kind`]'s methods, the gauges of
+//! under which nothing else is taken). It is always the last lock taken: a caller's locks, then a
+//! kind's locks, then the manager's. No callback runs with it held: [`Kind`]'s methods, the gauges of
 //! [`Manager::watch`] and the [`Pressure`] callback are called after it is dropped, so each may
 //! take its own locks and call the manager back. A charge ([`Manager::try_reserve`],
-//! [`Manager::fixed`]), a release, a [`Lease`]'s changes, its touch and its drop take no lock
-//! while no request waits in a queue, and take the manager's lock briefly only to grant a waiting
-//! request the room a release lets it fit; so they may run under any caller's lock.
+//! [`Manager::fixed`]), a release, a [`Lease`]'s changes and its drop take no lock while no
+//! request waits in a queue, and take the manager's lock briefly only to grant a waiting request
+//! the room a release lets it fit; a [`Lease::touch`] takes none at all; so they may run under any
+//! caller's lock.
 //! [`Manager::register`], [`Manager::register_kind`], [`Manager::note_unused`], the pools and
 //! the budget changes take the manager's lock briefly. [`Manager::sweep`],
 //! [`Manager::make_room`] and [`Manager::reserve`] run with no lock of a caller or a kind held,

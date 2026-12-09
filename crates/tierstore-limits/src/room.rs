@@ -105,11 +105,13 @@ impl Manager {
             scan.extend(SCAN_CAP);
             let freed = self.free(resource, short, scan);
             out.freed = out.freed.and(resource, freed);
+            // Short only when the scan ran out: it went round every item, or stopped at its cap.
             if freed < short {
-                out.capped |= scan.capped();
                 if scan.gone_round() {
                     out.nothing_left = true;
                     self.census(resource);
+                } else {
+                    out.capped = true;
                 }
             }
         }

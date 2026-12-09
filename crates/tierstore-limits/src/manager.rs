@@ -324,9 +324,9 @@ impl Manager {
         Manager::builder().build()
     }
 
-    /// Sets the budget of `resource` (before its share and its carve-outs). A budget raised
-    /// grants its room to the waiting requests it lets fit, and every queue's head tries again to
-    /// make room.
+    /// Sets the budget of `resource` (before its share and its carve-outs). The room a budget
+    /// change frees is granted to the waiting requests it lets fit, and every queue's head tries
+    /// again to make room.
     pub fn set_budget(&self, resource: Resource, n: u64) {
         self.shared.account(resource).set_budget(n);
         self.shared.check_pressure(resource);
@@ -343,7 +343,8 @@ impl Manager {
 
     /// Takes `n` of the budget of `resource` out for `user`, a user whose use is bounded by a
     /// constant and so is not charged item by item. A second carve-out for the same user replaces
-    /// the first. Exported as `tierstore_resource_carved{resource, user}`.
+    /// the first. Exported as `tierstore_resource_carved{resource, user}`. Wakes the waiting
+    /// requests as [`Manager::set_budget`] does.
     pub fn carve(&self, resource: Resource, user: &'static str, n: u64) {
         self.carve_locked(resource, user, n);
         self.shared.check_pressure(resource);

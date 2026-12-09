@@ -2,10 +2,10 @@
 //! part or whole; and reservations released when dropped unused.
 
 use super::held;
-use super::queue::{d, manager};
+use super::queue::{d, manager, two};
 use super::task::{Task, never};
-use crate::Owner;
-use crate::Resource::Descriptors;
+use crate::Resource::{Descriptors, Memory};
+use crate::{Charge, Owner};
 
 /// A pooled owner's draws are never refused, not with the budget full and a request waiting,
 /// nor beyond what its pool holds (charged over the budget); an owner with no pool draws
@@ -85,4 +85,25 @@ fn unused_reservation_released_on_drop() {
     drop(granted);
     let row = m.row(Descriptors);
     assert_eq!((row.held, row.in_use), (0, 0));
+}
+
+/// A pool of one resource drawn on for a charge of two: the pooled resource comes out of the
+/// pool, and the other is charged beside it; a refund of a resource the pool does not hold gives
+/// nothing back. Catches a draw that charges only what the pool holds, and a refund of room the
+/// pool never had.
+#[test]
+fn a_draw_of_a_resource_the_pool_does_not_hold_charges_it_beside_the_pool() {
+    let m = two();
+    let owner = Owner(3);
+    m.pool(owner, m.try_reserve(&Charge::of(Memory, 300)).unwrap());
+    let both = d(10).and(Memory, 100);
+    let drawn = m.draw(owner, &both).unwrap();
+    assert_eq!(drawn.charge(), both);
+    assert_eq!((held(&m, Descriptors), held(&m, Memory)), (10, 300));
+    m.refund(owner, &d(10));
+    assert_eq!((held(&m, Descriptors), held(&m, Memory)), (10, 300));
+    m.refund_pool(owner);
+    assert_eq!((held(&m, Descriptors), held(&m, Memory)), (10, 100));
+    drop(drawn);
+    assert_eq!((held(&m, Descriptors), held(&m, Memory)), (0, 0));
 }

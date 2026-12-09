@@ -51,7 +51,10 @@ pub enum Why {
     /// The request waited for room and gave up first.
     WaitedOut,
     /// There was room for the request, but not beside what the requests that wait for the
-    /// resource need of it: a request that does not wait never takes room from those that do.
+    /// resource need of it: [`Manager::reserve`](crate::Manager::reserve) and
+    /// [`Manager::admit`](crate::Manager::admit) leave that room to them
+    /// ([`Manager::try_reserve`](crate::Manager::try_reserve) and
+    /// [`Manager::draw`](crate::Manager::draw) do not look at the queues).
     Claimed {
         /// What the waiting requests need of the resource, together.
         claimed: u64,

@@ -115,11 +115,6 @@ impl Scan {
         self.cap = self.cap.saturating_add(n as u64);
     }
 
-    /// Whether the pass stopped at its cap with items left that it has not examined.
-    pub(crate) fn capped(&self) -> bool {
-        !self.done && self.examined >= self.cap
-    }
-
     /// Whether the pass has gone round the list to where it started.
     pub(crate) fn gone_round(&self) -> bool {
         self.done
@@ -231,8 +226,8 @@ impl Lru {
 
     /// Takes the next batch of the pass: unused-looking items, least recently used first, whose
     /// charge names the pass's resource, until what they hold of it reaches `need`, one kind
-    /// has `limit(kind)` items in the batch, or the batch has `most` items. Each is marked leaving. On the way, a dead slot is
-    /// taken out, an item touched since it was indexed is indexed again at its new stamp, and an
+    /// has `limit(kind)` items in the batch, or the batch has `most` items. Each is marked
+    /// leaving. On the way, a dead slot is taken out, an item touched since it was indexed is indexed again at its new stamp, and an
     /// item already leaving (in another pass's batch) or that does not hold the resource is left
     /// where it is.
     pub(crate) fn take_batch(
