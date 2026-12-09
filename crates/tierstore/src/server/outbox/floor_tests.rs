@@ -156,6 +156,15 @@ fn the_floor_in_a_directory_is_replaced_whole_and_a_lane_file_removed() {
         ErrorKind::NotFound
     );
 
+    let blocked = DirLaneFiles::new(
+        dir.path()
+            .join("deep")
+            .join("outbox")
+            .join("floor")
+            .join("x"),
+    );
+    assert!(blocked.make_dir().is_err());
+
     let odd = DirLaneFiles::new(dir.path().join("odd"));
     std::fs::create_dir_all(dir.path().join("odd").join("floor")).unwrap();
     assert!(odd.read_floor().is_err());

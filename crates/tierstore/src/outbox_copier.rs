@@ -1,7 +1,7 @@
 //! The background copier of a node's outbox (`docs/design/ack-levels.md`, section 7, slice 3 of
-//! section 16; the server's outbox runs it from slice 5, `server/outbox/node.rs`): it takes the outbox's records in sequence order and copies each to the node's
-//! upstream through its ordinary [`Backend`] calls, a put record as a put of its body and a delete
-//! record as a delete.
+//! section 16; the server's outbox runs it from slice 5, `server/outbox/node.rs`): it takes the
+//! outbox's records in sequence order and copies each to the node's upstream through its ordinary
+//! [`Backend`] calls, a put record as a put of its body and a delete record as a delete.
 //!
 //! - **Order** (7.1). Up to [`CopierConfig::copy_parallel`] copies are in flight at once, taken in
 //!   sequence order. Two records of one key never run at once, and a key's records are applied in

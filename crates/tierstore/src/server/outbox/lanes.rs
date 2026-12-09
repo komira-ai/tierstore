@@ -410,6 +410,9 @@ impl<F: LaneFiles> RecordWriter<F> {
                 body: lane.end + self.header_len,
                 len: self.flushed,
             };
+            // From here the record is live: a `disk` record whose sync then fails is still
+            // indexed, served and copied, and its writer's error says only that its durability
+            // is not known, as an error after the upstream took a put does.
             then(&Stored {
                 seq: trailer.seq,
                 at,

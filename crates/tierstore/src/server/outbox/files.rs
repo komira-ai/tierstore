@@ -7,7 +7,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write as _};
 use std::os::unix::fs::FileExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The name of the floor file in the outbox directory, and of the file a new floor is written
@@ -65,8 +65,8 @@ pub(crate) trait LaneFiles: Send + Sync {
     /// Makes the directory's entries durable (`fsync` of the directory).
     fn sync_dir(&self) -> io::Result<()>;
 
-    /// Makes the directory, and the directories above it, where they are not; nothing where
-    /// they are.
+    /// Makes the directory, and the directories above it, where they are not, each made one
+    /// durable by a sync of the directory it is in; nothing where they are.
     fn make_dir(&self) -> io::Result<()>;
 
     /// Removes `name`, whose records have all passed. The removal is durable only after
@@ -194,7 +194,17 @@ impl LaneFiles for DirLaneFiles {
     }
 
     fn make_dir(&self) -> io::Result<()> {
-        fs::create_dir_all(&self.dir)
+        let made: Vec<&Path> = self
+            .dir
+            .ancestors()
+            .take_while(|dir| !dir.exists())
+            .collect();
+        fs::create_dir_all(&self.dir)?;
+        // The directory is absolute (the configuration's check), so each one made has a parent.
+        made.iter().rev().try_for_each(|dir| {
+            dir.parent()
+                .map_or(Ok(()), |parent| File::open(parent)?.sync_all())
+        })
     }
 
     fn remove(&self, name: LaneName) -> io::Result<()> {
