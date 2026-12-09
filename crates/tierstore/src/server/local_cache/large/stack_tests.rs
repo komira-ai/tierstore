@@ -699,12 +699,12 @@ async fn after_the_hand_over_a_pass_lets_go_of_an_entry_once_it_is_not_in_use() 
     assert!(first.store().packs().is_empty());
 }
 
-/// Asserts that the store of a started stack on Linux opens, and holds at once, the entries of
-/// 2,000 distinct packs, as a mount does for every pack of its tree for the mount's life, with
-/// none refused and no bound shown; and that a pass lets go of none of them while they are in use.
-/// 0.3.252 to 0.3.254 refused the 1,537th open (`TooManyOpen`), which the mount server answered as
-/// an unknown pack, so no job whose tree had more packs than that mounted.
-#[cfg(target_os = "linux")]
+/// Asserts that the store of a started stack, on every system, opens, and holds at once, the
+/// entries of 2,000 distinct packs, as a mount does for every pack of its tree for the mount's
+/// life, with none refused and no bound shown; and that a pass lets go of none of them while they
+/// are in use. 0.3.252 to 0.3.254 refused the 1,537th open (`TooManyOpen`) on Linux, and macOS did
+/// until its bound went too, which the mount server answered as an unknown pack, so no job whose
+/// tree had more packs than that mounted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_store_holds_the_entries_of_a_tree_of_two_thousand_packs_at_once() {
     let dir = TestDir::under(std::env::temp_dir(), "tsstack-no-bound");

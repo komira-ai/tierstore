@@ -141,8 +141,8 @@ listed.
   opens the session (all packs) and then asks the fetch engine for every run of the list
   (`ServedTrees::prepare`).
 - On macOS, `InProcTree::open` (`served/in_process.rs`) opens the entry of every pack in order on
-  a blocking thread and holds each. Nothing is passed over a socket. The bound of 1536 open
-  entries applies, and an open past it with every entry in use is refused (`TooManyOpen`).
+  a blocking thread and holds each. Nothing is passed over a socket. The read path has no
+  bound on open entries (it had 1536 on macOS until it was taken off, as on Linux).
 - What is counted: `tierstore_cache_entries_open`, its limit and its refusals (for the whole
   store); the tree's own `first_touch_total{ready}` and `first_read_seconds`. Nothing counts the
   packs of a tree, the packs a session read, the live sessions, or the time of an `open-pack`.
@@ -292,8 +292,8 @@ for each pack held by S sessions) becomes a sizing of packs being read.
 
 `InProcTree` takes the same shape: a slot per pack opened once, the entry's hold taken at the
 first read, and let go of when unused. Its open is `InProcStore::open` on a blocking thread, and
-nothing travels over a socket. macOS is where the bound of 1536 open entries is reached today, so
-the gain, if there is one, is largest there. The same measurement (section 7) is read on the Macs.
+nothing travels over a socket. macOS is where the bound of 1536 open entries was reached while it had one, so
+the gain, if there is one, may be largest there. The same measurement (section 7) is read on the Macs.
 
 ### 3.7 The hand-over
 

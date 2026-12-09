@@ -40,7 +40,7 @@ The facts are in the user guide's page of limits; in short:
 
 - Each bound is a constant or a key of its own, with its own gauges or none. Nothing reads the
   open-file limit of the process (komira-ai/tierstore#821 took the bound of 1536 open pack entries
-  off on Linux; macOS keeps it).
+  off on Linux, and a later release off on macOS).
 - A mount opens every pack of its tree at once (`Tree::open` in `crates/tierstore-tree/src/tree.rs`)
   and holds them all. A refusal at the bound reaches the mount client as `UnknownPack`
   (`attach_refusal` in `crates/tierstore-mount-server/src/server.rs` has a wildcard arm).
