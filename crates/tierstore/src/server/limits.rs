@@ -30,7 +30,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use tierstore_limits::{BUDGET, Manager, Resource, Snapshot};
+use tierstore_limits::{Manager, Resource};
 
 use crate::server::config::Settings;
 
@@ -44,6 +44,11 @@ pub(in crate::server) const HEADROOM_FLOOR: u64 = 256;
 pub(in crate::server) const DESCRIPTORS_FLOOR: u64 = 64;
 /// The most staged files of the put directory (`treefs/put/bounds.rs`, `MOST_STAGED`).
 pub(in crate::server) const MOST_STAGED: u64 = 131_072;
+/// The family of the budgets on `/metricz`: `tierstore_limits::BUDGET`, spelled out so that the
+/// pages that name it are held to this source.
+pub(in crate::server) const BUDGET: &str = "tierstore_resource_budget";
+/// The family of the carve-outs on `/metricz`: `tierstore_limits::CARVED`, spelled out likewise.
+pub(in crate::server) const CARVED: &str = "tierstore_resource_carved";
 /// A cgroup v1 limit at or above this is no limit (v1 writes "unlimited" as a value near 2^63).
 const CGROUP_V1_UNLIMITED: u64 = 1 << 62;
 
@@ -510,13 +515,17 @@ pub(in crate::server) fn render(manager: &Manager) -> String {
         text.push_str(&format!("{BUDGET}{{resource=\"{resource}\"}} {budget}\n"));
     }
     let carves = manager.snapshot().carves;
-    text.push_str(
-        &Snapshot {
-            rows: Vec::new(),
-            carves,
-        }
-        .render(),
-    );
+    if !carves.is_empty() {
+        text.push_str(&format!(
+            "# HELP {CARVED} What is taken out of each budget for a user bounded by a constant.\n\
+             # TYPE {CARVED} gauge\n"
+        ));
+    }
+    for (resource, user, n) in carves {
+        text.push_str(&format!(
+            "{CARVED}{{resource=\"{resource}\",user=\"{user}\"}} {n}\n"
+        ));
+    }
     text
 }
 

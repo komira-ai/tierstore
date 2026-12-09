@@ -5,14 +5,14 @@
 use std::collections::BTreeMap;
 use std::io;
 
-use tierstore_limits::{CARVED, HELD, Resource};
+use tierstore_limits::{HELD, Resource};
 use tierstore_testkit::dir::TestDir;
 use tracing::Level;
 use tracing::subscriber::with_default;
 
 use super::{
-    FALLBACK_DESCRIPTORS, FALLBACK_RAM, Fixed, Machine, Os, Read, RealOs, Source, cgroup_limit,
-    file_cap, number, ram_of, read, render,
+    BUDGET, CARVED, FALLBACK_DESCRIPTORS, FALLBACK_RAM, Fixed, Machine, Os, Read, RealOs, Source,
+    cgroup_limit, file_cap, number, ram_of, read, render,
 };
 use crate::server::build_info::stderr_log::LineLog;
 use crate::server::config::settings_from_text;
@@ -692,4 +692,15 @@ fn the_manager_has_the_budgets_after_its_carveouts() {
     assert_eq!(descriptors.source, "rlimit");
     let memory = manager.row(Resource::Memory);
     assert_eq!((memory.budget, memory.source.as_str()), (8 * GIB, "ram"));
+}
+
+/// Asserts that the two family names this module spells out are those of `tierstore-limits`, so
+/// the rows of `/metricz` and the crate's own export never name a family two ways. Catches a
+/// rename in one place and not the other.
+#[test]
+fn the_family_names_are_those_of_the_limits_crate() {
+    assert_eq!(
+        (BUDGET, CARVED),
+        (tierstore_limits::BUDGET, tierstore_limits::CARVED)
+    );
 }

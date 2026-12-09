@@ -694,7 +694,7 @@ tierstore_blocking_calls_running >= tierstore_blocking_calls_limit
 
 A start reads the real limits of the machine once, before any role starts, and makes them the
 budgets of the process's resources (`src/server/limits.rs`): the descriptors are the soft
-`RLIMIT_NOFILE`, or the lower `kern.maxfilesperproc` (macOS) or `fs.file-max` and `fs.nr_open`
+`RLIMIT_NOFILE`, or the lower `kern.maxfilesperproc` (macOS) or `/proc/sys/fs/file-max` and `/proc/sys/fs/nr_open`
 (Linux), less the carve-outs and a headroom of 1% (256 at least), 64 at the least; the memory is
 half the lower of the RAM and the cgroup's memory limit. A value that cannot be read falls back to
 1,024 descriptors or 1 GiB of RAM, and the start's log line of that budget says
