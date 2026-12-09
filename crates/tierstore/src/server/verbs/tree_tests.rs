@@ -15,13 +15,13 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use objstore_s3::s3::{Addressing, Credentials, S3Config, S3Store, S3Tuning};
-use objstore_s3::{Capabilities, KeyPrefix, ObjectStore as _, PageSize};
+use objstore_s3::{Capabilities, KeyPrefix, ObjectKey, ObjectStore as _, PageSize};
 use tierstore_testkit::dir::TestDir;
 use tokio::sync::oneshot;
 
 use super::super::testing::{args, status};
 use super::super::tree_lock::{AHEAD, COUNTS_PAST, Kind, RENEW, lock_name};
-use super::super::tree_put::Sender;
+use super::super::tree_put::{Sender, TreeStore};
 use super::super::tree_testing::Counter;
 use super::{Knobs, Limits, Node, config_path, loopback, parse_ttl, passed, run, run_with, shape};
 use crate::server::cli::Addresses;
@@ -344,6 +344,20 @@ async fn a_first_put_sends_every_byte_and_a_second_sends_nothing() {
                 .starts_with("tierstore tree put: writing the output: "),
             "{refused:?}"
         );
+    })
+    .await;
+}
+
+/// Asserts that the store the verb reads trees through answers a key it does not hold with no
+/// bytes, not an error: a collection that reads a manifest deleted since its listing reads
+/// nothing. It would catch a read that fetches a range of an object it found no length of.
+#[tokio::test]
+async fn a_read_of_a_key_the_store_does_not_hold_gives_none() {
+    let rig = &Rig::new("tree-verb-read-none");
+    rig.serving(|_file, addr| async move {
+        let reader = client(addr, READ_ID, READ_SECRET);
+        let key = ObjectKey::new(format!("{FOLDER}l2/none")).unwrap();
+        assert_eq!(TreeStore::read(&reader, &key).await.unwrap(), None);
     })
     .await;
 }

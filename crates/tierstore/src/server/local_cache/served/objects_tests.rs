@@ -362,6 +362,24 @@ async fn the_session_keeps_the_files_it_used_last() {
     assert!(rig.session.kept("cas/l/3").is_some());
 }
 
+/// Asserts that a file kept again while the session already keeps one of its key (two checks of
+/// it that ran at once) is kept once: the session's bound counts files, not checks. It would catch
+/// a session whose two copies of one file push out another file it should still keep.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_kept_twice_is_kept_once() {
+    let mut rig = Rig::new("objects-kept-twice");
+    rig.session = rig.stack.served().objects().unwrap().keeping(2);
+    rig.put("cas/l/1", b"1");
+    rig.put("cas/l/2", b"2");
+    let one = rig.session.file("cas/l/1", 1, &digest(b"1")).await.unwrap();
+    let _ = rig.session.file("cas/l/2", 1, &digest(b"2")).await.unwrap();
+    rig.session.keep(&one);
+    let keys: Vec<String> = (super::lock(&rig.session.files).iter())
+        .map(|file| file.key.clone())
+        .collect();
+    assert_eq!(keys, ["cas/l/1", "cas/l/2"]);
+}
+
 /// Asserts that an object the cold store cannot say where it is now is `Unlocated` with what the
 /// store said: an error, a miss that is not definitive, and a location with no size.
 #[tokio::test(flavor = "multi_thread")]
