@@ -25,7 +25,8 @@ use crate::{
 
 use super::disk::ROOMY;
 use super::layout::{data_path, name_of};
-pub(in crate::server) use super::testing_gate::{BlockingGate, StageCreates};
+use super::testing_gate::Waiting;
+pub(in crate::server) use super::testing_gate::{BlockingGate, MidBody, StageCreates};
 use super::{CacheConfig, Disk, LocalCache, Space, SystemDisk};
 
 /// What a listing of a directory tree says of one entry.
@@ -176,6 +177,8 @@ pub(in crate::server) struct Tamper {
     after: Mutex<Option<Gate>>,
     /// The reads that have read their object and wait at `after`, counted when they arrive.
     parked: AtomicU64,
+    /// The streamed reads of one key held after the first half of their body.
+    pub(in crate::server) mid_body: MidBody,
     /// The gate that holds a delete before it deletes.
     deletes: Mutex<Option<Arc<Semaphore>>>,
     /// The deletes that wait at `deletes`, counted when they arrive.
@@ -222,6 +225,7 @@ impl Tamper {
             gate: Mutex::new(None),
             after: Mutex::new(None),
             parked: AtomicU64::new(0),
+            mid_body: MidBody::default(),
             deletes: Mutex::new(None),
             deleting: AtomicU64::new(0),
             lose_delete_answer: AtomicBool::new(false),
@@ -445,6 +449,9 @@ impl Backend for Tamper {
     }
 
     async fn get_stream(&self, key: &str, range: Option<ByteRange>) -> Result<ReadBody, Error> {
+        if let Some(gate) = self.mid_body.of(key) {
+            return Ok(self.mid_body.split(self.get(key, range).await?, gate));
+        }
         if !self.flood.load(Ordering::SeqCst) {
             let whole = self.get(key, range).await?;
             return Ok(futures::stream::once(std::future::ready(Ok(whole))).boxed());
@@ -543,23 +550,6 @@ impl Backend for Tamper {
         max_parts: usize,
     ) -> Result<Vec<UploadedPart>, Error> {
         self.memory.list_parts(key, id, after, max_parts).await
-    }
-}
-
-/// A call counted in a number of calls that wait at a gate, until it passes the gate or is
-/// dropped.
-struct Waiting(Arc<AtomicU64>);
-
-impl Waiting {
-    fn arrive(count: &Arc<AtomicU64>) -> Self {
-        let _ = count.fetch_add(1, Ordering::SeqCst);
-        Self(Arc::clone(count))
-    }
-}
-
-impl Drop for Waiting {
-    fn drop(&mut self) {
-        let _ = self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

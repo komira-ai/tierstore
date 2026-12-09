@@ -1,14 +1,83 @@
 //! The gates of the tests' disk ([`FakeDisk`](super::testing::FakeDisk)): one that its threads
-//! wait at, and one that its making of stage files waits at.
+//! wait at, and one that its making of stage files waits at; and of the tests' upstream
+//! ([`Tamper`](super::testing::Tamper)): one that holds a body half given.
 
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
+use bytes::Bytes;
+use futures::StreamExt as _;
 use tokio::sync::Semaphore;
 
 use super::{Disk as _, SystemDisk};
+use crate::ReadBody;
+
+/// A call counted in a number of calls that wait at a gate, until it passes the gate or is
+/// dropped.
+pub(super) struct Waiting(Arc<AtomicU64>);
+
+impl Waiting {
+    pub(super) fn arrive(count: &Arc<AtomicU64>) -> Self {
+        let _ = count.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let _ = self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The streamed reads of one key, once a test sets it: each is answered and gives the first half
+/// of its body, then waits for a permit of the gate before it gives the rest; counted when it
+/// arrives at the gate.
+#[derive(Default)]
+pub(in crate::server) struct MidBody {
+    gate: Mutex<Option<(String, Arc<Semaphore>)>>,
+    parked: Arc<AtomicU64>,
+}
+
+impl MidBody {
+    /// Holds the streamed reads of `key` from now on after the first half of their body, until a
+    /// permit of the gate that is returned lets each go on.
+    pub(in crate::server) fn hold(&self, key: &str) -> Arc<Semaphore> {
+        let gate = Arc::new(Semaphore::new(0));
+        let mut held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        *held = Some((key.to_owned(), Arc::clone(&gate)));
+        gate
+    }
+
+    /// How many reads have given the first half of their body and wait at the gate.
+    pub(in crate::server) fn parked(&self) -> u64 {
+        self.parked.load(Ordering::SeqCst)
+    }
+
+    /// The gate of the reads of `key`, if they are held.
+    pub(super) fn of(&self, key: &str) -> Option<Arc<Semaphore>> {
+        let held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        held.as_ref()
+            .filter(|(only, _)| only == key)
+            .map(|(_, gate)| Arc::clone(gate))
+    }
+
+    /// `body` in two pieces, the second once `gate` lets it.
+    pub(super) fn split(&self, body: Bytes, gate: Arc<Semaphore>) -> ReadBody {
+        let first = body.slice(..body.len() / 2);
+        let rest = body.slice(body.len() / 2..);
+        let parked = Arc::clone(&self.parked);
+        let later = async move {
+            let _ = parked.fetch_add(1, Ordering::SeqCst);
+            gate.acquire().await.expect("the gate stays open").forget();
+            Ok(rest)
+        };
+        futures::stream::once(std::future::ready(Ok(first)))
+            .chain(futures::stream::once(later))
+            .boxed()
+    }
+}
 
 /// A gate that a thread (not a task) waits at until a test opens it: the calls of `Disk` that
 /// are made on threads that may block.
