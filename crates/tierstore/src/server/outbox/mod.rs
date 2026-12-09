@@ -56,9 +56,6 @@ use std::io;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use files::LaneName;
-
-/// Whether the node's outbox is built: the tests come first, against an outbox that does nothing.
-const BUILT: bool = false;
 use lanes::BodyFault;
 
 /// Why a call on the lanes failed.

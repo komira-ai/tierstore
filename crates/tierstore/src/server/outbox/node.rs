@@ -290,7 +290,7 @@ impl Shared {
     /// Takes the records `passed` out of the index, notes the files `left`, writes the floor
     /// when it moved, and removes the files whose records are all below it.
     fn settle(&self, passed: Vec<(Seq, Passed)>, left: Vec<(LaneName, u64)>) -> io::Result<()> {
-        let Some(lanes) = self.lanes_now().filter(|_| super::BUILT) else {
+        let Some(lanes) = self.lanes_now() else {
             return Ok(());
         };
         if !left.is_empty()
@@ -565,9 +565,6 @@ impl Outbox {
         len: Option<u64>,
         mut body: PartBody<'_>,
     ) -> Result<Written, Error> {
-        if !super::BUILT {
-            return Err(Error::Other("outbox: not built".to_owned()));
-        }
         if create_only && matches!(self.lookup_raw(key), Some(Lookup::Live { .. })) {
             return Err(Error::AlreadyExists(key.to_owned()));
         }
@@ -618,9 +615,6 @@ impl Outbox {
         behind: &Behind,
         key: &str,
     ) -> Result<Written, Error> {
-        if !super::BUILT {
-            return Err(Error::Other("outbox: not built".to_owned()));
-        }
         let header = Header {
             kind: Kind::Delete,
             level: behind.level,
@@ -672,9 +666,6 @@ impl Outbox {
     /// The newest record of `key` not yet passed, if it has one: a live put holds its lane file
     /// until it is dropped.
     pub(crate) fn lookup(&self, key: &str) -> Option<Found> {
-        if !super::BUILT {
-            return None;
-        }
         let mut state = self.shared.state();
         let seq = match state.index.lookup(key)? {
             Lookup::Tombstone { .. } => return Some(Found::Deleted),

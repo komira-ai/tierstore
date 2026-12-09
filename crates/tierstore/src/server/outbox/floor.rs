@@ -35,9 +35,6 @@ pub(crate) enum FloorError {
 
 /// The bytes of the floor file that says every record below `floor` has passed.
 pub(crate) fn encode(floor: u64) -> Vec<u8> {
-    if !super::BUILT {
-        return Vec::new();
-    }
     let mut b = Vec::with_capacity(V1_BYTES);
     b.extend_from_slice(&MAGIC);
     b.push(VERSION);
@@ -49,7 +46,7 @@ pub(crate) fn encode(floor: u64) -> Vec<u8> {
 
 /// The floor the bytes of a floor file give.
 pub(crate) fn decode(bytes: &[u8]) -> Result<u64, FloorError> {
-    if !super::BUILT || bytes.len() < V1_BYTES || bytes[..4] != MAGIC {
+    if bytes.len() < V1_BYTES || bytes[..4] != MAGIC {
         return Err(FloorError::NotAFloor);
     }
     let (covered, crc) = bytes.split_at(bytes.len() - 4);

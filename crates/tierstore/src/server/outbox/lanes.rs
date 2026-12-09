@@ -285,8 +285,8 @@ impl<F: LaneFiles> Lanes<F> {
     /// and gives only the bytes of the window. The SHA-256 of the whole body is not checked.
     pub(crate) fn body_window(&self, record: &Stored, first: u64, len: u64) -> BodyReader<'_, F> {
         BodyReader {
-            window: Some((first, first.saturating_add(len))).filter(|_| super::BUILT),
-            done: len == 0 && super::BUILT,
+            window: Some((first, first.saturating_add(len))),
+            done: len == 0,
             ..self.body(record)
         }
     }

@@ -94,8 +94,7 @@ pub(crate) fn replay<F: LaneFiles>(files: &F) -> Result<Replay, LaneError> {
         replay_file(files, file, &mut out)?;
     }
     let before = out.records.len();
-    out.records
-        .retain(|r| !super::BUILT || r.stored.seq >= floor);
+    out.records.retain(|r| r.stored.seq >= floor);
     out.below_floor = (before - out.records.len()) as u64;
     out.records.sort_by_key(|r| r.stored.seq);
     Ok(out)
