@@ -60,22 +60,16 @@ pub(super) fn expired(digest: &TreeDigest) -> String {
     format!("tree {digest} has expired")
 }
 
-/// What the roots of tree `digest` say, listed through the cache within the list's bound. A name
-/// that is neither `never` nor 20 digits is not a root.
+/// What the roots of tree `digest` say, listed through the cache. A name that is neither `never`
+/// nor 20 digits is not a root.
 ///
 /// # Errors
 /// Why the roots were not listed.
 pub(super) async fn look(shared: &Shared, digest: &TreeDigest) -> Result<Lifetime, String> {
     let folder = folder(shared, digest);
-    let bound = shared.settings.list_timeout;
-    let listed = match tokio::time::timeout(bound, shared.cache.list(&folder)).await {
-        Err(_) => {
-            return Err(format!(
-                "the roots {folder} were not listed within {bound:?}"
-            ));
-        }
-        Ok(Err(why)) => return Err(format!("the roots {folder} were not listed: {why}")),
-        Ok(Ok(listed)) => listed,
+    let listed = match shared.cache.list(&folder).await {
+        Err(why) => return Err(format!("the roots {folder} were not listed: {why}")),
+        Ok(listed) => listed,
     };
     let largest = listed
         .iter()
@@ -87,18 +81,16 @@ pub(super) async fn look(shared: &Shared, digest: &TreeDigest) -> Result<Lifetim
     })
 }
 
-/// Writes the root `end` of tree `digest`, create-only through the cache within the list's
-/// bound: written, or there already.
+/// Writes the root `end` of tree `digest`, create-only through the cache: written, or there
+/// already.
 ///
 /// # Errors
 /// Why the root was not written.
 async fn write(shared: &Shared, digest: &TreeDigest, end: u64) -> Result<(), String> {
     let key = format!("{}{}", folder(shared, digest), Expiry::At(end).name());
-    let bound = shared.settings.list_timeout;
-    match tokio::time::timeout(bound, shared.cache.put(&key, Bytes::new())).await {
-        Err(_) => Err(format!("the root {key} was not written within {bound:?}")),
-        Ok(Ok(()) | Err(Error::AlreadyExists(_))) => Ok(()),
-        Ok(Err(why)) => Err(format!("the root {key} was not written: {why}")),
+    match shared.cache.put(&key, Bytes::new()).await {
+        Ok(()) | Err(Error::AlreadyExists(_)) => Ok(()),
+        Err(why) => Err(format!("the root {key} was not written: {why}")),
     }
 }
 

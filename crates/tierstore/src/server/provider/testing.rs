@@ -40,7 +40,6 @@ pub(super) fn settings() -> Settings {
     Settings {
         mountpoint: PathBuf::from(MOUNT),
         served: true,
-        list_timeout: long,
         fill_timeout: long,
         mount_wait: long,
         ttl: long,
@@ -57,7 +56,6 @@ pub(super) fn settings() -> Settings {
 /// [`MOUNT_WAIT`]: super::MOUNT_WAIT
 /// [`DEFAULT_FETCH_TIMEOUT`]: super::DEFAULT_FETCH_TIMEOUT
 pub(super) fn node_bounds(settings: &mut Settings) {
-    settings.list_timeout = super::DEFAULT_FETCH_TIMEOUT;
     settings.fill_timeout = super::DEFAULT_FETCH_TIMEOUT;
     settings.mount_wait = super::MOUNT_WAIT;
 }

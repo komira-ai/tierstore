@@ -101,8 +101,6 @@ pub(super) struct Settings {
     /// interface, which a file with a provider must have); every `Prepare` and `Mount` is
     /// [`no_fs`] if not.
     pub served: bool,
-    /// The longest read of a tree's sidecar.
-    pub list_timeout: Duration,
     /// The longest read of the bytes of one file.
     pub fill_timeout: Duration,
     /// The longest a `Mount` waits for its tree.
@@ -205,7 +203,6 @@ impl Provider {
         let settings = Settings {
             mountpoint: flags.mountpoint.clone(),
             served: flags.served,
-            list_timeout: flags.fetch_timeout,
             fill_timeout: flags.fetch_timeout,
             mount_wait: MOUNT_WAIT,
             ttl: store.config().ttl_max,
