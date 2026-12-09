@@ -42,7 +42,7 @@ fn try_reserve_is_all_or_nothing_across_resources() {
 }
 
 /// Tries a three-part charge whose part `failing` is over its budget, and checks nothing stays
-/// charged and only the failing resource counts a refusal.
+/// charged, no peak moved, and only the failing resource counts a refusal.
 fn rolls_back(failing: Resource) {
     let parts = [Descriptors, Memory, CacheDisk];
     let m = manager(&[(Descriptors, 10), (Memory, 10), (CacheDisk, 10)]);
@@ -53,7 +53,7 @@ fn rolls_back(failing: Resource) {
     assert_eq!(over.resource, failing);
     for r in parts {
         let row = m.row(r);
-        assert_eq!((row.held, row.in_use), (0, 0), "{r}");
+        assert_eq!((row.held, row.in_use, row.in_use_peak), (0, 0, 0), "{r}");
         assert_eq!(row.refusals, u64::from(r == failing), "{r}");
     }
 }
@@ -149,6 +149,24 @@ fn refusal_names_resource_budget_held_needed() {
         over.to_string(),
         "descriptors: budget 10, held 8 (8 in use), needed 5"
     );
+    assert_eq!(
+        over.refusal(Why::QueueFull {
+            waiting: 2,
+            limit: 2
+        }),
+        Refusal {
+            resource: Descriptors,
+            budget: 10,
+            held: 8,
+            needed: 5,
+            in_use: 8,
+            why: Why::QueueFull {
+                waiting: 2,
+                limit: 2
+            },
+        }
+    );
+    assert_ne!(Why::Full, Why::WaitedOut);
     assert_eq!(
         over.refusal(Why::WaitedOut).to_string(),
         "descriptors: budget 10, held 8 (8 in use), needed 5: the request waited for room and \

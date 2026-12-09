@@ -36,7 +36,8 @@ pub struct Row {
     pub unused: u64,
     /// The highest `in_use` seen.
     pub in_use_peak: u64,
-    /// The requests that waited for the resource.
+    /// The requests that waited for the resource (no request waits yet: a charge is answered at
+    /// once, so this is 0 until the queue of waiting requests exists).
     pub waits: u64,
     /// The requests refused for want of the resource.
     pub refusals: u64,
@@ -55,8 +56,96 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// The families of the accounts in the text format of `/metricz`.
+    /// The families of the accounts in the text format of `/metricz`, each sample labelled with
+    /// its `resource` (and a carve-out with its `user`). A family with no sample is left out.
     pub fn render(&self) -> String {
-        todo!("not built yet")
+        let mut text = String::new();
+        self.family(
+            &mut text,
+            (BUDGET, "gauge"),
+            "The budget of each resource: the limit read at start or set since, times this \
+             process's share, less the carve-outs.",
+            |row| row.budget,
+        );
+        self.family(
+            &mut text,
+            (HELD, "gauge"),
+            "What is charged against each resource: reservations, leases and the gauges read at \
+             this scrape.",
+            |row| row.held,
+        );
+        self.family(
+            &mut text,
+            (IN_USE, "gauge"),
+            "What of held cannot be let go. Exact for reservations and fixed leases (counted as \
+             they change) and for the gauges read at this scrape; sampled at the last census for \
+             items held only through a reference count.",
+            |row| row.in_use,
+        );
+        self.family(
+            &mut text,
+            (UNUSED, "gauge"),
+            "Held less in_use: what could be let go.",
+            |row| row.unused,
+        );
+        self.family(
+            &mut text,
+            (IN_USE_PEAK, "gauge"),
+            "The highest in_use seen since start: the exact part at each change, the sampled \
+             part at each census, the gauges at each scrape.",
+            |row| row.in_use_peak,
+        );
+        self.family(
+            &mut text,
+            (WAITS, "counter"),
+            "The requests that waited for room in each resource.",
+            |row| row.waits,
+        );
+        self.family(
+            &mut text,
+            (REFUSALS, "counter"),
+            "The requests refused for want of each resource.",
+            |row| row.refusals,
+        );
+        if !self.carves.is_empty() {
+            header(
+                &mut text,
+                CARVED,
+                "gauge",
+                "What is taken out of each budget for a user bounded by a constant.",
+            );
+            for (resource, user, n) in &self.carves {
+                text.push_str(&format!(
+                    "{CARVED}{{resource=\"{resource}\",user=\"{user}\"}} {n}\n"
+                ));
+            }
+        }
+        text
     }
+
+    /// Writes the family `name` of type `kind` with one sample per row, the value `value` of it.
+    fn family(
+        &self,
+        text: &mut String,
+        (name, kind): (&str, &str),
+        help: &str,
+        value: impl Fn(&Row) -> u64,
+    ) {
+        if self.rows.is_empty() {
+            return;
+        }
+        header(text, name, kind, help);
+        for row in &self.rows {
+            text.push_str(&format!(
+                "{name}{{resource=\"{}\"}} {}\n",
+                row.resource,
+                value(row)
+            ));
+        }
+    }
+}
+
+/// Writes the `# HELP` and `# TYPE` lines of a family.
+fn header(text: &mut String, name: &str, kind: &str, help: &str) {
+    text.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n"));
 }

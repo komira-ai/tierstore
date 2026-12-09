@@ -15,6 +15,7 @@
 
 #![forbid(unsafe_code)]
 
+mod account;
 mod charge;
 mod lease;
 mod manager;
@@ -31,9 +32,10 @@ pub use snapshot::{
     BUDGET, CARVED, HELD, IN_USE, IN_USE_PEAK, REFUSALS, Row, Snapshot, UNUSED, WAITS,
 };
 
-/// The bytes of memory the manager itself holds per item it keeps on its list (its slot and its
-/// node in the order of recency), charged to [`Resource::Memory`] with each such item so that the
-/// manager's own overhead is counted too.
+/// The bytes of memory the manager's own bookkeeping takes per item an adopter keeps on its list
+/// (a slot and a node of the order of recency). Nothing in this crate charges it yet: the list
+/// adds it to the [`Resource::Memory`] part of each item's charge, so that the manager's own
+/// overhead is counted too.
 pub const MANAGER_ITEM_BYTES: u64 = 64;
 
 #[cfg(test)]

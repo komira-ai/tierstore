@@ -97,22 +97,88 @@ impl Resource {
 
     /// The resource's position in [`Resource::ALL`].
     pub fn index(self) -> usize {
-        todo!("not built yet")
+        self as usize
     }
 
     /// The value of the `resource` label of `/metricz`, and the name a refusal starts with.
     pub fn label(self) -> &'static str {
-        todo!("not built yet")
+        match self {
+            Resource::Descriptors => "descriptors",
+            Resource::Memory => "memory",
+            Resource::CacheDisk => "cache_disk",
+            Resource::CacheReserved => "cache_reserved",
+            Resource::PutDirs => "put_dirs",
+            Resource::StagedFiles => "staged_files",
+            Resource::CommittedNames => "committed_names",
+            Resource::S3Connections => "s3_connections",
+            Resource::FrontConnections => "front_connections",
+            Resource::Placements => "placements",
+            Resource::Sources => "sources",
+            Resource::Attachments => "attachments",
+            Resource::TreeSpans => "tree_spans",
+            Resource::TreePins => "tree_pins",
+            Resource::KnownDirs => "known_dirs",
+            Resource::LetGoRecord => "let_go_record",
+            Resource::TreeReads => "tree_reads",
+            Resource::DetachedSlots => "detached_slots",
+            Resource::RecordBytes => "record_bytes",
+            Resource::IdleTreeBytes => "idle_tree_bytes",
+            Resource::ConcurrentReadBytes => "concurrent_read_bytes",
+            Resource::FetchBufferBytes => "fetch_buffer_bytes",
+        }
     }
 
     /// What one unit of the resource is, in the plural.
     pub fn unit(self) -> &'static str {
-        todo!("not built yet")
+        match self {
+            Resource::Descriptors => "descriptors",
+            Resource::Memory
+            | Resource::CacheDisk
+            | Resource::CacheReserved
+            | Resource::RecordBytes
+            | Resource::IdleTreeBytes
+            | Resource::ConcurrentReadBytes
+            | Resource::FetchBufferBytes => "bytes",
+            Resource::PutDirs | Resource::KnownDirs => "directories",
+            Resource::StagedFiles => "files",
+            Resource::CommittedNames => "names",
+            Resource::S3Connections => "requests",
+            Resource::FrontConnections => "connections",
+            Resource::Placements => "placements",
+            Resource::Sources => "sources",
+            Resource::Attachments => "attachments",
+            Resource::TreeSpans => "spans",
+            Resource::TreePins => "pins",
+            Resource::LetGoRecord => "records",
+            Resource::TreeReads => "reads",
+            Resource::DetachedSlots => "calls",
+        }
     }
 
     /// How the budget is shared while two processes run (the hand-over).
     pub fn overlap(self) -> Overlap {
-        todo!("not built yet")
+        match self {
+            Resource::Descriptors | Resource::Memory => Overlap::Split(500),
+            Resource::CacheDisk | Resource::CacheReserved => Overlap::Volume,
+            Resource::PutDirs
+            | Resource::StagedFiles
+            | Resource::CommittedNames
+            | Resource::S3Connections
+            | Resource::FrontConnections
+            | Resource::Placements
+            | Resource::Sources
+            | Resource::Attachments
+            | Resource::TreeSpans
+            | Resource::TreePins
+            | Resource::KnownDirs
+            | Resource::LetGoRecord
+            | Resource::TreeReads
+            | Resource::DetachedSlots
+            | Resource::RecordBytes
+            | Resource::IdleTreeBytes
+            | Resource::ConcurrentReadBytes
+            | Resource::FetchBufferBytes => Overlap::PerProcess,
+        }
     }
 }
 

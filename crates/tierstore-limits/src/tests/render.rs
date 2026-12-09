@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::Resource::{Descriptors, Memory, S3Connections};
-use crate::{Charge, Manager, Snapshot};
+use crate::{Charge, Manager, Row, Snapshot};
 
 /// The whole text for two charged resources: every family once, its `# HELP` and `# TYPE` lines,
 /// one sample per resource in the order of `Resource::ALL`, the carve-out with its user. Catches a
@@ -88,20 +88,23 @@ fn uncharged_resource_is_not_rendered() {
 fn a_zero_budget_is_rendered() {
     let m = Manager::builder().budget(Memory, 0, "cgroup").build();
     m.adopt(Memory);
-    let rows = m.snapshot().rows;
-    assert_eq!(rows.len(), 1);
-    let row = &rows[0];
-    assert_eq!(row.resource, Memory);
     assert_eq!(
-        [
-            row.budget,
-            row.held,
-            row.in_use,
-            row.unused,
-            row.in_use_peak,
-            row.carved
-        ],
-        [0; 6]
+        m.snapshot(),
+        Snapshot {
+            rows: vec![Row {
+                resource: Memory,
+                budget: 0,
+                source: String::from("cgroup"),
+                held: 0,
+                in_use: 0,
+                unused: 0,
+                in_use_peak: 0,
+                waits: 0,
+                refusals: 0,
+                carved: 0,
+            }],
+            carves: vec![],
+        }
     );
     assert!(
         m.render()

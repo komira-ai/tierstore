@@ -2,152 +2,351 @@
 //! reservations a request holds before its items exist.
 
 use std::fmt;
-use std::sync::Arc;
+use std::mem;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::account::{Account, WHOLE};
 use crate::charge::Charge;
 use crate::lease::Lease;
 use crate::refusal::Over;
 use crate::resource::Resource;
 use crate::snapshot::{Row, Snapshot};
 
-/// An external gauge of a resource, read when the accounts are exported, as `(held, in_use)`.
+/// An external gauge of a resource, read when the accounts are exported: what is held of the
+/// resource and what of that is in use, as `(held, in_use)`. For a resource whose holders already
+/// count themselves (a semaphore), so that its hot path makes no call to the manager.
 pub type Source = Arc<dyn Fn() -> (u64, u64) + Send + Sync>;
 
-/// The settings of a manager before it is built.
+/// The admission limit of a resource unless the builder sets another: whole-tree reservations
+/// may fill 900 thousandths of the cache bytes, the rest of the resources their whole budget.
+fn default_admit(resource: Resource) -> u32 {
+    if resource == Resource::CacheReserved {
+        900
+    } else {
+        WHOLE
+    }
+}
+
+/// The state every handle of one manager shares.
+pub(crate) struct Shared {
+    accounts: [Account; Resource::COUNT],
+    /// The manager's one lock: what changes rarely and is read when exporting. Never taken by a
+    /// charge or a release.
+    inner: Mutex<Inner>,
+    /// How many times `inner` was taken (the tests that prove a path takes no lock).
+    #[cfg(test)]
+    pub(crate) inner_locks: std::sync::atomic::AtomicU64,
+}
+
+/// What the manager's lock guards.
+struct Inner {
+    /// Where each resource's budget came from, by [`Resource::index`].
+    sources: Vec<String>,
+    /// The carve-outs, one per resource and user.
+    carves: Vec<(Resource, &'static str, u64)>,
+    /// The external gauges.
+    watches: Vec<(Resource, Source)>,
+}
+
+impl Shared {
+    pub(crate) fn account(&self, resource: Resource) -> &Account {
+        &self.accounts[resource.index()]
+    }
+
+    fn inner(&self) -> MutexGuard<'_, Inner> {
+        #[cfg(test)]
+        let _counted = self
+            .inner_locks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Charges every part of `charge` as in use, whatever the budgets.
+    pub(crate) fn charge_all(&self, charge: &Charge) {
+        for (r, n) in charge.parts() {
+            self.account(r).charge(n);
+        }
+    }
+
+    /// Releases every part of `charge`.
+    pub(crate) fn release_all(&self, charge: &Charge) {
+        for (r, n) in charge.parts() {
+            self.account(r).release(n);
+        }
+    }
+
+    /// Charges every part of `charge` within its admission limit, or none of them; the peaks are
+    /// raised only when all of it holds.
+    fn try_charge_all(&self, charge: &Charge) -> Result<(), Over> {
+        let mut done = Charge::EMPTY;
+        for (r, n) in charge.parts() {
+            if let Err(over) = self.account(r).try_charge(r, n) {
+                self.release_all(&done);
+                return Err(over);
+            }
+            done = done.and(r, n);
+        }
+        for (r, _) in charge.parts() {
+            self.account(r).note_peak();
+        }
+        Ok(())
+    }
+}
+
+/// The settings of a manager before it is built: each resource's budget and where it was read,
+/// and its admission limit.
 pub struct Builder {
-    _private: (),
+    budgets: [u64; Resource::COUNT],
+    sources: Vec<String>,
+    admit: [u32; Resource::COUNT],
 }
 
 impl Builder {
-    /// Sets the budget of `resource` to `n`, read from `source`.
+    /// Sets the budget of `resource` to `n`, read from `source` (what the export and the start
+    /// line name it by, for example `soft RLIMIT_NOFILE`).
     #[must_use]
-    pub fn budget(self, _resource: Resource, _n: u64, _source: impl Into<String>) -> Builder {
-        todo!("not built yet")
+    pub fn budget(mut self, resource: Resource, n: u64, source: impl Into<String>) -> Builder {
+        self.budgets[resource.index()] = n;
+        self.sources[resource.index()] = source.into();
+        self
     }
 
-    /// Sets the thousandths of the budget of `resource` that reservations may fill.
+    /// Sets the thousandths of the budget of `resource` that reservations may fill (at most
+    /// 1000). A fixed lease is charged whatever this limit.
     #[must_use]
-    pub fn admit_permille(self, _resource: Resource, _permille: u32) -> Builder {
-        todo!("not built yet")
+    pub fn admit_permille(mut self, resource: Resource, permille: u32) -> Builder {
+        self.admit[resource.index()] = permille;
+        self
     }
 
     /// The manager.
     pub fn build(self) -> Manager {
-        todo!("not built yet")
+        let accounts = std::array::from_fn(|i| Account::new(self.budgets[i], self.admit[i]));
+        Manager {
+            shared: Arc::new(Shared {
+                accounts,
+                inner: Mutex::new(Inner {
+                    sources: self.sources,
+                    carves: Vec::new(),
+                    watches: Vec::new(),
+                }),
+                #[cfg(test)]
+                inner_locks: std::sync::atomic::AtomicU64::new(0),
+            }),
+        }
     }
 }
 
-/// The process's one resource manager.
+/// The process's one resource manager: a cheap handle (`Clone` shares it).
 #[derive(Clone)]
 pub struct Manager {
-    _private: (),
+    shared: Arc<Shared>,
 }
 
 impl Manager {
-    /// A builder whose every budget is unlimited.
+    /// A builder whose every budget is unlimited (`u64::MAX`, source `unlimited`).
     pub fn builder() -> Builder {
-        todo!("not built yet")
+        Builder {
+            budgets: [u64::MAX; Resource::COUNT],
+            sources: vec![String::from("unlimited"); Resource::COUNT],
+            admit: Resource::ALL.map(default_admit),
+        }
     }
 
-    /// A manager with every budget unlimited.
+    /// A manager with every budget unlimited, for a caller that bounds nothing.
     pub fn unlimited() -> Manager {
-        todo!("not built yet")
+        Manager::builder().build()
     }
 
-    /// Sets the budget of `resource`.
-    pub fn set_budget(&self, _resource: Resource, _n: u64) {
-        todo!("not built yet")
+    /// Sets the budget of `resource` (before its share and its carve-outs).
+    pub fn set_budget(&self, resource: Resource, n: u64) {
+        self.shared.account(resource).set_budget(n);
     }
 
-    /// Sets the thousandths of the budget of `resource` this process uses.
-    pub fn set_share(&self, _resource: Resource, _permille: u32) {
-        todo!("not built yet")
+    /// Sets the thousandths of the budget of `resource` this process uses (at most 1000).
+    pub fn set_share(&self, resource: Resource, permille: u32) {
+        self.shared.account(resource).set_share(permille);
     }
 
-    /// Takes `n` of the budget of `resource` out for `user`.
-    pub fn carve(&self, _resource: Resource, _user: &'static str, _n: u64) {
-        todo!("not built yet")
+    /// Takes `n` of the budget of `resource` out for `user`, a user whose use is bounded by a
+    /// constant and so is not charged item by item. A second carve-out for the same user replaces
+    /// the first. Exported as `tierstore_resource_carved{resource, user}`.
+    pub fn carve(&self, resource: Resource, user: &'static str, n: u64) {
+        let mut inner = self.shared.inner();
+        match inner
+            .carves
+            .iter_mut()
+            .find(|(r, u, _)| *r == resource && *u == user)
+        {
+            Some(carve) => carve.2 = n,
+            None => inner.carves.push((resource, user, n)),
+        }
+        let total = inner
+            .carves
+            .iter()
+            .filter(|(r, _, _)| *r == resource)
+            .fold(0u64, |sum, (_, _, n)| sum.saturating_add(*n));
+        self.shared.account(resource).set_carved(total);
     }
 
-    /// Exports `resource` from now on.
-    pub fn adopt(&self, _resource: Resource) {
-        todo!("not built yet")
+    /// Exports `resource` from now on, before anything is charged against it.
+    pub fn adopt(&self, resource: Resource) {
+        self.shared.account(resource).mark();
     }
 
-    /// Sets the sampled in-use part of `resource`.
-    pub fn set_in_use(&self, _resource: Resource, _n: u64) {
-        todo!("not built yet")
+    /// Sets the part of what is in use of `resource` that a census measured (items held only
+    /// through a reference count); the exact part, from reservations and fixed leases, is not
+    /// changed.
+    pub fn set_in_use(&self, resource: Resource, n: u64) {
+        self.shared.account(resource).set_sampled(n);
     }
 
-    /// Adds an external gauge of `resource`.
-    pub fn watch(&self, _resource: Resource, _source: Source) {
-        todo!("not built yet")
+    /// Adds `source` to what is exported of `resource`; it is called at each export.
+    pub fn watch(&self, resource: Resource, source: Source) {
+        self.shared.account(resource).mark();
+        self.shared.inner().watches.push((resource, source));
     }
 
-    /// Charges the whole of `charge`, or nothing.
-    pub fn try_reserve(&self, _charge: &Charge) -> Result<Reservation, Over> {
-        todo!("not built yet")
+    /// Charges the whole of `charge` within each resource's admission limit, or nothing: on the
+    /// first resource over, what was charged of the others is released, one refusal of that
+    /// resource is counted and its numbers are returned. Takes no lock, so a caller may hold its
+    /// own.
+    pub fn try_reserve(&self, charge: &Charge) -> Result<Reservation, Over> {
+        self.shared.try_charge_all(charge)?;
+        Ok(Reservation {
+            shared: Arc::clone(&self.shared),
+            charge: *charge,
+        })
     }
 
-    /// Charges `charge` whatever the budgets, as a fixed lease.
-    pub fn fixed(&self, _charge: Charge) -> Lease {
-        todo!("not built yet")
+    /// Charges `charge` whatever the budgets, as a fixed lease: what a process must keep, such as
+    /// an item it finds at start. Takes no lock.
+    pub fn fixed(&self, charge: Charge) -> Lease {
+        self.shared.charge_all(&charge);
+        Lease::new(Arc::clone(&self.shared), charge)
     }
 
-    /// The numbers of `resource` now.
-    pub fn row(&self, _resource: Resource) -> Row {
-        todo!("not built yet")
+    /// The numbers of `resource` now, its external gauges read.
+    pub fn row(&self, resource: Resource) -> Row {
+        let (sources, watches) = self.exported();
+        self.row_of(resource, &sources, &watches)
     }
 
-    /// The numbers of every exported resource now.
+    /// The numbers of every exported resource now, and the carve-outs.
     pub fn snapshot(&self) -> Snapshot {
-        todo!("not built yet")
+        let (sources, watches) = self.exported();
+        let rows = Resource::ALL
+            .into_iter()
+            .filter(|&r| self.shared.account(r).numbers().charged)
+            .map(|r| self.row_of(r, &sources, &watches))
+            .collect();
+        let mut carves = self.shared.inner().carves.clone();
+        carves.sort_unstable();
+        Snapshot { rows, carves }
     }
 
-    /// The text of the families of the accounts.
+    /// The text of the families of [`Snapshot::render`] for this manager now.
     pub fn render(&self) -> String {
-        todo!("not built yet")
+        self.snapshot().render()
+    }
+
+    /// The sources of the budgets and the external gauges, copied out so that no gauge is called
+    /// with the lock held.
+    fn exported(&self) -> (Vec<String>, Vec<(Resource, Source)>) {
+        let inner = self.shared.inner();
+        (inner.sources.clone(), inner.watches.clone())
+    }
+
+    fn row_of(
+        &self,
+        resource: Resource,
+        sources: &[String],
+        watches: &[(Resource, Source)],
+    ) -> Row {
+        let account = self.shared.account(resource);
+        let (watched_held, watched_in_use) = watches
+            .iter()
+            .filter(|(r, _)| *r == resource)
+            .map(|(_, source)| source())
+            .fold((0u64, 0u64), |(h, u), (held, in_use)| {
+                (h.saturating_add(held), u.saturating_add(in_use))
+            });
+        let numbers = account.numbers();
+        let held = numbers.held.saturating_add(watched_held);
+        let in_use = numbers.in_use.saturating_add(watched_in_use);
+        account.peak(in_use);
+        Row {
+            resource,
+            budget: numbers.budget,
+            source: sources.get(resource.index()).cloned().unwrap_or_default(),
+            held,
+            in_use,
+            unused: held.saturating_sub(in_use),
+            in_use_peak: numbers.in_use_peak.max(in_use),
+            waits: numbers.waits,
+            refusals: numbers.refusals,
+            carved: numbers.carved,
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn inner_locks(&self) -> u64 {
-        todo!("not built yet")
+        self.shared
+            .inner_locks
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
-/// A request's charge, held against the budgets before its items exist.
+/// A request's charge, held against the budgets before its items exist. Dropping it releases
+/// what it still holds.
 pub struct Reservation {
-    _private: (),
+    shared: Arc<Shared>,
+    charge: Charge,
 }
 
 impl Reservation {
     /// What the reservation holds.
     pub fn charge(&self) -> Charge {
-        todo!("not built yet")
+        self.charge
     }
 
-    /// The reservation as a fixed lease of the same charge.
-    pub fn into_fixed(self) -> Lease {
-        todo!("not built yet")
+    /// The reservation as a fixed lease of the same charge (nothing is charged again).
+    pub fn into_fixed(mut self) -> Lease {
+        let charge = mem::take(&mut self.charge);
+        Lease::new(Arc::clone(&self.shared), charge)
     }
 
-    /// Moves `part` of this reservation into a reservation of its own.
-    pub fn split(&mut self, _part: &Charge) -> Option<Reservation> {
-        todo!("not built yet")
+    /// Moves `part` of this reservation into a reservation of its own, or `None`, with nothing
+    /// moved, when this one holds less than `part` of some resource.
+    pub fn split(&mut self, part: &Charge) -> Option<Reservation> {
+        if !self.charge.covers(part) {
+            return None;
+        }
+        self.charge = self.charge.saturating_sub(part);
+        Some(Reservation {
+            shared: Arc::clone(&self.shared),
+            charge: *part,
+        })
     }
 
-    /// Releases `part` of the reservation now.
-    pub fn refund(&mut self, _part: &Charge) {
-        todo!("not built yet")
+    /// Releases `part` of the reservation now (no more of a resource than it holds).
+    pub fn refund(&mut self, part: &Charge) {
+        let back = self.charge.min(part);
+        self.shared.release_all(&back);
+        self.charge = self.charge.saturating_sub(&back);
     }
 }
 
 impl Drop for Reservation {
-    fn drop(&mut self) {}
+    fn drop(&mut self) {
+        self.shared.release_all(&self.charge);
+    }
 }
 
 impl fmt::Debug for Reservation {
-    fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!("not built yet")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Reservation")
+            .field("charge", &self.charge)
+            .finish()
     }
 }
