@@ -11,7 +11,8 @@ impl Server {
     /// newline, or one line that names them all when there is none; then the late requests of a
     /// drain (`tierstore_drain_late_requests_total`), the families of the front (`bounds.rs`),
     /// the budgets of the process's resources and their carve-outs (`limits.rs`, none unless the
-    /// server was given the manager of its process), the hand-off's conversations (`handoff/sessions.rs`; none where no offer reports to them),
+    /// server was given the manager of its process), the hand-off's conversations
+    /// (`handoff/sessions.rs`; none where no offer reports to them),
     /// the gauges of the blocking calls (`crate::blocking`, none unless the server was given the
     /// lanes of its process), the figures of the process (`process.rs`, none unless the server
     /// was given a source of them), the bytes its allocator has committed

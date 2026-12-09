@@ -697,8 +697,8 @@ budgets of the process's resources (`src/server/limits.rs`): the descriptors are
 `RLIMIT_NOFILE`, or the lower `kern.maxfilesperproc` (macOS) or `fs.file-max` and `fs.nr_open`
 (Linux), less the carve-outs and a headroom of 1% (256 at least), 64 at the least; the memory is
 half the lower of the RAM and the cgroup's memory limit. A value that cannot be read falls back to
-1,024 descriptors or 1 GiB of RAM, and the start's log line of that budget says `fallback (unread:
-<why>)`. The carve-outs are the descriptors of users bounded by a constant, which are never let
+1,024 descriptors or 1 GiB of RAM, and the start's log line of that budget says
+`fallback (unread: <why>)`. The carve-outs are the descriptors of users bounded by a constant, which are never let
 go: two per S3 connection slot of every store (`s3`), the S3 front's `server.max_connections`
 (`front`), the OCI front's `max_connections` (`oci_front`), the hand-off's 16 sessions
 (`handoff`) and the put directory's staged files, the lower of 131,072 and an eighth of the

@@ -44,8 +44,6 @@ pub(in crate::server) const HEADROOM_FLOOR: u64 = 256;
 pub(in crate::server) const DESCRIPTORS_FLOOR: u64 = 64;
 /// The most staged files of the put directory (`treefs/put/bounds.rs`, `MOST_STAGED`).
 pub(in crate::server) const MOST_STAGED: u64 = 131_072;
-/// The thousandths of the memory that is the budget.
-const MEMORY_PERMILLE: u64 = 500;
 /// A cgroup v1 limit at or above this is no limit (v1 writes "unlimited" as a value near 2^63).
 const CGROUP_V1_UNLIMITED: u64 = 1 << 62;
 
@@ -170,17 +168,22 @@ pub(in crate::server) fn file_cap(read: &dyn Fn(&str) -> Option<String>) -> Opti
 /// when no limit is set (`max`, or a v1 value that stands for none).
 pub(in crate::server) fn cgroup_limit(read: &dyn Fn(&str) -> Option<String>) -> Option<u64> {
     let table = read("proc/self/cgroup")?;
-    let (base, path, file) = table.lines().find_map(|line| {
-        let mut fields = line.splitn(3, ':');
-        let (id, controllers, path) = (fields.next()?, fields.next()?, fields.next()?);
-        if id == "0" && controllers.is_empty() {
-            Some(("sys/fs/cgroup", path, "memory.max"))
-        } else if controllers.split(',').any(|c| c == "memory") {
-            Some(("sys/fs/cgroup/memory", path, "memory.limit_in_bytes"))
-        } else {
-            None
-        }
-    })?;
+    // `id:controllers:path`; a v1 memory hierarchy is the one that bounds memory on a hybrid host.
+    let entries: Vec<(&str, &str)> = table
+        .lines()
+        .filter_map(|line| line.split_once(':')?.1.split_once(':'))
+        .collect();
+    let v1 = entries
+        .iter()
+        .find(|(controllers, _)| controllers.split(',').any(|c| c == "memory"))
+        .map(|&(_, path)| ("sys/fs/cgroup/memory", path, "memory.limit_in_bytes"));
+    let v2 = || {
+        entries
+            .iter()
+            .find(|(controllers, _)| controllers.is_empty())
+            .map(|&(_, path)| ("sys/fs/cgroup", path, "memory.max"))
+    };
+    let (base, path, file) = v1.or_else(v2)?;
     let mut dirs = vec![base.to_owned()];
     let mut dir = base.to_owned();
     for part in path.split('/').filter(|part| !part.is_empty()) {
@@ -390,8 +393,8 @@ pub(in crate::server) fn read(os: &dyn Os, fixed: &Fixed) -> Machine {
         Err(why) => (FALLBACK_RAM, Source::Fallback(format!("RAM: {why}"))),
     };
     let (memory, memory_source) = lower(ram, os.memory_cgroup_limit(), Source::Cgroup);
-    let half =
-        u64::try_from(u128::from(memory) * u128::from(MEMORY_PERMILLE) / 1000).unwrap_or(memory);
+    // The budget is 500 thousandths of the memory: half.
+    let half = memory / 2;
     Machine {
         descriptors: Read {
             total,
@@ -488,7 +491,7 @@ pub(in crate::server) fn install(settings: &Settings) -> &'static Manager {
 }
 
 /// The process's manager: the one [`install`] made, or one that bounds nothing.
-pub(crate) fn manager() -> &'static Manager {
+pub(in crate::server) fn manager() -> &'static Manager {
     MANAGER.get_or_init(Manager::unlimited)
 }
 

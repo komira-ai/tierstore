@@ -449,7 +449,8 @@ fn cgroup_v2_limit_is_the_lowest_on_the_way_to_the_root() {
 }
 
 /// Asserts that a cgroup v1 limit is read from the memory controller's hierarchy, that v1's
-/// value for no limit is none, and that a table with neither a v2 line nor a memory controller,
+/// value for no limit is none, that a hybrid host's v1 memory hierarchy is taken over its v2 line,
+/// and that a table with neither a v2 line nor a memory controller,
 /// malformed lines, or no table at all give none. Catches the v1 "unlimited" value taken as a
 /// real limit of 8 EiB, and a malformed line that stops the search.
 #[test]
@@ -479,6 +480,12 @@ fn cgroup_v1_limit_and_no_limit() {
         ("sys/fs/cgroup/memory/memory.limit_in_bytes", "1024\n"),
     ]);
     assert_eq!(cgroup_limit(&malformed), Some(1024));
+    let hybrid = files(&[
+        ("proc/self/cgroup", "0::/b\n11:memory:/a\n"),
+        ("sys/fs/cgroup/b/memory.max", "1024\n"),
+        ("sys/fs/cgroup/memory/a/memory.limit_in_bytes", "2048\n"),
+    ]);
+    assert_eq!(cgroup_limit(&hybrid), Some(2048));
     let neither = files(&[("proc/self/cgroup", "2:cpu:/\n")]);
     assert_eq!(cgroup_limit(&neither), None);
     assert_eq!(cgroup_limit(&files(&[])), None);
