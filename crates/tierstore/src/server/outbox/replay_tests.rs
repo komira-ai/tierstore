@@ -51,7 +51,7 @@ fn fs_with(bytes: &[u8]) -> MemFs<LaneName> {
 
 /// A record's bytes, framed as this release frames them, with the header fields after the
 /// magic and length given raw.
-fn raw_record(header_rest: &[u8], body: &[u8], seq: u64, outcome: Outcome) -> Vec<u8> {
+pub(super) fn raw_record(header_rest: &[u8], body: &[u8], seq: u64, outcome: Outcome) -> Vec<u8> {
     let mut header = b"TSOR".to_vec();
     header.extend_from_slice(&(header_rest.len() as u32).to_le_bytes());
     header.extend_from_slice(header_rest);
@@ -76,7 +76,7 @@ fn raw_record(header_rest: &[u8], body: &[u8], seq: u64, outcome: Outcome) -> Ve
 
 /// The header fields of a record of `kind` with `flags`, of version `version`, after which come
 /// the fields of a put (which a reader of another kind does not read).
-fn raw_fields(version: u8, kind: u8, flags: u8) -> Vec<u8> {
+pub(super) fn raw_fields(version: u8, kind: u8, flags: u8) -> Vec<u8> {
     let encoded = put("k", Level::Page).encode().unwrap();
     let mut rest = encoded[8..].to_vec();
     rest[..3].copy_from_slice(&[version, kind, flags]);
@@ -142,6 +142,8 @@ fn a_lane_v1_fixture_replays() {
         voids: 1,
         cuts: Vec::new(),
         next_seq: 3,
+        floor: 0,
+        below_floor: 0,
     };
     assert_eq!(found, want);
     let (lanes, _) = Lanes::open(fs, config(1, 1 << 20)).unwrap();

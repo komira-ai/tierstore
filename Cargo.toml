@@ -222,6 +222,9 @@ tierstore-metrics = { path = "crates/tierstore-metrics" }
 tierstore-hashpool = { path = "crates/tierstore-hashpool" }
 # The journal and snapshot of a node-cache entry (section 8), shared by the entry stores.
 tierstore-journal = { path = "crates/tierstore-journal" }
+# The in-memory index of a node's outbox (docs/design/ack-levels.md, 6.3): the S3 front's reads
+# and listings of the writes it holds behind.
+tierstore-outbox-index = { path = "crates/tierstore-outbox-index" }
 # The node cache's entry stores: on Linux (T1) and in process (T-M1); the mount client's tests
 # serve from it.
 tierstore-entry = { path = "crates/tierstore-entry" }

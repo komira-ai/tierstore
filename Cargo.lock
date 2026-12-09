@@ -3461,6 +3461,7 @@ dependencies = [
  "tierstore-metrics",
  "tierstore-mount-client 0.1.0",
  "tierstore-mount-server",
+ "tierstore-outbox-index",
  "tierstore-plan",
  "tierstore-testkit",
  "tierstore-tree 0.1.0",

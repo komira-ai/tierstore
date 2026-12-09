@@ -7,9 +7,13 @@
 //! and the rest of the file is dead. That loses no `disk` record: an `fdatasync` of a lane file
 //! makes every byte before it durable, so a bad record had no completed sync after it in its
 //! file, and every record after it was unsynced as well. Each cut is one [`Cut`].
+//!
+//! **The floor.** A record below the outbox's floor ([`super::floor`]) has passed: it is dropped,
+//! and the next sequence number is above the floor even when every file was removed.
 
 use super::LaneError;
 use super::files::{LaneFiles, LaneName};
+use super::floor;
 use super::format::{
     CHUNK_BYTES, Decoded, FRAME_BYTES, HEADER_PREFIX_BYTES, Header, MAX_HEADER_BYTES,
     MAX_TRAILER_BYTES, Outcome, RECORD_MAGIC, TRAILER_MAGIC, TRAILER_PREFIX_BYTES,
@@ -65,20 +69,34 @@ pub(crate) struct Replay {
     pub(crate) voids: u64,
     /// The files cut at a bad record (`tierstore_outbox_dropped_total{why="torn"}`).
     pub(crate) cuts: Vec<Cut>,
-    /// The sequence number the next record takes: one past the highest found, from 1.
+    /// The sequence number the next record takes: one past the highest found, from 1, and not
+    /// below the floor.
     pub(crate) next_seq: u64,
+    /// The floor found, 0 when there is none: every record below it has passed.
+    pub(crate) floor: u64,
+    /// The live put and delete records dropped because they are below the floor.
+    pub(crate) below_floor: u64,
 }
 
 /// Replays every lane file of `files`.
 pub(crate) fn replay<F: LaneFiles>(files: &F) -> Result<Replay, LaneError> {
+    let found = files
+        .read_floor()
+        .map_err(|source| LaneError::Dir { source })?;
+    let floor = found.map_or(Ok(0), |bytes| floor::decode(&bytes))?;
     let mut out = Replay {
         files: files.list().map_err(|source| LaneError::Dir { source })?,
-        next_seq: 1,
+        next_seq: floor.max(1),
+        floor,
         ..Replay::default()
     };
     for file in out.files.clone() {
         replay_file(files, file, &mut out)?;
     }
+    let before = out.records.len();
+    out.records
+        .retain(|r| !super::BUILT || r.stored.seq >= floor);
+    out.below_floor = (before - out.records.len()) as u64;
     out.records.sort_by_key(|r| r.stored.seq);
     Ok(out)
 }

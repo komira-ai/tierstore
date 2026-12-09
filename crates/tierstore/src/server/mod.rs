@@ -437,12 +437,6 @@ mod ops;
 mod ops_detached_tests;
 #[cfg(test)]
 mod ops_tests;
-// The outbox's lane files (docs/design/ack-levels.md, slice 1 of section 16): a library that the
-// write and read paths take up in slice 5; until then only its own tests call it.
-#[allow(
-    dead_code,
-    reason = "slice 1 of the outbox: nothing outside its tests calls it until slice 5"
-)]
 mod outbox;
 #[cfg(test)]
 mod pipes;
@@ -969,7 +963,9 @@ impl Server {
             (None, Role::Full) => ops::Writes::Full,
             (None, _) => ops::Writes::Creates,
         };
-        let dispatch = |target| self.dispatch(parts, target, &query, reader, check, writes);
+        let writing = |behind| ops::Writing { writes, behind };
+        let dispatch =
+            |target, behind| self.dispatch(parts, target, &query, reader, check, writing(behind));
         ops::ack::answered(&self.config, parts, target, dispatch).await
     }
 

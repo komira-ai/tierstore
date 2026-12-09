@@ -14,9 +14,14 @@ use super::lanes::{LaneConfig, Lanes, Stored};
 use super::replay::Replay;
 use super::{lock, wait};
 
+/// The name the floor file has in a [`MemFs`] of lane files: lane files are numbered from 1.
+const MEM_FLOOR: LaneName = LaneName(0);
+
 impl LaneFiles for MemFs<LaneName> {
     fn list(&self) -> io::Result<Vec<LaneName>> {
-        Ok(self.names())
+        let mut names = self.names();
+        names.retain(|name| *name != MEM_FLOOR);
+        Ok(names)
     }
 
     fn create(&self, name: LaneName) -> io::Result<()> {
@@ -47,6 +52,27 @@ impl LaneFiles for MemFs<LaneName> {
     }
 
     fn sync_dir(&self) -> io::Result<()> {
+        self.sync_names()
+    }
+
+    fn make_dir(&self) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// A [`MemFs`] cannot remove a file: its bytes are cut to none, which a replay passes over.
+    fn remove(&self, name: LaneName) -> io::Result<()> {
+        self.resize_file(name, 0)
+    }
+
+    fn read_floor(&self) -> io::Result<Option<Vec<u8>>> {
+        Ok(self.current(MEM_FLOOR))
+    }
+
+    /// Written in place and synced, not renamed: a test crashes the floor only where it says so.
+    fn write_floor(&self, bytes: &[u8]) -> io::Result<()> {
+        self.resize_file(MEM_FLOOR, 0)?;
+        self.write_file(MEM_FLOOR, 0, bytes)?;
+        self.sync_file(MEM_FLOOR)?;
         self.sync_names()
     }
 }
@@ -142,6 +168,22 @@ impl LaneFiles for HeldSyncs {
 
     fn sync_dir(&self) -> io::Result<()> {
         LaneFiles::sync_dir(&self.fs)
+    }
+
+    fn make_dir(&self) -> io::Result<()> {
+        LaneFiles::make_dir(&self.fs)
+    }
+
+    fn remove(&self, name: LaneName) -> io::Result<()> {
+        LaneFiles::remove(&self.fs, name)
+    }
+
+    fn read_floor(&self) -> io::Result<Option<Vec<u8>>> {
+        LaneFiles::read_floor(&self.fs)
+    }
+
+    fn write_floor(&self, bytes: &[u8]) -> io::Result<()> {
+        LaneFiles::write_floor(&self.fs, bytes)
     }
 }
 

@@ -1,11 +1,19 @@
 //! The lane files of an outbox directory, and the calls on them whose order the lanes decide
-//! (6.1): written in place, synced with `fdatasync`, made and named ahead of need.
+//! (6.1): written in place, synced with `fdatasync`, made and named ahead of need, and removed
+//! once every record in them has passed. Beside them is the outbox's floor ([`super::floor`]),
+//! replaced whole.
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write as _};
 use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
+use std::sync::Arc;
+
+/// The name of the floor file in the outbox directory, and of the file a new floor is written
+/// to before it is renamed over it.
+const FLOOR: &str = "floor";
+const FLOOR_NEW: &str = "floor.new";
 
 /// A lane file, `<20 digits>.lane` in the outbox directory. Numbers only grow: a start numbers
 /// its new files after the highest it finds, so no file is ever written after a restart.
@@ -56,6 +64,68 @@ pub(crate) trait LaneFiles: Send + Sync {
 
     /// Makes the directory's entries durable (`fsync` of the directory).
     fn sync_dir(&self) -> io::Result<()>;
+
+    /// Makes the directory, and the directories above it, where they are not; nothing where
+    /// they are.
+    fn make_dir(&self) -> io::Result<()>;
+
+    /// Removes `name`, whose records have all passed. The removal is durable only after
+    /// [`LaneFiles::sync_dir`]; a removal a crash undoes leaves a file whose records the floor
+    /// drops at the next replay.
+    fn remove(&self, name: LaneName) -> io::Result<()>;
+
+    /// The bytes of the floor file, or `None` when there is none.
+    fn read_floor(&self) -> io::Result<Option<Vec<u8>>>;
+
+    /// Replaces the floor file with `bytes`, durably and whole: a crash leaves the old floor or
+    /// the new one, never a part of either.
+    fn write_floor(&self, bytes: &[u8]) -> io::Result<()>;
+}
+
+impl<T: LaneFiles + ?Sized> LaneFiles for Arc<T> {
+    fn list(&self) -> io::Result<Vec<LaneName>> {
+        (**self).list()
+    }
+
+    fn create(&self, name: LaneName) -> io::Result<()> {
+        (**self).create(name)
+    }
+
+    fn len(&self, name: LaneName) -> io::Result<u64> {
+        (**self).len(name)
+    }
+
+    fn read_at(&self, name: LaneName, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        (**self).read_at(name, offset, len)
+    }
+
+    fn write_at(&self, name: LaneName, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        (**self).write_at(name, offset, bytes)
+    }
+
+    fn sync_data(&self, name: LaneName) -> io::Result<()> {
+        (**self).sync_data(name)
+    }
+
+    fn sync_dir(&self) -> io::Result<()> {
+        (**self).sync_dir()
+    }
+
+    fn make_dir(&self) -> io::Result<()> {
+        (**self).make_dir()
+    }
+
+    fn remove(&self, name: LaneName) -> io::Result<()> {
+        (**self).remove(name)
+    }
+
+    fn read_floor(&self) -> io::Result<Option<Vec<u8>>> {
+        (**self).read_floor()
+    }
+
+    fn write_floor(&self, bytes: &[u8]) -> io::Result<()> {
+        (**self).write_floor(bytes)
+    }
 }
 
 /// The lane files of a directory of the local file system, each opened for the one call. The
@@ -121,5 +191,30 @@ impl LaneFiles for DirLaneFiles {
 
     fn sync_dir(&self) -> io::Result<()> {
         File::open(&self.dir)?.sync_all()
+    }
+
+    fn make_dir(&self) -> io::Result<()> {
+        fs::create_dir_all(&self.dir)
+    }
+
+    fn remove(&self, name: LaneName) -> io::Result<()> {
+        fs::remove_file(self.path(name))
+    }
+
+    fn read_floor(&self) -> io::Result<Option<Vec<u8>>> {
+        match fs::read(self.dir.join(FLOOR)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn write_floor(&self, bytes: &[u8]) -> io::Result<()> {
+        let new = self.dir.join(FLOOR_NEW);
+        let mut file = File::create(&new)?;
+        file.write_all(bytes)?;
+        file.sync_data()?;
+        fs::rename(&new, self.dir.join(FLOOR))?;
+        self.sync_dir()
     }
 }

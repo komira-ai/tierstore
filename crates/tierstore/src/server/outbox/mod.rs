@@ -1,7 +1,9 @@
-//! The lane files of the outbox (`docs/design/ack-levels.md`, section 6; slice 1 of section 16):
-//! the record format, the lanes, the group commit, void records, and the replay with its cut
-//! rule. Nothing calls it yet: the server's write and read paths take it up in slice 5, so a
-//! policy or header asking `page` or `disk` is still refused or answered `hot`.
+//! The outbox (`docs/design/ack-levels.md`, sections 6 to 8): the lane files (slice 1 of section
+//! 16: the record format, the lanes, the group commit, void records, and the replay with its cut
+//! rule), and the node's outbox that joins them with the index and the copier for the S3 front's
+//! write and read paths (slice 5). No prefix is open to write-behind while `writers = "node"` is
+//! refused at load, so a policy or header asking `page` or `disk` is still answered at the node's
+//! own level; the tests open prefixes themselves.
 //!
 //! - [`format`]: a record is a header, the body as chunks of up to 1 MiB with a CRC32C each, and
 //!   a trailer with the sequence number, the body's length and SHA-256, the outcome (`live` or
@@ -13,7 +15,12 @@
 //! - [`commit::GroupCommit`]: a `page` record is answered once written; a `disk` record once a round of
 //!   the group commit synced its lane file. No timer: one round at a time, one `fdatasync` per
 //!   lane file written since the round before (6.2).
-//! - [`replay::replay`]: what a start finds, file by file, cut at the first bad record of each (6.4).
+//! - [`replay::replay`]: what a start finds, file by file, cut at the first bad record of each (6.4),
+//!   less the records below the floor.
+//! - [`floor`]: the sequence number below which every record has passed, written as records
+//!   pass; a lane file is removed once its records are all below it.
+//! - [`node::Outbox`]: the writes behind, the reads of the records, the copier and the settling of
+//!   what passed.
 //!
 //! The files are reached through [`files::LaneFiles`]: a directory of the local disk
 //! ([`files::DirLaneFiles`]), or in the tests `tierstore_journal::fake::MemFs`, which keeps the durable
@@ -27,12 +34,18 @@ mod crash_tests;
 #[cfg(test)]
 mod dir_files_tests;
 pub(crate) mod files;
+pub(crate) mod floor;
+#[cfg(test)]
+mod floor_tests;
 pub(crate) mod format;
 #[cfg(test)]
 mod format_tests;
 pub(crate) mod lanes;
 #[cfg(test)]
 mod lanes_tests;
+pub(crate) mod node;
+#[cfg(test)]
+mod node_tests;
 pub(crate) mod replay;
 #[cfg(test)]
 mod replay_tests;
@@ -43,6 +56,9 @@ use std::io;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use files::LaneName;
+
+/// Whether the node's outbox is built: the tests come first, against an outbox that does nothing.
+const BUILT: bool = false;
 use lanes::BodyFault;
 
 /// Why a call on the lanes failed.
@@ -97,6 +113,9 @@ pub(crate) enum LaneError {
     /// The record ended, or an earlier write of it failed: it can only be given up.
     #[error("outbox: the record has ended, or an earlier write of it failed")]
     Failed,
+    /// The floor file does not read: a start does not go on over it.
+    #[error("outbox: {0}")]
+    Floor(#[from] floor::FloorError),
     /// A body read back does not check.
     #[error("outbox: the body in lane file {file} at {offset}: {fault}")]
     Body {

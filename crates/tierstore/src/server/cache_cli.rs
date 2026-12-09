@@ -495,6 +495,8 @@ pub(super) async fn serve_front(
     beside: impl Future<Output = ()>,
 ) -> Result<Drained, Error> {
     config.cache = Some(cache.clone());
+    // The outbox replays and its copier runs from here; the fronts write behind into it.
+    cache.open_outbox().await?;
     // Polled by a start that waits for the lock of its mount, and by the fronts once they serve.
     #[cfg(target_os = "linux")]
     let mut stop: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(stop);
@@ -707,7 +709,8 @@ pub(super) async fn serve_front(
     let (watcher, oci_stopped) = stop_watcher(stop, Arc::clone(&server), oci_drain, fronts.lb_wait);
     // One Notify for each loop: `notify_one` wakes one waiter, and keeps the wake for a loop that
     // is not waiting just now.
-    let halts: [Arc<Notify>; 9] = [
+    let halts: [Arc<Notify>; 10] = [
+        Arc::new(Notify::new()),
         Arc::new(Notify::new()),
         Arc::new(Notify::new()),
         Arc::new(Notify::new()),
@@ -727,6 +730,7 @@ pub(super) async fn serve_front(
         watch_halt,
         ingest_halt,
         fs_halt,
+        outbox_halt,
         _,
     ] = halts.clone();
     let beating = fronts.beating.clone();
@@ -790,6 +794,13 @@ pub(super) async fn serve_front(
             tracing::debug!("tierstore: put ingest ended");
         }
     };
+    // The copier runs until the fronts have drained: then no write goes behind any more.
+    let outboxing = async {
+        if let Some(outbox) = cache.outbox() {
+            outbox.run(&outbox_halt).await;
+            tracing::debug!("tierstore: outbox ended");
+        }
+    };
     // The mount is served while the fronts drain, and left once they have (`fs_halt`); on macOS a
     // stop that hands over to the next image hands the NFS front over instead.
     let mounting = async {
@@ -809,7 +820,7 @@ pub(super) async fn serve_front(
         let _unmounted = (fs_halt, failed);
         Ok::<Option<Handing>, Error>(None)
     };
-    let ((drained, oci_cut), (), (), (), (), (), (), (), (), mounted) = tokio::join!(
+    let ((drained, oci_cut), (), (), (), (), (), (), (), (), (), mounted) = tokio::join!(
         serving,
         beside,
         maintaining,
@@ -819,6 +830,7 @@ pub(super) async fn serve_front(
         providing,
         watching,
         ingesting,
+        outboxing,
         mounting
     );
     watcher.abort();

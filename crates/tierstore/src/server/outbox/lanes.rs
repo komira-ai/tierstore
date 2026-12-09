@@ -91,6 +91,9 @@ struct Pool {
     next_file: u64,
     /// The writers waiting for a free lane.
     waiting: usize,
+    /// The files lanes moved off since [`Lanes::take_left`] was last called, each with its
+    /// length: nothing is written to them again. At most one per record begun since then.
+    left: Vec<(LaneName, u64)>,
 }
 
 /// The lanes of one outbox directory, and its group commit.
@@ -122,6 +125,7 @@ impl<F: LaneFiles> Lanes<F> {
                 making: 0,
                 next_file: replayed.files.last().map_or(1, |last| last.0 + 1),
                 waiting: 0,
+                left: Vec::new(),
             }),
             freed: Condvar::new(),
             next_seq: Mutex::new(replayed.next_seq),
@@ -140,18 +144,35 @@ impl<F: LaneFiles> Lanes<F> {
     }
 
     /// The files.
+    #[cfg(test)]
     pub(crate) fn files(&self) -> &F {
         &self.files
     }
 
     /// The group commit.
+    #[cfg(test)]
     pub(crate) fn commit(&self) -> &GroupCommit {
         &self.commit
     }
 
     /// The writers waiting for a free lane.
+    #[cfg(test)]
     pub(crate) fn waiting(&self) -> usize {
         lock(&self.pool).waiting
+    }
+
+    /// The files lanes moved off since the last call, each with its length: no record is
+    /// written to them again, so their owner may remove each once its records have passed.
+    pub(crate) fn take_left(&self) -> Vec<(LaneName, u64)> {
+        std::mem::take(&mut lock(&self.pool).left)
+    }
+
+    /// Runs `with` on the sequence number the next record takes, holding it: no record commits
+    /// meanwhile, so `with` sees every record committed before it as its committer's
+    /// [`RecordWriter::commit_with`] left it.
+    pub(crate) fn with_next_seq<T>(&self, with: impl FnOnce(u64) -> T) -> T {
+        let next = lock(&self.next_seq);
+        with(*next)
     }
 
     /// Makes spare lane files until there are as many as lanes, and syncs the directory once;
@@ -202,6 +223,7 @@ impl<F: LaneFiles> Lanes<F> {
         if lane.broken || lane.end >= self.lane_bytes {
             match self.take_spare() {
                 Ok(file) => {
+                    lock(&self.pool).left.push((lane.file, lane.end));
                     lane = Lane {
                         file,
                         end: 0,
@@ -254,6 +276,18 @@ impl<F: LaneFiles> Lanes<F> {
             read: 0,
             hasher: Sha256::new(),
             done: false,
+            window: None,
+        }
+    }
+
+    /// A reader of `len` bytes of the body of `record` from its byte `first`: it steps over the
+    /// chunks before them reading only their frames, checks the CRC32C of each chunk it reads,
+    /// and gives only the bytes of the window. The SHA-256 of the whole body is not checked.
+    pub(crate) fn body_window(&self, record: &Stored, first: u64, len: u64) -> BodyReader<'_, F> {
+        BodyReader {
+            window: Some((first, first.saturating_add(len))).filter(|_| super::BUILT),
+            done: len == 0 && super::BUILT,
+            ..self.body(record)
         }
     }
 }
@@ -337,7 +371,15 @@ impl<F: LaneFiles> RecordWriter<F> {
     /// Ends the record live: writes what is left of the body and the trailer, with the next
     /// sequence number, in one write; for a `disk` record, waits for the group commit round that
     /// syncs its lane file. A body whose length is not the one the request declared ends void.
-    pub(crate) fn commit(mut self) -> Result<Stored, LaneError> {
+    #[cfg(test)]
+    pub(crate) fn commit(self) -> Result<Stored, LaneError> {
+        self.commit_with(|_| ())
+    }
+
+    /// [`RecordWriter::commit`], calling `then` with the record once its trailer is written and
+    /// before any later record takes a sequence number, so the records reach `then` in sequence
+    /// order (and before a `disk` record's sync).
+    pub(crate) fn commit_with(mut self, then: impl FnOnce(&Stored)) -> Result<Stored, LaneError> {
         self.usable()?;
         if let Some(declared) = self.declared_len.filter(|&d| d != self.body_len) {
             self.give_up()?;
@@ -350,7 +392,7 @@ impl<F: LaneFiles> RecordWriter<F> {
         self.end_body();
         let sha256: [u8; 32] = std::mem::take(&mut self.hasher).finalize().into();
         let lanes = Arc::clone(&self.lanes);
-        let seq = {
+        let (seq, at) = {
             let mut next = lock(&lanes.next_seq);
             lanes.commit.check()?;
             let trailer = Trailer {
@@ -362,13 +404,19 @@ impl<F: LaneFiles> RecordWriter<F> {
             self.pending.extend(trailer.encode(self.header_crc));
             self.write_out(lane, self.pending.len())?;
             *next += 1;
-            trailer.seq
-        };
-        let at = RecordAt {
-            file: lane.file,
-            offset: lane.end,
-            body: lane.end + self.header_len,
-            len: self.flushed,
+            let at = RecordAt {
+                file: lane.file,
+                offset: lane.end,
+                body: lane.end + self.header_len,
+                len: self.flushed,
+            };
+            then(&Stored {
+                seq: trailer.seq,
+                at,
+                body_len: self.body_len,
+                sha256,
+            });
+            (trailer.seq, at)
         };
         let round = self.lanes.commit.written(lane.file);
         self.lane = None;
@@ -485,6 +533,8 @@ pub(crate) struct BodyReader<'a, F: LaneFiles> {
     read: u64,
     hasher: Sha256,
     done: bool,
+    /// The bytes of the body to give, from and to, when not the whole of it.
+    window: Option<(u64, u64)>,
 }
 
 impl<F: LaneFiles> BodyReader<'_, F> {
@@ -498,6 +548,9 @@ impl<F: LaneFiles> BodyReader<'_, F> {
         let mut fixed = [0; FRAME_BYTES];
         fixed.copy_from_slice(&frame);
         let (len, crc) = super::format::decode_frame(&fixed);
+        if let Some((first, end)) = self.window {
+            return self.next_in_window(len, crc, first, end);
+        }
         if len == 0 {
             if self.read != self.body_len {
                 return Err(self.fault(BodyFault::Length));
@@ -521,6 +574,47 @@ impl<F: LaneFiles> BodyReader<'_, F> {
         self.read += u64::from(len);
         self.hasher.update(&bytes);
         Ok(Some(bytes))
+    }
+
+    /// The next chunk of a window `first..end` whose frame, of a chunk of `len` bytes and CRC
+    /// `crc`, was just read: the chunks before the window are stepped over unread.
+    fn next_in_window(
+        &mut self,
+        mut len: u32,
+        mut crc: u32,
+        first: u64,
+        end: u64,
+    ) -> Result<Option<Vec<u8>>, LaneError> {
+        loop {
+            if len == 0 || len as usize > CHUNK_BYTES {
+                // The body ended before the window did, or a frame is not one.
+                return Err(self.fault(BodyFault::Length));
+            }
+            let chunk_end = self.read + u64::from(len);
+            self.pos += FRAME_BYTES as u64;
+            if chunk_end > first {
+                break;
+            }
+            self.pos += u64::from(len);
+            self.read = chunk_end;
+            let frame = self.read_exact(FRAME_BYTES)?;
+            let mut fixed = [0; FRAME_BYTES];
+            fixed.copy_from_slice(&frame);
+            (len, crc) = super::format::decode_frame(&fixed);
+        }
+        let bytes = self.read_exact(len as usize)?;
+        if crc32c::crc32c(&bytes) != crc {
+            return Err(self.fault(BodyFault::Crc));
+        }
+        let start = self.read;
+        self.pos += u64::from(len);
+        self.read += u64::from(len);
+        if self.read >= end {
+            self.done = true;
+        }
+        let from = (first.max(start) - start) as usize;
+        let to = (end.min(self.read) - start) as usize;
+        Ok(Some(bytes[from..to].to_vec()))
     }
 
     /// The whole body, checked: for the tests, whose bodies are small.
