@@ -179,8 +179,10 @@ as its byte target.
   `give_up` firing answers `WaitedOut`. `waits_total` counts the requests that waited.
 
 A mount builds one charge: the bytes of its reservation (`CacheReserved`), the descriptors of its
-packs (two for each pack in the client's view, kept for the mount's life, and three for each pack's
-entry, an upper bound) and their memory. It makes one `admit`, and never waits while it holds a
+packs (two for each pack in the client's view, kept for the life of the tree session, and three for
+each pack's entry, an upper bound), the session's own (about 12) and their memory. The unit is the
+tree session: all mounts and sources of one tree share one session, but two trees that list the
+same pack each hold their own two copies of it. It makes one `admit`, and never waits while it holds a
 reservation of bytes. When an open finds the pack open already, and after `Tree::open` for the
 surplus, the pool refunds the difference.
 
@@ -188,7 +190,7 @@ surplus, the pool refunds the difference.
 
 | Resource | Unit | Budget | Charge | In use | Let go of | At the bound | Overlap in a hand-over |
 |---|---|---|---|---|---|---|---|
-| `Descriptors` | descriptors that pack entries and mounts hold (the pool that can grow and shrink) | the lowest of the soft `RLIMIT_NOFILE` (macOS: and `kern.maxfilesperproc`) and the system cap (`fs.file-max`, `fs.nr_open`), less the carve-outs and a headroom of max(256, 1%) for what is not modelled | 3 for an open entry on Linux (data read-write, data read-only, state memfd; the macOS count is read from the code and tested), and 2 for each pack in a mount's client view | an entry whose `Arc` strong count is above 1 or that has holders | least recently used unused entries, closed with no fold; a background fold only for an entry whose journal is long or that was idle past a stated age | a mount waits whole in the FIFO, then is refused with the numbers; a lone open is refused at once with the same text | the rlimit part is per process; the system cap is split 500/500 |
+| `Descriptors` | descriptors that pack entries and tree sessions hold (the pool that can grow and shrink) | the lowest of the soft `RLIMIT_NOFILE` (macOS: and `kern.maxfilesperproc`) and the system cap (`fs.file-max`, `fs.nr_open`), less the carve-outs and a headroom of max(256, 1%) for what is not modelled; section 7 sizes it against the measured burst | 3 for an open entry on Linux (data read-write, data read-only, state memfd), 1 on macOS (the data file), charged until its close ends; 2 on Linux for each pack of each tree session (the mount client's copies of the data file and the state memfd, in the same process), so a pack that S sessions hold costs 3 + 2S; about 12 for each tree session (its sockets, memfds and runtime: an estimate); 2 for each open-pack reply in flight (the copies the reply sends) | an entry whose `Arc` strong count is above 1 or that has holders | least recently used unused entries, closed with no fold; a background fold only for an entry whose journal is long or that was idle past a stated age | a tree session waits whole in the FIFO, then is refused with the numbers, before it sends its first open of a pack; a lone open is refused at once with the same text | the rlimit part is per process; the system cap is split 500/500 |
 | Carve-outs of `Descriptors` | descriptors of users bounded by their own constants | charged once at start and logged for each user: S3 slots x 2 for each endpoint, front connections (8,192) and the OCI front's own bound, hand-off sessions (16), staged files (their budget), the fs core's cache-file descriptors | none per request | always | never | the user's own bound | per process |
 | `Memory` | bytes | 500 permille of the lowest of RAM and a cgroup memory limit, when set; the other half is left for the page cache, the buffers of the HTTP stack and the rest of the process (a guess, to revise after a measurement) | an entry's state memfd pages and readers from its layout; 64 bytes for each item of the manager; a stated estimate for each item of the put tables (a committed name 300 bytes, a put folder 200, a staged file 400: guesses) | as its item | as a second dimension of the entries: dropping an entry frees it | as its item | split 500/500 |
 | `CacheDisk` | bytes of `packs-v2/` | the cache budget (halved while old files exist, or the remainder beside the object cache), lowered by the free floor; logged at start and when it moves by more than 1% | cells x 1 MiB for each open entry, kept by an incremental tally at publish, punch and remove; closed entries keep their block bytes on a fixed lease; entries an earlier process left are registered at start | a held entry cannot go whole, but its coldest groups of 16 cells can be punched | the `Evictor`, driven to 80% when held passes 90%, and inline from a fill or put that would pass the budget; only the holder of `packs-v2/.lock` sweeps | as today | the volume's (see section 8) |
@@ -221,6 +223,36 @@ memory limit, and the cache volume. The reads use `rustix` and the `sysctl` crat
 `boot_source.rs` does): no `libc`, no unsafe. Each budget is logged once with its source. When the
 carve-outs pass half of the descriptor limit, the start logs a warning; on a node whose rlimit
 was set low by hand (1,024), the pool falls to a floor of 64 and the start says so.
+
+**Sized against a measured burst.** When the release with no bound on Linux reached the nodes with
+a backlog of queued jobs, the descriptors of the process moved between 80,000 and 270,000 on each
+node within a minute, with 10,000 to 12,000 open pack entries (about 10 to 25 descriptors for each
+entry), and fell back within seconds (measured). The limit of 1,048,576 held; a Mac's cap of
+245,760 would not. The code explains it as follows (the count of sessions is inferred, not
+measured):
+
+- The entries hold 3 each: 30,000 to 36,000.
+- The mount client runs in the tierstore process (an in-process socket pair,
+  `crates/tierstore/src/server/local_cache/served/connect.rs`), and each tree session keeps 2
+  descriptors for each pack of its tree (`PackView` in `crates/tierstore-mount-client/src/view.rs`).
+  `Tree::open` opens every pack at once. A pack that S sessions hold costs 3 + 2S, so 10 to 25 for
+  each entry means about 4 to 11 sessions for each pack.
+- Each reply to an open of a pack sends copies of 2 descriptors (`entry_fds` in
+  `crates/tierstore-mount-server/src/server.rs`), held until the send ends. The bound of replies in
+  flight (`max_in_flight`, 16,384) is for each connection, not for the process, so a wave of
+  sessions that start together has no total bound. This fits the spike that falls back in seconds.
+- All other users (fills, S3 sockets, staged files, the control socket) are bounded and small
+  beside these.
+
+So the charge counts each class at its real cost, as in the table of section 6. A tree session
+is admitted whole, on its count of packs, before it sends the first open, and the copies of the
+replies in flight draw on a carve-out sized by a bound for the process (a step 9 decision, with a
+test). `in_use_peak` keeps the highest value since start, not a sample, because a scrape misses a
+burst of seconds; the export also counts the descriptors of each class (entries, client views,
+sessions, replies in flight), the live sessions and the packs they hold, so that a node can compare
+`process_open_fds` with the sum. Each map of a state memfd (one for each entry and one for each
+client view) is also a memory map, which `vm.max_map_count` bounds; step 4 reads it and step 10
+checks the count (inferred: not read on a node).
 
 ## 8. The hand-over
 
@@ -289,8 +321,9 @@ What does not change: a touch stays one atomic; the S3 `take()` stays a `try_acq
 connections still wait in the kernel backlog; no source and no staged file is ever let go of; the
 `Evictor` keeps its algorithm.
 
-To check while building (each finding goes in its pull request): the real descriptor count of the
-macOS in-process entry; the cap of the fs core's cache-file descriptors; that
+To check while building (each finding goes in its pull request): the count of live tree sessions
+for each pack during a burst, which section 7 infers; the macOS in-process entry's one descriptor
+(from the code); the cap of the fs core's cache-file descriptors; that
 `ServedTrees::mounted()` can learn the `HolderId` that the client's connection is given before
 `Tree::open`; whether the conformance cases of `EntryStore` need the new default methods.
 
