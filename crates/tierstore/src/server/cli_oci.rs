@@ -16,7 +16,7 @@ use super::oci_upstream_setup::upstream_of;
 pub(super) const DEFAULT_OCI_PREFIX: &str = "oci/";
 
 /// The default of `params.max_connections`.
-const DEFAULT_OCI_CONNECTIONS: u32 = 64;
+pub(super) const DEFAULT_OCI_CONNECTIONS: u32 = 64;
 
 /// The default of `params.connection_lifetime`.
 const DEFAULT_OCI_LIFETIME: Duration = Duration::from_secs(3600);

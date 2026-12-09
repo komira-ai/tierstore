@@ -38,6 +38,11 @@ impl Settings {
     }
 }
 
+/// The budgets of the process's resources, read at start beside the lanes of the blocking calls.
+/// Declared here, not in `server/mod.rs`, which is at the line limit of a file.
+#[path = "limits.rs"]
+pub(super) mod limits;
+
 #[cfg(test)]
 #[path = "runtime_tests.rs"]
 mod tests;

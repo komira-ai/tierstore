@@ -18,6 +18,7 @@ use super::oci::OciMetrics;
 use super::process::Figures;
 use super::testing::Rig;
 use crate::blocking::{BlockingThreads, Slots};
+use tierstore_limits::{Manager, Resource};
 
 /// The page, as the crate ships it.
 const PAGE: &str = include_str!("../../docs/metrics.md");
@@ -56,7 +57,7 @@ fn drift(page: &str, metricz: &str) -> Vec<String> {
 
 /// The `/metricz` of a server with a proxy, the OCI front and a local cache with its path of large
 /// objects, whose mount provider has said its bounds, started from a file (so it shows the file's
-/// digest), with the lanes of the blocking calls of a process.
+/// digest), with the lanes of the blocking calls of a process and the manager of its resources.
 async fn every_block() -> String {
     let cache = cache_with_large("tscache-metrics-page");
     cache.cache.queued_reads().set_limit(256 << 20);
@@ -70,6 +71,11 @@ async fn every_block() -> String {
         config.config_sha256 = Some(super::build_info::config_sha256("[server]\n"));
         config.handoff_sessions.show();
         config.blocking = Some(Slots::new(BlockingThreads::DEFAULT));
+        let limits = Manager::builder()
+            .budget(Resource::Descriptors, 1 << 20, "rlimit")
+            .build();
+        limits.carve(Resource::Descriptors, "front", 8192);
+        config.limits = Some(limits);
     })
     .await;
     let request = Request::builder()
