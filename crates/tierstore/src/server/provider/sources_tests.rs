@@ -139,6 +139,37 @@ async fn mount_is_not_ready_past_its_wait() {
     assert_eq!(answer, Err(ProviderError::Unavailable("not ready".into())));
 }
 
+// Catches: a preparation whose read of the sidecar waits for the cache's disk to make the stage
+// file of the sidecar's copy, so that a node whose disk is under load answers "not ready" while
+// the upstream has the sidecar at once.
+/// Asserts that a `Mount` is answered the tree's directory while the making of the stage file of
+/// the sidecar's copy in the cache is held, that the sidecar was read once, and that its copy is
+/// kept in the cache once the disk makes the file.
+#[tokio::test]
+async fn mount_answers_while_the_cache_disk_has_not_made_the_sidecar_copy_file() {
+    let rig = Rig::new("prov-stage-held").await;
+    let creates = &rig.bench.rig.disk.creates;
+    let gate = creates.hold();
+    rig.provider
+        .prepare(source("js.1", 0), &rig.key, READ_ONLY)
+        .unwrap();
+    let provider = rig.provider.clone();
+    let mount = tokio::spawn(async move { provider.mount(source("js.1", 0)).await });
+    until("the Mount is answered", || mount.is_finished()).await;
+    assert_eq!(mount.await.unwrap(), Ok(Rig::path_of("js.1", 0)));
+    until("the sidecar's copy waits for its file", || {
+        creates.waiting() >= 1
+    })
+    .await;
+    assert!(!rig.bench.rig.has_file(&sidecar(&rig)));
+    assert_eq!(gets(&rig, &sidecar(&rig)), 1);
+    gate.close();
+    until("the sidecar's copy is kept", || {
+        rig.bench.rig.has_file(&sidecar(&rig))
+    })
+    .await;
+}
+
 /// Prepares the source `index` of `run` with `key` and mounts it: the refusal.
 async fn refusal_of(rig: &Rig, run: &str, key: &str) -> String {
     rig.provider

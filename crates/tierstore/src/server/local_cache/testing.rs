@@ -25,7 +25,7 @@ use crate::{
 
 use super::disk::ROOMY;
 use super::layout::{data_path, name_of};
-pub(in crate::server) use super::testing_gate::BlockingGate;
+pub(in crate::server) use super::testing_gate::{BlockingGate, StageCreates};
 use super::{CacheConfig, Disk, LocalCache, Space, SystemDisk};
 
 /// What a listing of a directory tree says of one entry.
@@ -600,6 +600,8 @@ pub(in crate::server) struct FakeDisk {
     synced: AtomicU64,
     /// The number of calls of `link`.
     links_made: Mutex<u32>,
+    /// The making of stage files, which a test can hold or fail.
+    pub(in crate::server) creates: StageCreates,
     /// The gate that holds every write to a stage file, once set.
     write_gate: Mutex<Option<Arc<Semaphore>>>,
     /// The gate that holds every `link`, once set (the thread that calls it waits).
@@ -623,6 +625,7 @@ impl FakeDisk {
             finished: AtomicU64::new(0),
             synced: AtomicU64::new(0),
             links_made: Mutex::new(0),
+            creates: StageCreates::default(),
             write_gate: Mutex::new(None),
             link_gate: Mutex::new(None),
             space_gate: Mutex::new(None),
@@ -760,6 +763,10 @@ impl Disk for FakeDisk {
     fn finish_stage<'a>(&'a self, file: &'a mut tokio::fs::File) -> BoxFuture<'a, io::Result<()>> {
         let _ = self.finished.fetch_add(1, Ordering::SeqCst);
         async move { tokio::io::AsyncWriteExt::flush(file).await }.boxed()
+    }
+
+    fn create_stage<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, io::Result<tokio::fs::File>> {
+        self.creates.create(path).boxed()
     }
 
     fn write_stage<'a>(

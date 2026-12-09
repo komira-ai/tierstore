@@ -16,9 +16,12 @@
 //!   none free, the read only passes through, counted in `fills_skipped_busy`) and the key's place
 //!   in the table of the fills, sends the GET, reserves the object's size, and gives the body to
 //!   the reader while each piece is also queued for a task that writes it to a file of `.stage/`.
-//!   The queue holds at most `fill_chunk` bytes, whatever the size of the pieces (the first piece is
-//!   always taken): a piece that finds it full drops the copy, never the reader (counted in
-//!   `fills_skipped_slow`), so a slow disk costs the node the copy and the reader nothing. The task
+//!   That task makes the file too, so the reader waits for nothing of the cache's disk, not even
+//!   the file's making, which a disk under load or a busy pool of blocking threads can hold for
+//!   seconds; the pieces wait in the queue meanwhile. The queue holds at most `fill_chunk` bytes,
+//!   whatever the size of the pieces (the first piece is always taken): a piece that finds it full
+//!   drops the copy, never the reader (counted in `fills_skipped_slow`), so a slow disk costs the
+//!   node the copy and the reader nothing. The task
 //!   hashes the bytes as it writes them (SHA-256 for the sidecar and the scrub; MD5 when the tag
 //!   has its form and the upstream's tags are MD5s), so they are read once. The copy is kept only
 //!   if it is whole and checked, by a task of its own once the last byte has passed:
@@ -191,18 +194,29 @@ struct Writer {
 enum Refused {
     /// The queue was full: the disk fell behind.
     Full,
-    /// The task ended: a write failed, or the cache lost its directory.
+    /// The task ended: its file could not be made, a write failed, or the cache lost its
+    /// directory.
     Ended,
 }
 
 impl Writer {
-    fn start(inner: &Arc<Inner>, staged: Staged, md5: bool, generation: u64) -> Self {
+    /// Starts the task, which first makes the stage file of a copy made while the cache owns its
+    /// directory as of `generation`: the pieces sent meanwhile wait in the queue.
+    fn start(inner: &Arc<Inner>, md5: bool, generation: u64) -> Self {
         let (pieces, mut queue) = mpsc::unbounded_channel::<Bytes>();
         let queued = Arc::new(AtomicU64::new(0));
         let limit = inner.config.fill_chunk.max(1);
         let (inner, counted) = (Arc::clone(inner), Arc::clone(&queued));
         let task = tokio::spawn(async move {
-            let mut staged = staged;
+            if !inner.owns(generation) {
+                return Err(io::Error::other("the cache lost the lock of its directory"));
+            }
+            // Made on a task of its own, which an abort of this one (the copy dropped while the
+            // disk makes the file) does not cut half way: the file of a copy dropped meanwhile is
+            // removed with its `Staged`, never left in the stage directory uncounted.
+            let making = Arc::clone(&inner);
+            let made = tokio::spawn(async move { Staged::create(&making).await });
+            let mut staged = made.await.map_err(io::Error::other)??;
             let (mut sha256, mut md5) = (Sha256::new(), md5.then(<Md5 as md5::Digest>::new));
             while let Some(piece) = queue.recv().await {
                 if !inner.owns(generation) {
@@ -556,9 +570,8 @@ impl Inner {
 
     /// The upstream's GET of `span` of `key`, given on; with `then`, the name of a kept key whose
     /// range misses, teed into the partial entry of its object (`extents::front`). A range from
-    /// the first byte takes the key's place first, with its stage file made while the GET is on
-    /// its way: if it is all of the object, it is copied as it passes as a whole read is (see the
-    /// module).
+    /// the first byte takes the key's place first: if it is all of the object, it is copied as it
+    /// passes as a whole read is (see the module).
     async fn passed(
         self: &Arc<Self>,
         key: &str,
@@ -588,8 +601,7 @@ impl Inner {
             return self.passed_on(key, opened, None, then).await;
         };
         let generation = self.generation();
-        let (opened, staged) = tokio::join!(self.upstream_open(key, span), self.stage(generation));
-        let opened = match opened {
+        let opened = match self.upstream_open(key, span).await {
             Ok(opened) => opened,
             Err(error) => {
                 denied(key, &error);
@@ -608,9 +620,8 @@ impl Inner {
         let Opened { meta, window, .. } = &opened;
         let all = matches!(window, Window::Part(range) if range.size() == meta.size);
         if all {
-            return self.copied(key, opened, (end, staged, generation)).await;
+            return self.copied(key, opened, (end, generation)).await;
         }
-        drop(staged);
         let then = then.map(|name| (name, seen));
         self.passed_on(key, opened, Some(end), then).await
     }
@@ -650,15 +661,14 @@ impl Inner {
         let Some(end) = self.claim(key, name) else {
             return self.passed(key, None, None).await;
         };
-        // The stage file is made while the GET is on its way, so it costs the reader nothing, and a
-        // copy whose GET has not been answered has its file, as a fill has.
+        // The copy is of the directory the cache owns as the GET is sent; its writer makes its
+        // stage file off the reader's way (see the module).
         let generation = self.generation();
-        let (opened, staged) = tokio::join!(self.upstream_open(key, None), self.stage(generation));
-        match opened {
+        match self.upstream_open(key, None).await {
             Ok(opened) => {
                 let large = self.open_large_answered(key, None, opened.meta.size).await;
                 match large.transpose() {
-                    None => self.copied(key, opened, (end, staged, generation)).await,
+                    None => self.copied(key, opened, (end, generation)).await,
                     // The answer says the object is large: the engine's read (or its error), and
                     // no copy here.
                     Some(routed) => {
@@ -675,22 +685,14 @@ impl Inner {
         }
     }
 
-    /// The stage file of a copy, made while the cache owns its directory as of `generation`.
-    async fn stage(self: &Arc<Self>, generation: u64) -> Result<Staged, Stop> {
-        if !self.owns(generation) {
-            return Err(Stop::Lost);
-        }
-        Staged::create(self).await.map_err(|_| Stop::Local)
-    }
-
     /// The upstream's answer `opened`, of the whole object, given on and copied into the cache as
-    /// it passes; `copy` is the way to the task that keeps the copy, the stage file and the
-    /// generation of the lock it was made under.
+    /// it passes; `copy` is the way to the task that keeps the copy and the generation of the lock
+    /// it is made under.
     async fn copied(
         self: &Arc<Self>,
         key: &str,
         opened: Opened,
-        copy: (End, Result<Staged, Stop>, u64),
+        copy: (End, u64),
     ) -> Result<Opened, Error> {
         let Opened { meta, window, body } = opened;
         let mut read = Read::new(self, body, window.bytes(meta.size));
@@ -754,13 +756,13 @@ impl Inner {
         let _ = sender.send(task);
     }
 
-    /// Starts the copy of a read whose answer said `meta`: the room, and the writer of the stage
-    /// file. None, with the reason sent on `end`, if the copy cannot be made.
+    /// Starts the copy of a read whose answer said `meta`: the room, and the writer that makes the
+    /// stage file and writes it. None, with the reason sent on `end`, if the copy cannot be made.
     fn begin_copy(
         self: &Arc<Self>,
         key: &str,
         meta: &Meta,
-        (end, staged, generation): (End, Result<Staged, Stop>, u64),
+        (end, generation): (End, u64),
     ) -> Option<Copy> {
         let refused = |end: End, outcome| {
             end.send(outcome);
@@ -775,14 +777,10 @@ impl Inner {
             bump(&self.counters.fills_skipped);
             return refused(end, Outcome::Skipped);
         };
-        let staged = match staged {
-            Ok(staged) => staged,
-            Err(stop) => return refused(end, Outcome::Stopped(stop)),
-        };
         // An MD5 is worked out only where the tag can be one: the upstream's tags of that form are.
         let md5 = md5_shaped(&meta.tag) && self.upstream.tags_are_md5();
         Some(Copy {
-            writer: Writer::start(self, staged, md5, generation),
+            writer: Writer::start(self, md5, generation),
             reservation,
             meta: meta.clone(),
             generation,
