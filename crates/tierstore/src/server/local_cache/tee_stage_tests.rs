@@ -85,6 +85,26 @@ async fn a_range_from_the_first_byte_is_given_while_the_disk_has_not_made_the_co
     assert_eq!(tee.cache.held(), (1000, 1));
 }
 
+/// Asserts that a range from the first byte that is part of the object, which misses, is given to
+/// its reader while the making of every stage file is held: such a range keeps no copy of its
+/// own, and its reader waits for no file.
+#[tokio::test]
+async fn a_part_from_the_first_byte_is_given_while_the_disk_makes_no_file() {
+    let tee = Tee::new("tee-stage-part");
+    let bytes = pattern(1000);
+    tee.put("cas/b/obj", &bytes).await;
+    let gate = tee.rig.disk.creates.hold();
+    let part = Some(Span::From {
+        first: 0,
+        last: Some(99),
+    });
+    let reader = reading_span(&tee, "cas/b/obj", part);
+    until("the read ended", || reader.is_finished()).await;
+    assert_eq!(reader.await.unwrap(), &bytes[..100]);
+    gate.close();
+    tee.settled().await;
+}
+
 /// Asserts that a body past the copy's queue (`fill_chunk` bytes) while its stage file is not
 /// made drops the copy as slow and gives the reader every byte: the queue of a copy waiting for
 /// its file is bounded, as that of a disk that writes slowly is.

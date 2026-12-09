@@ -21,10 +21,11 @@
 //!   seconds; the pieces wait in the queue meanwhile. The queue holds at most `fill_chunk` bytes,
 //!   whatever the size of the pieces (the first piece is always taken): a piece that finds it full
 //!   drops the copy, never the reader (counted in `fills_skipped_slow`), so a slow disk costs the
-//!   node the copy and the reader nothing. The task
-//!   hashes the bytes as it writes them (SHA-256 for the sidecar and the scrub; MD5 when the tag
-//!   has its form and the upstream's tags are MD5s), so they are read once. The copy is kept only
-//!   if it is whole and checked, by a task of its own once the last byte has passed:
+//!   node the copy and the reader nothing (while the file is being made, a body larger than the
+//!   queue loses its copy in the same way). The task hashes the bytes as it writes them (SHA-256
+//!   for the sidecar and the scrub; MD5 when the tag has its form and the upstream's tags are
+//!   MD5s), so they are read once. The copy is kept only if it is whole and checked, by a task of
+//!   its own once the last byte has passed:
 //!   - the body gave exactly the bytes its answer said, and then ended (a body that ends short,
 //!     or runs long, is the reader's error and keeps nothing);
 //!   - a key named by its content (`<prefix>l/<sha256>`) hashes to its name: the check is made when
@@ -94,6 +95,9 @@ use super::layout::{Name, Origin, Sidecar};
 use super::metrics::{add, bump};
 use super::stream::{Verify, eager};
 use super::{Inner, LocalCache, locked, refuse_reserved};
+
+/// Why a copy's writer ends when the cache no longer owns its directory.
+const LOCK_LOST: &str = "the cache lost the lock of its directory";
 
 /// How the copy of a read ended, as the task that keeps it is told.
 enum Outcome {
@@ -209,7 +213,7 @@ impl Writer {
         let (inner, counted) = (Arc::clone(inner), Arc::clone(&queued));
         let task = tokio::spawn(async move {
             if !inner.owns(generation) {
-                return Err(io::Error::other("the cache lost the lock of its directory"));
+                return Err(io::Error::other(LOCK_LOST));
             }
             // Made on a task of its own, which an abort of this one (the copy dropped while the
             // disk makes the file) does not cut half way: the file of a copy dropped meanwhile is
@@ -220,7 +224,7 @@ impl Writer {
             let (mut sha256, mut md5) = (Sha256::new(), md5.then(<Md5 as md5::Digest>::new));
             while let Some(piece) = queue.recv().await {
                 if !inner.owns(generation) {
-                    return Err(io::Error::other("the cache lost the lock of its directory"));
+                    return Err(io::Error::other(LOCK_LOST));
                 }
                 let written = inner.disk.write_stage(&mut staged.file, &piece).await;
                 let _ = counted.fetch_sub(piece.len() as u64, Ordering::SeqCst);

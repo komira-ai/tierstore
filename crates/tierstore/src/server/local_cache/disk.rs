@@ -59,9 +59,9 @@ pub trait Disk: Send + Sync {
     fn touch(&self, path: &Path, millis: u64) -> io::Result<()>;
 
     /// Makes the stage file `path`, which must not exist yet, read-only for everyone (mode 0444
-    /// whatever the umask: the descriptor that made it can still write), for a fill or a copy to
-    /// be written to. The default makes it; it is a call of the disk so that a test can make it
-    /// wait or fail.
+    /// whatever the umask: the descriptor that made it can still write), for a fill, the copy of a
+    /// read or a put to be written to. The default makes it; it is a call of the disk so that a
+    /// test can make it wait or fail.
     fn create_stage<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, io::Result<tokio::fs::File>> {
         async move {
             let file = tokio::fs::OpenOptions::new()
