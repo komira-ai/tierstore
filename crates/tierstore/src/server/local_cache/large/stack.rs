@@ -147,17 +147,18 @@ pub(crate) const LET_GO_PER_PASS: usize = 64;
 /// entry nothing uses, and is refused when every entry is in use. [`KEEP_OPEN`] is what the
 /// evictor's pass keeps; this is the ceiling between passes.
 ///
-/// On Linux there is none (`usize::MAX`): a mount opens every pack of its tree at once and holds
-/// each entry for its life, so two mounts of trees of 1,000 packs or more passed a bound of 1,536
-/// and every open after was refused.
-#[cfg(target_os = "linux")]
+/// There is none (`usize::MAX`), on every system: a mount opens every pack of its tree at once
+/// and holds each entry for its life, so two mounts of trees of 1,000 packs or more passed  a
+/// bound of 1,536 (on Linux until komira-ai/tierstore#821, on macOS after it), and every open
+/// after was refused. The ceiling is the process's limit of open files. The 10,240 descriptors that
+/// macOS's bound stayed under were not a limit of files but of the programs a process starts
+/// through `posix_spawn`, and the server starts none once its cache opens entries: the mount
+/// commands run in the command helper (`treefs/nfs/helper.rs`), which the server forks and
+/// executes rather than `posix_spawn`s; the boot id is read through `sysctl`
+/// (`boot_source.rs`); the one lookup it runs itself, of the names of users and groups
+/// (`treefs/groups.rs`), runs while the configuration is read, before; and a hand-over replaces
+/// the process (`handoff/exec.rs`) rather than starting one.
 pub(crate) const OPEN_MOST: usize = usize::MAX;
-
-/// The most entries open at once (the Linux constant's docs). Each entry holds one descriptor, so
-/// with the S3 client's connections (`objstore-s3`'s `CONNECTIONS_PER_ENDPOINT`) a Mac stays well
-/// under the 10,240 descriptors past which macOS starts no program.
-#[cfg(not(target_os = "linux"))]
-pub(crate) const OPEN_MOST: usize = KEEP_OPEN + 512;
 
 /// How often the evictor's loop runs a pass.
 pub(crate) const EVICT_EVERY: Duration = Duration::from_secs(1);
