@@ -94,13 +94,27 @@ async fn a_body_past_the_queue_while_the_file_is_not_made_drops_only_the_copy() 
     let bytes = pattern(1000);
     tee.put("cas/b/obj", &bytes).await;
     let gate = tee.rig.disk.creates.hold();
+    // The first piece reaches the reader, and the copy's writer is at the disk, before the rest
+    // of the body comes.
+    let pieces = tee.paced.hold_pieces();
+    pieces.add_permits(1);
     let reader = reading(&tee, "cas/b/obj");
+    until("the copy's file waits for the disk", || {
+        tee.rig.disk.creates.waiting() == 1
+    })
+    .await;
+    pieces.add_permits(100);
     until("the read ended", || reader.is_finished()).await;
     assert_eq!(reader.await.unwrap(), bytes);
     // The copy was dropped while its file waited for the disk: the file made after it is removed.
     gate.close();
+    until("the copy's file was made", || {
+        tee.rig.disk.creates.returned() == 1
+    })
+    .await;
     tee.settled().await;
     assert_eq!(tee.rig.disk.creates.calls(), 1);
+    assert_eq!(read(&tee.counters().staging_files), 0);
     assert_eq!(read(&tee.counters().fills_skipped_slow), 1);
     assert_eq!(read(&tee.counters().fills_skipped), 1);
     assert_eq!(kept(&tee), 0);

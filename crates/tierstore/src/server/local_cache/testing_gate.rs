@@ -52,6 +52,8 @@ pub(in crate::server) struct StageCreates {
     calls: AtomicU64,
     /// The calls that wait at the gate, counted when they arrive.
     waiting: AtomicU64,
+    /// The calls that have returned, the file made or not.
+    returned: AtomicU64,
 }
 
 impl StageCreates {
@@ -78,6 +80,11 @@ impl StageCreates {
         self.waiting.load(Ordering::SeqCst)
     }
 
+    /// How many stage files were asked for and answered, made or not.
+    pub(in crate::server) fn returned(&self) -> u64 {
+        self.returned.load(Ordering::SeqCst)
+    }
+
     /// Makes the stage file `path` as the machine's disk does, once the gate lets it.
     pub(super) async fn create(&self, path: &Path) -> io::Result<tokio::fs::File> {
         let _ = self.calls.fetch_add(1, Ordering::SeqCst);
@@ -93,9 +100,12 @@ impl StageCreates {
                 permit.forget();
             }
         }
-        if self.fail.load(Ordering::SeqCst) {
-            return Err(io::Error::other("the disk cannot make the stage file"));
-        }
-        SystemDisk.create_stage(path).await
+        let made = if self.fail.load(Ordering::SeqCst) {
+            Err(io::Error::other("the disk cannot make the stage file"))
+        } else {
+            SystemDisk.create_stage(path).await
+        };
+        let _ = self.returned.fetch_add(1, Ordering::SeqCst);
+        made
     }
 }
