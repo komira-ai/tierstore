@@ -6,7 +6,8 @@
 //! whose stamp is newer than its key (a second chance). An item the scan finds in use keeps its
 //! key: the scan moves an item only to the stamp of a later touch. Each resource has a cursor, the key of the
 //! last item its sweep examined, so the next pass starts after the items found in use and wraps
-//! to the front once it reaches the end. A lease's drop only marks its cell dead; the scan and
+//! to the front once it reaches the end; a pass that ends at the end leaves no cursor, so the next
+//! starts at the front. A lease's drop only marks its cell dead; the scan and
 //! [`Lru::reap_if_many`] take the dead slots out, under the manager's lock.
 
 use std::any::Any;
@@ -213,7 +214,10 @@ impl Lru {
                 Some(met)
             }
             None if scan.wrapped || scan.start.is_none() => {
+                // The pass reached the young end: the next starts again at the oldest, so that the
+                // items put on the list since, the most recently used, are examined last.
                 scan.done = true;
+                self.cursors[at] = None;
                 None
             }
             None => {

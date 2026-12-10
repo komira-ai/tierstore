@@ -178,7 +178,7 @@ impl NodeSpace {
         let uploader = Uploader::new(puts, DEADLINE, clock.clone(), Arc::new(|_| {}));
         let space = PutSpace::new(store, uploader, (OWNER, 1), DEADLINE, clock);
         Self {
-            space: Arc::new(space),
+            space,
             min: floor - 1_000,
             node,
             volume,

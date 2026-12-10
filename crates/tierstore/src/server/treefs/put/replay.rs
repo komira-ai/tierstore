@@ -275,6 +275,7 @@ impl StagedStore {
             uploading: BTreeMap::new(),
             uploading_keys: BTreeSet::new(),
             dirs: BTreeMap::<String, DirUse>::new(),
+            dirs_emptied: 0,
             orphans,
             next_id: most.map_or(0, |most| most + 1),
             next_handle: 0,
