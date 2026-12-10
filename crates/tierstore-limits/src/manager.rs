@@ -402,10 +402,6 @@ impl Manager {
     /// that records its own peak between two exports, which a [`Source`] read at each export would
     /// miss. Kept for the manager's life, as a source is.
     pub fn watch_peak(&self, resource: Resource, peak: Peak) {
-        // Filled in by the next commit.
-        if std::hint::black_box(true) {
-            return;
-        }
         self.shared.account(resource).mark();
         self.shared.inner().peaks.push((resource, peak));
     }

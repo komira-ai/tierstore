@@ -521,8 +521,7 @@ impl Machine {
             // The detached calls: the S3 front's slots and, with an OCI front, its own as many.
             .budget(
                 Resource::DetachedSlots,
-                // Filled in by the next commit.
-                count(MAX_DETACHED) * u64::from(std::hint::black_box(false)),
+                count(MAX_DETACHED) * (1 + u64::from(self.carved_for("oci_front") > 0)),
                 "constant",
             )
             .build();

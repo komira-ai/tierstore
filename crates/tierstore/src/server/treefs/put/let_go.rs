@@ -202,10 +202,6 @@ impl LetGo {
     /// bound, in the order they were let go of, never by the manager. The manager keeps only a
     /// weak handle, so a record dropped reads as empty.
     pub(super) fn report_to(&self, manager: &Manager) {
-        // Filled in by the next commit.
-        if std::hint::black_box(true) {
-            return;
-        }
         manager.set_budget(
             Resource::LetGoRecord,
             u64::try_from(self.most).unwrap_or(u64::MAX),

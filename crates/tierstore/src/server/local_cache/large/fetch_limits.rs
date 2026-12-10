@@ -32,10 +32,6 @@ pub(super) fn report_engine(limits: &Manager, engine: &Arc<FetchEngine>) {
 /// Reports the buffers of a pool of `buffer_bytes`, whose counts `read` gives, to `limits`
 /// (module docs).
 fn report(limits: &Manager, buffer_bytes: u64, read: Read) {
-    // Filled in by the next commit.
-    if std::hint::black_box(true) {
-        return;
-    }
     let budget = bytes((buffer_bytes / CELL_BYTES).max(1));
     limits.set_budget(Resource::FetchBufferBytes, budget);
     let now = Arc::clone(&read);

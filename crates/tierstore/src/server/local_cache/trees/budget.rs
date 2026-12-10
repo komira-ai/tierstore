@@ -110,10 +110,6 @@ impl RecordBudget {
     /// held at each export (module docs), through a weak handle: a budget dropped with its cache
     /// reads as none held.
     pub(in crate::server::local_cache) fn report_to(self: &Arc<Self>, limits: &Manager) {
-        // Filled in by the next commit.
-        if std::hint::black_box(true) {
-            return;
-        }
         limits.set_budget(Resource::RecordBytes, self.limit.load(Ordering::Acquire));
         let budget = Arc::downgrade(self);
         let held = move || {

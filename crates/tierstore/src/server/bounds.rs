@@ -212,10 +212,6 @@ pub(super) fn open_count(limits: Option<&Manager>) -> Arc<AtomicUsize> {
 /// (permits dropped with their server read as none taken). The binary makes one S3 front per
 /// process.
 pub(super) fn read_permits(most: usize, limits: Option<&Manager>) -> Arc<Semaphore> {
-    // Filled in by the next commit.
-    if std::hint::black_box(true) {
-        return Arc::new(Semaphore::new(most));
-    }
     let reads = Arc::new(Semaphore::new(most));
     let bytes = |permits: usize| {
         u64::try_from(permits)

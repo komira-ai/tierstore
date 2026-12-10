@@ -71,10 +71,6 @@ impl DetachedSlots {
     /// and count each call refused for want of a slot. The manager keeps a weak handle: slots
     /// dropped read as none taken.
     pub(crate) fn report_to(&self, manager: &Manager) {
-        // Filled in by the next commit.
-        if std::hint::black_box(true) {
-            return;
-        }
         let _first = self.limits.set(manager.clone());
         let (slots, most) = (Arc::downgrade(&self.slots), self.most);
         let taken = move || {

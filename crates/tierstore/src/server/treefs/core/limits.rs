@@ -49,10 +49,6 @@ impl Noted {
 
     /// Counts a refusal of `resource`, if a manager is given.
     pub(super) fn refused(&self, resource: Resource) {
-        // Filled in by the next commit.
-        if std::hint::black_box(true) {
-            return;
-        }
         if let Some(manager) = self.0.get() {
             manager.note_refusal(resource);
         }
@@ -60,10 +56,6 @@ impl Noted {
 
     /// Counts a wait for `resource`, if a manager is given.
     pub(super) fn waited(&self, resource: Resource) {
-        // Filled in by the next commit.
-        if std::hint::black_box(true) {
-            return;
-        }
         if let Some(manager) = self.0.get() {
             manager.note_wait(resource);
         }
@@ -86,10 +78,6 @@ impl Core {
     /// Sets the budgets of the core's bounds in `limits` and has it read what each holds at each
     /// export (module docs). Given once, at the start.
     pub(super) fn report_to(&self, limits: &Manager) {
-        // Filled in by the next commit.
-        if std::hint::black_box(true) {
-            return;
-        }
         let counts = &self.trees.counts;
         counts.limits.set(limits);
         self.tree_reads.limits.set(limits);
@@ -165,10 +153,6 @@ impl Core {
     /// Makes `held`, the files of the cache the core holds open, its carve-out of the process's
     /// descriptors (module docs).
     pub(super) fn charge_descriptors(&self, held: u64) {
-        // Filled in by the next commit.
-        if std::hint::black_box(true) {
-            return;
-        }
         self.trees
             .counts
             .limits
