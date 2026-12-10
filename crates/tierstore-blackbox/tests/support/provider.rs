@@ -1,7 +1,8 @@
 //! A mount provider on a Unix socket of the test, served as tierstore serves its own (tonic's
 //! service on hyper's HTTP/2): Prepare takes any source and remembers its ref, Mount answers the
 //! directory `<root>/<run>/<index>` of a prepared source (made empty), Release forgets it; the
-//! next answers of a test go before any of that ([`FakeProvider::answer_next`]). Or, for the
+//! next answers of a test go before any of that ([`FakeProvider::answer_next`], or of one method
+//! alone, [`FakeProvider::answer_next_of`]). Or, for the
 //! answers no provider gives, a server that answers every request with one fixed response
 //! ([`serve_raw`]), or one that never answers at all ([`serve_silent`]).
 
@@ -30,7 +31,8 @@ use tonic::{Request, Response, Status};
 #[derive(Default)]
 struct State {
     prepared: BTreeMap<(String, u32), String>,
-    next: VecDeque<Status>,
+    /// The next answers a test set, each for a call of its method or, with none, for any call.
+    next: VecDeque<(Option<&'static str>, Status)>,
     calls: Vec<String>,
 }
 
@@ -44,8 +46,11 @@ impl Front {
     /// Logs the call, and takes the next answer a test set, if any.
     fn take(&self, call: String) -> Result<(), Status> {
         let mut state = self.state.lock().unwrap();
+        let at = (state.next.iter())
+            .position(|(method, _)| method.is_none_or(|method| call.starts_with(method)));
         state.calls.push(call);
-        state.next.pop_front().map_or(Ok(()), Err)
+        at.and_then(|at| state.next.remove(at))
+            .map_or(Ok(()), |(_, status)| Err(status))
     }
 }
 
@@ -158,7 +163,16 @@ impl FakeProvider {
 
     /// Answers the next call with `status`, whatever it asks; after the answers set before.
     pub fn answer_next(&self, status: Status) {
-        self.state.lock().unwrap().next.push_back(status);
+        self.state.lock().unwrap().next.push_back((None, status));
+    }
+
+    /// Answers the next call of `method` (`Prepare`, `Mount`, `Release`) with `status`.
+    pub fn answer_next_of(&self, method: &'static str, status: Status) {
+        self.state
+            .lock()
+            .unwrap()
+            .next
+            .push_back((Some(method), status));
     }
 
     /// The calls so far, each `<method> <run> <index>[ <ref>]`.

@@ -30,6 +30,7 @@ use std::time::Duration;
 use objstore_s3::s3::fake::Serving;
 use tierstore_trees_api::provider::v1::Source;
 
+use super::during_model::LoadModel;
 use crate::job::{CONTAINER_IDS, Job, Seen, Stat};
 use crate::metrics::{Bounded, Gauges};
 use crate::provider::{Code, Refusal};
@@ -184,6 +185,10 @@ pub(crate) struct Model {
     kept: BTreeSet<PathBuf>,
     /// The sources known at the last switch.
     switched: BTreeSet<PathBuf>,
+    /// Each switch made, with when it began and when it ends.
+    pub(crate) switches_made: Vec<(Switch, Duration, Duration)>,
+    /// The load on the mount and its switches (`during_model`).
+    pub(crate) load: LoadModel,
 }
 
 impl Model {
@@ -254,7 +259,17 @@ impl Model {
             held: Vec::new(),
             kept: BTreeSet::new(),
             switched: BTreeSet::new(),
+            switches_made: Vec::new(),
+            load: LoadModel::default(),
         }
+    }
+
+    /// Ends the hand-over under way with the instance it hands over to running alone: that
+    /// instance, or none when no hand-over runs.
+    pub(crate) fn end_hand_over(&mut self) -> Option<char> {
+        let (_, other) = self.handing.take()?;
+        self.running = vec![other];
+        Some(other)
     }
 
     /// The directory the model answers for `source`.
@@ -503,6 +518,11 @@ impl Rig for Model {
         if serving == Serving::All {
             self.heap = 0;
         }
+        // A stall armed after the load began reading the stalled tree finds its pack, one cell,
+        // filled by the first read: it holds none of the node's reads.
+        if matches!(serving, Serving::Stalled { .. }) && self.load.reads_cold() {
+            self.stall_unreached = true;
+        }
         if !(self.failing_sticks && serving == Serving::All) {
             self.serving = serving;
         }
@@ -511,7 +531,11 @@ impl Rig for Model {
 
     async fn stalled(&mut self) -> Result<u64, String> {
         self.rig("stalled")?;
-        Ok(self.stalled)
+        // A read of the load's stalled tree is held by a stall of the upstream, as a Prepare's is.
+        let cold = self.load.reads_cold()
+            && matches!(self.serving, Serving::Stalled { .. })
+            && !self.stall_unreached;
+        Ok(self.stalled + u64::from(cold))
     }
 
     async fn requests_of(&mut self, key: &str) -> Result<u64, String> {
@@ -585,7 +609,9 @@ impl Rig for Model {
         let live = *self.running.first().ok_or("no instance runs")?;
         let other = if live == 'a' { 'b' } else { 'a' };
         self.running = vec![live, other];
-        self.handing = Some((self.now.saturating_add(self.handover_takes), other));
+        let until = self.now.saturating_add(self.handover_takes);
+        self.handing = Some((until, other));
+        self.switches_made.push((Switch::HandOver, self.now, until));
         Ok(format!("the model started {other}"))
     }
 
@@ -609,6 +635,7 @@ impl Rig for Model {
     async fn switch(&mut self, how: Switch) -> Result<String, String> {
         self.rig("switch")?;
         self.calls.push(format!("switch {}", how.name()));
+        self.switches_made.push((how, self.now, self.now));
         let live = *self.running.first().ok_or("no instance runs")?;
         let other = if live == 'a' { 'b' } else { 'a' };
         self.running = match how {

@@ -3,9 +3,17 @@
 
 mod charge;
 mod lease;
+mod list;
+mod pool;
+mod queue;
+mod queue_edges;
 mod render;
 mod reserve;
 mod resource;
+mod room;
+mod store;
+mod sweep;
+mod task;
 
 use crate::{Manager, Resource};
 

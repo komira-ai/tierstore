@@ -86,11 +86,15 @@
 //! Every answer `UNAVAILABLE` counts once under its reason in
 //! `tierstore_provider_unavailable_total{reason}` (`local_cache/provider_unavailable.rs`).
 //!
-//! Every call is idempotent by its source. Every read of the store has a bound,
-//! `params.fetch_timeout`; a read that passes it fails that file (an open reads it again) or, for
-//! the sidecar or the list, the preparation, which the next `Mount` starts again. A placement lasts
-//! `trees.ttl_max` from its preparation, or from the last `Mount` that answered its directory,
-//! unless it is released, so a source an agent never released goes in its turn.
+//! Every call is idempotent by its source. A read of a file's bytes has a bound,
+//! `params.fetch_timeout`; a read that passes it fails that file (an open reads it again). A
+//! preparation's calls of the store (the sidecar or the list, the roots) have none of their own:
+//! each is bounded by the store's client (its `request_timeout`), and the reads end at once when
+//! their source is released. So a slow store leaves the `Mount`s "not ready" while the agent
+//! asks, and a call the store fails fails the preparation, which the next `Mount` starts again
+//! (module `prepare`).
+//! A placement lasts `trees.ttl_max` from its preparation, or from the last `Mount` that answered
+//! its directory, unless it is released, so a source an agent never released goes in its turn.
 
 pub(in crate::server) mod check;
 pub(super) mod config;
@@ -142,6 +146,8 @@ mod prepare_list_tests;
 #[cfg(test)]
 mod prepare_reads_tests;
 #[cfg(test)]
+mod prepare_slow_tests;
+#[cfg(test)]
 mod prepare_tests;
 #[cfg(test)]
 mod prepare_timed_tests;
@@ -183,7 +189,7 @@ pub(super) use sources::Provider;
 /// The mount of `tierstore fs` when the interface does not say: `fs.mountpoint`'s default.
 pub(super) const DEFAULT_MOUNTPOINT: &str = "/run/tierstore/fs";
 
-/// How long one read of the store may take when the interface does not say.
+/// How long one read of a file's bytes may take when the interface does not say.
 pub(super) const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long a `Mount` waits for its tree before it answers "not ready": below the 30 s the contract
@@ -218,7 +224,7 @@ pub(super) struct ProviderFlags {
     pub socket: PathBuf,
     /// The mount of the node's file system, under which a source's directory is answered.
     pub mountpoint: PathBuf,
-    /// How long one read of the store may take.
+    /// How long one read of a file's bytes may take.
     pub fetch_timeout: Duration,
     /// Whether this process serves the file system at `mountpoint`: the node's file has an `fs`
     /// interface, which every file that loads with a provider has (the load refuses one without).

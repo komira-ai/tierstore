@@ -459,24 +459,24 @@ impl Drop for Flight {
 impl Inner {
     /// Reserves room for an object of `size` bytes if it fits in the budget, the cache, with the
     /// fills that are running, would not pass its critical mark, and the file system has room for
-    /// it (see [`on_disk`](Self::on_disk)).
+    /// it (see [`wanted_on_disk`](Self::wanted_on_disk)).
     pub(super) fn reserve(self: &Arc<Self>, size: u64) -> Option<Reserved> {
         self.reserve_between(size, || {})
     }
 
-    /// Whether the file system of the cache has room for `size` more bytes, with `running` bytes
-    /// reserved by the fills that run, and keeps its free-space floor: the free space it says
-    /// now (one `statvfs`), less those bytes, is at least `free_floor` percent of its size. What
-    /// other writers of the file system took is seen; the bytes a running fill has written
-    /// already are counted twice, which costs a skipped fill, never room. A file system that does
-    /// not answer is taken to have room, as before the check was made: a write of the fill that
-    /// finds it full then fails, and its readers go on from the upstream.
-    fn on_disk(&self, running: u64, size: u64) -> bool {
-        let Ok(space) = self.disk.space(&self.config.path) else {
-            return true;
-        };
+    /// `None` when the file system of the cache has room for `size` more bytes, with `running`
+    /// bytes reserved by the fills that run, and keeps its free-space floor: the free space it
+    /// says now (one `statvfs`), less those bytes, is at least `free_floor` percent of its size.
+    /// Otherwise the free bytes it would need: the floor and those bytes. What other writers of
+    /// the file system took is seen; the bytes a running fill has written already are counted
+    /// twice, which costs a skipped fill, never room. A file system that does not answer is taken
+    /// to have room, as before the check was made: a write of the fill that finds it full then
+    /// fails, and its readers go on from the upstream.
+    fn wanted_on_disk(&self, running: u64, size: u64) -> Option<u64> {
+        let space = self.disk.space(&self.config.path).ok()?;
         let floor = percent_of(space.total, self.config.free_floor);
-        space.free >= running.saturating_add(size).saturating_add(floor)
+        let wanted = running.saturating_add(size).saturating_add(floor);
+        (space.free < wanted).then_some(wanted)
     }
 
     /// [`reserve`](Self::reserve), running `between` after the bytes are reserved and before the
@@ -485,8 +485,11 @@ impl Inner {
     /// both, which only makes the count high), never in neither. A refused reservation
     /// is counted while it is held, so a reservation made at the same time can be refused for it:
     /// that costs a skipped fill, never room. The file system is asked last, and only for a
-    /// reservation the budget allows; one it refuses leaves its room, the bytes reserved with it,
-    /// for the next pass to free past the floor (`floor_wanted`).
+    /// reservation the budget allows. One it refuses first has the entries of the read path
+    /// beside it that no process has open removed until what it needs is free (`leftovers`,
+    /// [`LocalCache::share_leftovers`](super::LocalCache::share_leftovers)), and is asked again; one it refuses still leaves its
+    /// room, the bytes reserved with it, for the next pass to free past the floor
+    /// (`floor_wanted`).
     pub(super) fn reserve_between(
         self: &Arc<Self>,
         size: u64,
@@ -506,8 +509,15 @@ impl Inner {
         if !budgeted {
             return None;
         }
-        if self.on_disk(before, size) {
+        let Some(wanted) = self.wanted_on_disk(before, size) else {
             return Some(reservation);
+        };
+        // Entries nobody has open go before the fill is refused: they take the room it needs.
+        if let Some(leftovers) = self.leftovers.get() {
+            leftovers(wanted);
+            if self.wanted_on_disk(before, size).is_none() {
+                return Some(reservation);
+            }
         }
         // Refused for the floor alone: the next pass frees this room past the floor.
         let _ = self

@@ -66,11 +66,13 @@ What each case needs of the host it runs on:
 | `restart` | yes | to kill the node and start it again on the same files |
 | `restart-held` | yes | as `switch` |
 | `disk-full` | yes | a small file system of its own for the cache (`--small-disk`) |
+| `fuse-handover`, `fuse-lost-reply`, `fuse-stalled`, `fuse-ways` | yes | as `switch`, and the FUSE control file system at `/sys/fs/fuse/connections` for the count of waiting requests (below) |
 | `switch` | yes | `/bin/sh` and a free loopback port; the node file names `server.handoff_socket` and a fixed port for the S3 front, and the rig serves each of the two units a notify socket (below) |
 
 A run that is not root and selects a case that mounts runs itself again in a user namespace and a mount namespace of its own, where its user and group are root's, with `unshare --user --map-root-user --mount` (util-linux) and the same arguments
 plus the hidden flag `--in-namespace`; the node opens `/dev/fuse` and mounts there, with the ids it writes into its node file (`owner`, `client_group`) read from inside the namespace, and nothing outside sees its mount.
 A run that is root, or has the flag, runs the cases where it is. A host needs unprivileged user namespaces for that, and a farm job needs `/dev/fuse`.
+Before it starts a node, the driver raises its soft limit of open files to its hard limit (`os::open_files`), which the nodes inherit, as the node's unit sets `LimitNOFILE`: a node keeps descriptors for each tree it holds, and the soft limit of 1024 a container starts with refuses the packs of the trees past about two hundred, which `switch` and the fuse cases read thousands of.
 
 The stand-in job of `presentation` (`src/job.rs`) is the driver run again with the hidden flag `--stand-in-job` and its arguments, under `unshare --user --map-user=1000 --map-group=1000`: a user namespace of its own, inside the run's, whose uid and gid 1000
 are the ids the node's namespace serves the mount to. So it is uid 1000 of a container over the ids `fs.owner` names, as a farm job is over the subordinate ids of the farm's file. It looks at its tree's directory and its put directory, reads a file of its tree,
@@ -97,6 +99,10 @@ later, by a Prepare and a Mount again, for at most the agent's budget for a tree
 | `t3-stall` (T3) | the reads of every pack stalled for 300 s while 3,000 Prepares of new sources of one tree of 16,384 files arrive evenly over the first 60 s; the lists and sidecars are served, so the node places each tree and queues its reads | every 5 s under the stall, each bounded gauge the node shows is within the limit it shows beside it (`tierstore_provider_prefetch_queued_bytes`, `tierstore_provider_preparing`, `tierstore_provider_sources`, `tierstore_blocking_threads`, each with `<gauge>_limit`); the stall held requests of the node; the queue gauges are 0 within 120 s of the stall's end; once every source is released `tierstore_provider_sources` is 0, no bound is over its limit and no placement is left. No resident memory is judged: what the allocator keeps is not a bound of the node | no bound on the heap of the reads queued while the upstream stalls (komira-ai/tierstore#613); a release that does not show a bound, which cannot be held to it |
 | `restart` | the node killed (SIGKILL) right after a Prepare's answer, and again after a second source's placement is on disk, each time started again on the same files | each source, asked again as the agent asks, gets its tree, read as the tree, within the agent's budget | a node that forgets or refuses a source it was asked to prepare before a crash |
 | `restart-held` | the node run as the two units of `switch`; 4 sources asked for and a file of each held open; then the node restarted (`systemctl restart`), and then crashed and started again, each with the descriptor its store kept | after each, every held file reads as its tree through the descriptor held, and a Prepare and a Mount of each source again (the agent asking as it does when its provider comes back, with no restart of the agent) get its tree within the agent's budget; no placement is left 60 s after the last Release | a node that, after a restart, loses the mounts a client holds or refuses the sources the client asks for again |
+| `fuse-handover` | the node run as the two units of `switch`, its cache filled (8 trees of 32,768 files of 64 B, each held mounted, and 20,000 trees of one file of 4 KiB read and released, as `switch` reads them), the put interface on (`cas/b/`), fs.threads 16 (`--fs-threads`); a load of 64 lanes on the mount (below) started, then 3 hand-overs, `a` to `b` to `a` and on | every call of the load is answered within 5 s of its start, with data or an error it may have, through each hand-over and between them; at least one call was made from the new instance's ack to the old one's bye; with the load held, the count of the mount's waiting requests is 0 within 5 s of bye; one instance runs at the end | a hand-over that leaves the mount without a reader from ack to bye while the old instance drains its fills (main before the bounded quiesce): the calls made then are answered only after bye, or with an error |
+| `fuse-stalled` | as `fuse-handover`, with fs.fetch_timeout 20 s and one more tree (64 files) prepared and mounted with no file read (`trees.prepare_prefetch = "none"`), whose reads the upstream holds from the start of the load to the end of the switches: its lane's reads park in the old instance through each hand-over | as `fuse-handover`, but a read of the stalled tree may take fs.fetch_timeout and the bound, and may be answered EIO (its fill timed out); the count of waiting requests, which has the parked reads in it until their fills time out, is 0 within fs.fetch_timeout and 5 s of bye | a quiesce that waits for every parked fill (up to fs.fetch_timeout) while nobody reads the mount: every other call waits with them |
+| `fuse-lost-reply` | as `fuse-stalled`, with one hand-over in which the old instance is killed (SIGKILL) as soon as the new one's ack is in its log, a read of the stalled tree parked in it, and started again as its unit's `Restart=on-failure` does, with its store; then the upstream serves | every call is answered as in `fuse-stalled`, the read parked at the kill too; the count of waiting requests is 0 within 5 s of the restart | a request the old instance read and never answered, which no instance has the kernel send again (no resend on take-over): it waits for ever |
+| `fuse-ways` | as `fuse-handover`, with each way of `switch` once, in its order, under the load | as `fuse-handover`; around a force (which ends the mount's connection) a call it overlaps, and a read of a handle opened before it, may fail | a way that leaves the mount without an answer for longer than the bound |
 | `switch` | the node run as the two units `tierstore@a` and `tierstore@b` of `packaging/hostkeeper/units/tierstore@.service` (below), switched by each way, in this order: `hand-over` (the update hook: the other instance started while the live one runs, which hands its sockets and mount over and exits 0 by itself), `restart` (SIGTERM, the wait, the same instance started with the descriptor its store kept), `crash` (SIGKILL, the same), `force` (each running instance stopped, which drops its store, then both instances started at once, as hostkeeper's force does when both markers exist) and `force-one` (the same with only the live instance started). Before each, a source is mounted and read and kept; after it a job asks as the agent does (Prepare, Mount, a read of the tree through the mount, `/readyz` read at each attempt) | a tree is read through the mount within the agent's budget after each way; a read that fails while `/readyz` is not 200 is noted and asked again; the source kept from before reads again after `hand-over`, `restart` and `crash` (after a force it is cut, which is noted); exactly one instance runs at the end of each way | a switch that leaves a dead mount behind a node that says it is ready: released tierstore, with both instances started at once, aborts the second start, which detaches the first one's mount, and answers `/readyz` 200 while every lookup answers ENOTCONN (os error 107) |
 | `upstream-errors` | every request to the upstream answered 503 for 60 s, while 8 sources ask for a tree not yet in the cache once a second | every answer meanwhile is "unavailable" with a reason (the start waits): never a tree, never a refusal that fails the job; the resident memory stays under idle plus 1 GiB; once the upstream serves, every source gets its tree | an upstream failure turned into a failed job, or into memory that grows while the starts wait |
 | `disk-full` | the cache on a file system of its own (`--small-disk`), filled to its last byte by a ballast file; 5 cycles of a tree not in the cache; the ballast removed; one more source | each answer is a tree read as the tree, a read that fails as the job sees it (an error of the mount, never other bytes), or a refusal with its reason; each Release succeeds; the node lives through it; once the disk has room, the new source gets its tree | a full disk that crashes the node, answers nothing, or serves wrong bytes |
@@ -117,8 +123,58 @@ the case looks for (once a second, or every 5 s for the memory or the gauges), n
 test.
 
 The numbers are the plan's; the flags `--cycles`, `--max-placements`, `--burst`, `--prepares`,
-`--arrival-secs`, `--stall-secs`, `--stall-files`, `--memory-bound-mib`, `--errors-secs` and
-`--sample-secs` change them, for a quick run by hand.
+`--arrival-secs`, `--stall-secs`, `--stall-files`, `--memory-bound-mib`, `--errors-secs`,
+`--handover-trees`, `--fs-threads`, `--load-lanes`, `--load-trees`, `--load-files`, `--handovers`
+and `--sample-secs` change them, for a quick run by hand.
+
+## The mount during an update
+
+The four `fuse-` cases hold one contract of the mount (`src/during.rs`, `src/cases/during.rs`):
+while tierstore is switched from one process to another, every request on its mount is answered,
+with data or a real error, within 5 s of its arrival (the bound, a constant of the code: raising it
+is an edit of the contract); the bound holds during the switch, from the new instance's ack to the
+old one's bye, and not only after it; a handle opened before the switch reads the same bytes after
+it; and no request the old instance read is left without an answer.
+
+The load is lanes, each a thread of its own, that call on the mount for the whole run and wait
+10 ms after each call (`src/during/load.rs`): a stat of the root; a lookup of a path placed while
+the load runs (`mount-provider/<agent>/<run>/<n>`, from Prepares and Mounts the rig makes on the
+provider's socket every 10 ms beside the lanes, each recorded as a call too); lookups, whole reads
+and listings of the held trees' files; a lookup of a path the tree does not have (ENOENT, and
+nothing else, is its answer); a put file created, written and closed, then committed by its rename,
+in `put/cas/b/blackbox/<name>/` (`handover`, `stalled`, `lost-reply`, `ways`), a write that failed followed by another write rather than its commit; reads of handles opened before the switches; and, for the cases
+that stall, reads of the stalled tree. Each call is recorded with its start and its answer on the
+rig's clock; a call still not answered when the load stops (5 s after the end) is recorded with
+none.
+
+The marks of a hand-over are read from the instances' logs as they are written
+(`src/during/marks.rs`), each stamped when the rig reads it (every 20 ms): `ack` is the new
+instance's line `start: asking the running instance for its mount and sockets took`, `bye` the old
+one's `fs: a successor serves the mount`; the rig adds its own (an exit, a kill). A hand-over whose
+ack or bye is not in the logs fails, as one whose window cannot be judged, and so does one in whose
+span from ack to bye no call of the load was made.
+
+After each hand-over's bye (after a restart's or a crash's end; a force ends the connection) the
+load is held and the kernel's count of the mount's waiting requests,
+`/sys/fs/fuse/connections/<n>/waiting` (`<n>` the minor number of the mount's device in
+`/proc/self/mountinfo`, read without a request to the mount), is read every 100 ms until it is 0;
+a count above 0 5 s after bye (in `fuse-stalled`, fs.fetch_timeout and 5 s, since its stalled reads stay
+parked until their fills time out) fails the case. The count is a gauge the case waits on, not a pause:
+it passes as soon as it reads 0.
+
+What each call may be answered with is `src/during/judge.rs`'s: data within the bound; ENOENT for
+the missing path; EIO within fs.fetch_timeout and the bound for a read of the stalled tree; any
+error for a call a force overlaps and for a read of a handle after a force; on the provider's
+socket, a success or "ask again", and no answer only while a restart, a crash, a force or a kill
+stops the instance that serves it, never in a hand-over. Anything else fails the case, named with
+the first call of its kind (its lane, its path, when it was made and in which switch, and its
+answer).
+
+`fuse-lost-reply` kills the old instance from outside, right after its ack, in place of a fault
+inside it: a black-box test has no hook into the node, and a SIGKILL after the ack is the fault a
+hand-over must survive (the old instance gone with requests it read and did not answer, the new
+one not yet reading). The rig starts the killed unit again with its store, as `Restart=on-failure`
+does, and the new instance gives way.
 
 ### The contract cases
 
@@ -162,7 +218,13 @@ above) wait for `blackbox_test` to offer `/dev/fuse` and a right to mount on the
 nothing runs them but `:switch` and `:contract` (each red on the farm for that reason), and their code is tested against the model of a node. `:switch` runs the case `switch` alone
 against the package's pin, the latest release's `.deb` (`:switch_driver` is `:driver` with `--case switch`), with `devices = ["fuse"]`, which asks the farm for `/dev/fuse`; the driver makes its own namespaces
 for the node (above). The farm does not pass `/dev/fuse` to a job yet (buildrules' `rules/blackbox` README, "A FUSE mount"), so until it does `:switch` is red on the farm for that reason; it is in no workflow, and it takes a release's package by
-the same `-c blackbox.tierstore_*` keys as `:released`. Against the released package it fails `force`. The driver's other form
+the same `-c blackbox.tierstore_*` keys as `:released`. Against the released package it fails `force`. The four `fuse-` cases run on the farm as three tests of the
+same kind, each with `devices = ["fuse"]` and in no workflow: `:fuse_during_update` (fs.threads 16) and `:fuse_during_update_64` (64) against the node built from this
+commit (`:tierstore_node_deb`), and `:fuse_during_update_released` against the latest release's `.deb` (v0.3.244), which has neither half of the fix of the hand-over.
+They are red on the farm while it does not pass `/dev/fuse` to a job, as `:switch` is.
+
+The runner of a `blackbox_test` gives the driver its root alone, so a driver of chosen cases or flags (`:switch_driver`, `:fuse_driver`, `:fuse_driver_64`) has them
+written into `tierstore-blackbox.args` beside it (`blackbox.bzl`), one per line, which the driver reads before the root when it is given the root alone. The driver's other form
 names its programs and its scratch, for a host that can mount:
 
 ```sh
