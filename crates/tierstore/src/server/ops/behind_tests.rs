@@ -444,8 +444,9 @@ async fn past_the_bound_a_write_goes_through_or_is_503_by_its_key() {
     node.stop().await;
 }
 
-/// A put behind whose body its Content-MD5 refuses is answered BadDigest and leaves no record;
-/// its slot is free for the next write of the key.
+/// A put behind whose body its Content-MD5 refuses is answered BadDigest and leaves no record:
+/// its slot is free for the next write of the key, and a create-only put of the key is taken.
+/// Both are create-only, so the copier's put waits at the gate.
 #[tokio::test]
 async fn a_put_behind_whose_body_is_refused_leaves_no_record() {
     let rig = rig("tsbehind-refused");
@@ -453,13 +454,17 @@ async fn a_put_behind_whose_body_is_refused_leaves_no_record() {
     let node = node_with(&rig, &rig.cache, 1);
     let wrong = checksum("content-md5", b"another body");
     let refused = node
-        .put("wb/m", &[DISK, ("content-md5", &wrong)], b"the body")
+        .put(
+            "wb/m",
+            &[DISK, CREATE, ("content-md5", &wrong)],
+            b"the body",
+        )
         .await;
     assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
     assert_eq!(refused.code(), "BadDigest");
     assert_eq!(node.outbox.unpassed(), 0);
     assert_eq!(node.get("wb/m", &[]).await.status, StatusCode::NOT_FOUND);
-    let reply = node.put("wb/m", &[DISK], b"the body").await;
+    let reply = node.put("wb/m", &[DISK, CREATE], b"the body").await;
     assert_eq!(reply.header("x-tierstore-ack"), "disk", "{}", reply.body);
     assert_eq!(node.outbox.unpassed(), 1);
     node.stop().await;
