@@ -65,6 +65,7 @@ const EXPORTERS = new Set([
   'server/front_counts.rs',
   'server/handoff/sessions.rs',
   'server/heap.rs',
+  'server/limits.rs',
   'server/local_cache/attaches.rs',
   'server/local_cache/commits.rs',
   'server/local_cache/descriptors.rs',

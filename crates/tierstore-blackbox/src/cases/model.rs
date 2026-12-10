@@ -320,9 +320,11 @@ impl Model {
         }
         if self.count() >= self.max_placements {
             return Err(self.too_many_answer.clone().unwrap_or_else(|| {
+                let held = self.count();
                 unavailable(&format!(
-                    "the tree was not made: too many placements: {} are alive",
-                    self.count()
+                    "the tree was not made: too many placements: placements: budget {}, held \
+                     {held} ({held} in use), needed 1: every item that holds it is in use",
+                    self.max_placements
                 ))
             }));
         }

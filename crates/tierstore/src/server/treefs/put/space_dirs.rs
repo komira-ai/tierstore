@@ -8,10 +8,10 @@
 //! - no request named it for the stage TTL (`fs.put.stage_ttl_secs`, longer than any job), at a
 //!   sweep;
 //! - it is among the least recently named directories that may go, and a sweep finds the table
-//!   above its high mark (`PUT_DIRS_HIGH_PERCENT` of `MOST_PUT_DIRS`, `bounds.rs`): the sweep walks
-//!   the table from the least recently named on, as far as it must, and lets go of those that may
-//!   go until the table is at its low mark (`PUT_DIRS_LOW_PERCENT`), so that a job start finds
-//!   room;
+//!   above its high mark (`PUT_DIRS_HIGH_PERCENT` of `MOST_PUT_DIRS`, `bounds.rs`): the resource
+//!   manager's sweep (`limits.rs`) walks its list from the least recently named on, as far as its
+//!   cap of a pass, and lets go of those that may go until the table is at its low mark
+//!   (`PUT_DIRS_LOW_PERCENT`), so that a job start finds room;
 //! - it is the least recently named directory that may go, and a new directory finds the table at
 //!   its bound (`MOST_PUT_DIRS`): the backstop of a burst between two sweeps.
 //!
@@ -32,6 +32,8 @@
 //! request names a directory when it looks it up or asks by its number, so the one a running job
 //! uses is the last to go.
 
+use std::sync::MutexGuard;
+
 use super::super::bounds::{PUT_DIRS_HIGH_PERCENT, PUT_DIRS_LOW_PERCENT};
 use super::{Dir, PutSpace, State, parent_of};
 use crate::server::treefs::locked;
@@ -41,7 +43,8 @@ use crate::server::treefs::locked;
 pub(super) const MOST_LOOKED_AT: usize = 64;
 
 /// The high and low marks of a table of `most` directories ([`PUT_DIRS_HIGH_PERCENT`] and
-/// [`PUT_DIRS_LOW_PERCENT`] of it, rounded down).
+/// [`PUT_DIRS_LOW_PERCENT`] of it, rounded down): the manager's marks of 900 and 800 thousandths
+/// of its budget, as counts of directories.
 pub(super) fn marks(most: usize) -> (usize, usize) {
     (
         most * PUT_DIRS_HIGH_PERCENT / 100,
@@ -49,53 +52,14 @@ pub(super) fn marks(most: usize) -> (usize, usize) {
     )
 }
 
-/// What a sweep's trim of a table above its high mark did.
-#[derive(Debug, Default)]
-struct Trim {
-    /// The directories it let go of.
-    gone: u64,
-    /// When it walked the whole table and stayed above the low mark: the directories it found
-    /// that may not go.
-    short: Option<u64>,
-}
-
-/// When a request last named a directory.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Used {
-    /// The count of `State::ticks` then: the order of the namings.
-    tick: u64,
-    /// The time then, in milliseconds since the epoch.
-    ms: u64,
-}
-
-impl State {
-    /// Notes that a request names the directory `ino`; at `ms`, or with the time of its last naming
-    /// kept when none.
-    pub(super) fn touch(&mut self, ino: u64, ms: Option<u64>) {
-        self.ticks += 1;
-        let before = self.used.get(&ino).copied();
-        let used = Used {
-            tick: self.ticks,
-            ms: ms.or(before.map(|used| used.ms)).unwrap_or_default(),
-        };
-        if let Some(before) = before {
-            let _ = self.by_use.remove(&(before.tick, ino));
-        }
-        let _ = self.used.insert(ino, used);
-        let _ = self.by_use.insert((used.tick, ino));
-    }
-
-    /// Takes the directory `ino` out of the table.
-    pub(super) fn remove_dir(&mut self, ino: u64) {
-        let _ = self.dirs.remove(&ino);
-        let used = self.used.remove(&ino);
-        let _ = used.map(|used| self.by_use.remove(&(used.tick, ino)));
-    }
-}
-
 impl PutSpace {
     /// Whether the directory `dir` may go while the kernel holds it (see the module).
     pub(super) fn may_let_go(&self, dir: &Dir) -> bool {
+        #[cfg(test)]
+        let _ = self
+            .limits
+            .asked
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let path = dir.path.as_str();
         let prefix = self
             .store
@@ -112,7 +76,7 @@ impl PutSpace {
 
     /// Lets go of the directory `ino` at `now` if it may go, keeping it in the record of those let
     /// go of: whether it went.
-    fn try_let_go(&self, state: &mut State, ino: u64, now: u64) -> bool {
+    pub(super) fn try_let_go(&self, state: &mut State, ino: u64, now: u64) -> bool {
         let gone = state
             .dirs
             .get(&ino)
@@ -121,89 +85,50 @@ impl PutSpace {
         let Some((path, lookups, made)) = gone else {
             return false;
         };
-        state.remove_dir(ino);
+        let _ = state.dirs.remove(&ino);
         state.let_go.note(ino, (&path, lookups, made), now);
         true
     }
 
-    /// Lets go of the least recently named directory that may go, for a new one at the bound:
-    /// whether one went.
-    pub(super) fn make_room(&self, state: &mut State, now: u64) -> bool {
-        let oldest: Vec<u64> = state
-            .by_use
-            .iter()
-            .take(MOST_LOOKED_AT)
-            .map(|&(_, ino)| ino)
-            .collect();
-        for ino in oldest {
-            if self.try_let_go(state, ino, now) {
-                state.dirs_let_go_full += 1;
-                return true;
-            }
-            state.touch(ino, None);
+    /// Tells of the directory `ino` again, as the record of those let go of kept it, at `now`, if
+    /// the record has it. At the bound it first lets go of another that may go, with the lock
+    /// dropped (`limits.rs`); when none may, the table holds one more than its bound, a directory
+    /// the record held (so the two hold no more than their bounds together).
+    pub(super) fn recall<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, State>,
+        ino: u64,
+        now: u64,
+    ) -> MutexGuard<'a, State> {
+        if !state.let_go.has(ino) {
+            return state;
         }
-        false
-    }
-
-    /// Lets go of the least recently named directories that may go, at `now`, while the table is
-    /// above its low mark, when it is above its high mark (see the module).
-    fn trim(&self, state: &mut State, now: u64) -> Trim {
-        let (high, low) = marks(state.most_dirs);
-        let mut trim = Trim::default();
-        if state.dirs.len() <= high {
-            return trim;
+        if self.full() {
+            drop(state);
+            self.make_room_for_one();
+            state = locked(&self.state);
         }
-        let oldest: Vec<u64> = state.by_use.iter().map(|&(_, ino)| ino).collect();
-        let mut oldest = oldest.into_iter();
-        let mut kept = 0_u64;
-        while state.dirs.len() > low {
-            let Some(ino) = oldest.next() else {
-                trim.short = Some(kept);
-                break;
-            };
-            if self.try_let_go(state, ino, now) {
-                trim.gone += 1;
-            } else {
-                kept += 1;
-            }
-        }
-        trim
-    }
-
-    /// Tells of the directory `ino` again, as the record of those let go of kept it, at `now`:
-    /// whether the record had it. At the bound it first lets go of another that may go; when none
-    /// may, the table holds one more than its bound, a directory the record held (so the two hold
-    /// no more than their bounds together).
-    pub(super) fn recall(&self, state: &mut State, ino: u64, now: u64) -> bool {
-        let Some(gone) = state.let_go.take(ino) else {
-            return false;
-        };
-        if state.dirs.len() >= state.most_dirs {
-            let _ = self.make_room(state, now);
-        }
-        let dir = Dir {
-            path: gone.path.into(),
-            lookups: gone.lookups,
-            made: gone.made,
-        };
-        let _ = state.dirs.insert(ino, dir);
-        state.touch(ino, Some(now));
-        state.dirs_recalled += 1;
-        true
+        // Another request may have taken it back while the lock was dropped.
+        let gone = state.let_go.take(ino);
+        let dir = gone.map(|gone| self.told(ino, gone.path.into(), (gone.lookups, gone.made), now));
+        state.dirs_recalled += u64::from(dir.is_some());
+        state.dirs.extend(dir.map(|dir| (ino, dir)));
+        state
     }
 
     /// Lets go of the directories no request named for the stage TTL that may go, then, above the
-    /// high mark, of the least recently named that may go down to the low mark, forgets those let
-    /// go of `LET_GO_KEPT` (`let_go.rs`) before, and says what changed since the sweep before (and,
-    /// when the trim stayed above the low mark, how many directories may not go).
+    /// high mark, has the manager let go of the least recently named that may go down to the low
+    /// mark, forgets those let go of `LET_GO_KEPT` (`let_go.rs`) before, and says what changed
+    /// since the sweep before (and, when the table stayed above the low mark, how many directories
+    /// it holds, none of which may go).
     pub(super) fn sweep_dirs(&self) {
         let now = self.clock.now();
         let ttl = super::millis(self.store.settings.stage_ttl);
         let mut state = locked(&self.state);
         let idle: Vec<u64> = state
-            .used
+            .dirs
             .iter()
-            .filter(|(_, used)| now.saturating_sub(used.ms) >= ttl)
+            .filter(|(_, dir)| now.saturating_sub(dir.ms) >= ttl)
             .map(|(ino, _)| *ino)
             .collect();
         let mut idle_gone = 0_u64;
@@ -212,7 +137,12 @@ impl PutSpace {
                 idle_gone += 1;
             }
         }
-        let trim = self.trim(&mut state, now);
+        let before = state.dirs.len();
+        drop(state);
+        let most = usize::try_from(self.most_dirs()).unwrap_or(usize::MAX);
+        let (high, low) = marks(most);
+        let trimmed = self.sweep_limits();
+        let mut state = locked(&self.state);
         let _ = state.let_go.expire(now);
         let full_gone = state.dirs_let_go_full - state.dirs_said_full;
         state.dirs_said_full = state.dirs_let_go_full;
@@ -220,15 +150,14 @@ impl PutSpace {
         state.dirs_said_recalled = state.dirs_recalled;
         let forgotten = state.let_go.forgotten() - state.dirs_said_forgotten;
         state.dirs_said_forgotten = state.let_go.forgotten();
-        let (held, most, kept) = (state.dirs.len(), state.most_dirs, state.let_go.gauge().held);
+        let (held, kept) = (state.dirs.len(), state.let_go.gauge().held);
         drop(state);
-        let (high, low) = marks(most);
-        let trimmed = trim.gone;
-        let short = trim.short.map_or_else(String::new, |stuck| {
+        let stuck = (before > high && held > low).then_some(held);
+        let short = stuck.map_or_else(String::new, |stuck| {
             format!(", above its low mark as {stuck} it holds may not go")
         });
         let changed = idle_gone + trimmed + full_gone + recalled + forgotten;
-        if changed > 0 || trim.short.is_some() {
+        if changed > 0 || stuck.is_some() {
             tracing::info!(
                 "tierstore fs: the put directory let go of {idle_gone} directories the kernel \
                  holds and no request named for the stage TTL, {trimmed} of the least recently \

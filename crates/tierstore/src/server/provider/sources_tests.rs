@@ -8,7 +8,8 @@ use std::time::Duration;
 use tierstore_trees_api::provider::v1::{MountMode, Source};
 
 use super::testing::{
-    AGENT, READ_ONLY, Rig, member, refused, settings, sidecar_key_of, source, unavailable,
+    AGENT, NO_PLACEMENTS, READ_ONLY, Rig, member, refused, settings, sidecar_key_of, source,
+    unavailable,
 };
 use super::{Provider, ProviderError};
 use crate::server::local_cache::testing::until;
@@ -352,10 +353,7 @@ async fn a_tree_the_node_cannot_make_now_is_unavailable() {
         .prepare(source("js.1", 0), &rig.key, READ_ONLY)
         .unwrap();
     let answer = rig.provider.mount(source("js.1", 0)).await.unwrap_err();
-    assert_eq!(
-        unavailable(answer),
-        "the tree was not made: too many placements: 0 are alive"
-    );
+    assert_eq!(unavailable(answer), NO_PLACEMENTS);
 }
 
 /// The answer `INVALID_ARGUMENT` with `why`.

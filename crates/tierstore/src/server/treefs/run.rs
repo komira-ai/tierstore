@@ -92,7 +92,6 @@ fn serve_put(
     if let Some(handed) = handed {
         space.take_over(handed);
     }
-    let space = Arc::new(space);
     space
         .start_sweep(SWEEP_EVERY)
         .map_err(io("starting the thread that sweeps the put directory"))?;

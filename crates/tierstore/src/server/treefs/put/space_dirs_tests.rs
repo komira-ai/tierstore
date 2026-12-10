@@ -118,7 +118,7 @@ pub(super) fn said(lines: &testing::Warnings) -> Vec<String> {
 fn a_new_job_directory_is_found_after_the_bound_of_finished_ones_the_kernel_never_forgets() {
     let (_guard, lines) = logs(Level::INFO);
     let rig = SpaceRig::new("put-dirs-never-forgotten");
-    locked(&rig.space.state).most_dirs = 8;
+    rig.space.bound_dirs(8);
     let space = &rig.space;
     for job in 0..32 {
         let path = format!("cas/b/build{job}/job{job}");
@@ -160,7 +160,7 @@ fn a_new_job_directory_is_found_after_the_bound_of_finished_ones_the_kernel_neve
 fn a_running_jobs_directory_let_go_of_is_still_served_by_its_number() {
     let (_guard, lines) = logs(Level::INFO);
     let rig = SpaceRig::new("put-dirs-running-job");
-    locked(&rig.space.state).most_dirs = 4;
+    rig.space.bound_dirs(4);
     let space = &rig.space;
     let job = walk(space, "cas/b/job");
     let _ = walk(space, "cas/b/n1");
@@ -205,7 +205,7 @@ fn a_running_jobs_directory_let_go_of_is_still_served_by_its_number() {
 #[test]
 fn a_directory_let_go_of_is_told_of_again_as_it_was_by_number_or_by_path() {
     let rig = SpaceRig::new("put-dirs-found-again");
-    locked(&rig.space.state).most_dirs = 4;
+    rig.space.bound_dirs(4);
     let space = &rig.space;
     let old = walk(space, "cas/b/old");
     let b = walk(space, "cas/b");
@@ -242,7 +242,7 @@ fn a_directory_let_go_of_is_told_of_again_as_it_was_by_number_or_by_path() {
 #[test]
 fn a_directory_taken_back_when_nothing_may_go_is_told_of_over_the_bound() {
     let rig = SpaceRig::new("put-dirs-over");
-    locked(&rig.space.state).most_dirs = 3;
+    rig.space.bound_dirs(3);
     let space = &rig.space;
     let a = walk(space, "cas/b/a");
     let c = walk(space, "cas/b/c");
@@ -262,7 +262,7 @@ fn a_directory_taken_back_when_nothing_may_go_is_told_of_over_the_bound() {
 #[test]
 fn the_bound_keeps_the_prefix_and_what_holds_a_name_and_refuses_when_nothing_can_go() {
     let rig = SpaceRig::new("put-dirs-kept");
-    locked(&rig.space.state).most_dirs = 5;
+    rig.space.bound_dirs(5);
     let space = &rig.space;
     let job = walk(space, "cas/b/job");
     let (_, open) = space.create(job, "a.part").unwrap();
@@ -301,7 +301,7 @@ fn the_bound_keeps_the_prefix_and_what_holds_a_name_and_refuses_when_nothing_can
 #[test]
 fn a_made_directory_goes_only_where_it_is_a_directory_without_being_made() {
     let rig = SpaceRig::new("put-dirs-made");
-    locked(&rig.space.state).most_dirs = 6;
+    rig.space.bound_dirs(6);
     let space = &rig.space;
     let job = walk(space, "cas/b/job");
     commit(space, job, "out");

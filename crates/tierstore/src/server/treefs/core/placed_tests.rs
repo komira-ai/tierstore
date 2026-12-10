@@ -3,6 +3,7 @@
 //! reads of its files as spans of the pack, the hold of the placement while a tree is attached,
 //! and the refusals.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::{dir_ino, key_of};
@@ -20,6 +21,10 @@ use crate::{NewKind, Op, TreeDigest};
 /// The wait for the write role of the cores that call a read-only cache in process: what a test
 /// that waits it out takes.
 const SHORT: Duration = Duration::from_millis(100);
+
+/// The wait for an answer of a core whose fill must not be cut by it: far longer than a fill takes,
+/// so only a fill that hangs reaches it.
+const LONG: Duration = Duration::from_secs(30);
 
 fn found(core: &Core, parent: u64, name: &str) -> Entry {
     match core.lookup(parent, name).unwrap() {
@@ -392,11 +397,19 @@ async fn a_lookup_while_the_cache_stays_read_only_is_an_io_error_except_for_name
 
 /// Asserts that an open of a file of a placed tree, by a core that calls the cache in process,
 /// fails with `EIO` when the cache lost the write role after the lookup and has not taken it back
-/// within `fs.fetch_timeout`: the span of the pack is not filled by a read-only cache, and the
-/// open is not left waiting. Once the cache takes the lock again, the same file opens.
+/// by the end of the open, `fs.fetch_timeout` after its request arrived: the span of the pack is
+/// not filled by a read-only cache, and the open is not left waiting. Once the cache takes the lock
+/// again, the same file opens on the same core.
+///
+/// The core waits [`LONG`] for an answer. The open that fails arrived `LONG - SHORT` before it is
+/// made, on the core's clock, which only the test moves: it asks the cache with [`SHORT`] of its
+/// `fs.fetch_timeout` left, and the cache is read-only for all of it, as the test takes the lock
+/// back only after the open has failed. The open after that has the whole of `LONG` for its fill
+/// from the upstream, a bound only a fill that hangs reaches: no scheduling of the runner's threads
+/// decides either answer.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fill_still_read_only_after_fetch_timeout_fails_with_eio() {
-    let live = Live::in_process_with("tfs-placed-readonly-fill", |b| b.rig.locked(), SHORT).await;
+    let live = Live::in_process_with("tfs-placed-readonly-fill", |b| b.rig.locked(), LONG).await;
     let _ = live.place(vec![fs_at("jobs/1f3a/root")]);
     let tool = live
         .on_core(|core| {
@@ -407,8 +420,15 @@ async fn a_fill_still_read_only_after_fetch_timeout_fails_with_eio() {
         .await;
     std::fs::remove_file(live.bench.rig.config.path.join(".lock")).unwrap();
     assert_eq!(live.cache.tick().unwrap(), Tick::Lost);
+    let clock = Arc::clone(&live.clock);
     let opened = live
-        .on_core(move |core| open_cached(core, tool, false))
+        .on_core(move |core| {
+            let mut timing = core.open_begins();
+            clock.advance(LONG - SHORT);
+            let opened = core.open_from(tool, false, &mut timing).map(|_| ());
+            core.open_ends(timing, opened.is_ok());
+            opened
+        })
         .await;
     assert_eq!(opened, Err(Errno::Io));
     assert_eq!(live.cache.tick().unwrap(), Tick::Took);
@@ -484,10 +504,12 @@ async fn a_held_span_whose_file_does_not_open_is_parked() {
 /// Asserts that a core in process answers no open at once from a cache that does not hold the
 /// write role, though the span is in the index: the index of a read-only cache is the holder's as
 /// of its last read, so the open is parked and asks the span, which waits for the write role. Once
-/// the cache takes the lock again, the same open is answered at once.
+/// the cache takes the lock again, the same open is answered at once. The core waits [`LONG`]: this
+/// test makes no parked open, and an open at once asks nothing, so no wait of the core is waited
+/// out here, and the lookups of the walk, made while the cache is read-write, are not cut by it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_only_cache_answers_no_open_at_once() {
-    let live = Live::in_process_with("tfs-placed-now-ro", |b| b.rig.locked(), SHORT).await;
+    let live = Live::in_process_with("tfs-placed-now-ro", |b| b.rig.locked(), LONG).await;
     let _ = live.place(vec![fs_at("jobs/1f3a/root")]);
     let tool = live
         .on_core(|core| {

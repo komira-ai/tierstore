@@ -3457,6 +3457,7 @@ dependencies = [
  "tierstore-format 0.1.0",
  "tierstore-hashpool",
  "tierstore-journal",
+ "tierstore-limits",
  "tierstore-list 0.1.0",
  "tierstore-metrics",
  "tierstore-mount-client 0.1.0",

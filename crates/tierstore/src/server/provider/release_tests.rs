@@ -153,7 +153,8 @@ async fn a_source_past_the_cap_mounts_once_a_held_source_is_released() {
     let over = rig.provider.mount(source("js.3", 0)).await.unwrap_err();
     assert_eq!(
         unavailable(over),
-        "the tree was not made: too many placements: 2 are alive"
+        "the tree was not made: too many placements: placements: budget 2, held 2 (2 in use), \
+         needed 1: every item that holds it is in use"
     );
     assert_eq!(rig.provider.release(source("js.1", 0)), Ok(()));
     assert_eq!(

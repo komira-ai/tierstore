@@ -690,6 +690,49 @@ tierstore_blocking_calls_waiting > 0
 tierstore_blocking_calls_running >= tierstore_blocking_calls_limit
 ```
 
+### The budgets of the resources
+
+A start reads the real limits of the machine once, before any role starts, and makes them the
+budgets of the process's resources (`src/server/limits.rs`): the descriptors are the soft
+`RLIMIT_NOFILE`, or the lower `kern.maxfilesperproc` (macOS) or `/proc/sys/fs/file-max` and `/proc/sys/fs/nr_open`
+(Linux), less the carve-outs and a headroom of 1% (256 at least), 64 at the least; the memory is
+half the lower of the RAM and the cgroup's memory limit. A value that cannot be read falls back to
+1,024 descriptors or 1 GiB of RAM, and the start's log line of that budget says
+`fallback (unread: <why>)`. The carve-outs are the descriptors of users bounded by a constant, which are never let
+go: two per S3 connection slot of every store (`s3`), the S3 front's `server.max_connections`
+(`front`), the OCI front's `max_connections` (`oci_front`), the hand-off's 16 sessions
+(`handoff`) and the put directory's staged files, the lower of 131,072 and an eighth of the
+descriptors (`staged_files`). Nothing is charged against the descriptors and the memory yet, so
+only their budgets and the carve-outs are shown. Every process started by the binary has these
+series.
+
+The tree store's placements, the mount provider's sources and the file system's attachments of
+runs are charged, one slot each, and each of their accounts is shown whole from the moment its
+holder starts: `resource="placements"` (budget `trees.max_placements`), `resource="sources"`
+(budget `trees.max_sources`) and `resource="attachments"` (budget 65,536). Each item of the three
+is in use for as long as it is held (a placement until it ends and nothing holds it, a source
+until its `Release` or a `Sweep`, an attachment until its run detaches), so `in_use` equals
+`held` and `unused` is 0; a start charges the placements and attachments it reads back whatever
+the budget, so `held` may be above `budget` after a start, and a new one is refused until enough
+end. A refusal names the resource, its budget, what is held and what was needed, and is counted
+in `tierstore_resource_refusals_total`.
+
+| name | type | labels | value |
+|---|---|---|---|
+| `tierstore_resource_budget` | gauge | `resource` (`descriptors`, `memory`, and the charged `placements`, `sources`, `attachments`) | the budget of the resource: what is left of the limit read at start after the carve-outs and the headroom (descriptors), half the lower of RAM and the cgroup's limit (memory, bytes); `trees.max_placements`, `trees.max_sources` and 65,536 for the placements, the sources and the attachments |
+| `tierstore_resource_carved` | gauge | `resource` (`descriptors`), `user` (`s3`, `front`, `oci_front`, `handoff`, `staged_files`) | what is taken out of the budget for the user; a user the process does not have has no series |
+| `tierstore_resource_held` | gauge | `resource` (`placements`, `sources`, `attachments`) | what is charged against the budget: the placements the tree store holds, the sources of the provider's table, the attachments of runs |
+| `tierstore_resource_in_use` | gauge | `resource` | what of `held` cannot be let go; all of it for these three |
+| `tierstore_resource_in_use_peak` | gauge | `resource` | the highest `in_use` since the start |
+| `tierstore_resource_refusals_total` | counter | `resource` | the requests refused for want of the resource: a create of a placement, a `Prepare` of a new source, an attach of a run |
+| `tierstore_resource_sweep_stuck` | gauge | `resource` | 1 while the sweep of the resource backs off, having let go of nothing; always 0 for these three, which have no sweep |
+| `tierstore_resource_unused` | gauge | `resource` | `held` less `in_use` |
+| `tierstore_resource_waits_total` | counter | `resource` | the requests that waited for room; none waits for these three, which are refused at once |
+
+The descriptors the process really has open, `process_open_fds`, stay under the soft
+limit; what the budget's account holds may be above or below that count, since a reservation is
+held before its descriptors are open.
+
 ### The requests of the stores
 
 A storage node (one with a proxy) times every request its S3 client sends to each of its stores,

@@ -44,7 +44,9 @@
 //! its holders only. When a placement ends, a tree nothing reaches is dropped: its directory goes
 //! and its pins with it, and its packs stay in the cache to be evicted in their turn, so a tree
 //! placed again soon is warm. [`TreeStore::sweep`] does this for leases that ended; the loop
-//! [`TreeStore::maintain`] calls it.
+//! [`TreeStore::maintain`] calls it. Each placement the store holds is charged one slot of the
+//! process's account of the placements, whose budget is `trees.max_placements`; a create past
+//! it is refused with the numbers of the account (module `placements`).
 //!
 //! # Pins
 //!
@@ -75,6 +77,7 @@ mod keys;
 mod life;
 mod location;
 mod mapped;
+mod placements;
 mod read;
 mod spans;
 mod start;
@@ -102,6 +105,8 @@ mod location_tests;
 #[cfg(test)]
 mod mapped_image_tests;
 #[cfg(test)]
+mod placements_tests;
+#[cfg(test)]
 mod read_tests;
 #[cfg(test)]
 mod renew_tests;
@@ -119,6 +124,8 @@ mod zeros_tests;
 use std::io;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
+
+use tierstore_limits::{Manager, Resource};
 
 pub(in crate::server::local_cache) use budget::RecordBudget;
 pub use config::{Prefetch, PreparePrefetch, TreesConfig};
@@ -147,11 +154,27 @@ pub struct TreeStore {
 impl TreeStore {
     /// Opens the store over `cache`: reads `trees/` and `placements/` of its directory, drops what
     /// does not hold up (see the module docs), and pins what it keeps. A store whose `enabled` is
-    /// false reads nothing and makes nothing.
+    /// false reads nothing and makes nothing. Its placements are charged to a resource manager of
+    /// its own ([`TreeStore::open_with`] gives it the process's).
     ///
     /// # Errors
     /// The directories could not be made, in a cache that holds the lock.
     pub fn open(cache: LocalCache, config: TreesConfig) -> io::Result<Self> {
+        Self::open_with(cache, config, Manager::unlimited())
+    }
+
+    /// Opens the store as [`TreeStore::open`] does, its placements charged to `limits` (the
+    /// process's resource manager), whose budget of placements becomes `trees.max_placements`.
+    ///
+    /// # Errors
+    /// As [`TreeStore::open`].
+    pub(in crate::server) fn open_with(
+        cache: LocalCache,
+        config: TreesConfig,
+        limits: Manager,
+    ) -> io::Result<Self> {
+        limits.set_budget(Resource::Placements, config.max_placements as u64);
+        limits.adopt(Resource::Placements);
         let root = cache.config().path.clone();
         let enabled = config.enabled;
         let shared = Arc::new(Shared {
@@ -162,6 +185,7 @@ impl TreeStore {
             state: Mutex::new(State::default()),
             reading: Mutex::new(()),
             lists: Arc::default(),
+            limits,
         });
         let store = Self { shared };
         if enabled {
@@ -184,6 +208,12 @@ impl TreeStore {
     /// The tree lists the store holds in memory, which a mount of this process shares.
     pub(in crate::server) fn lists(&self) -> &Arc<MappedLists> {
         &self.shared.lists
+    }
+
+    /// The process's resource manager the store charges its placements to, which the mount
+    /// provider charges its sources to.
+    pub(in crate::server) fn limits(&self) -> &Manager {
+        &self.shared.limits
     }
 
     /// The settings the store was opened with.

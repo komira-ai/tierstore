@@ -14,7 +14,9 @@ use tokio::sync::watch;
 use super::names::SourceId;
 use super::prepare::{Job, run};
 use super::sources::Stage;
-use super::testing::{AGENT, READ_ONLY, Rig, list_of, member, sidecar_key_of, sidecar_of, source};
+use super::testing::{
+    AGENT, NO_PLACEMENTS, READ_ONLY, Rig, list_of, member, sidecar_key_of, sidecar_of, source,
+};
 use crate::server::local_cache::trees::TreesConfig;
 use crate::{BlobSource, ListEntry, ListKind, Mode, Op, TreeDigest, TreeList, tree_list_digest};
 
@@ -424,10 +426,7 @@ async fn a_v2_list_the_store_cannot_place_now_is_failed() {
     let key = rig.key.clone();
     let (job, seen) = held(&rig, "js.1", &key);
     run(Arc::clone(&rig.provider.shared), job).await;
-    assert_eq!(
-        *seen.borrow(),
-        Stage::Unmade("the tree was not made: too many placements: 0 are alive".to_owned())
-    );
+    assert_eq!(*seen.borrow(), Stage::Unmade(NO_PLACEMENTS.to_owned()));
 }
 
 /// Asserts that a version 2 list of a source released before its placement ends released with no

@@ -29,7 +29,8 @@ fn has(out: &Outcome, failure: &str) -> bool {
 }
 
 const LEFT: &str = "placements left 60s after the last Release";
-const TOO_MANY_1024: &str = "the tree was not made: too many placements: 1024 are alive";
+const TOO_MANY_1024: &str = "the tree was not made: too many placements: placements: budget 1024, \
+                             held 1024 (1024 in use), needed 1: every item that holds it is in use";
 
 /// Asserts the names of the cases, in the order the driver runs them, and that each is found
 /// by its name and nothing else is.

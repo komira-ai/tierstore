@@ -184,14 +184,8 @@ impl Core {
             let mut state = self.state();
             match outcome {
                 Ok(number) => {
-                    // Past the bound of the attachments, the pair is kept in the file, not served.
-                    if state.attachments.add(&run, number, digest).is_err() {
-                        tracing::warn!(
-                            "tierstore fs: not attaching {digest} for {run} again: the mount \
-                             holds the most attachments it keeps"
-                        );
-                        state.attachments.keep(&run, digest);
-                    }
+                    // Whatever the budget of the attachments: a start serves what its file holds.
+                    let _ = state.attachments.add_replayed(&run, number, digest);
                 }
                 Err(why) => {
                     tracing::warn!("tierstore fs: not attaching {digest} for {run} again: {why}");
@@ -202,6 +196,7 @@ impl Core {
                 state.attachments.carry(&run, digest, *ms);
             }
         }
+        self.state().attachments.warn_if_over();
         // While a successor takes over (`Core::hold`) the file is its to read: the attachments
         // are made in memory, for a hand-over that does not complete, and the file is left.
         if self.is_held() {
