@@ -43,14 +43,8 @@ pub(in crate::server) enum PutError {
     /// The directory holds as many names, or bytes, as it may.
     #[error("the put directory is at its limit of {0}")]
     Quota(&'static str),
-    /// The store holds its budget of staged files (`store_limits.rs`).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no create is refused for it until the next commit"
-        )
-    )]
+    /// The store holds its budget of staged files (`store_limits.rs`): the refusal names the
+    /// budget, what is held and what was needed.
     #[error("the put directory is at its budget of {0}")]
     Budget(Refusal),
     /// The object would be over `max_object_bytes`, or the upstream refused it as too large.
