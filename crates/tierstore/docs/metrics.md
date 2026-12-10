@@ -702,13 +702,25 @@ half the lower of the RAM and the cgroup's memory limit. A value that cannot be 
 go: two per S3 connection slot of every store (`s3`), the S3 front's `server.max_connections`
 (`front`), the OCI front's `max_connections` (`oci_front`), the hand-off's 16 sessions
 (`handoff`) and the put directory's staged files, the lower of 131,072 and an eighth of the
-descriptors (`staged_files`). Nothing is charged against the budgets yet, so only the budgets and
-the carve-outs are shown. Every process started by the binary has these series.
+descriptors (`staged_files`). Every process started by the binary has these series.
+
+A node with a read path (a cache node) charges the entries of its store on the same manager, and
+shows what they hold of three resources: each open entry holds its descriptors (three on Linux: its
+data file, the read-only descriptor it passes to mounts and its state memfd; one on macOS) and the
+memory of its cells, and is charged a whole cell (1 MiB) of `cache_disk` for each cell that counts as
+use (`present`, `claimed`, `recheck`); each closed entry is charged the bytes of its files, until its
+pack is opened again or it is removed. An entry a mount holds is in use exactly; one held only by a
+reference (a fill, a read) is counted in use at the manager's last census; the rest is unused, what
+the entry's let-go would free. Nothing is bounded by these charges yet: the series show them.
 
 | name | type | labels | value |
 |---|---|---|---|
 | `tierstore_resource_budget` | gauge | `resource` (`descriptors`, `memory`) | the budget of the resource: what is left of the limit read at start after the carve-outs and the headroom (descriptors), half the lower of RAM and the cgroup's limit (memory, bytes) |
 | `tierstore_resource_carved` | gauge | `resource` (`descriptors`), `user` (`s3`, `front`, `oci_front`, `handoff`, `staged_files`) | what is taken out of the budget for the user; a user the process does not have has no series |
+| `tierstore_resource_held` | gauge | `resource` (`descriptors`, `memory`, `cache_disk`) | what the read path's entries are charged of the resource (memory and `cache_disk` in bytes); 0 on a node with no read path |
+| `tierstore_resource_in_use` | gauge | `resource` (`descriptors`, `memory`, `cache_disk`) | what of held cannot be let go: exact for the closed entries and the entries a mount holds, sampled at the last census for the entries held through a reference |
+| `tierstore_resource_in_use_peak` | gauge | `resource` (`descriptors`, `memory`, `cache_disk`) | the highest in use seen since start |
+| `tierstore_resource_unused` | gauge | `resource` (`descriptors`, `memory`, `cache_disk`) | held less in use: what letting go of the unused entries would free |
 
 The descriptors the process really has open, `process_open_fds`, stay under the soft
 limit; what the budget's account holds may be above or below that count, since a reservation is

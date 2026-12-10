@@ -42,7 +42,6 @@ mod entry;
 #[cfg(test)]
 pub(crate) mod fold_hooks;
 mod holes;
-#[cfg(test)]
 pub(crate) mod kind;
 mod read;
 mod store;
