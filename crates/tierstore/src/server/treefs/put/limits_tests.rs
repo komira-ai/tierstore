@@ -118,7 +118,7 @@ fn tell_dir_never_calls_the_manager_blocking_path_under_the_state_lock() {
     );
     let made = space.mkdir(walk(space, "cas/b"), "m").unwrap();
     assert!(made.dir && !told(space, x1));
-    assert_eq!(space.lookup(x0, "f").map(|attr| attr.is_none()), Ok(true));
+    assert_eq!(space.getattr(x0).map(|attr| attr.dir), Ok(true));
     assert!(told(space, x0) && !told(space, x2));
     let (answers, held_then) = &space.limits.answers;
     assert!(answers.load(Ordering::Acquire) > 0);
@@ -152,7 +152,7 @@ fn take_over_and_recall_charge_without_refusing() {
     assert!(!told(space, x0));
     stage(&rig, x1, "f.part");
     stage(&rig, x2, "f.part");
-    assert_eq!(space.lookup(x0, "f").map(|attr| attr.is_none()), Ok(true));
+    assert_eq!(space.getattr(x0).map(|attr| attr.dir), Ok(true));
     assert!(told(space, x0) && told(space, x1) && told(space, x2));
     let row = space.dirs_row();
     assert_eq!((row.held, row.refusals), (5, 0));
@@ -170,7 +170,7 @@ fn no_periodic_census_runs_over_the_dirs() {
     let dirs = walk_all(&rig, ["x0", "x1", "x2", "x3", "x4", "x5"]);
     for _ in 0..3 {
         for ino in dirs {
-            assert_eq!(space.lookup(ino, "f"), Ok(None));
+            assert_eq!(space.getattr(ino).map(|attr| attr.dir), Ok(true));
         }
         space.sweep();
     }
