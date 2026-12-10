@@ -312,6 +312,8 @@ async fn a_listing_on_the_writing_node_shows_its_own_writes() {
     // A page of the upstream's that the outbox takes nothing from fills the listing by itself.
     let upstream_only = node.listed("&max-keys=1&start-after=wb%2Fd").await;
     assert_eq!(upstream_only, ["wb/e"]);
+    // Past the last key, the upstream's page is empty and so is the listing.
+    assert!(node.listed("&start-after=wb%2Fz").await.is_empty());
     node.stop().await;
 }
 

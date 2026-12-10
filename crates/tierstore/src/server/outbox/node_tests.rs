@@ -1,5 +1,5 @@
 //! A node's outbox on the crash-modelling file system: its bounds, the freeing of its lane files
-//! as their records pass, and a record it cannot read.
+//! as their records pass, a record it cannot read, and a body that fails.
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::{StreamExt as _, stream};
-use tierstore_journal::fake::MemFs;
+use tierstore_journal::fake::{MemFs, Op};
 use tokio::sync::Notify;
 
 use super::LaneError;
@@ -20,7 +20,7 @@ use super::replay_tests::{raw_fields, raw_record};
 use super::testing::Unmade;
 use crate::outbox_copier::CopierConfig;
 use crate::server::local_cache::testing::wait_until;
-use crate::{Backend, MemoryBackend, TestClock, TokioSleeper};
+use crate::{Backend, Error, MemoryBackend, TestClock, TokioSleeper};
 
 /// An outbox over `files` whose keys under `wb/` may be written behind, copying to `upstream`: at
 /// most `max_records` records, lanes of one byte.
@@ -263,4 +263,31 @@ async fn records_replayed_past_a_lowered_bound_are_all_copied() {
     }
     halt.notify_one();
     running.await.unwrap();
+}
+
+/// A put whose body fails, and whose void end cannot then be written either, answers the body's
+/// own error and leaves no record: nothing reads, nothing waits to be copied, and the key's slot
+/// is free.
+#[tokio::test]
+async fn a_put_whose_body_fails_and_whose_end_cannot_be_written_leaves_no_record() {
+    let fs = MemFs::<LaneName>::default();
+    let upstream = Arc::new(MemoryBackend::new());
+    let outbox = outbox(Arc::new(fs.clone()), &upstream, 10);
+    let failing = fs.clone();
+    let failed = stream::once(async move {
+        failing.fail(Op::WriteAt, None, 0, std::io::ErrorKind::Other);
+        Err(Error::Other("the client went away".to_owned()))
+    });
+    let body = stream::iter([Ok(Bytes::from_static(b"part"))])
+        .chain(failed)
+        .boxed();
+    let slot = slot(&outbox, "wb/a");
+    let put = outbox.put(slot, &behind(), "wb/a", false, None, body).await;
+    let Err(Error::Other(message)) = put else {
+        panic!("{put:?}");
+    };
+    assert_eq!(message, "the client went away");
+    assert!(outbox.lookup("wb/a").is_none());
+    assert_eq!(outbox.unpassed(), 0);
+    assert!(matches!(outbox.reserve("wb/a"), Reserve::Behind(_)));
 }
