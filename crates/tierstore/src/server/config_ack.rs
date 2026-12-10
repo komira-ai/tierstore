@@ -7,11 +7,12 @@
 //! upstream_level = "cold"          # the upstream is the final store (left out: "hot")
 //!
 //! [local_cache.outbox]             # needs write_through = true; no prefix is open to it yet
-//! path        = "/var/lib/tierstore-outbox"
-//! budget      = "20GiB"
-//! high_water  = 80                 # percent of the budget past which a write goes through
-//! max_records = 1000000            # the records not yet copied
-//! max_age     = "60s"              # the age of the oldest record not yet copied
+//! path         = "/var/lib/tierstore-outbox"
+//! budget       = "20GiB"
+//! barrier_wait = "30s"             # the most a write at hot waits for its group (left out: 30s)
+//! high_water   = 80                # percent of the budget past which a write goes through
+//! max_records  = 1000000           # the records not yet copied
+//! max_age      = "60s"             # the age of the oldest record not yet copied
 //!
 //! [[policy]]
 //! prefix = "tables/"
@@ -25,19 +26,21 @@
 //! is: `writers = "node"` is refused, so `page` and `disk` are refused as a policy's level, and a
 //! write that asks for them is answered at the node's own level. `ack = "cold"` is refused where
 //! the node's writes do not reach `cold` (every node but a cache node with
-//! `upstream_level = "cold"`). `order` names a group and may not be empty; it changes nothing in
-//! this release, where no write waits for another.
+//! `upstream_level = "cold"`). `order` names a group and may not be empty: on a node with an
+//! outbox, a write at `hot` or `cold` of a key under the policy waits for the records of the group
+//! written behind before it (`server::outbox::node::barrier`), as a flush of the group does.
 //!
 //! `upstream_level` is `"hot"` or `"cold"`, and `"cold"` is refused in a file with `[hot_store]`,
 //! whose cache's upstream is the node's own proxy, which answers when its hot tier has a write.
 //! `[local_cache.outbox]` needs `write_through = true` (left out or given, in a file with
 //! `[hot_store]`), an absolute `path` that is not the cache directory, inside it or around it,
-//! and a `budget` above zero. Its bounds (`docs/design/ack-levels.md` 7.3) are `high_water`, a
-//! percent from 1 to 100 (80 if left out), `max_records`, at least 1 (1,000,000), and `max_age`,
-//! above zero (`60s`). The node opens it at start once its cache holds the lock, and refuses to
-//! start with a `budget` larger than its file system less the cache's `budget` when the two share
-//! one: it replays the directory if one is there, and makes it with the first write behind, which
-//! no write is while no prefix is open, so this release makes no directory of it.
+//! a `budget` above zero, and a `barrier_wait`, if it is given, above zero. Its bounds
+//! (`docs/design/ack-levels.md` 7.3) are `high_water`, a percent from 1 to 100 (80 if left out),
+//! `max_records`, at least 1 (1,000,000), and `max_age`, above zero (`60s`). The node opens it at
+//! start once its cache holds the lock, and refuses to start with a `budget` larger than its file
+//! system less the cache's `budget` when the two share one: it replays the directory if one is
+//! there, and makes it with the first write behind, which no write is while no prefix is open, so
+//! this release makes no directory of it.
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -50,7 +53,7 @@ use crate::server::config_cache::LocalCacheTable;
 use crate::server::config_combined::normalised;
 use crate::server::config_policy::Policy;
 use crate::server::config_units::{Dur, Size};
-use crate::server::outbox::node::OutboxSettings;
+use crate::server::outbox::node::{Ordered, OutboxSettings};
 
 /// The one value of `policy.writers`.
 const NODE: &str = "node";
@@ -78,6 +81,10 @@ pub(in crate::server) struct OutboxTable {
     /// left out).
     #[serde(default)]
     pub max_age: Option<Dur>,
+    /// The most a write at `hot` or `cold`, and a flush with no deadline of its own, waits for the
+    /// records of its order group written behind before it; left out, 30 s.
+    #[serde(default)]
+    pub barrier_wait: Option<Dur>,
 }
 
 /// Refuses the `ack`, `writers` and `order` of `policy`, whose keys are named `key.<name>`
@@ -143,9 +150,11 @@ pub(in crate::server) fn upstream_level(
     Ok(level)
 }
 
-/// Refuses the `[local_cache.outbox]` of `table` if it cannot be the outbox of the cache.
+/// Refuses the `[local_cache.outbox]` of `table` if it cannot be the outbox of the cache; its
+/// settings name the order group of each of `policies`.
 pub(in crate::server) fn check_outbox(
     table: &LocalCacheTable,
+    policies: &[Policy],
 ) -> Result<Option<OutboxSettings>, ConfigError> {
     let Some(outbox) = &table.outbox else {
         return Ok(None);
@@ -170,6 +179,13 @@ pub(in crate::server) fn check_outbox(
         return Err(invalid(&format!("{OUTBOX}.path"), why));
     }
     let mut settings = OutboxSettings::at(path, budget);
+    if let Some(wait) = outbox.barrier_wait {
+        if wait.0.is_zero() {
+            let why = "must be above 0: a write at hot waits this long for its order group";
+            return Err(invalid(&format!("{OUTBOX}.barrier_wait"), why));
+        }
+        settings.barrier_wait = wait.0;
+    }
     if let Some(high_water) = outbox.high_water {
         settings.high_water = within(OUTBOX, "high_water", high_water, 1, 100)?;
     }
@@ -188,6 +204,13 @@ pub(in crate::server) fn check_outbox(
         }
         settings.max_age = max_age;
     }
+    settings.ordered = policies
+        .iter()
+        .map(|policy| Ordered {
+            prefix: policy.prefix.clone(),
+            order: policy.order.clone(),
+        })
+        .collect();
     Ok(Some(settings))
 }
 

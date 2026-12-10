@@ -50,9 +50,6 @@ fn opened_with(
 ) -> Result<Outbox, LaneError> {
     let mut settings = OutboxSettings {
         path: "/unused".into(),
-        budget: 1 << 30,
-        high_water: 80,
-        max_age: Duration::from_secs(60),
         lanes: LaneConfig {
             lanes: NonZeroUsize::MIN,
             lane_bytes: 1,
@@ -63,6 +60,7 @@ fn opened_with(
             retry_max: Duration::from_millis(1),
             max_records: NonZeroUsize::new(10).unwrap(),
         },
+        ..OutboxSettings::at("/unused".into(), 1 << 30)
     };
     change(&mut settings);
     let upstream: Arc<dyn Backend> = upstream.clone();

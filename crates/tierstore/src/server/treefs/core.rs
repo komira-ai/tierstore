@@ -308,6 +308,8 @@ pub(in crate::server) struct Core {
     open_files: blob::OpenFiles,
     /// How long the opens took, and how many wait now (`core/opens.rs`): shared with their timings.
     opens: Arc<opens::OpenTimes>,
+    /// The settle of a hand-over and the errors left to the successor (`core/handing.rs`).
+    handing: handing::Handing,
     /// How long the requests of the frontend took, by kind (`core/requests.rs`).
     requests: requests::RequestTimes,
     /// The lines said about the requests that failed, and the counts not said (`core/said.rs`).
@@ -396,6 +398,7 @@ impl Core {
             next_handle: AtomicU64::new(1),
             open_files: blob::OpenFiles::new(),
             opens: Arc::default(),
+            handing: handing::Handing::default(),
             requests: requests::RequestTimes::default(),
             lines: said::Lines::default(),
             pages: Pages::default(),
@@ -944,12 +947,14 @@ mod adopt;
 mod blob;
 mod bounded;
 mod fetched;
+mod handing;
 #[cfg(any(target_os = "linux", test))]
 mod handles;
 mod holders;
 mod idle_cap;
 mod implicit;
 pub(super) mod lazy;
+mod limits;
 mod lists;
 mod live;
 mod loaded;

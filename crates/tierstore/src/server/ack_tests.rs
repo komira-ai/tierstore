@@ -18,7 +18,7 @@ use crate::server::auth::sign;
 use crate::server::config::settings_from_text;
 use crate::server::config_testing::DEFAULTS;
 use crate::server::local_cache::testing::{Rig, never_expires};
-use crate::server::outbox::node::OutboxSettings;
+use crate::server::outbox::node::{Ordered, OutboxSettings};
 use crate::server::testing::{BUCKET, KEY_ID, NOW, Reply, Rig as StorageRig, SECRET, texts};
 use crate::server::{Server, ServerConfig};
 use crate::{Backend, Op};
@@ -314,8 +314,9 @@ async fn an_unknown_level_is_400() {
 /// Asserts that a write with no header, under no policy level, is today's write on a file with
 /// and without `[local_cache.outbox]`: the same status and the same answer headers, none of them
 /// `x-tierstore-ack`, the object at the upstream; the table changes nothing in the settings the
-/// file makes but the outbox's own, which are its path with the outbox's defaults, and neither
-/// loading the file nor opening the cache makes a directory of it.
+/// file makes but the outbox's own, which are its path with the outbox's defaults and the order
+/// group of the file's one policy, and neither loading the file nor opening the cache makes a
+/// directory of it.
 #[tokio::test]
 async fn a_put_with_no_level_is_exactly_todays_put() {
     let scratch = tierstore_testkit::dir::TestDir::under(std::env::temp_dir(), "ack-outbox-dir");
@@ -332,7 +333,12 @@ async fn a_put_with_no_level_is_exactly_todays_put() {
     };
     let mut kept = made(&with);
     let settings = kept.cache.outbox.take();
-    let wanted = Some(OutboxSettings::at(outbox.clone(), 1 << 30));
+    let mut wanted = OutboxSettings::at(outbox.clone(), 1 << 30);
+    wanted.ordered = vec![Ordered {
+        prefix: "cas/".to_owned(),
+        order: None,
+    }];
+    let wanted = Some(wanted);
     assert_eq!(format!("{settings:?}"), format!("{wanted:?}"));
     assert_eq!(format!("{kept:?}"), format!("{:?}", made(&without)));
     let mut seen = Vec::new();

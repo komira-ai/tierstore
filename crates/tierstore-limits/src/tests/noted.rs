@@ -2,9 +2,10 @@
 //! with no lock, and the usage families a page renders beside its own budget family.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 
-use crate::Resource::{Descriptors, FrontConnections, S3Connections};
+use crate::Resource::{Descriptors, FetchBufferBytes, FrontConnections, Memory, S3Connections};
 use crate::{Charge, Manager, Snapshot};
 
 /// Asserts that a noted wait and a noted refusal are counted in the resource's row and in no
@@ -90,4 +91,46 @@ fn hold_lock_while_holds_the_lock_on_another_thread() {
     release.send(()).unwrap();
     assert_eq!(holder.join().unwrap(), 7);
     assert!(!m.inner_held(), "and let go after");
+}
+
+/// Asserts that a peak a holder records is the resource's `in_use_peak` while it is above what is
+/// in use, that what is in use raises the peak past it, that the peak is kept when the holder's
+/// own goes down (a holder made again), that two holders' peaks give their highest and not their
+/// sum, and that a peak counts in no other resource. Catches a recorded peak that is ignored (the
+/// peak of a gate between two scrapes lost), summed like a source, or kept from falling only by
+/// the holder.
+#[test]
+fn a_recorded_peak_raises_in_use_peak_and_is_kept() {
+    let (now, peak) = (Arc::new(AtomicU64::new(2)), Arc::new(AtomicU64::new(9)));
+    let m = Manager::unlimited();
+    let read = Arc::clone(&now);
+    m.watch(
+        FetchBufferBytes,
+        Arc::new(move || {
+            let n = read.load(Ordering::SeqCst);
+            (n, n)
+        }),
+    );
+    let recorded = Arc::clone(&peak);
+    m.watch_peak(
+        FetchBufferBytes,
+        Arc::new(move || recorded.load(Ordering::SeqCst)),
+    );
+    m.watch_peak(FetchBufferBytes, Arc::new(|| 4));
+    let row = m.row(FetchBufferBytes);
+    assert_eq!((row.held, row.in_use, row.in_use_peak), (2, 2, 9));
+    now.store(12, Ordering::SeqCst);
+    assert_eq!(m.row(FetchBufferBytes).in_use_peak, 12);
+    now.store(1, Ordering::SeqCst);
+    peak.store(0, Ordering::SeqCst);
+    assert_eq!(m.row(FetchBufferBytes).in_use_peak, 12);
+    let only = Manager::unlimited();
+    only.watch_peak(Memory, Arc::new(|| 7));
+    let snapshot = only.snapshot();
+    let rows: Vec<_> = snapshot
+        .rows
+        .iter()
+        .map(|r| (r.resource, r.held, r.in_use_peak))
+        .collect();
+    assert_eq!(rows, [(Memory, 0, 7)]);
 }

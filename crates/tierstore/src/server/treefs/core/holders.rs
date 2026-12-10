@@ -33,9 +33,11 @@ impl Core {
 }
 
 impl Core {
-    /// Charges the attachments of runs to `limits`, the process's resource manager, from now on:
-    /// given at the start, before the file's attachments are made again.
+    /// Charges the attachments of runs to `limits`, the process's resource manager, from now on,
+    /// and reports the core's other bounds to it (`core/limits.rs`): given at the start, before the
+    /// file's attachments are made again.
     pub(in crate::server::treefs) fn use_limits(&self, limits: Manager) {
+        self.report_to(&limits);
         self.state().attachments.set_limits(limits);
     }
 

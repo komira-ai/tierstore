@@ -495,6 +495,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         engine_config(),
         &tokio::runtime::Handle::current(),
     ));
+    super::fetch_limits::report_engine(crate::server::runtime::limits::manager(), &engine);
     let fetch = registry.fetch_engine(&FetchEngineConfig { drives: Vec::new() });
     let served_parts = ServedParts {
         entries: entries.clone(),

@@ -1,7 +1,8 @@
 //! The step of the mount taken away while the node holds more than 10240 descriptors
 //! (`descriptors.rs`) against the model of a Mac and its node: 0.3.230, whose watch could start no
 //! command then, fails it and no step before it; and each other way the step cannot see the
-//! descriptors held fails it with a line that says what. A release that passes it is in
+//! descriptors held fails it with a line that says what; a check whose limit of descriptors leaves
+//! no room for the connections skips it, by name, and goes on. A release that passes it is in
 //! `check_tests.rs`.
 
 use super::super::tests::{ALL, checked, failed, steps};
@@ -75,6 +76,68 @@ fn the_step_fails_when_the_node_is_not_seen_to_hold_the_descriptors() {
         format!("FAIL {STEP}: connection 1 of 10400 to 127.0.0.1:49152: Connection refused")
     );
     assert_eq!(mac.held, 0);
+}
+
+/// The line of the step skipped by a check that may hold `most` descriptors.
+fn skipped(most: u64) -> String {
+    format!(
+        "SKIP {STEP}: the check may hold {most} descriptors (its soft limit, raised as far as its hard limit lets it), fewer than the 20640 it needs to hold 10400 connections at numbers from 10240: a job of the farm's Macs is held to its share of the host's open-file table; the node's commands with no descriptor below 10240 free are tested on macOS by its test a_command_runs_while_no_descriptor_below_10240_is_free"
+    )
+}
+
+/// Asserts that a check whose limit of descriptors is a farm Mac job's share (2457) skips the step
+/// with its exact line, holds no connection, and runs every other step, in order, and passes.
+#[test]
+fn the_step_is_skipped_by_name_where_the_checks_limit_leaves_no_room_for_the_connections() {
+    let mut mac = Model::healthy();
+    mac.descriptors = Some(2457);
+    let (passed, lines) = checked(&mut mac);
+    assert!(passed, "{lines:#?}");
+    let expected: Vec<String> = ALL
+        .iter()
+        .map(|step| {
+            if step.ends_with(STEP) {
+                format!("SKIP {STEP}")
+            } else {
+                (*step).to_owned()
+            }
+        })
+        .collect();
+    assert_eq!(steps(&lines), expected);
+    let at = ALL.iter().position(|step| step.ends_with(STEP)).unwrap();
+    assert_eq!(lines[at], skipped(2457));
+    assert!(mac.holds.is_empty(), "{:?}", mac.holds);
+    assert_eq!(mac.held, 0);
+}
+
+/// Asserts the edge of the room: a limit one short of 20640 (10240 and the 10400 connections)
+/// skips the step; a limit of exactly 20640, and no limit, run it, holding the connections once.
+#[test]
+fn the_step_runs_from_a_limit_of_20640_and_with_no_limit() {
+    let mut mac = Model::healthy();
+    mac.descriptors = Some(HELD_NEEDS - 1);
+    let (passed, lines) = checked(&mut mac);
+    assert!(passed, "{lines:#?}");
+    assert!(lines.contains(&skipped(20639)), "{lines:#?}");
+    assert!(mac.holds.is_empty());
+    for most in [Some(HELD_NEEDS), None] {
+        let mut mac = Model::healthy();
+        mac.descriptors = most;
+        let (passed, lines) = checked(&mut mac);
+        assert!(passed, "{most:?}: {lines:#?}");
+        assert_eq!(steps(&lines), ALL, "{most:?}");
+        assert_eq!(mac.holds, [HELD_CONNECTIONS], "{most:?}");
+        assert_eq!(mac.held, 0);
+    }
+}
+
+/// Asserts that 0.3.230 still fails the step on a check whose limit is exactly 20640: the room
+/// that runs the step runs it in full.
+#[test]
+fn release_0_3_230_fails_the_step_at_the_edge_of_the_room() {
+    let mut mac = Model::release_0_3_230();
+    mac.descriptors = Some(HELD_NEEDS);
+    assert!(failed(&mut mac).starts_with(&format!("FAIL {STEP}: ")));
 }
 
 /// Asserts the count of descriptors read from `/metricz`: the value of the line named

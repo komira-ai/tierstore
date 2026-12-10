@@ -1,13 +1,15 @@
 //! The records the copier holds and the rules of which one may start: sequence order, one record
-//! of a key at a time, the retry times, the cancellations of a delete and the watermarks. No I/O
-//! and no clock: the caller gives the time.
+//! of a key at a time, the retry times, the cancellations of a delete, the watermarks and what a
+//! barrier still waits for. No I/O and no clock: the caller gives the time.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use super::copy::Attempt;
-use super::{Action, CommitError, Counts, Group, Kept, KeptRecord, Passed, Record, Seq};
+use super::{
+    Action, CommitError, Counts, Group, Hold, Kept, KeptRecord, Passed, Record, Scope, Seq, Waits,
+};
 use crate::entry_reconciler::retry_delay;
 
 /// Where a record is in its copy.
@@ -43,6 +45,8 @@ pub(super) struct Queue {
     keys: BTreeMap<String, VecDeque<Seq>>,
     /// Each group's records.
     groups: BTreeMap<Group, BTreeSet<Seq>>,
+    /// The records kept for the operator, each with its group.
+    kept: BTreeMap<Seq, (Group, KeptRecord)>,
     /// The records that may start now.
     ready: BTreeSet<Seq>,
     /// The records that may start at a time to come, by that time.
@@ -65,6 +69,7 @@ impl Queue {
             records: BTreeMap::new(),
             keys: BTreeMap::new(),
             groups: BTreeMap::new(),
+            kept: BTreeMap::new(),
             ready: BTreeSet::new(),
             delayed: BTreeSet::new(),
             in_flight: 0,
@@ -179,6 +184,12 @@ impl Queue {
             Attempt::Kept(why) => {
                 // A body that does not read back is the node's, not the upstream's answer.
                 self.refusing &= matches!(why, Kept::ReadBack(_));
+                let kept = KeptRecord {
+                    seq,
+                    key: entry.record.key.clone(),
+                    why: why.clone(),
+                };
+                self.kept.insert(seq, (entry.record.group.clone(), kept));
                 entry.state = State::Kept(why);
                 self.records.insert(seq, entry);
             }
@@ -204,6 +215,50 @@ impl Queue {
     pub(super) fn watermark(&self, group: &Group) -> Seq {
         let first = self.groups.get(group).and_then(BTreeSet::first);
         first.map_or(self.last, |&Seq(first)| Seq(first.saturating_sub(1)))
+    }
+
+    /// The number of the last record committed.
+    pub(super) fn last(&self) -> Seq {
+        self.last
+    }
+
+    /// What holds a barrier that waits for the records of `scope` and of `key` numbered up to
+    /// `upto`: one such record kept for the operator, or else one not passed yet.
+    /// It looks only at the first record of the group and of the key, and at the kept records.
+    pub(super) fn hold(&self, scope: &Scope, key: Option<&str>, upto: Seq) -> Option<Hold> {
+        let mut kept = self.kept.range(..=upto).map(|(_, kept)| kept);
+        if kept.any(|(group, record)| scope.holds(group, key, &record.key)) {
+            return Some(Hold::Kept);
+        }
+        let first = match scope {
+            Scope::All => self.records.keys().next(),
+            Scope::Group(group) => self.groups.get(group).and_then(BTreeSet::first),
+        };
+        let first_of_key = key.and_then(|key| self.keys.get(key)?.front());
+        let waiting = [first, first_of_key]
+            .into_iter()
+            .flatten()
+            .any(|seq| *seq <= upto);
+        waiting.then_some(Hold::Waiting)
+    }
+
+    /// The records of `scope` and of `key` numbered up to `upto` that have not passed, counted,
+    /// with the kept ones among them in sequence order.
+    pub(super) fn waits(&self, scope: &Scope, key: Option<&str>, upto: Seq) -> Waits {
+        let of_key = key.and_then(|key| self.keys.get(key)).into_iter().flatten();
+        let mut seqs: BTreeSet<Seq> = of_key.copied().filter(|seq| *seq <= upto).collect();
+        match scope {
+            Scope::All => seqs.extend(self.records.range(..=upto).map(|(seq, _)| *seq)),
+            Scope::Group(group) => {
+                let of_group = self.groups.get(group).into_iter().flatten();
+                seqs.extend(of_group.copied().take_while(|seq| *seq <= upto));
+            }
+        }
+        let kept = self.kept.iter().filter(|(seq, _)| seqs.contains(seq));
+        Waits {
+            unpassed: seqs.len(),
+            kept: kept.map(|(_, (_, record))| record.clone()).collect(),
+        }
     }
 
     pub(super) fn kept(&self) -> Vec<KeptRecord> {
@@ -289,6 +344,7 @@ impl Queue {
         };
         *count += 1;
         self.passed.push((seq, how));
+        self.kept.remove(&seq);
         let Record { key, group, .. } = record;
         // Every record is in its group's set and its key's chain, so neither entry is made here.
         let seqs = self.groups.entry(group.clone()).or_default();

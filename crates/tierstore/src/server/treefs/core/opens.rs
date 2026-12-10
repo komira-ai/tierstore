@@ -78,12 +78,13 @@ impl Drop for Timing {
 
 impl Core {
     /// The end every try of one open that began at `begun` (on the core's clock) is answered by:
-    /// `fs.fetch_timeout` after it.
+    /// `fs.fetch_timeout` after it, and no later than the end of a hand-over's settle that runs and
+    /// cuts the waits, where it began before that end (`core/handing.rs`).
     pub(super) fn open_until(&self, begun: u64) -> Until<'_> {
         let wait = u64::try_from(self.fills.answer_timeout().as_millis()).unwrap_or(u64::MAX);
         Until {
             clock: &*self.settings.clock,
-            end_ms: begun.saturating_add(wait),
+            end_ms: self.anchored(begun, begun.saturating_add(wait)),
         }
     }
 

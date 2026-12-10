@@ -7,6 +7,7 @@ use std::time::Duration;
 use crate::server::config::settings_from_text;
 use crate::server::config_testing::{DEFAULTS, MINIMAL};
 use crate::server::config_unknown::unknown_key_warnings;
+use crate::server::outbox::node::{Ordered, OutboxSettings};
 
 /// A cache node's file that writes through, with a policy that keeps `cas/` (`policy[0]`).
 const BUILD: &str = r#"
@@ -301,14 +302,14 @@ fn an_outbox_needs_write_through_a_path_apart_from_the_cache_and_a_budget() {
 }
 
 /// Asserts the warnings of a file with the new keys: this release knows `ack`, `writers` and
-/// `order` of a policy, `upstream_level` and the table `[local_cache.outbox]` with its `path` and
-/// `budget`, and names a key of that table it does not know by its table, once.
+/// `order` of a policy, `upstream_level` and the table `[local_cache.outbox]` with its `path`,
+/// `budget` and `barrier_wait`, and names a key of that table it does not know by its table, once.
 #[test]
 fn a_key_of_the_outbox_this_release_does_not_know_is_named_by_its_table() {
     let text = with_policy(
         &with_outbox(
             &with_cache_keys(BUILD, "upstream_level = \"hot\""),
-            "path = \"/o\"\nbudget = 10\nlanes = 16",
+            "path = \"/o\"\nbudget = 10\nbarrier_wait = \"1s\"\nlanes = 16",
         ),
         "ack = \"hot\"\norder = \"tables\"\nwriters = \"node\"",
     );
@@ -359,4 +360,41 @@ fn the_bounds_of_an_outbox_are_read_with_their_defaults_and_refused_out_of_range
         let text = with_outbox(BUILD, &format!("path = \"/o\"\nbudget = 1000\n{keys}"));
         assert_eq!(refusal(&text), wanted, "{keys}");
     }
+}
+
+/// The outbox settings of a cache node's file.
+fn outbox_settings(text: &str) -> OutboxSettings {
+    let settings = settings_from_text(text, DEFAULTS).unwrap();
+    settings.into_cache().unwrap().cache.outbox.unwrap()
+}
+
+/// Asserts `barrier_wait` of `[local_cache.outbox]`: 30 s when it is left out, its value when it
+/// is given, and zero refused naming it; and that the outbox's settings name the order group of
+/// each policy of the file, in the file's order, so that a barrier of a key under a policy with no
+/// level of its own (a commit prefix) waits for its group.
+#[test]
+fn an_outbox_takes_a_barrier_wait_above_zero_and_the_order_group_of_each_policy() {
+    let good = "path = \"/o\"\nbudget = 10";
+    let text = with_policy(&with_outbox(BUILD, good), "order = \"lance\"");
+    let settings = outbox_settings(&text);
+    assert_eq!(settings.barrier_wait, Duration::from_secs(30));
+    let ordered = vec![
+        Ordered {
+            prefix: "cas/".to_owned(),
+            order: None,
+        },
+        Ordered {
+            prefix: "tables/".to_owned(),
+            order: Some("lance".to_owned()),
+        },
+    ];
+    assert_eq!(settings.ordered, ordered);
+    let set = format!("{good}\nbarrier_wait = \"5s\"");
+    let settings = outbox_settings(&with_outbox(BUILD, &set));
+    assert_eq!(settings.barrier_wait, Duration::from_secs(5));
+    let zero = format!("{good}\nbarrier_wait = \"0s\"");
+    assert_eq!(
+        refusal(&with_outbox(BUILD, &zero)),
+        "local_cache.outbox.barrier_wait: must be above 0: a write at hot waits this long for its order group"
+    );
 }

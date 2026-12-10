@@ -7,7 +7,8 @@ use std::time::Duration;
 use super::copy::Attempt;
 use super::queue::Queue;
 use super::{
-    Action, CommitError, Group, Kept, KeptRecord, Passed, PutRecord, Record, Seq, WriteMode,
+    Action, CommitError, Group, Hold, Kept, KeptRecord, Passed, PutRecord, Record, Scope, Seq,
+    Waits, WriteMode,
 };
 use crate::{Error, TreeDigest};
 
@@ -247,4 +248,103 @@ fn the_upstream_refuses_from_a_failed_attempt_until_one_is_answered() {
     assert!(queue.refusing());
     queue.finish(Seq(4), Attempt::Passed(Passed::Created), 1000, MIN, MAX);
     assert!(!queue.refusing());
+}
+
+/// A put of `key` numbered `seq` in the group `group`.
+fn put_in(seq: u64, key: &str, group: &str) -> Record {
+    Record {
+        group: Group(group.to_owned()),
+        ..put(seq, key)
+    }
+}
+
+fn scope(group: &str) -> Scope {
+    Scope::Group(Group(group.to_owned()))
+}
+
+/// 5.2 and 5.3: a barrier numbered `n` is held by the records of its group, or by every record,
+/// and by those of its own key in any group, numbered up to `n`, and by none after it; a kept
+/// record among them holds it as kept, and the count names every one that has not passed.
+#[test]
+fn a_barrier_is_held_by_the_records_of_its_group_and_its_key_up_to_its_number() {
+    let mut queue = queue(10);
+    assert_eq!(queue.last(), Seq::ZERO);
+    queue.commit(put_in(1, "k1", "g")).unwrap();
+    queue.commit(put_in(2, "k2", "h")).unwrap();
+    queue.commit(put_in(3, "k3", "g")).unwrap();
+    assert_eq!(queue.last(), Seq(3));
+    let (g, h) = (scope("g"), scope("h"));
+    assert_eq!(queue.hold(&g, None, Seq(3)), Some(Hold::Waiting));
+    assert_eq!(queue.hold(&g, None, Seq::ZERO), None);
+    assert_eq!(queue.hold(&scope("none"), None, Seq(3)), None);
+    assert_eq!(
+        queue.hold(&scope("none"), Some("k2"), Seq(3)),
+        Some(Hold::Waiting)
+    );
+    assert_eq!(queue.hold(&scope("none"), Some("k2"), Seq(1)), None);
+    assert_eq!(queue.hold(&scope("none"), Some("absent"), Seq(3)), None);
+    assert_eq!(queue.hold(&Scope::All, None, Seq(3)), Some(Hold::Waiting));
+    let none = Waits::default();
+    assert_eq!(
+        queue.waits(&g, None, Seq(3)),
+        Waits {
+            unpassed: 2,
+            ..none.clone()
+        }
+    );
+    assert_eq!(
+        queue.waits(&g, None, Seq(2)),
+        Waits {
+            unpassed: 1,
+            ..none.clone()
+        }
+    );
+    assert_eq!(queue.waits(&g, Some("k2"), Seq(3)).unpassed, 3);
+    assert_eq!(queue.waits(&Scope::All, None, Seq(2)).unpassed, 2);
+
+    assert_eq!(seqs(&queue.start(0, 10)), [1, 2, 3]);
+    queue.finish(Seq(1), Attempt::Passed(Passed::Created), 0, MIN, MAX);
+    queue.finish(Seq(2), Attempt::Kept(Kept::Conflict), 0, MIN, MAX);
+    let kept = KeptRecord {
+        seq: Seq(2),
+        key: "k2".to_owned(),
+        why: Kept::Conflict,
+    };
+    assert_eq!(queue.hold(&g, None, Seq(3)), Some(Hold::Waiting));
+    assert_eq!(
+        queue.waits(&g, None, Seq(3)),
+        Waits {
+            unpassed: 1,
+            ..none
+        }
+    );
+    let held = Some(Hold::Kept);
+    assert_eq!(queue.hold(&g, Some("k2"), Seq(3)), held);
+    assert_eq!(queue.hold(&h, None, Seq(3)), held);
+    assert_eq!(queue.hold(&h, None, Seq(1)), None);
+    assert_eq!(queue.hold(&Scope::All, None, Seq(3)), held);
+    let all = Waits {
+        unpassed: 2,
+        kept: vec![kept],
+    };
+    assert_eq!(queue.waits(&Scope::All, None, Seq(3)), all);
+
+    queue.finish(Seq(3), Attempt::Passed(Passed::Created), 0, MIN, MAX);
+    assert_eq!(queue.hold(&g, None, Seq(3)), None);
+    assert_eq!(queue.hold(&h, None, Seq(3)), held);
+    assert_eq!(queue.last(), Seq(3));
+}
+
+/// A queue whose every record has passed holds no barrier, of every record or of a key.
+#[test]
+fn a_barrier_of_every_record_on_an_empty_queue_is_not_held() {
+    let mut queue = queue(10);
+    queue.commit(put_in(1, "k1", "g")).unwrap();
+    assert_eq!(seqs(&queue.start(0, 10)), [1]);
+    queue.finish(Seq(1), Attempt::Passed(Passed::Created), 0, MIN, MAX);
+    assert_eq!(queue.hold(&Scope::All, Some("k1"), Seq(1)), None);
+    assert_eq!(
+        queue.waits(&Scope::All, Some("k1"), Seq(1)),
+        Waits::default()
+    );
 }
