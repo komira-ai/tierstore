@@ -75,6 +75,7 @@ async fn every_block() -> String {
             .budget(Resource::Descriptors, 1 << 20, "rlimit")
             .build();
         limits.carve(Resource::Descriptors, "front", 8192);
+        limits.adopt(Resource::Placements);
         config.limits = Some(limits);
     })
     .await;
