@@ -18,6 +18,14 @@ fn text(error: &ObjectStoreError) -> String {
     error.to_string()
 }
 
+/// The `NoConnection` a request's `error` carries, if it has one.
+fn cause(error: &ObjectStoreError) -> Option<&NoConnection> {
+    let ObjectStoreError::Transport(cause) = error else {
+        panic!("{error:?}");
+    };
+    cause.downcast_ref::<NoConnection>()
+}
+
 /// Asserts that an endpoint's places are taken at once while one is free, that each is let go
 /// when the last clone of its place is dropped, and that the counts say so, per endpoint.
 #[tokio::test]
@@ -78,14 +86,16 @@ async fn a_request_over_the_queue_is_refused_at_once_and_counted() {
             .unwrap_err();
         assert_eq!(
             text(&error),
-            "request to the store failed: not sent: 0 requests already wait for a connection to the store"
+            "request to the store failed: not sent: s3_connections of its endpoint: budget 1, held 1, needed 1: 0 requests already wait for a connection to the store"
         );
-        let ObjectStoreError::Transport(cause) = &error else {
-            panic!("{error:?}");
-        };
         assert_eq!(
-            cause.downcast_ref::<NoConnection>(),
-            Some(&NoConnection::QueueFull { waiting: 0 })
+            cause(&error),
+            Some(&NoConnection::QueueFull {
+                waiting: 0,
+                budget: 1,
+                held: 1,
+                needed: 1
+            })
         );
         let counts = pools.counts();
         assert_eq!((counts.queue_full, counts.waiting), (refused, 0));
@@ -137,7 +147,7 @@ async fn a_request_that_waits_its_limit_fails_and_is_counted() {
         .unwrap_err();
     assert_eq!(
         text(&error),
-        "request to the store failed: not sent: no connection to the store came free in 1.5s"
+        "request to the store failed: not sent: s3_connections of its endpoint: budget 1, held 1, needed 1: no connection to the store came free in 1.5s"
     );
     let counts = pools.counts();
     assert_eq!(
@@ -190,3 +200,6 @@ async fn a_request_whose_endpoint_is_full_takes_a_free_place_of_the_next_in_turn
     let (at, _place) = waiter.await.unwrap().unwrap();
     assert_eq!(at, 0);
 }
+
+#[path = "limits_tests.rs"]
+mod limits;

@@ -419,11 +419,13 @@ fn start_logs_one_line_per_resource_and_per_carveout() {
 }
 
 /// Asserts that `/metricz` of a server given the manager shows the budgets of the descriptors and
-/// the memory and each carve-out, and no `held` row, since nothing is charged yet; and that a
-/// server given none shows none of these families. Catches a manager that is not rendered, and
-/// rows of `held 0` that would read as an idle process.
+/// the memory and each carve-out, and no `held` row of the descriptors or the memory, since
+/// nothing charges them yet; that the one `held` row is the front connections' the server reports
+/// (none open); and that a server given none shows none of these families. Catches a manager that
+/// is not rendered, and rows of `held 0` for an account nothing charges, which would read as an
+/// idle process.
 #[tokio::test]
-async fn metricz_has_budget_and_carved_rows_and_no_held_rows_yet() {
+async fn metricz_has_budget_and_carved_rows_and_no_held_rows_of_what_nothing_charges() {
     let machine = read(&Fake::linux(1_048_576), &every_user());
     let manager = machine.manager();
     let rig = Rig::with(1 << 20, |config| config.limits = Some(manager)).await;
@@ -439,7 +441,12 @@ async fn metricz_has_budget_and_carved_rows_and_no_held_rows_yet() {
     ] {
         assert!(text.contains(line), "{line}\n{text}");
     }
-    assert!(!text.contains(HELD), "{text}");
+    let held: Vec<&str> = text.lines().filter(|l| l.starts_with(HELD)).collect();
+    assert_eq!(
+        held,
+        ["tierstore_resource_held{resource=\"front_connections\"} 0"],
+        "{text}"
+    );
     let bare = Rig::with(1 << 20, |_| {}).await;
     let none = bare.server.metrics_probe();
     assert!(!none.contains("tierstore_resource_"), "{none}");
@@ -838,6 +845,51 @@ fn the_family_names_are_those_of_the_limits_crate() {
         (BUDGET, CARVED),
         (tierstore_limits::BUDGET, tierstore_limits::CARVED)
     );
+}
+
+/// What the machine carves out of the descriptors for `user`; 0 for a user it does not have.
+fn carved_for(machine: &Machine, user: &str) -> u64 {
+    machine
+        .carves
+        .iter()
+        .find(|(u, _)| *u == user)
+        .map_or(0, |(_, n)| *n)
+}
+
+/// Asserts that the budgets of the S3 and the front connections are what the role's settings bound
+/// them to, and that the carve-outs of their descriptors follow them: two per S3 slot, one per
+/// front connection, the OCI front's included. A storage node (three pools of 64, the S3 front's
+/// 8,192 and an OCI front of 16), a cache node with two upstream endpoints and a front of 100, the
+/// same node with its front raised to 300, and a node over memory tiers with an OCI front of 64. Catches a bound raised in
+/// the settings without the carve-out following, or the other way round, since both come from
+/// the same settings.
+#[test]
+fn carve_out_matches_the_connection_settings() {
+    let cache = format!("{SERVER}{CACHE}{COLD_S3}");
+    let raised = cache.replace("max_connections = 100", "max_connections = 300");
+    let oci = format!("{MINIMAL}{}", oci_interface("127.0.0.1:0", ""));
+    for (text, slots, front) in [
+        (GOLDEN.to_owned(), 3 * 64, 8192 + 16),
+        (cache, 128, 100),
+        (raised, 128, 300),
+        (oci, 0, 8192 + 64),
+    ] {
+        let machine = read(&Fake::linux(1_048_576), &fixed_of(&text));
+        let manager = machine.manager();
+        let s3 = manager.row(Resource::S3Connections);
+        let fronts = manager.row(Resource::FrontConnections);
+        assert_eq!((s3.budget, fronts.budget), (slots, front), "{text}");
+        assert_eq!(carved_for(&machine, "s3"), 2 * s3.budget, "{text}");
+        assert_eq!(
+            carved_for(&machine, "front") + carved_for(&machine, "oci_front"),
+            fronts.budget,
+            "{text}"
+        );
+        assert_eq!(
+            (s3.source.as_str(), fronts.source.as_str()),
+            ("settings", "settings")
+        );
+    }
 }
 
 /// The raise of the soft limit of descriptors at start.
