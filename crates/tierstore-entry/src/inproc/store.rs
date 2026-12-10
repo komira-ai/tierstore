@@ -39,11 +39,14 @@ use tierstore_fetch_api::entry::{
 use tierstore_fetch_api::ids::{HolderId, PackId, PackKey, PackRoot};
 use tierstore_fetch_api::page::CounterRegion;
 use tierstore_journal::{BootId, DirFiles, EntryFiles, FileKind};
+use tierstore_limits::Manager;
 
 use super::closed::{self, Closed};
 #[cfg(test)]
 use super::fold_hooks::{FoldHooks, Step};
 use super::holes::REMOVAL_ORDER;
+#[cfg(test)]
+use super::kind::OpenEntries;
 use super::{InProcEntry, lock};
 use crate::layout::{StoreError, entry_dir, packs_dir, region_end, unlink};
 
@@ -129,6 +132,11 @@ pub struct InProcStore {
     open_most: usize,
     /// The opens refused at that bound.
     refused: AtomicU64,
+    /// The manager the entries are to be charged on ([`InProcStore::with_limits`]).
+    limits: Manager,
+    /// The kind of the open entries on it.
+    #[cfg(test)]
+    kind: OpenEntries,
     #[cfg(test)]
     hooks: FoldHooks,
 }
@@ -153,9 +161,25 @@ impl InProcStore {
             holders: Mutex::new(BTreeMap::new()),
             open_most: usize::MAX,
             refused: AtomicU64::new(0),
+            limits: Manager::unlimited(),
+            #[cfg(test)]
+            kind: OpenEntries::default(),
             #[cfg(test)]
             hooks: FoldHooks::default(),
         })
+    }
+
+    /// This store with `manager` as the process's resource manager. Nothing is charged on it yet.
+    #[must_use]
+    pub fn with_limits(mut self, manager: Manager) -> Self {
+        self.limits = manager;
+        self
+    }
+
+    /// The manager the store is to charge its entries on.
+    #[must_use]
+    pub fn limits(&self) -> &Manager {
+        &self.limits
     }
 
     /// This store holding at most `most` entries open at once (0 is taken as 1), those a let-go
@@ -485,6 +509,12 @@ impl InProcStore {
     #[cfg(test)]
     pub(crate) fn map_is_free(&self) -> bool {
         self.entries.try_lock().is_ok()
+    }
+
+    /// The kind of the store's open entries on its manager, for its test hooks.
+    #[cfg(test)]
+    pub(crate) fn kind(&self) -> &OpenEntries {
+        &self.kind
     }
 }
 

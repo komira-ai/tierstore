@@ -143,6 +143,13 @@ impl Evictor {
     /// `present + claimed + recheck` cells x [`CELL_BYTES`]; only `present` cells are evicted
     /// (a `claimed` cell is a fetch in flight, a `recheck` cell waits for its hash).
     ///
+    /// [`Evictor::evict`], given the entries of the store a caller has just listed: not used yet,
+    /// the store is listed again.
+    pub fn evict_from(&self, target: u64, infos: Vec<EntryInfo>) -> Result<EvictReport, EvictError> {
+        drop(infos);
+        self.evict(target)
+    }
+
     /// Before the grace window has passed it does nothing and returns [`EvictError::Grace`].
     pub fn evict(&self, target: u64) -> Result<EvictReport, EvictError> {
         let now_ms = self.clock.now_ms();

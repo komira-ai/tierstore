@@ -24,6 +24,8 @@ use tierstore_journal::{
 };
 
 use super::cells::Cells;
+#[cfg(test)]
+use super::charge::Charged;
 use super::holes::{cells_in, holes};
 use super::{SEQ, lock};
 
@@ -324,6 +326,30 @@ impl InProcEntry {
     #[cfg(test)]
     pub(crate) fn force(&self, cell: u32, byte: CellByte) {
         self.slot(cell).unwrap().store(byte.0, SEQ);
+    }
+
+    /// The cells that count as use: not tallied yet.
+    #[cfg(test)]
+    pub(crate) fn used_cells(&self) -> u64 {
+        0
+    }
+
+    /// What the entry is charged now: nothing yet.
+    #[cfg(test)]
+    pub(crate) fn charge(&self) -> tierstore_limits::Charge {
+        tierstore_limits::Charge::EMPTY
+    }
+
+    /// The entry's charge, for the test hook of its release.
+    #[cfg(test)]
+    pub(crate) fn charged(&self) -> &'static Charged {
+        &Charged
+    }
+
+    /// The entry's files, held weakly: dropped once the entry and its journal are.
+    #[cfg(test)]
+    pub(crate) fn files_weak(&self) -> std::sync::Weak<DirFiles> {
+        Arc::downgrade(&self.files)
     }
 }
 

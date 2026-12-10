@@ -102,6 +102,7 @@ use tierstore_fetch_api::ids::HolderId;
 use tierstore_fetch_api::upstream::Upstream;
 use tierstore_hashpool::HashPool;
 use tierstore_journal::{BootId, CommitPolicy, Committer};
+use tierstore_limits::Manager;
 use tierstore_metrics::labels::GetKind as GetLabel;
 use tierstore_metrics::{Cache, CopyGeneration, Fetch, FetchEngineConfig, Metrics};
 
@@ -206,6 +207,8 @@ pub(crate) struct StackParts {
     pub free_floor: u8,
     /// The buffers of the pool the S3 front reads present cells into (`local_cache.read_buffers`).
     pub read_buffers: usize,
+    /// The resource manager the store's entries are to be charged on.
+    pub limits: Manager,
 }
 
 /// The read path, running (see the module).
@@ -289,6 +292,7 @@ pub(in crate::server) fn for_cache_node(
         disk: disk.clone(),
         free_floor: settings.cache.free_floor,
         read_buffers: settings.cache.read_buffers,
+        limits: Manager::unlimited(),
     })?;
     let shared = device(nearest(&read.root)) == device(nearest(&settings.cache.path));
     attach(cache, &stack, shared);
@@ -454,7 +458,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
     };
     let store = InProcStore::new(&parts.root, parts.boot);
     let store = store.map_err(|error| format!("the new cache: {error}"))?;
-    let store = Arc::new(store.with_open_most(OPEN_MOST));
+    let store = Arc::new(store.with_open_most(OPEN_MOST).with_limits(parts.limits));
     let leftovers = Arc::new(Leftovers::new(
         store.clone(),
         parts.disk.clone(),
@@ -463,11 +467,12 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
     ));
     let committer = Arc::new(Committer::new(CommitPolicy::default()));
     let commits = Arc::new(Wake::default());
-    let entries: Arc<dyn EntryStore> = Arc::new(Committed::new(
+    let committed = Arc::new(Committed::new(
         store.clone() as Arc<dyn EntryStore>,
         committer.clone(),
         commits.clone(),
     ));
+    let entries: Arc<dyn EntryStore> = committed.clone();
     let timer = Arc::new(TokioTimer::new());
     let topology = Topology {
         cold_drives: 0,
@@ -545,7 +550,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
     large.export(Arc::new(exported));
     let evicting = Arc::new(Evicting {
         root: parts.root,
-        store: entries,
+        store: committed,
         packs: store.clone(),
         clock: parts.clock.clone(),
         budget,
@@ -714,6 +719,12 @@ impl Stack {
     pub(crate) fn store(&self) -> &Arc<InProcStore> {
         &self.store
     }
+
+    /// The listings of the store's entries the evictor has taken.
+    #[cfg(test)]
+    pub(crate) fn scans(&self) -> u64 {
+        self.evicting.store.scans()
+    }
 }
 
 impl Drop for Stack {
@@ -731,7 +742,7 @@ impl Drop for Stack {
 /// The evictor, once this process holds the lock.
 struct Evicting {
     root: PathBuf,
-    store: Arc<dyn EntryStore>,
+    store: Arc<Committed<dyn EntryStore>>,
     /// The same store unwrapped: its closed entries, which `store` does not list.
     packs: Arc<InProcStore>,
     clock: Arc<dyn Clock>,

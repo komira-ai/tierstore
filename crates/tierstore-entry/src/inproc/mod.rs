@@ -36,14 +36,18 @@ use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 mod cells;
+mod charge;
 mod closed;
 mod entry;
 #[cfg(test)]
 pub(crate) mod fold_hooks;
 mod holes;
+#[cfg(test)]
+pub(crate) mod kind;
 mod read;
 mod store;
 
+pub use charge::{FDS_PER_ENTRY, memory_of};
 pub use entry::InProcEntry;
 pub use read::{MAX_ROUNDS, ReadError, ReadOutcome, read};
 #[cfg(test)]

@@ -3635,6 +3635,7 @@ dependencies = [
  "tierstore-format 0.1.0",
  "tierstore-harness",
  "tierstore-journal",
+ "tierstore-limits",
  "tierstore-testkit",
  "vm-memory",
 ]
