@@ -255,6 +255,29 @@ fn cursor_wraps_and_finds_an_item_that_turned_unused_behind_it() {
     assert!(report.stuck.is_empty());
 }
 
+/// A pass that goes as far as the young end of the list leaves the next pass to start at the
+/// oldest item: after a room-making that found every item in use, the oldest item turned unused
+/// is let go before an item put on the list since, and is the first the kind is asked to let go.
+/// Catches a cursor left on the youngest key, which hands the next pass the items added after it
+/// (the most recently used) first.
+#[test]
+fn a_pass_that_reached_the_young_end_starts_the_next_at_the_oldest() {
+    let (m, store, kind) = setup(11);
+    let ids = store.fill(&m, kind, 10, 1);
+    for id in &ids {
+        store.heat(*id, true);
+    }
+    assert!(m.make_room(&Charge::of(Descriptors, 2)).nothing_left);
+    store.heat(ids[0], false);
+    let young = store.fill(&m, kind, 1, 11);
+    let room = m.make_room(&Charge::of(Descriptors, 1));
+    assert_eq!(room.freed, Charge::of(Descriptors, 2));
+    let calls = store.calls();
+    assert_eq!(calls[0], (vec![ids[0]], Descriptors));
+    assert_eq!(calls[1], (young, Descriptors));
+    assert_eq!(calls.len(), 2);
+}
+
 /// Dropping a lease releases its charge at once but takes no lock and leaves its place on the
 /// list; the sweep takes the dead places out, also when no resource is pressed, and a pass that
 /// meets a dead place takes it out. Catches a drop that locks (it runs under a kind's lock) and a

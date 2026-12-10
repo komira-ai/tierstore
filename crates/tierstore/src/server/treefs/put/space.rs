@@ -896,6 +896,8 @@ pub(super) fn millis(duration: Duration) -> u64 {
 
 #[path = "space_dirs.rs"]
 mod dirs;
+#[path = "limits.rs"]
+mod limits;
 #[path = "space_rename.rs"]
 mod rename;
 
