@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::io;
 
-use tierstore_limits::{HELD, Resource};
+use tierstore_limits::{Charge, HELD, Resource};
 use tierstore_testkit::dir::TestDir;
 use tracing::Level;
 use tracing::subscriber::with_default;
@@ -374,6 +374,44 @@ fn render_without_carveouts_has_the_budgets_alone() {
         [
             "tierstore_resource_budget{resource=\"descriptors\"} 1792",
             "tierstore_resource_budget{resource=\"memory\"} 8589934592",
+        ]
+    );
+}
+
+/// Asserts that a resource an adopter charges (the placements here) is shown whole beside the
+/// budgets of the descriptors and the memory: its budget among theirs, under one `# TYPE` line,
+/// and every other family of its account, held, in use, unused, the peak, the waits, the
+/// refusals and the sweep's back-off, by exact equality of the samples. Catches a charged account
+/// that `/metricz` leaves out, or a second budget family.
+#[test]
+fn render_shows_the_charged_accounts_whole_beside_the_budgets() {
+    let machine = read(&Fake::linux(2048), &Fixed::default());
+    let manager = machine.manager();
+    manager.set_budget(Resource::Placements, 4);
+    manager.adopt(Resource::Placements);
+    let _held = manager.fixed(Charge::of(Resource::Placements, 3));
+    let refused = manager.try_reserve(&Charge::of(Resource::Placements, 2));
+    assert!(refused.is_err());
+    let text = render(&manager);
+    assert_eq!(
+        text.matches(&format!("# TYPE {BUDGET} ")).count(),
+        1,
+        "{text}"
+    );
+    let samples: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(
+        samples,
+        [
+            "tierstore_resource_budget{resource=\"descriptors\"} 1792",
+            "tierstore_resource_budget{resource=\"memory\"} 8589934592",
+            "tierstore_resource_budget{resource=\"placements\"} 4",
+            "tierstore_resource_held{resource=\"placements\"} 3",
+            "tierstore_resource_in_use{resource=\"placements\"} 3",
+            "tierstore_resource_unused{resource=\"placements\"} 0",
+            "tierstore_resource_in_use_peak{resource=\"placements\"} 3",
+            "tierstore_resource_waits_total{resource=\"placements\"} 0",
+            "tierstore_resource_refusals_total{resource=\"placements\"} 1",
+            "tierstore_resource_sweep_stuck{resource=\"placements\"} 0",
         ]
     );
 }

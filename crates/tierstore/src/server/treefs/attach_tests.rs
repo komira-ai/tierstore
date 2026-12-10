@@ -1,5 +1,6 @@
 //! The attachments: what a run holds, what its opens failed on, and the file.
 
+use tierstore_limits::{Refusal, Resource, Why};
 use tierstore_testkit::dir::TestDir;
 
 use super::{Attachments, FILE, Failure, Full, MAX_RUN, MOST_FAILURES, is_run};
@@ -7,6 +8,18 @@ use crate::tree_manifest::TreeDigest;
 
 fn tree(seed: &[u8]) -> TreeDigest {
     TreeDigest::of(seed)
+}
+
+/// What an attach is refused with when the `n` slots of the attachments are all held.
+fn full(n: u64) -> Full {
+    Full(Refusal {
+        resource: Resource::Attachments,
+        budget: n,
+        held: n,
+        needed: 1,
+        in_use: n,
+        why: Why::Full,
+    })
 }
 
 fn failure(path: &str) -> Failure {
@@ -299,11 +312,8 @@ fn an_attachment_past_the_most_is_refused_and_one_the_run_has_is_not() {
     assert_eq!(attachments.add("one", 1, tree(b"a")), Ok(false));
     assert_eq!(attachments.add("two", 1, tree(b"a")), Ok(false));
     assert_eq!(attachments.refused(), 0);
-    assert_eq!(attachments.add("two", 3, tree(b"c")), Err(Full { most: 3 }));
-    assert_eq!(
-        attachments.add("three", 1, tree(b"a")),
-        Err(Full { most: 3 })
-    );
+    assert_eq!(attachments.add("two", 3, tree(b"c")), Err(full(3)));
+    assert_eq!(attachments.add("three", 1, tree(b"a")), Err(full(3)));
     assert_eq!(attachments.refused(), 2);
     assert_eq!(attachments.count(), 3);
     assert_eq!(attachments.runs(), ["one", "two"]);

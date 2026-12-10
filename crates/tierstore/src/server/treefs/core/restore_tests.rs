@@ -1,6 +1,9 @@
 //! The restore of the attachments over the node's cache, whose fills of manifests the test paces
 //! by its own events at the upstream.
 
+use tierstore_limits::{Refusal, Resource};
+
+use crate::server::treefs::attach::Full;
 use crate::server::treefs::testing::{Built, Rig, file, sample};
 use crate::tree_manifest::TreeDigest;
 
@@ -254,11 +257,12 @@ fn a_restore_that_begins_under_a_hold_numbers_no_tree() {
     assert_eq!(listed, expected);
 }
 
-/// Asserts that a restore with more pairs than the most attachments attaches the first ones and
-/// keeps the others in the attachments file, not served: the file still has every pair, and the
-/// listing has only those attached.
+/// Asserts that a restore with more pairs than the budget of the attachments makes every one of
+/// them again and serves it, charging each whatever the budget and counting no refusal, that the
+/// file keeps every pair, and that a new attachment is then refused with the account's numbers
+/// until runs detach. Catches a start that leaves a run's attachment unserved for the bound.
 #[test]
-fn a_restore_past_the_most_attachments_keeps_the_rest_in_the_file_unserved() {
+fn restart_replays_attachments_without_refusing() {
     let (rig, roots) = many("tfs-restore-most", 4);
     rig.core.state().attachments.set_most(2);
     rig.core.restore(saved(&roots), 2);
@@ -268,8 +272,27 @@ fn a_restore_past_the_most_attachments_keeps_the_rest_in_the_file_unserved() {
         .into_iter()
         .map(|(_, run)| run)
         .collect();
-    assert_eq!(listed, ["run-0", "run-1"]);
+    assert_eq!(listed, ["run-0", "run-1", "run-2", "run-3"]);
     let text = std::fs::read_to_string(rig.runtime.join("attachments")).unwrap();
     assert_eq!(text.lines().count(), 4);
-    assert_eq!(rig.core.state().attachments.runs().len(), 4);
+    let mut state = rig.core.state();
+    let row = state.attachments.limits().row(Resource::Attachments);
+    assert_eq!(
+        (row.budget, row.held, row.in_use, row.refusals),
+        (2, 4, 4, 0)
+    );
+    let new = state
+        .attachments
+        .add("run-new", u64::MAX, TreeDigest::of(b"new"));
+    assert!(
+        matches!(
+            new,
+            Err(Full(Refusal {
+                held: 4,
+                budget: 2,
+                ..
+            }))
+        ),
+        "{new:?}"
+    );
 }
