@@ -134,6 +134,8 @@ mod lost_tests;
 #[cfg(test)]
 mod missing_tests;
 #[cfg(test)]
+mod mount_waits_tests;
+#[cfg(test)]
 mod names_tests;
 #[cfg(test)]
 mod prepare_bound_tests;
