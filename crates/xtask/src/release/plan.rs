@@ -17,18 +17,28 @@
 //!   newest first, down to the highest tag (at most [`WALK_LIMIT`] commits), and releases the
 //!   first commit that is ready: it has a successful push run of each of [`BUILD_WORKFLOW`],
 //!   [`CI_WORKFLOW`] and [`BETA_WORKFLOW`] (the slow tests on linux-arm64 and macOS), and its
-//!   build run recorded the version of that tag, so its binary says the tag. A commit whose
+//!   build run recorded the version of that tag, so its binary says the tag, and nothing under
+//!   [`WORKFLOW_DIR`] changed between it and the tip ([`workflow_skew`]). A commit whose
 //!   beta failed, or has not finished, is passed over, and so is a commit built under another
-//!   version (a release was published between its build and now, see [`stamped`]): the release
-//!   of a newer commit carries its changes. No release when no commit is ready, or when
-//!   everything since the highest release tag up to the ready commit is under [`DOCS_PATHS`].
+//!   version (a release was published between its build and now, see [`stamped`]) and one whose
+//!   workflows are not the tip's: the release of a newer commit carries its changes. No release
+//!   when no commit is ready, or when everything since the highest release tag up to the ready commit is under [`DOCS_PATHS`].
 //!   The change is measured from the highest tag, not from the push, so the code of a push whose
 //!   run was replaced, failed or passed over goes out with the next release.
-//! - `release manual --repo <owner/repo> --tag <tag> --commit <sha> [--note <text>]
-//!   [--output <file>] [--gh <program>]` ([`manual`]): the same outputs for a run started by
-//!   hand, which names its own tag and commit and is not held by the freeze. It refuses a
-//!   commit the highest release tag already covers, so no second tag is made for it. A change
-//!   that renames a file is judged by the old path as well as the new.
+//! - `release manual --repo <owner/repo> --tag <tag> --commit <sha> --workflow-commit <sha>
+//!   [--note <text>] [--output <file>] [--gh <program>]` ([`manual`]): the same outputs for a run
+//!   started by hand, which names its own tag and commit and is not held by the freeze. It
+//!   refuses a commit the highest release tag already covers, so no second tag is made for it,
+//!   and a commit whose workflows are not those of `--workflow-commit`, the commit of `main` the
+//!   run follows. A change that renames a file is judged by the old path as well as the new.
+//!
+//! Why the workflows: `release.yml` runs as the tip of `main` has it (for a `workflow_run`, the
+//! default branch's newest commit; for a run by hand, `main`), and every job after the plan
+//! checks out the commit released and runs that commit's xtask, Buck2 targets and examples. When
+//! the commit's `.github/` is the tip's, the run's workflows are the ones committed with that
+//! code, and the run is the commit's own release, whole; any other commit mixes the tip's
+//! workflows with older code, as v0.3.265 did (`mac-check-args --check linux`, which its xtask
+//! did not know). The plan job itself checks out the tip, the commit whose workflow it is.
 
 use std::path::Path;
 
@@ -44,6 +54,11 @@ use crate::build_commit::full_commit;
 /// the crates' sources, so these never reach it. Kept in one place; the guide lists them and
 /// a test holds the two together.
 pub const DOCS_PATHS: [&str; 4] = ["docs/", "**/*.md", "crates/*/docs/", "crates/*/site/"];
+
+/// The directory of the workflows a run follows: `release.yml`, the workflows it calls and
+/// everything else of `.github/`. A release run follows the tip's; the commit it releases must
+/// have the same ([`workflow_skew`]).
+const WORKFLOW_DIR: &str = ".github/";
 
 /// The most files a GitHub compare lists; a change of that many may have more, so it is code.
 const FILES_LIMIT: usize = 300;
@@ -205,18 +220,23 @@ fn ahead(compared: &Value, tag: &str, commit: &str) -> Result<bool, Error> {
     }
 }
 
-/// What `compared` (`tag...commit`) says the commits after `tag` are.
-fn changes(compared: &Value, tag: &str, commit: &str) -> Result<Changes, Error> {
-    if !ahead(compared, tag, commit)? {
-        return Ok(Changes::Released);
-    }
-    let files: Vec<String> = compared["files"]
+/// The files `compared` lists as changed, each renamed one under its old path as well as its new.
+fn changed_files(compared: &Value) -> Vec<String> {
+    compared["files"]
         .as_array()
         .into_iter()
         .flatten()
         .flat_map(|f| [&f["filename"], &f["previous_filename"]])
         .filter_map(|name| name.as_str().map(str::to_owned))
-        .collect();
+        .collect()
+}
+
+/// What `compared` (`tag...commit`) says the commits after `tag` are.
+fn changes(compared: &Value, tag: &str, commit: &str) -> Result<Changes, Error> {
+    if !ahead(compared, tag, commit)? {
+        return Ok(Changes::Released);
+    }
+    let files = changed_files(compared);
     if files.len() < FILES_LIMIT && docs_only(&files) {
         return Ok(Changes::Docs);
     }
@@ -305,6 +325,48 @@ fn not_ready(gh: &dyn Gh, repo: &str, commit: &str, tag: &str) -> Result<Option<
             "run {run} records no {VERSION_ARTIFACT}<X.Y.Z> artifact, so the version its binary says is not known"
         )),
     })
+}
+
+/// Why the run that follows the workflows of `tip` cannot release `commit`; none when they are
+/// the same commit or nothing under [`WORKFLOW_DIR`] changed from `commit` to `tip`. A compare
+/// GitHub cut short may hide such a change, and one of a commit that is not on the tip's
+/// history lists the files from the merge base instead of the commit, so both are reasons too.
+fn workflow_skew(
+    gh: &dyn Gh,
+    repo: &str,
+    commit: &str,
+    tip: &str,
+) -> Result<Option<String>, Error> {
+    if commit == tip {
+        return Ok(None);
+    }
+    let compared = compare(gh, repo, commit, tip)?;
+    match compared["status"].as_str() {
+        Some("ahead" | "identical") => {}
+        other => {
+            return Ok(Some(format!(
+                "it is not on the history of {tip} (compare says {other:?}), so its workflows are not known to be the ones this run follows"
+            )));
+        }
+    }
+    let files = changed_files(&compared);
+    if files.len() >= FILES_LIMIT {
+        return Ok(Some(format!(
+            "this run follows the workflows of {tip}, and {FILES_LIMIT} files or more changed after it, so the workflows may differ"
+        )));
+    }
+    let mut changed: Vec<String> = files
+        .into_iter()
+        .filter(|f| f.starts_with(WORKFLOW_DIR))
+        .collect();
+    changed.sort();
+    changed.dedup();
+    Ok((!changed.is_empty()).then(|| {
+        format!(
+            "this run follows the workflows of {tip}, and {} changed after it",
+            changed.join(", ")
+        )
+    }))
 }
 
 /// Appends `lines` to `output`, if there is one, and returns the lines to print.
@@ -406,7 +468,12 @@ pub fn plan(gh: &dyn Gh, request: &Request) -> Result<Vec<String>, Error> {
     let mut commit = tip.to_owned();
     let mut cut = false;
     loop {
-        if let Some(reason) = not_ready(gh, repo, &commit, &tag)? {
+        let reason = match not_ready(gh, repo, &commit, &tag)? {
+            Some(reason) => Some(reason),
+            None => workflow_skew(gh, repo, &commit, tip)?
+                .map(|skew| format!("{skew}; a newer commit's release carries it")),
+        };
+        if let Some(reason) = reason {
             passed.push(format!("{commit}: {reason}"));
             let Some(base) = &base else { break };
             match parent_of(gh, repo, &commit)? {
@@ -456,16 +523,33 @@ pub fn plan(gh: &dyn Gh, request: &Request) -> Result<Vec<String>, Error> {
     )
 }
 
+/// What `release manual` is asked.
+pub struct ManualRequest<'a> {
+    pub repo: &'a str,
+    /// The tag to release under.
+    pub tag: &'a str,
+    /// The commit to release.
+    pub commit: &'a str,
+    /// The commit of `main` whose workflows the run follows (`github.sha`).
+    pub workflow_commit: &'a str,
+    /// A paragraph for the release notes.
+    pub note: &'a str,
+    /// Where `key=value` lines are appended (on Actions, `GITHUB_OUTPUT`).
+    pub output: Option<&'a Path>,
+}
+
 /// The `release manual` verb: the lines to print.
-pub fn manual(
-    gh: &dyn Gh,
-    repo: &str,
-    tag: &str,
-    commit: &str,
-    note: &str,
-    output: Option<&Path>,
-) -> Result<Vec<String>, Error> {
+pub fn manual(gh: &dyn Gh, request: &ManualRequest) -> Result<Vec<String>, Error> {
+    let ManualRequest {
+        repo,
+        tag,
+        commit,
+        workflow_commit,
+        note,
+        output,
+    } = *request;
     full_commit("--commit", commit)?;
+    full_commit("--workflow-commit", workflow_commit)?;
     if !is_release_tag(tag) {
         return Err(Error::Usage(format!(
             "--tag {tag:?} is not v<major>.<minor>.<patch>"
@@ -481,6 +565,13 @@ pub fn manual(
                 "{latest} already covers {commit}: no second tag is made for a released commit"
             )));
         }
+    }
+    // The run follows main's workflows; every job after the plan runs this commit's code. A
+    // commit GitHub cannot compare with main is refused here too.
+    if let Some(skew) = workflow_skew(gh, repo, commit, workflow_commit)? {
+        return Err(Error::Failed(format!(
+            "{commit} is not released by this run: {skew}; release a commit of main at or after that change"
+        )));
     }
     release(output, tag, commit, note)
 }

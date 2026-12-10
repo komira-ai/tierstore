@@ -188,10 +188,12 @@ The `plan` job (read-only, `cargo xtask release plan`) decides, in this order:
 3. The tag is the patch after the highest `vX.Y.Z` tag (or the `VERSION` file, item 6). The plan
    walks the first-parent history of the tip, newest first, down to the highest tag and at most
    twenty commits, and picks the first commit that is ready: `ci.yml`, `artifacts.yml` and
-   `beta.yml` each have a successful push run for it, and the `artifacts.yml` run recorded the
-   version of the tag (`version-<X.Y.Z>`). A commit that a merge brought in was never the tip of
+   `beta.yml` each have a successful push run for it, the `artifacts.yml` run recorded the
+   version of the tag (`version-<X.Y.Z>`), and nothing under `.github/` changed between it and
+   the tip (see The workflows of the commit released, below). A commit that a merge brought in was never the tip of
    `main` and is not judged. When no commit is ready: no release, and the reason names each commit judged and why
-   (a run not finished or failed, no version record, or built under another version).
+   (a run not finished or failed, no version record, built under another version, or workflows
+   that are not the tip's).
 4. Everything changed from the highest release tag up to the commit picked is documentation: no
    release. The paths are
    `docs/`, `**/*.md`, `crates/*/docs/` and `crates/*/site/` (the list is `DOCS_PATHS` in
@@ -209,6 +211,30 @@ The `plan` job (read-only, `cargo xtask release plan`) decides, in this order:
 The release notes list the titles of the commits since the previous tag (the first twenty), then
 how to verify the files. The `verify` and `publish` jobs are those of the manual release below, run
 with the plan's tag and commit.
+
+### The workflows of the commit released
+
+A run of `release.yml` follows the file as the tip of `main` has it (`github.sha`: for a
+`workflow_run`, the newest commit of the default branch; for a run by hand, `main`), and so do the
+workflows it calls (`mac-check.yml`). Every job after the plan checks out the commit the plan
+names and runs that commit's code: its xtask, its Buck2 targets, its examples. When the commit
+released is older than the tip and the tip changed a workflow together with the code it calls,
+the run would hand the old code arguments only the new code knows: v0.3.265 was released from a
+commit before the Linux black-box gate, by a `release.yml` that already ran
+`release mac-check-args --check linux`, which that commit's xtask refused, so `check-linux`
+failed and the Linux deploy was skipped.
+
+So the plan releases a commit only when its `.github/` is the tip's (GitHub's compare of the
+commit with the tip lists no file under `.github/`, under its new or its old name, and is
+complete: a list cut at 300 files counts as a change). Then the run's workflows are the ones
+committed with that code, and the jobs run the commit's own release, whole. A commit that fails
+this is passed over like one built under another version, and the release of a newer commit
+carries its changes; the tip itself always passes. The plan job runs the tip's code, the
+workflow's own commit: it checks out `github.sha` in both kinds of run. A run by hand refuses a commit whose
+`.github/` is not `main`'s, naming the files (`release manual --workflow-commit`). The workflow
+lint holds every other job to checking out the commit the plan names (`red`, which also runs when
+the plan failed, checks out the workflow's commit), in
+`crates/xtask/tests/workflows/checkout.rs`.
 
 ### The version the binary reports
 
@@ -651,7 +677,8 @@ an earlier version on the fleet, run `hostkeeper-desired.yml` by hand.
 
 Run the `release` workflow from `main` ("Run workflow"), giving the tag (`vX.Y.Z`), the full SHA
 of a commit on `main`, and optionally a paragraph for the notes. The plan does not apply (it is
-neither held by `RELEASE_FREEZE` nor limited to code changes); the rest is the same. The `verify`
+neither held by `RELEASE_FREEZE` nor limited to code changes), but the commit's `.github/` must be
+`main`'s (see The workflows of the commit released); the rest is the same. The `verify`
 job refuses a commit that is not on `main`, that lacks a successful push run of `artifacts.yml`
 and of `ci.yml`, or whose files or attestations do not check. It does not ask for `beta.yml`, which
 holds the automatic release only: a person can release a fix while the slow tests are red. The `publish` job creates the

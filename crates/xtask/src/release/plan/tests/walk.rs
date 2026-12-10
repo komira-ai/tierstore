@@ -675,7 +675,10 @@ fn a_file_moved_out_of_github_or_a_cut_file_list_counts_as_a_change_of_the_workf
     let cut: Vec<(&str, Option<&str>)> = many.iter().map(|f| (f.as_str(), None)).collect();
     for (files, says) in [
         (
-            vec![("ci/old-release.yml", Some(".github/workflows/old-release.yml"))],
+            vec![(
+                "ci/old-release.yml",
+                Some(".github/workflows/old-release.yml"),
+            )],
             ".github/workflows/old-release.yml changed after it".to_owned(),
         ),
         (

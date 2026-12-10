@@ -93,8 +93,8 @@ pub mod tap_tarball;
 
 pub use binary::{check_binary, check_built, check_said};
 pub use plan::{
-    DOCS_PATHS, Request, VERSION_ARTIFACT, docs_only, is_docs_path, manual, next_tag, plan,
-    read_version, version,
+    DOCS_PATHS, ManualRequest, Request, VERSION_ARTIFACT, docs_only, is_docs_path, manual,
+    next_tag, plan, read_version, version,
 };
 pub use publish::{Gh, RealGh, publish};
 pub use set_version::set_version;
