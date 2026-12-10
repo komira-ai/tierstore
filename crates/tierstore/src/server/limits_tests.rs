@@ -335,11 +335,13 @@ fn start_logs_one_line_per_resource_and_per_carveout() {
 }
 
 /// Asserts that `/metricz` of a server given the manager shows the budgets of the descriptors and
-/// the memory and each carve-out, and no `held` row, since nothing is charged yet; and that a
-/// server given none shows none of these families. Catches a manager that is not rendered, and
-/// rows of `held 0` that would read as an idle process.
+/// the memory and each carve-out, and no `held` row of the descriptors or the memory, since
+/// nothing charges them yet; that the one `held` row is the front connections' the server reports
+/// (none open); and that a server given none shows none of these families. Catches a manager that
+/// is not rendered, and rows of `held 0` for an account nothing charges, which would read as an
+/// idle process.
 #[tokio::test]
-async fn metricz_has_budget_and_carved_rows_and_no_held_rows_yet() {
+async fn metricz_has_budget_and_carved_rows_and_no_held_rows_of_what_nothing_charges() {
     let machine = read(&Fake::linux(1_048_576), &every_user());
     let manager = machine.manager();
     let rig = Rig::with(1 << 20, |config| config.limits = Some(manager)).await;
@@ -355,7 +357,12 @@ async fn metricz_has_budget_and_carved_rows_and_no_held_rows_yet() {
     ] {
         assert!(text.contains(line), "{line}\n{text}");
     }
-    assert!(!text.contains(HELD), "{text}");
+    let held: Vec<&str> = text.lines().filter(|l| l.starts_with(HELD)).collect();
+    assert_eq!(
+        held,
+        ["tierstore_resource_held{resource=\"front_connections\"} 0"],
+        "{text}"
+    );
     let bare = Rig::with(1 << 20, |_| {}).await;
     let none = bare.server.metrics_probe();
     assert!(!none.contains("tierstore_resource_"), "{none}");
