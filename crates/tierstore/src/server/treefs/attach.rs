@@ -10,7 +10,11 @@
 //! attachment ends (`core/implicit.rs`). They are kept once for the tree, by path, each with the
 //! number of its record, and an attachment answers the ones recorded since it was made, so that
 //! the memory they take does not grow with the attachments of the tree. A run's attachments are at
-//! most [`MOST_ATTACHMENTS`]: the attach that would pass it is refused ([`Attachments::add`]). The
+//! most [`MOST_ATTACHMENTS`], the budget of the attachments' account in the process's resource
+//! manager (`tierstore-limits`), each charged one slot of it while it lasts: the attach that would
+//! pass it is refused with the numbers of the account ([`Attachments::add`]), an attach the run
+//! has already is never refused, and a start makes the file's attachments again whatever the
+//! budget ([`Attachments::add_replayed`]). The
 //! file holds one line, `<digest> <run>`, for each attachment of a run; it is rewritten by a rename
 //! after every change. The implicit attachments are not in it: a start has none, and a lookup
 //! attaches again.
@@ -26,6 +30,8 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+
+use tierstore_limits::{Charge, Lease, Manager, Refusal, Reservation, Resource, Why};
 
 use crate::tree_manifest::TreeDigest;
 
@@ -53,11 +59,21 @@ pub(super) const MOST_FAILURES: usize = 1000;
 /// materialises the job's inputs instead (`docs/design/virtual-build-fs.md`).
 pub(super) const MOST_ATTACHMENTS: usize = 65_536;
 
-/// Why a run's attachment was not made: the attachments are at their most.
+/// Why a run's attachment was not made: every slot of the attachments' account is held, as the
+/// refusal says with its numbers.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct Full {
-    /// The most attachments there may be.
-    pub most: usize,
+pub(super) struct Full(pub Refusal);
+
+/// The charge of one attachment of a run: one slot of [`Resource::Attachments`].
+fn one() -> Charge {
+    Charge::of(Resource::Attachments, 1)
+}
+
+/// Makes [`MOST_ATTACHMENTS`] the budget of the attachments in `limits`, which exports their
+/// account from now on.
+fn budget(limits: &Manager) {
+    limits.set_budget(Resource::Attachments, MOST_ATTACHMENTS as u64);
+    limits.adopt(Resource::Attachments);
 }
 
 /// An open that failed, as the run's `detach` answers it (`docs/design/virtual-build-fs.md`
@@ -90,14 +106,18 @@ struct Attached {
     /// The milliseconds the opens under the tree waited on fills since the attach, on the core's
     /// clock.
     stall_ms: u64,
+    /// The attachment's slot in the attachments' account, for a run's attachment (an implicit one
+    /// has none), released with it.
+    _slot: Option<Lease>,
 }
 
 impl Attached {
-    fn new(digest: TreeDigest, stall_ms: u64, since: u64) -> Self {
+    fn new(digest: TreeDigest, stall_ms: u64, since: u64, slot: Option<Lease>) -> Self {
         Self {
             digest,
             since,
             stall_ms,
+            _slot: slot,
         }
     }
 }
@@ -115,7 +135,6 @@ pub(super) fn is_run(run: &str) -> bool {
 }
 
 /// The attachments of every run, and the file they are kept in.
-#[derive(Debug)]
 pub(super) struct Attachments {
     file: PathBuf,
     /// The tree number of each tree of each run.
@@ -132,15 +151,30 @@ pub(super) struct Attachments {
     /// The failures not kept because their tree held [`MOST_FAILURES`] already, since the start,
     /// each counted once for each attachment of the tree.
     omitted: u64,
-    /// The most attachments of runs there may be ([`MOST_ATTACHMENTS`]).
-    most: usize,
+    /// The resource manager whose account of the attachments charges each attachment of a run,
+    /// its budget [`MOST_ATTACHMENTS`].
+    limits: Manager,
     /// The attaches refused since the start because the attachments were at their most.
     refused: u64,
 }
 
+/// The file and the counts: the manager has no `Debug`, and its numbers are on `/metricz`.
+impl std::fmt::Debug for Attachments {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Attachments")
+            .field("file", &self.file)
+            .field("runs", &self.runs.len())
+            .field("refused", &self.refused)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Attachments {
-    /// No attachments, kept in `<dir>/attachments`.
+    /// No attachments, kept in `<dir>/attachments`, charged to a resource manager of their own
+    /// ([`Attachments::set_limits`] gives them the process's).
     pub(super) fn new(dir: &Path) -> Self {
+        let limits = Manager::unlimited();
+        budget(&limits);
         Self {
             file: dir.join(FILE),
             runs: BTreeMap::new(),
@@ -149,15 +183,29 @@ impl Attachments {
             failures: BTreeMap::new(),
             recorded: 0,
             omitted: 0,
-            most: MOST_ATTACHMENTS,
+            limits,
             refused: 0,
         }
     }
 
-    /// Makes `most` the most attachments of runs there may be.
+    /// Charges the attachments to `limits` from now on, whose budget of attachments becomes
+    /// [`MOST_ATTACHMENTS`]: given before the first attachment of a run is made (the slots of
+    /// those made before stay charged where they were).
+    pub(super) fn set_limits(&mut self, limits: Manager) {
+        budget(&limits);
+        self.limits = limits;
+    }
+
+    /// Makes `most` the most attachments of runs there may be: the budget of the account.
     #[cfg(test)]
     pub(super) fn set_most(&mut self, most: usize) {
-        self.most = most;
+        self.limits.set_budget(Resource::Attachments, most as u64);
+    }
+
+    /// The resource manager the attachments are charged to.
+    #[cfg(test)]
+    pub(super) fn limits(&self) -> &Manager {
+        &self.limits
     }
 
     /// How many attachments of runs there are.
@@ -165,9 +213,25 @@ impl Attachments {
         self.runs.values().map(BTreeMap::len).sum()
     }
 
-    /// The most attachments of runs there may be.
+    /// The most attachments of runs there may be: the budget of the account.
     pub(super) fn most(&self) -> usize {
-        self.most
+        let budget = self.limits.row(Resource::Attachments).budget;
+        usize::try_from(budget).unwrap_or(usize::MAX)
+    }
+
+    /// Says on the log when the attachments hold more than the budget, as a start that made the
+    /// file's attachments again may leave them.
+    pub(super) fn warn_if_over(&self) {
+        let row = self.limits.row(Resource::Attachments);
+        if row.held > row.budget {
+            tracing::warn!(
+                "tierstore fs: the attachments file made {} attachments of runs again, more than \
+                 the most the mount keeps ({}): each is kept, and new ones are refused until runs \
+                 detach",
+                row.held,
+                row.budget
+            );
+        }
     }
 
     /// The attaches refused since the start for want of room.
@@ -224,22 +288,42 @@ impl Attachments {
     /// refused; a record kept for it gives the new attachment its stall.
     ///
     /// # Errors
-    /// [`Full`] for a new attachment while there are [`MOST_ATTACHMENTS`] of them already: it is
-    /// counted ([`Attachments::refused`]) and nothing is changed.
+    /// [`Full`] for a new attachment while every slot of the account is held (at most
+    /// [`MOST_ATTACHMENTS`]): it is counted ([`Attachments::refused`]) and nothing is changed.
     pub(super) fn add(&mut self, run: &str, number: u64, digest: TreeDigest) -> Result<bool, Full> {
+        self.insert(run, number, digest, false)
+    }
+
+    /// Records, as [`Attachments::add`] does, an attachment of the file that a start makes again:
+    /// charged whatever the budget, never refused. Whether it was new.
+    pub(super) fn add_replayed(&mut self, run: &str, number: u64, digest: TreeDigest) -> bool {
+        self.insert(run, number, digest, true) == Ok(true)
+    }
+
+    /// [`Attachments::add`], its slot charged whatever the budget if `replayed`.
+    fn insert(
+        &mut self,
+        run: &str,
+        number: u64,
+        digest: TreeDigest,
+        replayed: bool,
+    ) -> Result<bool, Full> {
         let exists = self
             .runs
             .get(run)
             .is_some_and(|trees| trees.contains_key(&number));
-        if !exists && self.count() >= self.most {
-            self.refused = self.refused.saturating_add(1);
-            return Err(Full { most: self.most });
-        }
+        let slot = if exists {
+            None
+        } else if replayed {
+            Some(self.limits.fixed(one()))
+        } else {
+            Some(self.charge()?)
+        };
         let carried = self
             .kept
             .remove(&(digest.to_string(), run.to_owned()))
             .unwrap_or(0);
-        if exists {
+        if slot.is_none() {
             return Ok(false);
         }
         let since = self.recorded;
@@ -247,8 +331,19 @@ impl Attachments {
             .runs
             .entry(run.to_owned())
             .or_default()
-            .insert(number, Attached::new(digest, carried, since));
+            .insert(number, Attached::new(digest, carried, since, slot));
         Ok(true)
+    }
+
+    /// The slot of a new attachment of a run, or [`Full`], counted, when every slot is held.
+    fn charge(&mut self) -> Result<Lease, Full> {
+        match self.limits.try_reserve(&one()) {
+            Ok(reservation) => Ok(Reservation::into_fixed(reservation)),
+            Err(over) => {
+                self.refused = self.refused.saturating_add(1);
+                Err(Full(over.refusal(Why::Full)))
+            }
+        }
     }
 
     /// Gives the record of `run` of the tree `digest`, attached or kept, the stall `ms`: what the
@@ -375,7 +470,7 @@ impl Attachments {
         let _ = self
             .implicit
             .entry(number)
-            .or_insert_with(|| Attached::new(digest, 0, since));
+            .or_insert_with(|| Attached::new(digest, 0, since, None));
     }
 
     /// Ends the implicit attachment of the tree `number`; the opens that failed under it, by path.
@@ -513,6 +608,10 @@ impl Snapshot {
 #[cfg(test)]
 #[path = "attach_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "attach_slots_tests.rs"]
+mod slots_tests;
 
 #[cfg(test)]
 #[path = "attach_stall_tests.rs"]

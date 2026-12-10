@@ -116,7 +116,7 @@ impl Core {
                 Err(full) => {
                     drop(state);
                     self.report_attachments();
-                    return Err(AttachError::Attachments(full.most));
+                    return Err(AttachError::Attachments(full.0));
                 }
             }
         };

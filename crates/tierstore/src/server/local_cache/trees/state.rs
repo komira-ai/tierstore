@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use tierstore_limits::{Lease, Manager};
+
 use super::super::layout::name_in;
 use super::super::pin_set::{Owner, TREE_MOUNT};
 use super::super::{LocalCache, PinAnswer, locked};
@@ -100,6 +102,9 @@ pub(super) struct Placement {
     pub attachments: BTreeSet<String>,
     /// The reads open on the placement.
     pub reads: usize,
+    /// The placement's slot in the account of the placements (`placements.rs`): released when the
+    /// placement is taken out of the store, and only then.
+    pub lease: Lease,
 }
 
 impl Placement {
@@ -147,6 +152,9 @@ pub(super) struct Shared {
     pub reading: Mutex<()>,
     /// The tree lists in memory, which the mount of this process shares (`mapped.rs`).
     pub lists: Arc<MappedLists>,
+    /// The process's resource manager, which holds the account of the placements
+    /// (`placements.rs`) and, for the mount provider, of its sources.
+    pub limits: Manager,
 }
 
 impl Shared {
