@@ -6,6 +6,8 @@
 //!   (`fs.put.committed_ttl_secs`), which only shows them;
 //! - the files a start found with no staged entry ([`ORPHAN_GRACE`] after that start: the time a
 //!   process that handed the mount over may still write the line of a file it made);
+//! - above 90% of the budget of committed names, the oldest of them down to 80% (the sweep of the
+//!   store's manager, `store_limits.rs`), which a lookup then answers as ones that expired;
 //!
 //! and rewrites the journal with the live entries alone once it has more than twice as many lines,
 //! plus [`COMPACT_SLACK`] (`compact.rs`, which does the file work outside the table's lock).
@@ -40,6 +42,8 @@ pub(in crate::server) struct SweepReport {
     pub committed: u64,
     /// Files a start found with no entry.
     pub orphans: u64,
+    /// Committed names let go of from above the high mark of their budget down to the low mark.
+    pub trimmed: u64,
 }
 
 /// Milliseconds of `duration`, at most `u64::MAX`.
@@ -88,6 +92,7 @@ impl StagedStore {
         for id in files {
             self.remove_stage_file(id);
         }
+        report.trimmed = self.trim_names();
         self.compact_journal();
         report
     }

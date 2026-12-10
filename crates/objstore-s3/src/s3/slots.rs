@@ -32,6 +32,15 @@
 //! A refusal names the places of its endpoint (the budget), those taken when it was refused (held)
 //! and the one it needed ([`NoConnection`]).
 //!
+//! The pools time the requests that take a place, on tokio's clock, in buckets of
+//! [`REQUEST_BOUNDS`](super::REQUEST_BOUNDS): each one's wait from asking for a place to taking
+//! it, nothing for one that found a place free ([`Connections::wait_times`]); its time from just
+//! before it is signed until its answer's headers arrived or it failed, by operation and outcome
+//! ([`Connections::answer_times`]); and how long it held its place, by operation, counted when the
+//! place is let go ([`Connections::held_times`]). A request that holds its place for the time its
+//! answer's body is read, or for as long as its caller keeps the answer, holds it that long. Every
+//! store that shares the pools adds to the same times.
+//!
 //! With the feature `limits`, the pools may report to a process's resource manager
 //! (`Connections::report_to`): the manager reads each endpoint's semaphore when it exports its
 //! accounts, as what is held and in use of `Resource::S3Connections` (`tierstore-limits`), and
@@ -49,7 +58,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
 
+use super::timed::{OpTimes, Outcome, RequestOp, Series, Times};
 use crate::ObjectStoreError;
 
 /// How many connections to one endpoint a store carries requests on at once, and keeps idle at
@@ -151,6 +162,8 @@ struct Shared {
     most_waiting: usize,
     queue_full: AtomicU64,
     waited_out: AtomicU64,
+    /// The times of the requests that took a place (module docs).
+    recorded: Arc<Recorded>,
     /// The manager the pools report to, once one is given ([`Connections::report_to`]).
     #[cfg(feature = "limits")]
     report: std::sync::OnceLock<tierstore_limits::Manager>,
@@ -164,12 +177,50 @@ impl fmt::Debug for Connections {
     }
 }
 
+/// The times of the requests of the pools: each one's wait for its place, the time from its
+/// signing to its answer's headers by operation and outcome, and how long it held its place by
+/// operation.
+#[derive(Debug, Default)]
+struct Recorded {
+    waits: Series,
+    answers: [Times; Outcome::ALL.len()],
+    held: Times,
+}
+
 /// A place of an endpoint's pool, held in the answer of the request that took it
 /// ([`reqwest::Response::extensions_mut`]) until the answer is dropped.
 #[derive(Clone, Debug)]
 pub(super) struct Place {
     /// Let go when the last clone of the place is dropped.
-    _permit: Arc<OwnedSemaphorePermit>,
+    taken: Arc<Taken>,
+}
+
+/// What a place holds: the permit of its pool, when it was taken, and the operation of the
+/// request that took it, once told ([`Place::serves`]).
+#[derive(Debug)]
+struct Taken {
+    _permit: OwnedSemaphorePermit,
+    since: Instant,
+    op: std::sync::OnceLock<RequestOp>,
+    recorded: Arc<Recorded>,
+}
+
+impl Drop for Taken {
+    /// The place is let go: the time it was held is counted under its operation, if it was told
+    /// one.
+    fn drop(&mut self) {
+        if let Some(op) = self.op.get() {
+            self.recorded.held.record(*op, self.since.elapsed());
+        }
+    }
+}
+
+impl Place {
+    /// The place carries a request of `op`: the time it is held is counted under `op` when it is
+    /// let go. The first operation told is kept.
+    pub(super) fn serves(&self, op: RequestOp) {
+        let _ = self.taken.op.set(op);
+    }
 }
 
 /// A request counted in the queue while it waits.
@@ -221,6 +272,7 @@ impl Connections {
                 most_waiting,
                 queue_full: AtomicU64::new(0),
                 waited_out: AtomicU64::new(0),
+                recorded: Arc::default(),
                 #[cfg(feature = "limits")]
                 report: std::sync::OnceLock::new(),
             }),
@@ -249,14 +301,11 @@ impl Connections {
         wait: Duration,
     ) -> Result<(usize, Place), ObjectStoreError> {
         let shared = &*self.shared;
+        let asked = Instant::now();
         let free = |at: usize| {
             let pool = Arc::clone(&shared.endpoints[at].1);
-            pool.try_acquire_owned().ok().map(|permit| {
-                let place = Place {
-                    _permit: Arc::new(permit),
-                };
-                (at, place)
-            })
+            let permit = pool.try_acquire_owned().ok()?;
+            Some((at, self.place(permit, asked)))
         };
         if let Some(taken) = free(index) {
             return Ok(taken);
@@ -291,10 +340,7 @@ impl Connections {
             Ok(permit) => {
                 let permit =
                     permit.map_err(|closed| ObjectStoreError::Transport(Arc::new(closed)))?;
-                let place = Place {
-                    _permit: Arc::new(permit),
-                };
-                Ok((index, place))
+                Ok((index, self.place(permit, asked)))
             }
             Err(_) => {
                 let out = NoConnection::WaitedOut {
@@ -310,6 +356,55 @@ impl Connections {
 
     /// Counts a request that got no connection in `count`, logs it if its count is 1 or a power
     /// of two, and gives its error.
+    /// The place of `permit`, taken now by a request that asked for one at `asked`: its wait is
+    /// counted.
+    fn place(&self, permit: OwnedSemaphorePermit, asked: Instant) -> Place {
+        let since = Instant::now();
+        let recorded = Arc::clone(&self.shared.recorded);
+        recorded.waits.record(since - asked);
+        let taken = Taken {
+            _permit: permit,
+            since,
+            op: std::sync::OnceLock::new(),
+            recorded,
+        };
+        Place {
+            taken: Arc::new(taken),
+        }
+    }
+
+    /// A request of `op` that took a place got its answer's headers, or failed with none
+    /// (`outcome`), `took` after it was signed.
+    pub(super) fn answered(&self, op: RequestOp, outcome: Outcome, took: Duration) {
+        self.shared.recorded.answers[outcome as usize].record(op, took);
+    }
+
+    /// The waits for a place of every request of the pools that took one, from the moment it asked
+    /// to the moment it took it: a request that took a free place at once waited (about) nothing.
+    /// A request refused, at once or after its wait, took no place and is not counted here
+    /// ([`ConnectionCounts::queue_full`], [`ConnectionCounts::waited_out`]).
+    #[must_use]
+    pub fn wait_times(&self) -> OpTimes {
+        self.shared.recorded.waits.times()
+    }
+
+    /// The times of the requests of `op` that ended with `outcome`, from just before each was
+    /// signed until its answer's headers arrived or it failed (the time of
+    /// [`S3Store::request_times`](super::S3Store::request_times), for every store of the pools, by
+    /// outcome).
+    #[must_use]
+    pub fn answer_times(&self, op: RequestOp, outcome: Outcome) -> OpTimes {
+        self.shared.recorded.answers[outcome as usize].of(op)
+    }
+
+    /// How long the requests of `op` held their place: from taking it until it was let go, when
+    /// the request failed or its answer was dropped, body and all. Counted when the place is let
+    /// go, so a place still held is not.
+    #[must_use]
+    pub fn held_times(&self, op: RequestOp) -> OpTimes {
+        self.shared.recorded.held.of(op)
+    }
+
     fn refuse(&self, count: &AtomicU64, why: NoConnection) -> ObjectStoreError {
         let shared = &*self.shared;
         let refused = count.fetch_add(1, Ordering::Relaxed) + 1;

@@ -612,7 +612,7 @@ impl PutSpace {
         let handle = match self.store.create(&dir, name) {
             Ok(handle) => handle,
             Err(error) => {
-                if matches!(error, PutError::Quota(_)) {
+                if matches!(error, PutError::Quota(_) | PutError::Budget(_)) {
                     self.report_bounds();
                 }
                 return Err(errno(&error));
