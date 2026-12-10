@@ -1,15 +1,18 @@
 //! The black-box tests of a release on the farm: the workflow [`FILE`] that runs one of them, the
 //! release's macOS build on a farm Mac (`--check mac`, which `deploy-mac` of release.yml waits
-//! for) or the examples on a clean install on Linux and on a farm Mac (`--check examples`, which
-//! `promote-check` waits for); release.yml's jobs [`CALLERS`] that call it, one for each; and the
+//! for), the examples on a clean install on Linux and on a farm Mac (`--check examples`, which
+//! `promote-check` waits for) or the black-box suite of the release's .deb on the farm's Linux
+//! workers (`--check linux`, which `deploy` waits for); release.yml's jobs [`CALLERS`] that call
+//! it, one for each; and the
 //! release file the tests need besides the `tierstore` tarball, as the workflow lint holds them.
 //!
 //! [`caller_problems`] refuses release.yml when a job of [`CALLERS`] is not exactly a call of
 //! [`CALL`] that needs `plan` and `publish`, runs under [`super::lint::RELEASE_IF`], holds
 //! `contents: read` and `id-token: write` and nothing else, hands on the plan's tag and commit and
 //! its own check and nothing else (no `secrets`), and has any key a call has not. The deploy's
-//! rules (`desired.rs`) hold what waits for [`CALLER`]: `deploy-mac` alone; the promotion's
-//! (`checks.rs`) that `promote-check` waits for [`EXAMPLES_CALLER`].
+//! rules (`desired.rs`) hold what waits for [`CALLER`] and [`LINUX_CALLER`]: `deploy-mac` alone
+//! and `deploy` alone; the promotion's (`checks.rs`) that `promote-check` waits for
+//! [`EXAMPLES_CALLER`].
 //!
 //! [`problems`] refuses [`FILE`] when:
 //! - its `on` is anything but `workflow_call` with the three required string inputs `check`,
@@ -56,8 +59,14 @@ pub const JOB: &str = "check";
 pub const CALLER: &str = "check-mac";
 /// The job of release.yml that calls it for the examples on a clean install.
 pub const EXAMPLES_CALLER: &str = "check-examples";
+/// The job of release.yml that calls it for the black-box suite of the release's .deb.
+pub const LINUX_CALLER: &str = "check-linux";
 /// Each job of release.yml that calls it, with the `check` it hands on (`--check` of the verb).
-pub const CALLERS: [(&str, &str); 2] = [(CALLER, "mac"), (EXAMPLES_CALLER, "examples")];
+pub const CALLERS: [(&str, &str); 3] = [
+    (EXAMPLES_CALLER, "examples"),
+    (LINUX_CALLER, "linux"),
+    (CALLER, "mac"),
+];
 /// Whether the job `name` of release.yml is one of [`CALLERS`].
 pub fn is_caller(name: &str) -> bool {
     CALLERS.iter().any(|(caller, _)| *caller == name)
@@ -81,6 +90,12 @@ pub const WRITE_ALLOWED: &[Allowed] = &[
     Allowed {
         file: "release.yml",
         job: EXAMPLES_CALLER,
+        scope: "id-token",
+        condition: RELEASE_IF,
+    },
+    Allowed {
+        file: "release.yml",
+        job: LINUX_CALLER,
         scope: "id-token",
         condition: RELEASE_IF,
     },

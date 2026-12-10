@@ -374,3 +374,202 @@ fn an_output_file_that_cannot_be_appended_to_is_an_error() {
     };
     assert!(matches!(mac_check_args(&a), Err(Error::Spawn { .. })));
 }
+
+#[test]
+fn the_linux_check_gives_its_targets_the_debian_package_as_tierstore_and_names_what_waits() {
+    // Asserts the exact lines of `--check linux`: the targets of the suite, the release's Debian
+    // package for x86_64 as the candidate `tierstore` (URL, digest and size) and nothing else (no
+    // macOS file, no property: empty Mac property sets are no refusal); then one line for each
+    // waiting target with its reason, which only the printed lines carry, not the output file.
+    let dir = scratch("linux");
+    dist(&dir);
+    let a = Args {
+        check: Check::Linux,
+        macos_properties: String::new(),
+        loopback_properties: String::new(),
+        mount_properties: String::new(),
+        ..args(&dir)
+    };
+    let url = format!("https://github.com/{REPO}/releases/download/v0.4.0");
+    let want = format!(
+        "args=test //crates/tierstore-blackbox:released \
+         -c blackbox.tierstore_url={url}/{DEB_NAME} \
+         -c blackbox.tierstore_sha256={} \
+         -c blackbox.tierstore_size={}",
+        Sha256::of(DEB_BYTES),
+        DEB_BYTES.len(),
+    );
+    let fuse = "is not run: the farm passes no /dev/fuse to a job yet";
+    assert_eq!(
+        mac_check_args(&a),
+        Ok(vec![
+            want.clone(),
+            format!("waiting: //crates/tierstore-blackbox:contract {fuse}"),
+            format!("waiting: //crates/tierstore-blackbox:fuse_during_update_released {fuse}"),
+            format!("waiting: //crates/tierstore-blackbox:switch {fuse}"),
+        ])
+    );
+    assert_eq!(
+        std::fs::read_to_string(&a.output).expect("output"),
+        format!("{want}\n")
+    );
+}
+
+#[test]
+fn the_linux_check_refuses_a_missing_unlisted_or_changed_debian_package_and_reads_no_mac_file() {
+    // Asserts that `--check linux` refuses its Debian package missing from `dist`, unlisted in
+    // `SHA256SUMS` and changed, each by name; and that it does not read the two macOS tarballs, so
+    // a `dist` without them is no refusal.
+    let dir = scratch("linux-refused");
+    dist(&dir);
+    let linux = || Args {
+        check: Check::Linux,
+        ..args(&dir)
+    };
+    std::fs::remove_file(dir.join(tierstore_name())).expect("rm");
+    std::fs::remove_file(dir.join(check_name())).expect("rm");
+    assert!(mac_check_args(&linux()).is_ok());
+    let deb = dir.join(DEB_NAME);
+    std::fs::write(&deb, b"other bytes").expect("write");
+    assert_eq!(
+        failed(&linux()),
+        format!(
+            "{DEB_NAME}: its SHA-256 is {}, not the {} that SHA256SUMS lists",
+            Sha256::of(b"other bytes"),
+            Sha256::of(DEB_BYTES)
+        )
+    );
+    std::fs::remove_file(&deb).expect("rm");
+    assert!(failed(&linux()).starts_with(&format!("read {}: ", deb.display())));
+    std::fs::write(&deb, DEB_BYTES).expect("restore");
+    let sums = dir.join(SUMS);
+    let whole = std::fs::read_to_string(&sums).expect("sums");
+    let without: String = whole
+        .lines()
+        .filter(|l| !l.ends_with(DEB_NAME))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(&sums, without).expect("sums");
+    assert_eq!(
+        failed(&linux()),
+        format!("SHA256SUMS does not list {DEB_NAME}")
+    );
+}
+
+/// The package of the black-box tests, whose BUCK file the suite is held to.
+const PACKAGE: &str = "//crates/tierstore-blackbox:";
+
+/// One line per way the Linux suite, the targets `run` and `waiting` ([`LINUX_TARGETS`] and
+/// those of [`LINUX_WAITING`]), is not the `blackbox_test`s of the BUCK file `buck` that take the
+/// release's package as their candidate `tierstore`: such a test in neither list, a listed target
+/// that is no such test, a target in both, and a waiting target (each waits for `/dev/fuse`) that
+/// does not ask for the device.
+fn suite_problems(buck: &str, run: &[&str], waiting: &[&str]) -> Vec<String> {
+    let mut takes = Vec::new();
+    let mut fuse = Vec::new();
+    for block in buck.split("\nblackbox_test(\n").skip(1) {
+        let block = block.split("\n)\n").next().unwrap_or_default();
+        let name = block
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("name = \""))
+            .and_then(|l| l.strip_suffix("\","))
+            .unwrap_or_default();
+        let target = format!("{PACKAGE}{name}");
+        if block.contains("devices = [\"fuse\"],") {
+            fuse.push(target.clone());
+        }
+        if block.contains("\"candidate\": \"tierstore\",") {
+            takes.push(target);
+        }
+    }
+    let mut problems = Vec::new();
+    for target in &takes {
+        if !run.contains(&target.as_str()) && !waiting.contains(&target.as_str()) {
+            problems.push(format!(
+                "{target} takes the release's package and is neither run nor waiting"
+            ));
+        }
+    }
+    for target in run.iter().chain(waiting) {
+        if !takes.iter().any(|t| t == target) {
+            problems.push(format!(
+                "{target} is in the suite and is no test that takes the release's package"
+            ));
+        }
+    }
+    for target in waiting {
+        if run.contains(target) {
+            problems.push(format!("{target} is both run and waiting"));
+        }
+        if !fuse.iter().any(|t| t == target) {
+            problems.push(format!(
+                "{target} waits for /dev/fuse and does not ask for it"
+            ));
+        }
+    }
+    problems
+}
+
+#[test]
+fn the_linux_suite_is_every_test_of_the_package_that_takes_the_release_package() {
+    // Asserts that the suite `deploy` waits for is exactly the black-box tests of
+    // crates/tierstore-blackbox/BUCK that take the release's .deb as their candidate `tierstore`
+    // (so a case added to such a test, or a new such test, is in the gate), and that each waiting
+    // target asks for /dev/fuse; and that a new such test left out of both lists, a renamed test,
+    // a waiting test that no longer asks for /dev/fuse, a target in both lists and a BUCK file
+    // with none of the tests are each named.
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tierstore-blackbox/BUCK");
+    let buck = std::fs::read_to_string(&path).expect("the BUCK file of tierstore-blackbox");
+    let waiting: Vec<&str> = LINUX_WAITING.iter().map(|(t, _)| *t).collect();
+    let problems = |buck: &str| suite_problems(buck, &LINUX_TARGETS, &waiting);
+    assert_eq!(problems(&buck), Vec::<String>::new());
+    let added = format!(
+        "{buck}\nblackbox_test(\n    name = \"another\",\n    packages = [\n        {{\n            \"candidate\": \"tierstore\",\n        }},\n    ],\n)\n"
+    );
+    assert_eq!(
+        problems(&added),
+        [format!(
+            "{PACKAGE}another takes the release's package and is neither run nor waiting"
+        )]
+    );
+    let renamed = buck.replacen("    name = \"switch\",\n", "    name = \"switched\",\n", 1);
+    assert_eq!(
+        problems(&renamed),
+        [
+            format!("{PACKAGE}switched takes the release's package and is neither run nor waiting"),
+            format!(
+                "{PACKAGE}switch is in the suite and is no test that takes the release's package"
+            ),
+            format!("{PACKAGE}switch waits for /dev/fuse and does not ask for it"),
+        ]
+    );
+    let (before, after) = buck
+        .split_once("    name = \"contract\",\n")
+        .expect("the contract test");
+    let without = format!(
+        "{before}    name = \"contract\",\n{}",
+        after.replacen("    devices = [\"fuse\"],\n", "", 1)
+    );
+    assert_eq!(
+        problems(&without),
+        [format!(
+            "{PACKAGE}contract waits for /dev/fuse and does not ask for it"
+        )]
+    );
+    let switch = "//crates/tierstore-blackbox:switch";
+    assert_eq!(
+        suite_problems(&buck, &[LINUX_TARGETS[0], switch], &waiting),
+        [format!("{switch} is both run and waiting")]
+    );
+    let none: Vec<String> = LINUX_TARGETS
+        .iter()
+        .chain(&waiting)
+        .map(|t| format!("{t} is in the suite and is no test that takes the release's package"))
+        .chain(
+            waiting
+                .iter()
+                .map(|t| format!("{t} waits for /dev/fuse and does not ask for it")),
+        )
+        .collect();
+    assert_eq!(problems("blackbox_test(\n"), none);
+}

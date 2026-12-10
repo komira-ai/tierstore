@@ -28,6 +28,7 @@ mod cases;
 mod clock;
 #[cfg(target_os = "linux")]
 mod config;
+mod deb;
 #[cfg(target_os = "linux")]
 mod driver;
 #[cfg(target_os = "linux")]
@@ -58,6 +59,7 @@ pub mod tree;
 
 #[cfg(target_os = "linux")]
 pub use bench::main as bench_main;
+pub use deb::main as deb_unzstd_main;
 #[cfg(target_os = "linux")]
 pub use driver::main as driver_main;
 #[cfg(target_os = "linux")]
