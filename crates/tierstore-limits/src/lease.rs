@@ -17,7 +17,8 @@ use crate::resource::Resource;
 /// go: all of it is in use. A listed lease (made by [`Manager::register`](crate::Manager::register))
 /// is of an item on the manager's list, which the sweep may let go while it is not in use: what it
 /// holds is in use only as far as its kind's census says. Every change of either and its drop are
-/// atomic operations on the accounts and on the item's cell; none takes the manager's lock, so an
+/// atomic operations on the accounts and on the item's cell; none takes the manager's lock unless
+/// what it releases lets a waiting request fit (the manager's lock is the last one taken), so an
 /// item may be dropped under its owner's lock. A dropped listed lease leaves its place on the list
 /// marked dead; the sweep takes it out.
 pub struct Lease {

@@ -375,10 +375,12 @@ impl ObjectSession {
             key: key.to_owned(),
             why,
         };
-        let reserved = self
-            .parts
-            .admission
-            .reserve(size)
+        // On a thread of the wait lane: a reservation the device is short of asks the room beside
+        // it, a pass of the local cache's eviction (`ServedTrees::reserve`).
+        let admission = self.parts.admission.clone();
+        let reserved = crate::blocking::wait(move || admission.reserve(size))
+            .await
+            .map_err(|error| failed(error.to_string()))?
             .map_err(|why| ObjectError::Refused {
                 key: key.to_owned(),
                 why,

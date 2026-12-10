@@ -3572,6 +3572,7 @@ dependencies = [
  "objstore-s3 0.1.0",
  "prost",
  "rustix",
+ "ruzstd",
  "thiserror",
  "tierstore 0.3.0",
  "tierstore-examples",

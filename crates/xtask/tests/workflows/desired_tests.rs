@@ -714,9 +714,9 @@ const DEPLOY_DEFECTS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "deploy",
-        "    needs: [deploy-check]\n",
-        "    needs: [deploy-check, promote-check]\n",
-        "deploy: needs are [\"deploy-check\", \"promote-check\"], not [\"deploy-check\"]",
+        "    needs: [check-linux, deploy-check]\n",
+        "    needs: [check-linux, deploy-check, promote-check]\n",
+        "deploy: needs are [\"check-linux\", \"deploy-check\", \"promote-check\"], not [\"check-linux\", \"deploy-check\"]",
     ),
     (
         "deploy-mac",
@@ -783,8 +783,8 @@ const DEPLOY_DEFECTS: &[(&str, &str, &str, &str)] = &[
     // The call: whatever deploy-check said, to another group, with other targets or another pin.
     (
         "deploy",
-        " && needs.deploy-check.outputs.set == 'true' }}",
-        " }}",
+        " && needs.deploy-check.outputs.set == 'true'",
+        "",
         "deploy: `if` is Some(",
     ),
     (

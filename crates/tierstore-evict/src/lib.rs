@@ -20,8 +20,9 @@
 //!   estimate is the cells the work needs minus those already `present`, in bytes. It is refused
 //!   (`oversize`) when it exceeds the budget, (`budget`) when the bytes already reserved plus it
 //!   exceed 0.9 x the budget, and (`enospc`) when the cache device could not hold them even with
-//!   every unreserved cached byte evicted. An admitted estimate is a [`Reservation`], charged
-//!   until it is dropped.
+//!   every unreserved cached byte evicted, once the room attached with [`Admission::share_room`]
+//!   (the object cache beside it on the same device) was asked for what the device lacked. An
+//!   admitted estimate is a [`Reservation`], charged until it is dropped.
 //! - The **grace window**: [`Evictor::evict`] does nothing for 60 s after the evictor was made at
 //!   process start, so the mounts rebind their holds first ([`EvictError::Grace`]).
 //! - The **evictor lock** [`EvictorLock`]: `flock` on `packs-v2/.lock`, so exactly one process of
@@ -47,7 +48,7 @@ mod pause;
 mod protocol;
 mod space;
 
-pub use admission::{Admission, Reservation, ReserveError};
+pub use admission::{Admission, Reservation, ReserveError, Room};
 pub use config::{CELL_BYTES, EvictConfig};
 pub use evictor::{EvictError, EvictFailure, EvictReport, Evictor};
 pub use lock::{EVICTOR_LOCK, EvictorLock, LockError};

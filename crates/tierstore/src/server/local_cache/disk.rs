@@ -6,7 +6,8 @@
 
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -144,5 +145,31 @@ impl Disk for SystemDisk {
         };
         utimensat(CWD, path, &both, AtFlags::empty())?;
         Ok(())
+    }
+}
+
+/// The free space of the file system that holds `path` as `disk` says it, for the admission of the
+/// read path ([`tierstore_evict::CacheDevice`]): the admission and the passes for room of the local
+/// cache on the same file system read one answer, and a test sets it.
+pub(in crate::server) struct SpaceOf {
+    /// The file system.
+    disk: Arc<dyn Disk>,
+    /// A path on it.
+    path: PathBuf,
+}
+
+impl SpaceOf {
+    /// The free space of the file system of `disk` that holds `path`.
+    pub(in crate::server) fn new(disk: Arc<dyn Disk>, path: &Path) -> Self {
+        Self {
+            disk,
+            path: path.to_owned(),
+        }
+    }
+}
+
+impl tierstore_evict::CacheDevice for SpaceOf {
+    fn free_bytes(&self) -> io::Result<u64> {
+        self.disk.space(&self.path).map(|space| space.free)
     }
 }
