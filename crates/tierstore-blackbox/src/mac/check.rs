@@ -143,10 +143,13 @@ impl<M: Mac, W: Write> Run<'_, M, W> {
         self.step("serves after the mount came back", Self::serves)?;
         self.step("another file system at the mount point", Self::covered)?;
         self.step("serves after the other file system left", Self::serves)?;
-        self.step(
-            "mount taken away while the node holds more than 10240 descriptors",
-            Self::many_descriptors,
-        )?;
+        let many = "mount taken away while the node holds more than 10240 descriptors";
+        match self.room_for_held() {
+            Ok(()) => self.step(many, Self::many_descriptors)?,
+            Err(why) => {
+                let _ = writeln!(self.out, "SKIP {many}: {why}");
+            }
+        }
         self.step("stop", Self::stop)?;
         self.step("a start whose mount cannot be made", Self::unmountable)
     }

@@ -13,6 +13,15 @@
 //! then the node must mount again with `/readyz` 200 within
 //! [`BACK_WITHIN`](super::BACK_WITHIN), and a tree be read through the mount, all while the
 //! connections are held. The connections are let go however the step ends.
+//!
+//! The check holds the connections at descriptors numbered [`OPEN_MAX`] and above, so the step
+//! needs the check's limit to reach [`HELD_NEEDS`] ([`Run::room_for_held`]). Where it does not, the
+//! step is skipped with a line that says so, and the check goes on: a job of the farm's Macs is
+//! held to its share of the host's open-file table (2457 descriptors, soft and hard, to each
+//! process of a job, and to all of them together; komira-ai/jobscheduler#1439 and #1440), which no
+//! job raises. What the step guards, that the node's commands start while no descriptor below
+//! 10240 is free, is tested on macOS by the node's own test
+//! `a_command_runs_while_no_descriptor_below_10240_is_free` (`treefs/nfs/spawn_fds_tests.rs`).
 
 use std::io::Write;
 use std::time::Duration;
@@ -29,6 +38,10 @@ pub(crate) const OPEN_MAX: u64 = 10240;
 /// 11,833.
 pub(crate) const HELD_CONNECTIONS: usize = 10_400;
 
+/// The descriptors the check's limit must reach for the step: one for each of the
+/// [`HELD_CONNECTIONS`], at the numbers from [`OPEN_MAX`] up.
+pub(crate) const HELD_NEEDS: u64 = OPEN_MAX + HELD_CONNECTIONS as u64;
+
 /// The bound on the node's showing more than [`OPEN_MAX`] descriptors once the connections are
 /// made: it accepts each as it comes.
 pub(crate) const HELD_WITHIN: Duration = Duration::from_secs(60);
@@ -37,6 +50,17 @@ pub(crate) const HELD_WITHIN: Duration = Duration::from_secs(60);
 pub(crate) const OPEN_FDS: &str = "process_open_fds";
 
 impl<M: Mac, W: Write> Run<'_, M, W> {
+    /// Whether the check's limit of descriptors leaves room for the connections the step holds:
+    /// `Err` says why not, as the line of the skipped step.
+    pub(super) fn room_for_held(&self) -> Result<(), String> {
+        match self.mac.descriptors() {
+            Some(most) if most < HELD_NEEDS => Err(format!(
+                "the check may hold {most} descriptors (its soft limit, raised as far as its hard limit lets it), fewer than the {HELD_NEEDS} it needs to hold {HELD_CONNECTIONS} connections at numbers from {OPEN_MAX}: a job of the farm's Macs is held to its share of the host's open-file table; the node's commands with no descriptor below {OPEN_MAX} free are tested on macOS by its test a_command_runs_while_no_descriptor_below_10240_is_free"
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// The mount taken away while the node holds more than [`OPEN_MAX`] descriptors: it must come
     /// back, and a tree be read through it (module docs).
     pub(super) fn many_descriptors(&mut self) -> Result<String, String> {

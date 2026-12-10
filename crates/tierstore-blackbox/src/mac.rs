@@ -54,13 +54,17 @@
 //!     root's; it must print its start line, answer `/readyz` 503 `not mounted: <point> (<why>)`
 //!     at each of three minutes of looks with the process still running, and stop with status 0.
 //!
-//! Steps 5, 6 and 10 are in `mac/lifecycle.rs`, step 8 in `mac/descriptors.rs`.
+//! Steps 5, 6 and 10 are in `mac/lifecycle.rs`, step 8 in `mac/descriptors.rs`. Step 8 is
+//! skipped, with a line that says why, where the check's limit of descriptors leaves no room for
+//! the connections it holds, as on a farm Mac, which holds each job to its share of the host's
+//! open-file table.
 //!
-//! Each line it prints is `PASS <step>: ...` or `FAIL <step>: ...`; the first failure ends the run
-//! (the steps build on each other), followed by the last lines of the node's standard error
-//! (`LOG ...`: a farm job leaves no file to read), and the node is stopped. It exits 0 when every
-//! step passed, 1 when one failed, 2 when its argument is refused or it runs as root (the farm's
-//! account is not, and a root run would check another thing).
+//! Each line it prints is `PASS <step>: ...` or `FAIL <step>: ...`, or `SKIP <step>: <why>` for
+//! step 8 skipped; the first failure ends the run (the steps build on each other), followed by the
+//! last lines of the node's standard error (`LOG ...`: a farm job leaves no file to read), and the
+//! node is stopped. It exits 0 when every step passed or was skipped, 1 when one failed, 2 when
+//! its argument is refused or it runs as root (the farm's account is not, and a root run would
+//! check another thing).
 //!
 //! The machine's programs, the node's process and sockets, and the clock are behind [`Mac`], so the
 //! tests run the steps against a model of a Mac and a node (`check_tests.rs`); [`real`] is the Mac.
@@ -259,6 +263,9 @@ pub(crate) trait Mac {
     fn hold_connections(&mut self, address: &str, count: usize) -> Result<(), String>;
     /// Closes the connections [`Mac::hold_connections`] holds.
     fn let_go_connections(&mut self);
+    /// The most descriptors the check may hold: its soft limit, which it raised as far as its
+    /// hard limit lets it when it began; `None` when there is no limit.
+    fn descriptors(&self) -> Option<u64>;
     /// The time since the check began.
     fn now(&self) -> Duration;
     /// Waits `span`.
