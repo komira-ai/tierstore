@@ -49,7 +49,10 @@
 //! renews each before it ends, never on a request's path, and every request is signed for the
 //! service `s3express` with the session's keys, its token as `x-amz-s3session-token`. The time
 //! of each request the store sends is counted by its operation (`timed.rs`,
-//! [`S3Store::request_times`]).
+//! [`S3Store::request_times`]), and, in the pools of its connections, which stores that share
+//! them share too (`slots.rs`), by its operation and outcome, with each request's wait for a place
+//! and how long it held it ([`Connections::wait_times`], [`Connections::answer_times`],
+//! [`Connections::held_times`]).
 
 mod answer;
 #[cfg(test)]
@@ -100,7 +103,7 @@ pub use slots::{
 };
 pub use streamed::{ObjectBody, ObjectRead, PutChecksums};
 pub use tagged::{ObjectHead, PutAnswer, StampedObject, StampedPage};
-pub use timed::{OpTimes, REQUEST_BOUNDS, RequestOp};
+pub use timed::{OpTimes, Outcome, REQUEST_BOUNDS, RequestOp};
 pub use tuning::{READ_RETRIES, S3Tuning};
 
 use std::fmt;

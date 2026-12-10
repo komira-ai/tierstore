@@ -60,14 +60,17 @@ use tokio::sync::Notify;
 use crate::server::handoff::{self, Claim, MountWant, Predecessor, TakenMount};
 use crate::server::local_cache::LocalCache;
 use crate::server::local_cache::trees::TreeStore;
+use crate::server::metricz::Gauges;
 use crate::server::ready::ReadyCheck;
 
 use super::config::FsSettings;
 use super::fills::Calls;
 use super::handover::{self, HandoverError};
 use super::health::{self, Health, Look, WATCH_EVERY};
+use super::kernel_queue;
 use super::launch::{self, End, Platform, Started, ended, hang, leave_to_kernel};
 use super::mount_lock::{self, Held, MountLock};
+use super::recover::Connection;
 use super::run::{Kernel, Prepared, Running};
 use super::sd::Manager;
 use super::start::StartError;
@@ -379,6 +382,8 @@ impl Taking {
             hung
         };
         let health = Arc::new(Health::default());
+        let queue = connection
+            .map(|number| kernel_queue::gauges(Connection::new(&kernel.connections, number)));
         let look = match running.device() {
             Ok(device) => {
                 let look = Look {
@@ -406,6 +411,7 @@ impl Taking {
                 hung,
                 look,
                 health,
+                queue,
             }),
             claim,
             stuck,
@@ -472,6 +478,9 @@ struct Mount {
     look: Option<Look>,
     /// What the last look found, which `/readyz` says.
     health: Arc<Health>,
+    /// The gauges of the kernel's queue of its connection (`kernel_queue.rs`); none where the
+    /// kernel's table showed no mount of this file system at the mount point.
+    queue: Option<Gauges>,
 }
 
 /// What a start of a cache node got from the platform: the service manager, and the mount of the
@@ -544,6 +553,13 @@ impl Served {
         Some(Arc::new(move || health.problem()))
     }
 
+    /// The gauges `/metricz` shows of the kernel's queue of the mount's connection
+    /// (`kernel_queue.rs`); none without a mount, or where the kernel's table showed no mount of
+    /// this file system at the mount point.
+    pub(in crate::server) fn fuse_queue(&self) -> Option<Gauges> {
+        self.mount.as_ref()?.queue.clone()
+    }
+
     /// The mount as the one hand-over offers it on `server.handoff_socket` (`Offer::with_mount`),
     /// sharing the claim [`Served::serve`] waits on; none without a mount.
     pub(in crate::server) fn offered(&self) -> Option<handoff::Mount> {
@@ -601,6 +617,7 @@ impl Served {
             hung,
             look,
             health,
+            queue: _,
         }) = mount
         else {
             return Ok(());

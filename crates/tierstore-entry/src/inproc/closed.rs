@@ -9,6 +9,10 @@
 //! (`packs-v2/aa/bb/<hash>`), in the order the evictor removes them: the entries an earlier process
 //! left first, least recently written first, then those this store closed, in the order it closed
 //! them (a let-go past the bound of open entries closes the least recently used first).
+//!
+//! Each is charged on the store's resource manager the bytes it is counted with, the cache's bytes
+//! of a fixed lease the record owns (`tierstore-limits`): from when it is counted until it is
+//! forgotten (its pack opened again, which charges the open entry instead, or the entry removed).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -18,7 +22,9 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use tierstore_journal::FileKind;
+use tierstore_limits::{Charge, Lease, Manager, Resource};
 
+use super::charge::On;
 use super::holes::REMOVAL_ORDER;
 use crate::layout::unlink;
 
@@ -36,8 +42,8 @@ const CLOSED: u8 = 1;
 /// A closed entry's place in the order: its rank and its stem.
 pub(super) type Place = (Rank, PathBuf);
 
-/// The closed entries of a store, with the bytes of their files.
-#[derive(Debug, Default)]
+/// The closed entries of a store, with the bytes of their files and the charge of each.
+#[derive(Debug)]
 pub(super) struct Closed {
     /// Each entry's rank, by its stem.
     stems: BTreeMap<PathBuf, Rank>,
@@ -47,9 +53,31 @@ pub(super) struct Closed {
     next: u64,
     /// The bytes of every entry counted.
     bytes: u64,
+    /// The charge of each entry's bytes, by its stem.
+    leases: BTreeMap<PathBuf, Lease>,
+    /// What the charges are made on.
+    manager: On,
 }
 
 impl Closed {
+    /// No closed entry, each one counted from now on charged on `manager`.
+    pub(super) fn new(manager: Manager) -> Self {
+        Self {
+            stems: BTreeMap::new(),
+            order: BTreeMap::new(),
+            next: 0,
+            bytes: 0,
+            leases: BTreeMap::new(),
+            manager: On(manager),
+        }
+    }
+
+    /// Charges the entries counted from now on on `manager` (those counted before stay charged on
+    /// the manager they were).
+    pub(super) fn charge_on(&mut self, manager: Manager) {
+        self.manager = On(manager);
+    }
+
     /// The bytes of every entry counted.
     pub(super) fn bytes(&self) -> u64 {
         self.bytes
@@ -85,18 +113,23 @@ impl Closed {
         self.insert(stem, (LEFT, written), bytes);
     }
 
-    /// Counts the entry of `stem` at `rank`, once: a count of it before is forgotten first.
+    /// Counts the entry of `stem` at `rank`, once, and charges its bytes: a count of it before
+    /// is forgotten first, its charge released.
     fn insert(&mut self, stem: PathBuf, rank: Rank, bytes: u64) {
         self.forget(&stem);
         self.order.insert((rank, stem.clone()), bytes);
+        let lease = self.manager.0.fixed(Charge::of(Resource::CacheDisk, bytes));
+        self.leases.insert(stem.clone(), lease);
         self.stems.insert(stem, rank);
         self.bytes = self.bytes.saturating_add(bytes);
     }
 
-    /// Stops counting the entry of `stem`, if it is counted: it was opened again or removed.
+    /// Stops counting the entry of `stem`, and releases its charge, if it is counted: it was
+    /// opened again or removed.
     pub(super) fn forget(&mut self, stem: &Path) {
         if let Some(rank) = self.stems.remove(stem) {
             let bytes = self.order.remove(&(rank, stem.to_owned())).unwrap_or(0);
+            self.leases.remove(stem);
             self.bytes = self.bytes.saturating_sub(bytes);
         }
     }

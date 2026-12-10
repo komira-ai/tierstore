@@ -7,7 +7,8 @@
 //! lock of the directory. The front's headers are made from the answer's meta. With the read path's
 //! large objects attached (module `large`), the GET is sent without asking the upstream first too:
 //! only an answer over `whole_fill_limit`, of an object the cache keeps, is dropped for the
-//! engine's read (after a `LOCATE`), and gives its place and permit back unused.
+//! engine's read (after a `LOCATE`), and gives its connection, its place and its permit back
+//! unused, before the engine's first cell is waited for.
 //!
 //! - **A hit** is read as before: the index's meta, then the file (`open_kept`). An old hit is
 //!   checked once, by the cache's HEAD that gives the meta (module `revalidate`), and the read of
@@ -593,11 +594,10 @@ impl Inner {
         let Some(end) = claimed else {
             let opened = self.upstream_open(key, span).await;
             let opened = opened.inspect_err(|error| denied(key, error))?;
-            if let Some(routed) = self
-                .open_large_answered(key, span, opened.meta.size)
-                .await?
-            {
-                return Ok(routed);
+            // The answer says the object is large: it is let go before the engine's read.
+            if let Some(routed) = self.locate_answered(key, opened.meta.size).await {
+                drop(opened);
+                return routed.read(key, span).await;
             }
             // A range from the start that could not take the place (no permit, a fill running)
             // keeps nothing.
@@ -613,13 +613,10 @@ impl Inner {
                 return Err(error);
             }
         };
-        if let Some(routed) = self
-            .open_large_answered(key, span, opened.meta.size)
-            .await
-            .transpose()
-        {
+        if let Some(routed) = self.locate_answered(key, opened.meta.size).await {
+            drop(opened);
             end.send(Outcome::Released);
-            return routed;
+            return routed.read(key, span).await;
         }
         let Opened { meta, window, .. } = &opened;
         let all = matches!(window, Window::Part(range) if range.size() == meta.size);
@@ -669,18 +666,17 @@ impl Inner {
         // stage file off the reader's way (see the module).
         let generation = self.generation();
         match self.upstream_open(key, None).await {
-            Ok(opened) => {
-                let large = self.open_large_answered(key, None, opened.meta.size).await;
-                match large.transpose() {
-                    None => self.copied(key, opened, (end, generation)).await,
-                    // The answer says the object is large: the engine's read (or its error), and
-                    // no copy here.
-                    Some(routed) => {
-                        end.send(Outcome::Released);
-                        routed
-                    }
+            Ok(opened) => match self.locate_answered(key, opened.meta.size).await {
+                None => self.copied(key, opened, (end, generation)).await,
+                // The answer says the object is large: the engine's read (or its error), and no
+                // copy here. The answer, its connection and the place are let go first: the
+                // engine's first cell may be long in coming.
+                Some(routed) => {
+                    drop(opened);
+                    end.send(Outcome::Released);
+                    routed.read(key, None).await
                 }
-            }
+            },
             Err(error) => {
                 denied(key, &error);
                 end.send(Outcome::Stopped(Stop::Upstream(error.clone())));

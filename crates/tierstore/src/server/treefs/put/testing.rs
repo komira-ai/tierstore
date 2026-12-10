@@ -14,12 +14,14 @@ use tokio::sync::Semaphore;
 use tracing::Level;
 use tracing::subscriber::{DefaultGuard, set_default};
 
+use super::bounds::{MOST_COMMITTED, MOST_STAGED};
 use super::commit::PutOutcome;
 use super::error::PutError;
 use super::names::{PutDir, Sha256Digest};
 use super::replay::Replayed;
 use super::space::PutSpace;
 use super::store::{Handle, PutSettings, Rename, StagedStore};
+use super::store_limits;
 use super::upload::Uploader;
 use crate::server::build_info::stderr_log::LineLog;
 use crate::server::local_cache::testing::{FakeDisk, Rig as NodeRig};
@@ -73,6 +75,9 @@ pub(in crate::server::treefs) struct Rig {
     pub room: Room,
     /// The settings of the next store the rig opens.
     pub settings: PutSettings,
+    /// The budgets of staged files and of committed names of the manager of the next store the rig
+    /// opens ([`MOST_STAGED`] and [`MOST_COMMITTED`] unless a test lowers them).
+    pub budgets: (u64, u64),
 }
 
 impl Rig {
@@ -88,6 +93,7 @@ impl Rig {
             disk: Arc::new(FakeDisk::new()),
             room: Arc::new(|_| {}),
             settings: settings(),
+            budgets: (MOST_STAGED as u64, MOST_COMMITTED as u64),
         }
     }
 
@@ -109,8 +115,14 @@ impl Rig {
             &self.cache(),
             self.clock.clone(),
             (self.disk.clone(), self.room.clone()),
+            self.manager(),
         )
         .unwrap()
+    }
+
+    /// A manager of a store with the rig's budgets.
+    pub(super) fn manager(&self) -> tierstore_limits::Manager {
+        store_limits::manager((self.budgets.0, "test"), (self.budgets.1, "test"))
     }
 
     /// Opens a store over the stage.
