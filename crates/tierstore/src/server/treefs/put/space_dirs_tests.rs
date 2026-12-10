@@ -151,9 +151,10 @@ fn a_new_job_directory_is_found_after_the_bound_of_finished_ones_the_kernel_neve
 }
 
 /// Asserts that a running job's directory, held by the kernel (the root of its bind mount) with no
-/// name in it, let go of at the bound as the least recently named and still let go of after a
-/// sweep past the stage TTL, is answered by its number as if it had never gone: its attributes, a
-/// create in it and the commit of the file. And that the record of the directories let go of
+/// name in it, let go of at the bound as the least recently named (with `n1`, of the room-making's
+/// batch) and still let go of after a sweep past the stage TTL (which lets go of `n2`), is
+/// answered by its number as if it had never gone: its attributes, a create in it and the commit
+/// of the file. And that the record of the directories let go of
 /// forgets one 48 hours after it was let go of, after which a request by its number alone is
 /// `ESTALE` and a lookup of its path tells of it again under the number it had.
 #[test]
@@ -191,17 +192,18 @@ fn a_running_jobs_directory_let_go_of_is_still_served_by_its_number() {
     assert_eq!(
         said(&lines),
         [
-            line((2, 0, 1, 0), 0, (4, 2, 3), None),
+            line((1, 0, 2, 0), 0, (4, 2, 3), None),
             line((1, 0, 0, 1), 2, (4, 2, 1), None)
         ]
     );
 }
 
 /// Asserts that a directory let go of at the bound is told of again as it was by a request by its
-/// number (a create in it works), letting go of another; that the lookups the kernel holds are
-/// kept, so the kernel's FORGET of them lets it go (and only then is it `ESTALE`); that a lookup of
-/// a path let go of tells of it again under the number it had and counts one more lookup; and that a
-/// FORGET of a directory while it is let go of is counted in the record, which then forgets it.
+/// number (a create in it works); that the lookups the kernel holds are kept, so the kernel's
+/// FORGET of them lets it go (and only then is it `ESTALE`); that a lookup of a path let go of
+/// tells of it again under the number it had and counts one more lookup; and that a FORGET of a
+/// directory while it is let go of is counted in the record, which then forgets it and keeps the
+/// others.
 #[test]
 fn a_directory_let_go_of_is_told_of_again_as_it_was_by_number_or_by_path() {
     let rig = SpaceRig::new("put-dirs-found-again");
@@ -211,10 +213,10 @@ fn a_directory_let_go_of_is_told_of_again_as_it_was_by_number_or_by_path() {
     let b = walk(space, "cas/b");
     let one = walk(space, "cas/b/one");
     let two = walk(space, "cas/b/two");
-    assert_eq!(held(space), 4);
-    assert!(!told(space, old));
+    // `two` at the bound lets go of `old` and, of the room-making's batch, `one`.
+    assert_eq!(held(space), 3);
+    assert!(!told(space, old) && !told(space, one));
     assert!(space.getattr(old).unwrap().dir);
-    assert!(!told(space, one));
     let (_, fh) = space.create(old, "x.part").unwrap();
     space.release(fh);
     assert_eq!(held(space), 4);
@@ -228,12 +230,13 @@ fn a_directory_let_go_of_is_told_of_again_as_it_was_by_number_or_by_path() {
     assert!(space.getattr(one).is_ok());
     space.forget(one, 1);
     assert_eq!(space.getattr(one), Err(Errno::STALE));
-    let _ = walk(space, "cas/b/three");
+    let three = walk(space, "cas/b/three");
     let _ = walk(space, "cas/b/four");
-    assert!(!told(space, two));
+    assert!(!told(space, two) && !told(space, three));
+    assert_eq!(locked(&space.state).let_go.gauge().held, 2);
     space.forget(two, 1);
     assert_eq!(space.getattr(two), Err(Errno::STALE));
-    assert_eq!(locked(&space.state).let_go.gauge().held, 0);
+    assert_eq!(locked(&space.state).let_go.gauge().held, 1);
 }
 
 /// Asserts that a directory taken back from the record when none of the table's may go is told of
@@ -278,20 +281,24 @@ fn the_bound_keeps_the_prefix_and_what_holds_a_name_and_refuses_when_nothing_can
     assert!(space.getattr(deep).is_ok());
     assert!(space.getattr(dir_ino("cas/b/deep")).is_ok());
     assert_eq!(shown(&rig), (5, 5, 2));
-    // The name below `cas/b/deep` goes: `deep` and `er` may go now, the least recently used
-    // first.
+    // The name below `cas/b/deep` goes: `deep` and `er` may go now, and `new` lets go of the
+    // first and, of the room-making's batch, the other.
     space.unlink(deep, "d.part").unwrap();
     let new = walk(space, "cas/b/new");
-    assert_eq!(held(space), 5);
+    assert_eq!(held(space), 4);
+    assert!(!told(space, dir_ino("cas/b/deep")) && !told(space, deep));
+    // The node is told at that room-making: four held, the two refusals, and the two let go of in
+    // the record. A directory taken back below the bound tells it nothing until its next report.
+    assert_eq!(shown(&rig), (4, 5, 2));
+    assert_eq!(shown_let_go(&rig), (2, MOST_LET_GO as u64, 2));
     assert!(space.getattr(new).unwrap().dir);
-    assert!(!told(space, dir_ino("cas/b/deep")));
     assert!(space.getattr(deep).is_ok());
     assert!(space.getattr(job).is_ok());
     assert!(space.getattr(ino::PUT).is_ok());
     assert!(space.getattr(dir_ino("cas")).is_ok());
     space.release(open);
-    assert_eq!(shown(&rig), (5, 5, 2));
-    assert_eq!(shown_let_go(&rig), (1, MOST_LET_GO as u64, 1));
+    assert_eq!(held(space), 5);
+    assert_eq!(locked(&space.state).let_go.gauge().held, 1);
 }
 
 /// Asserts that a directory `mkdir` made is let go of at the bound only when its answer stays the

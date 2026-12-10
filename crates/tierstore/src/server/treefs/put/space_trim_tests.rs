@@ -11,11 +11,15 @@ use super::super::bounds::MOST_PUT_DIRS;
 use super::super::let_go::MOST_LET_GO;
 use super::super::testing::{SpaceRig, logs};
 use super::dir_ino;
-use super::dirs::{MOST_LOOKED_AT, marks};
+use super::dirs::marks;
 use super::dirs_tests::{STAGE_TTL_MS, held, line, said, shown, shown_let_go, told, walk, walked};
 
 /// The bound the tests give the table.
 const MOST: usize = 100;
+
+/// The directories that may not go, least recently named, of the table that a sweep walks past:
+/// one batch of the manager's asks about the directories.
+const KEPT: usize = 64;
 
 /// A rig named `name` whose table of directories is bounded at [`MOST`].
 fn rig(name: &str) -> SpaceRig {
@@ -50,19 +54,18 @@ fn the_marks_are_ninety_and_eighty_percent_of_the_bound() {
     assert_eq!(marks(8), (7, 6));
 }
 
-/// Asserts that a sweep of a table at its bound whose [`MOST_LOOKED_AT`] least recently named
+/// Asserts that a sweep of a table at its bound whose [`KEPT`] least recently named
 /// directories may not go (each holds a staged file) and whose next one may walks past them: it
 /// lets go of the least recently named that may go down to the low mark, so a new job's directory
-/// is told of after it, and nothing is refused. Without the trim, the new directory looks at those
-/// that may not go alone and is refused (`ENOENT`).
+/// is told of after it, and nothing is refused.
 #[test]
 fn a_sweep_walks_past_the_directories_that_may_not_go_so_a_new_one_is_told_of() {
     let (_guard, lines) = logs(Level::INFO);
     let rig = rig("put-trim-past-kept");
     let space = &rig.space;
-    let kept = walk_kept(&rig, "k", 0..MOST_LOOKED_AT);
+    let kept = walk_kept(&rig, "k", 0..KEPT);
     // `cas`, `cas/b`, the kept ones and 34 that may go: the bound.
-    let free = walk_all(&rig, "g", 0..MOST - 2 - MOST_LOOKED_AT);
+    let free = walk_all(&rig, "g", 0..MOST - 2 - KEPT);
     assert_eq!(held(space), MOST);
     space.sweep();
     assert_eq!(held(space), 80);
