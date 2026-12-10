@@ -207,9 +207,9 @@ pub(super) enum AttachError {
     /// attachments file from now on.
     #[error("this instance is being replaced by its successor: ask its control socket")]
     Replaced,
-    /// The runs hold as many attachments as there may be (`MOST_ATTACHMENTS`).
-    #[error("the mount holds {0} attachments of runs, the most it keeps: detach a run first")]
-    Attachments(usize),
+    /// Every slot of the attachments' account is held (`MOST_ATTACHMENTS`), as the refusal says.
+    #[error("too many attachments: {0}: detach a run first")]
+    Attachments(tierstore_limits::Refusal),
 }
 
 /// The settings of a core that are not the other parts it is made of.
