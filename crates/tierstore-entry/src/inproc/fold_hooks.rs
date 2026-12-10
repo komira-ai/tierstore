@@ -1,7 +1,10 @@
 //! The test hooks of the let-go ([`super::InProcStore::let_go_unused_past`]): a test sees each
 //! fold of a let-go start, and each call that waits for a let-go's close, and it can hold every
-//! fold until it lets the folds go on. It also sees each entry a drop of a holder visits. So a test checks what the store does while a fold runs
+//! fold until it lets the folds go on. So a test checks what the store does while a fold runs
 //! from explicit progress events, never by racing the fold.
+//!
+//! The hooks also see each entry a drop of a holder visits ([`Step::Forgets`]), so a test counts
+//! the entries a drop touches and looks at the others while it runs.
 
 use std::sync::{Mutex, mpsc};
 

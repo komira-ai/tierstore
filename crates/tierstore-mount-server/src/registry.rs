@@ -9,7 +9,7 @@
 //! Lock order: a holder's state, then the handle table. Neither is held across I/O or an
 //! `await`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use rustix::fs::{FileType, SealFlags, fcntl_get_seals, fstat};
 use tierstore_fetch_api::engine::PackSpec;
 use tierstore_fetch_api::entry::{Entry, EntryError, HolderCounters};
-use tierstore_fetch_api::ids::{HolderId, TreeRef};
+use tierstore_fetch_api::ids::{HolderId, PackId, TreeRef};
 use tierstore_fetch_api::page::{CounterRegion, F_SEAL_SHRINK};
 use tierstore_fetch_api::wire::PackHandle;
 
@@ -113,6 +113,10 @@ pub(crate) struct Holder {
 struct HolderState {
     ended: bool,
     opened: BTreeMap<(TreeRef, u32), PackHandle>,
+    /// Every pack the holder may hold in the entry store: each it attached or started to attach
+    /// (recorded before the attach, kept if it fails), and each an attach of a holder of the same
+    /// id that had ended left held ([`Registry::adopt`]). Its end drops the holder on these.
+    packs: BTreeSet<PackId>,
 }
 
 impl Holder {
@@ -168,15 +172,19 @@ impl Registry {
     }
 
     /// Ends `holder`: no request is served for it again, its handles are forgotten and it is no
-    /// longer live. Whether it was not already ended.
-    pub(crate) fn end(&self, holder: &Arc<Holder>) -> bool {
-        let handles = {
+    /// longer live. The packs it may hold in the entry store, in order, if it was not already
+    /// ended.
+    pub(crate) fn end(&self, holder: &Arc<Holder>) -> Option<Vec<PackId>> {
+        let (handles, packs) = {
             let mut state = lock(&holder.state);
             if state.ended {
-                return false;
+                return None;
             }
             state.ended = true;
-            std::mem::take(&mut state.opened)
+            (
+                std::mem::take(&mut state.opened),
+                std::mem::take(&mut state.packs),
+            )
         };
         {
             let mut table = lock(&self.handles);
@@ -187,6 +195,27 @@ impl Registry {
         // A holder id is registered again only after its holder ended (both under the server's
         // holder lock), so the live holder of this id is `holder`.
         lock(&self.holders).remove(&holder.id);
+        Some(packs.into_iter().collect())
+    }
+
+    /// Records, before the attach, that `holder` is attaching the entry of `pack`, so that its end
+    /// names the pack however the attach and the end interleave. A holder that ended already
+    /// keeps the record to no purpose: its attach finds its counters gone, or lands after its end
+    /// and is dropped or adopted ([`Registry::adopt`]).
+    pub(crate) fn attaching(&self, holder: &Holder, pack: &PackId) {
+        lock(&holder.state).packs.insert(pack.clone());
+    }
+
+    /// An attach of `pack` for the id `id` landed after the holder that asked for it ended, so the
+    /// store may hold the pack for `id` with no live holder naming it: the live holder of `id`, if
+    /// one registered since, takes the pack among those its end drops. Whether one did; if none
+    /// did, the caller drops `id` on the pack itself. The caller holds the server's holder lock,
+    /// so the live holder does not end meanwhile.
+    pub(crate) fn adopt(&self, id: HolderId, pack: &PackId) -> bool {
+        let Some(holder) = self.live(id) else {
+            return false;
+        };
+        self.attaching(&holder, pack);
         true
     }
 

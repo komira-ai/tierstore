@@ -2,12 +2,14 @@
 //!
 //! **Locks.** As in the Linux store: the map of entries is locked while an entry is opened
 //! (making its directory, opening and locking its data file, replaying its journal) or removed
-//! (unlinking its files), and while a holder attaches; never across a read, a write, a sync or a
-//! punch of a cell, and the read path never takes it (5.5). A let-go takes an entry out of the
-//! map under the lock and closes it (a fold of its journal: a snapshot written and synced, a
-//! rename, a directory sync) after the lock is released, so no open waits for a fold but an open
-//! of that same pack, which waits until the entry is closed and its data file unlocked. The order
-//! is: the map of entries, then the map of holders, then an entry's own locks.
+//! (unlinking its files), while a holder attaches, and while a holder is dropped on the packs a
+//! caller names (`drop_holder_on`, which visits only those entries); never across a read, a
+//! write, a sync or a punch of a cell, and the read path never takes it (5.5). A let-go takes an
+//! entry out of the map under the lock and closes it (a fold of its journal: a snapshot written
+//! and synced, a rename, a directory sync) after the lock is released, so no open waits for a
+//! fold but an open of that same pack, which waits until the entry is closed and its data file
+//! unlocked. The order is: the map of entries, then the map of holders, then an entry's own
+//! locks.
 //!
 //! **Closed entries.** An entry a let-go or a drop takes out of the map keeps its files on the
 //! volume, so the store counts it closed (`closed.rs`), by the blocks of its files, until its
@@ -814,5 +816,23 @@ impl EntryStore for InProcStore {
             lock(&self.map.entries).open.values().cloned().collect();
         // One entry per pack; a store does not hold 2^32 of them.
         entries.iter().filter(|e| self.forget(e, holder)).count() as u32
+    }
+
+    /// Forgets the holder's counters first, as [`EntryStore::drop_holder`] does, then its region
+    /// and holds on the entry of each named pack, each looked up and forgotten under the map of
+    /// entries: no other entry is visited or referenced, so an idle entry of another holder keeps
+    /// the map's reference alone ([`unused`]) while a mount closes, and the work is the holder's
+    /// packs, not every open entry. The lock is not held across file work: forgetting a holder
+    /// changes the entry's maps and the use of its charge, nothing on disk.
+    fn drop_holder_on(&self, holder: HolderId, packs: &[PackId]) -> u32 {
+        lock(&self.holders).remove(&holder);
+        let map = lock(&self.map.entries);
+        let released = packs
+            .iter()
+            .filter_map(|pack| map.open.get(pack))
+            .filter(|e| self.forget(e, holder))
+            .count();
+        // At most one entry per pack named; a mount does not open 2^32 packs.
+        released as u32
     }
 }
