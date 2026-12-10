@@ -1,6 +1,7 @@
 //! A client of a node's mount-provider socket, which calls it as the job agent does: gRPC (HTTP/2)
-//! on the Unix socket, one connection kept and made again after it fails, the three calls of a
-//! job's input (Prepare, Mount, Release) and the answer of each as the agent reads it.
+//! on the Unix socket, one connection kept and made again after it fails or the provider closes it
+//! (a call it never sent goes on a new one), the three calls of a job's input (Prepare, Mount,
+//! Release) and the answer of each as the agent reads it.
 //!
 //! The agent takes an answer `INVALID_ARGUMENT` or `FAILED_PRECONDITION` as a refusal that fails
 //! the job's start, and any other failure, or no answer at all, as "unavailable": it waits and
@@ -162,9 +163,20 @@ impl Provider {
             .map(drop)
     }
 
+    /// Whether the client keeps a connection that is still open: one the provider closed (after it
+    /// said it goes away, as a provider that hands the node over does) is no longer.
+    #[must_use]
+    pub fn connected(&self) -> bool {
+        self.sender
+            .as_ref()
+            .is_some_and(|sender| !sender.is_closed())
+    }
+
     /// Calls `method` with `message` on the kept connection, made first if there is none, waiting
     /// at most `bound` for the answer; a call that gets no answer drops the connection, so the
-    /// next call makes a new one.
+    /// next call makes a new one. A call the kept connection never sent, because it had closed
+    /// (the provider said it goes away and closed it), is sent once on a new connection, as the
+    /// agent's gRPC client does: only a call that was sent and not answered is no answer.
     async fn call<A: Message + Default>(
         &mut self,
         method: &str,
@@ -172,11 +184,19 @@ impl Provider {
         bound: Duration,
     ) -> Result<A, Refusal> {
         let asked = async {
-            let sender = match self.sender.take() {
-                Some(sender) => sender,
-                None => connect(&self.path).await?,
+            let request = request(method, message).map_err(Refusal::no_answer)?;
+            let kept = match self.sender.take() {
+                Some(sender) => exchange(sender, request).await,
+                None => Exchanged::Unsent(Box::new(request)),
             };
-            let (sender, answer) = exchange(sender, method, message).await;
+            let (sender, answer) = match kept {
+                Exchanged::Answered(sender, answer) => (sender, answer),
+                Exchanged::Unsent(request) => {
+                    let mut sender = connect(&self.path).await?;
+                    let response = sender.send_request(*request).await;
+                    answered(sender, response).await
+                }
+            };
             self.sender = sender;
             answer
         };
@@ -184,6 +204,14 @@ impl Provider {
             .await
             .unwrap_or_else(|_| Err(Refusal::no_answer(format!("no answer within {bound:?}"))))
     }
+}
+
+/// What became of one call on a connection.
+enum Exchanged<A> {
+    /// It was sent: the sender to keep (none when the connection failed) and the answer.
+    Answered(Option<SendRequest<Full<Bytes>>>, Result<A, Refusal>),
+    /// The connection had closed and never sent it: the request, to send on another.
+    Unsent(Box<hyper::Request<Full<Bytes>>>),
 }
 
 /// A connection to the socket at `path`.
@@ -198,35 +226,58 @@ async fn connect(path: &Path) -> Result<SendRequest<Full<Bytes>>, Refusal> {
     Ok(sender)
 }
 
-/// One call on `sender`: the sender to keep (none when the connection failed) and the answer.
-async fn exchange<A: Message + Default>(
-    mut sender: SendRequest<Full<Bytes>>,
+/// The request of a call of `method` with `message`: gRPC's framing of the message.
+fn request(
     method: &str,
     message: &impl Message,
-) -> (Option<SendRequest<Full<Bytes>>>, Result<A, Refusal>) {
+) -> Result<hyper::Request<Full<Bytes>>, hyper::http::Error> {
     let bytes = message.encode_to_vec();
     let mut frame = Vec::with_capacity(5 + bytes.len());
     frame.push(0);
     frame.extend_from_slice(&u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_be_bytes());
     frame.extend_from_slice(&bytes);
-    let request = hyper::Request::post(format!(
+    hyper::Request::post(format!(
         "http://provider{}",
         tierstore_trees_api::provider::path(method)
     ))
     .header("content-type", "application/grpc")
     .header("te", "trailers")
-    .body(Full::new(Bytes::from(frame)));
-    let request = match request {
-        Ok(request) => request,
-        Err(why) => return (Some(sender), Err(Refusal::no_answer(why))),
+    .body(Full::new(Bytes::from(frame)))
+}
+
+/// One call of `request` on `sender`, a connection kept from an earlier call (see [`Exchanged`]).
+async fn exchange<A: Message + Default>(
+    mut sender: SendRequest<Full<Bytes>>,
+    request: hyper::Request<Full<Bytes>>,
+) -> Exchanged<A> {
+    match sender.try_send_request(request).await {
+        Ok(response) => {
+            let (sender, answer) = answered(sender, Ok(response)).await;
+            Exchanged::Answered(sender, answer)
+        }
+        Err(mut refused) => match refused.take_message() {
+            Some(request) => Exchanged::Unsent(Box::new(request)),
+            None => Exchanged::Answered(None, Err(Refusal::no_answer(refused.into_error()))),
+        },
+    }
+}
+
+/// The answer of a call sent on `sender` whose response is `response`: the sender to keep (none
+/// when the connection failed) and the answer.
+async fn answered<A: Message + Default>(
+    sender: SendRequest<Full<Bytes>>,
+    response: Result<hyper::Response<hyper::body::Incoming>, hyper::Error>,
+) -> (Option<SendRequest<Full<Bytes>>>, Result<A, Refusal>) {
+    let collected = match response {
+        Ok(response) => {
+            let (parts, body) = response.into_parts();
+            body.collect()
+                .await
+                .map(|collected| (parts.headers, collected))
+        }
+        Err(why) => Err(why),
     };
-    let answered = async {
-        let response = sender.send_request(request).await?;
-        let (parts, body) = response.into_parts();
-        let collected = body.collect().await?;
-        Ok::<_, hyper::Error>((parts.headers, collected))
-    };
-    match answered.await {
+    match collected {
         Ok((headers, collected)) => {
             let trailers = collected.trailers().cloned();
             (

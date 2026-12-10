@@ -279,6 +279,28 @@ async fn a_stop_ends_every_unit_that_runs() {
     live.stop().await.unwrap();
 }
 
+/// Asserts that after a force that started both units, the one that runs on when the other ends
+/// by itself (as a node that took the mount over from it) is the live one: the node is alive, and
+/// the force of the live unit after it starts that one. Catches a rig that keeps the unit that
+/// ended as the live one, and fails the next switch with "the live instance is not running".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_a_force_the_unit_that_runs_on_is_the_live_one() {
+    let (dir, _) = scratch("switch-force-live");
+    let mut live = Live::start(setup(dir.path()), stand_in()).await.unwrap();
+    live.switch(Switch::Force).await.unwrap();
+    assert_eq!(live.running(), ['a', 'b']);
+    std::fs::write(dir.path().join("exit-a"), b"").unwrap();
+    while live.running() != ['b'] {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    std::fs::remove_file(dir.path().join("exit-a")).unwrap();
+    assert!(live.alive());
+    let said = live.switch(Switch::ForceOne).await.unwrap();
+    assert_eq!(said, "tierstore-b started");
+    assert_eq!(live.running(), ['b']);
+    live.stop().await.unwrap();
+}
+
 /// Asserts that a rig whose notify socket cannot be bound (a file is there) does not start, naming
 /// the socket.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

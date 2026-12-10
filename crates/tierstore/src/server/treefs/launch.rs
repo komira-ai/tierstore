@@ -113,8 +113,12 @@ fn adopt_stored(
 }
 
 /// Starts the watch for requests no one will answer (`recover.rs`), if the kernel shows the
-/// connection of the mount.
-fn watch(settings: &FsSettings, kernel: &Kernel) -> Option<tokio::sync::oneshot::Receiver<()>> {
+/// connection of the mount: at a restart that could not ask for them again, and at a take-over
+/// whose ask the kernel refused (`interface.rs`).
+pub(super) fn watch(
+    settings: &FsSettings,
+    kernel: &Kernel,
+) -> Option<tokio::sync::oneshot::Receiver<()>> {
     let number = kernel.connection_of(&settings.mountpoint)?;
     let connection = recover::Connection::new(&kernel.connections, number);
     let (hung, hang) = tokio::sync::oneshot::channel();

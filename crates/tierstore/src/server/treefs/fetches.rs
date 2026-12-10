@@ -10,14 +10,18 @@
 //! There are as many of these threads as readers (`fs.threads`), so as many fills are asked at
 //! once as before. Requests that find every thread busy wait in a queue, in no thread; each open
 //! is answered by `fs.fetch_timeout` after it was parked (`core/blob.rs`), so one that waited out
-//! its time in the queue fails at once, as `EIO`, without asking the cache. The stop of the
-//! readers (a hand-over, a restart) waits for every request parked to be answered, so none that
-//! this process read is left unanswered when it ends.
+//! its time in the queue fails at once, as `EIO`, without asking the cache. A hand-over first
+//! settles them while the readers still serve ([`Fetches::settle`], at most `fs.fetch_timeout`:
+//! `core/handing.rs`). Where the kernel can send requests again, the stop of the readers waits for
+//! none: what is still parked is asked for again by the next process; where it cannot, the stop
+//! waits for every request parked to be answered ([`Fetches::drain`]), so none that this process
+//! read is left unanswered when it ends.
 
 use std::io;
 use std::num::NonZeroUsize;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use super::locked;
 
@@ -82,6 +86,29 @@ impl Fetches {
             .idle
             .wait_while(locked(&self.busy.count), |count| *count > 0)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+
+    /// Waits until no request is parked, or until `rest`, the time left of a hand-over's settle,
+    /// is none: whether none is parked. The readers still serve while it waits (`NodeFs::settle`),
+    /// so a request may park while it does; each of those ends by the settle's end too
+    /// (`core/handing.rs`).
+    pub(super) fn settle(&self, rest: &dyn Fn() -> Duration) -> bool {
+        let mut count = locked(&self.busy.count);
+        loop {
+            if *count == 0 {
+                return true;
+            }
+            let left = rest();
+            if left.is_zero() {
+                return false;
+            }
+            count = self
+                .busy
+                .idle
+                .wait_timeout(count, left)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
     }
 
     /// The requests parked and not answered yet.

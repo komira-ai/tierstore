@@ -30,7 +30,7 @@ use crate::tree::Tree;
 pub const PACE: Duration = Duration::from_millis(10);
 
 /// The placed paths a lane of [`Kind::Placed`] looks up, from the newest.
-const NEWEST: usize = 4;
+pub(crate) const NEWEST: usize = 4;
 
 /// What a lane does (module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

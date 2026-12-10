@@ -808,6 +808,9 @@ impl Rig for Live {
     }
 
     async fn switch(&mut self, how: Switch) -> Result<String, String> {
+        // After a force that started both units, one took the mount over from the other, which
+        // then ended: the live unit is the one that runs now.
+        self.settle();
         if !self.units[self.current].runs() {
             return Err("the live instance is not running".to_owned());
         }
@@ -830,6 +833,7 @@ impl Rig for Live {
     }
 
     fn alive(&mut self) -> bool {
+        self.settle();
         self.units[self.current].runs()
     }
 

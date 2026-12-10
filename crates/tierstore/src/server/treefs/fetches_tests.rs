@@ -5,6 +5,7 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use super::{Fetches, Job};
 use crate::server::treefs::testing::until;
@@ -107,4 +108,41 @@ fn a_drain_returns_once_every_parked_request_is_answered() {
     assert_eq!(drain.join().unwrap(), 1);
     // With nothing parked, a drain returns at once.
     fetches.drain();
+}
+
+/// Asserts a settle: with nothing parked it is settled without asking the time left; with a
+/// request parked and no time left it returns at once, unsettled, the request still parked; it
+/// asks the time left again after each wait and returns unsettled once none is; and with time left
+/// it returns settled once the request is answered.
+#[test]
+fn a_settle_waits_for_the_parked_requests_only_while_time_is_left() {
+    let fetches = Arc::new(Fetches::start(NonZeroUsize::new(1).unwrap()).unwrap());
+    let asked = AtomicUsize::new(0);
+    let never = || {
+        let _ = asked.fetch_add(1, Ordering::SeqCst);
+        Duration::ZERO
+    };
+    assert!(fetches.settle(&never));
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+
+    let (open, gate) = mpsc::channel::<()>();
+    fetches.park(Box::new(move || {
+        let _ = gate.recv();
+    }));
+    assert!(!fetches.settle(&never));
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    assert_eq!(fetches.busy(), 1);
+
+    // One short wait, then no time left: the request, held, is still parked.
+    let rests = Mutex::new(vec![Duration::ZERO, Duration::from_millis(1)]);
+    let shortening = || rests.lock().unwrap().pop().unwrap_or(Duration::ZERO);
+    assert!(!fetches.settle(&shortening));
+    assert!(rests.lock().unwrap().is_empty());
+    assert_eq!(fetches.busy(), 1);
+
+    let settling = Arc::clone(&fetches);
+    let settle = std::thread::spawn(move || settling.settle(&|| Duration::from_secs(3600)));
+    open.send(()).unwrap();
+    assert!(settle.join().unwrap());
+    assert_eq!(fetches.busy(), 0);
 }
