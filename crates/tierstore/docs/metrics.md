@@ -693,7 +693,14 @@ tierstore_blocking_calls_running >= tierstore_blocking_calls_limit
 ### The budgets of the resources
 
 A start reads the real limits of the machine once, before any role starts, and makes them the
-budgets of the process's resources (`src/server/limits.rs`): the descriptors are the soft
+budgets of the process's resources (`src/server/limits.rs`). It first raises its soft
+`RLIMIT_NOFILE` to the most the machine allows: the hard limit, lowered on macOS to
+`kern.maxfilesperproc` and on Linux to the lower of `/proc/sys/fs/file-max` and
+`/proc/sys/fs/nr_open` (a soft limit already there or above is kept). The log line of the
+descriptors says the soft limit before and after and what stopped it there (`soft_was`, `soft`,
+`soft_stop`: `hard`, `maxfilesperproc`, `file-max`, or `not raised (<why>)`); a raise the system
+refuses keeps the soft limit the process was started with, and the budget's source is then
+`rlimit (not raised: <why>)`. The descriptors are that soft
 `RLIMIT_NOFILE`, or the lower `kern.maxfilesperproc` (macOS) or `/proc/sys/fs/file-max` and `/proc/sys/fs/nr_open`
 (Linux), less the carve-outs and a headroom of 1% (256 at least), 64 at the least; the memory is
 half the lower of the RAM and the cgroup's memory limit. A value that cannot be read falls back to

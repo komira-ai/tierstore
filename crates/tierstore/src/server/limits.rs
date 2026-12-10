@@ -1,9 +1,14 @@
 //! The budgets of the process's resources, read once at start from the real limits of the machine
 //! (the design of the one resource manager is in the crate `tierstore-limits`).
 //!
-//! - **Descriptors.** The total is the soft `RLIMIT_NOFILE`, lowered on macOS to
-//!   `kern.maxfilesperproc` and on Linux to the lower of `fs.file-max` and `fs.nr_open` when one is
-//!   below it. Out of it come the carve-outs, the users whose descriptors are bounded by a
+//! - **Descriptors.** First the soft `RLIMIT_NOFILE` is raised to the most the machine allows: the
+//!   hard limit, lowered on macOS to `kern.maxfilesperproc` and on Linux to the lower of
+//!   `fs.file-max` and `fs.nr_open` (a soft limit already there or above is kept, never lowered).
+//!   The budget's log line says the soft limit before and after and what stopped it there
+//!   (`soft_was`, `soft`, `soft_stop`); a raise that is refused keeps the soft limit it had, and
+//!   the budget's source then says `rlimit (not raised: <why>)`. The total is that soft limit,
+//!   lowered on macOS to `kern.maxfilesperproc` and on Linux to the lower of `fs.file-max` and
+//!   `fs.nr_open` when one is below it. Out of it come the carve-outs, the users whose descriptors are bounded by a
 //!   constant and never let go: two per S3 connection slot (one in flight, one idle in the pool),
 //!   the S3 front's connections and the OCI front's, the hand-off's sessions and the put
 //!   directory's staged files. Then a headroom of 1% (256 at least) for what no account models
@@ -16,8 +21,8 @@
 //!
 //! A value that cannot be read is not guessed at silently: the budget falls back to a small
 //! constant (1,024 descriptors, 1 GiB of RAM) and its source says `fallback (unread: <why>)`.
-//! Each budget is logged once at start with its unit and its source (`rlimit`,
-//! `maxfilesperproc`, `file-max`, `cgroup`, `ram` or the fallback), each carve-out with its user,
+//! Each budget is logged once at start with its unit and its source (`rlimit`, `rlimit (not
+//! raised: <why>)`, `maxfilesperproc`, `file-max`, `cgroup`, `ram` or the fallback), each carve-out with its user,
 //! and `/metricz` shows the budgets and the carve-outs ([`render`]). Nothing is charged against
 //! them yet, so no `held` is shown for them; the accounts of the placements, the sources and the
 //! attachments, which are charged, are shown whole.
@@ -53,10 +58,15 @@ pub(in crate::server) const CARVED: &str = "tierstore_resource_carved";
 /// A cgroup v1 limit at or above this is no limit (v1 writes "unlimited" as a value near 2^63).
 const CGROUP_V1_UNLIMITED: u64 = 1 << 62;
 
-/// What the limits are read from: the operating system, or a test's fake.
+/// What the limits are read from, and the soft limit of descriptors raised through: the
+/// operating system, or a test's fake.
 pub(in crate::server) trait Os {
     /// The soft `RLIMIT_NOFILE` (`u64::MAX` when it is infinite).
     fn nofile_soft(&self) -> io::Result<u64>;
+    /// The hard `RLIMIT_NOFILE` (`u64::MAX` when it is infinite).
+    fn nofile_hard(&self) -> io::Result<u64>;
+    /// Sets the soft `RLIMIT_NOFILE` to `soft` (`u64::MAX` for infinite), the hard one kept.
+    fn set_nofile_soft(&self, soft: u64) -> io::Result<()>;
     /// `kern.maxfilesperproc` (macOS); `None` elsewhere or when it cannot be read.
     fn max_files_per_proc(&self) -> Option<u64>;
     /// The lower of `fs.file-max` and `fs.nr_open` (Linux); `None` elsewhere or when neither can
@@ -95,6 +105,18 @@ impl Os for RealOs {
     fn nofile_soft(&self) -> io::Result<u64> {
         let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
         Ok(limit.current.unwrap_or(u64::MAX))
+    }
+
+    fn nofile_hard(&self) -> io::Result<u64> {
+        let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+        Ok(limit.maximum.unwrap_or(u64::MAX))
+    }
+
+    fn set_nofile_soft(&self, soft: u64) -> io::Result<()> {
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+        let maximum = getrlimit(Resource::Nofile).maximum;
+        let current = Some(soft).filter(|&soft| soft != u64::MAX);
+        setrlimit(Resource::Nofile, Rlimit { current, maximum }).map_err(io::Error::from)
     }
 
     #[cfg(target_os = "macos")]
@@ -205,8 +227,11 @@ pub(in crate::server) fn cgroup_limit(read: &dyn Fn(&str) -> Option<String>) -> 
 /// Where a budget was read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::server) enum Source {
-    /// The soft `RLIMIT_NOFILE`.
+    /// The soft `RLIMIT_NOFILE`, raised as far as the machine allows.
     Rlimit,
+    /// The soft `RLIMIT_NOFILE` as the process was started with, because it could not be raised,
+    /// and why.
+    Unraised(String),
     /// `kern.maxfilesperproc`.
     MaxFilesPerProc,
     /// `fs.file-max` or `fs.nr_open`.
@@ -223,12 +248,93 @@ impl fmt::Display for Source {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Source::Rlimit => f.write_str("rlimit"),
+            Source::Unraised(why) => write!(f, "rlimit (not raised: {why})"),
             Source::MaxFilesPerProc => f.write_str("maxfilesperproc"),
             Source::FileMax => f.write_str("file-max"),
             Source::Cgroup => f.write_str("cgroup"),
             Source::Ram => f.write_str("ram"),
             Source::Fallback(why) => write!(f, "fallback (unread: {why})"),
         }
+    }
+}
+
+/// What stopped the raise of the soft limit of descriptors where it stopped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::server) enum Stop {
+    /// The hard `RLIMIT_NOFILE`.
+    Hard,
+    /// `kern.maxfilesperproc`, below the hard limit.
+    MaxFilesPerProc,
+    /// `fs.file-max` or `fs.nr_open`, below the hard limit.
+    FileMax,
+    /// The raise failed (the hard limit could not be read, or `setrlimit` refused), and why.
+    Failed(String),
+}
+
+impl fmt::Display for Stop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Stop::Hard => f.write_str("hard"),
+            Stop::MaxFilesPerProc => f.write_str("maxfilesperproc"),
+            Stop::FileMax => f.write_str("file-max"),
+            Stop::Failed(why) => write!(f, "not raised ({why})"),
+        }
+    }
+}
+
+/// The raise of the soft limit of descriptors at start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::server) struct Raise {
+    /// The soft limit the process was started with.
+    pub(in crate::server) was: u64,
+    /// The soft limit after the raise: the ceiling, or `was` when it was already there or above,
+    /// or when the raise failed.
+    pub(in crate::server) now: u64,
+    /// What stopped it there.
+    pub(in crate::server) stop: Stop,
+}
+
+/// Raises the soft limit of descriptors of `os` to the most it allows: the hard limit, lowered to
+/// `kern.maxfilesperproc` and to the system's cap of files when they are below it (macOS refuses
+/// a soft limit above `kern.maxfilesperproc`, Linux one above `fs.nr_open`). A soft limit at the
+/// ceiling or above is kept. An error is the soft limit's own, which could not be read.
+pub(in crate::server) fn raise(os: &dyn Os) -> io::Result<Raise> {
+    let was = os.nofile_soft()?;
+    let hard = match os.nofile_hard() {
+        Ok(hard) => hard,
+        Err(why) => {
+            let stop = Stop::Failed(format!("getrlimit of the hard limit: {why}"));
+            return Ok(Raise {
+                was,
+                now: was,
+                stop,
+            });
+        }
+    };
+    let ceiling = lower(
+        (hard, Stop::Hard),
+        os.max_files_per_proc(),
+        Stop::MaxFilesPerProc,
+    );
+    let (ceiling, stop) = lower(ceiling, os.system_file_cap(), Stop::FileMax);
+    if was >= ceiling {
+        return Ok(Raise {
+            was,
+            now: was,
+            stop,
+        });
+    }
+    match os.set_nofile_soft(ceiling) {
+        Ok(()) => Ok(Raise {
+            was,
+            now: ceiling,
+            stop,
+        }),
+        Err(why) => Ok(Raise {
+            was,
+            now: was,
+            stop: Stop::Failed(format!("setrlimit to {ceiling}: {why}")),
+        }),
     }
 }
 
@@ -348,6 +454,8 @@ pub(in crate::server) struct Machine {
     pub(in crate::server) headroom: u64,
     /// The memory: the lower of RAM and the cgroup's limit, its half, source.
     pub(in crate::server) memory: Read,
+    /// The raise of the soft limit of descriptors; `None` when the soft limit could not be read.
+    pub(in crate::server) raise: Option<Raise>,
 }
 
 /// The sum of the carve-outs `carves`.
@@ -356,20 +464,30 @@ fn sum(carves: &[(&'static str, u64)]) -> u64 {
 }
 
 /// The lower of `(total, source)` and `cap` (with its source); a tie keeps `total`'s source.
-fn lower(total: (u64, Source), cap: Option<u64>, source: Source) -> (u64, Source) {
+fn lower<S>(total: (u64, S), cap: Option<u64>, source: S) -> (u64, S) {
     match cap {
         Some(cap) if cap < total.0 => (cap, source),
         _ => total,
     }
 }
 
-/// The budgets `os` gives a process whose fixed users are `fixed`.
+/// The budgets `os` gives a process whose fixed users are `fixed`, once its soft limit of
+/// descriptors is raised ([`raise`]).
 pub(in crate::server) fn read(os: &dyn Os, fixed: &Fixed) -> Machine {
-    let soft = match os.nofile_soft() {
-        Ok(soft) => (soft, Source::Rlimit),
+    let (soft, raise) = match raise(os) {
+        Ok(raise) => {
+            let source = match &raise.stop {
+                Stop::Failed(why) => Source::Unraised(why.clone()),
+                _ => Source::Rlimit,
+            };
+            ((raise.now, source), Some(raise))
+        }
         Err(why) => (
-            FALLBACK_DESCRIPTORS,
-            Source::Fallback(format!("getrlimit: {why}")),
+            (
+                FALLBACK_DESCRIPTORS,
+                Source::Fallback(format!("getrlimit: {why}")),
+            ),
+            None,
         ),
     };
     let total = lower(soft, os.max_files_per_proc(), Source::MaxFilesPerProc);
@@ -414,6 +532,7 @@ pub(in crate::server) fn read(os: &dyn Os, fixed: &Fixed) -> Machine {
             budget: half,
             source: memory_source,
         },
+        raise,
     }
 }
 
@@ -424,9 +543,11 @@ impl Machine {
     }
 
     /// Logs one line for each budget and each carve-out, and a warning when the carve-outs take
-    /// more than half of the descriptors.
+    /// more than half of the descriptors. The line of the descriptors also says the raise of the
+    /// soft limit: before, after, and what stopped it there.
     pub(in crate::server) fn log(&self) {
         let d = &self.descriptors;
+        let raise = self.raise.as_ref();
         tracing::info!(
             resource = Resource::Descriptors.label(),
             budget = d.budget,
@@ -434,6 +555,9 @@ impl Machine {
             source = %d.source,
             total = d.total,
             headroom = self.headroom,
+            soft_was = raise.map(|raise| raise.was),
+            soft = raise.map(|raise| raise.now),
+            soft_stop = raise.map(|raise| tracing::field::display(&raise.stop)),
             "tierstore: the budget of a resource"
         );
         let m = &self.memory;
@@ -486,8 +610,9 @@ impl Machine {
     }
 }
 
-/// Reads the budgets of the role `settings` start, logs them, and makes the process's manager of
-/// them, once, before any role starts; a second call gives the manager of the first.
+/// Raises the process's soft limit of descriptors, reads the budgets of the role `settings`
+/// start, logs them, and makes the process's manager of them, once, before any role starts; a
+/// second call gives the manager of the first.
 pub(in crate::server) fn install(settings: &Settings) -> &'static Manager {
     MANAGER.get_or_init(|| {
         let machine = read(&RealOs::host(), &Fixed::of(settings));

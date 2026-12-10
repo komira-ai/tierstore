@@ -220,7 +220,13 @@ sources read at scrape time.
 `server/limits.rs` reads, through a `trait Os` that tests replace: the soft open-file limit, on
 macOS `kern.maxfilesperproc`, on Linux `fs.file-max` and `fs.nr_open`, the RAM and a cgroup
 memory limit, and the cache volume. The reads use `rustix` and the `sysctl` crate (as
-`boot_source.rs` does): no `libc`, no unsafe. Each budget is logged once with its source. When the
+`boot_source.rs` does): no `libc`, no unsafe. Before it reads the soft open-file limit, it raises
+it to the most the machine allows: the hard limit, lowered on macOS to `kern.maxfilesperproc`
+(macOS refuses a soft limit above it, and an infinite one) and on Linux to the lower of
+`fs.file-max` and `fs.nr_open`; a soft limit already there or above is kept, and a raise that is
+refused keeps the old soft limit, named in the budget's source. So the budgets do not depend on
+the soft limit the process was launched with (the units of the packages set a million already;
+a shell or a test runner may start it with 10,240 or 1,024). Each budget is logged once with its source. When the
 carve-outs pass half of the descriptor limit, the start logs a warning; on a node whose rlimit
 was set low by hand (1,024), the pool falls to a floor of 64 and the start says so.
 
