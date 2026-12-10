@@ -59,6 +59,13 @@ fn render_shows_the_four_gauges_of_the_three_resources() {
         ]
     );
     let types: Vec<&str> = text.lines().filter(|l| l.starts_with("# TYPE")).collect();
+    let names = [
+        tierstore_limits::HELD,
+        tierstore_limits::IN_USE,
+        tierstore_limits::UNUSED,
+        tierstore_limits::IN_USE_PEAK,
+    ];
+    assert_eq!(names.map(|n| format!("# TYPE {n} gauge")), types.as_slice());
     assert_eq!(
         types,
         [

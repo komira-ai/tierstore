@@ -247,6 +247,7 @@ impl InProcEntry {
 
     /// The cells that count as use (`present + claimed + recheck`), as the tally each transition
     /// keeps.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn used_cells(&self) -> u64 {
         self.charged.used_cells()

@@ -6,7 +6,7 @@ use std::path::Path;
 
 use tierstore_entry::inproc::InProcStore;
 use tierstore_journal::BootId;
-use tierstore_limits::{HELD, IN_USE, IN_USE_PEAK, Manager, Resource, Row, UNUSED};
+use tierstore_limits::{Manager, Resource, Row};
 
 use super::stack::{LEGACY_DIRS, OPEN_MOST};
 
@@ -14,25 +14,32 @@ use super::stack::{LEGACY_DIRS, OPEN_MOST};
 /// open entry holds, and the cache's bytes of its cells and of the closed entries' files.
 const RESOURCES: [Resource; 3] = [Resource::Descriptors, Resource::Memory, Resource::CacheDisk];
 
-/// The gauges [`render`] shows of each of [`RESOURCES`]: the family, its help, and its value.
-const GAUGES: [(&str, &str, fn(&Row) -> u64); 4] = [
+/// One gauge of [`GAUGES`]: its family, its help, and its value of a row.
+type Gauge = (&'static str, &'static str, fn(&Row) -> u64);
+
+/// The gauges [`render`] shows of each of [`RESOURCES`]: the family, its help, and its value. The
+/// names are `tierstore-limits`'s (`HELD`, `IN_USE`, `UNUSED`, `IN_USE_PEAK`), spelled out here so
+/// that the pages that name them are held to this crate's source; a test checks they agree.
+const GAUGES: [Gauge; 4] = [
     (
-        HELD,
+        "tierstore_resource_held",
         "What is charged against each resource: reservations, leases and the gauges read at \
          this scrape.",
         |row| row.held,
     ),
     (
-        IN_USE,
+        "tierstore_resource_in_use",
         "What of held cannot be let go. Exact for reservations, fixed leases and the entries a \
          holder holds; sampled at the last census for items held only through a reference count.",
         |row| row.in_use,
     ),
-    (UNUSED, "Held less in_use: what could be let go.", |row| {
-        row.unused
-    }),
     (
-        IN_USE_PEAK,
+        "tierstore_resource_unused",
+        "Held less in_use: what could be let go.",
+        |row| row.unused,
+    ),
+    (
+        "tierstore_resource_in_use_peak",
         "The highest in_use seen since start: the exact part at each change, the sampled part at \
          each census.",
         |row| row.in_use_peak,
