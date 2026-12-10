@@ -68,7 +68,7 @@ const SHAPE: &str = "The body must be a JSON object with, optionally, \"group\" 
 
 /// Whether a request is a `POST` to the path of the call.
 pub(in crate::server) fn asked(method: &Method, path: &str) -> bool {
-    crate::server::ops::behind::BUILT && method == Method::POST && path == FLUSH
+    method == Method::POST && path == FLUSH
 }
 
 /// The body of a call. A field that is not here is ignored.

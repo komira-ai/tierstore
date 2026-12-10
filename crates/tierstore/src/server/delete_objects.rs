@@ -224,9 +224,7 @@ impl Server {
                 Reserve::Through => Way::Through,
             };
         }
-        if let Some(barrier) =
-            barrier_of(&self.config, key, None).filter(|_| super::ops::behind::BUILT)
-        {
+        if let Some(barrier) = barrier_of(&self.config, key, None) {
             let upto = barrier.outbox.arrived();
             return Way::Ordered(barrier, upto);
         }

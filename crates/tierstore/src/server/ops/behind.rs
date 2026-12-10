@@ -51,9 +51,6 @@ pub(super) struct Taken {
     slot: Slot,
 }
 
-/// Whether the barriers are built: off in this commit, whose tests come first.
-pub(in crate::server) const BUILT: bool = false;
-
 /// The refusal of the write of `key`, a barrier that gave up after waiting at most `wait`.
 pub(in crate::server) fn gave_up(key: &str, gave: &GaveUp, wait: Duration) -> S3Error {
     let text = gave.text(&format!("the write of {key}"), wait);
@@ -87,9 +84,6 @@ impl Server {
         query: &Query,
         barrier: Option<Barrier>,
     ) -> Result<bool, S3Error> {
-        if !BUILT {
-            return Ok(false);
-        }
         let (Some(barrier), Target::Object(key)) = (barrier, target) else {
             return Ok(false);
         };
