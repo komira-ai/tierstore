@@ -89,6 +89,7 @@ fn serve_put(
         put.commit_deadline,
         clock,
     );
+    space.report_to(crate::server::runtime::limits::manager());
     if let Some(handed) = handed {
         space.take_over(handed);
     }

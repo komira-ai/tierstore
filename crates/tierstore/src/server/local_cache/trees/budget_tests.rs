@@ -123,3 +123,47 @@ async fn an_image_is_placed_past_the_budget_and_holds_none_of_it() {
     assert_eq!(store.record_counts(), (0, 0, 1));
     assert_eq!(store.sizes(), (1, 1));
 }
+
+/// Asserts that the store's account of the bytes of its trees of records is adopted by its
+/// resource manager, not doubled: the manager's budget is the bound (lowered with it), what it
+/// holds is the store's own count, all in use, a create refused for the bound is one refusal of
+/// the manager beside the store's counter, the bytes go with the last placement, and the store's
+/// three families are on the cache's page once each while the manager names none of them. Catches
+/// a second count that drifts from the store's, a refusal not told to the manager, and the store's
+/// families rendered again by the manager.
+#[tokio::test]
+async fn record_bytes_rows_report_budget_held_in_use() {
+    use tierstore_limits::Resource;
+    let bench = Bench::new("trees-budget-account").await;
+    let store = &bench.store;
+    let limits = store.limits();
+    let row = || limits.row(Resource::RecordBytes);
+    assert_eq!((row().budget, row().held), (MOST_V1_RECORD_BYTES, 0));
+    let first = store.create(bench.request(vec![fs_at("a")])).unwrap();
+    let held = store.record_counts().0;
+    assert_eq!((row().held, row().in_use, row().unused), (held, held, 0));
+    store.limit_records_to(held);
+    assert!(matches!(
+        store.create(dir_request("b", "b")),
+        Err(CreateError::RecordsFull { .. })
+    ));
+    assert_eq!((row().budget, row().refusals), (held, 1));
+    assert_eq!(store.record_counts().2, 1);
+    store.release(&first.placement).unwrap();
+    assert_eq!(row().held, 0);
+    let page = bench.rig.cache.metrics();
+    for family in [
+        "tierstore_trees_record_bytes",
+        "tierstore_trees_record_bytes_limit",
+        "tierstore_trees_record_refused_total",
+    ] {
+        let typed = format!("# TYPE {family} ");
+        assert_eq!(page.matches(&typed).count(), 1, "{family}\n{page}");
+    }
+    let rendered = limits.render();
+    assert!(!rendered.contains("tierstore_trees_record"), "{rendered}");
+    assert!(
+        rendered.contains("tierstore_resource_refusals_total{resource=\"record_bytes\"} 1\n"),
+        "{rendered}"
+    );
+}

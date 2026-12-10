@@ -191,7 +191,7 @@ surplus, the pool refunds the difference.
 | Resource | Unit | Budget | Charge | In use | Let go of | At the bound | Overlap in a hand-over |
 |---|---|---|---|---|---|---|---|
 | `Descriptors` | descriptors that pack entries and tree sessions hold (the pool that can grow and shrink) | the lowest of the soft `RLIMIT_NOFILE` (macOS: and `kern.maxfilesperproc`) and the system cap (`fs.file-max`, `fs.nr_open`), less the carve-outs and a headroom of max(256, 1%) for what is not modelled; section 7 sizes it against the measured burst | 3 for an open entry on Linux (data read-write, data read-only, state memfd), 1 on macOS (the data file), charged until its close ends; 2 on Linux for each pack of each tree session (the mount client's copies of the data file and the state memfd, in the same process), so a pack that S sessions hold costs 3 + 2S; about 12 for each tree session (its sockets, memfds and runtime: an estimate); 2 for each open-pack reply in flight (the copies the reply sends) | an entry whose `Arc` strong count is above 1 or that has holders | least recently used unused entries, closed with no fold; a background fold only for an entry whose journal is long or that was idle past a stated age | a tree session waits whole in the FIFO, then is refused with the numbers, before it sends its first open of a pack; a lone open is refused at once with the same text | the rlimit part is per process; tierstore takes half of the machine's table of open files (`kern.maxfiles`, `fs.file-max`), the other half left to the jobs and the system, and that half is split 500/500 |
-| Carve-outs of `Descriptors` | descriptors of users bounded by their own constants | charged once at start and logged for each user: S3 slots x 2 for each endpoint, front connections (8,192) and the OCI front's own bound, hand-off sessions (16), staged files (their budget), the fs core's cache-file descriptors | none per request | always | never | the user's own bound | per process |
+| Carve-outs of `Descriptors` | descriptors of users bounded by their own constants | charged once at start and logged for each user: S3 slots x 2 for each endpoint, front connections (8,192) and the OCI front's own bound, hand-off sessions (16), staged files (their budget), the fs core's cache-file descriptors (no constant bounds them, so their carve-out is what the fs core holds open, set again at each of its looks around) | none per request | always | never | the user's own bound | per process |
 | `Memory` | bytes | 500 permille of the lowest of RAM and a cgroup memory limit, when set; the other half is left for the page cache, the buffers of the HTTP stack and the rest of the process (a guess, to revise after a measurement) | an entry's state memfd pages and readers from its layout; 64 bytes for each item of the manager; a stated estimate for each item of the put tables (a committed name 300 bytes, a put folder 200, a staged file 400: guesses) | as its item | as a second dimension of the entries: dropping an entry frees it | as its item | split 500/500 |
 | `CacheDisk` | bytes of `packs-v2/` | the cache budget (halved while old files exist, or the remainder beside the object cache), lowered by the free floor; logged at start and when it moves by more than 1% | cells x 1 MiB for each open entry, kept by an incremental tally at publish, punch and remove; closed entries keep their block bytes on a fixed lease; entries an earlier process left are registered at start | a held entry cannot go whole, but its coldest groups of 16 cells can be punched | the `Evictor`, driven to 80% when held passes 90%, and inline from a fill or put that would pass the budget; only the holder of `packs-v2/.lock` sweeps | as today | the volume's (see section 8) |
 | `CacheReserved` | bytes promised to whole-tree reservations | the same budget, admit limit 900 permille | a reservation, until its job releases it | always | never | `Admission` refuses with the numbers; `Oversize` and `Enospc` stay its own checks | the volume's |
@@ -204,7 +204,7 @@ surplus, the pool refunds the difference.
 | `Sources`, `Attachments` | prepared sources (16,384, `trees.max_sources`); attachments of runs to trees (65,536) | as the constants | 1 at `prepare` or `Attachments::add`; start-up charges without a refusal; fixed leases | always | never | the existing errors carry the refusal | per process |
 | `TreeSpans` | spans of one tree | 65,536 for each tree; the account is the highest over the trees | at the existing insert and remove points | as their items | the spans of closed files (`spans.retain(strong_count > 0)` is the kind's let-go) | as today, with the numbers | per process |
 | `TreePins` | pins of one tree | 262,144 for each tree | at the existing insert and remove points | as their items | never | as today, with the numbers | per process |
-| `KnownDirs` | folders the kernel knows | 65,536 | at the existing insert and remove points | as their items | cleared whole at the bound today; step 20 measures whether it becomes LRU by its own recency or keeps the whole clear and counts it | as today, with the numbers | per process |
+| `KnownDirs` | folders the kernel knows | 65,536 | at the existing insert and remove points | as their items | cleared whole at the bound, kept (step 20: the map is a cache of paths found again from the locations, one call to the node's tree store and a hash per directory above a location, no data read, and the live need is a few hundred directories against 65,536); each clear is counted in `tierstore_fs_known_dirs_cleared_total` | as today, with the numbers | per process |
 | `LetGoRecord` | records of folders let go of | 524,288 | at the existing insert and remove points | as their items | as today | as today, with the numbers | per process |
 | `TreeReads` | reads of trees | 32 permits | at the existing acquire and release points | while the read runs | never | as today, with the numbers | per process |
 | `DetachedSlots` | detached slots | the bound today | at the existing insert and remove points | as their items | never | as today, with the numbers | per process |
@@ -212,8 +212,9 @@ surplus, the pool refunds the difference.
 | `FetchBufferBytes` | dirty and buffered bytes of `tierstore-fetch` | the bound today | at the existing points | as their items | never | as today, with the numbers | per process |
 | `IdleTreeBytes`, `RecordBytes` | bytes of idle trees in memory; bytes of records | 4 GiB each; their accounts (held, limit, refused) exist and are adopted, not doubled | at the existing points | as their items | as today | as today, with the numbers | per process |
 
-The lanes of the blocking threads and the permits of `max_concurrent_puts` are exported as
-sources read at scrape time.
+The lanes of the blocking threads and the permits of `max_concurrent_puts` are read at scrape
+time by their own families (`tierstore_blocking_calls_*`, `tierstore_s3_bodies_*`): the closed list
+of resources has no member for either, so they are not rows of the manager.
 
 ## 7. Budgets at start
 
@@ -337,7 +338,8 @@ connections still wait in the kernel backlog; no source and no staged file is ev
 
 To check while building (each finding goes in its pull request): the count of live tree sessions
 for each pack during a burst, which section 7 infers; the macOS in-process entry's one descriptor
-(from the code); the cap of the fs core's cache-file descriptors; that
+(from the code); the cap of the fs core's cache-file descriptors (step 20: there is none, see the
+carve-outs); that
 `ServedTrees::mounted()` can learn the `HolderId` that the client's connection is given before
 `Tree::open`; whether the conformance cases of `EntryStore` need the new default methods.
 

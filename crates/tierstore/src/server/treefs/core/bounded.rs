@@ -6,11 +6,14 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+
+use tierstore_limits::Resource;
 
 use crate::server::local_cache::fs_bounds::FsBounds;
 
 use super::super::fills::Report;
+use super::limits::Noted;
 use super::{Core, locked};
 
 /// The most directories [`KnownDirs`] holds. A directory is a path of about 100 bytes and its
@@ -41,9 +44,10 @@ pub(super) const MOST_TREE_READS: usize = 32;
 /// [`MOST_KNOWN_DIRS`] entries, the next directory that is new clears the map first and is kept as
 /// its first entry; each clear is counted.
 pub(super) struct KnownDirs {
-    dirs: Mutex<HashMap<u64, String>>,
+    /// Shared with the resource manager, which reads its length at each export (`core/limits.rs`).
+    pub(super) dirs: Arc<Mutex<HashMap<u64, String>>>,
     /// The most entries.
-    most: AtomicUsize,
+    pub(super) most: AtomicUsize,
     /// The times the map was cleared at its bound.
     cleared: AtomicU64,
 }
@@ -51,7 +55,7 @@ pub(super) struct KnownDirs {
 impl Default for KnownDirs {
     fn default() -> Self {
         Self {
-            dirs: Mutex::default(),
+            dirs: Arc::default(),
             most: AtomicUsize::new(MOST_KNOWN_DIRS),
             cleared: AtomicU64::new(0),
         }
@@ -168,23 +172,27 @@ impl ReadCounts {
 /// fill of a manifest after it has what is left of that time, and a manifest the cache holds is
 /// read whatever the time.
 pub(super) struct TreeReads {
-    /// The reads that run.
-    running: Mutex<usize>,
+    /// The reads that run; shared with the resource manager, which reads it at each export
+    /// (`core/limits.rs`).
+    pub(super) running: Arc<Mutex<usize>>,
     /// Told when a permit is given back.
     freed: Condvar,
     /// The most reads that run at once.
-    most: AtomicUsize,
+    pub(super) most: AtomicUsize,
     /// The reads waiting for a permit now.
     waiting: AtomicU64,
+    /// The process's resource manager, once the core is given it, told of each read that waits.
+    pub(super) limits: Noted,
 }
 
 impl Default for TreeReads {
     fn default() -> Self {
         Self {
-            running: Mutex::new(0),
+            running: Arc::new(Mutex::new(0)),
             freed: Condvar::new(),
             most: AtomicUsize::new(MOST_TREE_READS),
             waiting: AtomicU64::new(0),
+            limits: Noted::default(),
         }
     }
 }
@@ -205,6 +213,9 @@ impl TreeReads {
     /// A permit for a read, waiting for one to be given back.
     pub(super) fn enter(&self) -> ReadPermit<'_> {
         let mut running = locked(&self.running);
+        if *running >= self.most.load(Ordering::Acquire) {
+            self.limits.waited(Resource::TreeReads);
+        }
         while *running >= self.most.load(Ordering::Acquire) {
             let _ = self.waiting.fetch_add(1, Ordering::AcqRel);
             running = self
