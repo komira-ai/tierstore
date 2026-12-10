@@ -47,6 +47,7 @@ fn opened(
             retry_max: Duration::from_millis(1),
             max_records: NonZeroUsize::new(max_records).unwrap(),
         },
+        ..OutboxSettings::at("/unused".into())
     };
     let upstream: Arc<dyn Backend> = upstream.clone();
     let open = vec![OpenPrefix {

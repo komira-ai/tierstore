@@ -7,7 +7,10 @@
 //! at the level it asked for or a stronger one, never a weaker one. A write whose key is under a
 //! prefix open to write-behind, on a node whose cache has an outbox, and that asks for `page` or
 //! `disk` (or whose policy sets it) goes behind: it is answered once the outbox has it, at the
-//! level it asked for (`server::ops::behind`). No prefix is open while `writers = "node"` is
+//! level it asked for (`server::ops::behind`). On a node with an outbox, a `PUT` or `DELETE` of
+//! an object at `hot` or `cold`, or at no level, is a barrier: it is sent upstream only once the
+//! records of its order group, and of its key, written behind before it have passed
+//! (`server::outbox::node::barrier`). No prefix is open while `writers = "node"` is
 //! refused at load, so in this release every write the front takes reaches the node's upstream
 //! before it is answered, as before, and the level a write reaches is the node's own: `cold` on a
 //! cache node whose `local_cache.upstream_level` says its upstream is the final store, and `hot`
@@ -30,6 +33,7 @@ use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use hyper::http::request::Parts;
 use serde::Deserialize;
 
+use crate::outbox_copier::Group;
 use crate::server::ServerConfig;
 use crate::server::local_cache::{CacheConfig, LocalCache};
 use crate::server::outbox::format::Level;
@@ -72,7 +76,7 @@ impl AckLevel {
     }
 
     /// The level whose name is `name`, if one is.
-    fn named(name: &str) -> Option<Self> {
+    pub(in crate::server) fn named(name: &str) -> Option<Self> {
         [Self::Page, Self::Disk, Self::Hot, Self::Cold]
             .into_iter()
             .find(|level| level.as_str() == name)
@@ -141,6 +145,7 @@ fn level_of(
 /// What `dispatch` answers to the request `parts` of `target` on a server with the settings
 /// `config`, naming in its header the level a write reached (`level_of`); a request whose level
 /// is refused is answered with the refusal, and `dispatch` is not called, so no body is read.
+/// `dispatch` is told where a `PUT` or `DELETE` of an object goes ([`Route`]).
 ///
 /// # Errors
 /// The refusal of `level_of`, or the error `dispatch` answers with.
@@ -148,19 +153,66 @@ pub(in crate::server) async fn answered<F>(
     config: &ServerConfig,
     parts: &Parts,
     target: Target,
-    dispatch: impl FnOnce(Target, Option<WriteBehind>) -> F,
+    dispatch: impl FnOnce(Target, Route) -> F,
 ) -> Result<Answer, S3Error>
 where
     F: Future<Output = Result<Answer, S3Error>>,
 {
     let level = level_of(config, parts, &target)?;
-    let behind = match &target {
-        Target::Object(key) if level.is_some() => behind_of(config, key, asked(&parts.headers)?),
-        _ => None,
+    let writes = matches!(parts.method, Method::PUT | Method::DELETE);
+    let route = match &target {
+        Target::Object(key) if writes => {
+            let asked = asked(&parts.headers)?;
+            Route {
+                behind: behind_of(config, key, asked),
+                barrier: barrier_of(config, key, asked),
+            }
+        }
+        _ => Route::default(),
     };
-    dispatch(target, behind)
+    dispatch(target, route)
         .await
         .map(|answer| stamped(answer, level))
+}
+
+/// Where a `PUT` or `DELETE` of an object goes: behind, or through after the barrier of its order
+/// group; neither for every other request, and for a write on a node with no outbox.
+#[derive(Default)]
+pub(in crate::server) struct Route {
+    /// The outbox and the place in it, for a write that may go behind.
+    pub(in crate::server) behind: Option<WriteBehind>,
+    /// The barrier, for a write at `hot` or `cold`, or at no level.
+    pub(in crate::server) barrier: Option<Barrier>,
+}
+
+/// A write that is a barrier (`docs/design/ack-levels.md` 5.2): it is sent upstream only once
+/// the records of its order group, and of its key, committed before it arrived have passed.
+pub(in crate::server) struct Barrier {
+    /// The node's outbox.
+    pub(in crate::server) outbox: Arc<Outbox>,
+    /// The order group of the write's key.
+    pub(in crate::server) group: Group,
+}
+
+/// The barrier of a write of `key` that asked for `asked` (or none) on a server with the
+/// settings `config`: on a node whose cache has an outbox, a write whose level, asked or set by
+/// the key's policy, is `hot`, `cold` or none. A write that asked for `page` or `disk` names
+/// nothing, and is no barrier wherever it goes.
+pub(in crate::server) fn barrier_of(
+    config: &ServerConfig,
+    key: &str,
+    asked: Option<AckLevel>,
+) -> Option<Barrier> {
+    let cache = config.cache.as_ref()?;
+    let level = asked.or_else(|| set_for(cache.config(), key));
+    if level.is_some_and(|level| level < AckLevel::Hot) {
+        return None;
+    }
+    let outbox = cache.outbox()?;
+    Some(Barrier {
+        outbox: Arc::clone(outbox),
+        group: outbox.group_of(key),
+    })
 }
 
 /// A write that may go behind: the outbox, and where in it.

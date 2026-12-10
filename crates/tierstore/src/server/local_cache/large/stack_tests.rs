@@ -137,6 +137,7 @@ pub(super) fn parts(
         disk: disk(1 << 40, 1 << 39),
         free_floor: 10,
         read_buffers: super::READ_BUFFERS,
+        limits: tierstore_limits::Manager::unlimited(),
         keep_until_named: false,
     }
 }

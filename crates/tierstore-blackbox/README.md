@@ -539,7 +539,14 @@ program.
 
 Its steps, each printed `PASS <step>: ...` or `FAIL <step>: ...` (`src/mac/check.rs`). The first
 failure ends the run, followed by the last 20 lines of the node's standard error (`LOG ...`), and
-the node is stopped:
+the node is stopped. One step can be skipped, printed `SKIP <step>: <why>`: `mount taken away while
+the node holds more than 10240 descriptors` holds its connections at descriptors numbered 10240 and
+up, so it runs only where the check's soft limit, once raised, reaches 20640. A job of the farm's
+Macs is held to its share of the host's open-file table, 2457 descriptors to each of its processes
+and to all of them together (komira-ai/jobscheduler#1439 and #1440), so there the step is skipped
+and the check goes on; what it guards, that the node's commands start while no descriptor below
+10240 is free, is tested on macOS by the node's own test
+`a_command_runs_while_no_descriptor_below_10240_is_free` (`crates/tierstore/src/server/treefs/nfs/spawn_fds_tests.rs`):
 
 | step | what it does | fails when |
 |---|---|---|
@@ -558,7 +565,7 @@ the node is stopped:
 | `stop` | `SIGTERM` | the node does not end within 210 s (launchd's `ExitTimeOut`), ends with another status than 0, or leaves something mounted at its mount point |
 | `a start whose mount cannot be made` | a second node, its files below `<root>/u` and its mount point (of the `fs` interface and the mount provider) `/private/var/empty`: a directory of root's on every Mac, outside the job's directory, which no other account may mount on and which tierstore refuses before `mount_nfs` (the mount point is not the mount user's); then 180 looks a second apart; then `SIGTERM` | the node prints no start line within 60 s (no front bound), or ends first; at a look the process the check started has ended, `/readyz` is not 503 `not mounted: /private/var/empty (<why>)` (after the first look the reason without its why also passes: a look of tierstore's watch sets it while it tries the mount), or tierstore's mount is listed there; the stop fails as `stop` does |
 
-It exits 0 when every step passed, 1 when one failed, and 2 when its one argument (the root,
+It exits 0 when every step passed or was skipped, 1 when one failed, and 2 when its one argument (the root,
 absolute) is refused or it runs as root.
 
 A release whose Mac binary cannot mount fails `start`. A release before komira-ai/tierstore#656

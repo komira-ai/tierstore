@@ -89,6 +89,13 @@ impl Commit<'_> {
     /// name it had; the staged file is removed. Any other answer leaves the file staged, so that
     /// the same rename can be made again.
     ///
+    /// The name is charged to the store's budget of committed names, which never refuses it: at
+    /// the budget, the table's lock is let go while the manager lets go of the oldest names (its
+    /// kind of them takes the lock itself), then taken again and the name charged, over the
+    /// budget if none could go (`store_limits.rs`). The file stays marked as committed meanwhile,
+    /// so that no other commit of its key begins; the replacement of a committed name of the same
+    /// name is looked for again once the lock is taken again.
+    ///
     /// # Errors
     /// [`PutError::ExistsDifferent`], [`PutError::Checksum`], [`PutError::TooLarge`] or
     /// [`PutError::Upstream`], for those answers.
@@ -103,12 +110,30 @@ impl Commit<'_> {
         self.done = true;
         let store = self.store;
         let mut table = locked(&store.table);
+        let mut room_made = false;
+        let reserved = loop {
+            if let Some(earlier) = table.id_of(&self.dir, &self.name) {
+                let _ = table.take(earlier);
+                table.note(&Record::Remove { id: earlier });
+            }
+            match store.reserve_name() {
+                Ok(reserved) => break Some(reserved),
+                Err(over) if room_made => {
+                    tracing::warn!(
+                        "tierstore fs: a committed name is kept over the budget, as no older name \
+                         could go ({over})"
+                    );
+                    break None;
+                }
+                Err(_) => {
+                    drop(table);
+                    store.make_room_for_name();
+                    room_made = true;
+                    table = locked(&store.table);
+                }
+            }
+        };
         let _ = table.take(self.id);
-        if let Some(earlier) = table.id_of(&self.dir, &self.name) {
-            let _ = table.take(earlier);
-            table.note(&Record::Remove { id: earlier });
-        }
-        table.make_room_for_committed();
         let ms = store.clock.now();
         table.note(&Record::Commit {
             id: self.id,
@@ -117,6 +142,9 @@ impl Commit<'_> {
             size: self.size,
             ms,
         });
+        // The name's charge moves to the lease of every committed name, which the insert charges;
+        // the table's lock is held throughout, and only under it are committed names charged.
+        drop(reserved);
         table.insert(
             self.id,
             Entry {

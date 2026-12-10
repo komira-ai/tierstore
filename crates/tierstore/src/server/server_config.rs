@@ -168,6 +168,10 @@ pub struct ServerConfig {
     /// `/metricz` shows: the binary's servers give those of their process; None (the default)
     /// shows none.
     pub(crate) blocking: Option<Arc<crate::blocking::Slots>>,
+    /// The gauges of the kernel's queue of the mount's FUSE connection (`treefs/kernel_queue.rs`),
+    /// which `/metricz` shows: a cache node that serves a mount gives those of its connection;
+    /// None (the default) shows none.
+    pub(crate) fuse_queue: Option<super::metricz::Gauges>,
     /// The process's manager of its resources (`limits`), whose budgets and carve-outs `/metricz`
     /// shows: the binary's servers give that of their process; None (the default) shows none.
     pub(crate) limits: Option<tierstore_limits::Manager>,
@@ -228,6 +232,7 @@ impl ServerConfig {
             rate_clock: Arc::new(MonotonicClock::new()),
             tls: None,
             blocking: None,
+            fuse_queue: None,
             limits: None,
         }
     }

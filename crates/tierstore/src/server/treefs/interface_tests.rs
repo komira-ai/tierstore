@@ -640,6 +640,73 @@ async fn a_cache_node_says_ready_to_its_service_manager_with_or_without_a_mount(
     );
 }
 
+/// Asserts that `/metricz` of a node that serves a mount shows the kernel's queue of the mount's
+/// connection, read from the kernel's files at each scrape, and that a node without a mount shows
+/// none of it. Catches a scrape that keeps a number from an earlier scrape, and a node that shows
+/// the figures with no mount.
+#[test]
+fn metricz_shows_the_kernel_queue_of_the_connection_of_the_mount() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let node = FsNode::new("tsfs-one-queue");
+    let fs = node.settings("", "", "127.0.0.1:0").fs.unwrap();
+    left_state(&fs);
+    let (stored, kept) = fakedev::pair();
+    let kernel = node.kernel(true);
+    let files = kernel.connections.join(CONNECTION);
+    std::fs::write(files.join("waiting"), "412\n").unwrap();
+    std::fs::write(files.join("max_background"), "1024\n").unwrap();
+    std::fs::write(files.join("congestion_threshold"), "768\n").unwrap();
+    let queue = |waiting: u64| {
+        format!(
+            "# TYPE tierstore_fuse_kernel_waiting gauge\n\
+             tierstore_fuse_kernel_waiting {waiting}\n\
+             # TYPE tierstore_fuse_kernel_max_background gauge\n\
+             tierstore_fuse_kernel_max_background 1024\n\
+             # TYPE tierstore_fuse_kernel_congestion_threshold gauge\n\
+             tierstore_fuse_kernel_congestion_threshold 768\n"
+        )
+    };
+    runtime.block_on(async {
+        let manager = FakeManager::start(&node.dir.path().join("queue.sock"));
+        let on_platform = platform(&manager, Some(stored.as_raw_fd()), kernel);
+        let mut adopter = start_on(node.settings("", "", "127.0.0.1:0"), memory(), on_platform);
+        let addresses = within("the adopter serves", &mut adopter.bound)
+            .await
+            .unwrap();
+        assert_answers(&kept, 2);
+        let (status, text) = probe(addresses.s3, "/metricz").await;
+        assert_eq!(status, 200);
+        assert!(text.contains(&queue(412)), "{text}");
+        std::fs::write(files.join("waiting"), "0\n").unwrap();
+        let (_, text) = probe(addresses.s3, "/metricz").await;
+        assert!(text.contains(&queue(0)), "{text}");
+        stop(adopter).await.unwrap();
+
+        let settings = settings_from_text(&node.node.text("", ""), QUICK)
+            .unwrap()
+            .into_cache()
+            .unwrap();
+        let manager = FakeManager::start(&node.dir.path().join("none.sock"));
+        let system = OnSystem {
+            service: Some(Service::on(
+                None,
+                platform(&manager, None, node.kernel(false)),
+            )),
+            nfs: None,
+        };
+        let mut started = start(settings, memory(), system);
+        let addresses = within("the node serves", &mut started.bound).await.unwrap();
+        let (status, text) = probe(addresses.s3, "/metricz").await;
+        assert_eq!(status, 200);
+        assert!(!text.contains("tierstore_fuse_kernel_"), "{text}");
+        stop(started).await.unwrap();
+    });
+}
+
 /// Asserts the exit status of a start whose mount was refused: 3 for a cache directory on a stacked
 /// file system, as `tierstore fs` says, and 1 for any other refusal.
 #[test]

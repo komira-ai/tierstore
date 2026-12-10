@@ -23,12 +23,16 @@
 //!   above the floor enter the index and the copier, so a restart copies again only what had not
 //!   passed. A record of a kind this release cannot read but must keep holds the floor below it,
 //!   and while one is live the outbox takes no write.
+//! - **Barriers.** A write through, and a flush, wait for the records of their order group
+//!   committed before them ([`barrier`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -50,6 +54,8 @@ use crate::outbox_copier::{
 };
 use crate::{Backend, Clock, Error, Listed, Meta, PartBody, Sleeper, TreeDigest, blocking};
 
+pub(crate) mod barrier;
+
 /// The lanes of an outbox, over its directory.
 type OutboxLanes = Lanes<Arc<dyn LaneFiles>>;
 
@@ -62,17 +68,36 @@ pub(crate) struct OutboxSettings {
     pub(crate) lanes: LaneConfig,
     /// The copier's settings; its `max_records` bounds the records not yet passed.
     pub(crate) copier: CopierConfig,
+    /// The most a barrier waits for the records before it (`barrier_wait`, 5.2).
+    pub(crate) barrier_wait: Duration,
+    /// Every policy's prefix and the order group it names: the group of a barrier's key.
+    pub(crate) ordered: Vec<Ordered>,
 }
 
 impl OutboxSettings {
-    /// An outbox in `path` with the defaults of the design.
+    /// The most a barrier waits by default: 30 s.
+    pub(crate) const BARRIER_WAIT: Duration = Duration::from_secs(30);
+
+    /// An outbox in `path` with the defaults of the design, and no policy.
     pub(crate) fn at(path: PathBuf) -> Self {
         Self {
             path,
             lanes: LaneConfig::default(),
             copier: CopierConfig::default(),
+            barrier_wait: Self::BARRIER_WAIT,
+            ordered: Vec::new(),
         }
     }
+}
+
+/// A policy's prefix and the order group it names with `order` (none: its own), for the order
+/// group of a barrier's key (5.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Ordered {
+    /// The policy's prefix.
+    pub(crate) prefix: String,
+    /// The order group it names; none for its own.
+    pub(crate) order: Option<String>,
 }
 
 /// A prefix whose keys may be written behind: a policy with `writers = "node"`, and its order
@@ -101,13 +126,20 @@ impl Behind {
     }
 }
 
-/// The copier's name of the order group of a record under `open`.
-fn copy_group(open: Option<&OpenPrefix>, header_group: &str) -> Group {
-    match open {
-        _ if !header_group.is_empty() => Group(format!("order:{header_group}")),
-        Some(open) => Group(format!("prefix:{}", open.prefix)),
-        None => Group("prefix:".to_owned()),
+/// The copier's name of an order group: the one `order` names, if it names one, or else the own
+/// group of the policy of `prefix`.
+fn order_group(prefix: &str, order: Option<&str>) -> Group {
+    match order.filter(|order| !order.is_empty()) {
+        Some(order) => Group(format!("order:{order}")),
+        None => Group(format!("prefix:{prefix}")),
     }
+}
+
+/// The copier's name of the order group of a record under `open` whose header names
+/// `header_group` (empty for the policy's own).
+fn copy_group(open: Option<&OpenPrefix>, header_group: &str) -> Group {
+    let prefix = open.map_or("", |open| open.prefix.as_str());
+    order_group(prefix, Some(header_group))
 }
 
 /// What [`Outbox::reserve`] decides for a write.
@@ -415,12 +447,18 @@ pub(crate) struct Outbox {
     shared: Arc<Shared>,
     copier: Arc<Copier>,
     open: Vec<OpenPrefix>,
+    ordered: Vec<Ordered>,
+    barrier_wait: Duration,
+    sleeper: Arc<dyn Sleeper>,
+    /// The barriers waiting now.
+    barriers: AtomicUsize,
 }
 
 impl Outbox {
     /// Opens the outbox of `files`: replays it if its directory is there (6.4), and makes nothing
     /// if it is not. The keys under `open` may be written behind; the copier copies to
-    /// `upstream`, timing its retries by `clock` and waiting through `sleeper`.
+    /// `upstream`, timing its retries, and the barriers their deadlines, by `clock` and waiting
+    /// through `sleeper`.
     ///
     /// # Errors
     /// The directory cannot be listed or replayed, or its floor file does not read.
@@ -501,7 +539,7 @@ impl Outbox {
             state: Mutex::new(state),
         });
         let bodies = Arc::new(LaneBodies(Arc::clone(&shared)));
-        let copier = Copier::new(upstream, bodies, clock, sleeper, copier_config);
+        let copier = Copier::new(upstream, bodies, clock, Arc::clone(&sleeper), copier_config);
         for record in records {
             // The copier's bound counts every replayed record, so this logs only a fault.
             let _ = copier.commit(record).inspect_err(|error| {
@@ -520,6 +558,10 @@ impl Outbox {
             shared,
             copier: Arc::new(copier),
             open,
+            ordered: settings.ordered.clone(),
+            barrier_wait: settings.barrier_wait,
+            sleeper,
+            barriers: AtomicUsize::new(0),
         })
     }
 

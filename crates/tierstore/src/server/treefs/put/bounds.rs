@@ -2,20 +2,24 @@
 //! them (`local_cache/fs_holders.rs`, the `put_*` holders).
 //!
 //! - [`MOST_READDIR_ITEMS`]: the entries one READDIR or READDIRPLUS call lists.
-//! - [`MOST_STAGED`]: the staged files of the store, each with an open descriptor.
-//! - [`MOST_COMMITTED`]: the committed names the store shows until their TTL.
+//! - [`MOST_STAGED`]: the staged files of the store, each with an open descriptor (the budget of
+//!   the store's manager, `store_limits.rs`).
+//! - [`MOST_COMMITTED`]: the committed names the store shows until their TTL (likewise).
 //! - [`MOST_PUT_DIRS`]: the directories the kernel was told of.
 //!
 //! Each is a constant of the release, not a key of the file. At a bound nothing is dropped
 //! silently: a listing stops at a short page that is not the end, a create is refused with the
-//! errno of the directory's own quota (`EDQUOT`), a commit evicts the oldest committed name, and a
-//! new directory lets go of the least recently named that may go (one and a small batch more), or,
-//! when none may, is told `ENOENT` (a `mkdir`, `EDQUOT`); each is counted.
+//! errno of the directory's own quota (`EDQUOT`), a commit evicts the oldest committed names (one
+//! and a small batch more), and a new directory lets go of the least recently named that may go
+//! (likewise), or, when none may, is told `ENOENT` (a `mkdir`, `EDQUOT`); each is counted.
 
 #[cfg(any(target_os = "linux", test))]
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use super::journal::Record;
+#[cfg(any(target_os = "linux", test))]
+use tierstore_limits::Resource;
+
+#[cfg(any(target_os = "linux", test))]
 use super::store::Table;
 
 /// The most entries, `.` and `..` included, one call of `readdir` gives: 4096. An entry is a name
@@ -32,16 +36,22 @@ pub(super) const MOST_READDIR_ITEMS: usize = 4096;
 /// (65 MiB in all, inferred). A healthy job commits or removes its files within minutes, so a node
 /// that takes 300 job starts a minute holds a few tens of thousands at the most; a runaway that
 /// stages and never ends a file reaches the bound in minutes, not in the 12 hours of the stage TTL.
-/// Past it a create is refused with the error `max_dir_files` gives (`EDQUOT`), before a file or a
-/// journal line is written, and a file's end (an unlink, a commit, the sweep) makes room.
+/// It is the budget of staged files of the store's manager unless the process carved fewer
+/// descriptors out for them (an eighth of its descriptors, `server/limits.rs`). Past it a create is
+/// refused with the errno `max_dir_files` gives (`EDQUOT`) and a text that names the budget, what
+/// is held and what was needed, before a file or a journal line is written, and a file's end (an
+/// unlink, a commit, the sweep) makes room. A start keeps every staged file it finds, over the
+/// budget if they are more.
 pub(super) const MOST_STAGED: usize = 131_072;
 
 /// The most committed names the store holds: 262,144. A committed name stays 10 minutes
 /// (`fs.put.committed_ttl_secs`), so 300 job starts a minute leave the names of 3,000 jobs, at about
 /// 87 names each (an assumption, not a measure: the count of a job's files is the job's); each is a
-/// small entry (about 300 bytes, 80 MiB in all, inferred). Past it a commit first evicts the oldest
-/// committed name, which a lookup then answers as one that expired (`ENOENT`); no commit is refused
-/// for it.
+/// small entry (about 300 bytes, 80 MiB in all, inferred). It is the budget of committed names of
+/// the store's manager: past it a commit first evicts the oldest committed names (one and a small
+/// batch more, never below 80% of it), which a lookup then answers as ones that expired
+/// (`ENOENT`); no commit is refused for it. A sweep that finds more than 90% of it evicts the
+/// oldest down to 80%.
 pub(super) const MOST_COMMITTED: usize = 262_144;
 
 /// The most directories the kernel is told of at once: 65,536, each about 200 bytes with the order
@@ -139,46 +149,25 @@ impl Listings {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 impl Table {
-    /// Whether one more staged file would pass the bound; counts the refusal if so.
-    pub(super) fn staged_full(&mut self) -> bool {
-        let full = self.bodies.len() >= self.most_staged;
-        if full {
-            self.staged_refused += 1;
-        }
-        full
-    }
-
-    /// Evicts the oldest committed names, and counts them, until one more fits in the bound.
-    pub(super) fn make_room_for_committed(&mut self) {
-        let most = self.most_committed;
-        while let Some(&(_, id)) = self
-            .committed_order
-            .first()
-            .filter(|_| self.committed_order.len() >= most)
-        {
-            let _ = self.take(id);
-            self.note(&Record::Remove { id });
-            self.committed_evicted += 1;
-        }
-    }
-
-    #[cfg(any(target_os = "linux", test))]
-    /// What the staged files hold now.
+    /// What the staged files hold now: the manager's numbers; `refused` counts the creates
+    /// refused for the budget.
     pub(super) fn staged_gauge(&self) -> Gauge {
+        let row = self.limits.row(Resource::StagedFiles);
         Gauge {
-            held: self.bodies.len(),
-            limit: self.most_staged,
-            refused: self.staged_refused,
+            held: usize::try_from(row.held).unwrap_or(usize::MAX),
+            limit: usize::try_from(row.budget).unwrap_or(usize::MAX),
+            refused: row.refusals,
         }
     }
 
-    #[cfg(any(target_os = "linux", test))]
-    /// What the committed names hold now; `refused` counts those evicted.
+    /// What the committed names hold now; `refused` counts those evicted for the budget.
     pub(super) fn committed_gauge(&self) -> Gauge {
+        let row = self.limits.row(Resource::CommittedNames);
         Gauge {
-            held: self.committed_order.len(),
-            limit: self.most_committed,
+            held: usize::try_from(row.held).unwrap_or(usize::MAX),
+            limit: usize::try_from(row.budget).unwrap_or(usize::MAX),
             refused: self.committed_evicted,
         }
     }

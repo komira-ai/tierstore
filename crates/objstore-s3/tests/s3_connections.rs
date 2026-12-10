@@ -3,7 +3,8 @@
 //! of an endpoint opens no more connections to it than the pool, the rest wait in the store's
 //! queue and are served as places come free, and the connections close once idle; a request past
 //! the queue is refused at once, and one that waits its limit fails, neither sent; an answer whose
-//! body is held holds its connection, and lets it go when dropped; a request whose endpoint has no
+//! body is held holds its connection, and lets it go when dropped; the pools count each read's
+//! wait, its answer by outcome and the time it held its place; a request whose endpoint has no
 //! place free is sent to another endpoint that has one.
 //!
 //! No test reads a clock to pass or fail: each waits for the services' counts and the store's
@@ -20,7 +21,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use objstore_s3::s3::fake::{FakeS3, Serving};
-use objstore_s3::s3::{NoConnection, S3Store, S3Tuning};
+use objstore_s3::s3::{NoConnection, Outcome, RequestOp, S3Store, S3Tuning};
 use objstore_s3::{ByteRange, Capabilities, ObjectKey, ObjectStore, ObjectStoreError};
 
 /// How many reads a burst sends at once.
@@ -248,6 +249,40 @@ async fn a_held_answer_holds_its_connection_until_it_is_dropped() {
     assert_eq!(store.connection_counts().in_use[0].1, 0);
     let read = holder.get_range(&object, range()).await.unwrap();
     assert_eq!(&read[..], b"byte");
+}
+
+/// Asserts that the pools count each read a store sends in their times: the GET of an object it
+/// holds took a place (one more wait) and is counted under `get` and `2xx` as its headers arrive;
+/// the time it held its place is counted only once its answer, body and all, is dropped; and the
+/// GET of a key the store does not have is counted under `get` and `4xx`. Counts only, never a
+/// time. Catches a store whose requests take places but leave the pools' times empty, and a held
+/// time counted while the answer still holds the place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_counts_its_wait_its_answer_and_the_time_it_held_its_place() {
+    let fake = FakeS3::start().await;
+    let store = S3Store::new_tuned(fake.config(caps()), S3Tuning::default()).unwrap();
+    let pools = store.connections();
+    let object = key(0);
+    store
+        .put_new(&object, Bytes::from_static(b"bytes"), None)
+        .await
+        .unwrap();
+    let waits = pools.wait_times().count;
+    let held = store.get_stream(&object, None).await.unwrap();
+    assert_eq!(pools.wait_times().count, waits + 1);
+    let answered = pools.answer_times(RequestOp::Get, Outcome::Success);
+    assert_eq!(answered.count, 1);
+    assert_eq!(
+        pools.held_times(RequestOp::Get).count,
+        0,
+        "the answer still holds its place"
+    );
+    drop(held);
+    assert_eq!(pools.held_times(RequestOp::Get).count, 1);
+    let missing = store.get_range(&key(1), range()).await;
+    assert!(missing.is_err());
+    let not_found = pools.answer_times(RequestOp::Get, Outcome::ClientError);
+    assert_eq!(not_found.count, 1);
 }
 
 /// Asserts that two stores sharing their connections take them from one pool: with one place, an
