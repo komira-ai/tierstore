@@ -8,7 +8,7 @@ use super::held;
 use super::queue::{d, manager, two};
 use super::store::{setup, with};
 use super::task::{GiveUp, Held, Lost, Task, never};
-use crate::Resource::{Descriptors, Memory};
+use crate::Resource::{CacheDisk, Descriptors, Memory};
 use crate::{Charge, Manager, Why};
 
 /// A request behind the head that leaves wakes nobody; the head that leaves last empties the
@@ -330,24 +330,24 @@ fn a_younger_head_needing_none_of_what_an_older_head_needs_is_not_held_back() {
     assert_eq!(older.ready().unwrap().charge(), large);
 }
 
-/// A request whose room-making frees its first resource and finds its second held by items in
-/// use waits in the queue of the second, and giving up is refused with the second's numbers.
-/// Catches a refusal that names the resource the request lacked at first rather than the one
-/// it waited for.
+/// A request whose room-making frees its first resource and finds none of its second to free
+/// (no item holds cache disk, which a reservation fills) waits in the queue of the second, and
+/// giving up is refused with the second's numbers. Catches a refusal that names the resource the
+/// request lacked at first rather than the one it waited for.
 #[test]
 fn a_request_that_gives_up_waiting_for_its_second_resource_is_refused_with_its_numbers() {
     let builder = Manager::builder()
         .budget(Descriptors, 100, "test")
-        .budget(Memory, 1000, "test");
+        .budget(CacheDisk, 1000, "test");
     let (m, store, kind) = with(builder, 64);
     store.fill(&m, kind, 100, 1);
-    let _memory = m.try_reserve(&Charge::of(Memory, 1000)).unwrap();
+    let _disk = m.try_reserve(&Charge::of(CacheDisk, 1000)).unwrap();
     let give_up = GiveUp::new();
-    let both = d(10).and(Memory, 100);
+    let both = d(10).and(CacheDisk, 100);
     let mut waiting = Task::new(m.admit(&both, give_up.future()));
     waiting.pending();
-    assert_eq!(m.waiting(Memory), (1, 100));
-    assert_eq!((m.row(Descriptors).waits, m.row(Memory).waits), (0, 1));
+    assert_eq!(m.waiting(CacheDisk), (1, 100));
+    assert_eq!((m.row(Descriptors).waits, m.row(CacheDisk).waits), (0, 1));
     // The 10 descriptors it lacked and the batch of 16 more were let go; none is held for it.
     assert_eq!(held(&m, Descriptors), 74);
     give_up.fire();
@@ -359,11 +359,11 @@ fn a_request_that_gives_up_waiting_for_its_second_resource_is_refused_with_its_n
             refusal.held,
             refusal.needed
         ),
-        (Memory, 1000, 1000, 100)
+        (CacheDisk, 1000, 1000, 100)
     );
     assert_eq!(refusal.why, Why::WaitedOut);
     assert_eq!(
-        (m.row(Descriptors).refusals, m.row(Memory).refusals),
+        (m.row(Descriptors).refusals, m.row(CacheDisk).refusals),
         (0, 1)
     );
 }
