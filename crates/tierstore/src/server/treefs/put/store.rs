@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rustix::fs::{AtFlags, Mode, OFlags};
+use tierstore_limits::Manager;
 
 use super::error::PutError;
 use super::hasher::InlineHash;
@@ -284,14 +285,23 @@ pub(in crate::server) struct StagedStore {
     /// write.
     #[cfg(test)]
     pub(super) failing_writes: Mutex<Vec<rustix::io::Errno>>,
+    /// The manager of the staged files and the committed names (`store_limits.rs`).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "nothing is charged to it until the next commit")
+    )]
+    pub(super) limits: Manager,
     /// The names, the handles and the journal.
-    pub(super) table: Mutex<Table>,
+    pub(super) table: Arc<Mutex<Table>>,
     /// Held for the whole of a rewrite of the journal, so that one runs at a time; no request
     /// takes it.
     pub(super) rewriting: Mutex<()>,
     /// Called in a compaction while the journal's new file is written, outside the table's lock.
     #[cfg(test)]
     pub(super) while_rewriting: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Called in a commit's finish once the table's lock is let go.
+    #[cfg(test)]
+    pub(super) while_making_room: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl std::fmt::Debug for StagedStore {

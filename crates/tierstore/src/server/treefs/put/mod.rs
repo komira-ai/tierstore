@@ -62,6 +62,7 @@ mod replay;
 #[cfg(any(target_os = "linux", test))]
 pub(in crate::server) mod space;
 mod store;
+pub(in crate::server) mod store_limits;
 mod sweep;
 #[cfg(any(target_os = "linux", test))]
 mod upload;

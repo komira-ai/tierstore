@@ -128,6 +128,11 @@ impl Commit<'_> {
             },
         );
         drop(table);
+        #[cfg(test)]
+        {
+            let hook = locked(&store.while_making_room).clone();
+            let _ = hook.map(|hook| hook());
+        }
         store.remove_stage_file(self.id);
         Ok(())
     }

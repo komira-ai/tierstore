@@ -40,6 +40,8 @@ pub(in crate::server) struct SweepReport {
     pub committed: u64,
     /// Files a start found with no entry.
     pub orphans: u64,
+    /// Committed names let go of from above the high mark of their budget down to the low mark.
+    pub trimmed: u64,
 }
 
 /// Milliseconds of `duration`, at most `u64::MAX`.

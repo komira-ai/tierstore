@@ -24,6 +24,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use rustix::fs::{Mode, OFlags};
+use tierstore_limits::Manager;
 
 use super::bounds::{MOST_COMMITTED, MOST_STAGED};
 use super::error::OpenError;
@@ -197,6 +198,7 @@ impl StagedStore {
         cache: &Path,
         clock: Arc<dyn Clock>,
         (disk, room): (Arc<dyn Disk>, Room),
+        limits: Manager,
     ) -> Result<(Self, Replayed), OpenError> {
         check_prefixes(&settings.prefixes).map_err(OpenError::Prefix)?;
         let at = |path: &Path| {
@@ -299,10 +301,13 @@ impl StagedStore {
             room,
             #[cfg(test)]
             failing_writes: Mutex::new(Vec::new()),
-            table: Mutex::new(table),
+            limits,
+            table: Arc::new(Mutex::new(table)),
             rewriting: Mutex::new(()),
             #[cfg(test)]
             while_rewriting: Mutex::new(None),
+            #[cfg(test)]
+            while_making_room: Mutex::new(None),
         };
         Ok((store, replayed))
     }
