@@ -51,6 +51,8 @@ pub enum Resource {
     ConcurrentReadBytes,
     /// Bytes of the fetch engine's buffers.
     FetchBufferBytes,
+    /// Bytes of the tree lists that the mount provider's preparations hold in memory.
+    TreeLists,
 }
 
 /// How a resource's budget is shared while a successor and its predecessor run at once.
@@ -67,7 +69,7 @@ pub enum Overlap {
 
 impl Resource {
     /// The number of resources.
-    pub const COUNT: usize = 22;
+    pub const COUNT: usize = 23;
 
     /// Every resource, in the order of the declaration (the order of rendering and of charging).
     pub const ALL: [Resource; Resource::COUNT] = [
@@ -93,6 +95,7 @@ impl Resource {
         Resource::IdleTreeBytes,
         Resource::ConcurrentReadBytes,
         Resource::FetchBufferBytes,
+        Resource::TreeLists,
     ];
 
     /// The resource's position in [`Resource::ALL`].
@@ -125,6 +128,7 @@ impl Resource {
             Resource::IdleTreeBytes => "idle_tree_bytes",
             Resource::ConcurrentReadBytes => "concurrent_read_bytes",
             Resource::FetchBufferBytes => "fetch_buffer_bytes",
+            Resource::TreeLists => "tree_lists",
         }
     }
 
@@ -138,7 +142,8 @@ impl Resource {
             | Resource::RecordBytes
             | Resource::IdleTreeBytes
             | Resource::ConcurrentReadBytes
-            | Resource::FetchBufferBytes => "bytes",
+            | Resource::FetchBufferBytes
+            | Resource::TreeLists => "bytes",
             Resource::PutDirs | Resource::KnownDirs => "directories",
             Resource::StagedFiles => "files",
             Resource::CommittedNames => "names",
@@ -177,7 +182,8 @@ impl Resource {
             | Resource::RecordBytes
             | Resource::IdleTreeBytes
             | Resource::ConcurrentReadBytes
-            | Resource::FetchBufferBytes => Overlap::PerProcess,
+            | Resource::FetchBufferBytes
+            | Resource::TreeLists => Overlap::PerProcess,
         }
     }
 }

@@ -347,6 +347,28 @@ fn memory_is_half_of_the_lower_of_ram_and_cgroup() {
     assert_eq!(odd.memory.budget, u64::MAX / 2);
 }
 
+/// Asserts that the budget of the tree lists the mount provider's preparations hold is an eighth
+/// of the memory budget, named by its source, and never under the largest list a preparation
+/// reads, so that any list it may read can be admitted. Catches a budget left unbounded, and one
+/// under the largest list, which would hold such a list back forever.
+#[test]
+fn tree_lists_are_an_eighth_of_the_memory_budget_and_never_under_the_largest_list() {
+    let none = Fixed::default();
+    let row = read(&Fake::linux(1024), &none)
+        .manager()
+        .row(Resource::TreeLists);
+    assert_eq!((row.budget, row.source.as_str()), (GIB, "memory"));
+    let small = Fake {
+        cgroup: Some(2 * GIB),
+        ..Fake::linux(1024)
+    };
+    let row = read(&small, &none).manager().row(Resource::TreeLists);
+    assert_eq!(
+        (row.budget, row.source.as_str()),
+        (crate::MAX_TREE_LIST_BYTES as u64, "the largest tree list")
+    );
+}
+
 /// Asserts that a soft limit and a RAM that cannot be read fall back to 1,024 descriptors and
 /// 1 GiB, and that the log lines say so with the error, word for word. Catches a fallback that
 /// is silent, and one that drops the cause.

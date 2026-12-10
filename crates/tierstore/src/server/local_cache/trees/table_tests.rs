@@ -254,6 +254,21 @@ fn a_file_with_the_removed_fill_keys_loads_with_a_warning_for_each() {
     );
 }
 
+/// Asserts that a file that sets `prepare_concurrency`, the count of preparations at once that the
+/// releases before this one read, still loads: the key is warned about by name and ignored (the
+/// preparations are admitted by the bytes of their lists), the settings are the defaults, and a
+/// value those releases refused as out of range is no longer refused.
+#[test]
+fn a_file_with_prepare_concurrency_loads_with_a_warning() {
+    assert_eq!(trees("prepare_concurrency = 8"), TreesConfig::default());
+    assert_eq!(trees("prepare_concurrency = 0"), TreesConfig::default());
+    let table: toml::Table = toml::from_str("[trees]\nprepare_concurrency = 8\n").unwrap();
+    assert_eq!(
+        unknown_key_warnings(&table),
+        ["tierstore: config key trees.prepare_concurrency is not known to this release and is ignored"]
+    );
+}
+
 /// Asserts that `prepare_prefetch` takes `background` and `none` alone: `wait` (a value of
 /// `prefetch_default`, which `Prepare` has not), a misspelling, another case, an empty string and
 /// a value of another type are refused, naming the key, and for a string the values it takes,

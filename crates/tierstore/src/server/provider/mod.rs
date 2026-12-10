@@ -156,6 +156,8 @@ mod prepare_lazy_tests;
 #[cfg(test)]
 mod prepare_list_tests;
 #[cfg(test)]
+mod prepare_lists_tests;
+#[cfg(test)]
 mod prepare_reads_tests;
 #[cfg(test)]
 mod prepare_slow_tests;

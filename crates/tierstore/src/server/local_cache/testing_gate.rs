@@ -1,6 +1,7 @@
 //! The gates of the tests' disk ([`FakeDisk`](super::testing::FakeDisk)): one that its threads
 //! wait at, and one that its making of stage files waits at; and of the tests' upstream
-//! ([`Tamper`](super::testing::Tamper)): one that holds a body half given.
+//! ([`Tamper`](super::testing::Tamper)): one that holds a body half given, of one key or of every
+//! key under a prefix.
 
 use std::io;
 use std::path::Path;
@@ -31,22 +32,42 @@ impl Drop for Waiting {
     }
 }
 
-/// The streamed reads of one key, once a test sets it: each is answered and gives the first half
-/// of its body, then waits for a permit of the gate before it gives the rest; counted when it
-/// arrives at the gate.
+/// The streamed reads of one key, or of every key under a prefix, once a test sets it: each is
+/// answered and gives the first half of its body, then waits for a permit of the gate before it
+/// gives the rest; counted when it arrives at the gate, and among those at the gate until it
+/// passes it or is dropped.
 #[derive(Default)]
 pub(in crate::server) struct MidBody {
-    gate: Mutex<Option<(String, Arc<Semaphore>)>>,
+    gate: Mutex<Option<(Held, Arc<Semaphore>)>>,
     parked: Arc<AtomicU64>,
+    at_gate: Arc<AtomicU64>,
+}
+
+/// The keys whose reads a [`MidBody`] holds.
+enum Held {
+    /// This key alone.
+    Key(String),
+    /// Every key that starts with this.
+    Under(String),
 }
 
 impl MidBody {
     /// Holds the streamed reads of `key` from now on after the first half of their body, until a
     /// permit of the gate that is returned lets each go on.
     pub(in crate::server) fn hold(&self, key: &str) -> Arc<Semaphore> {
+        self.held(Held::Key(key.to_owned()))
+    }
+
+    /// Holds the streamed reads of every key under `prefix` from now on after the first half of
+    /// their body, until a permit of the gate that is returned lets each go on.
+    pub(in crate::server) fn hold_under(&self, prefix: &str) -> Arc<Semaphore> {
+        self.held(Held::Under(prefix.to_owned()))
+    }
+
+    fn held(&self, keys: Held) -> Arc<Semaphore> {
         let gate = Arc::new(Semaphore::new(0));
         let mut held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
-        *held = Some((key.to_owned(), Arc::clone(&gate)));
+        *held = Some((keys, Arc::clone(&gate)));
         gate
     }
 
@@ -55,11 +76,20 @@ impl MidBody {
         self.parked.load(Ordering::SeqCst)
     }
 
+    /// How many reads wait at the gate now: one that passed it or was dropped is no longer
+    /// counted.
+    pub(in crate::server) fn at_gate(&self) -> u64 {
+        self.at_gate.load(Ordering::SeqCst)
+    }
+
     /// The gate of the reads of `key`, if they are held.
     pub(super) fn of(&self, key: &str) -> Option<Arc<Semaphore>> {
         let held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         held.as_ref()
-            .filter(|(only, _)| only == key)
+            .filter(|(keys, _)| match keys {
+                Held::Key(only) => only == key,
+                Held::Under(prefix) => key.starts_with(prefix.as_str()),
+            })
             .map(|(_, gate)| Arc::clone(gate))
     }
 
@@ -67,9 +97,10 @@ impl MidBody {
     pub(super) fn split(&self, body: Bytes, gate: Arc<Semaphore>) -> ReadBody {
         let first = body.slice(..body.len() / 2);
         let rest = body.slice(body.len() / 2..);
-        let parked = Arc::clone(&self.parked);
+        let (parked, at_gate) = (Arc::clone(&self.parked), Arc::clone(&self.at_gate));
         let later = async move {
             let _ = parked.fetch_add(1, Ordering::SeqCst);
+            let _waiting = Waiting::arrive(&at_gate);
             gate.acquire().await.expect("the gate stays open").forget();
             Ok(rest)
         };
