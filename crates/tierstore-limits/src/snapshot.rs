@@ -39,9 +39,11 @@ pub struct Row {
     /// The highest `in_use` seen.
     pub in_use_peak: u64,
     /// The requests that waited in the resource's queue
-    /// ([`Manager::admit`](crate::Manager::admit)), each counted once.
+    /// ([`Manager::admit`](crate::Manager::admit)), each counted once, and those a holder that
+    /// bounds its users itself noted ([`Manager::note_wait`](crate::Manager::note_wait)).
     pub waits: u64,
-    /// The requests refused for want of the resource.
+    /// The requests refused for want of the resource, by the manager or as a holder noted them
+    /// ([`Manager::note_refusal`](crate::Manager::note_refusal)).
     pub refusals: u64,
     /// The carve-outs taken from the budget, all users.
     pub carved: u64,
@@ -72,6 +74,28 @@ impl Snapshot {
              process's share, less the carve-outs.",
             |row| row.budget,
         );
+        text.push_str(&self.render_usage());
+        if !self.carves.is_empty() {
+            header(
+                &mut text,
+                CARVED,
+                "gauge",
+                "What is taken out of each budget for a user bounded by a constant.",
+            );
+            for (resource, user, n) in &self.carves {
+                text.push_str(&format!(
+                    "{CARVED}{{resource=\"{resource}\",user=\"{user}\"}} {n}\n"
+                ));
+            }
+        }
+        text
+    }
+
+    /// The families of [`Snapshot::render`] but the budget and the carve-outs: what is held, in
+    /// use, unused, the peak, the waits, the refusals and the sweep's back-off. For a page that
+    /// writes the budget family itself, with rows of resources this snapshot does not export.
+    pub fn render_usage(&self) -> String {
+        let mut text = String::new();
         self.family(
             &mut text,
             (HELD, "gauge"),
@@ -119,19 +143,6 @@ impl Snapshot {
              no release, item turning unused, budget change or new item has come since; else 0.",
             |row| u64::from(row.sweep_stuck),
         );
-        if !self.carves.is_empty() {
-            header(
-                &mut text,
-                CARVED,
-                "gauge",
-                "What is taken out of each budget for a user bounded by a constant.",
-            );
-            for (resource, user, n) in &self.carves {
-                text.push_str(&format!(
-                    "{CARVED}{{resource=\"{resource}\",user=\"{user}\"}} {n}\n"
-                ));
-            }
-        }
         text
     }
 
