@@ -71,6 +71,15 @@ async fn every_block() -> String {
         config.config_sha256 = Some(super::build_info::config_sha256("[server]\n"));
         config.handoff_sessions.show();
         config.blocking = Some(Slots::new(BlockingThreads::DEFAULT));
+        // The gauges a node that serves a mount reads of its connection (`kernel_queue.rs`).
+        config.fuse_queue = Some(Arc::new(|| {
+            "# TYPE tierstore_fuse_kernel_waiting gauge\ntierstore_fuse_kernel_waiting 0\n\
+             # TYPE tierstore_fuse_kernel_max_background gauge\n\
+             tierstore_fuse_kernel_max_background 1024\n\
+             # TYPE tierstore_fuse_kernel_congestion_threshold gauge\n\
+             tierstore_fuse_kernel_congestion_threshold 768\n"
+                .to_owned()
+        }));
         let limits = Manager::builder()
             .budget(Resource::Descriptors, 1 << 20, "rlimit")
             .build();

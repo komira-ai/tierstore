@@ -4,6 +4,10 @@
 //! arrived, or until it failed: the store's time and the network's, not the wait for the keys to
 //! sign it with, and not the time its answer's body takes to be read. A request sent again to
 //! another endpoint is a request of its own, and so is each part of a multipart upload.
+//!
+//! The same time is also counted in the pools of the store's connections by operation and outcome
+//! ([`Outcome`]: the answer's status class, or `failed` for none), with the pools' own times, each
+//! a [`Series`] (`slots.rs`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -123,37 +127,108 @@ pub struct OpTimes {
     pub sum: Duration,
 }
 
-/// The requests of each operation by bucket of time, the last bucket for those past every
-/// bound, and their times added up, in nanoseconds.
-#[derive(Debug, Default)]
-pub(super) struct Times {
-    buckets: [[AtomicU64; REQUEST_BOUNDS.len() + 1]; RequestOp::ALL.len()],
-    nanos: [AtomicU64; RequestOp::ALL.len()],
+/// How a request sent to the store ended, by its answer's status class, or with no answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Outcome {
+    /// An answer whose status is 2xx.
+    Success,
+    /// An answer whose status is 3xx (a 304 of a conditional read among them).
+    Redirect,
+    /// An answer whose status is 4xx (a 404 of an object the store does not have among them).
+    ClientError,
+    /// An answer whose status is 5xx.
+    ServerError,
+    /// An answer of another status (1xx).
+    Other,
+    /// No answer: the request could not be sent, or got no answer's headers in time.
+    Failed,
 }
 
-impl Times {
-    /// A request of `op` took `took`.
-    pub(super) fn record(&self, op: RequestOp, took: Duration) {
+impl Outcome {
+    /// Every outcome, in the order of the enum.
+    pub const ALL: [Outcome; 6] = [
+        Self::Success,
+        Self::Redirect,
+        Self::ClientError,
+        Self::ServerError,
+        Self::Other,
+        Self::Failed,
+    ];
+
+    /// The name of the outcome: `2xx`, `3xx`, `4xx`, `5xx`, `other` or `failed`.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Success => "2xx",
+            Self::Redirect => "3xx",
+            Self::ClientError => "4xx",
+            Self::ServerError => "5xx",
+            Self::Other => "other",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// The outcome of a request whose answer has `status`, or none (`None`).
+    pub(super) fn of(status: Option<reqwest::StatusCode>) -> Self {
+        match status {
+            None => Self::Failed,
+            Some(status) if status.is_success() => Self::Success,
+            Some(status) if status.is_redirection() => Self::Redirect,
+            Some(status) if status.is_client_error() => Self::ClientError,
+            Some(status) if status.is_server_error() => Self::ServerError,
+            Some(_) => Self::Other,
+        }
+    }
+}
+
+/// The times of one series: the count by bucket of [`REQUEST_BOUNDS`], the last bucket for those
+/// past every bound, and the times added up, in nanoseconds.
+#[derive(Debug, Default)]
+pub(super) struct Series {
+    buckets: [AtomicU64; REQUEST_BOUNDS.len() + 1],
+    nanos: AtomicU64,
+}
+
+impl Series {
+    /// One more sample, of `took`.
+    pub(super) fn record(&self, took: Duration) {
         let bucket = REQUEST_BOUNDS
             .iter()
             .take_while(|bound| took > **bound)
             .count();
         let nanos = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
-        let _ = self.buckets[op as usize][bucket].fetch_add(1, Ordering::Relaxed);
-        let _ = self.nanos[op as usize].fetch_add(nanos, Ordering::Relaxed);
+        let _ = self.buckets[bucket].fetch_add(1, Ordering::Relaxed);
+        let _ = self.nanos.fetch_add(nanos, Ordering::Relaxed);
+    }
+
+    /// The samples so far.
+    pub(super) fn times(&self) -> OpTimes {
+        let mut times = OpTimes::default();
+        for (at_most, bucket) in times.at_most.iter_mut().zip(&self.buckets) {
+            times.count += bucket.load(Ordering::Relaxed);
+            *at_most = times.count;
+        }
+        times.count += self.buckets[REQUEST_BOUNDS.len()].load(Ordering::Relaxed);
+        times.sum = Duration::from_nanos(self.nanos.load(Ordering::Relaxed));
+        times
+    }
+}
+
+/// The times of the requests of each operation: one [`Series`] for each.
+#[derive(Debug, Default)]
+pub(super) struct Times {
+    ops: [Series; RequestOp::ALL.len()],
+}
+
+impl Times {
+    /// A request of `op` took `took`.
+    pub(super) fn record(&self, op: RequestOp, took: Duration) {
+        self.ops[op as usize].record(took);
     }
 
     /// The times of the requests of `op` so far.
     pub(super) fn of(&self, op: RequestOp) -> OpTimes {
-        let mut times = OpTimes::default();
-        let buckets = &self.buckets[op as usize];
-        for (at_most, bucket) in times.at_most.iter_mut().zip(buckets) {
-            times.count += bucket.load(Ordering::Relaxed);
-            *at_most = times.count;
-        }
-        times.count += buckets[REQUEST_BOUNDS.len()].load(Ordering::Relaxed);
-        times.sum = Duration::from_nanos(self.nanos[op as usize].load(Ordering::Relaxed));
-        times
+        self.ops[op as usize].times()
     }
 }
 

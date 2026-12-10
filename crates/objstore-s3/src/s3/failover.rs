@@ -12,7 +12,7 @@ use tokio::time::Instant;
 use super::credentials::Keys;
 use super::endpoint::Target;
 use super::express::Scheme;
-use super::timed::RequestOp;
+use super::timed::{Outcome, RequestOp};
 use super::{Conn, Failed};
 use crate::ObjectStoreError;
 
@@ -102,9 +102,13 @@ impl Conn {
                 unsent: true,
                 stalled: false,
             })?;
+            place.serves(op);
             let began = Instant::now();
             let sent = attempt(keys, &self.targets[index]).await;
-            self.times.record(op, began.elapsed());
+            let took = began.elapsed();
+            self.times.record(op, took);
+            let status = sent.as_ref().ok().map(Response::status);
+            self.connections.answered(op, Outcome::of(status), took);
             let failed = match sent {
                 Ok(mut resp) => {
                     resp.extensions_mut().insert(place);

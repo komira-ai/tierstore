@@ -41,6 +41,31 @@ fn a_request_time_falls_in_the_first_bucket_whose_bound_it_does_not_pass() {
     assert_eq!(times.of(RequestOp::Put), OpTimes::default());
 }
 
+/// Asserts the outcome of each answer's status class and of no answer, and the name of each
+/// outcome in the order of [`Outcome::ALL`].
+#[test]
+fn each_status_class_has_its_outcome() {
+    use reqwest::StatusCode;
+    let cases = [
+        (None, Outcome::Failed),
+        (Some(StatusCode::OK), Outcome::Success),
+        (Some(StatusCode::PARTIAL_CONTENT), Outcome::Success),
+        (Some(StatusCode::NOT_MODIFIED), Outcome::Redirect),
+        (Some(StatusCode::NOT_FOUND), Outcome::ClientError),
+        (Some(StatusCode::PRECONDITION_FAILED), Outcome::ClientError),
+        (Some(StatusCode::SERVICE_UNAVAILABLE), Outcome::ServerError),
+        (Some(StatusCode::SWITCHING_PROTOCOLS), Outcome::Other),
+    ];
+    for (status, outcome) in cases {
+        assert_eq!(Outcome::of(status), outcome, "{status:?}");
+    }
+    let names = Outcome::ALL.map(Outcome::name);
+    assert_eq!(names, ["2xx", "3xx", "4xx", "5xx", "other", "failed"]);
+    for (at, outcome) in Outcome::ALL.into_iter().enumerate() {
+        assert_eq!(outcome as usize, at);
+    }
+}
+
 /// Asserts that the bounds rise, from a millisecond to a minute.
 #[test]
 fn the_bounds_rise_from_a_millisecond_to_a_minute() {

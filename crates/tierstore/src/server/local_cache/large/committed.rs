@@ -77,6 +77,9 @@ pub(crate) struct Committed<T: ?Sized> {
     wake: Arc<Wake>,
     /// The opens the store refused at its bound of open entries, for the log.
     refused: AtomicU64,
+    /// The listings of the store's entries asked for ([`EntryStore::entries`]).
+    #[cfg(test)]
+    scans: AtomicU64,
 }
 
 impl<T: ?Sized> Committed<T> {
@@ -87,7 +90,15 @@ impl<T: ?Sized> Committed<T> {
             committer,
             wake,
             refused: AtomicU64::new(0),
+            #[cfg(test)]
+            scans: AtomicU64::new(0),
         }
+    }
+
+    /// The listings of the store's entries asked for so far.
+    #[cfg(test)]
+    pub(crate) fn scans(&self) -> u64 {
+        self.scans.load(Ordering::Relaxed)
     }
 
     /// `entry`, given by the store, with its publishes told as the store's are.
@@ -125,6 +136,8 @@ impl<T: EntryStore + ?Sized> EntryStore for Committed<T> {
     }
 
     fn entries(&self) -> Vec<EntryInfo> {
+        #[cfg(test)]
+        self.scans.fetch_add(1, Ordering::Relaxed);
         self.inner.entries()
     }
 
