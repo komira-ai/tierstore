@@ -7,7 +7,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::sources::no_fs;
-use super::testing::{AGENT, MOUNT, READ_ONLY, Rig, settings, sidecar_key_of, source, unavailable};
+use super::testing::{
+    AGENT, MOUNT, NO_PLACEMENTS, READ_ONLY, Rig, settings, sidecar_key_of, source, unavailable,
+};
 use super::{Provider, ProviderError};
 use crate::Op;
 use crate::server::local_cache::LocalCache;
@@ -178,10 +180,7 @@ async fn a_mount_of_a_tree_the_store_cannot_make_counts_store_failed() {
         .unwrap();
     for _ in 0..2 {
         let answer = rig.provider.mount(source("js.1", 0)).await.unwrap_err();
-        assert_eq!(
-            unavailable(answer),
-            "the tree was not made: too many placements: 0 are alive"
-        );
+        assert_eq!(unavailable(answer), NO_PLACEMENTS);
     }
     assert_eq!(counted(&rig.bench.rig.cache), only("store_failed", 2));
 }

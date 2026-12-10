@@ -304,7 +304,7 @@ async fn release_burst_fails_a_node_that_keeps_the_places_of_held_mounts() {
     assert_eq!(
         out.failures,
         [
-            "the first that did not, js.burst-0: Mount: Unavailable: no tree by the agent's deadline; the last answer: the tree was not made: too many placements: 1024 are alive",
+            "the first that did not, js.burst-0: Mount: Unavailable: no tree by the agent's deadline; the last answer: the tree was not made: too many placements: placements: budget 1024, held 1024 (1024 in use), needed 1: every item that holds it is in use",
             "0 of 64 sources of the burst got their trees after the Releases of 1024 held mounts",
         ]
     );
