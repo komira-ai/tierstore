@@ -26,6 +26,11 @@ use crate::sweep::HIGH_PERMILLE;
 /// count themselves (a semaphore), so that its hot path makes no call to the manager.
 pub type Source = Arc<dyn Fn() -> (u64, u64) + Send + Sync>;
 
+/// The highest in use of a resource that its holder recorded itself (the peak of a gate whose
+/// level moves between two exports), read when the accounts are exported and taken into the
+/// resource's `in_use_peak`.
+pub type Peak = Arc<dyn Fn() -> u64 + Send + Sync>;
+
 /// What is called when what is held of a resource crosses [`HIGH_PERMILLE`] of its budget: once
 /// per crossing, the resource named, on the thread whose charge or budget change crossed it. It
 /// runs with no lock of the manager held, but it may run under a caller's lock (a charge may be
@@ -72,6 +77,8 @@ pub(crate) struct Inner {
     carves: Vec<(Resource, &'static str, u64)>,
     /// The external gauges.
     watches: Vec<(Resource, Source)>,
+    /// The peaks the holders record.
+    peaks: Vec<(Resource, Peak)>,
     /// The kinds, by [`KindId`].
     kinds: Vec<Registered>,
     /// The items that can be let go.
@@ -283,6 +290,7 @@ impl Builder {
                     sources: self.sources,
                     carves: Vec::new(),
                     watches: Vec::new(),
+                    peaks: Vec::new(),
                     kinds: Vec::new(),
                     lru: Lru::new(),
                     queues: Queues::new(),
@@ -387,6 +395,15 @@ impl Manager {
     pub fn watch(&self, resource: Resource, source: Source) {
         self.shared.account(resource).mark();
         self.shared.inner().watches.push((resource, source));
+    }
+
+    /// Adds `peak` to what is exported of `resource`: it is called at each export, with no lock of
+    /// the manager held, and the resource's `in_use_peak` raised to what it returns. For a holder
+    /// that records its own peak between two exports, which a [`Source`] read at each export would
+    /// miss. Kept for the manager's life, as a source is.
+    pub fn watch_peak(&self, resource: Resource, peak: Peak) {
+        self.shared.account(resource).mark();
+        self.shared.inner().peaks.push((resource, peak));
     }
 
     /// Charges the whole of `charge` within each resource's admission limit, or nothing: on the
@@ -498,17 +515,16 @@ impl Manager {
 
     /// The numbers of `resource` now, its external gauges read.
     pub fn row(&self, resource: Resource) -> Row {
-        let (sources, watches) = self.exported();
-        self.row_of(resource, &sources, &watches)
+        self.row_of(resource, &self.exported())
     }
 
     /// The numbers of every exported resource now, and the carve-outs.
     pub fn snapshot(&self) -> Snapshot {
-        let (sources, watches) = self.exported();
+        let exported = self.exported();
         let rows = Resource::ALL
             .into_iter()
             .filter(|&r| self.shared.account(r).numbers().charged)
-            .map(|r| self.row_of(r, &sources, &watches))
+            .map(|r| self.row_of(r, &exported))
             .collect();
         let mut carves = self.shared.inner().carves.clone();
         carves.sort_unstable();
@@ -520,39 +536,49 @@ impl Manager {
         self.snapshot().render()
     }
 
-    /// The sources of the budgets and the external gauges, copied out so that no gauge is called
-    /// with the lock held.
-    fn exported(&self) -> (Vec<String>, Vec<(Resource, Source)>) {
+    /// The sources of the budgets, the external gauges and the peaks, copied out so that no gauge
+    /// is called with the lock held.
+    fn exported(&self) -> Exported {
         let inner = self.shared.inner();
-        (inner.sources.clone(), inner.watches.clone())
+        Exported {
+            sources: inner.sources.clone(),
+            watches: inner.watches.clone(),
+            peaks: inner.peaks.clone(),
+        }
     }
 
-    fn row_of(
-        &self,
-        resource: Resource,
-        sources: &[String],
-        watches: &[(Resource, Source)],
-    ) -> Row {
+    fn row_of(&self, resource: Resource, exported: &Exported) -> Row {
         let account = self.shared.account(resource);
-        let (watched_held, watched_in_use) = watches
+        let (watched_held, watched_in_use) = exported
+            .watches
             .iter()
             .filter(|(r, _)| *r == resource)
             .map(|(_, source)| source())
             .fold((0u64, 0u64), |(h, u), (held, in_use)| {
                 (h.saturating_add(held), u.saturating_add(in_use))
             });
+        let recorded = exported
+            .peaks
+            .iter()
+            .filter(|(r, _)| *r == resource)
+            .map(|(_, peak)| peak())
+            .fold(0u64, u64::max);
         let numbers = account.numbers();
         let held = numbers.held.saturating_add(watched_held);
         let in_use = numbers.in_use.saturating_add(watched_in_use);
-        account.peak(in_use);
+        account.peak(in_use.max(recorded));
         Row {
             resource,
             budget: numbers.budget,
-            source: sources.get(resource.index()).cloned().unwrap_or_default(),
+            source: exported
+                .sources
+                .get(resource.index())
+                .cloned()
+                .unwrap_or_default(),
             held,
             in_use,
             unused: held.saturating_sub(in_use),
-            in_use_peak: numbers.in_use_peak.max(in_use),
+            in_use_peak: numbers.in_use_peak.max(in_use).max(recorded),
             waits: numbers.waits,
             refusals: numbers.refusals,
             carved: numbers.carved,
@@ -584,6 +610,22 @@ impl Manager {
     pub(crate) fn waiting(&self, resource: Resource) -> (u64, u64) {
         self.shared.line.waiting(resource)
     }
+}
+
+/// The manager's numbers are its export ([`Manager::snapshot`]); a holder that keeps a manager may
+/// derive `Debug` all the same.
+impl fmt::Debug for Manager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Manager").finish_non_exhaustive()
+    }
+}
+
+/// What an export reads of the manager under its lock: the sources of the budgets, the external
+/// gauges and the peaks.
+struct Exported {
+    sources: Vec<String>,
+    watches: Vec<(Resource, Source)>,
+    peaks: Vec<(Resource, Peak)>,
 }
 
 /// A request's charge, held against the budgets before its items exist. Dropping it releases
