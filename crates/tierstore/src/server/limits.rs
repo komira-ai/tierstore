@@ -8,24 +8,24 @@
 //!   (`soft_was`, `soft`, `soft_stop`); a raise that is refused keeps the soft limit it had, and
 //!   the budget's source then says `rlimit (not raised: <why>)`. The total is that soft limit,
 //!   lowered on macOS to `kern.maxfilesperproc` and on Linux to the lower of `fs.file-max` and
-//!   `fs.nr_open` when one is below it. Out of it come the carve-outs, the users whose descriptors are bounded by a
-//!   constant and never let go: two per S3 connection slot (one in flight, one idle in the pool),
-//!   the S3 front's connections and the OCI front's, the hand-off's sessions and the put
-//!   directory's staged files. Then a headroom of 1% (256 at least) for what no account models
-//!   (a journal or a snapshot opened for one operation, a socket). What is left, 64 at least, is
-//!   the budget of the elastic pool: the pack entries and the mounts. A warning says so when the
-//!   carve-outs take more than half of the total.
+//!   `fs.nr_open` when one is below it. Out of it come the carve-outs, the users whose descriptors
+//!   are bounded by a constant and never let go: two per S3 connection slot (one in flight, one
+//!   idle in the pool), the S3 front's connections and the OCI front's, the hand-off's sessions and
+//!   the put directory's staged files. Then a headroom of 1% (256 at least) for what no account
+//!   models (a journal or a snapshot opened for one operation, a socket). What is left, 64 at
+//!   least, is the budget of the elastic pool: the pack entries and the mounts. A warning says so
+//!   when the carve-outs take more than half of the total.
 //! - **Memory.** Half of the lower of the machine's RAM and the memory limit of the process's
 //!   cgroup (Linux; v2 `memory.max` or v1 `memory.limit_in_bytes`, the lowest on the way to the
 //!   root); the other half is left to the page cache and to what is not charged.
 //!
 //! A value that cannot be read is not guessed at silently: the budget falls back to a small
-//! constant (1,024 descriptors, 1 GiB of RAM) and its source says `fallback (unread: <why>)`.
-//! Each budget is logged once at start with its unit and its source (`rlimit`, `rlimit (not
-//! raised: <why>)`, `maxfilesperproc`, `file-max`, `cgroup`, `ram` or the fallback), each carve-out with its user,
-//! and `/metricz` shows the budgets and the carve-outs ([`render`]). Nothing is charged against
-//! them yet, so no `held` is shown for them; the accounts of the placements, the sources and the
-//! attachments, which are charged, are shown whole.
+//! constant (1,024 descriptors, 1 GiB of RAM) and its source says `fallback (unread: <why>)`. Each
+//! budget is logged once at start with its unit and its source (`rlimit`, `rlimit (not raised:
+//! <why>)`, `maxfilesperproc`, `file-max`, `cgroup`, `ram` or the fallback), each carve-out with
+//! its user, and `/metricz` shows the budgets and the carve-outs ([`render`]). Nothing is charged
+//! against them yet, so no `held` is shown for them; the accounts of the placements, the sources
+//! and the attachments, which are charged, are shown whole.
 //!
 //! What the real descriptors obey is the soft limit: the count of open descriptors
 //! (`process_open_fds`) stays under it. What an account holds may be above or below that
