@@ -1,7 +1,8 @@
 //! The directories the kernel was told of as items of the resource manager: the order they go in is
 //! the order of their namings, the manager keeps its numbers of them beside the node's row, the
 //! kind's answers never find the lock `state` held, a hand-over and a directory taken back are
-//! charged whatever the budget, and no request asks each directory whether it may go.
+//! charged whatever the budget, no request asks each directory whether it may go, and room made
+//! at the bound asks at most `MOST_LOOKED_AT` of them.
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -10,6 +11,7 @@ use tierstore_limits::LetGo;
 
 use super::super::super::carry::{Handed, HeldDir};
 use super::super::super::testing::SpaceRig;
+use super::super::dirs::MOST_LOOKED_AT;
 use super::super::dirs_tests::{held, shown, told, walk};
 use crate::server::treefs::testing::until;
 
@@ -214,4 +216,29 @@ fn a_crossing_of_the_high_mark_wakes_the_sweep() {
     let _ = walk_all(&rig, ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"]);
     until(|| held(space) == 8);
     assert_eq!(space.dirs_row().held, 8);
+}
+
+/// Asserts that room made at the bound asks at most [`MOST_LOOKED_AT`] directories whether they may
+/// go: with more directories than that, every one holding a name, a new directory is refused once,
+/// after the first [`MOST_LOOKED_AT`] were asked and none of the rest, and every directory stays.
+/// Catches a room-making that asks the whole table, which costs the whole table at each new
+/// directory while the table is full.
+#[test]
+fn room_made_at_the_bound_asks_at_most_the_first_directories() {
+    let most = MOST_LOOKED_AT + 16;
+    let rig = rig("put-dirs-looked", most);
+    let space = &rig.space;
+    for i in 0..most - 2 {
+        let dir = walk(space, &format!("cas/b/x{i}"));
+        stage(&rig, dir, "f.part");
+    }
+    assert_eq!(held(space), most);
+    let asked = &space.limits.asked;
+    let before = asked.load(Ordering::Acquire);
+    let refused = space.lookup(walk(space, "cas/b"), "z");
+    assert_eq!(refused, Ok(None));
+    let looked = asked.load(Ordering::Acquire) - before;
+    assert_eq!(looked, u64::try_from(MOST_LOOKED_AT).unwrap());
+    assert_eq!(held(space), most);
+    assert_eq!(space.dirs_row().refusals, 1);
 }
