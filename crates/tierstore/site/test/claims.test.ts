@@ -97,6 +97,7 @@ const EXPORTERS = new Set([
   'server/oci/metrics.rs',
   'server/process.rs',
   'server/read_buffers.rs',
+  'server/treefs/kernel_queue.rs',
 ]);
 
 /** What in the source no longer matches the pages. Each problem names the pages to change. */
