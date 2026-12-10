@@ -7,6 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use tierstore_limits::{Manager, Resource};
 
 use super::{Control, handle};
 use crate::server::treefs::attach::Attachments;
@@ -107,6 +108,36 @@ fn a_client_attaches_lists_and_detaches_over_the_socket() {
         client.ask("attachments"),
         json!({"ok": true, "attachments": []})
     );
+}
+
+/// Asserts that an attach of a new run past the budget of the attachments is answered over the
+/// socket `ok: false` with the account's budget, what is held and what was needed, by exact
+/// equality, that an attach the run has already is answered at the bound, and that a detach makes
+/// room for the refused one. Catches a socket that answers the refusal without its numbers.
+#[test]
+fn an_attach_past_the_budget_is_answered_with_the_budget_held_and_needed() {
+    let (rig, _control) = served("tfs-control-budget");
+    let limits = Manager::unlimited();
+    rig.core.use_limits(limits.clone());
+    limits.set_budget(Resource::Attachments, 2);
+    let mut client = Client::connect(&rig.dir.path().join("control.sock"));
+    let root = root(&rig);
+    let path = rig.mountpoint.join("trees").join(&root);
+    let want = json!({"ok": true, "path": path});
+    assert_eq!(client.ask(&format!("attach {root} for run-1")), want);
+    assert_eq!(client.ask(&format!("attach {root} for run-2")), want);
+    assert_eq!(
+        client.ask(&format!("attach {root} for run-3")),
+        json!({
+            "ok": false,
+            "error": "too many attachments: attachments: budget 2, held 2 (2 in use), needed 1: \
+                      every item that holds it is in use: detach a run first"
+        })
+    );
+    assert_eq!(client.ask(&format!("attach {root} for run-1")), want);
+    assert_eq!(limits.row(Resource::Attachments).refusals, 1);
+    assert_eq!(client.ask("detach run-1")["ok"], json!(true));
+    assert_eq!(client.ask(&format!("attach {root} for run-3")), want);
 }
 
 /// Asserts that a detach answers the failures an open recorded, with path, digest and reason.
