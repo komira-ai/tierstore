@@ -544,7 +544,7 @@ impl PutSpace {
             }
         }
         let skip = first.saturating_sub(2);
-        let room = self.listings.limit.saturating_sub(given);
+        let room = self.listings.limit().saturating_sub(given);
         let mut cut = false;
         if open {
             // One past the room, so that a page cut at the room is told from a page that ends

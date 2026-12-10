@@ -81,8 +81,8 @@ fn a_listing_gives_at_most_the_limit_a_call_and_every_name_once_across_calls() {
             refused: 0
         }
     );
-    let mut rig = SpaceRig::new("put-readdir-pages");
-    rig.space.listings.limit = 5;
+    let rig = SpaceRig::new("put-readdir-pages");
+    rig.space.listings.set_limit(5);
     let space = &rig.space;
     let shapes = [
         (0_usize, vec![2_usize]),
