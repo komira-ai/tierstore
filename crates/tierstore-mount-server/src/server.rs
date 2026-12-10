@@ -564,7 +564,24 @@ impl Shared {
                 return (refused(RefusalCode::UnknownPack), Vec::new());
             }
             Err(e) => {
-                tracing::warn!(pack = ?spec.id, error = %e, "open-pack refused");
+                // The wire carries the refusal's code alone (`OpenEntriesFull` with entry counts
+                // made from the refusal, no words): the numbers of the budget that refused the
+                // open (its resource, budget, what is held and in use, what the entry needed)
+                // reach this log and not the mount.
+                if let EntryError::Budget { refusal, .. } = &e {
+                    tracing::warn!(
+                        pack = ?spec.id,
+                        resource = %refusal.resource,
+                        budget = refusal.budget,
+                        held = refusal.held,
+                        in_use = refusal.in_use,
+                        needed = refusal.needed,
+                        error = %e,
+                        "open-pack refused: the store's budget is full"
+                    );
+                } else {
+                    tracing::warn!(pack = ?spec.id, error = %e, "open-pack refused");
+                }
                 return (refused(attach_refusal(&e)), Vec::new());
             }
         };
@@ -676,24 +693,23 @@ fn attach_refusal(e: &EntryError) -> RefusalCode {
         EntryError::UnknownHolder { .. } => RefusalCode::NotHandshaken,
         // The entry opened is gone before the holder attached it.
         EntryError::UnknownPack { .. } => RefusalCode::UnknownPack,
-        // Every entry the store keeps open is in use: this open needs one more.
-        EntryError::TooManyOpen { open, .. } => {
-            let open = u64::try_from(*open).unwrap_or(u64::MAX);
+        // The store's budget has no room for the entry, and every entry holding it is in use.
+        // The code's numbers are entries, as they were when the store bounded a count of them:
+        // the refusal's own (descriptors, say) over what this entry needed, which is one entry.
+        EntryError::Budget { refusal, .. } => {
+            let entries = |n: u64| n / refusal.needed.max(1);
             RefusalCode::OpenEntriesFull {
-                budget: open,
-                held: open,
+                budget: entries(refusal.budget),
+                held: entries(refusal.held),
                 needed: 1,
             }
         }
-        EntryError::Budget { refusal, .. } => RefusalCode::OpenEntriesFull {
-            budget: refusal.budget,
-            held: refusal.held,
-            needed: refusal.needed,
-        },
+        // Another process holds the pack's entry (the other side of a hand-over): it may pass, so
+        // the mount may ask again; nothing waits for it here.
+        EntryError::HeldByOtherProcess { .. } => RefusalCode::HeldByOtherProcess,
         // The pack cannot be cached here (too large, another size under the same id, I/O), or an
         // error of the cells, which neither `open` nor `attach` gives.
         EntryError::TooLarge { .. }
-        | EntryError::HeldByOtherProcess { .. }
         | EntryError::SizeMismatch { .. }
         | EntryError::Io { .. }
         | EntryError::CellOutOfRange { .. }
@@ -732,7 +748,7 @@ mod tests {
     }
 
     /// The variants of [`EntryError`], as many as the arms of [`variant`].
-    const VARIANTS: usize = 15;
+    const VARIANTS: usize = 14;
 
     /// The name of each error of the store: an arm per variant, so an error the store gains
     /// fails to build here; once it has an arm (and [`VARIANTS`] counts it), the test below fails
@@ -750,7 +766,6 @@ mod tests {
             EntryError::UnknownHolder { .. } => "UnknownHolder",
             EntryError::BadRegion { .. } => "BadRegion",
             EntryError::CountersMap { .. } => "CountersMap",
-            EntryError::TooManyOpen { .. } => "TooManyOpen",
             EntryError::Budget { .. } => "Budget",
             EntryError::HeldByOtherProcess { .. } => "HeldByOtherProcess",
             EntryError::Io { .. } => "Io",
@@ -842,17 +857,6 @@ mod tests {
                     source: io(),
                 },
                 RefusalCode::BadRegion,
-            ),
-            (
-                EntryError::TooManyOpen {
-                    pack: p(),
-                    open: 1536,
-                },
-                RefusalCode::OpenEntriesFull {
-                    budget: 1536,
-                    held: 1536,
-                    needed: 1,
-                },
             ),
             (
                 EntryError::Budget {

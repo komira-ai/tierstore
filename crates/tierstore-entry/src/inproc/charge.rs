@@ -66,9 +66,13 @@ pub(super) fn use_delta(t: Transition) -> i64 {
 
 /// The charge of an open entry of `layout` with `used` cells that count as use.
 pub(super) fn charge_of(layout: &StatePageLayout, used: u64) -> Charge {
-    Charge::of(Resource::Descriptors, FDS_PER_ENTRY)
-        .and(Resource::Memory, memory_of(layout))
-        .and(Resource::CacheDisk, used.saturating_mul(CELL_BYTES))
+    cost_of(layout).and(Resource::CacheDisk, used.saturating_mul(CELL_BYTES))
+}
+
+/// What an open of an entry of `layout` reserves before it opens it: its descriptors and the
+/// memory of its cells, the part of its charge known before its journal is replayed.
+pub(super) fn cost_of(layout: &StatePageLayout) -> Charge {
+    Charge::of(Resource::Descriptors, FDS_PER_ENTRY).and(Resource::Memory, memory_of(layout))
 }
 
 /// The manager a store charges its entries on, shown by its `Debug` as no more than that.

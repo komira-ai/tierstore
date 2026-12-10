@@ -10,7 +10,7 @@
 //! flight (a background batch) when one is enough or none is needed; a refusal while an entry
 //! another let-go is taking stays unused in the map; and a refusal counted for each try.
 
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 use tierstore_fetch_api::cell::CellState;
@@ -228,9 +228,15 @@ fn watched(
     (s, tell, seen, go)
 }
 
-/// The next thing seen.
+/// The next thing seen that is not the start of an open's round of making room (which comes
+/// before each round, as many as the open makes).
 fn next(seen: &mpsc::Receiver<Seen>) -> Seen {
-    seen.recv().unwrap()
+    loop {
+        match seen.recv().unwrap() {
+            Seen::Hook(Step::MakesRoom(_)) => {}
+            other => return other,
+        }
+    }
 }
 
 /// Opens `name` in `s` on a thread of its own, which tells `tell` how the open ended.
@@ -367,16 +373,16 @@ fn an_open_of_a_pack_already_open_is_not_refused_at_the_budget() {
 }
 
 /// Asserts that a bound of 0 is taken as 1, as a budget of one entry's descriptors, and that a
-/// store made without one has none: its limit reads `usize::MAX` and its budget is unlimited.
+/// bound of `usize::MAX` is none: its limit reads `usize::MAX` and its budget is unlimited.
 /// Catches a bound that is shown but not made the budget.
 #[test]
-fn a_bound_of_zero_is_one_and_a_store_without_one_has_no_bound() {
+fn a_bound_of_zero_is_one_and_a_bound_of_usize_max_is_none() {
     let dir = scratch("inproc-budget-zero");
     let one = bounded(&dir, 0);
     assert_eq!(one.open_counts().limit, 1);
     assert_eq!(one.limits().row(Descriptors).budget, FDS_PER_ENTRY);
     let other = scratch("inproc-budget-none");
-    let none = store(&other, Some(BOOT));
+    let none = store(&other, Some(BOOT)).with_open_most(usize::MAX);
     assert_eq!(none.open_counts().limit, usize::MAX);
     assert_eq!(none.limits().row(Descriptors).budget, u64::MAX);
 }
@@ -411,4 +417,59 @@ fn opens_from_many_threads_never_hold_more_than_the_budget() {
     let counts = s.open_counts();
     assert!(counts.open <= BOUND, "{counts:?}");
     assert_eq!(counts.refused, 0);
+}
+
+/// Asserts that an open is not refused while an entry another pass is letting go of (a sweep,
+/// stopped at the start of its let-go) is still in the map and unused, though the open's own
+/// room-making passes over it and finds nothing left: the open makes room again until the sweep
+/// has let it go, then opens. The steps are explicit progress events. Catches a refusal while an
+/// unused entry holds the room, which concurrent opens of one store would see.
+#[test]
+fn an_open_makes_room_again_while_another_pass_lets_go_of_an_unused_entry() {
+    let dir = scratch("inproc-budget-leaving");
+    let (s, m) = budgeted(&dir, 2);
+    let s = Arc::new(s);
+    let (tell, seen) = mpsc::channel();
+    let hook = tell.clone();
+    s.hooks().watch(move |step| {
+        let _ = hook.send(Seen::Hook(step));
+    });
+    opened(&s, "a").touch(1, 0);
+    let in_use = opened(&s, "b");
+    in_use.touch(2, 0);
+    let (reached, at_let_go) = mpsc::channel();
+    let (release, wait) = mpsc::channel::<()>();
+    let wait = Mutex::new(Some(wait));
+    s.kind().before_let_go(move || {
+        if let Some(wait) = wait.lock().unwrap().take() {
+            reached.send(()).unwrap();
+            let _ = wait.recv();
+        }
+    });
+    let sweeping = {
+        let m = m.clone();
+        thread::spawn(move || m.sweep())
+    };
+    at_let_go.recv().unwrap();
+    let opening = open_on_thread(&s, "c", tell);
+    for _ in 0..2 {
+        let step = seen.recv().unwrap();
+        assert!(
+            matches!(&step, Seen::Hook(Step::MakesRoom(p)) if *p == pack("c")),
+            "the open makes room, a's let-go still stopped: {step:?}"
+        );
+    }
+    release.send(()).unwrap();
+    // The open goes on making room, or waits for a's close once the sweep took it, until it fits.
+    let ended = loop {
+        match seen.recv().unwrap() {
+            Seen::Hook(Step::MakesRoom(_) | Step::AwaitsCloses) => {}
+            other => break other,
+        }
+    };
+    assert!(matches!(ended, Seen::Opened(Ok(()))), "{ended:?}");
+    assert_eq!(sweeping.join().unwrap().let_go, 1);
+    opening.join().unwrap();
+    assert_eq!(s.packs(), vec![pack("b"), pack("c")]);
+    assert_eq!(s.open_counts().refused, 0);
 }

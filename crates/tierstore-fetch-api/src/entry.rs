@@ -319,18 +319,6 @@ pub enum EntryError {
         #[source]
         source: std::io::Error,
     },
-    /// The store already holds the most entries it opens at once, and every one is in use, so the
-    /// pack's entry was not opened ([`EntryStore::open`] of a store with a bound on its open
-    /// entries, each of which holds its data file open): nothing was made or locked.
-    #[error(
-        "{pack:?}: not opened: {open} entries are open, the most the store holds, and every one is in use"
-    )]
-    TooManyOpen {
-        /// The pack asked for.
-        pack: PackId,
-        /// The bound of the store's open entries.
-        open: usize,
-    },
     /// The store's budget of a resource the entry would hold (its descriptors, its memory) has
     /// no room for it, and only entries in use hold the rest, so the pack's entry was not opened
     /// ([`EntryStore::open`] of a store whose entries are charged on a resource manager with

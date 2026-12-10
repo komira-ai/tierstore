@@ -405,25 +405,24 @@ job first opens it. A read's own want is never declined.
 | `tierstore_fetch_wants_declined_total` | counter | none | the wants of a cell, other than a read's, that were declined because `tierstore_fetch_wants` was at its limit |
 | `tierstore_fetch_wants_limit` | gauge | none | the bound of the wants, 4194304 |
 
-The path's entry store has no bound on the entries it holds open at once, on Linux and on macOS:
-each open entry holds its pack's data file under `cache/packs-v2` open, and a mount holds the entry
-of every pack of its tree for as long as it is mounted, so the process's limit of open files is
-the ceiling (on Linux the unit's `LimitNOFILE`, 1048576; on macOS the launchd file's
-`NumberOfFiles`, which the kernel caps at `kern.maxfilesperproc`). The limit shows
-18446744073709551615 (`usize::MAX`), and no open is refused at it; a cache with no read path shows
-the families at 0, with the limit. The evictor's pass keeps 1024 entries open when nothing uses
-them, and lets go of the least recently used past those, at most 64 a pass. The store's bound is a
-setting of the store (`InProcStore::with_open_most`), which the read path leaves at none: a store
-given one refuses an open at it when every open entry is in use, and logs the refusal as a
-warning, the first and each after it whose count is a power of two (`a pack's entry was not
-opened: <pack>: not opened: <bound> entries are open, the most the store holds, and every one is
-in use`, with the count, `refused`, as a field).
+The path's entry store has no bound of its own on the count of entries it holds open at once, on
+Linux and on macOS: each open entry holds its pack's data file under `cache/packs-v2` open, and a
+mount holds the entry of every pack of its tree for as long as it is mounted. The entries are
+charged on the process's budgets of descriptors and memory instead ([the budgets of the
+resources](#the-budgets-of-the-resources)): an open whose entry does not fit lets go of the least
+recently used entries nothing uses and waits for a close in flight, and is refused only when every
+entry holding the budget is in use. The limit shows 18446744073709551615 (`usize::MAX`); a cache
+with no read path shows the families at 0, with the limit. The evictor's pass keeps 1024 entries
+open when nothing uses them, and lets go of the least recently used past those, at most 64 a pass.
+A refused open is logged as a warning, the first and each after it whose count is a power of two
+(`a pack's entry was not opened: <pack>: not opened: descriptors: budget <n>, held <n> (<n> in
+use), needed <n>: every item that holds it is in use`, with the count, `refused`, as a field).
 
 | name | type | labels | value |
 |---|---|---|---|
 | `tierstore_cache_entries_open` | gauge | none | the entries whose data file is open now, those a let-go is still closing included |
 | `tierstore_cache_entries_open_limit` | gauge | none | the bound of those, 18446744073709551615 (none) |
-| `tierstore_cache_entries_open_refused_total` | counter | none | the opens refused at the bound because every open entry was in use |
+| `tierstore_cache_entries_open_refused_total` | counter | none | the opens refused at the budget because every open entry holding it was in use |
 
 ```promql ignore (queries need a live Prometheus)
 # Opens refused for want of room: reads hold every entry open at once.

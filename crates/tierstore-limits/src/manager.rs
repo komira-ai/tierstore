@@ -444,8 +444,8 @@ impl Manager {
     }
 
     /// [`Manager::try_reserve`], counting no refusal when the charge does not fit: for a caller
-    /// that, told [`Over`], makes room ([`Manager::make_room`]) or waits for its own items to
-    /// close, and tries again, and that counts the one refusal it gives in the end
+    /// that, told [`Over`], makes room ([`Manager::reserve_uncounted`]) or waits for its own items
+    /// to close, and tries again, and that counts the one refusal it gives in the end
     /// ([`Manager::note_refusal`]), so that a request let in after it made room is never counted
     /// refused. Takes no lock, as [`Manager::try_reserve`].
     pub fn try_reserve_uncounted(&self, charge: &Charge) -> Result<Reservation, Over> {

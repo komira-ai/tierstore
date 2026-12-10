@@ -17,6 +17,10 @@ pub(crate) enum Step {
     Folding(PackId),
     /// An open of `pack` waits for a let-go's close of the same pack.
     OpenWaits(PackId),
+    /// An open of `pack`, its entry's charge over the store's budget, starts a round of making
+    /// room ([`Manager::reserve_uncounted`](tierstore_limits::Manager::reserve_uncounted)), with
+    /// the map of entries unlocked.
+    MakesRoom(PackId),
     /// The store's close, a let-go of every unused entry or a drop of them waits for the closes
     /// of a let-go in flight; or an open whose entry's charge does not fit the store's budget,
     /// once room was made, waits for one of them to end.

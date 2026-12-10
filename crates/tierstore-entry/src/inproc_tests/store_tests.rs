@@ -31,7 +31,7 @@ use super::{
     BOOT, MIB, OTHER_BOOT, byte, cell_bytes, open, pack, publish, run, scratch, spec, state, store,
 };
 use crate::inproc::{InProcStore, PROBE_STEM};
-use crate::layout::file_hash;
+use crate::layout::{file_hash, flock_err};
 use crate::{PACKS_DIR, StoreError};
 
 #[test]
@@ -96,6 +96,25 @@ fn flock_held_by_another_process_is_its_own_refusal_not_unknown_pack() {
         second.open_counts().refused,
         0,
         "not a refusal of the budget"
+    );
+}
+
+/// Asserts the error of each failure of a data file's `flock`: a lock another open file holds
+/// (`EWOULDBLOCK`) is held by another process; any other failure is an I/O failure that names
+/// the step and keeps its source. Catches every failure of the lock read as held elsewhere (a
+/// bad descriptor would be asked again forever) or the lock held read as an I/O failure.
+#[test]
+fn each_flock_failure_has_its_own_error() {
+    let held = flock_err(&pack("p"))(rustix::io::Errno::WOULDBLOCK);
+    assert!(
+        matches!(&held, EntryError::HeldByOtherProcess { pack: p } if *p == pack("p")),
+        "{held:?}"
+    );
+    let bad = flock_err(&pack("p"))(rustix::io::Errno::BADF);
+    assert!(
+        matches!(&bad, EntryError::Io { pack: p, op: "flock", source }
+            if *p == pack("p") && source.raw_os_error() == Some(rustix::io::Errno::BADF.raw_os_error())),
+        "{bad:?}"
     );
 }
 

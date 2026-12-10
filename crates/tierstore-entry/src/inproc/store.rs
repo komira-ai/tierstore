@@ -16,17 +16,21 @@
 //! again at each count ([`InProcStore::count_left`]). [`InProcStore::closed_bytes`] is what they
 //! take.
 //!
-//! **The bound of the open entries.** Each open entry holds its data file's descriptor, and an
-//! entry a let-go took out of the map holds it until its close ends. A store made
-//! [`InProcStore::with_open_most`] never holds more than that many of the two together: an open of
-//! a pack that is not open, at the bound, first lets go of the least recently used entries nothing
-//! uses (their closes run out of the map's lock, as any let-go's) and waits for the closes in
-//! flight, then looks again; when it finds the bound reached, no entry closing and no open entry
-//! unused, every descriptor is held by an entry in use, and the open is refused with
-//! [`EntryError::TooManyOpen`], nothing made or locked, and counted ([`OpenCounts::refused`]).
-//! The bound is checked and the entry put in the map under one hold of the map's lock, so no two
-//! opens pass it together. Those let-goes fold journals, so an open at the bound does file work on
-//! its caller's thread, as every open of the store may (it replays a journal).
+//! **The budget of the open entries.** Each open entry holds descriptors and memory, and an entry
+//! a let-go took out of the map holds them until its close ends. An open of a pack that is not
+//! open reserves its entry's charge ([`FDS_PER_ENTRY`](super::FDS_PER_ENTRY) descriptors and the
+//! memory of its cells) on the store's manager ([`InProcStore::with_limits`]) under the map's
+//! lock, and the reservation becomes the entry's lease under the same hold that puts the entry in
+//! the map, so no two opens pass the budget together. When the charge does not fit, the open lets
+//! go of the lock and makes room as the manager does ([`Manager::reserve_uncounted`]): the least
+//! recently used entries nothing uses are let go, with no fold of their journals (the manager
+//! calls the store's kind, `kind.rs`), as many as the entry needs and a batch more. When even that
+//! leaves no room, the open waits for one close in flight (of a let-go of the evictor's pass, say)
+//! at a time, and tries again after each, until its charge fits; it makes room again while an
+//! open entry is unused (another pass is letting go of it); and when no entry is closing and every
+//! open entry is in use, it is refused with [`EntryError::Budget`], which names the resource, its
+//! budget, what is held and in use and what the entry needed, nothing made or locked, and counted
+//! once, by the store ([`OpenCounts::refused`]) and the manager.
 
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, btree_map};
@@ -38,11 +42,11 @@ use tierstore_fetch_api::entry::{
     Entry, EntryError, EntryInfo, EntrySpec, EntryStore, HolderCounters,
 };
 use tierstore_fetch_api::ids::{HolderId, PackId, PackKey, PackRoot};
-use tierstore_fetch_api::page::CounterRegion;
+use tierstore_fetch_api::page::{CounterRegion, StatePageLayout};
 use tierstore_journal::{BootId, DirFiles, EntryFiles, FileKind};
-use tierstore_limits::{Charge, KindId, Lease, Manager};
+use tierstore_limits::{Charge, KindId, Lease, Manager, Reservation, Resource, Why};
 
-use super::charge::On;
+use super::charge::{FDS_PER_ENTRY, On, cost_of};
 use super::closed::{self, Closed};
 #[cfg(test)]
 use super::fold_hooks::{FoldHooks, Step};
@@ -142,10 +146,22 @@ impl Limits {
         }
     }
 
-    /// The lease of the entry `me`, charged `charge`, last used at `stamp`.
-    fn register(&self, me: &Weak<InProcEntry>, charge: Charge, stamp: u64) -> Lease {
+    /// The lease of the entry `me`, last used at `stamp`, made of `reserved`, its open's
+    /// reservation, and charged `charge`, what the entry holds: the reservation's descriptors and
+    /// memory and the cache's bytes of its cells that count as use.
+    fn lease(
+        &self,
+        reserved: Reservation,
+        me: &Weak<InProcEntry>,
+        charge: Charge,
+        stamp: u64,
+    ) -> Lease {
         let handle: Weak<dyn Any + Send + Sync> = me.clone();
-        self.manager.0.register(self.kind, handle, charge, stamp)
+        let lease = reserved.into_lease((self.kind, handle), stamp);
+        for (resource, n) in charge.parts() {
+            lease.resize(resource, n);
+        }
+        lease
     }
 }
 
@@ -156,10 +172,10 @@ pub struct OpenCounts {
     /// it and is still closing.
     pub open: usize,
     /// The most of them the store holds ([`InProcStore::with_open_most`]); `usize::MAX` for a
-    /// store with no bound.
+    /// store with no such bound (its manager's budget bounds them).
     pub limit: usize,
-    /// The opens refused so far because the bound was reached and every entry was in use
-    /// ([`EntryError::TooManyOpen`]).
+    /// The opens refused so far because the entry's charge did not fit the budget and every entry
+    /// was in use ([`EntryError::Budget`]).
     pub refused: u64,
 }
 
@@ -176,9 +192,10 @@ pub struct InProcStore {
     /// find the data file the other is looking at locked, and forget an entry counted.
     counting: Mutex<()>,
     holders: Mutex<BTreeMap<HolderId, Arc<dyn HolderCounters>>>,
-    /// The most entries open at once, those closing included (module docs).
+    /// The most entries open at once, those closing included, as [`InProcStore::with_open_most`]
+    /// gave it.
     open_most: usize,
-    /// The opens refused at that bound.
+    /// The opens refused at the budget.
     refused: AtomicU64,
     /// What the entries are charged on ([`InProcStore::with_limits`]).
     limits: Limits,
@@ -191,9 +208,9 @@ impl InProcStore {
     /// not be read: every restored cell is then `recheck`, section 8): its entries live in
     /// `cache/packs-v2`, which is made if it is missing, and whether eviction may punch is probed
     /// there once ([`punches_inside_a_file`]). It starts with no entry open: an entry is opened,
-    /// locked and restored from its journal by [`EntryStore::open`]. It has no bound on its open
-    /// entries but the one [`InProcStore::with_open_most`] sets. It charges its entries on a
-    /// manager of its own that bounds nothing, unless [`InProcStore::with_limits`] gives another.
+    /// locked and restored from its journal by [`EntryStore::open`]. It charges its entries on a
+    /// manager of its own that bounds nothing, unless [`InProcStore::with_limits`] (or
+    /// [`InProcStore::with_open_most`]) gives another.
     pub fn new(cache: &Path, boot: Option<BootId>) -> Result<Self, StoreError> {
         let dir = packs_dir(cache)?;
         let punch = punches_inside_a_file(&dir);
@@ -225,8 +242,8 @@ impl InProcStore {
     /// per cell that counts as use, as one item of the manager's list, last used when the entry
     /// was; while a holder holds the entry, its charge counts in use exactly. Each closed entry is
     /// charged the bytes its files take, as a fixed charge, until its pack is opened again (the
-    /// open entry's charge replaces it) or it is removed. Nothing is bounded by it: the open
-    /// entries are bounded by [`InProcStore::with_open_most`] alone.
+    /// open entry's charge replaces it) or it is removed. An open whose entry's descriptors and
+    /// memory do not fit the manager's budgets makes room or is refused (module docs).
     #[must_use]
     pub fn with_limits(mut self, manager: Manager) -> Self {
         lock(&self.map.entries).closed.charge_on(manager.clone());
@@ -241,11 +258,24 @@ impl InProcStore {
     }
 
     /// This store holding at most `most` entries open at once (0 is taken as 1), those a let-go
-    /// is closing included: each holds its data file's descriptor (module docs).
+    /// is closing included: its entries charged on a manager of their own whose descriptor
+    /// budget is `most` entries' ([`FDS_PER_ENTRY`] each), as [`InProcStore::with_limits`]
+    /// charges them (module docs). `usize::MAX` bounds nothing: the store keeps its manager. A
+    /// later [`InProcStore::with_limits`] replaces the manager, and with it the bound.
     #[must_use]
     pub fn with_open_most(mut self, most: usize) -> Self {
         self.open_most = most.max(1);
-        self
+        if most == usize::MAX {
+            return self;
+        }
+        let budget = u64::try_from(self.open_most)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(FDS_PER_ENTRY);
+        self.with_limits(
+            Manager::builder()
+                .budget(Resource::Descriptors, budget, "open entries")
+                .build(),
+        )
     }
 
     /// The entries open now against the store's bound, and the opens refused at it.
@@ -629,11 +659,16 @@ impl Drop for Closing {
 
 impl EntryStore for InProcStore {
     /// An open of a pack a let-go is closing waits until it is closed ([`Entries::closing`]),
-    /// then opens it again; an open of any other pack does not wait for a let-go. An open of a
-    /// pack that is not open, at the store's bound, makes room or is refused (module docs).
+    /// then opens it again. An open of a pack that is not open whose entry's charge does not fit
+    /// the budget makes room, waits for a close in flight, or is refused (module docs); one whose
+    /// charge fits waits for no let-go.
     fn open(&self, spec: &EntrySpec) -> Result<Arc<dyn Entry>, EntryError> {
+        let layout = StatePageLayout::for_pack(spec.size);
+        let manager = &self.limits.manager.0;
+        // The reservation a round of room-making gave, and whether one ran.
+        let (mut reserved, mut made_room) = (None, false);
         let mut map = lock(&self.map.entries);
-        loop {
+        let (reservation, layout) = loop {
             while map.closing.contains(&spec.pack) {
                 #[cfg(test)]
                 self.hooks.saw(Step::OpenWaits(spec.pack.clone()));
@@ -649,35 +684,56 @@ impl EntryStore for InProcStore {
                 }
                 return Ok(e.clone());
             }
-            if map.open.len() + map.closing.len() < self.open_most {
-                break;
-            }
-            // Every descriptor is an open entry's, and every open entry is in use: no room can be
-            // made.
-            if map.closing.is_empty() && !map.open.values().any(unused) {
-                self.refused.fetch_add(1, Ordering::Relaxed);
-                return Err(EntryError::TooManyOpen {
+            let Some(layout) = layout else {
+                return Err(EntryError::TooLarge {
                     pack: spec.pack.clone(),
-                    open: self.open_most,
+                    size: spec.size,
                 });
+            };
+            let cost = cost_of(&layout);
+            let over = match reserved
+                .take()
+                .map_or_else(|| manager.try_reserve_uncounted(&cost), Ok)
+            {
+                Ok(reservation) => break (reservation, layout),
+                Err(over) => over,
+            };
+            if made_room {
+                // A close in flight gives back its entry's charge when it ends.
+                if !map.closing.is_empty() {
+                    #[cfg(test)]
+                    self.hooks.saw(Step::AwaitsCloses);
+                    map = self.wait_closed(map);
+                    continue;
+                }
+                // Every entry holding the budget is in use: no room can be made. An entry still
+                // unused is one another let-go is taking, which room-making passes over.
+                if !map.open.values().any(unused) {
+                    self.refused.fetch_add(1, Ordering::Relaxed);
+                    manager.note_refusal(over.resource);
+                    return Err(EntryError::Budget {
+                        pack: spec.pack.clone(),
+                        refusal: Box::new(over.refusal(Why::Full)),
+                    });
+                }
             }
+            // The manager calls back into the store's kind, which takes the map's lock.
             drop(map);
-            // Room for one: the least recently used unused entries are let go and closed, out of
-            // the map's lock. The error of a close is not this open's: the entry is let go all
-            // the same, and its next open replays its journal.
-            let _ = self.let_go_unused_past(self.open_most - 1, usize::MAX);
-            // The closes of the other let-goes end too: their descriptors count until then.
-            map = self.lock_no_closing();
-        }
+            #[cfg(test)]
+            self.hooks.saw(Step::MakesRoom(spec.pack.clone()));
+            reserved = manager.reserve_uncounted(&cost).ok();
+            made_room = true;
+            map = lock(&self.map.entries);
+        };
         let (dir, stem) = entry_dir(&self.dir, &spec.pack);
         let closed = dir.join(&stem);
         let charge = |me: &Weak<InProcEntry>, charge, stamp| {
             // The closed record's charge goes before the open entry's is made: the entry's files
             // are never charged twice.
             map.closed.forget(&closed);
-            self.limits.register(me, charge, stamp)
+            self.limits.lease(reservation, me, charge, stamp)
         };
-        let entry = InProcEntry::open(spec, &dir, &stem, self.boot, self.punch, charge)?;
+        let entry = InProcEntry::open(spec, layout, (&dir, &stem), self.boot, self.punch, charge)?;
         map.open.insert(spec.pack.clone(), entry.clone());
         Ok(entry)
     }
