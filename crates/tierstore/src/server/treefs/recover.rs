@@ -10,7 +10,9 @@
 //!
 //! The kernel shows each connection's file in `/sys/fs/fuse/connections/<n>/`: `waiting`, the
 //! number of requests that wait for an answer (those not yet read and those read and not
-//! answered), and `abort`, which a write of anything aborts the connection with. `<n>` is the
+//! answered), `max_background` and `congestion_threshold`, the bounds of its background queue
+//! (which `/metricz` shows with `waiting`, `kernel_queue.rs`), and `abort`, which a write of
+//! anything aborts the connection with. `<n>` is the
 //! minor number of the mount's device, which `/proc/self/mountinfo` gives. A process that serves
 //! the connection finds `waiting` at zero at some moment if it answers everything it is asked, at
 //! the speed of a lookup; a hung request keeps it above zero for good. So the watch looks at
@@ -109,7 +111,25 @@ impl Connection {
 
     /// The number of requests that wait, if the kernel says.
     pub(super) fn waiting(&self) -> Option<u64> {
-        std::fs::read_to_string(self.dir.join("waiting"))
+        self.number("waiting")
+    }
+
+    /// The most requests the kernel keeps in the background (reads ahead, writes back, the
+    /// releases of files), if it says: what the server's answer to `INIT` asked, at most the
+    /// kernel's `max_user_bgreq`.
+    pub(super) fn max_background(&self) -> Option<u64> {
+        self.number("max_background")
+    }
+
+    /// The number of requests in the background at which the kernel counts the connection as
+    /// congested, if it says.
+    pub(super) fn congestion_threshold(&self) -> Option<u64> {
+        self.number("congestion_threshold")
+    }
+
+    /// The number the kernel's file `name` of the connection holds, if it is there and a number.
+    fn number(&self, name: &str) -> Option<u64> {
+        std::fs::read_to_string(self.dir.join(name))
             .ok()?
             .trim()
             .parse()

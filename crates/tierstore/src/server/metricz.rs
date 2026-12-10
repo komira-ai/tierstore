@@ -5,6 +5,9 @@ use std::sync::Arc;
 use super::handoff::Sessions;
 use super::{Server, build_info, heap};
 
+/// Gauges a part of the process reads at each scrape, as the lines of `/metricz`.
+pub(crate) type Gauges = Arc<dyn Fn() -> String + Send + Sync>;
+
 impl Server {
     /// The text of `/metricz`: the block of every source of counters the process has (the
     /// proxy's, the OCI front's, the local cache's), one after the other, each ending in a
@@ -14,8 +17,10 @@ impl Server {
     /// server was given the manager of its process), the hand-off's conversations
     /// (`handoff/sessions.rs`; none where no offer reports to them),
     /// the gauges of the blocking calls (`crate::blocking`, none unless the server was given the
-    /// lanes of its process), the figures of the process (`process.rs`, none unless the server
-    /// was given a source of them), the bytes its allocator has committed
+    /// lanes of its process), the kernel's queue of the mount's connection
+    /// (`treefs/kernel_queue.rs`, none unless the server was given the mount's), the figures of
+    /// the process (`process.rs`, none unless the server was given a source of them), the bytes
+    /// its allocator has committed
     /// (`tierstore_heap_resident_bytes`, `heap.rs`), then, always, `tierstore_build_info`
     /// ([`build_info::gauge`]), and last `tierstore_config_info` for a process started from a
     /// file. Every block that exists renders, never one of them; a storage node has the proxy's,
@@ -45,6 +50,8 @@ impl Server {
         text.push_str(&self.config.handoff_sessions.render());
         let blocking = self.config.blocking.as_ref();
         text.push_str(&blocking.map_or_else(String::new, |slots| slots.render()));
+        let fuse = self.config.fuse_queue.as_ref();
+        text.push_str(&fuse.map_or_else(String::new, |gauges| gauges()));
         text.push_str(&self.process.read().render());
         text.push_str(&heap::gauge());
         let (version, commit) = (build_info::VERSION, build_info::COMMIT);

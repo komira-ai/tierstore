@@ -60,6 +60,39 @@ fn the_waiting_requests_are_read_and_the_abort_is_written() {
     assert!(Connection::new(root.path(), 46).abort().is_err());
 }
 
+/// Asserts that the bounds of the connection's background queue are read as the waiting requests
+/// are: each its file's number, none when the file is not there or not a number.
+#[test]
+fn the_bounds_of_the_background_queue_are_read_like_the_waiting_requests() {
+    let root = TestDir::under(std::env::temp_dir(), "tfs-recover-bounds");
+    let connection = Connection::new(root.path(), 45);
+    assert_eq!(
+        (
+            connection.max_background(),
+            connection.congestion_threshold()
+        ),
+        (None, None)
+    );
+    std::fs::create_dir(root.path().join("45")).unwrap();
+    std::fs::write(root.path().join("45/max_background"), "1024\n").unwrap();
+    std::fs::write(root.path().join("45/congestion_threshold"), "768\n").unwrap();
+    assert_eq!(
+        (
+            connection.max_background(),
+            connection.congestion_threshold()
+        ),
+        (Some(1024), Some(768))
+    );
+    std::fs::write(root.path().join("45/max_background"), "many").unwrap();
+    assert_eq!(
+        (
+            connection.max_background(),
+            connection.congestion_threshold()
+        ),
+        (None, Some(768))
+    );
+}
+
 /// Asserts the three verdicts, and that the watch pauses between looks and stops at the first
 /// that finds none waiting.
 #[test]
