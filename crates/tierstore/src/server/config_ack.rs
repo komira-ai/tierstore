@@ -7,8 +7,9 @@
 //! upstream_level = "cold"          # the upstream is the final store (left out: "hot")
 //!
 //! [local_cache.outbox]             # needs write_through = true; no prefix is open to it yet
-//! path   = "/var/lib/tierstore-outbox"
-//! budget = "20GiB"
+//! path         = "/var/lib/tierstore-outbox"
+//! budget       = "20GiB"
+//! barrier_wait = "30s"             # the most a write at hot waits for its group (left out: 30s)
 //!
 //! [[policy]]
 //! prefix = "tables/"
@@ -22,16 +23,18 @@
 //! is: `writers = "node"` is refused, so `page` and `disk` are refused as a policy's level, and a
 //! write that asks for them is answered at the node's own level. `ack = "cold"` is refused where
 //! the node's writes do not reach `cold` (every node but a cache node with
-//! `upstream_level = "cold"`). `order` names a group and may not be empty; it changes nothing in
-//! this release, where no write waits for another.
+//! `upstream_level = "cold"`). `order` names a group and may not be empty: on a node with an
+//! outbox, a write at `hot` or `cold` of a key under the policy waits for the records of the group
+//! written behind before it (`server::outbox::node::barrier`), as a flush of the group does.
 //!
 //! `upstream_level` is `"hot"` or `"cold"`, and `"cold"` is refused in a file with `[hot_store]`,
 //! whose cache's upstream is the node's own proxy, which answers when its hot tier has a write.
 //! `[local_cache.outbox]` needs `write_through = true` (left out or given, in a file with
 //! `[hot_store]`), an absolute `path` that is not the cache directory, inside it or around it,
-//! and a `budget` above zero. The node opens it at start once its cache holds the lock: it replays
-//! the directory if one is there, and makes it with the first write behind, which no write is
-//! while no prefix is open, so this release makes no directory of it.
+//! a `budget` above zero, and a `barrier_wait`, if it is given, above zero. The node opens it at
+//! start once its cache holds the lock: it replays the directory if one is there, and makes it
+//! with the first write behind, which no write is while no prefix is open, so this release makes
+//! no directory of it.
 
 use std::path::PathBuf;
 
@@ -42,8 +45,8 @@ use crate::server::config::{ConfigError, invalid, require, within};
 use crate::server::config_cache::LocalCacheTable;
 use crate::server::config_combined::normalised;
 use crate::server::config_policy::Policy;
-use crate::server::config_units::Size;
-use crate::server::outbox::node::OutboxSettings;
+use crate::server::config_units::{Dur, Size};
+use crate::server::outbox::node::{Ordered, OutboxSettings};
 
 /// The one value of `policy.writers`.
 const NODE: &str = "node";
@@ -61,6 +64,10 @@ pub(in crate::server) struct OutboxTable {
     /// The bytes the outbox may hold.
     #[serde(default)]
     pub budget: Option<Size>,
+    /// The most a write at `hot` or `cold`, and a flush with no deadline of its own, waits for the
+    /// records of its order group written behind before it; left out, 30 s.
+    #[serde(default)]
+    pub barrier_wait: Option<Dur>,
 }
 
 /// Refuses the `ack`, `writers` and `order` of `policy`, whose keys are named `key.<name>`
@@ -126,9 +133,11 @@ pub(in crate::server) fn upstream_level(
     Ok(level)
 }
 
-/// Refuses the `[local_cache.outbox]` of `table` if it cannot be the outbox of the cache.
+/// Refuses the `[local_cache.outbox]` of `table` if it cannot be the outbox of the cache; its
+/// settings name the order group of each of `policies`.
 pub(in crate::server) fn check_outbox(
     table: &LocalCacheTable,
+    policies: &[Policy],
 ) -> Result<Option<OutboxSettings>, ConfigError> {
     let Some(outbox) = &table.outbox else {
         return Ok(None);
@@ -152,7 +161,22 @@ pub(in crate::server) fn check_outbox(
         let why = "must not be the cache directory, inside it or around it: the outbox has a directory of its own";
         return Err(invalid(&format!("{OUTBOX}.path"), why));
     }
-    Ok(Some(OutboxSettings::at(path)))
+    let mut settings = OutboxSettings::at(path);
+    if let Some(wait) = outbox.barrier_wait {
+        if wait.0.is_zero() {
+            let why = "must be above 0: a write at hot waits this long for its order group";
+            return Err(invalid(&format!("{OUTBOX}.barrier_wait"), why));
+        }
+        settings.barrier_wait = wait.0;
+    }
+    settings.ordered = policies
+        .iter()
+        .map(|policy| Ordered {
+            prefix: policy.prefix.clone(),
+            order: policy.order.clone(),
+        })
+        .collect();
+    Ok(Some(settings))
 }
 
 #[cfg(test)]

@@ -9,6 +9,12 @@
 //! - **Watermarks** (5.2). Each record belongs to an order [`Group`]. The watermark of a group is
 //!   the highest sequence number up to which every record of the group has passed; copies finish
 //!   out of order, and the watermark moves only over a run with no gap.
+//! - **Barriers** (5.2, 5.3). A barrier takes the number of the last record committed when it
+//!   arrives ([`Copier::last`]) and waits for the records of its [`Scope`] (a group, or every
+//!   record) and of its own key numbered up to it: [`Copier::hold`] says whether one of them is
+//!   kept or has not passed, looking at no more than the first record of the group and of the key
+//!   and at the kept records, and [`Copier::waits`] counts them for the answer of a barrier that
+//!   gives up.
 //! - **Retries** (7.2). A copy that fails for a reason that can pass (the upstream is unavailable
 //!   or busy, a 409, a full store) is tried again after [`CopierConfig::retry_min`], doubling to
 //!   [`CopierConfig::retry_max`], with no limit on attempts: the copier never gives up an
@@ -149,6 +155,45 @@ pub(crate) enum Kept {
     ReadBack(Error),
 }
 
+/// The records a barrier waits for, besides those of its own key: those of one order group (a
+/// put or a delete at `hot` or `cold`, or a flush of a group), or every record (a flush of `{}`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Scope {
+    /// The records of this group.
+    Group(Group),
+    /// Every record.
+    All,
+}
+
+impl Scope {
+    /// Whether a barrier of this scope and of the key `key` waits for a record of `group` and of
+    /// the key `record_key`.
+    fn holds(&self, group: &Group, key: Option<&str>, record_key: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Group(ours) => ours == group || key == Some(record_key),
+        }
+    }
+}
+
+/// What holds a barrier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Hold {
+    /// A record it waits for is kept for the operator: it will not pass until it is dropped.
+    Kept,
+    /// A record it waits for has not passed yet.
+    Waiting,
+}
+
+/// The records a barrier still waits for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Waits {
+    /// How many have not passed, the kept ones included.
+    pub(crate) unpassed: usize,
+    /// The kept ones, in sequence order.
+    pub(crate) kept: Vec<KeptRecord>,
+}
+
 /// A record kept for the operator.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct KeptRecord {
@@ -277,12 +322,31 @@ impl Copier {
         Ok(())
     }
 
+    /// The number of the last record committed ([`Seq::ZERO`] before the first): a barrier that
+    /// arrives now waits for the records numbered up to it, and for none committed after.
+    pub(crate) fn last(&self) -> Seq {
+        self.queue().last()
+    }
+
+    /// What holds a barrier that waits for the records of `scope`, and of `key` if it names one,
+    /// numbered up to `upto`: one of them kept for the operator, or else one not passed yet;
+    /// `None` once each has passed.
+    pub(crate) fn hold(&self, scope: &Scope, key: Option<&str>, upto: Seq) -> Option<Hold> {
+        self.queue().hold(scope, key, upto)
+    }
+
+    /// The records a barrier holds for, as [`Copier::hold`] judges them, counted, with the kept
+    /// ones among them.
+    pub(crate) fn waits(&self, scope: &Scope, key: Option<&str>, upto: Seq) -> Waits {
+        self.queue().waits(scope, key, upto)
+    }
+
     /// The highest number up to which every record of `group` has passed.
     #[cfg_attr(
         not(test),
         expect(
             dead_code,
-            reason = "the barriers of slice 9 of docs/design/ack-levels.md read it; only its tests do before then"
+            reason = "only the tests read a watermark: a barrier asks `hold`, which looks at the first record of its group instead"
         )
     )]
     pub(crate) fn watermark(&self, group: &Group) -> Seq {

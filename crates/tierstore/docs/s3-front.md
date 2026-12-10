@@ -41,6 +41,8 @@ What differs from S3:
 - A GET that finds no read permit free is answered 503 `SlowDown` before the object is opened.
 - A put, a delete, and the completion of an upload are carried to their end on a task of their own, so a client that goes away does not leave them half done.
 
+Beside the S3 operations, the front answers the flush call of the levels of acknowledgement, a signed `POST /_tierstore/v1/flush` on a host that is not a bucket's: `Server::flush()` in `crates/tierstore/src/server/flush.rs` answers it before the path is read as a bucket's. On a node with an outbox, a `PUT` of an object that is not a part or a copy, and a `DELETE` of an object, first wait at the barrier of their order group in `Server::ordered()` in `crates/tierstore/src/server/ops/behind.rs`. Both are described in [the levels of acknowledgement](configuration.md#the-levels-of-acknowledgement-of-a-write).
+
 ## Query parameters
 
 The query parameters of the operations above. Besides these, a GET or HEAD of an object takes the `response-*` overrides of its headers, a presigned request takes the `X-Amz-*` parameters of its signature, ListBuckets takes its own few, and a read of a bucket's setting is named by its parameter; a request with any other parameter is refused. `x-id` names the operation and is ignored, as S3 ignores it: the AWS SDKs add it to the calls of an object.
