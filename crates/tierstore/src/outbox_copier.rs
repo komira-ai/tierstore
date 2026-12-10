@@ -1,7 +1,7 @@
 //! The background copier of a node's outbox (`docs/design/ack-levels.md`, section 7, slice 3 of
-//! section 16): it takes the outbox's records in sequence order and copies each to the node's
-//! upstream through its ordinary [`Backend`] calls, a put record as a put of its body and a delete
-//! record as a delete.
+//! section 16; the server's outbox runs it from slice 5, `server/outbox/node.rs`): it takes the
+//! outbox's records in sequence order and copies each to the node's upstream through its ordinary
+//! [`Backend`] calls, a put record as a put of its body and a delete record as a delete.
 //!
 //! - **Order** (7.1). Up to [`CopierConfig::copy_parallel`] copies are in flight at once, taken in
 //!   sequence order. Two records of one key never run at once, and a key's records are applied in
@@ -35,14 +35,6 @@
 //! a commit past that is refused ([`CommitError::Full`]), so the copier's maps are bounded by
 //! construction. The time of a retry is read from an injected [`Clock`] and waited for through an
 //! injected [`Sleeper`], so a test moves time by hand.
-
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "a library until the server's write path starts it (slice 5 of docs/design/ack-levels.md); only its tests call it before then"
-    )
-)]
 
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -286,23 +278,59 @@ impl Copier {
     }
 
     /// The highest number up to which every record of `group` has passed.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the barriers of slice 9 of docs/design/ack-levels.md read it; only its tests do before then"
+        )
+    )]
     pub(crate) fn watermark(&self, group: &Group) -> Seq {
         self.queue().watermark(group)
     }
 
     /// The records kept for the operator, in sequence order.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the report and `tierstore outbox list` of slice 8 of docs/design/ack-levels.md read it; only its tests do before then"
+        )
+    )]
     pub(crate) fn kept(&self) -> Vec<KeptRecord> {
         self.queue().kept()
     }
 
     /// The records that have not passed, the kept ones included.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the gauges of slice 8 of docs/design/ack-levels.md read it; only its tests do before then"
+        )
+    )]
     pub(crate) fn unpassed(&self) -> usize {
         self.queue().unpassed()
     }
 
     /// What the copier has done.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the metrics of slice 8 of docs/design/ack-levels.md read it; only its tests do before then"
+        )
+    )]
     pub(crate) fn counts(&self) -> Counts {
         self.queue().counts()
+    }
+
+    /// The records that passed since the last call, in the order they passed, each with how: the
+    /// outbox that committed them writes their passing ([`Copier::subscribe`] sees a change after
+    /// each). The outbox takes them after each change and commits no record past its own bound
+    /// on the records it has not seen pass, so what waits here is bounded by that.
+    pub(crate) fn take_passed(&self) -> Vec<(Seq, Passed)> {
+        self.queue().take_passed()
     }
 
     /// A receiver that sees a change each time a record is committed or an attempt ends.

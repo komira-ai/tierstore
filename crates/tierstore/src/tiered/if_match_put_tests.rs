@@ -241,6 +241,36 @@ async fn an_if_match_put_that_a_plain_put_overtakes_under_its_lock_is_409_and_th
     assert_eq!(rig.marker("k").await.unwrap().st, MarkerState::Dirty);
 }
 
+/// Asserts that an `If-Match` put whose lock grew too old to destroy under before its replace (its
+/// last write of the lock is past `lock_lease - queued_call_margin`, 60 s, by the proxy's clock
+/// when the HEAD under the lock answers) is answered `Unavailable`, sends no replace, and leaves
+/// the key's object and a `DIRTY` marker. Catches a replace sent under a lock the leader may
+/// already reap.
+#[tokio::test]
+async fn an_if_match_put_whose_lock_grew_too_old_replaces_nothing() {
+    let (rig, old) = holding_old().await;
+    let first = rig.hot.gate(Op::Head, "k", Phase::Pre);
+    let mut swapped = Box::pin(swap(&rig, "one", &old));
+    tokio::select! {
+        () = first.parked() => {}
+        done = &mut swapped => panic!("the put ended before its first HEAD: {done:?}"),
+    }
+    let locked = rig.hot.gate(Op::Head, "k", Phase::Pre);
+    assert!(first.release());
+    tokio::select! {
+        () = locked.parked() => {}
+        done = &mut swapped => panic!("the put ended before its HEAD under the lock: {done:?}"),
+    }
+    rig.mono.advance(Duration::from_secs(61));
+    assert!(locked.release());
+
+    assert!(matches!(swapped.await, Err(Error::Unavailable(_))));
+    settle().await;
+    assert_eq!(rig.hot_faults.calls(Op::PutIfMatch), 0);
+    assert_eq!(rig.hot_text("k").await.as_deref(), Some("old"));
+    assert_eq!(rig.marker("k").await.unwrap().st, MarkerState::Dirty);
+}
+
 /// Asserts that an `If-Match` put of a key no tier holds is 404, one on a token the key does not
 /// hold is 412, and that neither takes a lock or writes: hot was asked one HEAD each and nothing
 /// else, the marks bucket only read, and the key keeps its object.

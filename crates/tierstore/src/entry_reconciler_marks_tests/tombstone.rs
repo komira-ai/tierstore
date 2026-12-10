@@ -546,3 +546,86 @@ async fn a_marker_that_is_not_gone_over_a_stub_is_an_orphan_and_the_stub_stays()
         0
     );
 }
+
+/// Plants `gone("k")` anew, parks a pass of `leader` after its listing of the marks bucket (which
+/// so shows the new version), puts the marker back as `before` had it (the exact body, so the
+/// very tag the leader noted its hold under) and lets the pass go on: the pass lists one version
+/// of the marker and reads another.
+async fn step_over_a_marker_put_back(
+    rig: &Rig,
+    leader: &mut EntryReconciler,
+    gated: &GateBackend,
+    before: &MarkSeen,
+    body: Bytes,
+) -> StepReport {
+    rig.plant(gone("k")).await;
+    let gate = gated.gate(Op::List, "", Phase::Post);
+    let mut step = Box::pin(leader.step());
+    park(&mut step, &gate).await;
+    rig.marks.delete("k").await.unwrap();
+    rig.marks.put("k", body).await.unwrap();
+    gate.release();
+    let report = step.await;
+    assert_eq!(rig.seen("k").await.unwrap().tag, before.tag);
+    report
+}
+
+/// Asserts that a tombstone still inside its hold is left alone when the pass reads the version
+/// the hold was noted under although it listed another (the marker was rewritten after the
+/// listing and put back): cold is not looked at and not deleted again, the marker stays for the
+/// rest of the hold, and the key counts as pinned. Catches a leader that took the hold for a
+/// finished one whenever the listing did not show the held version, and cleared the marker.
+#[tokio::test]
+async fn a_tombstone_read_at_the_held_version_after_another_was_listed_stays_held() {
+    let rig = Rig::new();
+    rig.activate().await;
+    rig.cold.put("k", bytes("deleted")).await.unwrap();
+    let a = rig.plant(gone("k")).await;
+    let body = rig.marks.get_tagged("k", None).await.unwrap().0;
+    let gated = Arc::new(GateBackend::new(rig.marks_calls.clone()));
+    let reconciler = EntryReconciler::new(
+        rig.hot_calls.clone(),
+        rig.cold_calls.clone(),
+        rig.config("r1"),
+    );
+    let mut leader = reconciler.with_marks(gated.clone(), BUCKET).unwrap();
+    assert_eq!(leader.step().await, report(1, 0));
+    assert_eq!(rig.cold_calls.calls(Op::Delete), 1);
+
+    let pass = step_over_a_marker_put_back(&rig, &mut leader, &gated, &a, body).await;
+
+    assert_eq!(pass, report(0, 1));
+    assert_eq!(rig.cold_calls.calls(Op::Delete), 1);
+    assert_eq!(rig.shape("k").await, Some((MarkerState::Dirty, true, true)));
+}
+
+/// Asserts that the hold after a cold overwrite is kept the same way: when the pass reads the
+/// version the hold was noted under although it listed another, the hot object is not copied
+/// again, the marker is not cleared before `tombstone_hold` has run out, and the key counts as
+/// pinned. Catches a leader that cleared a `gone` marker inside its hold because the listing
+/// showed another version.
+#[tokio::test]
+async fn a_hold_after_a_cold_overwrite_read_at_the_held_version_after_another_was_listed_stays_held()
+ {
+    let rig = Rig::new();
+    rig.activate().await;
+    rig.hot.put("k", bytes("recreated")).await.unwrap();
+    rig.cold.put("k", bytes("deleted")).await.unwrap();
+    let a = rig.plant(gone("k")).await;
+    let body = rig.marks.get_tagged("k", None).await.unwrap().0;
+    let gated = Arc::new(GateBackend::new(rig.marks_calls.clone()));
+    let reconciler = EntryReconciler::new(
+        rig.hot_calls.clone(),
+        rig.cold_calls.clone(),
+        rig.config("r1"),
+    );
+    let mut leader = reconciler.with_marks(gated.clone(), BUCKET).unwrap();
+    assert_eq!(leader.step().await, report(1, 0));
+    assert_eq!(rig.cold_calls.calls(Op::PutIfMatch), 1);
+
+    let pass = step_over_a_marker_put_back(&rig, &mut leader, &gated, &a, body).await;
+
+    assert_eq!(pass, report(0, 1));
+    assert_eq!(rig.cold_calls.calls(Op::PutIfMatch), 1);
+    assert_eq!(rig.shape("k").await, Some((MarkerState::Dirty, true, true)));
+}

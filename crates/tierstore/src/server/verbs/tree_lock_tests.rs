@@ -266,3 +266,48 @@ async fn a_lock_whose_last_write_is_more_than_fifteen_minutes_old_has_lapsed() {
     assert!(!holder.lapsed());
     assert_eq!(holder.keys().len(), 1);
 }
+
+/// Asserts that a renewal of a holder that does not hold the lock writes nothing, even when its
+/// clock is long past the lapse: no lock is created, none is kept, and the holder is not marked
+/// lapsed. It would catch a renewal that writes a lock for a put that has let go of its lock, and
+/// so blocks a collection for up to 30 minutes.
+#[tokio::test(start_paused = true)]
+async fn a_renewal_of_a_holder_that_does_not_hold_the_lock_writes_nothing() {
+    let clock = Virtual::at(0);
+    let store = Store::new(&clock);
+    let actor = Actor::new(&store, &clock, 1);
+    let quiet = |_: &str| {};
+    let holder = actor.holder(Kind::Put, &quiet);
+    clock.jump(LAPSE + 1);
+    holder.renew().await;
+    assert!(store.calls(Call::Create).is_empty());
+    assert!(holder.keys().is_empty());
+    assert!(store.under("cas/locks/").is_empty());
+    assert!(
+        holder.lapsed(),
+        "lapsed by its clock alone, not by the renewal"
+    );
+}
+
+/// Asserts that a second renewal of a holder whose first found the lock lapsed writes nothing
+/// either: the number of creates stays what it was, the lock still reads as lapsed, and the one
+/// lock it holds is not deleted. It would catch a renewal that writes a new lock over a lapse
+/// and so hides from the holder that a collection may have run.
+#[tokio::test(start_paused = true)]
+async fn a_second_renewal_of_a_lapsed_lock_writes_nothing() {
+    let clock = Virtual::at(0);
+    let store = Store::new(&clock);
+    let actor = Actor::new(&store, &clock, 1);
+    let quiet = |_: &str| {};
+    let holder = actor.holder(Kind::Gc, &quiet);
+    holder.acquire().await.unwrap();
+    clock.jump(LAPSE + 1);
+    holder.renew().await;
+    let creates = store.calls(Call::Create).len();
+    let removes = store.calls(Call::Remove).len();
+    holder.renew().await;
+    assert_eq!(store.calls(Call::Create).len(), creates);
+    assert_eq!(store.calls(Call::Remove).len(), removes);
+    assert!(holder.lapsed());
+    assert_eq!(holder.keys().len(), 1);
+}
