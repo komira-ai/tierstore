@@ -35,12 +35,13 @@
 //!   look again once; only then are they refused. The staged bytes are no object of the cache,
 //!   which never evicts them.
 //! - Bounds ([`bounds`]): the store holds at most 131,072 staged files (a create past it is `EDQUOT`)
-//!   and 262,144 committed names (a commit past it evicts the oldest), the kernel is told of at most
-//!   65,536 directories (a new one past it lets go of the least recently named that may go), and
-//!   a listing gives at most 4096 entries a call.
+//!   and 262,144 committed names (a commit past it evicts the oldest), both budgets of the store's
+//!   resource manager ([`store_limits`]), the kernel is told of at most 65,536 directories (a new
+//!   one past it lets go of the least recently named that may go), and a listing gives at most 4096
+//!   entries a call.
 //! - The sweep ([`sweep`]) removes the staged files older than the stage TTL, the committed names
 //!   older than the committed TTL, and the files a start found with no journal entry, ten minutes
-//!   after that start.
+//!   after that start; above 90% of the budget of committed names it evicts the oldest down to 80%.
 //!
 //! [`error::PutError::errno`] is the errno a frontend answers for each refusal.
 
@@ -62,6 +63,7 @@ mod replay;
 #[cfg(any(target_os = "linux", test))]
 pub(in crate::server) mod space;
 mod store;
+pub(in crate::server) mod store_limits;
 mod sweep;
 #[cfg(any(target_os = "linux", test))]
 mod upload;
