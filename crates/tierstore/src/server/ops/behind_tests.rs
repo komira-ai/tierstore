@@ -287,7 +287,7 @@ async fn a_deleted_key_is_not_served_from_the_upstream_before_its_delete_lands()
 #[tokio::test]
 async fn a_listing_on_the_writing_node_shows_its_own_writes() {
     let rig = rig("tsbehind-list");
-    for key in ["wb/a", "wb/c", "wb/e", "other/x"] {
+    for key in ["wb/a", "wb/c", "wb/e", "wb/f", "wb/g", "other/x"] {
         rig.put(key, b"up").await;
     }
     let _puts = rig.tamper.hold_puts();
@@ -299,7 +299,8 @@ async fn a_listing_on_the_writing_node_shows_its_own_writes() {
     }
     let reply = node.call("DELETE", "/wb/c", &[PAGE], b"").await;
     assert_eq!(reply.status, StatusCode::NO_CONTENT);
-    assert_eq!(node.listed("").await, ["wb/a", "wb/b", "wb/d", "wb/e"]);
+    let all = ["wb/a", "wb/b", "wb/d", "wb/e", "wb/f", "wb/g"];
+    assert_eq!(node.listed("").await, all);
     assert_eq!(node.listed("&max-keys=1").await, ["wb/a"]);
     assert_eq!(node.listed("&max-keys=2").await, ["wb/a", "wb/b"]);
     let rest = node.listed("&max-keys=2&start-after=wb%2Fb").await;
@@ -308,6 +309,9 @@ async fn a_listing_on_the_writing_node_shows_its_own_writes() {
         node.listed("&max-keys=1&start-after=wb%2Fb").await,
         ["wb/d"]
     );
+    // A page of the upstream's that the outbox takes nothing from fills the listing by itself.
+    let upstream_only = node.listed("&max-keys=1&start-after=wb%2Fd").await;
+    assert_eq!(upstream_only, ["wb/e"]);
     node.stop().await;
 }
 

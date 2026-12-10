@@ -204,8 +204,8 @@ async fn an_outbox_whose_directory_cannot_be_listed_does_not_open() {
     assert_eq!(again.kind(), std::io::ErrorKind::AlreadyExists);
 }
 
-/// A read of a record whose chunk frame was damaged on the disk fails at the frame, and does not
-/// give bytes the frame no longer vouches for.
+/// A read of a record whose chunk frame was damaged on the disk, to a length of none or one longer
+/// than any chunk, fails at the frame, and does not give bytes the frame no longer vouches for.
 #[tokio::test]
 async fn a_read_of_a_record_whose_frame_is_damaged_fails() {
     let fs = MemFs::<LaneName>::default();
@@ -222,13 +222,15 @@ async fn a_read_of_a_record_whose_frame_is_damaged_fails() {
         })
         .unwrap();
     let frame = u64::try_from(at - FRAME_BYTES).unwrap();
-    fs.write_file(name, frame, &[0; 4]).unwrap();
-    let Some(Found::Live(record)) = outbox.lookup("wb/a") else {
-        panic!("wb/a is live");
-    };
-    let read: Vec<_> = outbox.body(record, Some((0, 4))).collect().await;
-    assert_eq!(read.len(), 1, "{read:?}");
-    assert!(read[0].is_err(), "{read:?}");
+    for length in [[0; 4], [0xff; 4]] {
+        fs.write_file(name, frame, &length).unwrap();
+        let Some(Found::Live(record)) = outbox.lookup("wb/a") else {
+            panic!("wb/a is live");
+        };
+        let read: Vec<_> = outbox.body(record, Some((0, 4))).collect().await;
+        assert_eq!(read.len(), 1, "{length:?}: {read:?}");
+        assert!(read[0].is_err(), "{length:?}: {read:?}");
+    }
 }
 
 /// Records written under a bound of ten and replayed under a bound of one are all indexed, served
