@@ -511,6 +511,31 @@ fn a_held_entry_is_never_let_go() {
     assert_eq!(held(&m, Descriptors), FDS_PER_ENTRY);
 }
 
+/// Asserts that an entry a reference outside the store holds (a fill's, a read's) is in use to the
+/// sweep's look: the sweep skips it without asking to let it go, and it stays open and charged.
+/// Catches an in-use look that counts the store's reference and its own as a user.
+#[test]
+fn a_referenced_entry_is_in_use_to_the_sweep() {
+    let dir = scratch("inproc-charge-referenced");
+    let m = Manager::builder()
+        .budget(Descriptors, FDS_PER_ENTRY, "test")
+        .build();
+    let s = charged(&dir, &m);
+    let e = open(&s, "p", MIB);
+    let asked = Arc::new(Mutex::new(false));
+    let seen = asked.clone();
+    s.kind().before_let_go(move || *seen.lock().unwrap() = true);
+    let report = m.sweep();
+    assert_eq!((report.let_go, report.skipped_in_use), (0, 1));
+    assert!(
+        !*asked.lock().unwrap(),
+        "the sweep asked to let a referenced entry go"
+    );
+    assert!(s.get(&pack("p")).is_some());
+    assert_eq!(held(&m, Descriptors), FDS_PER_ENTRY);
+    drop(e);
+}
+
 /// Asserts that an entry a holder holds is in use to the sweep's look even before its lease is
 /// marked (the moment between `hold` counting the holder and marking the lease, made here by
 /// unmarking it), and that only the store references: the sweep skips it without asking to let it

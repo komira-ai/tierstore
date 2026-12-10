@@ -112,7 +112,7 @@ fn let_go_of(map: &Arc<Map>, items: &[ItemRef]) -> Vec<LetGo> {
                 // The look's reference is dropped before the entry is checked unused.
                 let pack = item.get::<InProcEntry>().map(|e| e.pack().clone());
                 pack.and_then(|pack| {
-                    take_if(map, &mut entries, &pack, |open| {
+                    take_if(map, &mut entries, &pack, &|open| {
                         item.get::<InProcEntry>()
                             .is_some_and(|mine| Arc::ptr_eq(&mine, open))
                     })

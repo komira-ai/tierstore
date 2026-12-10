@@ -409,7 +409,7 @@ impl InProcStore {
     /// (no removal came first) and unused: the one reference to the entry is then the one
     /// returned.
     fn take_unused(&self, pack: &PackId) -> Option<Taken> {
-        take_if(&self.map, &mut lock(&self.map.entries), pack, |_| true)
+        take_if(&self.map, &mut lock(&self.map.entries), pack, &|_| true)
     }
 
     /// Drops every entry nothing but the store holds (the entries [`Self::let_go_unused`] lets
@@ -572,7 +572,7 @@ pub(super) fn take_if(
     map: &Arc<Map>,
     entries: &mut Entries,
     pack: &PackId,
-    same: impl FnOnce(&Arc<InProcEntry>) -> bool,
+    same: &dyn Fn(&Arc<InProcEntry>) -> bool,
 ) -> Option<Taken> {
     let btree_map::Entry::Occupied(slot) = entries.open.entry(pack.clone()) else {
         return None;
