@@ -1,7 +1,7 @@
 //! The account of one resource: its budget and what is charged against it, all atomics, so a
 //! charge, a release and a read never take a lock.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use crate::refusal::Over;
 use crate::resource::Resource;
@@ -9,11 +9,20 @@ use crate::resource::Resource;
 /// Thousandths: a share or an admission limit of 1000 is the whole budget.
 pub(crate) const WHOLE: u32 = 1000;
 
+/// The sweep of the resource may scan its items.
+const FREE: u8 = 0;
+/// A pass of the sweep runs; a release, an item turning unused, a budget change or a new item
+/// since it began sets [`FREE`] again.
+const PROBING: u8 = 1;
+/// The last pass freed nothing: the sweep does not scan again until [`FREE`] is set.
+const STUCK: u8 = 2;
+
 /// The account of one resource.
 ///
 /// `held` is everything charged; `in_use` the part of it that cannot be let go, counted exactly as
 /// reservations and fixed leases come and go; `sampled` the in-use part a census last measured
-/// (items held only through a reference count), set whole by [`Account::set_sampled`].
+/// (items on the list, in use only while something holds them), set whole by
+/// [`Account::set_sampled`]. A charge of an item on the list adds to `held` alone.
 pub(crate) struct Account {
     /// The budget as read at start or set since, before the share and the carve-outs.
     budget: AtomicU64,
@@ -31,6 +40,12 @@ pub(crate) struct Account {
     refusals: AtomicU64,
     /// Whether the resource has an adopter, so that it is exported.
     charged: AtomicBool,
+    /// Whether a sweep is letting go of items of this resource now (one at a time).
+    sweeping: AtomicBool,
+    /// The back-off of the sweep: [`FREE`], [`PROBING`] or [`STUCK`].
+    stuck: AtomicU8,
+    /// Whether the next crossing of the high mark calls the pressure callback.
+    armed: AtomicBool,
 }
 
 /// The numbers of one account at one moment (each read on its own, not as one atomic picture).
@@ -43,6 +58,7 @@ pub(crate) struct Numbers {
     pub(crate) waits: u64,
     pub(crate) refusals: u64,
     pub(crate) charged: bool,
+    pub(crate) stuck: bool,
 }
 
 /// `n` thousandths of `of`, rounded down, with no overflow.
@@ -66,20 +82,26 @@ impl Account {
             waits: AtomicU64::new(0),
             refusals: AtomicU64::new(0),
             charged: AtomicBool::new(false),
+            sweeping: AtomicBool::new(false),
+            stuck: AtomicU8::new(FREE),
+            armed: AtomicBool::new(true),
         }
     }
 
     pub(crate) fn set_budget(&self, n: u64) {
         self.budget.store(n, Ordering::Release);
+        self.unstick();
     }
 
     pub(crate) fn set_share(&self, permille: u32) {
         self.share.store(permille.min(WHOLE), Ordering::Release);
+        self.unstick();
     }
 
     pub(crate) fn set_carved(&self, n: u64) {
         self.carved.store(n, Ordering::Release);
         self.mark();
+        self.unstick();
     }
 
     /// The budget used: the share of the budget, less the carve-outs.
@@ -90,8 +112,41 @@ impl Account {
     }
 
     /// The most a reservation may bring `held` to.
-    fn limit(&self) -> u64 {
+    pub(crate) fn limit(&self) -> u64 {
         permille(self.effective(), self.admit)
+    }
+
+    /// Whether `n` more would keep `held` within the admission limit now.
+    pub(crate) fn fits(&self, n: u64) -> bool {
+        self.held()
+            .checked_add(n)
+            .is_some_and(|total| total <= self.limit())
+    }
+
+    /// The numbers of a request for `n` of `resource` that does not fit, as they are now.
+    pub(crate) fn over(&self, resource: Resource, n: u64) -> Over {
+        self.over_at(resource, self.held(), n)
+    }
+
+    /// The numbers of a request for `n` of `resource` that did not fit when `held` was held.
+    fn over_at(&self, resource: Resource, held: u64, n: u64) -> Over {
+        Over {
+            resource,
+            budget: self.limit(),
+            held,
+            needed: n,
+            in_use: self.in_use(),
+        }
+    }
+
+    /// Counts one refusal of a request for want of this resource.
+    pub(crate) fn refuse(&self) {
+        self.refusals.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts one request that waits for this resource.
+    pub(crate) fn wait(&self) {
+        self.waits.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Marks the resource as having an adopter.
@@ -100,8 +155,9 @@ impl Account {
     }
 
     /// Charges `n` as in use if `held` stays within the admission limit, without raising the peak
-    /// ([`Account::note_peak`] does, once the whole charge holds); otherwise charges nothing,
-    /// counts one refusal and says what was over.
+    /// ([`Account::note_peak`] does, once the whole charge holds); otherwise charges nothing and
+    /// says what was over. A refusal is counted by the caller ([`Account::refuse`]), once per
+    /// request refused, not once per try.
     pub(crate) fn try_charge(&self, resource: Resource, n: u64) -> Result<(), Over> {
         self.mark();
         let limit = self.limit();
@@ -116,30 +172,96 @@ impl Account {
                 self.in_use.fetch_add(n, Ordering::AcqRel);
                 Ok(())
             }
-            Err(held) => {
-                self.refusals.fetch_add(1, Ordering::Relaxed);
-                Err(Over {
-                    resource,
-                    budget: limit,
-                    held,
-                    needed: n,
-                    in_use: self.in_use(),
-                })
-            }
+            Err(held) => Err(self.over_at(resource, held, n)),
         }
     }
 
-    /// Charges `n` as in use whatever the budget (what a process must keep: an adopted item).
-    pub(crate) fn charge(&self, n: u64) {
+    /// Charges `n` whatever the budget: as in use (what a process must keep: an adopted item),
+    /// or, for an item on the list (`listed`), to `held` alone, which also ends a sweep's back-off
+    /// (there is more that could be let go).
+    pub(crate) fn charge(&self, n: u64, listed: bool) {
         self.mark();
         self.held.fetch_add(n, Ordering::AcqRel);
-        self.add_in_use(n);
+        if listed {
+            self.unstick();
+        } else {
+            self.add_in_use(n);
+        }
     }
 
-    /// Releases `n` that was charged as in use.
-    pub(crate) fn release(&self, n: u64) {
-        self.in_use.fetch_sub(n, Ordering::AcqRel);
+    /// Releases `n` that was charged the same way, without ending a sweep's back-off (a charge
+    /// rolled back frees nothing that was held).
+    pub(crate) fn release(&self, n: u64, listed: bool) {
+        if !listed {
+            self.in_use.fetch_sub(n, Ordering::AcqRel);
+        }
         self.held.fetch_sub(n, Ordering::AcqRel);
+    }
+
+    /// What is held now.
+    pub(crate) fn held(&self) -> u64 {
+        self.held.load(Ordering::Acquire)
+    }
+
+    /// Whether `held` is above `mark` thousandths of the budget used.
+    pub(crate) fn above(&self, mark: u32) -> bool {
+        u128::from(self.held()) * u128::from(WHOLE)
+            > u128::from(self.effective()) * u128::from(mark)
+    }
+
+    /// How much `held` is above `mark` thousandths of the budget used (0 when it is not).
+    pub(crate) fn excess(&self, mark: u32) -> u64 {
+        self.held().saturating_sub(permille(self.effective(), mark))
+    }
+
+    /// Whether this charge took `held` above `high` thousandths of the budget used while the
+    /// callback was armed: true once per crossing, until [`Account::rearm`].
+    pub(crate) fn cross(&self, high: u32) -> bool {
+        self.above(high) && self.armed.swap(false, Ordering::AcqRel)
+    }
+
+    /// Arms the callback again once `held` is back at or below `high` thousandths.
+    pub(crate) fn rearm(&self, high: u32) {
+        if !self.armed.load(Ordering::Acquire) && !self.above(high) {
+            self.armed.store(true, Ordering::Release);
+        }
+    }
+
+    /// Ends the sweep's back-off: something changed that may let a pass free room.
+    pub(crate) fn unstick(&self) {
+        if self.stuck.load(Ordering::Acquire) != FREE {
+            self.stuck.store(FREE, Ordering::Release);
+        }
+    }
+
+    /// Whether the sweep is backing off.
+    pub(crate) fn is_stuck(&self) -> bool {
+        self.stuck.load(Ordering::Acquire) == STUCK
+    }
+
+    /// Takes the resource for one sweep: false when another sweep has it.
+    pub(crate) fn begin_sweep(&self) -> bool {
+        !self.sweeping.swap(true, Ordering::AcqRel)
+    }
+
+    /// Gives the resource back after a sweep.
+    pub(crate) fn end_sweep(&self) {
+        self.sweeping.store(false, Ordering::Release);
+    }
+
+    /// Notes that a pass begins, so that a trigger during the pass is not lost.
+    pub(crate) fn probe(&self) {
+        self.stuck.store(PROBING, Ordering::Release);
+    }
+
+    /// Ends a pass. One that freed nothing makes the sweep back off, unless a trigger came during
+    /// it; says whether it does.
+    pub(crate) fn end_probe(&self, freed_nothing: bool) -> bool {
+        let to = if freed_nothing { STUCK } else { FREE };
+        self.stuck
+            .compare_exchange(PROBING, to, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+            && freed_nothing
     }
 
     fn add_in_use(&self, n: u64) {
@@ -181,6 +303,7 @@ impl Account {
             waits: self.waits.load(Ordering::Relaxed),
             refusals: self.refusals.load(Ordering::Relaxed),
             charged: self.charged.load(Ordering::Acquire),
+            stuck: self.is_stuck(),
         }
     }
 }

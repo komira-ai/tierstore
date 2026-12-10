@@ -37,7 +37,9 @@
 //!   target ([`InProcStore::count_left`]), and the oldest of them are removed until the target
 //!   holds them. The successor of a live update counts them before that, when it takes the
 //!   cache's write role (`served/hand.rs`), so that its admission counts them as room while the
-//!   process it took over from still runs and holds the lock;
+//!   process it took over from still runs and holds the lock. The entries no process has open also
+//!   give way, whether or not this process is the evictor, to a fill beside the cache refused for
+//!   its floor and, in a process that has not the lock, for the free space kept (`leftovers.rs`);
 //! - **closed entries.** An entry the pass lets go of (past [`KEEP_OPEN`], or every unused one
 //!   after the hand-over) keeps its files on the volume. The store counts it closed, by the blocks
 //!   of its files ([`InProcStore::closed_bytes`]), until its pack is opened again; the evictor
@@ -91,9 +93,7 @@ use std::time::Duration;
 use tierstore_budget::{BudgetConfig, ClientBudget, Topology};
 use tierstore_entry::PACKS_DIR;
 use tierstore_entry::inproc::InProcStore;
-use tierstore_evict::{
-    Admission, EvictConfig, EvictReport, Evictor, EvictorLock, SleepPause, Statvfs,
-};
+use tierstore_evict::{Admission, EvictConfig, EvictReport, Evictor, EvictorLock, SleepPause};
 use tierstore_fetch::timer::TokioTimer;
 use tierstore_fetch::{EngineConfig, EngineParts, FetchEngine, GetKind, Stats};
 use tierstore_fetch_api::clock::{Clock, MonotonicClock};
@@ -106,6 +106,7 @@ use tierstore_metrics::labels::GetKind as GetLabel;
 use tierstore_metrics::{Cache, CopyGeneration, Fetch, FetchEngineConfig, Metrics};
 
 use super::committed::{Committed, Wake};
+use super::leftovers::Leftovers;
 use super::upstream::S3Upstream;
 use super::{LargeObjects, LargeParts, TagOf};
 use crate::ContentAddressed;
@@ -115,6 +116,7 @@ use crate::server::cli::{Error, s3_backend};
 use crate::server::config_cache::CacheSettings;
 use crate::server::config_cache::read_path::ReadPath;
 use crate::server::front::InvalidFlags;
+use crate::server::local_cache::disk::SpaceOf;
 use crate::server::local_cache::served::{ServedParts, ServedTrees};
 use crate::server::local_cache::{CacheConfig, Disk, LocalCache, Room, percent_of};
 use crate::server::provider::check::CheckObjects;
@@ -221,10 +223,12 @@ pub(crate) struct Stack {
     served: Arc<ServedTrees>,
     /// The room the evictor makes for a writer beside the cache ([`Stack::room`]).
     room: Room,
+    /// The entries no process has open, removed for a fill refused for space ([`Stack::leftovers`]).
+    leftovers: Arc<Leftovers>,
 }
 
 /// The lock of a mutex whose data stays usable after a panic of its holder.
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -292,14 +296,18 @@ pub(in crate::server) fn for_cache_node(
 }
 
 /// Attaches the read path `stack` to `cache`: the S3 front's large objects, the trees it serves,
-/// and, when `packs-v2/` is on the file system of the cache (`shared`), the room its evictor
-/// makes there ([`LocalCache::share_room`]); on another file system its room frees none of the
-/// cache's.
+/// and, when `packs-v2/` is on the file system of the cache (`shared`), the room each makes there
+/// for the other: its evictor's and its entries no process has open for the cache
+/// ([`LocalCache::share_room`], [`LocalCache::share_leftovers`]), and the cache's own eviction for
+/// its admission, asked before a tree is refused for `enospc` ([`LocalCache::own_room`]). On
+/// another file system neither room frees the other's bytes.
 pub(super) fn attach(cache: &LocalCache, stack: &Stack, shared: bool) {
     cache.route_large(stack.large());
     cache.serve_trees(stack.served());
     if shared {
         cache.share_room(stack.room());
+        cache.share_leftovers(stack.leftovers());
+        stack.served().share_room(cache.own_room());
     }
 }
 
@@ -447,6 +455,12 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
     let store = InProcStore::new(&parts.root, parts.boot);
     let store = store.map_err(|error| format!("the new cache: {error}"))?;
     let store = Arc::new(store.with_open_most(OPEN_MOST));
+    let leftovers = Arc::new(Leftovers::new(
+        store.clone(),
+        parts.disk.clone(),
+        parts.root.clone(),
+        parts.clock.clone(),
+    ));
     let committer = Arc::new(Committer::new(CommitPolicy::default()));
     let commits = Arc::new(Wake::default());
     let entries: Arc<dyn EntryStore> = Arc::new(Committed::new(
@@ -490,7 +504,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         upstream: parts.upstream.clone(),
         admission: Admission::new(
             entries.clone(),
-            Arc::new(Statvfs::new(parts.root.clone())),
+            Arc::new(SpaceOf::new(parts.disk.clone(), &parts.root)),
             EvictConfig::new(budget),
             cache.clone(),
         ),
@@ -542,6 +556,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         cache: cache.clone(),
         evictor: Mutex::new(None),
         served: served.clone(),
+        leftovers: leftovers.clone(),
     });
     let room: Room = {
         // Weak: the cache that holds the room must not keep the store open past the stack.
@@ -582,6 +597,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         loops: Vec::new(),
         served,
         room,
+        leftovers,
     };
     for (name, body) in [
         (
@@ -650,6 +666,21 @@ impl Stack {
         self.room.clone()
     }
 
+    /// The room the entries of `packs-v2/` that no process has open leave on its file system for a
+    /// fill beside it refused for space: called with the free bytes the fill needs, it removes them
+    /// until those are free, or none is left ([`Leftovers::room`]), whether or not this process is
+    /// the evictor. It does nothing once the stack is gone.
+    #[must_use]
+    pub(in crate::server) fn leftovers(&self) -> Room {
+        // Weak: the cache that holds the room must not keep the store open past the stack.
+        let leftovers = Arc::downgrade(&self.leftovers);
+        Arc::new(move |free| {
+            if let Some(leftovers) = leftovers.upgrade() {
+                let _ = leftovers.room(free);
+            }
+        })
+    }
+
     /// The target of a pass of the evictor now ([`Evicting::target`]).
     #[cfg(test)]
     #[must_use]
@@ -716,6 +747,8 @@ struct Evicting {
     /// The trees served over the store: once they are handed over, each pass lets go of the
     /// entries nothing uses any more (`served/hand.rs`).
     served: Arc<ServedTrees>,
+    /// The entries no process has open, which a pass that cannot take the lock still removes.
+    leftovers: Arc<Leftovers>,
 }
 
 impl Evicting {
@@ -828,13 +861,18 @@ impl Evicting {
     }
 
     /// The eviction of a pass, with `free` the bytes the file system is to have free (0: the floor
-    /// alone): the lock if it is not held yet, then the cells published so far committed, then the
+    /// alone): the lock if it is not held yet (without it, only the entries no process has open are
+    /// removed, for what the file system lacks: [`Leftovers::bytes`]), then the cells published so
+    /// far committed, then the
     /// closed entries removed, oldest first, for what the store takes past the target (and at
     /// least what the file system lacks of the free space kept), then the open entries evicted
     /// down to what the closed ones left leave of the target. One at a time: the pass of the loop
     /// and the room a writer asks for each hold the evictor for the whole of it.
     fn evict_for(&self, free: u64) -> Option<EvictReport> {
         if !self.take_lock() {
+            // Not the evictor (the other side of a hand-over holds the lock): the entries no
+            // process has open still give way for the free space kept.
+            let _ = self.leftovers.bytes(self.lacking(free));
             return None;
         }
         say_round(Some(self.committer.commit_now()));

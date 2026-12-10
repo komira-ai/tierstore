@@ -31,7 +31,9 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
 
 use crate::clock::Stopwatch;
+pub use crate::config::Tuning;
 use crate::config::{FRONT_KEY, Node, Paths, free_port};
+use crate::during::calls::Marker;
 use crate::farm;
 use crate::held::{self, Held};
 use crate::job::{Job, Seen};
@@ -73,8 +75,9 @@ pub struct Setup {
     pub budget_mib: u64,
     /// `trees.max_placements`, when the case sets it.
     pub max_placements: Option<u32>,
-    /// `local_cache.write_through = true` in the node's file: it takes PUTs (a bench's, and the
-    /// node of `tests/tstr_integration.rs`, whose records are written through its S3 front).
+    /// `local_cache.write_through = true` in the node's file: it takes PUTs (a bench's, a fuse
+    /// case's, and the node of `tests/tstr_integration.rs`, whose records are written through its
+    /// S3 front).
     pub write_through: bool,
     /// `local_cache.max_concurrent_fills` in the node's file, when set.
     pub max_concurrent_fills: Option<u32>,
@@ -99,6 +102,8 @@ pub struct Setup {
     /// The command that runs a stand-in job ([`crate::job::run`]): its program and first
     /// arguments; empty: the rig runs no job.
     pub job: Vec<OsString>,
+    /// The keys of the node file the cases of the mount during an update set.
+    pub tuning: Tuning,
 }
 
 /// One of the two units a node runs as: its process, when it runs, and its manager, when the rig
@@ -172,6 +177,8 @@ pub struct Live {
     bucket: &'static str,
     job: Vec<OsString>,
     held: Vec<Held>,
+    /// The load on the mount and the reading of the units' logs (`crate::during::Loads`).
+    during: loads::State,
 }
 
 impl Live {
@@ -235,6 +242,7 @@ impl Live {
             handoff: setup.switching,
             uid: rustix::process::getuid().as_raw(),
             gid: rustix::process::getgid().as_raw(),
+            tuning: setup.tuning.clone(),
         };
         let file = if setup.farm {
             let place = farm::Place {
@@ -274,6 +282,7 @@ impl Live {
             bucket: if setup.farm { farm::BUCKET } else { "cas" },
             job: setup.job,
             held: Vec::new(),
+            during: loads::State::default(),
         };
         live.start_node().await?;
         Ok(live)
@@ -434,6 +443,9 @@ impl Live {
             }
         };
         let waited = self.clock.elapsed().saturating_sub(since);
+        if ended.is_some() {
+            self.during.mark(self.units[live].letter, Marker::Exit);
+        }
         let status = match ended {
             None if waited < self.handover_wait => return None,
             None => Err(format!(
@@ -867,6 +879,9 @@ impl Rig for Live {
         upstream.map(drop).map_err(|e| e.to_string())
     }
 }
+
+#[path = "live_during.rs"]
+mod loads;
 
 #[cfg(test)]
 #[path = "live_tests.rs"]

@@ -352,8 +352,26 @@ impl Tree {
     /// The path of file `n` of the tree's files with bytes (the empty file is not one), counted
     /// from 0 and from the first again after the last.
     #[must_use]
-    pub(crate) fn nth_path(&self, n: usize) -> &str {
+    pub fn nth_path(&self, n: usize) -> &str {
         &self.nth(n).path
+    }
+
+    /// The bytes of file `n` of the tree's files with bytes, counted as [`Tree::nth_path`]
+    /// counts them.
+    #[must_use]
+    pub fn nth_bytes(&self, n: usize) -> &[u8] {
+        let file = self.nth(n);
+        let at = usize::try_from(file.offset).unwrap_or(usize::MAX);
+        self.objects[0]
+            .1
+            .get(at..at.saturating_add(file.size))
+            .unwrap_or_default()
+    }
+
+    /// The count of the tree's files with bytes, those [`Tree::nth_path`] counts round.
+    #[must_use]
+    pub fn files(&self) -> usize {
+        self.filled.len()
     }
 
     /// Reads one file of the tree at `root`, a mount of it: file `n` of the tree's files with

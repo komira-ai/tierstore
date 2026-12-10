@@ -1,5 +1,7 @@
 //! What one item or one request holds: a short list of `(resource, amount)` parts, kept inline.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::resource::Resource;
 
 /// The most resources one charge names. An item holds a few resources at most (an open pack
@@ -123,5 +125,52 @@ impl Charge {
             None => panic!("a charge names at most {MAX_PARTS} resources"),
         }
         *len += 1;
+    }
+}
+
+/// The bits of a published part that hold its amount; the bits above hold its resource's index
+/// plus one (0 for no part).
+const AMOUNT_BITS: u32 = 56;
+/// The largest amount a published part holds; more reads as this much.
+const AMOUNT_MAX: u64 = (1 << AMOUNT_BITS) - 1;
+
+/// The tag of `resource` in a published part.
+fn tag(resource: Resource) -> u64 {
+    resource.index() as u64 + 1
+}
+
+/// A charge published for readers that take no lock: one atomic word per part, so a reader sees
+/// each part whole, though maybe a mix of the charges before and after a publish.
+pub(crate) struct Published {
+    words: [AtomicU64; MAX_PARTS],
+}
+
+impl Published {
+    pub(crate) fn new(charge: &Charge) -> Published {
+        let published = Published {
+            words: std::array::from_fn(|_| AtomicU64::new(0)),
+        };
+        published.publish(charge);
+        published
+    }
+
+    /// Publishes `charge` in place of what was published.
+    pub(crate) fn publish(&self, charge: &Charge) {
+        let mut parts = charge.parts();
+        for word in &self.words {
+            let part = parts.next().map_or(0, |(resource, n)| {
+                (tag(resource) << AMOUNT_BITS) | n.min(AMOUNT_MAX)
+            });
+            word.store(part, Ordering::Release);
+        }
+    }
+
+    /// The amount of `resource` as last published: 0 when it names it not.
+    pub(crate) fn get(&self, resource: Resource) -> u64 {
+        self.words
+            .iter()
+            .map(|word| word.load(Ordering::Acquire))
+            .find(|part| part >> AMOUNT_BITS == tag(resource))
+            .map_or(0, |part| part & AMOUNT_MAX)
     }
 }

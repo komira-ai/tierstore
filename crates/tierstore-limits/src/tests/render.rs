@@ -49,6 +49,10 @@ tierstore_resource_waits_total{resource=\"memory\"} 0
 # TYPE tierstore_resource_refusals_total counter
 tierstore_resource_refusals_total{resource=\"descriptors\"} 0
 tierstore_resource_refusals_total{resource=\"memory\"} 1
+# HELP tierstore_resource_sweep_stuck 1 while the sweep of each resource backs off: its last pass let go of nothing, and no release, item turning unused, budget change or new item has come since; else 0.
+# TYPE tierstore_resource_sweep_stuck gauge
+tierstore_resource_sweep_stuck{resource=\"descriptors\"} 0
+tierstore_resource_sweep_stuck{resource=\"memory\"} 0
 # HELP tierstore_resource_carved What is taken out of each budget for a user bounded by a constant.
 # TYPE tierstore_resource_carved gauge
 tierstore_resource_carved{resource=\"descriptors\",user=\"s3\"} 30
@@ -102,6 +106,7 @@ fn a_zero_budget_is_rendered() {
                 waits: 0,
                 refusals: 0,
                 carved: 0,
+                sweep_stuck: false,
             }],
             carves: vec![],
         }

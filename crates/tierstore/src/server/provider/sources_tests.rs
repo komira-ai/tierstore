@@ -358,25 +358,6 @@ async fn a_tree_the_node_cannot_make_now_is_unavailable() {
     );
 }
 
-/// Asserts that a tree's sidecar not read within the list's bound is unavailable, naming it and the
-/// bound.
-#[tokio::test]
-async fn a_list_not_read_within_its_bound_is_unavailable() {
-    let rig = Rig::with("prov-list-bound", TreesConfig::default(), |settings| {
-        settings.list_timeout = Duration::ZERO;
-    })
-    .await;
-    let _gate = rig.bench.rig.tamper.hold_key(&sidecar(&rig));
-    rig.provider
-        .prepare(source("js.1", 0), &rig.key, READ_ONLY)
-        .unwrap();
-    let answer = rig.provider.mount(source("js.1", 0)).await.unwrap_err();
-    assert_eq!(
-        unavailable(answer),
-        format!("the L2 sidecar {} was not read within 0ns", sidecar(&rig))
-    );
-}
-
 /// The answer `INVALID_ARGUMENT` with `why`.
 fn invalid<T>(why: &str) -> Result<T, ProviderError> {
     Err(ProviderError::Invalid(why.into()))

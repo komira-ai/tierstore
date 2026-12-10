@@ -50,6 +50,15 @@ pub enum Why {
     },
     /// The request waited for room and gave up first.
     WaitedOut,
+    /// There was room for the request, but not beside what the requests that wait for the
+    /// resource need of it: [`Manager::reserve`](crate::Manager::reserve) and
+    /// [`Manager::admit`](crate::Manager::admit) leave that room to them
+    /// ([`Manager::try_reserve`](crate::Manager::try_reserve) and
+    /// [`Manager::draw`](crate::Manager::draw) do not look at the queues).
+    Claimed {
+        /// What the waiting requests need of the resource, together.
+        claimed: u64,
+    },
 }
 
 impl fmt::Display for Why {
@@ -61,6 +70,10 @@ impl fmt::Display for Why {
                 "the queue of requests that wait for it is full ({waiting} waiting, limit {limit})"
             ),
             Why::WaitedOut => f.write_str("the request waited for room and gave up"),
+            Why::Claimed { claimed } => write!(
+                f,
+                "requests that wait for it need {claimed} of it, and come first"
+            ),
         }
     }
 }

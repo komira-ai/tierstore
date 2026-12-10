@@ -52,7 +52,8 @@ use std::time::Duration;
 use clap::Parser;
 
 use crate::cases::{self, Case, Outcome, Params};
-use crate::live::{HANDOVER_WAIT, Live, NodeCommand, Setup};
+use crate::during::Loads;
+use crate::live::{HANDOVER_WAIT, Live, NodeCommand, Setup, Tuning};
 use crate::rig::Rig;
 use crate::{job, os};
 
@@ -93,7 +94,8 @@ struct Args {
     #[arg(long, requires = "tierstore_from")]
     tierstore_to: Option<PathBuf>,
     /// A case to run (start-without-fs, node-file, presentation, t1-cycles, t2-placements,
-    /// release-burst, t3-stall, restart, restart-held, upstream-errors, disk-full, switch);
+    /// release-burst, t3-stall, restart, restart-held, upstream-errors, disk-full, fuse-handover,
+    /// fuse-stalled, fuse-lost-reply, fuse-ways, switch);
     /// again for more. Every case when none is named.
     #[arg(long = "case", value_parser = case_of)]
     cases: Vec<Case>,
@@ -133,6 +135,21 @@ struct Args {
     /// The case switch: the trees a job reads before the hand-over, each a pack of the cache.
     #[arg(long, default_value_t = Params::defaults().handover_trees)]
     handover_trees: usize,
+    /// The fuse cases: the node's fs.threads.
+    #[arg(long, default_value_t = Params::defaults().fs_threads, value_parser = clap::value_parser!(u32).range(1..=252))]
+    fs_threads: u32,
+    /// The fuse cases: the client threads of the load.
+    #[arg(long, default_value_t = Params::defaults().load_lanes)]
+    load_lanes: usize,
+    /// The fuse cases: the big trees the load reads.
+    #[arg(long, default_value_t = Params::defaults().load_trees)]
+    load_trees: usize,
+    /// The fuse cases: the files of each big tree.
+    #[arg(long, default_value_t = Params::defaults().load_files)]
+    load_files: usize,
+    /// The fuse cases: the hand-overs (a to b, b to a, and so on).
+    #[arg(long, default_value_t = Params::defaults().handovers)]
+    handovers: usize,
     /// The seconds a sample of the memory (the case of errors) or of the gauges (T3) is read every.
     #[arg(long, default_value_t = Params::defaults().sample.as_secs(), value_parser = clap::value_parser!(u64).range(1..))]
     sample_secs: u64,
@@ -160,6 +177,11 @@ impl Args {
             memory_bound: self.memory_bound_mib << 20,
             errors_for: Duration::from_secs(self.errors_secs),
             handover_trees: self.handover_trees,
+            fs_threads: self.fs_threads,
+            load_lanes: self.load_lanes,
+            load_trees: self.load_trees,
+            load_files: self.load_files,
+            handovers: self.handovers,
             sample: Duration::from_secs(self.sample_secs),
             ..defaults
         }
@@ -295,7 +317,7 @@ impl Args {
 
 /// Where the rigs of the cases come from: a rig per case, which the driver stops after it.
 pub(crate) trait Rigs {
-    type Rig: Rig;
+    type Rig: Rig + Loads;
 
     /// The rig of `case`.
     async fn start(&mut self, case: Case, params: &Params) -> Result<Self::Rig, String>;
@@ -321,13 +343,14 @@ impl Rigs for Nodes<'_> {
         let cache_on = small_disk.as_deref().unwrap_or(&self.programs.scratch);
         let size = os::disk_bytes(cache_on).map_err(|e| e.to_string())?;
         let budget_mib = budget_mib(size, small_disk.is_some());
+        let write_through = case.during().is_some();
         let setup = Setup {
             dir,
             fake_s3: self.programs.fake_s3.clone(),
             small_disk,
             budget_mib,
             max_placements: case.max_placements(params),
-            write_through: false,
+            write_through,
             max_concurrent_fills: None,
             answer_delay_ms: 0,
             fs: case.mounts(),
@@ -336,6 +359,7 @@ impl Rigs for Nodes<'_> {
             handover_wait: HANDOVER_WAIT,
             farm: case.farm_file(),
             job: self.job.clone(),
+            tuning: tuning(case, params),
         };
         match (&self.programs.switch, case) {
             (Some((from, to)), Case::Switch) => {
@@ -343,6 +367,21 @@ impl Rigs for Nodes<'_> {
             }
             _ => Live::start(setup, node_command(&self.programs.tierstore)).await,
         }
+    }
+}
+
+/// The tuning of the node of `case`: for the fuse cases, the fs threads of `params`, the put
+/// interface, and for a case that stalls the upstream, the fill's timeout of `params` and trees
+/// whose first Mount reads no file; the node's defaults for every other case.
+pub(crate) fn tuning(case: Case, params: &Params) -> Tuning {
+    if case.during().is_none() {
+        return Tuning::default();
+    }
+    Tuning {
+        fs_threads: Some(params.fs_threads),
+        fetch_timeout: case.stalls().then_some(params.cold_fetch_timeout),
+        put: true,
+        lazy_trees: case.stalls(),
     }
 }
 
@@ -467,18 +506,76 @@ fn rerun_here(command: &mut Command) -> ExitCode {
     rerun(command, &mut std::io::stderr())
 }
 
+/// The file of further arguments a `blackbox_driver` (blackbox.bzl) puts beside the driver, one
+/// per line: the runner of a `blackbox_test` gives the driver the root alone.
+pub(crate) const ARGS_FILE: &str = "tierstore-blackbox.args";
+
+/// The arguments of a run, without the program's name: `args`, and when they are one (a root
+/// alone) the lines of [`ARGS_FILE`] beside `exe` before it, if that file is there.
+///
+/// # Errors
+/// Text: the file is there and cannot be read.
+fn with_args_file(
+    args: Vec<OsString>,
+    exe: &std::io::Result<PathBuf>,
+) -> Result<Vec<OsString>, String> {
+    let file = match (args.len(), exe) {
+        (1, Ok(exe)) => exe.with_file_name(ARGS_FILE),
+        _ => return Ok(args),
+    };
+    match std::fs::read_to_string(&file) {
+        Ok(text) => Ok(text
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(OsString::from)
+            .chain(args)
+            .collect()),
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => Ok(args),
+        Err(why) => Err(format!("{}: {why}", file.display())),
+    }
+}
+
+/// The flags of a run whose command line is `argv` (the program's name first) and whose program
+/// is at `exe`, with [`ARGS_FILE`]'s ([`with_args_file`]), and the arguments they were parsed from
+/// without the name; a refusal is said on `out` (help) or `err`, and is the status to exit with.
+fn parse(
+    argv: Vec<OsString>,
+    exe: &std::io::Result<PathBuf>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<(Args, Vec<OsString>), ExitCode> {
+    let mut argv = argv.into_iter();
+    let program = argv.next().unwrap_or_default();
+    let given = with_args_file(argv.collect(), exe).map_err(|why| {
+        let _ = writeln!(err, "tierstore-blackbox: {why}");
+        ExitCode::from(2)
+    })?;
+    match Args::try_parse_from(std::iter::once(program).chain(given.iter().cloned())) {
+        Ok(args) => Ok((args, given)),
+        Err(refused) => {
+            let to = if refused.use_stderr() {
+                err as &mut dyn Write
+            } else {
+                out
+            };
+            let _ = write!(to, "{}", refused.render());
+            Err(ExitCode::from(
+                u8::try_from(refused.exit_code()).unwrap_or(2),
+            ))
+        }
+    }
+}
+
 /// The program: the flags, then every case.
 pub fn main() -> ExitCode {
-    let given: Vec<OsString> = std::env::args_os().skip(1).collect();
-    if given.first().is_some_and(|first| first == job::FLAG) {
-        return job::main(&given[1..], &mut std::io::stdout(), &mut std::io::stderr());
+    let argv: Vec<OsString> = std::env::args_os().collect();
+    if argv.get(1).is_some_and(|first| first == job::FLAG) {
+        return job::main(&argv[2..], &mut std::io::stdout(), &mut std::io::stderr());
     }
-    let args = match Args::try_parse() {
-        Ok(args) => args,
-        Err(refused) => {
-            let _ = refused.print();
-            return ExitCode::from(u8::try_from(refused.exit_code()).unwrap_or(2));
-        }
+    let exe = std::env::current_exe();
+    let (args, given) = match parse(argv, &exe, &mut std::io::stdout(), &mut std::io::stderr()) {
+        Ok(parsed) => parsed,
+        Err(code) => return code,
     };
     let cases = match args.cases() {
         Ok(cases) => cases,
@@ -492,17 +589,17 @@ pub fn main() -> ExitCode {
         args.in_namespace,
         rustix::process::geteuid().is_root(),
     ) {
-        return into_namespaces(
-            std::env::current_exe(),
-            std::env::args_os().skip(1),
-            rerun_here,
-        );
+        return into_namespaces(exe, given, rerun_here);
     }
     if let Err(why) = args.binaries() {
         let _ = writeln!(std::io::stderr(), "tierstore-blackbox: {why}");
         return ExitCode::from(2);
     }
-    let programs = match args.programs(std::env::current_exe()) {
+    // The nodes inherit the open files the unit gives them (`os::open_files`).
+    let programs = match os::open_files(None)
+        .map_err(|why| why.to_string())
+        .and_then(|_| args.programs(std::env::current_exe()))
+    {
         Ok(programs) => programs,
         Err(why) => {
             let _ = writeln!(std::io::stderr(), "tierstore-blackbox: {why}");
