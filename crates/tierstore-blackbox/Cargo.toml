@@ -20,11 +20,18 @@ publish = false
 # passthrough bench (README.md): a client through a node and the same client straight to `fake-s3`.
 # A fifth, `tierstore-examples-check`, is the driver of the black-box test of a clean install: every
 # example of examples/ run against the tierstore a release's package put below a root, on Linux and
-# on a Mac (README.md, "The examples on a clean install").
+# on a Mac (README.md, "The examples on a clean install"). A sixth, `deb-unzstd`, is a build step,
+# not a driver: it rewrites a Debian package a test unpacks into a form the runner reads (src/deb.rs).
 
 [[bin]]
 name = "tierstore-blackbox"
 path = "src/main.rs"
+
+# A Debian package with its `data.tar.zst` decompressed into a `data.tar`, the form the black-box
+# runner unpacks: the build step of the Ubuntu packages a test puts onto its root (src/deb.rs).
+[[bin]]
+name = "deb-unzstd"
+path = "src/bin/deb-unzstd.rs"
 
 [[bin]]
 name = "fake-s3"
@@ -63,6 +70,8 @@ prost.workspace = true
 # the page cache (`fadvise`), the clock ticks of /proc's CPU times (`param`), and the datagrams with
 # descriptors (`SCM_RIGHTS`) of the notify socket the rig serves a unit.
 rustix = { workspace = true, features = ["fs", "net", "param", "process"] }
+# The frames of a Debian package's `data.tar.zst` (`deb-unzstd`).
+ruzstd.workspace = true
 thiserror.workspace = true
 # The tree lists the trees are written as: the version 2 list and its key (no feature: the
 # format alone, no server).
