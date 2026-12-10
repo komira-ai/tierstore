@@ -1,7 +1,7 @@
 //! The charge of one live item, released when the item goes.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::MANAGER_ITEM_BYTES;
 use crate::charge::Charge;
@@ -16,25 +16,33 @@ use crate::resource::Resource;
 /// [`Reservation::into_fixed`](crate::Reservation::into_fixed)) is of an item that is never let
 /// go: all of it is in use. A listed lease (made by [`Manager::register`](crate::Manager::register))
 /// is of an item on the manager's list, which the sweep may let go while it is not in use: what it
-/// holds is in use only as far as its kind's census says. Every change of either and its drop are
-/// atomic operations on the accounts and on the item's cell; none takes the manager's lock unless
-/// what it releases lets a waiting request fit (the manager's lock is the last one taken), so an
-/// item may be dropped under its owner's lock. A dropped listed lease leaves its place on the list
-/// marked dead; the sweep takes it out.
+/// holds is in use only as far as its kind's census says, or, while its owner marks it so
+/// ([`Lease::set_in_use`]: something holds the item for sure), all of it, counted exactly.
+///
+/// A touch is one atomic operation on the item's cell and takes no lock. A change of the charge
+/// takes the lease's own small lock, held for its atomic operations on the accounts and never
+/// while it waits for another, so two changes of one lease are applied whole, one after the other.
+/// Neither a change nor the drop takes the manager's lock unless what it releases lets a waiting
+/// request fit (the manager's lock is the last one taken), so a lease may change and an item may
+/// be dropped under its owner's lock. A dropped listed lease leaves its place on the list marked
+/// dead; the sweep takes it out.
 pub struct Lease {
     shared: Arc<Shared>,
-    charge: Charge,
+    state: Mutex<State>,
     /// The item's id and cell, for a listed lease.
     item: Option<(ItemId, Arc<Cell>)>,
 }
 
+/// What a lease holds, and whether its owner marks it in use.
+#[derive(Clone, Copy)]
+struct State {
+    charge: Charge,
+    in_use: bool,
+}
+
 impl Lease {
     pub(crate) fn new(shared: Arc<Shared>, charge: Charge) -> Lease {
-        Lease {
-            shared,
-            charge,
-            item: None,
-        }
+        Lease::with_item(shared, charge, None)
     }
 
     pub(crate) fn listed(
@@ -43,17 +51,35 @@ impl Lease {
         id: ItemId,
         cell: Arc<Cell>,
     ) -> Lease {
+        Lease::with_item(shared, charge, Some((id, cell)))
+    }
+
+    fn with_item(shared: Arc<Shared>, charge: Charge, item: Option<(ItemId, Arc<Cell>)>) -> Lease {
         Lease {
             shared,
-            charge,
-            item: Some((id, cell)),
+            state: Mutex::new(State {
+                charge,
+                in_use: false,
+            }),
+            item,
         }
+    }
+
+    /// The lease's state, under its own lock.
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether what the lease holds in `state` is charged as an item on the list (to `held`
+    /// alone): a listed lease its owner does not mark in use.
+    fn on_list(&self, state: &State) -> bool {
+        self.item.is_some() && !state.in_use
     }
 
     /// What the lease holds (for a listed lease, without the manager's own bytes for its place on
     /// the list).
     pub fn charge(&self) -> Charge {
-        self.charge
+        self.state().charge
     }
 
     /// The item's id on the list, or `None` for a fixed lease.
@@ -70,6 +96,37 @@ impl Lease {
         }
     }
 
+    /// When the item was last used, as its registration and its touches since said: the stamp the
+    /// sweep orders the list by (one atomic load, no lock). `None` for a fixed lease, which is on
+    /// no list.
+    pub fn stamp(&self) -> Option<u64> {
+        self.item.as_ref().map(|(_, cell)| cell.stamp())
+    }
+
+    /// Marks the whole charge of a listed lease in use, counted exactly in `in_use` (`true`: a
+    /// holder of the item holds it, so it cannot be let go), or no longer (`false`: it is in use
+    /// again only as far as its kind's census says, and the sweep may let it go). A kind whose
+    /// leases are marked leaves them out of its census, so that nothing is counted twice. A
+    /// change of what the lease holds while it is marked is counted in use too. Unmarking notes,
+    /// as [`Manager::note_unused`](crate::Manager::note_unused) does, that an item turned unused.
+    /// Does nothing when the lease is already so marked, nor for a fixed lease, which is in use
+    /// whole anyway. Takes the lease's own lock, and the manager's only as
+    /// [`Manager::note_unused`](crate::Manager::note_unused) does.
+    pub fn set_in_use(&self, in_use: bool) {
+        let mut state = self.state();
+        if self.item.is_none() || state.in_use == in_use {
+            return;
+        }
+        state.in_use = in_use;
+        for (resource, n) in state.charge.parts() {
+            self.shared.account(resource).set_exact(n, in_use);
+        }
+        drop(state);
+        if !in_use {
+            self.shared.note_unused();
+        }
+    }
+
     /// Sets what the lease holds of `resource` to `n`, charging or releasing the difference
     /// whatever the budget (the item already holds it: a file that grew).
     ///
@@ -77,40 +134,44 @@ impl Lease {
     ///
     /// When `resource` is not in the charge and it already names
     /// [`MAX_PARTS`](crate::MAX_PARTS) resources, as [`Charge::and`].
-    pub fn resize(&mut self, resource: Resource, n: u64) {
-        let now = self.charge.get(resource);
-        self.charge = self.charge.with(resource, n);
-        let listed = self.item.is_some();
+    pub fn resize(&self, resource: Resource, n: u64) {
+        let mut state = self.state();
+        let now = state.charge.get(resource);
+        state.charge = state.charge.with(resource, n);
+        let listed = self.on_list(&state);
         if n > now {
             self.shared.charge(resource, n - now, listed);
         } else {
             self.shared.release(resource, now - n, listed);
         }
-        self.publish();
+        self.publish(&state.charge);
     }
 
     /// Keeps only `keep` of the lease: each resource down to its amount in `keep` (a resource
     /// `keep` does not name, to 0), never up. The rest is released.
-    pub fn shrink_to(&mut self, keep: &Charge) {
-        let kept = self.charge.min(keep);
+    pub fn shrink_to(&self, keep: &Charge) {
+        let mut state = self.state();
+        let kept = state.charge.min(keep);
+        let listed = self.on_list(&state);
         self.shared
-            .release_all(&self.charge.saturating_sub(&kept), self.item.is_some());
-        self.charge = kept;
-        self.publish();
+            .release_all(&state.charge.saturating_sub(&kept), listed);
+        state.charge = kept;
+        self.publish(&state.charge);
     }
 
     /// Publishes the charge of a listed lease to the sweep.
-    fn publish(&self) {
+    fn publish(&self, charge: &Charge) {
         if let Some((_, cell)) = &self.item {
-            cell.publish(&self.charge);
+            cell.publish(charge);
         }
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let listed = self.item.is_some();
-        self.shared.release_all(&self.charge, listed);
+        let state = *self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let listed = self.on_list(&state);
+        self.shared.release_all(&state.charge, listed);
         if let Some((_, cell)) = &self.item {
             self.shared
                 .release(Resource::Memory, MANAGER_ITEM_BYTES, true);
@@ -127,7 +188,7 @@ impl Drop for Lease {
 impl fmt::Debug for Lease {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Lease")
-            .field("charge", &self.charge)
+            .field("charge", &self.charge())
             .finish()
     }
 }

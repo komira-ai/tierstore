@@ -264,6 +264,16 @@ impl Account {
             && freed_nothing
     }
 
+    /// Counts `n` that is held already as in use exactly (`true`), or no longer (`false`): a
+    /// listed lease its owner marks in use, or unmarks.
+    pub(crate) fn set_exact(&self, n: u64, in_use: bool) {
+        if in_use {
+            self.add_in_use(n);
+        } else {
+            self.in_use.fetch_sub(n, Ordering::AcqRel);
+        }
+    }
+
     fn add_in_use(&self, n: u64) {
         let exact = self.in_use.fetch_add(n, Ordering::AcqRel).saturating_add(n);
         self.peak(exact.saturating_add(self.sampled.load(Ordering::Acquire)));

@@ -144,6 +144,14 @@ impl Shared {
         }
     }
 
+    /// Notes that an item turned unused ([`Manager::note_unused`]).
+    pub(crate) fn note_unused(&self) {
+        for resource in Resource::ALL {
+            self.account(resource).unstick();
+        }
+        self.kick();
+    }
+
     /// The registered kinds, copied out so that none is called with the lock held.
     pub(crate) fn kinds(&self) -> Vec<Arc<dyn Kind>> {
         self.inner()
@@ -465,10 +473,7 @@ impl Manager {
     /// waiting requests to try again to make room for itself. Takes no lock while no request
     /// waits; otherwise takes the manager's lock briefly, so a kind may call it under its own lock.
     pub fn note_unused(&self) {
-        for resource in Resource::ALL {
-            self.shared.account(resource).unstick();
-        }
-        self.shared.kick();
+        self.shared.note_unused();
     }
 
     /// The numbers of `resource` now, its external gauges read.

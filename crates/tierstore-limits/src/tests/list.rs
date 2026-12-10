@@ -298,7 +298,7 @@ fn item_ref_finds_only_a_live_item_of_its_type() {
 #[test]
 fn a_listed_lease_is_held_not_in_use_and_its_resize_reaches_the_sweep() {
     let (m, store, kind) = with(Manager::builder().budget(CacheDisk, 100, "test"), 64);
-    let mut lease = m.register(kind, Weak::<()>::new(), Charge::of(Descriptors, 1), 5);
+    let lease = m.register(kind, Weak::<()>::new(), Charge::of(Descriptors, 1), 5);
     assert!(lease.id().is_some());
     let row = m.row(Descriptors);
     assert_eq!((row.held, row.in_use), (1, 0));
