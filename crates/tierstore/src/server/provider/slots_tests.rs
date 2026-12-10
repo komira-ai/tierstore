@@ -50,8 +50,9 @@ async fn source_refusal_names_sources_budget_held_needed() {
     assert_eq!(rig.provider.shared.counts.counts(), (2, 0, 1));
 }
 
-/// Asserts that a `Prepare` of a source the table holds with the same ref takes no second slot,
-/// at the bound too, and that the release gives the one slot back. Catches a `Prepare` again that charges the source twice.
+/// Asserts that a `Prepare` of a source the table holds with the same ref takes no second slot, at
+/// the bound too, and that the release gives the one slot back. Catches a `Prepare` again that
+/// charges the source twice.
 #[tokio::test]
 async fn an_existing_source_with_the_same_ref_is_not_charged_twice() {
     let rig = bounded("prov-slots-again", 1).await;

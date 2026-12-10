@@ -45,9 +45,9 @@ fn counts(rig: &Rig) -> (u64, u64, u64) {
 }
 
 /// Asserts that the table holds no more sources than `trees.max_sources`: with a bound of two, a
-/// third new source is refused `UNAVAILABLE` with the numbers of the sources' account, and counted, while a `Prepare` of
-/// a source already held is still a success; once one is released, the third is taken. The
-/// gauge and the counter on `/metricz` say so.
+/// third new source is refused `UNAVAILABLE` with the numbers of the sources' account, and counted,
+/// while a `Prepare` of a source already held is still a success; once one is released, the third
+/// is taken. The gauge and the counter on `/metricz` say so.
 #[tokio::test]
 async fn a_new_source_past_the_bound_of_the_table_is_unavailable_until_one_is_released() {
     let config = TreesConfig {
