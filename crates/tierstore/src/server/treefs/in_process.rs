@@ -244,8 +244,9 @@ impl InProcess {
 
     /// The runtime the cache's work runs on, which the reads of a served tree park on, how long
     /// one of them waits ([`served_read_bound`]), and how long once a drain of the reads began
-    /// (`fs.fetch_timeout`: a hand-over waits for every READ parked, and does not wait for the
-    /// engine).
+    /// (`fs.fetch_timeout`: a hand-over on a connection that cannot send requests again waits for
+    /// every READ parked, and does not wait for the engine; where the kernel can, no drain of the
+    /// reads begins).
     #[cfg(target_os = "linux")]
     pub(super) fn parker(&self) -> (Handle, (Duration, Duration)) {
         let bounds = (served_read_bound(self.fetch_timeout), self.fetch_timeout);
@@ -785,7 +786,9 @@ fn unread(why: &FlatError) -> &'static str {
 /// `fetch_timeout` past it for the engine's answer. So a READ is answered by the engine, with its
 /// bytes once the store answers or `EIO` once the engine gives up, and not by its own bound while
 /// the engine still asks: a store that answers nothing for a minute delays a job's read, and does
-/// not fail it.
+/// not fail it. A hand-over where the kernel can send requests again does not shorten it: the READ
+/// is left parked and the successor parks it again with its own whole bound. Where the kernel
+/// cannot, the hand-over cuts it to `fs.fetch_timeout` (`TreeReads::settle`).
 #[cfg(target_os = "linux")]
 pub(super) fn served_read_bound(fetch_timeout: Duration) -> Duration {
     object_read_bound(fetch_timeout)

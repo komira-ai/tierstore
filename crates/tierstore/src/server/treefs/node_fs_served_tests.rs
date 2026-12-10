@@ -14,7 +14,7 @@ use tierstore_fetch_api::entry::Entry as _;
 use tierstore_fetch_api::ids::CellRun;
 use tierstore_list::TreeListL2;
 use tsfuse::abi::{InHeader, OpenIn, ReadIn};
-use tsfuse::{Fs as _, Handled, ReplyConfig, ReplyDevice, Request, Tokens};
+use tsfuse::{Fs as _, Handled, ReplyConfig, ReplyDevice, ReplyPath, Request, Tokens};
 
 use super::NodeFs;
 use crate::Op;
@@ -27,6 +27,7 @@ use crate::server::treefs::core::{Core, Opened};
 use crate::server::treefs::handle;
 use crate::server::treefs::live_testing::{Live, walk};
 use crate::server::treefs::testing::{Logged, logged, until};
+use crate::server::treefs::tree_fs::TreeReads;
 
 /// `OPEN` and `READ` of the uapi `fuse.h`.
 const OPEN: u32 = 14;
@@ -223,6 +224,66 @@ async fn a_served_read_that_waits_counts_before_prepare_and_is_eio_once_the_tree
     let replies = front.device.take();
     assert_eq!(replies.len(), 1);
     assert_eq!(replies[0].0, EIO);
+}
+
+/// Asserts a hand-over's settle over a READ of a served tree parked on a fill that does not come,
+/// with the drain's bound made nothing, so that a READ cut by the settle is answered `EIO` at once.
+/// Where the kernel sends requests again, the settle returns with the READ still parked and not
+/// answered, and the stop leaves it to the successor (counted, still not answered by its wait): it
+/// keeps its own bound, and no `EIO` is written while its bytes may come. Where the kernel cannot,
+/// the settle answers it `EIO` by the drain's bound before it returns, as every READ must be
+/// answered before the readers stop. Catches a hand-over that answers a READ `EIO` at
+/// `fs.fetch_timeout` where the successor would have been sent it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settle_leaves_a_parked_read_its_own_bound_where_the_kernel_resends() {
+    for resends in [true, false] {
+        let (live, served, session) = served(&format!("nodefs-served-settle-{resends}")).await;
+        let pack = session.tree().unwrap().image().packs()[0].id.clone();
+        served.engine.park(pack.clone());
+        let core = Arc::clone(&live.core);
+        let front = live
+            .on_core(move |_| {
+                let mut front = Front::over(&core);
+                let config = ReplyConfig {
+                    splice_min: None,
+                    max_data: 128 << 10,
+                    pool: 2,
+                    move_pages: false,
+                };
+                let path = Arc::new(ReplyPath::new(config).unwrap());
+                let (parker, _) = core.parker();
+                let bounds = (Some(Duration::from_secs(3600)), Some(Duration::ZERO));
+                front.fs.reads = Some(TreeReads::new(path, parker, bounds, None));
+                front
+            })
+            .await;
+        let front = Arc::new(front);
+        let core = Arc::clone(&live.core);
+        let reading = Arc::clone(&front);
+        live.on_core(move |_| {
+            let tool = walk(&core, &["jobs", "bin", "tool"]);
+            let fh = reading.open(tool);
+            assert_eq!(reading.read(2, tool, fh, 4096), Handled::Parked);
+        })
+        .await;
+        until(|| served.engine.parked(&pack) == 1);
+        let settling = Arc::clone(&front);
+        let settled = tokio::task::spawn_blocking(move || settling.fs.settle(resends))
+            .await
+            .unwrap();
+        live.core.leave_errors(false);
+        assert!(settled, "resends {resends}");
+        if resends {
+            assert!(front.device.take().is_empty());
+            assert_eq!(front.fs.reads.as_ref().unwrap().answered(), 0);
+            assert_eq!(front.fs.leave_parked(), 1);
+            assert_eq!(front.fs.reads.as_ref().unwrap().answered(), 0);
+        } else {
+            assert_eq!(front.device.take(), [(EIO, Vec::new())]);
+            assert_eq!(front.fs.reads.as_ref().unwrap().answered(), 1);
+            assert_eq!(front.fs.leave_parked(), 0);
+        }
+    }
 }
 
 /// The inode and the offset of a `FUSE_NOTIFY_INVAL_INODE` a [`Recorder`] took: its code (2,

@@ -8,10 +8,13 @@ use crate::provider::Refusal;
 
 const BOUND: Duration = Duration::from_secs(5);
 
+/// The rules of a load whose upstream served the stalled tree again at 30 s, with the node's
+/// parked-read bound of the rig's `fs.fetch_timeout` of 20 s.
 fn rules() -> Rules {
     Rules {
         bound: BOUND,
-        cold_bound: Duration::from_secs(25),
+        served: Some(secs(30)),
+        parked_bound: parked_read_bound(secs(20)),
     }
 }
 
@@ -72,15 +75,15 @@ fn force() -> Window {
 }
 
 /// A load answered in time across a hand-over, a lookup of a missing path answered ENOENT and a
-/// stalled read answered EIO within its own bound, passes, with a note of the window and of the
-/// load.
+/// stalled read answered with its bytes within the bound of the upstream serving again, passes,
+/// with a note of the window and of the load.
 #[test]
 fn a_load_answered_in_time_passes_with_its_notes() {
     let calls = [
         answered(Op::Root, secs(1), ms(2), Answer::Done),
         answered(Op::Read, secs(13), ms(4_000), Answer::Done),
         answered(Op::Missing, secs(14), ms(3), Answer::Errno(ENOENT)),
-        answered(Op::Cold, secs(15), secs(20), Answer::Errno(EIO)),
+        answered(Op::Cold, secs(15), secs(19), Answer::Done),
         answered(Op::Prepare, secs(16), ms(5), Answer::Done),
         answered(Op::Mount, secs(16), ms(5), refused(Code::Unavailable)),
     ];
@@ -89,30 +92,79 @@ fn a_load_answered_in_time_passes_with_its_notes() {
     assert_eq!(
         verdict.notes,
         vec![
-            "hand-over 1: ack to bye 6s, 3 call(s) made in it, the longest answered in 20s, 0 not answered".to_owned(),
-            "6 call(s) of the load (1 stat of the root, 1 read, 1 lookup of a missing path, 1 read of the stalled tree, 1 Prepare, 1 Mount); 1 answered with an error a switch allows; the longest on the mount answered in 20s".to_owned(),
+            "hand-over 1: ack to bye 6s, 3 call(s) made in it, the longest answered in 19s, 0 not answered".to_owned(),
+            "6 call(s) of the load (1 stat of the root, 1 read, 1 lookup of a missing path, 1 read of the stalled tree, 1 Prepare, 1 Mount); 0 answered with an error a switch allows; the longest on the mount answered in 19s".to_owned(),
         ]
     );
 }
 
-/// A call answered past the bound fails, even when it succeeded; the faults of one op and kind
-/// are counted together and the first is described, with the switch it was made in.
+/// A call answered past the bound fails, even when it succeeded (a read of the stalled tree, past
+/// the bound of the upstream serving again); the faults of one op and kind are counted together
+/// and the first is described, with the switch it was made in.
 #[test]
 fn a_late_answer_fails_however_it_was_answered() {
     let calls = [
         answered(Op::Lookup, secs(13), ms(5_001), Answer::Done),
         answered(Op::Lookup, secs(14), secs(9), Answer::Done),
         answered(Op::Lookup, secs(15), BOUND, Answer::Done),
-        answered(Op::Cold, secs(16), ms(25_001), Answer::Errno(EIO)),
+        answered(Op::Cold, secs(16), ms(19_001), Answer::Done),
     ];
     let verdict = judge(&calls, &[handover()], &rules());
     assert_eq!(
         verdict.failures,
         vec![
             "2 lookup call(s) were answered past the bound of 5s; the first: lane 3, t/0, made at 13s during hand-over 1: success after 5.001s".to_owned(),
-            "1 read of the stalled tree call(s) were answered past the bound of 25s; the first: lane 3, t/0, made at 16s during hand-over 1: Input/output error (os error 5) after 25.001s".to_owned(),
+            "1 read of the stalled tree call(s) were answered past the bound of 5s after the upstream served; the first: lane 3, t/0, made at 16s during hand-over 1: success after 19.001s".to_owned(),
         ]
     );
+}
+
+/// Asserts how a read of the stalled tree is judged against the node's parked-read bound (620 s
+/// with the rig's `fs.fetch_timeout` of 20 s) once the upstream served again at 40 s: EIO after
+/// 25.3 s, while its bytes were still to come, fails (a hand-over that ends a parked read at
+/// `fs.fetch_timeout`); its bytes are on time up to the bound after the upstream served, or after
+/// its own arrival if later, and late past it. With an upstream that never served, EIO is allowed
+/// from the parked-read bound on and not 1 ms before it, and an answer past that bound and the
+/// bound is late; EIO at the parked-read bound is allowed too while the upstream served only
+/// later. Catches a judge that lets a read fail before the node's own bound, or that counts the
+/// bound of a stalled read from its arrival.
+#[test]
+fn a_stalled_read_is_held_to_the_parked_read_bound_and_to_the_bound_after_the_upstream_served() {
+    let served_at = |served| Rules { served, ..rules() };
+    let calls = [
+        answered(Op::Cold, secs(15), ms(25_300), Answer::Errno(EIO)),
+        answered(Op::Cold, secs(15), ms(29_999), Answer::Done),
+        answered(Op::Cold, secs(50), BOUND, Answer::Done),
+        answered(Op::Cold, secs(50), ms(5_001), Answer::Done),
+    ];
+    let verdict = judge(&calls, &[], &served_at(Some(secs(40))));
+    assert_eq!(
+        verdict.failures,
+        vec![
+            "1 read of the stalled tree call(s) failed with Input/output error (os error 5); the first: lane 3, t/0, made at 15s: Input/output error (os error 5) after 25.3s".to_owned(),
+            "1 read of the stalled tree call(s) were answered past the bound of 5s after the upstream served; the first: lane 3, t/0, made at 50s: success after 5.001s".to_owned(),
+        ]
+    );
+
+    let calls = [
+        answered(Op::Cold, secs(0), secs(620), Answer::Errno(EIO)),
+        answered(Op::Cold, secs(1), ms(619_999), Answer::Errno(EIO)),
+        answered(Op::Cold, secs(2), ms(625_001), Answer::Done),
+        answered(Op::Cold, secs(3), secs(625), Answer::Done),
+    ];
+    let verdict = judge(&calls, &[], &served_at(None));
+    assert_eq!(
+        verdict.failures,
+        vec![
+            "1 read of the stalled tree call(s) failed with Input/output error (os error 5); the first: lane 3, t/0, made at 1s: Input/output error (os error 5) after 619.999s".to_owned(),
+            "1 read of the stalled tree call(s) were answered past the parked-read bound of 620s and the bound; the first: lane 3, t/0, made at 2s: success after 625.001s".to_owned(),
+        ]
+    );
+    assert!(verdict.notes[0].contains("; 1 answered with an error a switch allows;"));
+
+    let late = [answered(Op::Cold, secs(0), secs(620), Answer::Errno(EIO))];
+    let verdict = judge(&late, &[], &served_at(Some(secs(700))));
+    assert_eq!(verdict.failures, Vec::<String>::new());
 }
 
 /// A call never answered fails; a call with a wrong answer, an error no switch allows, a found

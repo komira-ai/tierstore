@@ -24,7 +24,9 @@
 //!   (the session answered `EINTR`). A READ answered `EIO`, at once or after its wait, is handed
 //!   with why to the mount's hook, if it has one: the node's mount says it on stderr
 //!   (`node_fs.rs`), where a parked READ waits for the fetch engine's answer within the bounds of
-//!   `InProcess::parker`; a tree mount has no hook and no bound.
+//!   `InProcess::parker`; a tree mount has no hook and no bound. A hand-over cuts a parked READ to
+//!   `fs.fetch_timeout` only where the kernel cannot send requests again; where it can, the READ
+//!   keeps its bound and the successor parks it again with its own.
 //! - The lost path (4.6): a wait answered `lost` marks the tree lost; every parked read of the
 //!   tree, whatever pack it waits on, is answered `EIO`, and from then on every READ, STATFS,
 //!   READDIR and READDIRPLUS is answered `EIO` until the mount is released (the tree dropped).
@@ -112,8 +114,8 @@ pub(in crate::server) struct TreeReads {
 }
 
 /// The bounds of a parked READ's wait: the longest from when it parked, and the longest once a
-/// drain began, from when it parked or from the drain's start if it parked after it
-/// (`TreeReads::drain`); none, no bound.
+/// drain began (a hand-over on a connection that cannot send requests again), from when it parked
+/// or from the drain's start if it parked after it (`TreeReads::drain`); none, no bound.
 pub(in crate::server) type Bounds = (Option<std::time::Duration>, Option<std::time::Duration>);
 
 impl std::fmt::Debug for TreeReads {
@@ -219,17 +221,19 @@ impl TreeReads {
         self.answered.load(Ordering::Relaxed)
     }
 
-    /// Begins a hand-over's settle: from now each READ parked is answered by its drain's bound
-    /// from when it parked, or from now if it parks later, if not sooner by its own bound, until
-    /// [`TreeReads::settle`] returns.
+    /// Begins a hand-over's settle on a connection that cannot send requests again: from now each
+    /// READ parked is answered by its drain's bound from when it parked, or from now if it parks
+    /// later, if not sooner by its own bound, until [`TreeReads::settle`] returns. Where the kernel
+    /// can, the settle does not call it and the READs keep their own bound.
     pub(in crate::server) fn settle_begins(&self) -> &Self {
         self.draining
             .send_replace(Some(tokio::time::Instant::now()));
         self
     }
 
-    /// Waits until no READ is parked, or until `rest`, the time left of the hand-over's settle
-    /// ([`TreeReads::settle_begins`]), is none: whether none is parked. A READ parked after this
+    /// Waits, on a connection that cannot send requests again, until no READ is parked, or until
+    /// `rest`, the time left of the hand-over's settle ([`TreeReads::settle_begins`]), is none:
+    /// whether none is parked. A READ parked after this
     /// returns waits by its first bound again.
     pub(in crate::server) fn settle(&self, rest: &dyn Fn() -> std::time::Duration) -> bool {
         let mut count = self
@@ -257,8 +261,9 @@ impl TreeReads {
         settled
     }
 
-    /// Returns once no READ is parked: each is answered by its bound or by its drain's bound,
-    /// whichever is sooner, both from when it parked. A READ parked after this returns waits by
+    /// Returns once no READ is parked, on a connection that cannot send requests again: each is
+    /// answered by its bound or by its drain's bound, whichever is sooner, both from when it
+    /// parked. A READ parked after this returns waits by
     /// its first bound again.
     pub(in crate::server) fn drain(&self) {
         self.draining
@@ -559,8 +564,9 @@ async fn until(at: Option<tokio::time::Instant>) {
 }
 
 /// When a parked READ is answered `EIO` if its wait has not ended, and why: its bound after it
-/// parked, or once a drain began the drain's bound after it parked (after the drain's start, if
-/// it parked after it), whichever is sooner; never, with neither.
+/// parked, or once a drain began (a hand-over on a connection that cannot send requests again) the
+/// drain's bound after it parked (after the drain's start, if it parked after it), whichever is
+/// sooner; never, with neither.
 struct End {
     /// When the READ parked.
     parked: tokio::time::Instant,
@@ -582,8 +588,8 @@ impl End {
 
     /// A drain began at `began`: the end is `bound` from when the READ parked, or from `began` if
     /// it parked after it, if there is a bound and that is sooner. A READ that has waited `bound`
-    /// already is answered at once: the successor of a hand-over, sent it again, would wait its
-    /// whole bound once more.
+    /// already is answered at once. A hand-over cuts READs so only on a connection that cannot send
+    /// requests again.
     fn drain(&mut self, bound: Option<std::time::Duration>, began: Option<tokio::time::Instant>) {
         let (Some(bound), Some(began)) = (bound, began) else {
             return;

@@ -5,18 +5,22 @@
 //! still serve, until none is parked, at most `fs.fetch_timeout` from the settle's start, and then
 //! goes on whatever is still parked. The settle cuts the waits so that each parked request is
 //! answered by then: an open whose try begins before the settle's end waits no longer than that
-//! end ([`Core::anchored`]), and a READ of a served tree waits at most `fs.fetch_timeout` from when
-//! it parked (`TreeReads::settle`). It cuts them whether or not the kernel can send requests again:
-//! a request sent again waits its whole bound once more in the successor, which cannot know how
-//! long it waited here.
+//! end ([`Core::anchored`]), on either kind of kernel. A READ of a served tree is cut only where
+//! the kernel cannot send requests again (no `FUSE_HAS_RESEND`, Linux before 6.9): it waits at most
+//! `fs.fetch_timeout` from when it parked (`TreeReads::settle`), a limit of those kernels, since
+//! the alternative would hold every request of the mount for the whole parked-read bound
+//! (`served_read_bound`). Where the kernel can send requests again the settle neither cuts nor
+//! waits for the READs of served trees, so that no hand-over answers one `EIO` while its bytes may
+//! still come.
 //!
-//! On a connection that cannot send requests again (no `FUSE_HAS_RESEND`, Linux before 6.9) the
-//! stop that follows waits for each request still parked, by its own time. On a connection that
-//! can, what is still parked once the readers stop is left to the successor, which asks the kernel
-//! to send it again before it reads (`Serving::restart`): a READ of a served tree still parked is
-//! ended then, unanswered (`TreeReads::leave`), since waiting on by its own bound it would hold the
-//! session of its tree, and with it the hand-off of the trees and of the cache's write role, which
-//! the successor's lookups of placements wait for; it counts as left. From the hold of the core on
+//! On a connection that cannot send requests again the stop that follows waits for each request
+//! still parked, by its own time. On a connection that can, what is still parked once the readers
+//! stop is left to the successor, which asks the kernel to send it again before it reads
+//! (`Serving::restart`): a READ of a served tree still parked is ended then, unanswered
+//! (`TreeReads::leave`), and the successor parks it again with its own whole parked-read bound,
+//! counted from when it parked there; waiting on by its own bound here it would hold the session
+//! of its tree, and with it the hand-off of the trees and of the cache's write role, which the
+//! successor's lookups of placements wait for; it counts as left. From the hold of the core on
 //! ([`Core::leave_errors`]) an error the node's requests (`node_fs.rs`) would be answered with is
 //! not written ([`Core::leaves`]): it may only say that the successor holds the table of tree
 //! numbers now (`core/implicit.rs`). An answer this process writes before the successor's ask is
@@ -84,7 +88,7 @@ impl Core {
     }
 
     /// Whether a hand-over's settle has begun and this process has not served on since.
-    pub(super) fn handing_over(&self) -> bool {
+    pub(in crate::server::treefs) fn handing_over(&self) -> bool {
         self.handing.from.load(Ordering::SeqCst) != NONE
     }
 

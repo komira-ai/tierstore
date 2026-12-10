@@ -94,6 +94,24 @@ async fn every_fuse_case_passes_against_a_healthy_node() {
         );
     }
 
+    // In fuse-stalled the count is taken once the upstream serves again, not after each hand-over,
+    // through which the stalled reads stay parked.
+    let stalled = run_small(Case::FuseStalled, &mut Model::healthy()).await;
+    let waited = "the upstream's serving: no request of the mount waited 0ns after it";
+    assert!(
+        stalled.notes.contains(&waited.to_owned()),
+        "{:?}",
+        stalled.notes
+    );
+    assert!(
+        !stalled
+            .notes
+            .iter()
+            .any(|n| n.starts_with("hand-over 1: no request")),
+        "{:?}",
+        stalled.notes
+    );
+
     let mut model = Model::healthy();
     let lost = run_small(Case::FuseLostReply, &mut model).await;
     assert!(model.calls.contains(&"kill".to_owned()));
@@ -178,13 +196,14 @@ async fn requests_left_waiting_fail() {
         assert!(has(&out, &left), "{left}: {:?}", out.failures);
     }
 
-    // In fuse-stalled the stalled reads stay parked until their fills time out: the count has
-    // the node's fs.fetch_timeout before it.
+    // In fuse-stalled the stalled reads stay parked through the hand-overs, until the upstream
+    // serves again: the count is taken then, with the same 5 s, and not after a hand-over.
     let mut model = Model::healthy();
     model.load.waiting = 2;
     let out = run_small(Case::FuseStalled, &mut model).await;
-    let left = "hand-over 1: 2 request(s) of the mount's connection still waited for an answer 25s after it";
+    let left = "the upstream's serving: 2 request(s) of the mount's connection still waited for an answer 5s after it";
     assert!(has(&out, left), "{:?}", out.failures);
+    assert!(!starts(&out, "hand-over"), "{:?}", out.failures);
 
     let mut model = Model::healthy();
     model.load.gauge_fails = true;
@@ -242,23 +261,25 @@ async fn wrong_bytes_and_a_dead_mount_fail() {
     );
 }
 
-/// Asserts that a read of the stalled tree answered EIO (its fill timed out) passes, counted as an
-/// error the contract allows.
+/// Catches a node that answers a read of the stalled tree EIO while its bytes may still come (a
+/// hand-over that ends a parked read at `fs.fetch_timeout`, long before the node's parked-read
+/// bound): in both cases that stall, the reads of the stalled tree fail with EIO, and nothing
+/// else does.
 #[tokio::test]
-async fn a_stalled_read_may_fail_with_eio() {
-    let mut model = Model::healthy();
-    model.load.cold_fails = true;
-    let out = run_small(Case::FuseStalled, &mut model).await;
-    assert!(out.passed(), "{:?}", out.failures);
-    let summary = out
-        .notes
-        .iter()
-        .find(|n| n.contains("call(s) of the load"))
-        .unwrap();
-    assert!(
-        !summary.contains("; 0 answered with an error a switch allows"),
-        "{summary}"
-    );
+async fn a_stalled_read_answered_eio_before_the_parked_read_bound_fails() {
+    for case in [Case::FuseStalled, Case::FuseLostReply] {
+        let mut model = Model::healthy();
+        model.load.cold_fails = true;
+        let out = run_small(case, &mut model).await;
+        let eio = " read of the stalled tree call(s) failed with Input/output error (os error 5); the first: lane 8, read of the stalled tree-8, made at ";
+        assert!(
+            out.failures.iter().any(|f| f.contains(eio)),
+            "{}: {:?}",
+            case.name(),
+            out.failures
+        );
+        assert_eq!(out.failures.len(), 1, "{}: {:?}", case.name(), out.failures);
+    }
 }
 
 /// Asserts what the cases say when the rig or the node cannot do a step: the load not started,

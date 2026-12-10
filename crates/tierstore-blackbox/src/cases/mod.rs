@@ -239,7 +239,8 @@ pub(crate) struct Params {
     /// the load; the trees it holds mounted and reads, their files and the bytes of each; the
     /// handles it opens before the switches; the hand-overs of `fuse-handover` and
     /// `fuse-stalled`; how long the load runs before the first switch and after each; and the
-    /// stalled tree's files and the node's `fs.fetch_timeout` while it stalls.
+    /// stalled tree's files and the node's `fs.fetch_timeout` while it stalls (its parked-read
+    /// bound is the fetch engine's wait for a store that does not answer and that).
     pub fs_threads: u32,
     pub load_lanes: usize,
     pub load_trees: usize,

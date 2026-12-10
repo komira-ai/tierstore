@@ -6,8 +6,11 @@
 //! What a call may be answered with:
 //!
 //! - a lookup of a path the tree does not have: ENOENT, and nothing else;
-//! - a read of the tree whose fills the upstream stalls: its bytes, or EIO, the error of a fill
-//!   that did not come within the node's `fs.fetch_timeout`, within that and the bound;
+//! - a read of the tree whose fills the upstream stalls: its bytes, within the bound of the
+//!   upstream serving again (or of its arrival, if later), through every switch: the node's
+//!   parked-read bound ([`parked_read_bound`]: its fetch engine's wait for a store that does not
+//!   answer, and `fs.fetch_timeout`) is the contract a job sees, and a hand-over does not shorten
+//!   it; EIO only once the read waited that bound;
 //! - a request a force overlaps (made before the force ended and answered after it began), and a
 //!   read of a handle opened before a force: any error, since a force stops the unit and drops the
 //!   store that keeps the mount's connection, which ends the connection and its handles;
@@ -112,8 +115,25 @@ impl Window {
 pub struct Rules {
     /// The bound of every request on the mount, from its arrival to its answer.
     pub bound: Duration,
-    /// The bound of a read of the stalled tree: the node's `fs.fetch_timeout` and the bound.
-    pub cold_bound: Duration,
+    /// When the upstream served the stalled tree's fills again, on the rig's clock; none while it
+    /// did not. A read of the stalled tree is answered within the bound of then, or of its arrival
+    /// if that is later: its bytes came then.
+    pub served: Option<Duration>,
+    /// The node's parked-read bound: how long a read whose bytes do not come waits before it is
+    /// answered `EIO` (the fetch engine's wait for a store that does not answer, and
+    /// `fs.fetch_timeout`; [`parked_read_bound`]).
+    pub parked_bound: Duration,
+}
+
+/// The node's wait for a store that does not answer before a fill fails (`store.unavailable_wait`
+/// of its fetch engine, which the rig's node file leaves at its default).
+pub const UNAVAILABLE_WAIT: Duration = Duration::from_secs(600);
+
+/// The node's parked-read bound when its `fs.fetch_timeout` is `fetch_timeout`: a read of a tree
+/// whose bytes do not come is answered `EIO` no sooner, through a hand-over too.
+#[must_use]
+pub fn parked_read_bound(fetch_timeout: Duration) -> Duration {
+    UNAVAILABLE_WAIT.saturating_add(fetch_timeout)
 }
 
 /// What came of a judgment: what failed (none: the load passed) and what it saw.
@@ -173,14 +193,23 @@ fn fault(call: &Call, windows: &[Window], rules: &Rules) -> Result<bool, String>
     if !call.op.on_the_mount() {
         return provider_fault(call, answer, *end, windows);
     }
-    let bound = if call.op == Op::Cold {
-        rules.cold_bound
-    } else {
-        rules.bound
-    };
     let took = end.saturating_sub(call.start);
-    if took > bound {
-        return Err(format!("were answered past the bound of {bound:?}"));
+    let bound = rules.bound;
+    match (call.op, rules.served) {
+        (Op::Cold, Some(served)) if end.saturating_sub(served.max(call.start)) > bound => {
+            return Err(format!(
+                "were answered past the bound of {bound:?} after the upstream served"
+            ));
+        }
+        (Op::Cold, None) if took > rules.parked_bound.saturating_add(bound) => {
+            return Err(format!(
+                "were answered past the parked-read bound of {:?} and the bound",
+                rules.parked_bound
+            ));
+        }
+        (Op::Cold, _) => {}
+        _ if took > bound => return Err(format!("were answered past the bound of {bound:?}")),
+        _ => {}
     }
     match answer {
         Answer::Done if call.op == Op::Missing => {
@@ -192,7 +221,7 @@ fn fault(call: &Call, windows: &[Window], rules: &Rules) -> Result<bool, String>
         Answer::Errno(errno) => {
             let cut = windows.iter().filter(|w| w.cuts());
             let allowed = (call.op == Op::Missing && *errno == ENOENT)
-                || (call.op == Op::Cold && *errno == EIO)
+                || (call.op == Op::Cold && *errno == EIO && took >= rules.parked_bound)
                 || cut.clone().any(|w| w.overlaps(call.start, Some(*end)))
                 || (call.op == Op::Held && cut.clone().any(|w| call.start >= w.begin));
             match (allowed, call.op == Op::Missing) {
