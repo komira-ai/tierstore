@@ -27,6 +27,7 @@ use super::prepare::{Job, run};
 use super::roots::renewed;
 use super::serving::{Mounted, mounted, released as forget_served, resume, resume_one};
 use super::timings::{Kept, Timings, keep, kept};
+use super::waits::{self, Condition, Doing, HELD_PAST, Lines, Progress, Queue, Waited};
 use super::{
     HANDED_OVER, MOUNT_WAIT, NO_WRITER, NOT_PREPARED_HERE, ProviderError, ProviderFlags,
     WRITER_WAIT,
@@ -85,7 +86,8 @@ struct Held {
     stage: Arc<watch::Sender<Stage>>,
     /// Set by a release: the preparation stops and gives up what it made.
     released: Arc<AtomicBool>,
-    /// The times of the preparation that placed the tree, for the answer to `Mount`.
+    /// The times of the preparation that placed the tree, for the answer to `Mount`, and what
+    /// its preparation does meanwhile (module `waits`).
     timings: Kept,
     /// The lease end of the last root written for the source (module `roots`): 0 while none was,
     /// as for a tree that gets none.
@@ -155,6 +157,8 @@ pub(super) struct Shared {
     pub missing: Missing,
     /// Held by a pass of [`resume`]: one at a time.
     pub resuming: tokio::sync::Mutex<()>,
+    /// When the log last said each condition of a `Mount` (module `waits`).
+    pub lines: Lines,
     /// What a renewal waits on before it tries its root again (module `roots`).
     pub sleeper: Arc<dyn Sleeper>,
     sources: Mutex<BTreeMap<SourceId, Held>>,
@@ -249,6 +253,7 @@ impl Provider {
                 counts,
                 missing,
                 resuming: tokio::sync::Mutex::new(()),
+                lines: Lines::default(),
                 sleeper,
                 sources: Mutex::new(BTreeMap::new()),
             }),
@@ -268,10 +273,22 @@ impl Provider {
         provider
     }
 
-    /// `UNAVAILABLE` for `reason`, which says `why`, counted once.
+    /// `UNAVAILABLE` for `reason`, which says `why`, counted once, and said in the log once for
+    /// each reason at most every 30 s (module `waits`).
     fn unavailable(&self, reason: Unavailable, why: String) -> ProviderError {
         self.shared.cache.provider_unavailable(reason);
+        let condition = Condition::Unavailable(reason.label());
+        if let Some(more) = self.due(condition) {
+            tracing::warn!("{}", waits::unavailable(reason.label(), &why, more));
+        }
         ProviderError::Unavailable(why)
+    }
+
+    /// Whether the log says `condition` now, and how many of it it did not say since (module
+    /// `waits`).
+    fn due(&self, condition: Condition) -> Option<u64> {
+        let now = self.shared.cache.now_ms();
+        self.shared.lines.due(condition, now)
     }
 
     /// `UNAVAILABLE` with [`no_fs`] if no process serves the mount.
@@ -436,13 +453,15 @@ impl Provider {
     /// times of an earlier one are dropped.
     fn job(&self, id: &SourceId, held: &Held) -> Job {
         keep(&held.timings, None);
+        let began_ms = self.shared.cache.now_ms();
+        held.timings.progress.set(Doing::Turn, began_ms);
         Job {
             id: id.clone(),
             key: held.key.clone(),
             digest: held.digest,
             stage: Arc::clone(&held.stage),
             released: Arc::clone(&held.released),
-            began_ms: self.shared.cache.now_ms(),
+            began_ms,
             timings: Arc::clone(&held.timings),
             rooted: Arc::clone(&held.rooted),
         }
@@ -489,14 +508,7 @@ impl Provider {
         let Some((mut stage, timings, rooted)) = held else {
             return self.mount_inherited(&id).await.map(|path| (path, None));
         };
-        let waited = tokio::time::timeout(
-            self.shared.settings.mount_wait,
-            stage.wait_for(|stage| *stage != Stage::Preparing),
-        )
-        .await
-        .map_err(|_| self.unavailable(Unavailable::NotReady, "not ready".to_owned()))?;
-        // The sender is dropped only after the source's stage was set to released.
-        let now = waited.map_or(Stage::Released, |now| (*now).clone());
+        let now = self.wait(&id, &mut stage, &timings.progress).await?;
         match (now, self.placement_at(&id)) {
             // A placement whose lease ended without a release (a run that did not `Mount` it again
             // within `trees.ttl_max`, or a clock that moved) is made again.
@@ -529,13 +541,78 @@ impl Provider {
                     Mounted::Unmade(why) => Err(self.unavailable(Unavailable::StoreFailed, why)),
                 }
             }
-            (Stage::Refused(why), _) => Err(ProviderError::Refused(why)),
+            (Stage::Refused(why), _) => Err(self.refused(&id, why)),
             (Stage::Failed(why), _) => Err(self.unavailable(Unavailable::ReadFailed, why)),
             (Stage::Unmade(why), _) => Err(self.unavailable(Unavailable::StoreFailed, why)),
-            (Stage::Released, _) => {
-                Err(ProviderError::Refused("the source was released".to_owned()))
+            (Stage::Released, _) => Err(self.refused(&id, "the source was released".to_owned())),
+        }
+    }
+
+    /// The stage of the source `id` once its preparation, which says what it does in `progress`,
+    /// is no longer preparing, waited for at most the `Mount`'s wait: the log says what it waits
+    /// on once it has waited [`HELD_PAST`] (when its wait is longer), and why it is answered "not
+    /// ready" at the end of its wait, once for each condition at most every 30 s (module `waits`).
+    ///
+    /// # Errors
+    /// [`ProviderError::Unavailable`] "not ready" at the end of the wait, counted.
+    async fn wait(
+        &self,
+        id: &SourceId,
+        stage: &mut watch::Receiver<Stage>,
+        progress: &Progress,
+    ) -> Result<Stage, ProviderError> {
+        let wait = self.shared.settings.mount_wait;
+        let first = wait.min(HELD_PAST);
+        if let Some(now) = until_prepared(stage, first).await {
+            return Ok(now);
+        }
+        if first < wait {
+            self.say_waiting(id, Waited::Held, progress);
+            if let Some(now) = until_prepared(stage, wait - first).await {
+                return Ok(now);
             }
         }
+        self.say_waiting(id, Waited::NotReady(wait), progress);
+        self.shared
+            .cache
+            .provider_unavailable(Unavailable::NotReady);
+        Err(ProviderError::Unavailable("not ready".to_owned()))
+    }
+
+    /// Says in the log that a `Mount` of the source `id` waited as `waited` says for its
+    /// preparation, which does what `progress` says, with the numbers of the table of turns, unless
+    /// the log said the same condition within the last 30 s.
+    fn say_waiting(&self, id: &SourceId, waited: Waited, progress: &Progress) {
+        let doing = progress.get();
+        let condition = match waited {
+            Waited::Held => Condition::Held(doing.0),
+            Waited::NotReady(_) => Condition::NotReady(doing.0),
+        };
+        let now = self.shared.cache.now_ms();
+        if let Some(more) = self.shared.lines.due(condition, now) {
+            let line = waits::waiting(&id.path(), waited, doing, &self.queue(), (now, more));
+            tracing::warn!("{line}");
+        }
+    }
+
+    /// `FAILED_PRECONDITION` for a `Mount` of the source `id`, which says `why`, said in the log
+    /// once at most every 30 s (module `waits`).
+    fn refused(&self, id: &SourceId, why: String) -> ProviderError {
+        if let Some(more) = self.due(Condition::Refused) {
+            tracing::warn!("{}", waits::refused(&id.path(), &why, more));
+        }
+        ProviderError::Refused(why)
+    }
+
+    /// The preparations of the node that have not placed their tree, by what each does.
+    fn queue(&self) -> Queue {
+        let mut queue = Queue::new(self.shared.store.config().prepare_concurrency);
+        for held in self.lock().values() {
+            if *held.stage.borrow() == Stage::Preparing {
+                queue.add(held.timings.progress.get());
+            }
+        }
+        queue
     }
 
     /// `Mount` of the source `id` that this process did not prepare: the directory of its
@@ -740,4 +817,12 @@ impl Provider {
         }
         Ok(released)
     }
+}
+
+/// The stage `stage` reaches once it is no longer preparing, if it does within `wait`. The
+/// sender is dropped only after the source's stage was set to released.
+async fn until_prepared(stage: &mut watch::Receiver<Stage>, wait: Duration) -> Option<Stage> {
+    let waited = tokio::time::timeout(wait, stage.wait_for(|now| *now != Stage::Preparing));
+    let seen = waited.await.ok()?;
+    Some(seen.map_or(Stage::Released, |now| (*now).clone()))
 }

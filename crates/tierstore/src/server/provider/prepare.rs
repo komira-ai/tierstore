@@ -45,7 +45,9 @@
 //! does them), and the place (the tree store's create, and the check that the source is still
 //! this preparation's). Each is sampled in `tierstore_prepare_step_seconds{step}`, the whole of a
 //! tree placed in `tierstore_prepare_seconds`, and the times of a tree placed are the answer's to
-//! the `Mount`s of its source.
+//! the `Mount`s of its source. Meanwhile it says what it does, and since when, for the log of
+//! those `Mount`s (module `waits`): it waits for its turn, then reads, then makes and places the
+//! tree, then writes its root and opens its session.
 //!
 //! The reads are made unless `trees.prepare_prefetch` is `none` ([`PreparePrefetch::None`]): no
 //! read is then queued or made, and the tree, once placed, is neither pinned nor marked ready;
@@ -106,6 +108,7 @@ use super::roots::{self, Lifetime};
 use super::serving::{released as forget_served, serve};
 use super::sources::{Owner, Shared, Stage};
 use super::timings::{Kept, Laps, Timings, keep};
+use super::waits::Doing;
 use crate::server::local_cache::trees::{
     CreateError, CreateRequest, Created, FetchError, FileSpan, ImageRequest, PreparePrefetch,
     StagedImage, TreeStore,
@@ -125,7 +128,8 @@ pub(super) struct Job {
     pub released: Arc<AtomicBool>,
     /// When the preparation began, on the cache's clock: when its `Prepare` began it.
     pub began_ms: u64,
-    /// Where it leaves its times once it placed its tree, for the answer to `Mount`.
+    /// Where it leaves its times once it placed its tree, for the answer to `Mount`, and what it
+    /// does meanwhile, for the log of a `Mount` that waits (module `waits`).
     pub timings: Kept,
     /// Where it leaves the lease end of the root it wrote, if it wrote one (module `roots`).
     pub rooted: Arc<AtomicU64>,
@@ -269,6 +273,7 @@ async fn place<'a>(shared: &'a Shared, job: &Job) -> Result<Made<'a>, Stage> {
     // Held until the tree is refused, or placed and its reads queued (`run`): the list is dropped
     // by then, and the spans of its walk grouped.
     let turn = turn(shared, &mut stage, &mut laps).await?;
+    job.timings.progress.set(Doing::Read, shared.cache.now_ms());
     // A release ends the read of the list, and the listing of the tree's roots beside it, at
     // once, and gives the turn back.
     let (read, lifetime) = tokio::select! {
@@ -280,6 +285,7 @@ async fn place<'a>(shared: &'a Shared, job: &Job) -> Result<Made<'a>, Stage> {
     };
     let read = read?;
     let lifetime = lifetime.map_err(Stage::Failed)?;
+    job.timings.progress.set(Doing::Make, shared.cache.now_ms());
     let from_list = matches!(read, Read::List(_));
     let (digest, at) = (job.digest, job.id.location());
     let (ttl, store, cache) = (
@@ -339,6 +345,7 @@ async fn place<'a>(shared: &'a Shared, job: &Job) -> Result<Made<'a>, Stage> {
     match shared.owner(&job.id, &job.released) {
         Owner::Ours => {
             laps.lap(Step::Place);
+            job.timings.progress.set(Doing::Open, shared.cache.now_ms());
             // A tree whose roots are all times gets the root of its lease end before its source is
             // placed; one past its expiry, or whose root is not written, is not left placed.
             if let Lifetime::Until(expiry) = lifetime {

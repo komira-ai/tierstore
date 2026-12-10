@@ -86,6 +86,14 @@
 //! Every answer `UNAVAILABLE` counts once under its reason in
 //! `tierstore_provider_unavailable_total{reason}` (`local_cache/provider_unavailable.rs`).
 //!
+//! The log says what a `Mount` waits on (module `waits`): a `Mount` still waiting after 5 s, and
+//! one answered "not ready", with what its source's preparation does (waits for a turn, reads the
+//! tree's list, checks and places the tree, opens its session) and for how long, and the numbers
+//! of the node's turns (held, by what, and waited for, each with the age of the oldest); a `Mount`
+//! refused, and a call answered `UNAVAILABLE` for any other reason, with the reason. Each
+//! condition has one line at most every 30 s on the cache's clock, which says how many of it were
+//! not said since the line before.
+//!
 //! Every call is idempotent by its source. A read of a file's bytes has a bound,
 //! `params.fetch_timeout`; a read that passes it fails that file (an open reads it again). A
 //! preparation's calls of the store (the sidecar or the list, the roots) have none of their own:
@@ -110,6 +118,7 @@ mod serving;
 mod socket;
 mod sources;
 mod timings;
+mod waits;
 
 #[cfg(test)]
 mod attempts_tests;
