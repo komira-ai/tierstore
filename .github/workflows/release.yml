@@ -69,11 +69,13 @@
 # The DEPLOY is the fast lane beside that order: `deploy-check`, `deploy` and `deploy-mac` set the
 # release on the hostkeeper coordinator for the build nodes and the Macs as soon as the suite
 # `testing` lists its .debs (plan, verify, publish and the testing-apt jobs are all it waits
-# for), and the install checks, the lab and the promotion go on beside it and never hold it. One
-# thing holds one part of it: `deploy-mac` also waits for `check-mac`, the black-box test of the
-# release's macOS build on a farm Mac (mac-check.yml), and sets the release on the Macs only when
-# that test passed; `deploy`, which sends the build nodes the release, does not wait for it. A
-# failure there does not undo the deploy; the last job, `red`, reports it in the issue
+# for), and the install checks, the lab and the promotion go on beside it and never hold it. Two
+# black-box tests on the farm (mac-check.yml) hold it, each one part: `deploy`, which sends the
+# build nodes the release, also waits for `check-linux`, the black-box suite of the release's .deb
+# on the farm's Linux workers, and `deploy-mac` for `check-mac`, the black-box test of the
+# release's macOS build on a farm Mac; each sets the release only when its test passed, and
+# neither waits for the other's. A failed test does not undo the other deploy; the last job,
+# `red`, reports it in the issue
 # `RELEASE-RED: tierstore release` (cargo xtask release red), and it is fixed forward by the next
 # release. The slow suites (every test of the workspace on linux-arm64 and macOS) are beta.yml's:
 # a commit is released only after its push run of beta passed, as for ci and artifacts, and the
@@ -1095,6 +1097,27 @@ jobs:
           APT_HOSTNAME: ${{ vars.APT_HOSTNAME }}
         run: cargo xtask channels apt write --suite testing --bucket "$APT_BUCKET" --distribution-id "$APT_DISTRIBUTION_ID" --hostname "$APT_HOSTNAME" --next "$RUNNER_TEMP/apt-next" --debs dist --version "${TAG#v}" --last --output "$GITHUB_OUTPUT"
 
+  # The black-box suite of the release's .deb on the farm's Linux workers (mac-check.yml with
+  # `check: linux`; crates/tierstore-blackbox/README.md, "The release's gate"): the release's own
+  # .deb, by its URL on the release that `publish` made, as the candidate of every black-box test
+  # of the package that takes it. It is the one thing `deploy` waits for besides `deploy-check`:
+  # the build nodes are sent the release only when this job passed, and a failed or skipped suite
+  # sends them nothing (`red` reports it). The tests that wait for /dev/fuse in a farm job are not
+  # run yet, and the job's log names each (`cargo xtask release mac-check-args`, LINUX_WAITING).
+  # Its call has the shape of `check-mac`'s, which the workflow lint holds
+  # (crates/xtask/tests/workflows/mac_check.rs).
+  check-linux:
+    needs: [plan, publish]
+    if: ${{ needs.plan.outputs.release == 'true' && github.ref == 'refs/heads/main' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/mac-check.yml
+    with:
+      tag: ${{ needs.plan.outputs.tag }}
+      commit: ${{ needs.plan.outputs.commit }}
+      check: linux
+
   # The black-box test of the release's macOS build, on a farm Mac (mac-check.yml, a call of the
   # workflow of the same commit): the release's own tarballs of `tierstore` and of the Mac check,
   # by their URLs on the release that `publish` made. It is the one thing `deploy-mac` waits for
@@ -1135,8 +1158,8 @@ jobs:
       check: examples
 
   # DEPLOY, the fast lane: the build nodes take the release as soon as the suite `testing` lists
-  # its .debs, and not after the install checks, the lab or the promotion, which go on beside it
-  # and never hold it. `deploy-check` decides what to set (`cargo xtask release desired`, the
+  # its .debs and its black-box suite passed (`check-linux`), and not after the install checks, the
+  # lab or the promotion, which go on beside it and never hold it. `deploy-check` decides what to set (`cargo xtask release desired`, the
   # command the workflow hostkeeper-desired runs for a version given by hand, with
   # `--skip-superseded`: a release older than the newest published one is not set, so a run that
   # waited behind a newer release never moves the fleet back), and `deploy` and `deploy-mac` call
@@ -1177,9 +1200,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: cargo xtask release desired --repo "$GITHUB_REPOSITORY" --version "${TAG#v}" --skip-superseded --min-hostkeeper 0.1.225 --macos-pkg --dir "$RUNNER_TEMP/desired" --output "$GITHUB_OUTPUT"
 
+  # The build nodes: only once `check-linux` passed (a failed or skipped suite sends no build node
+  # the release).
   deploy:
-    needs: [deploy-check]
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && vars.TIERSTORE_SETS_DESIRED == 'true' && needs.deploy-check.outputs.set == 'true' }}
+    needs: [check-linux, deploy-check]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && vars.TIERSTORE_SETS_DESIRED == 'true' && needs.deploy-check.outputs.set == 'true' && needs.check-linux.result == 'success' }}
     permissions:
       contents: read
       id-token: write
