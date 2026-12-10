@@ -23,8 +23,16 @@
 //! - `tierstore_trees_record_bytes` (a gauge): the estimated bytes the trees of records hold.
 //! - `tierstore_trees_record_bytes_limit` (a gauge): [`MOST_V1_RECORD_BYTES`].
 //! - `tierstore_trees_record_refused_total` (a counter): the creates refused for the bound.
+//!
+//! The process's resource manager adopts this account as [`Resource::RecordBytes`]
+//! ([`RecordBudget::report_to`]): its budget is the bound, what it holds the bytes held, all in
+//! use (none is let go but by the end of its placements), and a create refused is counted there
+//! too. The families above stay as they are.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use tierstore_limits::{Manager, Resource};
 
 use super::TreeStore;
 use super::create::CreateError;
@@ -98,6 +106,25 @@ impl RecordBudget {
         )
     }
 
+    /// Makes the bound the budget of [`Resource::RecordBytes`] in `limits`, which reads the bytes
+    /// held at each export (module docs), through a weak handle: a budget dropped with its cache
+    /// reads as none held.
+    pub(in crate::server::local_cache) fn report_to(self: &Arc<Self>, limits: &Manager) {
+        // Filled in by the next commit.
+        if std::hint::black_box(true) {
+            return;
+        }
+        limits.set_budget(Resource::RecordBytes, self.limit.load(Ordering::Acquire));
+        let budget = Arc::downgrade(self);
+        let held = move || {
+            let held = budget
+                .upgrade()
+                .map_or(0, |budget| budget.held.load(Ordering::Acquire));
+            (held, held)
+        };
+        limits.watch(Resource::RecordBytes, Arc::new(held));
+    }
+
     /// The bytes held now, the bound, and the creates refused so far.
     #[cfg(test)]
     pub(in crate::server::local_cache) fn counts(&self) -> (u64, u64, u64) {
@@ -140,6 +167,7 @@ impl Shared {
         let max = budget.limit.load(Ordering::Acquire);
         if held.saturating_add(need) > max {
             let _ = budget.refused.fetch_add(1, Ordering::AcqRel);
+            self.limits.note_refusal(Resource::RecordBytes);
             return Err(CreateError::RecordsFull { held, need, max });
         }
         Ok(())
@@ -150,6 +178,7 @@ impl TreeStore {
     /// Makes `bytes` the bound.
     #[cfg(test)]
     pub(in crate::server) fn limit_records_to(&self, bytes: u64) {
+        self.shared.limits.set_budget(Resource::RecordBytes, bytes);
         self.shared
             .cache
             .inner

@@ -33,11 +33,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use arc_swap::ArcSwap;
+use tierstore_limits::Resource;
 
 use crate::tree_manifest::TreeDigest;
 
 use super::super::locked;
 use super::super::tree::Tree;
+use super::limits::Noted;
 use super::read::FileBytes;
 
 /// The mark of a tree that is being taken out of memory, in a [`Lookups`].
@@ -89,6 +91,12 @@ pub(super) struct Counts {
     pub(super) spans_skipped: AtomicU64,
     /// The pins not recorded because a tree's set was full.
     pub(super) pins_skipped: AtomicU64,
+    /// The heap bytes of the trees nothing holds, as the core last summed them
+    /// (`Core::tree_memory`).
+    pub(super) idle_held: AtomicU64,
+    /// The process's resource manager, once the core is given it, told of each span and pin not
+    /// kept (`core/limits.rs`).
+    pub(super) limits: Noted,
 }
 
 /// The lookups of a tree's inodes that the kernel has not forgotten, as far as this process
@@ -234,6 +242,7 @@ impl Pinned {
             let _ = shard.insert(digest);
         } else {
             let _ = self.counts.pins_skipped.fetch_add(1, Ordering::AcqRel);
+            self.counts.limits.refused(Resource::TreePins);
         }
     }
 
@@ -320,6 +329,7 @@ impl Loaded {
             spans.retain(|_, (_, file)| file.strong_count() > 0);
             if spans.len() >= self.most_spans {
                 let _ = self.counts.spans_skipped.fetch_add(1, Ordering::AcqRel);
+                self.counts.limits.refused(Resource::TreeSpans);
                 return;
             }
         }
@@ -343,6 +353,16 @@ impl Loaded {
         locked(&self.spans).len()
     }
 
+    /// The entries of the map of spans whose pack's file is open: those the bound does not drop
+    /// to make room.
+    pub(super) fn open_spans(&self) -> usize {
+        let spans = locked(&self.spans);
+        spans
+            .values()
+            .filter(|(_, file)| file.strong_count() > 0)
+            .count()
+    }
+
     /// The `size` bytes of the file of the blob `digest`, from the span it was given, while the
     /// pack's file that span was read from is open: the node said that file holds the span, and
     /// the bytes of an open file stay as they are (a pack of the cache is filled in place, never
@@ -360,7 +380,8 @@ impl Loaded {
 /// The trees in memory, by tree number.
 #[derive(Debug)]
 pub(super) struct Trees {
-    map: ArcSwap<HashMap<u64, Arc<Loaded>>>,
+    /// Shared with the resource manager, which reads the trees at each export (`core/limits.rs`).
+    pub(super) map: Arc<ArcSwap<HashMap<u64, Arc<Loaded>>>>,
     /// Held by a change of the map, for the copy and the swap: no request that reads takes it.
     changes: Mutex<()>,
     /// What the bounds counted, shared by every tree kept in the map.
@@ -373,7 +394,7 @@ pub(super) struct Trees {
 impl Default for Trees {
     fn default() -> Self {
         Self {
-            map: ArcSwap::default(),
+            map: Arc::default(),
             changes: Mutex::new(()),
             counts: Arc::default(),
             idle_cap: AtomicU64::new(MOST_IDLE_TREE_BYTES),

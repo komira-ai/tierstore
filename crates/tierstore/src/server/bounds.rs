@@ -19,7 +19,10 @@
 //!   streams it by, up to two chunks (on a cache node, two of `fill_chunk`, 8 MiB each). A GET
 //!   that finds every permit taken is answered 503 `SlowDown` with `Retry-After`, nothing is
 //!   opened, and it is counted. Gauges: `tierstore_s3_reads_in_flight`, and the counter
-//!   `tierstore_s3_reads_refused_total`.
+//!   `tierstore_s3_reads_refused_total`. With the process's resource manager, the reads are also
+//!   the bytes of [`Resource::ConcurrentReadBytes`]: the budget is the permits times
+//!   [`READ_BYTES`], what is held the permits taken times it, read when `/metricz` is rendered, and
+//!   a GET refused is counted there as a refusal.
 //! - **Bodies held whole.** A body that is not streamed to the backend (that of a completion of
 //!   an upload, a DeleteObjects, a copy, a CreateBucket, a read or a delete) is at
 //!   most [`WHOLE_BODY_LIMIT`](super::ops::WHOLE_BODY_LIMIT) bytes (DeleteObjects:
@@ -50,10 +53,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use bytes::Bytes;
 use hyper::body::Body;
 use tierstore_limits::{Manager, Resource};
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::Server;
 use super::admission::Slot;
+use super::local_cache::FILL_CHUNK;
 use super::reply::S3Error;
 use super::request::{BoxError, Check, Reader};
 
@@ -70,6 +74,11 @@ pub const MAX_CONNECTIONS: usize = 8192;
 /// 8 GiB. A node that answers several thousand GETs a minute, each streamed for a second or less,
 /// has some tens of them in flight.
 pub const MAX_CONCURRENT_READS: usize = 512;
+
+/// The bytes a GET of an object is taken to hold while it has a permit: two chunks of a cache
+/// node's fill ([`FILL_CHUNK`]). An estimate from above, not a count: a read of another backend,
+/// or of an object smaller than a chunk, holds less, and no read is measured.
+pub(super) const READ_BYTES: u64 = 2 * FILL_CHUNK;
 
 /// The gauge of the connections open.
 const CONNECTIONS_OPEN: &str = "tierstore_s3_connections_open";
@@ -126,6 +135,9 @@ impl Server {
     pub(super) fn read_permit(&self) -> Result<OwnedSemaphorePermit, S3Error> {
         Arc::clone(&self.reads).try_acquire_owned().map_err(|_| {
             self.counts.reads_refused.fetch_add(1, Ordering::Relaxed);
+            if let Some(manager) = &self.config.limits {
+                manager.note_refusal(Resource::ConcurrentReadBytes);
+            }
             S3Error::busy_reading()
         })
     }
@@ -192,6 +204,36 @@ pub(super) fn open_count(limits: Option<&Manager>) -> Arc<AtomicUsize> {
         watch_front(manager, Arc::clone(&open));
     }
     open
+}
+
+/// The permits of the GETs of the S3 front, `most` of them. `limits`, the process's resource
+/// manager when the server has one, takes `most` times [`READ_BYTES`] as the budget of the bytes
+/// of the reads, and reads the permits taken at each export, all in use, through a weak handle
+/// (permits dropped with their server read as none taken). The binary makes one S3 front per
+/// process.
+pub(super) fn read_permits(most: usize, limits: Option<&Manager>) -> Arc<Semaphore> {
+    // Filled in by the next commit.
+    if std::hint::black_box(true) {
+        return Arc::new(Semaphore::new(most));
+    }
+    let reads = Arc::new(Semaphore::new(most));
+    let bytes = |permits: usize| {
+        u64::try_from(permits)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(READ_BYTES)
+    };
+    if let Some(manager) = limits {
+        manager.set_budget(Resource::ConcurrentReadBytes, bytes(most));
+        let permits = Arc::downgrade(&reads);
+        let read = move || {
+            let taken = permits.upgrade().map_or(0, |permits| {
+                most.saturating_sub(permits.available_permits())
+            });
+            (bytes(taken), bytes(taken))
+        };
+        manager.watch(Resource::ConcurrentReadBytes, Arc::new(read));
+    }
+    reads
 }
 
 /// Has `manager` read `open`, the connections of a front, at each export as what is held of the

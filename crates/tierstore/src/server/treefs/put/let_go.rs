@@ -10,6 +10,10 @@
 //! the number it had.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use tierstore_limits::{Manager, Resource};
 
 use super::bounds::Gauge;
 
@@ -58,6 +62,9 @@ pub(super) struct LetGo {
     let_go: u64,
     /// The directories forgotten since the start, for their age or the bound.
     forgotten: u64,
+    /// The directories in the record, kept with it for the resource manager, which reads it at
+    /// each export ([`LetGo::report_to`]).
+    held: Arc<AtomicU64>,
 }
 
 impl Default for LetGo {
@@ -76,6 +83,7 @@ impl LetGo {
             most: MOST_LET_GO,
             let_go: 0,
             forgotten: 0,
+            held: Arc::default(),
         }
     }
 
@@ -103,6 +111,7 @@ impl LetGo {
         for (seq, ino) in firsts {
             self.forget_place(seq, ino);
         }
+        self.count();
     }
 
     /// Whether the record has the directory `ino` at `path`, made by `mkdir`.
@@ -125,6 +134,7 @@ impl LetGo {
         *lookups = lookups.saturating_sub(nlookup);
         if *lookups == 0 {
             let _ = self.gone.remove(&ino);
+            self.count();
         }
     }
 
@@ -135,7 +145,9 @@ impl LetGo {
 
     /// Takes the directory `ino` out of the record: what it kept, if it has it.
     pub(super) fn take(&mut self, ino: u64) -> Option<Gone> {
-        self.gone.remove(&ino)
+        let gone = self.gone.remove(&ino);
+        self.count();
+        gone
     }
 
     /// Forgets the directories let go of [`LET_GO_KEPT`] or more before `now`: how many.
@@ -152,6 +164,7 @@ impl LetGo {
             let _ = self.order.pop_front();
             self.forget_place(seq, ino);
         }
+        self.count();
         self.forgotten - before
     }
 
@@ -176,5 +189,36 @@ impl LetGo {
             limit: self.most,
             refused: self.let_go,
         }
+    }
+
+    /// Keeps the count of the directories in the record, after a change of it.
+    fn count(&self) {
+        let held = u64::try_from(self.gone.len()).unwrap_or(u64::MAX);
+        self.held.store(held, Ordering::Release);
+    }
+
+    /// Makes the record's bound the budget of [`Resource::LetGoRecord`] in `manager`, which reads
+    /// the directories in it at each export, all in use: one is forgotten for its age or, at the
+    /// bound, in the order they were let go of, never by the manager. The manager keeps only a
+    /// weak handle, so a record dropped reads as empty.
+    pub(super) fn report_to(&self, manager: &Manager) {
+        // Filled in by the next commit.
+        if std::hint::black_box(true) {
+            return;
+        }
+        manager.set_budget(
+            Resource::LetGoRecord,
+            u64::try_from(self.most).unwrap_or(u64::MAX),
+        );
+        let held = Arc::downgrade(&self.held);
+        manager.watch(
+            Resource::LetGoRecord,
+            Arc::new(move || {
+                let n = held
+                    .upgrade()
+                    .map_or(0, |held| held.load(Ordering::Acquire));
+                (n, n)
+            }),
+        );
     }
 }

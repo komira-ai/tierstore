@@ -875,13 +875,15 @@ async fn the_oci_front_reports_into_the_front_connections() {
 }
 
 /// Asserts that a bound listener reporting to the process's manager is exported in the front
-/// connections, holding none before it serves. Catches a listener the binary builds whose
-/// connections never reach the manager.
+/// connections, holding none before it serves, and that its front's detached calls are exported
+/// in the detached slots, a slot taken held and in use. Catches a listener the binary builds whose
+/// connections or detached calls never reach the manager.
 #[tokio::test]
 async fn a_listener_reporting_to_a_manager_is_exported_in_the_front_connections() {
     use tierstore_limits::{Manager, Resource};
     let manager = Manager::unlimited();
     let (front, limits) = plain_front();
+    let slots = Arc::clone(&front);
     let listen: SocketAddr = "127.0.0.1:0".parse().expect("an address");
     let listener = OciListener::bind_all(&[listen], None, front, limits)
         .await
@@ -892,5 +894,8 @@ async fn a_listener_reporting_to_a_manager_is_exported_in_the_front_connections(
         .iter()
         .find(|row| row.resource == Resource::FrontConnections);
     assert_eq!(row.map(|row| (row.held, row.waits)), Some((0, 0)));
-    drop(listener);
+    let slot = slots.metrics.bounds.slots.take().expect("a free slot");
+    let detached = manager.row(Resource::DetachedSlots);
+    assert_eq!((detached.held, detached.in_use), (1, 1));
+    drop((slot, listener));
 }

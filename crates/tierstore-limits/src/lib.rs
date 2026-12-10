@@ -30,7 +30,8 @@
 //!   draws on, never refused, as it makes its items ([`Manager::draw`]).
 //! - The accounts are exported per resource by [`Manager::render`]. A holder whose own counts
 //!   already say what it holds (a semaphore, a count of open connections) is read at each export
-//!   instead ([`Manager::watch`]), so that its hot path makes no call to the manager.
+//!   instead ([`Manager::watch`]), so that its hot path makes no call to the manager; a peak it
+//!   records itself between two exports is read likewise ([`Manager::watch_peak`]).
 //!
 //! # Lock order
 //!
@@ -71,7 +72,7 @@ mod sweep;
 pub use charge::{Charge, MAX_PARTS};
 pub use kind::{ItemId, ItemRef, Kind, KindId, LetGo};
 pub use lease::Lease;
-pub use manager::{Builder, Manager, Pressure, Reservation, Source};
+pub use manager::{Builder, Manager, Peak, Pressure, Reservation, Source};
 pub use pool::Owner;
 pub use queue::{Blocking, BoxFuture};
 pub use refusal::{Over, Refusal, Why};

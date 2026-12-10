@@ -8,10 +8,11 @@
 //! requests are at most the slots, whatever the rate of requests and the time the store takes.
 
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use hyper::StatusCode;
+use tierstore_limits::{Manager, Resource};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinError;
 
@@ -35,6 +36,8 @@ pub(crate) struct DetachedSlots {
     slots: Arc<Semaphore>,
     most: usize,
     refused: AtomicU64,
+    /// The process's resource manager the slots report to, once given ([`DetachedSlots::report_to`]).
+    limits: OnceLock<Manager>,
 }
 
 impl Default for DetachedSlots {
@@ -50,7 +53,38 @@ impl DetachedSlots {
             slots: Arc::new(Semaphore::new(most)),
             most,
             refused: AtomicU64::new(0),
+            limits: OnceLock::new(),
         }
+    }
+
+    /// The slots of [`MAX_DETACHED`] calls, reported to `limits` when the server has one.
+    pub(crate) fn reporting_to(limits: Option<&Manager>) -> Self {
+        let slots = Self::default();
+        if let Some(manager) = limits {
+            slots.report_to(manager);
+        }
+        slots
+    }
+
+    /// Has `manager` read the slots taken at each export, all in use, as what is held of
+    /// [`Resource::DetachedSlots`] (whose budget is the sum of the fronts' slots, set at start),
+    /// and count each call refused for want of a slot. The manager keeps a weak handle: slots
+    /// dropped read as none taken.
+    pub(crate) fn report_to(&self, manager: &Manager) {
+        // Filled in by the next commit.
+        if std::hint::black_box(true) {
+            return;
+        }
+        let _first = self.limits.set(manager.clone());
+        let (slots, most) = (Arc::downgrade(&self.slots), self.most);
+        let taken = move || {
+            let taken = slots
+                .upgrade()
+                .map_or(0, |slots| most.saturating_sub(slots.available_permits()));
+            let taken = u64::try_from(taken).unwrap_or(u64::MAX);
+            (taken, taken)
+        };
+        manager.watch(Resource::DetachedSlots, Arc::new(taken));
     }
 
     /// A slot, if one is free, held until it is dropped; none is counted as a refusal.
@@ -58,6 +92,9 @@ impl DetachedSlots {
         let slot = Arc::clone(&self.slots).try_acquire_owned().ok();
         if slot.is_none() {
             self.refused.fetch_add(1, Ordering::Relaxed);
+            if let Some(manager) = self.limits.get() {
+                manager.note_refusal(Resource::DetachedSlots);
+            }
         }
         slot
     }

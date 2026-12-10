@@ -336,8 +336,8 @@ fn start_logs_one_line_per_resource_and_per_carveout() {
 
 /// Asserts that `/metricz` of a server given the manager shows the budgets of the descriptors and
 /// the memory and each carve-out, and no `held` row of the descriptors or the memory, since
-/// nothing charges them yet; that the one `held` row is the front connections' the server reports
-/// (none open); and that a server given none shows none of these families. Catches a manager that
+/// nothing charges them yet; that the `held` rows are those the server reports, the front
+/// connections, the detached slots and the bytes of the reads (none taken); and that a server given none shows none of these families. Catches a manager that
 /// is not rendered, and rows of `held 0` for an account nothing charges, which would read as an
 /// idle process.
 #[tokio::test]
@@ -360,7 +360,11 @@ async fn metricz_has_budget_and_carved_rows_and_no_held_rows_of_what_nothing_cha
     let held: Vec<&str> = text.lines().filter(|l| l.starts_with(HELD)).collect();
     assert_eq!(
         held,
-        ["tierstore_resource_held{resource=\"front_connections\"} 0"],
+        [
+            "tierstore_resource_held{resource=\"front_connections\"} 0",
+            "tierstore_resource_held{resource=\"detached_slots\"} 0",
+            "tierstore_resource_held{resource=\"concurrent_read_bytes\"} 0",
+        ],
         "{text}"
     );
     let bare = Rig::with(1 << 20, |_| {}).await;
@@ -737,6 +741,15 @@ fn the_manager_has_the_budgets_after_its_carveouts() {
     assert_eq!(descriptors.source, "rlimit");
     let memory = manager.row(Resource::Memory);
     assert_eq!((memory.budget, memory.source.as_str()), (8 * GIB, "ram"));
+    let detached = |fixed: &Fixed| {
+        let manager = read(&Fake::linux(1_048_576), fixed).manager();
+        manager.row(Resource::DetachedSlots).budget
+    };
+    let no_oci = Fixed {
+        oci_front: 0,
+        ..every_user()
+    };
+    assert_eq!((detached(&every_user()), detached(&no_oci)), (2048, 1024));
 }
 
 /// Asserts that the two family names this module spells out are those of `tierstore-limits`, so
