@@ -1,5 +1,6 @@
 //! A node's outbox on the crash-modelling file system: its bounds, the freeing of its lane files
-//! as their records pass, a record it cannot read, and a body that fails.
+//! as their records pass, a record it cannot read or finds twice, a body that fails, and a lane
+//! file it cannot make ahead.
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use super::format::{Level, Outcome};
 use super::lanes::LaneConfig;
 use super::node::{Behind, Found, OpenPrefix, Outbox, OutboxSettings, Reserve, Slot};
 use super::replay_tests::{raw_fields, raw_record};
-use super::testing::Unmade;
+use super::testing::{self, Unmade};
 use crate::outbox_copier::CopierConfig;
 use crate::server::local_cache::testing::wait_until;
 use crate::{Backend, Error, MemoryBackend, TestClock, TokioSleeper};
@@ -290,4 +291,61 @@ async fn a_put_whose_body_fails_and_whose_end_cannot_be_written_leaves_no_record
     assert!(outbox.lookup("wb/a").is_none());
     assert_eq!(outbox.unpassed(), 0);
     assert!(matches!(outbox.reserve("wb/a"), Reserve::Behind(_)));
+}
+
+/// A record found in two lane files (a move of it cut short by a crash) is indexed once, from the
+/// first file, and copied; its second copy is dead bytes.
+#[tokio::test]
+async fn a_record_found_in_two_lane_files_is_indexed_once_and_copied() {
+    let fs = MemFs::<LaneName>::default();
+    let header = testing::put("wb/a", Level::Disk).encode().unwrap();
+    let record = raw_record(&header[8..], b"body", 5, Outcome::Live);
+    for name in [LaneName(1), LaneName(2)] {
+        fs.write_file(name, 0, &record).unwrap();
+        fs.sync_file(name).unwrap();
+    }
+    fs.sync_names().unwrap();
+    let upstream = Arc::new(MemoryBackend::new());
+    let outbox = Arc::new(outbox(Arc::new(fs), &upstream, 10));
+    assert_eq!(outbox.unpassed(), 1);
+    assert!(matches!(outbox.lookup("wb/a"), Some(Found::Live(_))));
+    let halt = Arc::new(Notify::new());
+    let running = tokio::spawn({
+        let (outbox, halt) = (Arc::clone(&outbox), Arc::clone(&halt));
+        async move { outbox.run(&halt).await }
+    });
+    wait_until("the record passed", || outbox.unpassed() == 0).await;
+    assert_eq!(upstream.get("wb/a", None).await.unwrap(), "body");
+    halt.notify_one();
+    running.await.unwrap();
+}
+
+/// A settling that cannot make the next lane file ahead goes on: it makes none, and the next
+/// write that needs a file makes it itself, under a name of its own.
+#[tokio::test]
+async fn a_settling_that_cannot_make_the_next_lane_file_goes_on() {
+    let fs = MemFs::<LaneName>::default();
+    let upstream = Arc::new(MemoryBackend::new());
+    let outbox = outbox(Arc::new(fs.clone()), &upstream, 10);
+    put(&outbox, "wb/a", b"a").await;
+    put(&outbox, "wb/b", b"b").await;
+    assert_eq!(
+        LaneFiles::list(&fs).unwrap(),
+        [LaneName(1), LaneName(2)],
+        "no spare is made yet"
+    );
+    fs.fail(Op::SetLen, None, 0, std::io::ErrorKind::Other);
+    outbox.settle().await;
+    assert_eq!(
+        LaneFiles::list(&fs).unwrap(),
+        [LaneName(1), LaneName(2)],
+        "the spare was not made"
+    );
+    put(&outbox, "wb/c", b"c").await;
+    assert_eq!(
+        LaneFiles::list(&fs).unwrap(),
+        [LaneName(1), LaneName(2), LaneName(4)],
+        "the name the failed make took is not used again"
+    );
+    assert_eq!(outbox.unpassed(), 3);
 }
