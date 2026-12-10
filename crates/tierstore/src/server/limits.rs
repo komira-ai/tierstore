@@ -8,13 +8,17 @@
 //!   (`soft_was`, `soft`, `soft_stop`); a raise that is refused keeps the soft limit it had, and
 //!   the budget's source then says `rlimit (not raised: <why>)`. The total is that soft limit,
 //!   lowered on macOS to `kern.maxfilesperproc` and on Linux to the lower of `fs.file-max` and
-//!   `fs.nr_open` when one is below it. Out of it come the carve-outs, the users whose descriptors
-//!   are bounded by a constant and never let go: two per S3 connection slot (one in flight, one
-//!   idle in the pool), the S3 front's connections and the OCI front's, the hand-off's sessions and
-//!   the put directory's staged files. Then a headroom of 1% (256 at least) for what no account
-//!   models (a journal or a snapshot opened for one operation, a socket). What is left, 64 at
-//!   least, is the budget of the elastic pool: the pack entries and the mounts. A warning says so
-//!   when the carve-outs take more than half of the total.
+//!   `fs.nr_open` when one is below it, and to the process's share of the machine's table of open
+//!   files (`kern.maxfiles` on macOS, `fs.file-max` on Linux), which every process shares: a
+//!   quarter, half of it for tierstore and that half split between the two processes of a
+//!   hand-over, so that the jobs and the system keep the other half (source `table-share`; the line
+//!   logs `file_table` and `share`). Out of it come the carve-outs, the users whose descriptors are
+//!   bounded by a constant and never let go: two per S3 connection slot (one in flight, one idle in
+//!   the pool), the S3 front's connections and the OCI front's, the hand-off's sessions and the put
+//!   directory's staged files. Then a headroom of 1% (256 at least) for what no account models (a
+//!   journal or a snapshot opened for one operation, a socket). What is left, 64 at least, is the
+//!   budget of the elastic pool: the pack entries and the mounts. A warning says so when the
+//!   carve-outs take more than half of the total.
 //! - **Memory.** Half of the lower of the machine's RAM and the memory limit of the process's
 //!   cgroup (Linux; v2 `memory.max` or v1 `memory.limit_in_bytes`, the lowest on the way to the
 //!   root); the other half is left to the page cache and to what is not charged.
@@ -22,10 +26,10 @@
 //! A value that cannot be read is not guessed at silently: the budget falls back to a small
 //! constant (1,024 descriptors, 1 GiB of RAM) and its source says `fallback (unread: <why>)`. Each
 //! budget is logged once at start with its unit and its source (`rlimit`, `rlimit (not raised:
-//! <why>)`, `maxfilesperproc`, `file-max`, `cgroup`, `ram` or the fallback), each carve-out with
-//! its user, and `/metricz` shows the budgets and the carve-outs ([`render`]). Nothing is charged
-//! against them yet, so no `held` is shown for them; the accounts of the placements, the sources
-//! and the attachments, which are charged, are shown whole.
+//! <why>)`, `maxfilesperproc`, `file-max`, `table-share`, `cgroup`, `ram` or the fallback), each
+//! carve-out with its user, and `/metricz` shows the budgets and the carve-outs ([`render`]).
+//! Nothing is charged against them yet, so no `held` is shown for them; the accounts of the
+//! placements, the sources and the attachments, which are charged, are shown whole.
 //!
 //! What the real descriptors obey is the soft limit: the count of open descriptors
 //! (`process_open_fds`) stays under it. What an account holds may be above or below that
@@ -55,6 +59,11 @@ pub(in crate::server) const MOST_STAGED: u64 = 131_072;
 pub(in crate::server) const BUDGET: &str = "tierstore_resource_budget";
 /// The family of the carve-outs on `/metricz`: `tierstore_limits::CARVED`, spelled out likewise.
 pub(in crate::server) const CARVED: &str = "tierstore_resource_carved";
+/// The tierstore processes that can run at once on a machine: the two of a hand-over.
+pub(in crate::server) const PROCESSES_AT_ONCE: u64 = 2;
+/// The part of the machine's table of open files tierstore's processes take together: half. The
+/// other half is left to the jobs and the system.
+pub(in crate::server) const TABLE_PART: u64 = 2;
 /// A cgroup v1 limit at or above this is no limit (v1 writes "unlimited" as a value near 2^63).
 const CGROUP_V1_UNLIMITED: u64 = 1 << 62;
 
@@ -72,6 +81,9 @@ pub(in crate::server) trait Os {
     /// The lower of `fs.file-max` and `fs.nr_open` (Linux); `None` elsewhere or when neither can
     /// be read.
     fn system_file_cap(&self) -> Option<u64>;
+    /// The machine's whole table of open files, which every process shares: `kern.maxfiles`
+    /// (macOS) or `fs.file-max` (Linux); `None` elsewhere or when it cannot be read.
+    fn file_table(&self) -> Option<u64>;
     /// The machine's RAM, in bytes.
     fn ram_bytes(&self) -> io::Result<u64>;
     /// The memory limit of the process's cgroup, in bytes; `None` when there is none.
@@ -131,6 +143,18 @@ impl Os for RealOs {
 
     fn system_file_cap(&self) -> Option<u64> {
         file_cap(&|path| self.read(path))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn file_table(&self) -> Option<u64> {
+        kernel_number("kern.maxfiles").ok()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn file_table(&self) -> Option<u64> {
+        self.read("proc/sys/fs/file-max")
+            .as_deref()
+            .and_then(number)
     }
 
     #[cfg(target_os = "linux")]
@@ -236,6 +260,8 @@ pub(in crate::server) enum Source {
     MaxFilesPerProc,
     /// `fs.file-max` or `fs.nr_open`.
     FileMax,
+    /// The process's share of the machine's table of open files ([`share`]).
+    TableShare,
     /// The cgroup's memory limit.
     Cgroup,
     /// The machine's RAM.
@@ -251,6 +277,7 @@ impl fmt::Display for Source {
             Source::Unraised(why) => write!(f, "rlimit (not raised: {why})"),
             Source::MaxFilesPerProc => f.write_str("maxfilesperproc"),
             Source::FileMax => f.write_str("file-max"),
+            Source::TableShare => f.write_str("table-share"),
             Source::Cgroup => f.write_str("cgroup"),
             Source::Ram => f.write_str("ram"),
             Source::Fallback(why) => write!(f, "fallback (unread: {why})"),
@@ -456,6 +483,8 @@ pub(in crate::server) struct Machine {
     pub(in crate::server) memory: Read,
     /// The raise of the soft limit of descriptors; `None` when the soft limit could not be read.
     pub(in crate::server) raise: Option<Raise>,
+    /// The machine's table of open files; `None` when it cannot be read.
+    pub(in crate::server) file_table: Option<u64>,
 }
 
 /// The sum of the carve-outs `carves`.
@@ -491,7 +520,9 @@ pub(in crate::server) fn read(os: &dyn Os, fixed: &Fixed) -> Machine {
         ),
     };
     let total = lower(soft, os.max_files_per_proc(), Source::MaxFilesPerProc);
-    let (total, source) = lower(total, os.system_file_cap(), Source::FileMax);
+    let total = lower(total, os.system_file_cap(), Source::FileMax);
+    let file_table = os.file_table();
+    let (total, source) = lower(total, file_table.map(share), Source::TableShare);
     let sessions = count(crate::server::handoff::MOST_SESSIONS);
     let carves: Vec<(&'static str, u64)> = [
         ("s3", fixed.s3_slots.saturating_mul(2)),
@@ -533,7 +564,15 @@ pub(in crate::server) fn read(os: &dyn Os, fixed: &Fixed) -> Machine {
             source: memory_source,
         },
         raise,
+        file_table,
     }
+}
+
+/// The share of a machine's table of open files of `table` that one tierstore process budgets
+/// from: half of the table for tierstore, split between the [`PROCESSES_AT_ONCE`] processes of a
+/// hand-over, so that both together leave the other half to the jobs and the system.
+pub(in crate::server) fn share(table: u64) -> u64 {
+    table / TABLE_PART / PROCESSES_AT_ONCE
 }
 
 impl Machine {
@@ -544,7 +583,8 @@ impl Machine {
 
     /// Logs one line for each budget and each carve-out, and a warning when the carve-outs take
     /// more than half of the descriptors. The line of the descriptors also says the raise of the
-    /// soft limit: before, after, and what stopped it there.
+    /// soft limit (before, after, and what stopped it there) and the machine's table of open files
+    /// with this process's share of it.
     pub(in crate::server) fn log(&self) {
         let d = &self.descriptors;
         let raise = self.raise.as_ref();
@@ -558,6 +598,8 @@ impl Machine {
             soft_was = raise.map(|raise| raise.was),
             soft = raise.map(|raise| raise.now),
             soft_stop = raise.map(|raise| tracing::field::display(&raise.stop)),
+            file_table = self.file_table,
+            share = self.file_table.map(share),
             "tierstore: the budget of a resource"
         );
         let m = &self.memory;

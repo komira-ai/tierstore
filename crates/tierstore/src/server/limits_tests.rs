@@ -32,6 +32,7 @@ struct Fake {
     asked: RefCell<Vec<u64>>,
     per_proc: Option<u64>,
     cap: Option<u64>,
+    table: Option<u64>,
     ram: Result<u64, &'static str>,
     cgroup: Option<u64>,
 }
@@ -48,6 +49,7 @@ impl Fake {
             asked: RefCell::new(Vec::new()),
             per_proc: None,
             cap: None,
+            table: None,
             ram: Ok(16 * GIB),
             cgroup: None,
         }
@@ -79,6 +81,9 @@ impl Os for Fake {
     }
     fn system_file_cap(&self) -> Option<u64> {
         self.cap
+    }
+    fn file_table(&self) -> Option<u64> {
+        self.table
     }
     fn ram_bytes(&self) -> io::Result<u64> {
         self.ram.map_err(io::Error::other)
@@ -200,6 +205,56 @@ fn system_cap_lowers_the_total_when_below_the_rlimit() {
         ..Fake::linux(10_240)
     };
     assert_eq!(read(&both, &none).descriptors.source, Source::FileMax);
+}
+
+/// Asserts that a Mac whose `kern.maxfilesperproc` is 245,760 and whose whole table of open files
+/// (`kern.maxfiles`) is 491,520 budgets from a quarter of the table, 122,880, named
+/// `table-share`, so that the two processes of a hand-over hold at most half of the table and
+/// leave the other half to the jobs; that the line of the descriptors logs the table and the
+/// share, word for word; and that a table whose quarter is above the other bounds (Linux's
+/// `fs.file-max` of 2^63 - 1) changes nothing. Catches a total of `kern.maxfilesperproc` alone, two
+/// of which take the machine's whole table during a hand-over.
+#[test]
+fn the_total_is_at_most_the_process_share_of_the_file_table() {
+    let mac = Fake {
+        per_proc: Some(245_760),
+        table: Some(491_520),
+        ..Fake::linux(245_760)
+    };
+    let machine = read(&mac, &Fixed::default());
+    assert_eq!(
+        (
+            machine.descriptors.total,
+            machine.descriptors.source.clone()
+        ),
+        (122_880, Source::TableShare)
+    );
+    assert!(2 * machine.descriptors.total <= 491_520 / 2);
+    assert_eq!(
+        logged(|| machine.log()).lines().next(),
+        Some(
+            "tierstore: the budget of a resource resource=\"descriptors\" budget=121652 \
+             unit=\"descriptors\" source=table-share total=122880 headroom=1228 \
+             soft_was=245760 soft=245760 soft_stop=hard file_table=491520 share=122880"
+        )
+    );
+    let linux = Fake {
+        table: Some(9_223_372_036_854_775_807),
+        ..Fake::linux(1_048_576)
+    };
+    let machine = read(&linux, &Fixed::default());
+    assert_eq!(
+        (machine.descriptors.total, machine.descriptors.source),
+        (1_048_576, Source::Rlimit)
+    );
+    let tie = Fake {
+        table: Some(4 * 1_048_576),
+        ..Fake::linux(1_048_576)
+    };
+    assert_eq!(
+        read(&tie, &Fixed::default()).descriptors.source,
+        Source::Rlimit
+    );
 }
 
 /// Asserts that a small limit keeps a headroom of 256, not 1% of it, and that from 25,600 up the
@@ -454,6 +509,7 @@ fn each_source_has_its_documented_name() {
         Source::Unraised("why".to_owned()),
         Source::MaxFilesPerProc,
         Source::FileMax,
+        Source::TableShare,
         Source::Cgroup,
         Source::Ram,
         Source::Fallback("why".to_owned()),
@@ -468,6 +524,7 @@ fn each_source_has_its_documented_name() {
             "rlimit (not raised: why)",
             "maxfilesperproc",
             "file-max",
+            "table-share",
             "cgroup",
             "ram",
             "fallback (unread: why)"
@@ -617,6 +674,8 @@ fn the_real_os_reads_its_files_under_its_root_and_its_calls_answer() {
     }
     let os = RealOs::at(root.to_path_buf());
     assert_eq!(os.system_file_cap(), Some(65_536));
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(os.file_table(), Some(65_536));
     assert_eq!(os.memory_cgroup_limit(), Some(GIB));
     assert_eq!(RealOs::at(root.join("none")).memory_cgroup_limit(), None);
     let host = RealOs::host();
@@ -631,6 +690,8 @@ fn the_real_os_reads_its_files_under_its_root_and_its_calls_answer() {
     assert_eq!(host.max_files_per_proc(), None);
     #[cfg(target_os = "macos")]
     assert!(host.max_files_per_proc().unwrap() > 0);
+    #[cfg(target_os = "macos")]
+    assert!(host.file_table().unwrap() > 0);
 }
 
 /// The fixed users of the role `text` starts.
