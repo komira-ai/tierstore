@@ -125,3 +125,25 @@ async fn a_lost_tree_fails_its_holders_with_tree_lost() {
     assert!(matches!(read(tree, "bin/other"), ReadStep::Served(_)));
     assert_eq!(served.touched().1, (1, 0.7));
 }
+
+/// Asserts that a source whose tree was lost is failed with the cause `tree-lost` and is no
+/// longer one whose first open opens a session: `unopened` is false for it, as for a source the
+/// read path holds a session of. Catches a failed source being offered to a new session open
+/// before its next `Mount` prepares it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_source_is_not_one_whose_session_is_to_be_opened() {
+    let (rig, served) = served_rig("prov-lost-unopened").await;
+    rig.mounted("js.1", 0).await;
+    let one = Rig::place_of("js.1", 0);
+    let session = served.trees.at(&one).expect("the tree is served");
+    let tree = Arc::clone(session.tree().unwrap());
+    let pack = tree.image().packs()[0].id.clone();
+    served.engine.set_outcome(pack, WaitOutcome::Lost);
+    let ReadStep::Park(_, wait) = read(&tree, "bin/tool") else {
+        panic!("a read of a cell not present parks");
+    };
+    assert_eq!(tree.wait(&wait).await, Waited::Lost);
+    until("the job is failed", || served.trees.failed(&one).is_some()).await;
+    assert_eq!(served.trees.failed(&one), Some(TREE_LOST_CAUSE));
+    assert!(!served.trees.unopened(&one));
+}

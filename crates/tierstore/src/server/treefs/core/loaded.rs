@@ -357,6 +357,10 @@ impl Loaded {
     }
 }
 
+/// What [`Trees::take_out_all`] took out: the map the trees were taken out of, freed after every
+/// lock is released, and the trees, by number.
+pub(super) type TakenOut = (Arc<HashMap<u64, Arc<Loaded>>>, Vec<(u64, Arc<Loaded>)>);
+
 /// The trees in memory, by tree number.
 #[derive(Debug)]
 pub(super) struct Trees {
@@ -368,6 +372,9 @@ pub(super) struct Trees {
     /// The most heap bytes the trees that nothing holds keep between them
     /// ([`MOST_IDLE_TREE_BYTES`]).
     idle_cap: AtomicU64,
+    /// The times the map was swapped for a changed copy.
+    #[cfg(test)]
+    swaps: AtomicUsize,
 }
 
 impl Default for Trees {
@@ -377,6 +384,8 @@ impl Default for Trees {
             changes: Mutex::new(()),
             counts: Arc::default(),
             idle_cap: AtomicU64::new(MOST_IDLE_TREE_BYTES),
+            #[cfg(test)]
+            swaps: AtomicUsize::new(0),
         }
     }
 }
@@ -416,7 +425,15 @@ impl Trees {
     /// The map that was there is given back, so that the trees that left with it are freed after
     /// the lock is released.
     fn replace(&self, changed: HashMap<u64, Arc<Loaded>>) -> Arc<HashMap<u64, Arc<Loaded>>> {
+        #[cfg(test)]
+        let _ = self.swaps.fetch_add(1, Ordering::AcqRel);
         self.map.swap(Arc::new(changed))
+    }
+
+    /// The times the map was swapped for a changed copy.
+    #[cfg(test)]
+    pub(super) fn swaps(&self) -> usize {
+        self.swaps.load(Ordering::Acquire)
     }
 
     /// Keeps `fresh` as the tree `number`, unless a tree is in memory under the number already;
@@ -466,25 +483,44 @@ impl Trees {
         drop(old);
     }
 
-    /// Takes `loaded`, the tree `number`, out of the map if it is the tree there and is still
-    /// marked as removed (a lookup that counted on it since cleared the mark); the map it was
-    /// taken out of, so that the tree is freed after every lock is released.
+    /// [`Trees::take_out_all`] of the one tree `loaded`, numbered `number`: the map it was taken
+    /// out of.
+    #[cfg(test)]
     pub(super) fn take_out(
         &self,
         number: u64,
         loaded: &Arc<Loaded>,
     ) -> Option<Arc<HashMap<u64, Arc<Loaded>>>> {
+        self.take_out_all(vec![(number, Arc::clone(loaded))])
+            .map(|(map, _)| map)
+    }
+
+    /// Takes each tree of `chosen` out of the map if it is the tree there under its number and is
+    /// still marked as removed (a lookup that counted on it since cleared the mark), with one copy
+    /// of the map for all of them: the map they were taken out of, so that they are freed after
+    /// every lock is released, and the trees taken out; none if no tree was. A sweep
+    /// takes thousands of trees out under the lifecycle lock, which a lookup that attaches a tree
+    /// waits for, and a copy of the map for each would hold it for seconds.
+    pub(super) fn take_out_all(&self, chosen: Vec<(u64, Arc<Loaded>)>) -> Option<TakenOut> {
         let _changes = locked(&self.changes);
         let current = self.map.load_full();
-        let there = current
-            .get(&number)
-            .is_some_and(|there| Arc::ptr_eq(there, loaded));
-        if !there || !loaded.lookups.removed() {
+        let taken: Vec<(u64, Arc<Loaded>)> = chosen
+            .into_iter()
+            .filter(|(number, loaded)| {
+                current
+                    .get(number)
+                    .is_some_and(|there| Arc::ptr_eq(there, loaded))
+                    && loaded.lookups.removed()
+            })
+            .collect();
+        if taken.is_empty() {
             return None;
         }
         let mut changed = HashMap::clone(&current);
-        let _ = changed.remove(&number);
-        Some(self.replace(changed))
+        for (number, _) in &taken {
+            let _ = changed.remove(number);
+        }
+        Some((self.replace(changed), taken))
     }
 }
 

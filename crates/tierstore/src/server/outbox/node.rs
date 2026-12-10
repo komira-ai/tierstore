@@ -1,0 +1,885 @@
+//! A node's outbox (`docs/design/ack-levels.md`, sections 6 to 8; slice 5 of section 16): the
+//! lane files, the index of the records that have not passed, and the copier that sends them
+//! upstream, joined for the S3 front.
+//!
+//! - **Writes.** A put or a delete that writes behind takes a slot ([`Outbox::reserve`]), writes
+//!   one record into a lane ([`Outbox::put`], [`Outbox::delete`]) and is answered once the lane
+//!   has it (`page`) or a group commit synced it (`disk`). The record enters the index and the
+//!   copier as its trailer is written, under the lanes' sequence lock, so both see the records in
+//!   sequence order. The directory and its lane files are made by the first record: a node that
+//!   writes nothing behind makes nothing.
+//! - **Bounds.** The records not yet passed, and the slots of the writes on their way, are at
+//!   most `max_records` together: past it a write is not taken ([`Reserve::Through`]), so the
+//!   index and the copier's queue are bounded by it. A write of a key that has a record not yet
+//!   passed may not go around it upstream ([`Reserve::Held`]).
+//! - **Reads.** [`Outbox::lookup`] gives a key's newest record: a put is read from its lane, whole
+//!   or by range ([`Outbox::body`]); a delete is a tombstone. A listing merges the records into
+//!   the upstream's pages ([`Outbox::listed`], [`Outbox::unrecorded`]).
+//! - **Passing.** [`Outbox::run`] runs the copier and, after each step of it, takes the records
+//!   that passed out of the index, writes the floor below which every record has passed
+//!   ([`super::floor`]), and removes the lane files that lanes moved off and whose records are all
+//!   below it, unless a read holds one.
+//! - **Start.** [`Outbox::open`] replays the directory, if there is one (6.4): the records at or
+//!   above the floor enter the index and the copier, so a restart copies again only what had not
+//!   passed. A record of a kind this release cannot read but must keep holds the floor below it,
+//!   and while one is live the outbox takes no write.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use futures::{StreamExt as _, stream};
+use tierstore_outbox_index::{
+    IndexError, Kind as IndexKind, LaneId, Location, Lookup, OutboxIndex, Record as IndexRecord,
+    Seq as IndexSeq,
+};
+use tokio::sync::{Notify, mpsc};
+
+use super::files::{LaneFiles, LaneName};
+use super::format::{Header, Kind, Level, WriteMode};
+use super::lanes::{LaneConfig, Lanes, Stored};
+use super::replay::Replay;
+use super::{LaneError, floor, lock};
+use crate::outbox_copier::{
+    Action, Bodies, Copier, CopierConfig, Group, Passed, PutRecord, Record, Seq,
+    WriteMode as CopyMode,
+};
+use crate::{Backend, Clock, Error, Listed, Meta, PartBody, Sleeper, TreeDigest, blocking};
+
+/// The lanes of an outbox, over its directory.
+type OutboxLanes = Lanes<Arc<dyn LaneFiles>>;
+
+/// The settings of an outbox (`[local_cache.outbox]`, section 14).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OutboxSettings {
+    /// The directory of the lane files.
+    pub(crate) path: PathBuf,
+    /// The number and the size of the lanes.
+    pub(crate) lanes: LaneConfig,
+    /// The copier's settings; its `max_records` bounds the records not yet passed.
+    pub(crate) copier: CopierConfig,
+}
+
+impl OutboxSettings {
+    /// An outbox in `path` with the defaults of the design.
+    pub(crate) fn at(path: PathBuf) -> Self {
+        Self {
+            path,
+            lanes: LaneConfig::default(),
+            copier: CopierConfig::default(),
+        }
+    }
+}
+
+/// A prefix whose keys may be written behind: a policy with `writers = "node"`, and its order
+/// group if it names one (`policy.order`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OpenPrefix {
+    /// The policy's prefix.
+    pub(crate) prefix: String,
+    /// The order group it names; none for its own.
+    pub(crate) order: Option<String>,
+}
+
+/// Where a write goes behind: its level, and the order group of its key's policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Behind {
+    /// `page` or `disk`.
+    pub(crate) level: Level,
+    /// The open prefix the key is under.
+    pub(crate) open: OpenPrefix,
+}
+
+impl Behind {
+    /// The order group the record's header names: the policy's `order`, or none (its own).
+    fn header_group(&self) -> String {
+        self.open.order.clone().unwrap_or_default()
+    }
+}
+
+/// The copier's name of the order group of a record under `open`.
+fn copy_group(open: Option<&OpenPrefix>, header_group: &str) -> Group {
+    match open {
+        _ if !header_group.is_empty() => Group(format!("order:{header_group}")),
+        Some(open) => Group(format!("prefix:{}", open.prefix)),
+        None => Group("prefix:".to_owned()),
+    }
+}
+
+/// What [`Outbox::reserve`] decides for a write.
+pub(crate) enum Reserve {
+    /// The write goes behind, holding this slot until its record is committed or given up.
+    Behind(Slot),
+    /// The write goes through, as it would without an outbox: the outbox is at its bound, or
+    /// holds a record it must keep and cannot read.
+    Through,
+    /// The write may go neither way: the key has a record not yet passed, which a write through
+    /// would go around upstream, and the outbox cannot take another.
+    Held,
+}
+
+/// A place among the outbox's `max_records` for one write on its way: given back when it is
+/// dropped, unless its record was committed, which then holds the place.
+pub(crate) struct Slot {
+    shared: Arc<Shared>,
+    used: bool,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if !self.used {
+            self.shared.state().reserved -= 1;
+        }
+    }
+}
+
+/// What a write behind was answered with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Written {
+    /// The record's sequence number.
+    pub(crate) seq: u64,
+    /// The body's SHA-256, as lower-case hex: the put's `ETag`.
+    pub(crate) sha256: String,
+}
+
+/// A key's newest record, as a read finds it.
+pub(crate) enum Found {
+    /// A put not yet passed: the key is read from its lane.
+    Live(Box<LiveRecord>),
+    /// A delete not yet passed: the key is absent, whatever the upstream holds.
+    Deleted,
+}
+
+/// A put record a read serves: its lane file is not removed while this is held.
+pub(crate) struct LiveRecord {
+    /// The object as the record has it: its size, its SHA-256 as the tag, and when it was
+    /// committed (for a record found by the replay, when the outbox was opened).
+    pub(crate) meta: Meta,
+    /// The level the put asked for.
+    pub(crate) level: Level,
+    stored: Stored,
+    pin: Pin,
+}
+
+/// A read of a lane file, which holds the file until it is dropped.
+struct Pin {
+    shared: Arc<Shared>,
+    file: LaneName,
+}
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        if let Some(file) = self.shared.state().files.get_mut(&self.file) {
+            file.readers -= 1;
+        }
+    }
+}
+
+/// A record that has not passed, as the outbox keeps it beside the index.
+#[derive(Clone, Debug)]
+struct Held {
+    key: String,
+    level: Level,
+    stored: Stored,
+    modified: u64,
+}
+
+/// What the outbox knows of a lane file.
+#[derive(Clone, Copy, Debug, Default)]
+struct FileState {
+    /// The highest sequence number of a record in it; 0 for none.
+    max_seq: u64,
+    /// Whether the lanes moved off it, or it is from before the start: nothing more is written
+    /// to it.
+    left: bool,
+    /// Whether it holds a record this release must keep and cannot read: never removed.
+    kept: bool,
+    /// The reads of it that are running.
+    readers: usize,
+}
+
+/// The outbox's records and files, under one lock. The lock order is the lanes' sequence lock,
+/// then this, then the copier's queue.
+struct State {
+    index: OutboxIndex,
+    held: BTreeMap<u64, Held>,
+    /// The slots of the writes on their way.
+    reserved: usize,
+    /// The records the copier passed that the index has not taken out yet, because an older record
+    /// of the key has not passed: at most one for each record held.
+    passed: Vec<u64>,
+    files: BTreeMap<LaneName, FileState>,
+    /// The sequence numbers of the records kept unread (12.2): the floor stays below them.
+    kept: BTreeSet<u64>,
+    /// The floor on the disk.
+    floor: u64,
+}
+
+/// What the writes, the reads, the copier's bodies and the loop share.
+struct Shared {
+    files: Arc<dyn LaneFiles>,
+    lane_config: LaneConfig,
+    max_records: usize,
+    clock: Arc<dyn Clock>,
+    /// The lanes, once the directory is there.
+    lanes: Mutex<Option<Arc<OutboxLanes>>>,
+    state: Mutex<State>,
+}
+
+impl Shared {
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        lock(&self.state)
+    }
+
+    fn lanes_now(&self) -> Option<Arc<OutboxLanes>> {
+        lock(&self.lanes).clone()
+    }
+
+    /// The lanes, made with the directory by the first record.
+    fn lanes_or_open(&self) -> Result<Arc<OutboxLanes>, LaneError> {
+        let mut lanes = lock(&self.lanes);
+        if let Some(lanes) = &*lanes {
+            return Ok(Arc::clone(lanes));
+        }
+        self.files
+            .make_dir()
+            .map_err(|source| LaneError::Dir { source })?;
+        let (opened, _empty) = Lanes::open(Arc::clone(&self.files), self.lane_config)?;
+        *lanes = Some(Arc::clone(&opened));
+        Ok(opened)
+    }
+
+    /// Takes the record `stored` of `header` into the index and the copier, as its trailer is
+    /// written: called under the lanes' sequence lock, so in sequence order.
+    fn committed(
+        &self,
+        copier: &Copier,
+        slot: &mut Slot,
+        header: &Header,
+        group: Group,
+        stored: &Stored,
+    ) {
+        let modified = self.clock.now();
+        let mut state = self.state();
+        slot.used = true;
+        state.reserved -= 1;
+        let file = state.files.entry(stored.at.file).or_default();
+        file.max_seq = file.max_seq.max(stored.seq);
+        // The slots keep the index below its bound, so this logs only a fault of the outbox.
+        let _ = state
+            .index
+            .insert(index_record(header, stored))
+            .inspect_err(|error| {
+                tracing::error!(
+                    "tierstore: outbox: record {} not indexed: {error}",
+                    stored.seq
+                );
+            });
+        state
+            .held
+            .insert(stored.seq, held(header, stored, modified));
+        // The copier takes every record the slots allowed, in sequence order.
+        let _ = copier
+            .commit(copy_record(header, group, stored))
+            .inspect_err(|error| {
+                tracing::error!(
+                    "tierstore: outbox: record {} not queued: {error}",
+                    stored.seq
+                );
+            });
+    }
+
+    /// Takes the records `passed` out of the index, notes the files `left`, writes the floor
+    /// when it moved, and removes the files whose records are all below it.
+    fn settle(&self, passed: Vec<(Seq, Passed)>, left: Vec<(LaneName, u64)>) -> io::Result<()> {
+        let Some(lanes) = self.lanes_now() else {
+            return Ok(());
+        };
+        if !left.is_empty()
+            && let Err(error) = lanes.prepare()
+        {
+            tracing::warn!("tierstore: outbox: making the next lane files: {error}");
+        }
+        {
+            let mut state = self.state();
+            for (name, _) in left {
+                state.files.entry(name).or_default().left = true;
+            }
+            state
+                .passed
+                .extend(passed.into_iter().map(|(seq, _)| seq.0));
+            take_out(&mut state);
+        }
+        let floor = lanes.with_next_seq(|next| {
+            let state = self.state();
+            let held = state.held.keys().next().copied();
+            let kept = state.kept.first().copied();
+            [held, kept].into_iter().flatten().min().unwrap_or(next)
+        });
+        if floor > self.state().floor {
+            self.files.write_floor(&floor::encode(floor))?;
+            self.state().floor = floor;
+        }
+        let doomed: Vec<LaneName> = {
+            let mut state = self.state();
+            let floor = state.floor;
+            let doomed: Vec<LaneName> = state
+                .files
+                .iter()
+                .filter(|(_, f)| f.left && !f.kept && f.readers == 0 && f.max_seq < floor)
+                .map(|(name, _)| *name)
+                .collect();
+            for name in &doomed {
+                state.files.remove(name);
+            }
+            doomed
+        };
+        for name in &doomed {
+            self.files.remove(*name)?;
+        }
+        if !doomed.is_empty() {
+            self.files.sync_dir()?;
+        }
+        Ok(())
+    }
+}
+
+/// Takes the passed records out of the index, oldest first, so a record passes after the older
+/// records of its key that passed with it; one whose key has an older record not yet passed waits
+/// for it, to the next settling.
+fn take_out(state: &mut State) {
+    let mut passed = std::mem::take(&mut state.passed);
+    passed.sort_unstable();
+    for seq in passed {
+        match state.index.pass(IndexSeq(seq)) {
+            Ok(_) | Err(IndexError::UnknownSeq { .. }) => {
+                state.held.remove(&seq);
+            }
+            Err(_) => state.passed.push(seq),
+        }
+    }
+}
+
+fn index_record(header: &Header, stored: &Stored) -> IndexRecord {
+    IndexRecord {
+        key: header.key.clone(),
+        seq: IndexSeq(stored.seq),
+        kind: match header.kind {
+            Kind::Put => IndexKind::Put,
+            Kind::Delete => IndexKind::Delete,
+        },
+        location: Location {
+            lane: LaneId(stored.at.file.0),
+            offset: stored.at.offset,
+            len: stored.at.len,
+        },
+    }
+}
+
+fn held(header: &Header, stored: &Stored, modified: u64) -> Held {
+    Held {
+        key: header.key.clone(),
+        level: header.level,
+        stored: *stored,
+        modified,
+    }
+}
+
+/// The copier's record of `header`, stored as `stored`.
+fn copy_record(header: &Header, group: Group, stored: &Stored) -> Record {
+    let action = match header.kind {
+        Kind::Delete => Action::Delete,
+        Kind::Put => Action::Put(PutRecord {
+            mode: match header.mode {
+                WriteMode::Plain => CopyMode::Replace,
+                WriteMode::CreateOnly => CopyMode::Create,
+            },
+            len: stored.body_len,
+            sha256: TreeDigest::from_bytes(stored.sha256),
+        }),
+    };
+    Record {
+        seq: Seq(stored.seq),
+        key: header.key.clone(),
+        group,
+        action,
+    }
+}
+
+/// The outbox of a node: see the module.
+pub(crate) struct Outbox {
+    shared: Arc<Shared>,
+    copier: Arc<Copier>,
+    open: Vec<OpenPrefix>,
+}
+
+impl Outbox {
+    /// Opens the outbox of `files`: replays it if its directory is there (6.4), and makes nothing
+    /// if it is not. The keys under `open` may be written behind; the copier copies to
+    /// `upstream`, timing its retries by `clock` and waiting through `sleeper`.
+    ///
+    /// # Errors
+    /// The directory cannot be listed or replayed, or its floor file does not read.
+    pub(crate) fn open(
+        files: Arc<dyn LaneFiles>,
+        settings: &OutboxSettings,
+        open: Vec<OpenPrefix>,
+        upstream: Arc<dyn Backend>,
+        clock: Arc<dyn Clock>,
+        sleeper: Arc<dyn Sleeper>,
+    ) -> Result<Self, LaneError> {
+        let there = match files.list() {
+            Ok(_) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(source) => return Err(LaneError::Dir { source }),
+        };
+        let (lanes, replay) = if there {
+            let (lanes, replay) = Lanes::open(Arc::clone(&files), settings.lanes)?;
+            (Some(lanes), replay)
+        } else {
+            (None, Replay::default())
+        };
+        let max_records = settings.copier.max_records.get();
+        let now = clock.now();
+        let mut state = State {
+            // What the replay found was acknowledged: the index takes all of it, as the copier
+            // does below, even past a bound lowered since the records were written.
+            index: OutboxIndex::new(max_records.max(replay.records.len())),
+            held: BTreeMap::new(),
+            reserved: 0,
+            passed: Vec::new(),
+            files: BTreeMap::new(),
+            kept: replay.kept.iter().map(|kept| kept.seq).collect(),
+            floor: replay.floor,
+        };
+        for name in &replay.files {
+            let file = state.files.entry(*name).or_default();
+            file.left = true;
+        }
+        for kept in &replay.kept {
+            state.files.entry(kept.at.file).or_default().kept = true;
+        }
+        let mut records = Vec::with_capacity(replay.records.len());
+        for found in &replay.records {
+            let (header, stored) = (&found.header, &found.stored);
+            let file = state.files.entry(stored.at.file).or_default();
+            file.max_seq = file.max_seq.max(stored.seq);
+            if let Err(error) = state.index.restore(index_record(header, stored)) {
+                tracing::error!(
+                    "tierstore: outbox: record {} not indexed: {error}",
+                    stored.seq
+                );
+                continue;
+            }
+            state.held.insert(stored.seq, held(header, stored, now));
+            let open_of = under(&open, &header.key);
+            records.push(copy_record(
+                header,
+                copy_group(open_of, &header.group),
+                stored,
+            ));
+        }
+        // The copier takes all of it too, and the slots take no new record until the records are
+        // below the bound again.
+        let copier_config = CopierConfig {
+            max_records: settings
+                .copier
+                .max_records
+                .max(NonZeroUsize::new(records.len()).unwrap_or(NonZeroUsize::MIN)),
+            ..settings.copier
+        };
+        let shared = Arc::new(Shared {
+            files,
+            lane_config: settings.lanes,
+            max_records,
+            clock: Arc::clone(&clock),
+            lanes: Mutex::new(lanes),
+            state: Mutex::new(state),
+        });
+        let bodies = Arc::new(LaneBodies(Arc::clone(&shared)));
+        let copier = Copier::new(upstream, bodies, clock, sleeper, copier_config);
+        for record in records {
+            // The copier's bound counts every replayed record, so this logs only a fault.
+            let _ = copier.commit(record).inspect_err(|error| {
+                tracing::error!("tierstore: outbox: a replayed record not queued: {error}");
+            });
+        }
+        if !replay.records.is_empty() || !replay.kept.is_empty() {
+            tracing::info!(
+                "tierstore: outbox: replayed {} records to copy, {} kept unread, {} below the floor",
+                replay.records.len(),
+                replay.kept.len(),
+                replay.below_floor
+            );
+        }
+        Ok(Self {
+            shared,
+            copier: Arc::new(copier),
+            open,
+        })
+    }
+
+    /// The open prefix `key` is under, if one is: the longest that holds it.
+    pub(crate) fn open_for(&self, key: &str) -> Option<&OpenPrefix> {
+        under(&self.open, key)
+    }
+
+    /// Decides whether a write of `key` goes behind, and if it does, holds its place.
+    pub(crate) fn reserve(&self, key: &str) -> Reserve {
+        let mut state = self.shared.state();
+        let unpassed = state.index.lookup(key).is_some();
+        let full = state.held.len() + state.reserved >= self.shared.max_records;
+        if full || !state.kept.is_empty() {
+            return if unpassed {
+                Reserve::Held
+            } else {
+                Reserve::Through
+            };
+        }
+        state.reserved += 1;
+        Reserve::Behind(Slot {
+            shared: Arc::clone(&self.shared),
+            used: false,
+        })
+    }
+
+    /// Whether `key` has a record that has not passed: a write of it through the upstream would
+    /// go around that record.
+    pub(crate) fn has_record(&self, key: &str) -> bool {
+        self.shared.state().index.lookup(key).is_some()
+    }
+
+    /// Writes a put of `key` behind, of the body `body` of `len` bytes if the request declared
+    /// it, as `behind` says; create-only for `create_only`. Answered once the record is in its
+    /// lane (`page`) or synced (`disk`).
+    ///
+    /// # Errors
+    /// [`Error::AlreadyExists`] for a create-only put of a key with a live record, the body's own
+    /// error (the record is then void), or a failure of the lanes.
+    pub(crate) async fn put(
+        &self,
+        slot: Slot,
+        behind: &Behind,
+        key: &str,
+        create_only: bool,
+        len: Option<u64>,
+        mut body: PartBody<'_>,
+    ) -> Result<Written, Error> {
+        if create_only && matches!(self.lookup_raw(key), Some(Lookup::Live { .. })) {
+            return Err(Error::AlreadyExists(key.to_owned()));
+        }
+        let header = Header {
+            kind: Kind::Put,
+            level: behind.level,
+            mode: if create_only {
+                WriteMode::CreateOnly
+            } else {
+                WriteMode::Plain
+            },
+            key: key.to_owned(),
+            group: behind.header_group(),
+            declared_len: len,
+        };
+        let lanes = self.lanes().await?;
+        let begun = Arc::clone(&lanes);
+        let begin = header.clone();
+        let mut writer = joined(blocking::wait(move || begun.begin(&begin)).await)?;
+        while let Some(chunk) = body.next().await {
+            let bytes = match chunk {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    let gave_up = blocking::work(move || writer.abort()).await;
+                    if let Ok(Err(why)) = gave_up {
+                        tracing::warn!("tierstore: outbox: a failed body's record: {why}");
+                    }
+                    return Err(error);
+                }
+            };
+            writer = joined(blocking::work(move || writer.write(&bytes).map(|()| writer)).await)?;
+        }
+        let stored = self.commit(writer, slot, header, behind).await?;
+        Ok(Written {
+            seq: stored.seq,
+            sha256: hex::encode(stored.sha256),
+        })
+    }
+
+    /// Writes a delete of `key` behind, as `behind` says: the key reads as absent from now on,
+    /// and the copier deletes it upstream after its earlier records.
+    ///
+    /// # Errors
+    /// A failure of the lanes.
+    pub(crate) async fn delete(
+        &self,
+        slot: Slot,
+        behind: &Behind,
+        key: &str,
+    ) -> Result<Written, Error> {
+        let header = Header {
+            kind: Kind::Delete,
+            level: behind.level,
+            mode: WriteMode::Plain,
+            key: key.to_owned(),
+            group: behind.header_group(),
+            declared_len: None,
+        };
+        let lanes = self.lanes().await?;
+        let begin = header.clone();
+        let writer = joined(blocking::wait(move || lanes.begin(&begin)).await)?;
+        let stored = self.commit(writer, slot, header, behind).await?;
+        Ok(Written {
+            seq: stored.seq,
+            sha256: hex::encode(stored.sha256),
+        })
+    }
+
+    async fn lanes(&self) -> Result<Arc<OutboxLanes>, Error> {
+        let shared = Arc::clone(&self.shared);
+        joined(blocking::work(move || shared.lanes_or_open()).await)
+    }
+
+    /// Commits the record `writer` wrote: into the index and the copier as its trailer is
+    /// written, then, for `disk`, through the group commit.
+    async fn commit(
+        &self,
+        writer: super::lanes::RecordWriter<Arc<dyn LaneFiles>>,
+        mut slot: Slot,
+        header: Header,
+        behind: &Behind,
+    ) -> Result<Stored, Error> {
+        let (shared, copier) = (Arc::clone(&self.shared), Arc::clone(&self.copier));
+        let group = copy_group(Some(&behind.open), &header.group);
+        joined(
+            blocking::wait(move || {
+                writer.commit_with(|stored| {
+                    shared.committed(&copier, &mut slot, &header, group, stored);
+                })
+            })
+            .await,
+        )
+    }
+
+    fn lookup_raw(&self, key: &str) -> Option<Lookup> {
+        self.shared.state().index.lookup(key)
+    }
+
+    /// The newest record of `key` not yet passed, if it has one: a live put holds its lane file
+    /// until it is dropped.
+    pub(crate) fn lookup(&self, key: &str) -> Option<Found> {
+        let mut state = self.shared.state();
+        let seq = match state.index.lookup(key)? {
+            Lookup::Tombstone { .. } => return Some(Found::Deleted),
+            Lookup::Live { seq, .. } => seq.0,
+        };
+        let record = state.held.get(&seq)?.clone();
+        state
+            .files
+            .entry(record.stored.at.file)
+            .or_default()
+            .readers += 1;
+        drop(state);
+        Some(Found::Live(Box::new(LiveRecord {
+            meta: meta_of(&record),
+            level: record.level,
+            stored: record.stored,
+            pin: Pin {
+                shared: Arc::clone(&self.shared),
+                file: record.stored.at.file,
+            },
+        })))
+    }
+
+    /// The body of `record`, or, with `window`, its `len` bytes from byte `first`, read from its
+    /// lane a chunk at a time and checked as it is read (the whole body against its SHA-256, a
+    /// window against the CRC32C of each chunk it reads).
+    pub(crate) fn body(
+        &self,
+        record: Box<LiveRecord>,
+        window: Option<(u64, u64)>,
+    ) -> PartBody<'static> {
+        let LiveRecord { stored, pin, .. } = *record;
+        read_body(&self.shared, stored, window, Some(pin))
+    }
+
+    /// Takes out of `page` the keys this outbox has a record of, live or deleted: a listing adds
+    /// the live ones from [`Outbox::listed`].
+    pub(crate) fn unrecorded(&self, page: &mut Vec<Listed>) {
+        let state = self.shared.state();
+        page.retain(|listed| state.index.lookup(&listed.key).is_none());
+    }
+
+    /// The keys under `prefix` with a live record, in key order, after `after` and up to `upto`
+    /// when given, at most `limit` of them.
+    pub(crate) fn listed(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        upto: Option<&str>,
+        limit: usize,
+    ) -> Vec<Listed> {
+        let state = self.shared.state();
+        state
+            .index
+            .range(prefix, after)
+            .take_while(|(key, _)| upto.is_none_or(|upto| *key <= upto))
+            .filter_map(|(_, lookup)| match lookup {
+                Lookup::Live { seq, .. } => state.held.get(&seq.0),
+                Lookup::Tombstone { .. } => None,
+            })
+            .take(limit)
+            .map(|record| {
+                let meta = meta_of(record);
+                Listed {
+                    key: record.key.clone(),
+                    size: meta.size,
+                    modified: meta.modified,
+                    tag: meta.tag,
+                }
+            })
+            .collect()
+    }
+
+    /// Copies the records, and settles what passed after each step of the copier, until `halt`
+    /// is notified. The copies in flight are then cut: their records stay, and are copied again
+    /// after the next start.
+    pub(crate) async fn run(&self, halt: &Notify) {
+        let mut moved = self.copier.subscribe();
+        let settling = async {
+            loop {
+                self.settle().await;
+                if moved.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::select! {
+            () = halt.notified() => {}
+            () = self.copier.run() => {}
+            () = settling => {}
+        }
+    }
+
+    /// One settling of what passed (see [`Shared::settle`]).
+    pub(crate) async fn settle(&self) {
+        let passed = self.copier.take_passed();
+        let left = self
+            .shared
+            .lanes_now()
+            .map(|lanes| lanes.take_left())
+            .unwrap_or_default();
+        let shared = Arc::clone(&self.shared);
+        match blocking::work(move || shared.settle(passed, left)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!("tierstore: outbox: settling what passed: {error}"),
+            Err(error) => tracing::warn!("tierstore: outbox: settling what passed: {error}"),
+        }
+    }
+
+    /// The records not yet passed, kept ones included.
+    #[cfg(test)]
+    pub(crate) fn unpassed(&self) -> usize {
+        self.shared.state().held.len()
+    }
+
+    /// The floor on the disk: every record below it has passed.
+    #[cfg(test)]
+    pub(crate) fn floor(&self) -> u64 {
+        self.shared.state().floor
+    }
+
+    /// The copier, for the tests' counts.
+    #[cfg(test)]
+    pub(crate) fn copier(&self) -> &Copier {
+        &self.copier
+    }
+}
+
+/// The longest prefix of `open` that holds `key`.
+fn under<'a>(open: &'a [OpenPrefix], key: &str) -> Option<&'a OpenPrefix> {
+    open.iter()
+        .filter(|open| key.starts_with(open.prefix.as_str()))
+        .max_by_key(|open| open.prefix.len())
+}
+
+fn meta_of(record: &Held) -> Meta {
+    Meta {
+        size: record.stored.body_len,
+        tag: hex::encode(record.stored.sha256),
+        modified: record.modified,
+        write_token: None,
+        stub: None,
+    }
+}
+
+/// The answer of a call on the blocking lanes, or why it gave none.
+fn joined<T, E: std::fmt::Display>(
+    done: Result<Result<T, E>, impl std::fmt::Display>,
+) -> Result<T, Error> {
+    match done {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(Error::Other(error.to_string())),
+        Err(error) => Err(Error::Other(format!("outbox: {error}"))),
+    }
+}
+
+/// The body of `stored`, or its window, read on a thread of the wait lane into a queue of two
+/// chunks; `hold` is dropped when the read ends.
+fn read_body<H: Send + 'static>(
+    shared: &Shared,
+    stored: Stored,
+    window: Option<(u64, u64)>,
+    hold: Option<H>,
+) -> PartBody<'static> {
+    let (sender, receiver) = mpsc::channel::<Result<Bytes, Error>>(2);
+    let lanes = shared.lanes_now();
+    let reading = blocking::spawn_wait(move || {
+        let _hold = hold;
+        let Some(lanes) = lanes else {
+            let gone = Error::Other("outbox: the record's lanes are not open".to_owned());
+            let _ = sender.blocking_send(Err(gone));
+            return;
+        };
+        let mut reader = match window {
+            Some((first, len)) => lanes.body_window(&stored, first, len),
+            None => lanes.body(&stored),
+        };
+        loop {
+            let next = match reader.next_chunk() {
+                Ok(Some(chunk)) => Ok(Bytes::from(chunk)),
+                Ok(None) => return,
+                Err(error) => Err(Error::Other(error.to_string())),
+            };
+            let failed = next.is_err();
+            if sender.blocking_send(next).is_err() || failed {
+                return;
+            }
+        }
+    });
+    drop(reading);
+    stream::unfold(receiver, |mut receiver| async move {
+        receiver.recv().await.map(|item| (item, receiver))
+    })
+    .boxed()
+}
+
+/// Where the copier reads a put record's body back from: its lane.
+struct LaneBodies(Arc<Shared>);
+
+#[async_trait]
+impl Bodies for LaneBodies {
+    async fn open(&self, record: &Record) -> Result<PartBody<'static>, Error> {
+        let stored = self
+            .0
+            .state()
+            .held
+            .get(&record.seq.0)
+            .map(|held| held.stored);
+        let stored = stored
+            .ok_or_else(|| Error::Other(format!("outbox: record {} has passed", record.seq.0)))?;
+        Ok(read_body::<()>(&self.0, stored, None, None))
+    }
+}

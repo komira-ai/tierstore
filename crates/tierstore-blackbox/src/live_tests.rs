@@ -103,3 +103,37 @@ fn the_held_requests_are_the_stalled_word_of_stats() {
         );
     }
 }
+
+/// Asserts when the placer may release its oldest source: never with [`loads::KEPT`] kept or
+/// fewer, and past that only once [`BOUND`] has passed since the source `NEWEST` places after it
+/// was given to the lanes, when the oldest left the newest the lanes look up: a release before
+/// then would make a lookup of it that is still within its bound fail with `ENOENT`.
+#[test]
+fn the_placer_releases_a_source_only_once_no_lookup_of_it_is_within_its_bound() {
+    use std::collections::VecDeque;
+    use std::time::Duration;
+
+    use crate::during::BOUND;
+    use crate::during::load::NEWEST;
+
+    let at = |n: u64| Duration::from_millis(10 * n);
+    let kept_of =
+        |count: u64| -> VecDeque<(u64, Duration)> { (0..count).map(|n| (n, at(n))).collect() };
+    let kept = u64::try_from(loads::KEPT).unwrap();
+    let left_newest = at(u64::try_from(NEWEST).unwrap());
+    // As many as the placer keeps: none is released, however long ago.
+    assert!(!loads::releasable(&kept_of(kept), left_newest + BOUND * 10));
+    // One more: released only from the bound past the place of the source after the newest.
+    let more = kept_of(kept + 1);
+    assert!(!loads::releasable(&more, left_newest));
+    assert!(!loads::releasable(
+        &more,
+        left_newest + BOUND - Duration::from_millis(1)
+    ));
+    assert!(loads::releasable(&more, left_newest + BOUND));
+    // None kept, and fewer kept than the newest: none.
+    assert!(!loads::releasable(
+        &VecDeque::<(u64, Duration)>::new(),
+        BOUND * 10
+    ));
+}

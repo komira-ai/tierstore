@@ -33,6 +33,9 @@ use super::xml::{
 #[path = "ack.rs"]
 pub(super) mod ack;
 mod admit;
+mod behind;
+#[cfg(test)]
+mod behind_tests;
 mod conditional;
 #[cfg(test)]
 mod conditional_tests;
@@ -432,6 +435,14 @@ pub(super) enum Writes<'a> {
     Swaps(&'a str),
 }
 
+/// How a request may write: as its key allows, and behind, where the outbox may take it.
+pub(super) struct Writing<'a> {
+    /// What the key allows.
+    pub(super) writes: Writes<'a>,
+    /// Where the write goes behind, if it may (`ack::behind_of`).
+    pub(super) behind: Option<ack::WriteBehind>,
+}
+
 impl<'a> Writes<'a> {
     /// The grant of a presigned URL, if the request is one.
     fn grant(self) -> Option<&'a Grant> {
@@ -454,13 +465,14 @@ impl Server {
         query: &Query,
         reader: Reader<B>,
         check: Check,
-        writes: Writes<'_>,
+        writing: Writing<'_>,
     ) -> Result<Answer, S3Error>
     where
         B: Body + Send,
         B::Data: Send,
         B::Error: Into<BoxError>,
     {
+        let Writing { writes, behind } = writing;
         let method = parts.method.as_str();
         let setting = bucket::asks_setting(method, &target, query);
         let buckets = bucket::asks_buckets(method, &target);
@@ -475,6 +487,8 @@ impl Server {
         if deleting {
             return self.delete_objects(parts, reader, check).await;
         }
+        let streams = conditional::streamed(&parts.headers, writes);
+        let behind = self.taken_behind(parts, &target, query, streams, behind)?;
         let multipart = query.has_any(&MULTIPART);
         if let Some(id) = query.get("versionId") {
             named_version(method, &target, multipart, id)?;
@@ -493,10 +507,17 @@ impl Server {
             return self.upload_part(query, key, len, reader, check).await;
         }
         if let ("PUT", Target::Object(key), false) = (method, &target, multipart)
-            && let Some(writes) = conditional::streamed(&parts.headers, writes)
+            && let Some(writes) = streams
         {
             let len = body_len(parts, &check);
-            let put = self.put_streamed(key, len, reader, check, writes).await;
+            let put = match behind {
+                Some(taken) => {
+                    let create_only = matches!(writes, Writes::Creates);
+                    self.put_behind(key, len, reader, check, create_only, taken)
+                        .await
+                }
+                None => self.put_streamed(key, len, reader, check, writes).await,
+            };
             return self.counted_put(put);
         }
         if let ("PUT", Target::Object(key), false) = (method, &target, multipart) {
@@ -511,6 +532,9 @@ impl Server {
         }
         if buckets {
             return self.list_buckets(query);
+        }
+        if let (Some(taken), Target::Object(key)) = (behind, &target) {
+            return self.delete_behind(key, taken).await;
         }
         match (method, target, multipart) {
             ("PUT", Target::Bucket, false) => self.create_bucket(&body),
@@ -559,6 +583,9 @@ impl Server {
         query: &Query,
         key: &str,
     ) -> Result<Answer, S3Error> {
+        if let Some(record) = self.read_behind(parts, query, key, true)? {
+            return Ok(record);
+        }
         if let Some(placed) = self.read_placed(parts, query, key, true).await? {
             return Ok(placed);
         }
@@ -595,6 +622,9 @@ impl Server {
         key: &str,
     ) -> Result<Answer, S3Error> {
         refuse_reserved(key)?;
+        if let Some(record) = self.read_behind(parts, query, key, false)? {
+            return Ok(record);
+        }
         if let Some(placed) = self.read_placed(parts, query, key, false).await? {
             return Ok(placed);
         }

@@ -70,6 +70,17 @@ impl Announcement {
 }
 
 impl Core {
+    /// Owes the announcement again if it was told: the pins and holds of trees no longer attached
+    /// whose unpins a hand-over's settle cut short are ended by the next one sent, once the process
+    /// serves on (`Core::free_trees`, `Core::leave_errors`), which the next request that changes
+    /// what the node holds sends (`Core::settled`).
+    pub(super) fn owe_announcement(&self) {
+        let mut stage = locked(&self.live.stage);
+        if *stage == Stage::Told {
+            *stage = Stage::Owed(None);
+        }
+    }
+
     /// Tells the node's cache the trees and the placements attached now (see the module), with the
     /// trees a restore behind the serving is still to attach, and waits for both answers.
     ///

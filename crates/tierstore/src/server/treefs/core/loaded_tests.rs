@@ -176,6 +176,43 @@ fn the_map_keeps_one_tree_per_number_and_takes_out_only_a_marked_tree() {
     );
 }
 
+/// Asserts that a take-out of many trees takes out, with one change of the map, each tree that is
+/// the one the map has and is marked removed, and no other: a tree not marked and a marked tree
+/// that is not the one in the map stay; and that a take-out of no such tree leaves the map
+/// unchanged, with no change made.
+#[test]
+fn a_take_out_of_many_trees_changes_the_map_once_and_takes_only_the_marked_trees_there() {
+    let rig = attached("tfs-loaded-take-all");
+    let trees = Trees::default();
+    let kept: Vec<Arc<Loaded>> = (1..=4).map(|n| trees.keep(n, loaded_of(&rig))).collect();
+    assert!(kept[0].lookups.remove_if_forgotten());
+    assert!(kept[1].lookups.remove_if_forgotten());
+    let stranger = Arc::new(loaded_of(&rig));
+    assert!(stranger.lookups.remove_if_forgotten());
+    let before = trees.swaps();
+    let offered = vec![
+        (1, Arc::clone(&kept[0])),
+        (2, Arc::clone(&kept[1])),
+        (3, Arc::clone(&kept[2])),
+        (4, Arc::clone(&stranger)),
+    ];
+    let (map, taken) = trees.take_out_all(offered).unwrap();
+    assert_eq!(trees.swaps(), before + 1);
+    let numbers: Vec<u64> = taken.iter().map(|(number, _)| *number).collect();
+    assert_eq!(numbers, [1, 2]);
+    assert_eq!(map.len(), 4, "the map they were taken out of");
+    assert_eq!(trees.len(), 2);
+    assert!(trees.get(1).is_none() && trees.get(2).is_none());
+    assert!(Arc::ptr_eq(&trees.get(4).unwrap(), &kept[3]));
+    assert!(
+        trees
+            .take_out_all(vec![(3, Arc::clone(&kept[2])), (4, stranger)])
+            .is_none()
+    );
+    assert_eq!(trees.swaps(), before + 1);
+    assert_eq!(trees.len(), 2);
+}
+
 /// Asserts that the requests that name a tree in memory take the state lock no time at all: a
 /// lookup, `getattr`, `readlink`, `opendir`, a listing, the count of a listing's entry, an open of
 /// a blob pinned already, a read, a release, and a forget that leaves a lookup counted. (The

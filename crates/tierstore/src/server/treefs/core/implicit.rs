@@ -185,7 +185,8 @@ impl Core {
     /// Ends the implicit attachment of every tree no request has named for `fs.tree_idle_secs`;
     /// how many ended. A tree no run has is then unpinned, with no lock of the core held but that
     /// of its pins (`Core::free_tree`), and leaves memory when the kernel holds none of its
-    /// inodes, as at the detach of its last run. Nothing ends while a successor takes over. Then
+    /// inodes, as at the detach of its last run. Nothing ends from the start of a hand-over's
+    /// settle, and the unpins stop there (`core/handing.rs`). Then
     /// every tree that nothing has attached and no request has named for that long leaves memory,
     /// whatever lookups of it the kernel holds (`Core::drop_idle`, `core/memory.rs`), once the
     /// unpins are made and a hold no longer waits for them. The opens
@@ -197,7 +198,7 @@ impl Core {
         let mut failed = Vec::new();
         let (freed, freeing): (Vec<(u64, TreeDigest)>, _) = {
             let _lifecycle = locked(&self.lifecycle);
-            if self.is_held() {
+            if self.is_held() || self.handing_over() {
                 return 0;
             }
             let freeing = self.freeing();
@@ -227,10 +228,8 @@ impl Core {
         for (number, digest, failures) in &failed {
             tracing::warn!("{}", ended_with((digest, *number), failures));
         }
-        for (number, digest) in &freed {
-            self.free_tree(*number, digest);
-        }
-        // The unpins are made: a hold waits no more. The guard goes before the drop of idle trees
+        self.free_trees(&freed);
+        // The unpins are made, or left to the announcement: a hold waits no more. The guard goes before the drop of idle trees
         // takes the lifecycle lock, which a hold keeps while it waits for this guard (`Core::hold`).
         drop(freeing);
         let _ = self.drop_idle(idle);

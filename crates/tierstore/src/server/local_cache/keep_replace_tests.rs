@@ -275,3 +275,34 @@ fn only_a_plain_put_makes_the_puts_of_an_object_overlap() {
     drop(create);
     assert!(super::locked(&inner.writers).is_empty());
 }
+
+/// Asserts that a plain put whose keep finds that another put of the object began while it ran
+/// keeps no copy, with no delete of the object involved: the hook runs just before the entry is
+/// put in the index and registers a second put of the object (as a plain put that begins beside
+/// it would), the keep is skipped as `deleted`, the cache holds nothing, no file is left, and
+/// the record of the object's puts is gone. The next read is what the upstream holds, which it
+/// then keeps. Catches a keep that looks only for the mark of a delete and puts in the cache the
+/// copy of a write the upstream may have taken before the other one.
+#[tokio::test]
+async fn a_plain_put_that_a_second_put_overlapped_before_its_insert_keeps_no_copy() {
+    let key = "cas/b/k";
+    let rig = Rig::writing("tscache-replace-overlap-insert");
+    let inner = std::sync::Arc::clone(&rig.cache.inner);
+    let hex = name_of(key).hex;
+    let beside = std::sync::Arc::clone(&inner);
+    *super::locked(&inner.before_insert) = Some(Box::new(move || {
+        drop(beside.begin_write(&hex, true));
+    }));
+
+    let made = plain(&rig, key, "new").await;
+    *super::locked(&inner.before_insert) = None;
+    assert!(matches!(made, Ok(Some(_))));
+    let counters = rig.cache.counters();
+    assert_eq!(counters.keeps_skipped(SkippedKeep::Deleted), 1);
+    assert_eq!(rig.cache.held(), (0, 0));
+    assert!(!rig.has_file(key));
+    assert!(super::locked(&inner.writers).is_empty());
+
+    assert_eq!(rig.get(key).await.unwrap(), "new");
+    assert_eq!(rig.cache.held(), (3, 1));
+}

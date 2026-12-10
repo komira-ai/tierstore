@@ -422,7 +422,7 @@ impl CachePart {
             .iter()
             .map(|policy| (policy.prefix.clone(), policy.ack))
             .collect();
-        check_outbox(&table)?;
+        cache.outbox = check_outbox(&table)?;
         cache.revalidate_after = table.revalidate_after.map(|after| after.0);
         cache.revalidate_prefixes = policy
             .iter()

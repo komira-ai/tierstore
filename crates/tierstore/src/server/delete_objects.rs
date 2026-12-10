@@ -1,5 +1,8 @@
 //! DeleteObjects (`POST /<bucket>?delete`): up to 1000 keys in one call, each deleted by the
-//! single-key path ([`Backend::delete`](crate::Backend::delete)), with a result for each.
+//! single-key path ([`Backend::delete`](crate::Backend::delete)), with a result for each. A key
+//! whose policy writes it behind is deleted in the outbox, as a single delete of it would be
+//! (`ops::behind`), and a key with a record in the outbox that is not deleted there is
+//! `SlowDown`: its delete through would go around the record.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -17,7 +20,9 @@ use crate::journal::is_reserved;
 use super::Server;
 use super::detached::detached;
 use super::digests::Algorithm;
+use super::ops::ack::{WriteBehind, behind_of};
 use super::ops::placed::read_only;
+use super::outbox::node::{Reserve, Slot};
 use super::reply::{Answer, S3Error, xml_answer};
 use super::request::{BoxError, Check, Reader};
 use super::xml::{self, Outcome};
@@ -36,9 +41,30 @@ enum Plan {
     Refuse(Outcome),
 }
 
+/// Where the delete of one key goes.
+enum Way {
+    /// Through the backend.
+    Through,
+    /// Into the outbox, in this place.
+    Behind(WriteBehind, Slot),
+    /// Nowhere: the key has a record in the outbox that a delete through would go around.
+    Held,
+}
+
 /// The outcome of the delete of one key.
-async fn delete_one(backend: &dyn crate::Backend, key: &str) -> Outcome {
-    match backend.delete(key).await {
+async fn delete_one(backend: &dyn crate::Backend, key: &str, way: Way) -> Outcome {
+    let deleted = match way {
+        Way::Through => backend.delete(key).await,
+        Way::Behind(write, slot) => {
+            let behind = &write.behind;
+            write.outbox.delete(slot, behind, key).await.map(drop)
+        }
+        Way::Held => {
+            let why = format!("{key} has a write behind that has not reached the upstream yet");
+            Err(Error::SlowDown(why))
+        }
+    };
+    match deleted {
         Ok(()) => Outcome::Deleted,
         Err(error) => failed(error),
     }
@@ -115,22 +141,25 @@ impl Server {
             .map(|object| plan(object, self.placed(&object.key)))
             .collect();
         let mut seen = HashSet::new();
-        let doomed: Vec<String> = asked
+        let doomed: Vec<(String, Way)> = asked
             .objects
             .iter()
             .zip(&plans)
             .filter(|(_, plan)| matches!(plan, Plan::Delete))
             .filter(|(object, _)| seen.insert(object.key.clone()))
-            .map(|(object, _)| object.key.clone())
+            .map(|(object, _)| {
+                let way = self.way_of(&object.key);
+                (object.key.clone(), way)
+            })
             .collect();
         let slot = self.detached_slot()?;
         let backend = Arc::clone(&self.backend);
         let width = self.config.delete_concurrency.max(1);
         let done = detached(slot, async move {
-            let deletes = doomed.into_iter().map(|key| {
+            let deletes = doomed.into_iter().map(|(key, way)| {
                 let backend = Arc::clone(&backend);
                 async move {
-                    let outcome = delete_one(backend.as_ref(), &key).await;
+                    let outcome = delete_one(backend.as_ref(), &key, way).await;
                     (key, outcome)
                 }
             });
@@ -158,6 +187,23 @@ impl Server {
             .collect();
         let xml = xml::delete_result(&results, asked.quiet);
         Ok(xml_answer(StatusCode::OK, xml))
+    }
+}
+
+impl Server {
+    /// Where the delete of `key` goes: behind where its policy's level and the outbox say so.
+    fn way_of(&self, key: &str) -> Way {
+        if let Some(write) = behind_of(&self.config, key, None) {
+            return match write.outbox.reserve(key) {
+                Reserve::Behind(slot) => Way::Behind(write, slot),
+                Reserve::Held => Way::Held,
+                Reserve::Through => Way::Through,
+            };
+        }
+        match self.outbox() {
+            Some(outbox) if outbox.has_record(key) => Way::Held,
+            _ => Way::Through,
+        }
     }
 }
 

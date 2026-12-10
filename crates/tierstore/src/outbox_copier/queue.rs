@@ -49,6 +49,9 @@ pub(super) struct Queue {
     delayed: BTreeSet<(u64, Seq)>,
     in_flight: usize,
     counts: Counts,
+    /// The records that passed since [`Queue::take_passed`] was last called, in the order they
+    /// passed: at most one entry per record taken since then.
+    passed: Vec<(Seq, Passed)>,
 }
 
 impl Queue {
@@ -63,6 +66,7 @@ impl Queue {
             delayed: BTreeSet::new(),
             in_flight: 0,
             counts: Counts::default(),
+            passed: Vec::new(),
         }
     }
 
@@ -213,6 +217,10 @@ impl Queue {
         self.counts
     }
 
+    pub(super) fn take_passed(&mut self) -> Vec<(Seq, Passed)> {
+        std::mem::take(&mut self.passed)
+    }
+
     fn is_waiting(&self, seq: Seq) -> bool {
         let state = self.records.get(&seq).map(|entry| &entry.state);
         matches!(state, Some(State::Waiting { .. }))
@@ -246,6 +254,7 @@ impl Queue {
             Passed::Deleted => &mut self.counts.deleted,
         };
         *count += 1;
+        self.passed.push((seq, how));
         let Record { key, group, .. } = record;
         // Every record is in its group's set and its key's chain, so neither entry is made here.
         let seqs = self.groups.entry(group.clone()).or_default();
