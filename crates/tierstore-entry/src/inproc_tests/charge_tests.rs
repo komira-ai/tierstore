@@ -511,6 +511,35 @@ fn a_held_entry_is_never_let_go() {
     assert_eq!(held(&m, Descriptors), FDS_PER_ENTRY);
 }
 
+/// Asserts that an entry a holder holds is in use to the sweep's look even before its lease is
+/// marked (the moment between `hold` counting the holder and marking the lease, made here by
+/// unmarking it), and that only the store references: the sweep skips it without asking to let it
+/// go. Catches an in-use look that counts the references alone and leaves the held entry to the
+/// let-go's own check.
+#[test]
+fn a_held_entry_whose_lease_is_not_yet_marked_is_in_use() {
+    let dir = scratch("inproc-charge-held-unmarked");
+    let m = Manager::builder()
+        .budget(Descriptors, FDS_PER_ENTRY, "test")
+        .build();
+    let s = charged(&dir, &m);
+    let e = open(&s, "p", MIB);
+    e.hold(HolderId(1));
+    e.charged().held(false);
+    drop(e);
+    let asked = Arc::new(Mutex::new(false));
+    let seen = asked.clone();
+    s.kind().before_let_go(move || *seen.lock().unwrap() = true);
+    let report = m.sweep();
+    assert_eq!((report.let_go, report.skipped_in_use), (0, 1));
+    assert!(
+        !*asked.lock().unwrap(),
+        "the sweep asked to let a held entry go"
+    );
+    assert!(s.get(&pack("p")).is_some());
+    assert_eq!(held(&m, Descriptors), FDS_PER_ENTRY);
+}
+
 /// Asserts that once the store is dropped, a sweep lets go of none of the entries a reference
 /// still holds, and counts none in use by the census. Catches a kind that outlives its store and
 /// reaches for its map.

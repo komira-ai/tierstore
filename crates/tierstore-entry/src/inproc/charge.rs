@@ -146,7 +146,7 @@ impl Charged {
     }
 
     /// Marks the charge in use exactly while a holder holds the entry (`held`), or not.
-    pub(super) fn held(&self, held: bool) {
+    pub(crate) fn held(&self, held: bool) {
         self.lease.set_in_use(held);
     }
 
