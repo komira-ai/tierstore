@@ -6,7 +6,7 @@
 //! [local_cache]
 //! upstream_level = "cold"          # the upstream is the final store (left out: "hot")
 //!
-//! [local_cache.outbox]             # needs write_through = true; this release writes nothing behind
+//! [local_cache.outbox]             # needs write_through = true; no prefix is open to it yet
 //! path   = "/var/lib/tierstore-outbox"
 //! budget = "20GiB"
 //!
@@ -29,7 +29,9 @@
 //! whose cache's upstream is the node's own proxy, which answers when its hot tier has a write.
 //! `[local_cache.outbox]` needs `write_through = true` (left out or given, in a file with
 //! `[hot_store]`), an absolute `path` that is not the cache directory, inside it or around it,
-//! and a `budget` above zero. It is read and checked, and this release makes no directory of it.
+//! and a `budget` above zero. The node opens it at start once its cache holds the lock: it replays
+//! the directory if one is there, and makes it with the first write behind, which no write is
+//! while no prefix is open, so this release makes no directory of it.
 
 use std::path::PathBuf;
 
@@ -41,6 +43,7 @@ use crate::server::config_cache::LocalCacheTable;
 use crate::server::config_combined::normalised;
 use crate::server::config_policy::Policy;
 use crate::server::config_units::Size;
+use crate::server::outbox::node::OutboxSettings;
 
 /// The one value of `policy.writers`.
 const NODE: &str = "node";
@@ -124,9 +127,11 @@ pub(in crate::server) fn upstream_level(
 }
 
 /// Refuses the `[local_cache.outbox]` of `table` if it cannot be the outbox of the cache.
-pub(in crate::server) fn check_outbox(table: &LocalCacheTable) -> Result<(), ConfigError> {
+pub(in crate::server) fn check_outbox(
+    table: &LocalCacheTable,
+) -> Result<Option<OutboxSettings>, ConfigError> {
     let Some(outbox) = &table.outbox else {
-        return Ok(());
+        return Ok(None);
     };
     if table.write_through != Some(true) {
         let why = "a node writes behind only the writes it takes: it needs write_through = true";
@@ -147,7 +152,7 @@ pub(in crate::server) fn check_outbox(table: &LocalCacheTable) -> Result<(), Con
         let why = "must not be the cache directory, inside it or around it: the outbox has a directory of its own";
         return Err(invalid(&format!("{OUTBOX}.path"), why));
     }
-    Ok(())
+    Ok(Some(OutboxSettings::at(path)))
 }
 
 #[cfg(test)]
