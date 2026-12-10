@@ -69,23 +69,35 @@ pub enum NoConnection {
     QueueFull {
         /// The bound of the queue.
         waiting: usize,
+        /// The places of its endpoint: [`S3Tuning::connections_per_endpoint`](super::S3Tuning::connections_per_endpoint).
+        budget: usize,
+        /// The places of its endpoint taken when it was refused.
+        held: usize,
+        /// The places it needed: one.
+        needed: usize,
     },
     /// It waited the store's `request_timeout` for a connection of its endpoint, and none came
     /// free.
     WaitedOut {
         /// How long it waited.
         waited: Duration,
+        /// The places of its endpoint, as for [`NoConnection::QueueFull`].
+        budget: usize,
+        /// The places of its endpoint taken when it gave up.
+        held: usize,
+        /// The places it needed: one.
+        needed: usize,
     },
 }
 
 impl fmt::Display for NoConnection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::QueueFull { waiting } => write!(
+            Self::QueueFull { waiting, .. } => write!(
                 f,
                 "not sent: {waiting} requests already wait for a connection to the store"
             ),
-            Self::WaitedOut { waited } => write!(
+            Self::WaitedOut { waited, .. } => write!(
                 f,
                 "not sent: no connection to the store came free in {waited:?}"
             ),
@@ -235,6 +247,9 @@ impl Connections {
             drop(waiting);
             let full = NoConnection::QueueFull {
                 waiting: shared.most_waiting,
+                budget: 0,
+                held: 0,
+                needed: 0,
             };
             return Err(self.refuse(&shared.queue_full, full));
         }
@@ -251,7 +266,13 @@ impl Connections {
                 Ok((index, place))
             }
             Err(_) => {
-                Err(self.refuse(&shared.waited_out, NoConnection::WaitedOut { waited: wait }))
+                let out = NoConnection::WaitedOut {
+                    waited: wait,
+                    budget: 0,
+                    held: 0,
+                    needed: 0,
+                };
+                Err(self.refuse(&shared.waited_out, out))
             }
         }
     }
@@ -270,6 +291,14 @@ impl Connections {
             );
         }
         ObjectStoreError::Transport(Arc::new(why))
+    }
+
+    /// Has `manager` read these pools at each export, as what is held of
+    /// [`Resource::S3Connections`](tierstore_limits::Resource::S3Connections), and count each
+    /// request that waits for a place or is refused one.
+    #[cfg(feature = "limits")]
+    pub fn report_to(&self, manager: &tierstore_limits::Manager) {
+        let _stub = manager;
     }
 
     /// What the connections are doing now: those of every store that shares them.

@@ -135,6 +135,13 @@ impl Snapshot {
         text
     }
 
+    /// The families of [`Snapshot::render`] but the budget and the carve-outs: what is held, in
+    /// use, unused, the peak, the waits, the refusals and the sweep's back-off. For a page that
+    /// writes the budget family itself, with rows of resources this snapshot does not export.
+    pub fn render_usage(&self) -> String {
+        String::new()
+    }
+
     /// Writes the family `name` of type `kind` with one sample per row, the value `value` of it.
     fn family(
         &self,

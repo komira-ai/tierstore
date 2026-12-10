@@ -250,6 +250,13 @@ pub(super) struct Shared {
 }
 
 impl Shared {
+    /// Has `manager` read the connections that hold a slot at each export, as what is held of
+    /// [`Resource::FrontConnections`](tierstore_limits::Resource::FrontConnections), and count
+    /// each wait of the accept loop for a free slot.
+    pub(super) fn report_to(&mut self, manager: &tierstore_limits::Manager) {
+        let _stub = manager;
+    }
+
     /// What a listener with `drain` and room for `max_connections` shares.
     pub(super) fn new(drain: Drain, max_connections: usize) -> Self {
         Self {

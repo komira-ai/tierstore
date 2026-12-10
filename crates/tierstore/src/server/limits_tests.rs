@@ -704,3 +704,50 @@ fn the_family_names_are_those_of_the_limits_crate() {
         (tierstore_limits::BUDGET, tierstore_limits::CARVED)
     );
 }
+
+/// What the machine carves out of the descriptors for `user`; 0 for a user it does not have.
+fn carved_for(machine: &Machine, user: &str) -> u64 {
+    machine
+        .carves
+        .iter()
+        .find(|(u, _)| *u == user)
+        .map_or(0, |(_, n)| *n)
+}
+
+/// Asserts that the budgets of the S3 and the front connections are what the role's settings bound
+/// them to, and that the carve-outs of their descriptors follow them: two per S3 slot, one per
+/// front connection, the OCI front's included. A storage node (three pools of 64, the S3 front's
+/// 8,192 and an OCI front of 16), a cache node with two upstream endpoints and a front of 100, and
+/// the same node with its front raised to 300 and an OCI front of 64. Catches a bound raised in
+/// the settings without the carve-out following, or the other way round, since both come from
+/// the same settings.
+#[test]
+fn carve_out_matches_the_connection_settings() {
+    let cache = format!("{SERVER}{CACHE}{COLD_S3}");
+    let raised = format!(
+        "{}{}",
+        cache.replace("max_connections = 100", "max_connections = 300"),
+        oci_interface("127.0.0.1:0", "")
+    );
+    for (text, slots, front) in [
+        (GOLDEN.to_owned(), 3 * 64, 8192 + 16),
+        (cache, 128, 100),
+        (raised, 128, 300 + 64),
+    ] {
+        let machine = read(&Fake::linux(1_048_576), &fixed_of(&text));
+        let manager = machine.manager();
+        let s3 = manager.row(Resource::S3Connections);
+        let fronts = manager.row(Resource::FrontConnections);
+        assert_eq!((s3.budget, fronts.budget), (slots, front), "{text}");
+        assert_eq!(carved_for(&machine, "s3"), 2 * s3.budget, "{text}");
+        assert_eq!(
+            carved_for(&machine, "front") + carved_for(&machine, "oci_front"),
+            fronts.budget,
+            "{text}"
+        );
+        assert_eq!(
+            (s3.source.as_str(), fronts.source.as_str()),
+            ("settings", "settings")
+        );
+    }
+}
