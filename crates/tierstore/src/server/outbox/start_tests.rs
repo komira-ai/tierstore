@@ -99,8 +99,14 @@ async fn a_cache_without_its_lock_opens_no_outbox() {
     });
     let holder = rig.locked();
     let reader = rig.locked();
-    holder.open_outbox().await.unwrap();
-    reader.open_outbox().await.unwrap();
+    holder
+        .open_outbox(tierstore_limits::Manager::unlimited())
+        .await
+        .unwrap();
+    reader
+        .open_outbox(tierstore_limits::Manager::unlimited())
+        .await
+        .unwrap();
     assert!(holder.outbox().is_some());
     assert!(reader.outbox().is_none());
 }
@@ -122,7 +128,10 @@ async fn an_outbox_budget_past_its_file_system_beside_the_cache_is_refused_at_st
     let total = cache_budget + 999;
     rig.disk.set_space(total, total);
     let cache = rig.locked();
-    let refused = cache.open_outbox().await.unwrap_err();
+    let refused = cache
+        .open_outbox(tierstore_limits::Manager::unlimited())
+        .await
+        .unwrap_err();
     assert_eq!(
         refused.to_string(),
         format!(
@@ -136,6 +145,9 @@ async fn an_outbox_budget_past_its_file_system_beside_the_cache_is_refused_at_st
     let total = rig.cache.config().budget + 1000;
     rig.disk.set_space(total, total);
     let cache = rig.locked();
-    cache.open_outbox().await.unwrap();
+    cache
+        .open_outbox(tierstore_limits::Manager::unlimited())
+        .await
+        .unwrap();
     assert!(cache.outbox().is_some());
 }

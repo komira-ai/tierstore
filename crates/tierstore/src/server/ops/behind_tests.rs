@@ -561,7 +561,7 @@ async fn a_write_behind_put_past_each_bound_is_written_through() {
             reply.body
         );
         if reason == Through::Age {
-            rig.clock.advance(Duration::from_secs(61));
+            rig.clock.advance(61_000);
         }
         let unpassed = node.outbox.unpassed();
         let through = node.put("wb/c", &[DISK], b"through").await;

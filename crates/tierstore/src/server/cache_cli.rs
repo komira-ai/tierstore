@@ -496,7 +496,9 @@ pub(super) async fn serve_front(
 ) -> Result<Drained, Error> {
     config.cache = Some(cache.clone());
     // The outbox replays and its copier runs from here; the fronts write behind into it.
-    cache.open_outbox().await?;
+    cache
+        .open_outbox(super::runtime::limits::manager().clone())
+        .await?;
     // Polled by a start that waits for the lock of its mount, and by the fronts once they serve.
     #[cfg(target_os = "linux")]
     let mut stop: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(stop);

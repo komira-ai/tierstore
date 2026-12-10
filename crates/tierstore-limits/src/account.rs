@@ -28,8 +28,8 @@ pub(crate) struct Account {
     budget: AtomicU64,
     /// The thousandths of `budget` this process has (less than 1000 during a hand-over).
     share: AtomicU32,
-    /// The thousandths of the effective budget a reservation may fill (fixed at build).
-    admit: u32,
+    /// The thousandths of the effective budget a reservation may fill.
+    admit: AtomicU32,
     /// The sum of the carve-outs taken from the budget.
     carved: AtomicU64,
     held: AtomicU64,
@@ -73,7 +73,7 @@ impl Account {
         Account {
             budget: AtomicU64::new(budget),
             share: AtomicU32::new(WHOLE),
-            admit: admit.min(WHOLE),
+            admit: AtomicU32::new(admit.min(WHOLE)),
             carved: AtomicU64::new(0),
             held: AtomicU64::new(0),
             in_use: AtomicU64::new(0),
@@ -90,6 +90,11 @@ impl Account {
 
     pub(crate) fn set_budget(&self, n: u64) {
         self.budget.store(n, Ordering::Release);
+        self.unstick();
+    }
+
+    pub(crate) fn set_admit(&self, permille: u32) {
+        self.admit.store(permille.min(WHOLE), Ordering::Release);
         self.unstick();
     }
 
@@ -113,7 +118,7 @@ impl Account {
 
     /// The most a reservation may bring `held` to.
     pub(crate) fn limit(&self) -> u64 {
-        permille(self.effective(), self.admit)
+        permille(self.effective(), self.admit.load(Ordering::Acquire))
     }
 
     /// Whether `n` more would keep `held` within the admission limit now.

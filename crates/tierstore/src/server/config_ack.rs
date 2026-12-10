@@ -7,8 +7,11 @@
 //! upstream_level = "cold"          # the upstream is the final store (left out: "hot")
 //!
 //! [local_cache.outbox]             # needs write_through = true; no prefix is open to it yet
-//! path   = "/var/lib/tierstore-outbox"
-//! budget = "20GiB"
+//! path        = "/var/lib/tierstore-outbox"
+//! budget      = "20GiB"
+//! high_water  = 80                 # percent of the budget past which a write goes through
+//! max_records = 1000000            # the records not yet copied
+//! max_age     = "60s"              # the age of the oldest record not yet copied
 //!
 //! [[policy]]
 //! prefix = "tables/"
@@ -29,10 +32,14 @@
 //! whose cache's upstream is the node's own proxy, which answers when its hot tier has a write.
 //! `[local_cache.outbox]` needs `write_through = true` (left out or given, in a file with
 //! `[hot_store]`), an absolute `path` that is not the cache directory, inside it or around it,
-//! and a `budget` above zero. The node opens it at start once its cache holds the lock: it replays
-//! the directory if one is there, and makes it with the first write behind, which no write is
-//! while no prefix is open, so this release makes no directory of it.
+//! and a `budget` above zero. Its bounds (`docs/design/ack-levels.md` 7.3) are `high_water`, a
+//! percent from 1 to 100 (80 if left out), `max_records`, at least 1 (1,000,000), and `max_age`,
+//! above zero (`60s`). The node opens it at start once its cache holds the lock, and refuses to
+//! start with a `budget` larger than its file system less the cache's `budget` when the two share
+//! one: it replays the directory if one is there, and makes it with the first write behind, which
+//! no write is while no prefix is open, so this release makes no directory of it.
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -42,7 +49,7 @@ use crate::server::config::{ConfigError, invalid, require, within};
 use crate::server::config_cache::LocalCacheTable;
 use crate::server::config_combined::normalised;
 use crate::server::config_policy::Policy;
-use crate::server::config_units::Size;
+use crate::server::config_units::{Dur, Size};
 use crate::server::outbox::node::OutboxSettings;
 
 /// The one value of `policy.writers`.
@@ -61,6 +68,16 @@ pub(in crate::server) struct OutboxTable {
     /// The bytes the outbox may hold.
     #[serde(default)]
     pub budget: Option<Size>,
+    /// The percent of `budget` past which a write goes through (80 if left out).
+    #[serde(default)]
+    pub high_water: Option<u8>,
+    /// The most records not yet copied (1,000,000 if left out).
+    #[serde(default)]
+    pub max_records: Option<u64>,
+    /// The age of the oldest record not yet copied past which a write goes through (`60s` if
+    /// left out).
+    #[serde(default)]
+    pub max_age: Option<Dur>,
 }
 
 /// Refuses the `ack`, `writers` and `order` of `policy`, whose keys are named `key.<name>`
@@ -152,7 +169,26 @@ pub(in crate::server) fn check_outbox(
         let why = "must not be the cache directory, inside it or around it: the outbox has a directory of its own";
         return Err(invalid(&format!("{OUTBOX}.path"), why));
     }
-    Ok(Some(OutboxSettings::at(path)))
+    let mut settings = OutboxSettings::at(path, budget);
+    if let Some(high_water) = outbox.high_water {
+        settings.high_water = within(OUTBOX, "high_water", high_water, 1, 100)?;
+    }
+    if let Some(max_records) = outbox.max_records {
+        let most = u64::try_from(usize::MAX).unwrap_or(u64::MAX);
+        let max_records = within(OUTBOX, "max_records", max_records, 1, most)?;
+        let max_records = usize::try_from(max_records)
+            .ok()
+            .and_then(NonZeroUsize::new);
+        settings.copier.max_records = max_records.unwrap_or(settings.copier.max_records);
+    }
+    if let Some(Dur(max_age)) = outbox.max_age {
+        if max_age.is_zero() {
+            let why = "must be above zero: a record not yet copied is never too old at once";
+            return Err(invalid(&format!("{OUTBOX}.max_age"), why));
+        }
+        settings.max_age = max_age;
+    }
+    Ok(Some(settings))
 }
 
 #[cfg(test)]

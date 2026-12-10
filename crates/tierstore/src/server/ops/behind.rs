@@ -14,6 +14,12 @@
 //! write behind the outbox cannot take while the key has a record. (The barriers of slice 9 make
 //! such a write wait instead.)
 //!
+//! Past a bound of the outbox (7.3) a write behind goes through, answered at the upstream's
+//! level, which `x-tierstore-ack` names; a write of a key with a record not yet passed is written
+//! behind past the bound while the outbox's budget has room. At the budget, such a write, and
+//! while the upstream refuses the copies any write behind, is `503 SlowDown` with `Retry-After`,
+//! naming the limit; nothing of it is stored.
+//!
 //! A `GET` or `HEAD` asks the outbox first: a live record is served from its lane, whole or by
 //! range, with its SHA-256 as the `ETag`, its conditions judged against it, and its level in
 //! `x-tierstore-ack`; a delete not yet passed is `404`, whatever the upstream holds.
@@ -32,7 +38,7 @@ use super::{
     refuse_reserved, refuse_unstorable,
 };
 use crate::server::Server;
-use crate::server::outbox::node::{Found, Outbox, Reserve, Slot};
+use crate::server::outbox::node::{Found, Outbox, Reserve, Slot, held_back};
 use crate::server::reply::{Answer, S3Error, answer};
 use crate::server::request::{BoxError, Check, Query, Reader, Refused, Target, header, pieces};
 use crate::{Error, Window};
@@ -43,10 +49,14 @@ pub(super) struct Taken {
     slot: Slot,
 }
 
+/// The refusal of a write of `key` for the reason `why`: `503 SlowDown` with `Retry-After`.
+fn refused(why: String) -> S3Error {
+    S3Error::from(Error::SlowDown(why))
+}
+
 /// The refusal of a write through of `key`, which has a record not yet passed.
 fn held(key: &str) -> S3Error {
-    let why = format!("{key} has a write behind that has not reached the upstream yet");
-    S3Error::from(Error::SlowDown(why))
+    refused(held_back(key))
 }
 
 impl Server {
@@ -61,7 +71,7 @@ impl Server {
     ///
     /// # Errors
     /// `503 SlowDown` for a write of a key with a record not yet passed that does not go behind,
-    /// or a copy from such a key.
+    /// or a copy from such a key, and for a write behind the outbox refuses at its budget.
     pub(super) fn taken_behind(
         &self,
         parts: &Parts,
@@ -86,10 +96,10 @@ impl Server {
             ) | (&Method::DELETE, false, _, _)
         );
         if goes && let Some(write) = behind {
-            return match write.outbox.reserve(key) {
+            return match write.outbox.reserve(&write.behind, key) {
                 Reserve::Behind(slot) => Ok(Some(Taken { write, slot })),
-                Reserve::Held => Err(held(key)),
-                Reserve::Through => Ok(None),
+                Reserve::Refused(why) => Err(refused(why)),
+                Reserve::Through(_) => Ok(None),
             };
         }
         let writes_key = match *method {

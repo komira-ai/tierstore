@@ -22,7 +22,7 @@ use super::detached::detached;
 use super::digests::Algorithm;
 use super::ops::ack::{WriteBehind, behind_of};
 use super::ops::placed::read_only;
-use super::outbox::node::{Reserve, Slot};
+use super::outbox::node::{Reserve, Slot, held_back};
 use super::reply::{Answer, S3Error, xml_answer};
 use super::request::{BoxError, Check, Reader};
 use super::xml::{self, Outcome};
@@ -47,8 +47,10 @@ enum Way {
     Through,
     /// Into the outbox, in this place.
     Behind(WriteBehind, Slot),
-    /// Nowhere: the key has a record in the outbox that a delete through would go around.
-    Held,
+    /// Nowhere, for the reason given: the key has a record in the outbox that a delete through
+    /// would go around, and the outbox takes no other; or the outbox is at its budget and the
+    /// upstream refuses its copies.
+    Refused(String),
 }
 
 /// The outcome of the delete of one key.
@@ -59,10 +61,7 @@ async fn delete_one(backend: &dyn crate::Backend, key: &str, way: Way) -> Outcom
             let behind = &write.behind;
             write.outbox.delete(slot, behind, key).await.map(drop)
         }
-        Way::Held => {
-            let why = format!("{key} has a write behind that has not reached the upstream yet");
-            Err(Error::SlowDown(why))
-        }
+        Way::Refused(why) => Err(Error::SlowDown(why)),
     };
     match deleted {
         Ok(()) => Outcome::Deleted,
@@ -194,14 +193,14 @@ impl Server {
     /// Where the delete of `key` goes: behind where its policy's level and the outbox say so.
     fn way_of(&self, key: &str) -> Way {
         if let Some(write) = behind_of(&self.config, key, None) {
-            return match write.outbox.reserve(key) {
+            return match write.outbox.reserve(&write.behind, key) {
                 Reserve::Behind(slot) => Way::Behind(write, slot),
-                Reserve::Held => Way::Held,
-                Reserve::Through => Way::Through,
+                Reserve::Refused(why) => Way::Refused(why),
+                Reserve::Through(_) => Way::Through,
             };
         }
         match self.outbox() {
-            Some(outbox) if outbox.has_record(key) => Way::Held,
+            Some(outbox) if outbox.has_record(key) => Way::Refused(held_back(key)),
             _ => Way::Through,
         }
     }
