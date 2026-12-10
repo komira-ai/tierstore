@@ -7,7 +7,12 @@
 //!   as for a process that is slow to accept; nothing is refused or reset. Each open connection
 //!   holds its task, hyper's buffers and the request on it. The connections that the closing door
 //!   of a drain takes are not held to the bound: it closes them. Gauge:
-//!   `tierstore_s3_connections_open`.
+//!   `tierstore_s3_connections_open`. With the process's resource manager (`config.limits`), the
+//!   open connections are also what the manager shows held, all in use, of the front connections
+//!   (`tierstore_resource_held{resource="front_connections"}`), read when `/metricz` is rendered,
+//!   and each time the accept loop finds the most open and waits is counted there as a wait
+//!   (`tierstore_resource_waits_total`), never as a refusal. The OCI front reports into the same
+//!   account (`oci/listener.rs`).
 //! - **Reads.** At most [`ServerConfig::max_concurrent_reads`] (`server.max_concurrent_reads`)
 //!   GETs of an object hold a permit at once, from before the object is opened until the body of
 //!   the answer ends, fails or is dropped with its connection. A read holds what its backend
@@ -40,10 +45,11 @@
 //! `tierstore_s3_bodies_limit` (`server.max_concurrent_puts`).
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use hyper::body::Body;
+use tierstore_limits::{Manager, Resource};
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::Server;
@@ -99,6 +105,9 @@ impl Server {
     /// Resolves once fewer than [`ServerConfig::max_connections`] connections are open, so that
     /// the accept loop may take one more. A connection that closes wakes it (`Connected`).
     pub(super) async fn room_for_a_connection(&self) {
+        if self.open_connections() >= self.config.max_connections {
+            note_accept_wait(self.config.limits.as_ref());
+        }
         loop {
             // Made and enabled before the look, so that a close between the look and the wait is
             // not missed.
@@ -170,6 +179,36 @@ impl Server {
         let (running, turned_away) = self.detached_counts();
         text.push_str(&detached_families(running, turned_away));
         text
+    }
+}
+
+/// The count of the S3 front's open connections, which `limits`, the process's resource manager
+/// when the server has one, reads at each export as what the front holds of its connections. The
+/// manager keeps the count for its life, and adds that of every server made with it: the binary
+/// makes one S3 front per process, whose `front` carve-out this is.
+pub(super) fn open_count(limits: Option<&Manager>) -> Arc<AtomicUsize> {
+    let open = Arc::new(AtomicUsize::new(0));
+    if let Some(manager) = limits {
+        watch_front(manager, Arc::clone(&open));
+    }
+    open
+}
+
+/// Has `manager` read `open`, the connections of a front, at each export as what is held of the
+/// front connections, all of it in use (a connection is in use while its task is open).
+pub(in crate::server) fn watch_front(manager: &Manager, open: Arc<AtomicUsize>) {
+    let read = move || {
+        let open = u64::try_from(open.load(Ordering::SeqCst)).unwrap_or(u64::MAX);
+        (open, open)
+    };
+    manager.watch(Resource::FrontConnections, Arc::new(read));
+}
+
+/// Counts in `manager`, if the front has one, a wait of a front's accept loop for room: a wait of
+/// the front connections, never a refusal (the client waits in the listening socket's backlog).
+pub(in crate::server) fn note_accept_wait(manager: Option<&Manager>) {
+    if let Some(manager) = manager {
+        manager.note_wait(Resource::FrontConnections);
     }
 }
 

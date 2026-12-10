@@ -181,11 +181,16 @@ async fn a_read_past_the_queue_is_refused_at_once_unsent_and_counted() {
             Err(error) if no_connection(&error).is_some() => {
                 assert_eq!(
                     error.to_string(),
-                    "request to the store failed: not sent: 2 requests already wait for a connection to the store"
+                    "request to the store failed: not sent: s3_connections of its endpoint: budget 1, held 1, needed 1: 2 requests already wait for a connection to the store"
                 );
                 assert_eq!(
                     no_connection(&error),
-                    Some(NoConnection::QueueFull { waiting: 2 })
+                    Some(NoConnection::QueueFull {
+                        waiting: 2,
+                        budget: 1,
+                        held: 1,
+                        needed: 1
+                    })
                 );
                 refused += 1;
             }
@@ -226,12 +231,15 @@ async fn a_held_answer_holds_its_connection_until_it_is_dropped() {
     let error = store.get_range(&object, range()).await.unwrap_err();
     assert_eq!(
         error.to_string(),
-        "request to the store failed: not sent: no connection to the store came free in 300ms"
+        "request to the store failed: not sent: s3_connections of its endpoint: budget 1, held 1, needed 1: no connection to the store came free in 300ms"
     );
     assert_eq!(
         no_connection(&error),
         Some(NoConnection::WaitedOut {
-            waited: Duration::from_millis(300)
+            waited: Duration::from_millis(300),
+            budget: 1,
+            held: 1,
+            needed: 1
         })
     );
     assert_eq!(store.connection_counts().waited_out, 1);
@@ -271,7 +279,10 @@ async fn stores_that_share_their_connections_take_them_from_one_pool() {
     assert_eq!(
         no_connection(&error),
         Some(NoConnection::WaitedOut {
-            waited: Duration::from_millis(300)
+            waited: Duration::from_millis(300),
+            budget: 1,
+            held: 1,
+            needed: 1
         })
     );
     assert_eq!(first.connection_counts(), second.connection_counts());

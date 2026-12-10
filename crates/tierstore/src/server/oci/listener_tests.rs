@@ -840,3 +840,57 @@ async fn the_oci_bind_listens_with_the_backlog_in_its_limits() {
     let at = listener.local_addr().expect("an address");
     assert!(established_unaccepted(at, 6).await > 3, "{at}");
 }
+
+/// Asserts that the OCI front reports into the same account as the S3 front: what its accept
+/// loop holds of the front connections is its connections that hold a slot, read at each export,
+/// and the loop's wait for a free slot is counted in `waits_total` once, never as a refusal. With
+/// a bound of one and two connections ready, the loop serves the first and then finds every slot
+/// taken. Catches an OCI front whose connections or gate waits are not in the front's account.
+#[tokio::test(start_paused = true)]
+async fn the_oci_front_reports_into_the_front_connections() {
+    use tierstore_limits::{Manager, Resource};
+    let manager = Manager::unlimited();
+    let (front, mut limits) = plain_front();
+    limits.header_timeout = Duration::from_secs(60);
+    let mut shared = Shared::new(drain_of(&front, limits), 1);
+    shared.report_to(&manager);
+    let (first, _one) = pair().await;
+    let (second, _two) = pair().await;
+    let held = Held {
+        held: Vec::new(),
+        ready: vec![second, first],
+        counted: AtomicBool::new(false),
+    };
+    let (_stop, stopped) = watch::channel(false);
+    let looping = tokio::spawn(accept_loop(held, None, front, limits, stopped, shared));
+    let row = || manager.row(Resource::FrontConnections);
+    while row().waits == 0 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        (row().held, row().in_use, row().waits, row().refusals),
+        (1, 1, 1, 0)
+    );
+    looping.abort();
+}
+
+/// Asserts that a bound listener reporting to the process's manager is exported in the front
+/// connections, holding none before it serves. Catches a listener the binary builds whose
+/// connections never reach the manager.
+#[tokio::test]
+async fn a_listener_reporting_to_a_manager_is_exported_in_the_front_connections() {
+    use tierstore_limits::{Manager, Resource};
+    let manager = Manager::unlimited();
+    let (front, limits) = plain_front();
+    let listen: SocketAddr = "127.0.0.1:0".parse().expect("an address");
+    let listener = OciListener::bind_all(&[listen], None, front, limits)
+        .await
+        .expect("a listener")
+        .reporting_to(&manager);
+    let rows = manager.snapshot().rows;
+    let row = rows
+        .iter()
+        .find(|row| row.resource == Resource::FrontConnections);
+    assert_eq!(row.map(|row| (row.held, row.waits)), Some((0, 0)));
+    drop(listener);
+}

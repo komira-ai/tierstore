@@ -23,8 +23,9 @@ s3 = ["dep:objstore-s3"]
 # `server`: the S3 API front of the proxy (the `server` module) and the `tierstore` binary that
 # runs it. Off by default, so the library carries no HTTP stack; the crate's own tests turn it on
 # through the dev-dependency on itself, so the workspace runs build and test it. It turns `s3`
-# on, since the binary's tiers may be S3 buckets; that is why the dependencies of the crate
-# without features, and not those of the whole workspace, are what layering.rs checks.
+# on, since the binary's tiers may be S3 buckets, and `objstore-s3`'s `limits`, so that the
+# process's resource manager reads the pools of the S3 clients; that is why the dependencies of the
+# crate without features, and not those of the whole workspace, are what layering.rs checks.
 server = [
     "dep:arc-swap",
     "dep:base64",
@@ -73,6 +74,7 @@ server = [
     "dep:tracing",
     "dep:libc",
     "dep:vm-memory",
+    "objstore-s3/limits",
     "s3",
     "tokio/macros",
     "tokio/net",

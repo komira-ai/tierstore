@@ -103,5 +103,10 @@ pub(in crate::server) fn s3_backend(
     let backend = backend
         .with_conditional_delete(s3.conditional_delete.unwrap_or(false))
         .with_chunks_waiting(client.chunks_waiting);
+    // The process's manager reads the pools at each export (once for pools that are shared:
+    // `report_to` of pools already reported changes nothing).
+    let manager = crate::server::runtime::limits::manager();
+    let pools = crate::Backend::connections(&backend);
+    pools.iter().for_each(|pools| pools.report_to(manager));
     Ok(backend)
 }
