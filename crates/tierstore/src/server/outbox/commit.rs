@@ -86,11 +86,13 @@ impl GroupCommit {
     }
 
     /// The rounds that have finished.
+    #[cfg(test)]
     pub(crate) fn finished(&self) -> u64 {
         lock(&self.rounds).finished
     }
 
     /// The files written that no round has started to sync yet.
+    #[cfg(test)]
     pub(crate) fn dirty(&self) -> usize {
         lock(&self.rounds).dirty.len()
     }

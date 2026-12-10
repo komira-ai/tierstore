@@ -1,6 +1,6 @@
 # Acknowledgement levels for a put: page cache, local disk, hot tier, cold tier
 
-Status: **proposed, not built.** No code, no format and no configuration change comes with this page; its slices (section 16) are not started. What it says about today was read in the code of `main`; each claim names the file. Figures are marked as in [put-without-lock.md](put-without-lock.md): **measured** (with its source), **inferred** (computed from measured figures or read from code, and how), **estimate** (an assumption with no measurement behind it). No figure on this page was measured on AWS, or on a local NVMe or EBS volume. Configurations A to D are the four shapes of the configuration file ([tierstore-design.md](tierstore-design.md), section 4; summarised in 1.4); rule ids (B8, B16, B20, B22) are those of the repository's `AGENTS.md`; the farm is the project's own build and test machines ([docs/farm.md](../farm.md)).
+Status: **proposed, being built in the slices of section 16.** No code, no format and no configuration change comes with this page; each slice's pull request builds its part. What it says about today was read in the code of `main`; each claim names the file. Figures are marked as in [put-without-lock.md](put-without-lock.md): **measured** (with its source), **inferred** (computed from measured figures or read from code, and how), **estimate** (an assumption with no measurement behind it). No figure on this page was measured on AWS, or on a local NVMe or EBS volume. Configurations A to D are the four shapes of the configuration file ([tierstore-design.md](tierstore-design.md), section 4; summarised in 1.4); rule ids (B8, B16, B20, B22) are those of the repository's `AGENTS.md`; the farm is the project's own build and test machines ([docs/farm.md](../farm.md)).
 
 Two layouts matter on AWS. **Layout 1**: an instance's local NVMe, in front of S3 Express One Zone, in front of S3 Standard, with a put that returns once the bytes are on the NVMe while a background writer copies them on. **Layout 2**: an EBS volume as the local disk, in front of S3 Standard. (An EBS volume in front of Express One Zone pays twice for one zone's durability and is not considered.) Both want a put that is answered before the object is in the upstream store, and a caller who can choose how far it must get first, down to an answer once the bytes are in the page cache, which is Kafka's default. So a put gets **levels** of acknowledgement.
 
@@ -402,7 +402,7 @@ Choices this page makes, each with its reason:
 - **A failed sync stops write-behind until a restart**: a device that dropped acknowledged pages once is not trusted again without an operator.
 - **No full count of `page` writes lost to a power loss**: they may leave no trace; the start names the time after which they may be lost, which is all that is knowable.
 
-## 16. Slices, in build order (one pull request each; none started)
+## 16. Slices, in build order (one pull request each)
 
 Until slice 8, a policy or header asking `page` or `disk` is refused at load or answered `hot`, so nothing a user runs depends on a half-built outbox; each slice's tests build the outbox directly.
 

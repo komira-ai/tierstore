@@ -897,3 +897,72 @@ fn the_plan_keeps_what_it_must_and_deletes_only_what_counts_for_nothing() {
     assert!(!expired(&[], u64::MAX));
     assert!(!expired(&[u64::MAX], u64::MAX));
 }
+
+/// Asserts that a put whose lock lapsed after its list and its manifest were written (its machine
+/// suspended for 16 minutes while the manifest was written, so that only the root was left to
+/// write) takes its lock again before it writes the root, goes over every object again (the pack
+/// is sent once, the list and the manifest are found there), and writes the root `never` once,
+/// after that second pass, leaving no lock. It would catch a root written under a lock that had
+/// lapsed, over a manifest that a collection may have left naming a deleted object.
+#[tokio::test(start_paused = true)]
+async fn a_put_whose_lock_lapsed_before_its_root_takes_it_again_and_checks_every_object_first() {
+    let dir = folder("tree-put-lapse-root", &[("a.txt", 10, b'a')]);
+    let tree = tree_of(&dir);
+    let pack = tree.objects[0].key.clone();
+    let list = format!("cas/l/{}", tree.id);
+    let manifest = format!("cas/l2/{}", tree.id);
+    let never = root(&tree, "never");
+    let clock = Virtual::at(T0);
+    let store = Store::new(&clock);
+    let putter = Actor::new(&store, &clock, 1);
+    let gate = store.gate(Call::Create, &manifest);
+    let put = putter.put(dir.path(), &tree, None);
+    let meanwhile = async {
+        gate.reached.notified().await;
+        assert!(store.keys().contains(&pack));
+        assert!(store.keys().contains(&list));
+        assert!(!store.keys().contains(&manifest));
+        assert!(store.under("cas/roots/").is_empty());
+        clock.jump(16 * MINUTE);
+        gate.go.notify_one();
+    };
+    let (done, ()) = tokio::join!(put, meanwhile);
+    let done = done.unwrap();
+    assert_eq!(
+        done.objects, 3,
+        "the pack, the list and the manifest, once each"
+    );
+    let log = store.log();
+    let created = |key: &str| -> Vec<u16> {
+        log.iter()
+            .filter(|l| l.call == Call::Create && l.key == key)
+            .map(|l| l.status)
+            .collect()
+    };
+    assert_eq!(created(&pack), [200], "sent once");
+    assert_eq!(created(&list), [200, 412], "written again, found there");
+    assert_eq!(created(&manifest), [200, 412], "written again, found there");
+    assert_eq!(created(&never), [200], "the root written once");
+    let locks = log
+        .iter()
+        .filter(|l| l.call == Call::Create && l.key.starts_with("cas/locks/put-"));
+    assert_eq!(locks.count(), 2, "the lock written, then taken again");
+    let heads = log
+        .iter()
+        .filter(|l| l.call == Call::Head && l.key == pack && l.status == 200);
+    assert_eq!(heads.count(), 1, "the second pass looked at the pack");
+    let again = log
+        .iter()
+        .rposition(|l| l.call == Call::Create && l.key == manifest && l.status == 412)
+        .unwrap();
+    let last_root = log
+        .iter()
+        .position(|l| l.call == Call::Create && l.key == never)
+        .unwrap();
+    assert!(again < last_root, "the root came after the second pass");
+    let mut expected = tree_keys(&tree);
+    expected.push(never);
+    expected.sort();
+    assert_eq!(store.keys(), expected);
+    assert!(putter.said().is_empty());
+}

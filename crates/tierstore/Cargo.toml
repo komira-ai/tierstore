@@ -67,6 +67,7 @@ server = [
     "dep:tierstore-metrics",
     "dep:tierstore-mount-client",
     "dep:tierstore-mount-server",
+    "dep:tierstore-outbox-index",
     "dep:tierstore-plan",
     "dep:tierstore-trees-api",
     "dep:tonic",
@@ -156,6 +157,7 @@ tierstore-journal = { workspace = true, optional = true }
 # The process's one resource manager, whose budgets a start reads (`server::limits`).
 tierstore-limits = { workspace = true, optional = true }
 tierstore-metrics = { workspace = true, optional = true }
+tierstore-outbox-index = { workspace = true, optional = true }
 # The generation of a large object, its ETag (`server`).
 tierstore-format = { workspace = true, optional = true }
 # The L2 sidecar of a tree list (`cas/l2/<id>`), the one object of a tree the mount provider reads:
