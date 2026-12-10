@@ -154,7 +154,7 @@ fn a_listing_gives_at_most_the_limit_a_call_and_every_name_once_across_calls() {
 #[test]
 fn directories_told_of_stay_at_the_limit_and_a_forgotten_one_makes_room() {
     let rig = SpaceRig::new("put-most-dirs");
-    locked(&rig.space.state).most_dirs = 3;
+    rig.space.bound_dirs(3);
     let space = &rig.space;
     let cas = space.lookup(ino::PUT, "cas").unwrap().unwrap();
     let prefix = space.lookup(cas.ino, "b").unwrap().unwrap();

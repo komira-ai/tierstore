@@ -46,7 +46,9 @@ use std::time::Duration;
 use rustix::io::Errno;
 use sha2::{Digest as _, Sha256};
 
-use super::bounds::{Gauge, Listings, MOST_PUT_DIRS};
+use tierstore_limits::Lease;
+
+use super::bounds::{Gauge, Listings};
 use super::carry::{Handed, HeldDir};
 use super::changes::{Changes, Topic};
 use super::error::PutError;
@@ -101,6 +103,12 @@ struct Dir {
     lookups: Option<u64>,
     /// Whether `mkdir` made it.
     made: bool,
+    /// When a request last named it, in milliseconds since the epoch.
+    ms: u64,
+    /// Its charge on the manager's list, whose stamp orders the namings (`limits.rs`).
+    lease: Lease,
+    /// What the list's weak handle finds it by, kept for as long as the directory is told of.
+    _told: Arc<limits::Told>,
 }
 
 /// What the lock `state` guards.
@@ -115,16 +123,8 @@ struct State {
     flushed: BTreeSet<u64>,
     /// The count of the opens this process gave out.
     opens: u64,
-    /// The most directories to tell the kernel of ([`MOST_PUT_DIRS`]; a test lowers it).
-    most_dirs: usize,
-    /// The new directories not told of for it since the start.
+    /// The new directories not told of for want of room since the start.
     dirs_refused: u64,
-    /// When a request last named each directory of `dirs`, by inode number (`space_dirs.rs`).
-    used: BTreeMap<u64, dirs::Used>,
-    /// The directories of `used` by the order of their last naming, the least recent first.
-    by_use: BTreeSet<(u64, u64)>,
-    /// The namings of directories since the start, which order `by_use`.
-    ticks: u64,
     /// The directories let go of at the bound since the start.
     dirs_let_go_full: u64,
     /// `dirs_let_go_full` when a sweep last said it.
@@ -159,6 +159,8 @@ pub(in crate::server) struct PutSpace {
     /// The time the deadlines are told by.
     clock: Arc<dyn Clock>,
     state: Mutex<State>,
+    /// The manager the directories told of are charged to, and its budget of them (`limits.rs`).
+    limits: limits::Limits,
     /// What the listings gave, for the node.
     listings: Listings,
     /// The waits of the commits for a release, the end of a commit, or an unlink (`changes.rs`).
@@ -168,8 +170,9 @@ pub(in crate::server) struct PutSpace {
     /// Held by a sweep for the whole of it, and by a hold while it is set, so that no sweep that
     /// began before a hold goes on after it.
     sweeping: Mutex<()>,
-    /// The end of the channel the sweep's thread waits on; dropped with the space, which ends it.
-    sweeper: Mutex<Option<mpsc::Sender<()>>>,
+    /// The end of the channel the sweep's thread waits on, which a crossing of the high mark of the
+    /// directories sends on; dropped with the space, which ends it.
+    sweeper: Mutex<Option<mpsc::SyncSender<()>>>,
     /// The tries of the store's rename a commit made, for the tests of who a change wakes.
     #[cfg(test)]
     pub(super) tries: std::sync::atomic::AtomicU64,
@@ -239,18 +242,16 @@ impl PutSpace {
         (owner, generation): ((u32, u32), u32),
         deadline: Duration,
         clock: Arc<dyn Clock>,
-    ) -> Self {
-        Self {
+    ) -> Arc<Self> {
+        Arc::new_cyclic(|space| Self {
             store,
             uploader,
             owner,
             generation,
             deadline,
             clock,
-            state: Mutex::new(State {
-                most_dirs: MOST_PUT_DIRS,
-                ..State::default()
-            }),
+            state: Mutex::new(State::default()),
+            limits: limits::Limits::new(space),
             listings: Listings::new(),
             changes: Changes::new(),
             held: AtomicBool::new(false),
@@ -264,7 +265,7 @@ impl PutSpace {
             before_drain: Mutex::new(None),
             no_threads: AtomicBool::new(false),
             commits: Arc::default(),
-        }
+        })
     }
 
     /// The store.
@@ -346,12 +347,11 @@ impl PutSpace {
                 let now = self.clock.now();
                 let mut state = locked(&self.state);
                 if !state.dirs.contains_key(&ino) {
-                    let _ = self.recall(&mut state, ino, now);
+                    state = self.recall(state, ino, now);
                 }
-                let path = state.dirs.get(&ino).map(|dir| dir.path.clone());
-                let path = path.ok_or(Errno::STALE)?;
-                state.touch(ino, Some(now));
-                Ok(path)
+                let dir = state.dirs.get_mut(&ino).ok_or(Errno::STALE)?;
+                self.name(dir, now);
+                Ok(dir.path.clone())
             }
             Some(PutIno::File(_)) => Err(Errno::NOTDIR),
             None => Err(Errno::STALE),
@@ -359,32 +359,33 @@ impl PutSpace {
     }
 
     /// Tells of the directory `path` below `put/`, counting one lookup of it the kernel holds (or
-    /// `made` by `mkdir`), and gives its attributes. A new directory when the kernel is told of
-    /// [`MOST_PUT_DIRS`] directories already first lets go of the least recently named one that may
-    /// go (`space_dirs.rs`); none when none may, which is counted (a directory told of is never
-    /// refused).
+    /// `made` by `mkdir`), and gives its attributes. A new directory at the manager's budget first
+    /// lets go of the least recently named one that may go, with the lock dropped (`limits.rs`);
+    /// none when none may, which is counted (a directory told of is never refused).
     ///
     /// # Errors
     /// `EIO` when another directory the kernel holds has the same inode number.
     fn tell_dir(&self, path: &str, made: bool) -> Result<Option<PutAttr>, Errno> {
-        let attr = self.dir_attr(path);
-        let now = self.clock.now();
+        let (attr, now) = (self.dir_attr(path), self.clock.now());
         let mut state = locked(&self.state);
         if !state.dirs.contains_key(&attr.ino) {
-            let _ = self.recall(&mut state, attr.ino, now);
+            state = self.recall(state, attr.ino, now);
         }
-        let full = !state.dirs.contains_key(&attr.ino) && state.dirs.len() >= state.most_dirs;
-        if full && !self.make_room(&mut state, now) {
-            state.dirs_refused += 1;
+        let (mut full, mut reserved) = (false, None);
+        if !state.dirs.contains_key(&attr.ino) && self.full() {
             drop(state);
-            self.report_bounds();
-            return Ok(None);
+            (full, reserved) = (true, self.reserve_one());
+            state = locked(&self.state);
+            // Another request may have told of it while the lock was dropped.
+            if !(reserved.is_some() | state.dirs.contains_key(&attr.ino)) {
+                state.dirs_refused += 1;
+                drop(state);
+                self.report_bounds();
+                return Ok(None);
+            }
         }
-        let dir = state.dirs.entry(attr.ino).or_insert_with(|| Dir {
-            path: path.to_owned(),
-            lookups: Some(0),
-            made,
-        });
+        let told = || self.told(attr.ino, path.to_owned(), (Some(0), made), now);
+        let dir = state.dirs.entry(attr.ino).or_insert_with(told);
         if dir.path != path {
             tracing::warn!(
                 "tierstore fs: the put directories {path} and {} have one inode number",
@@ -396,8 +397,8 @@ impl PutSpace {
         if let Some(lookups) = dir.lookups.as_mut() {
             *lookups += 1;
         }
-        state.touch(attr.ino, Some(now));
-        drop(state);
+        self.name(dir, now);
+        drop((state, reserved));
         if full {
             self.report_bounds();
         }
@@ -422,8 +423,8 @@ impl PutSpace {
     /// # Errors
     /// `ESTALE` or `ENOTDIR` for a parent that is not a known directory, `EINVAL` or
     /// `ENAMETOOLONG` for a name that is not one, `EIO` for two directories of one number. A
-    /// directory that is new when [`MOST_PUT_DIRS`] are told of and none of them may go is not there
-    /// (`None`).
+    /// directory that is new when the budget of directories is told of and none of them may go is
+    /// not there (`None`).
     pub(in crate::server) fn lookup(
         &self,
         parent: u64,
@@ -461,7 +462,7 @@ impl PutSpace {
         if let Some(lookups) = dir.lookups.as_mut() {
             *lookups = lookups.saturating_sub(nlookup);
             if *lookups == 0 {
-                state.remove_dir(ino);
+                let _ = state.dirs.remove(&ino);
             }
         }
     }
@@ -576,8 +577,8 @@ impl PutSpace {
     ///
     /// # Errors
     /// `EPERM` for a directory that is not at or under a prefix, or a `.part` name; `EEXIST` for a
-    /// name that is a file or a directory with names below it; `EDQUOT` when [`MOST_PUT_DIRS`] are
-    /// told of and none of them may go; those of [`PutSpace::lookup`].
+    /// name that is a file or a directory with names below it; `EDQUOT` when the budget of
+    /// directories is told of and none of them may go; those of [`PutSpace::lookup`].
     pub(in crate::server) fn mkdir(&self, parent: u64, name: &str) -> Result<PutAttr, Errno> {
         let parent = self.dir_path(parent)?;
         check_component(name).map_err(|error| errno(&error))?;
@@ -775,11 +776,12 @@ impl PutSpace {
             let table = locked(&self.store.table);
             (table.staged_gauge(), table.committed_gauge())
         };
+        let limit = usize::try_from(self.most_dirs()).unwrap_or(usize::MAX);
         let dirs = {
             let state = locked(&self.state);
             Gauge {
                 held: state.dirs.len(),
-                limit: state.most_dirs,
+                limit,
                 refused: state.dirs_refused,
             }
         };
@@ -796,18 +798,23 @@ impl PutSpace {
     /// # Errors
     /// What the system said when the thread cannot be made.
     pub(in crate::server) fn start_sweep(self: &Arc<Self>, every: Duration) -> std::io::Result<()> {
-        let (stop, wait) = mpsc::channel::<()>();
+        let (stop, wait) = mpsc::sync_channel::<()>(1);
         let space: Weak<Self> = Arc::downgrade(self);
         let _ = std::thread::Builder::new()
             .name("fs-put-sweep".to_owned())
             .spawn(move || {
                 // A space gone ends the channel too: the next wait ends the thread.
-                while let Err(mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(every) {
+                while wait.recv_timeout(every) != Err(mpsc::RecvTimeoutError::Disconnected) {
                     let _ = space.upgrade().map(|space| space.sweep());
                 }
             })?;
         *locked(&self.sweeper) = Some(stop);
         Ok(())
+    }
+
+    /// Wakes the sweep's thread, if it runs and is not woken already.
+    fn wake_sweep(&self) {
+        let _ = locked(&self.sweeper).as_ref().map(|wake| wake.try_send(()));
     }
 
     /// What a successor is handed: the directories the kernel holds, with the lookups of each
@@ -850,12 +857,9 @@ impl PutSpace {
                 let mut path = dir.as_str();
                 while !path.is_empty() {
                     let ino = dir_ino(path);
-                    let _ = state.dirs.entry(ino).or_insert_with(|| Dir {
-                        path: path.to_owned(),
-                        lookups: None,
-                        made: false,
-                    });
-                    state.touch(ino, Some(now));
+                    let told = || self.told(ino, path.to_owned(), (None, false), now);
+                    let dir = state.dirs.entry(ino).or_insert_with(told);
+                    self.name(dir, now);
                     path = parent_of(path);
                 }
             }
@@ -871,15 +875,8 @@ impl PutSpace {
                 continue;
             }
             let ino = dir_ino(&path);
-            let _ = state.dirs.insert(
-                ino,
-                Dir {
-                    path,
-                    lookups,
-                    made,
-                },
-            );
-            state.touch(ino, Some(now));
+            let dir = self.told(ino, path, (lookups, made), now);
+            let _ = state.dirs.insert(ino, dir);
         }
         for (fh, id) in opens {
             if let Ok(handle) = self.store.adopt(id) {

@@ -255,9 +255,7 @@ fn compare(name: &str, script: impl FnOnce(&Script<'_>)) {
     kernel.send(&init());
     let session = Session::init(DevFd::from_fd(device), &InitConfig::put()).unwrap();
     assert_eq!(kernel.reply().error, 0);
-    let serving = session
-        .serve(Arc::new(PutFs::new(Arc::new(rig.space))))
-        .unwrap();
+    let serving = session.serve(Arc::new(PutFs::new(rig.space))).unwrap();
 
     let served = Script {
         kernel: &kernel,
@@ -752,7 +750,7 @@ fn taken(device: &Recorder) -> Vec<(i32, u64, Vec<u8>)> {
 #[test]
 fn the_put_directory_owns_its_inodes_and_the_lookup_of_put() {
     let rig = SpaceRig::new("putfs-owns");
-    let fs = PutFs::new(Arc::new(rig.space));
+    let fs = PutFs::new(rig.space);
     let (device, tokens) = (Arc::new(Recorder::default()), Tokens::new());
     let owns = |opcode: u32, nodeid: u64, body: &[u8]| {
         PutFs::owns(&Request::parse(&request(opcode, 7, nodeid, body)).unwrap())
@@ -792,7 +790,7 @@ fn the_put_directory_owns_its_inodes_and_the_lookup_of_put() {
 #[test]
 fn a_malformed_or_session_request_is_answered_and_a_foreign_forget_ignored() {
     let rig = SpaceRig::new("putfs-direct");
-    let fs = PutFs::new(Arc::new(rig.space));
+    let fs = PutFs::new(rig.space);
     let (device, tokens) = (Arc::new(Recorder::default()), Tokens::new());
     let short = request(op::GETATTR, 2, ino::PUT, &[0; 3]);
     assert_eq!(handle(&fs, &device, &tokens, &short), Handled::Done);
@@ -862,7 +860,7 @@ fn a_malformed_or_session_request_is_answered_and_a_foreign_forget_ignored() {
 #[test]
 fn a_commit_that_uploads_is_parked_and_every_other_rename_is_inline() {
     let rig = SpaceRig::new("putfs-parked");
-    let fs = PutFs::new(Arc::new(rig.space));
+    let fs = PutFs::new(rig.space);
     let (device, tokens) = (Arc::new(Recorder::default()), Tokens::new());
     let mut nonce = ino::PUT;
     for (unique, child) in (10..).zip(["cas", "b", "build-1", "nonce-1"]) {

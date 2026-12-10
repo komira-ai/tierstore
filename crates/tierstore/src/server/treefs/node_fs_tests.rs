@@ -288,7 +288,7 @@ impl Wire {
         let _ = rig.core.attach(&root, RUN).unwrap();
         let scratch = put.then(|| {
             let space = SpaceRig::new(&format!("{name}-put"));
-            rig.core.serve_put(Arc::new(space.space));
+            rig.core.serve_put(space.space);
             Box::new(space.rig) as Box<dyn Any>
         });
         Self {

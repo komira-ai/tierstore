@@ -1,5 +1,5 @@
 //! The directories the kernel was told of as items of the resource manager: the order they go in is
-//! the order of their namings, the manager's numbers of them are exported beside the node's, the
+//! the order of their namings, the manager keeps its numbers of them beside the node's row, the
 //! kind's answers never find the lock `state` held, a hand-over and a directory taken back are
 //! charged whatever the budget, and no request asks each directory whether it may go.
 
@@ -33,8 +33,8 @@ fn stage(rig: &SpaceRig, dir: u64, name: &str) {
 
 /// Asserts that a new directory at the bound lets go of the directory named least recently, by the
 /// stamp of its lease and not by when it was told of: `x0`, told of first but named again since, is
-/// kept while `x1` goes, and then `x2`; `cas` and `cas/b`, the least recently named of all, may not
-/// go and stay. Catches a let-go order taken from the registration (`x0` would go) or from the
+/// kept while `x1` goes, and then `x2`; `cas` and `cas/b`, named at each walk, may not go and
+/// stay. Catches a let-go order taken from the registration (`x0` would go) or from the
 /// cursor of an earlier room-making (the new `x3` would go before `x2`).
 #[test]
 fn a_dir_let_go_order_is_least_recently_named_via_the_stamp() {

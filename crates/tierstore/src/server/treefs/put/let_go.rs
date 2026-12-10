@@ -128,6 +128,11 @@ impl LetGo {
         }
     }
 
+    /// Whether the record has the directory `ino`.
+    pub(super) fn has(&self, ino: u64) -> bool {
+        self.gone.contains_key(&ino)
+    }
+
     /// Takes the directory `ino` out of the record: what it kept, if it has it.
     pub(super) fn take(&mut self, ino: u64) -> Option<Gone> {
         self.gone.remove(&ino)
