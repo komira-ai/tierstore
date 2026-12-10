@@ -694,9 +694,16 @@ tierstore_blocking_calls_running >= tierstore_blocking_calls_limit
 ### The budgets of the resources
 
 A start reads the real limits of the machine once, before any role starts, and makes them the
-budgets of the process's resources (`src/server/limits.rs`): the descriptors are the soft
+budgets of the process's resources (`src/server/limits.rs`). It first raises its soft
+`RLIMIT_NOFILE` to the most the machine allows: the hard limit, lowered on macOS to
+`kern.maxfilesperproc` and on Linux to the lower of `/proc/sys/fs/file-max` and
+`/proc/sys/fs/nr_open` (a soft limit already there or above is kept). The log line of the
+descriptors says the soft limit before and after and what stopped it there (`soft_was`, `soft`,
+`soft_stop`: `hard`, `maxfilesperproc`, `file-max`, or `not raised (<why>)`); a raise the system
+refuses keeps the soft limit the process was started with, and the budget's source is then
+`rlimit (not raised: <why>)`. The descriptors are that soft
 `RLIMIT_NOFILE`, or the lower `kern.maxfilesperproc` (macOS) or `/proc/sys/fs/file-max` and `/proc/sys/fs/nr_open`
-(Linux), less the carve-outs and a headroom of 1% (256 at least), 64 at the least; the memory is
+(Linux), and to the process's share of the machine's table of open files (`kern.maxfiles` on macOS, `/proc/sys/fs/file-max` on Linux, which every process shares): a quarter of it, half for tierstore split between the two processes of a hand-over, so that the jobs and the system keep the other half (source `table-share`; the line logs `file_table` and `share`), less the carve-outs and a headroom of 1% (256 at least), 64 at the least; the memory is
 half the lower of the RAM and the cgroup's memory limit. A value that cannot be read falls back to
 1,024 descriptors or 1 GiB of RAM, and the start's log line of that budget says
 `fallback (unread: <why>)`. The carve-outs are the descriptors of users bounded by a constant, which are never let
@@ -1302,7 +1309,7 @@ its count or its refusals change (`attach_failures`, whose count falls at a deta
 | `put_commits` | the commits of renames counted now, which run on a thread of their own | 256 | always 0: a rename past the limit runs on the thread of its request |
 | `put_committed` | the committed names the put directory's store shows until their TTL | 262144 | the committed names evicted, oldest first, because the store held the limit (a commit is never refused; an evicted name is answered as an expired one) |
 | `put_dirs` | the directories the put directory has told the kernel of and neither the kernel forgot nor the put directory let go of | 65536 | the lookups of a new directory answered "not there" (`ENOENT`) and the `mkdir`s answered `EDQUOT` because the limit was held and none could go |
-| `put_dirs_let_go` | the directories the put directory let go of while the kernel may hold them (those no request named for the stage TTL, at a sweep; the least recently named that may go, at a sweep that finds `put_dirs` above 90 % of its limit, down to 80 %; and the least recently named one that may go, for a new one at the `put_dirs` limit) and keeps a record of, so that a request by number tells of them again; each is kept 48 hours | 524288 | every directory let go of |
+| `put_dirs_let_go` | the directories the put directory let go of while the kernel may hold them (those no request named for the stage TTL, at a sweep; the least recently named that may go, at a sweep that finds `put_dirs` above 90 % of its limit, down to 80 %; and the least recently named that may go, one and up to 16 more, for a new one at the `put_dirs` limit) and keeps a record of, so that a request by number tells of them again; each is kept 48 hours | 524288 | every directory let go of |
 | `put_readdir_items` | the most entries one listing call of a put directory has given since the start (`.` and `..` included) | 4096 | the listing calls that gave the limit and stopped there, a short page that is not the end (the kernel asks again from the last position) |
 | `put_staged` | the staged files of the put directory's store, an open descriptor each | 131072 | the creates refused with `EDQUOT` because the store held the limit, before any file or journal line was written |
 

@@ -2,6 +2,7 @@
 //! of `/proc` and `/sys/fs/cgroup` read under a scratch root, the carve-outs each role of the
 //! configuration file has, the lines a start logs and the rows `/metricz` shows.
 
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::io;
 
@@ -21,22 +22,34 @@ use crate::server::testing::Rig;
 
 const GIB: u64 = 1 << 30;
 
-/// An operating system whose every answer the test sets.
+/// An operating system whose every answer the test sets. A soft limit it is set to is what it
+/// then answers, unless it refuses the set; every set asked for is kept, in order.
 struct Fake {
     soft: Result<u64, &'static str>,
+    hard: Result<u64, &'static str>,
+    refuse_set: Option<&'static str>,
+    set: Cell<Option<u64>>,
+    asked: RefCell<Vec<u64>>,
     per_proc: Option<u64>,
     cap: Option<u64>,
+    table: Option<u64>,
     ram: Result<u64, &'static str>,
     cgroup: Option<u64>,
 }
 
 impl Fake {
-    /// A Linux machine with `soft` descriptors, no lower cap, 16 GiB of RAM and no cgroup limit.
+    /// A Linux machine with `soft` descriptors, a hard limit of the same, no lower cap, 16 GiB of
+    /// RAM and no cgroup limit.
     fn linux(soft: u64) -> Fake {
         Fake {
             soft: Ok(soft),
+            hard: Ok(soft),
+            refuse_set: None,
+            set: Cell::new(None),
+            asked: RefCell::new(Vec::new()),
             per_proc: None,
             cap: None,
+            table: None,
             ram: Ok(16 * GIB),
             cgroup: None,
         }
@@ -45,13 +58,32 @@ impl Fake {
 
 impl Os for Fake {
     fn nofile_soft(&self) -> io::Result<u64> {
-        self.soft.map_err(io::Error::other)
+        match self.set.get() {
+            Some(set) => Ok(set),
+            None => self.soft.map_err(io::Error::other),
+        }
+    }
+    fn nofile_hard(&self) -> io::Result<u64> {
+        self.hard.map_err(io::Error::other)
+    }
+    fn set_nofile_soft(&self, soft: u64) -> io::Result<()> {
+        self.asked.borrow_mut().push(soft);
+        match self.refuse_set {
+            Some(why) => Err(io::Error::other(why)),
+            None => {
+                self.set.set(Some(soft));
+                Ok(())
+            }
+        }
     }
     fn max_files_per_proc(&self) -> Option<u64> {
         self.per_proc
     }
     fn system_file_cap(&self) -> Option<u64> {
         self.cap
+    }
+    fn file_table(&self) -> Option<u64> {
+        self.table
     }
     fn ram_bytes(&self) -> io::Result<u64> {
         self.ram.map_err(io::Error::other)
@@ -175,6 +207,56 @@ fn system_cap_lowers_the_total_when_below_the_rlimit() {
     assert_eq!(read(&both, &none).descriptors.source, Source::FileMax);
 }
 
+/// Asserts that a Mac whose `kern.maxfilesperproc` is 245,760 and whose whole table of open files
+/// (`kern.maxfiles`) is 491,520 budgets from a quarter of the table, 122,880, named
+/// `table-share`, so that the two processes of a hand-over hold at most half of the table and
+/// leave the other half to the jobs; that the line of the descriptors logs the table and the
+/// share, word for word; and that a table whose quarter is above the other bounds (Linux's
+/// `fs.file-max` of 2^63 - 1) changes nothing. Catches a total of `kern.maxfilesperproc` alone, two
+/// of which take the machine's whole table during a hand-over.
+#[test]
+fn the_total_is_at_most_the_process_share_of_the_file_table() {
+    let mac = Fake {
+        per_proc: Some(245_760),
+        table: Some(491_520),
+        ..Fake::linux(245_760)
+    };
+    let machine = read(&mac, &Fixed::default());
+    assert_eq!(
+        (
+            machine.descriptors.total,
+            machine.descriptors.source.clone()
+        ),
+        (122_880, Source::TableShare)
+    );
+    assert!(2 * machine.descriptors.total <= 491_520 / 2);
+    assert_eq!(
+        logged(|| machine.log()).lines().next(),
+        Some(
+            "tierstore: the budget of a resource resource=\"descriptors\" budget=121652 \
+             unit=\"descriptors\" source=table-share total=122880 headroom=1228 \
+             soft_was=245760 soft=245760 soft_stop=hard file_table=491520 share=122880"
+        )
+    );
+    let linux = Fake {
+        table: Some(9_223_372_036_854_775_807),
+        ..Fake::linux(1_048_576)
+    };
+    let machine = read(&linux, &Fixed::default());
+    assert_eq!(
+        (machine.descriptors.total, machine.descriptors.source),
+        (1_048_576, Source::Rlimit)
+    );
+    let tie = Fake {
+        table: Some(4 * 1_048_576),
+        ..Fake::linux(1_048_576)
+    };
+    assert_eq!(
+        read(&tie, &Fixed::default()).descriptors.source,
+        Source::Rlimit
+    );
+}
+
 /// Asserts that a small limit keeps a headroom of 256, not 1% of it, and that from 25,600 up the
 /// headroom is 1%. Catches a headroom of 1% alone, which leaves 20 of 2,048 for what is not
 /// modelled.
@@ -276,6 +358,8 @@ fn unreadable_value_falls_back_and_logs_unread() {
         ..Fake::linux(0)
     };
     let machine = read(&os, &Fixed::default());
+    assert_eq!(machine.raise, None);
+    assert!(os.asked.borrow().is_empty());
     assert_eq!(machine.descriptors.total, FALLBACK_DESCRIPTORS);
     assert_eq!(
         machine.descriptors.source,
@@ -318,7 +402,7 @@ fn start_logs_one_line_per_resource_and_per_carveout() {
     let expected = [
         budget(
             "resource=\"descriptors\" budget=898619 unit=\"descriptors\" source=rlimit \
-             total=1048576 headroom=10485",
+             total=1048576 headroom=10485 soft_was=1048576 soft=1048576 soft_stop=hard",
         ),
         budget(
             "resource=\"memory\" budget=8589934592 unit=\"bytes\" source=ram \
@@ -429,8 +513,10 @@ fn render_shows_the_charged_accounts_whole_beside_the_budgets() {
 fn each_source_has_its_documented_name() {
     let names: Vec<String> = [
         Source::Rlimit,
+        Source::Unraised("why".to_owned()),
         Source::MaxFilesPerProc,
         Source::FileMax,
+        Source::TableShare,
         Source::Cgroup,
         Source::Ram,
         Source::Fallback("why".to_owned()),
@@ -442,8 +528,10 @@ fn each_source_has_its_documented_name() {
         names,
         [
             "rlimit",
+            "rlimit (not raised: why)",
             "maxfilesperproc",
             "file-max",
+            "table-share",
             "cgroup",
             "ram",
             "fallback (unread: why)"
@@ -593,15 +681,24 @@ fn the_real_os_reads_its_files_under_its_root_and_its_calls_answer() {
     }
     let os = RealOs::at(root.to_path_buf());
     assert_eq!(os.system_file_cap(), Some(65_536));
+    #[cfg(not(target_os = "macos"))]
+    assert_eq!(os.file_table(), Some(65_536));
     assert_eq!(os.memory_cgroup_limit(), Some(GIB));
     assert_eq!(RealOs::at(root.join("none")).memory_cgroup_limit(), None);
     let host = RealOs::host();
-    assert!(host.nofile_soft().unwrap() > 0);
+    let soft = host.nofile_soft().unwrap();
+    assert!(soft > 0);
+    assert!(host.nofile_hard().unwrap() >= soft);
+    // A set to the soft limit the process has: it is taken, and leaves the limit as it was.
+    host.set_nofile_soft(soft).unwrap();
+    assert_eq!(host.nofile_soft().unwrap(), soft);
     assert!(host.ram_bytes().unwrap() > 0);
     #[cfg(not(target_os = "macos"))]
     assert_eq!(host.max_files_per_proc(), None);
     #[cfg(target_os = "macos")]
     assert!(host.max_files_per_proc().unwrap() > 0);
+    #[cfg(target_os = "macos")]
+    assert!(host.file_table().unwrap() > 0);
 }
 
 /// The fixed users of the role `text` starts.
@@ -794,3 +891,7 @@ fn carve_out_matches_the_connection_settings() {
         );
     }
 }
+
+/// The raise of the soft limit of descriptors at start.
+#[path = "limits_raise_tests.rs"]
+mod raise_tests;
