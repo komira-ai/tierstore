@@ -1,0 +1,534 @@
+//! The budgets of the process's resources, read once at start from the real limits of the machine
+//! (the design of the one resource manager is in the crate `tierstore-limits`).
+//!
+//! - **Descriptors.** The total is the soft `RLIMIT_NOFILE`, lowered on macOS to
+//!   `kern.maxfilesperproc` and on Linux to the lower of `fs.file-max` and `fs.nr_open` when one is
+//!   below it. Out of it come the carve-outs, the users whose descriptors are bounded by a
+//!   constant and never let go: two per S3 connection slot (one in flight, one idle in the pool),
+//!   the S3 front's connections and the OCI front's, the hand-off's sessions and the put
+//!   directory's staged files. Then a headroom of 1% (256 at least) for what no account models
+//!   (a journal or a snapshot opened for one operation, a socket). What is left, 64 at least, is
+//!   the budget of the elastic pool: the pack entries and the mounts. A warning says so when the
+//!   carve-outs take more than half of the total.
+//! - **Memory.** Half of the lower of the machine's RAM and the memory limit of the process's
+//!   cgroup (Linux; v2 `memory.max` or v1 `memory.limit_in_bytes`, the lowest on the way to the
+//!   root); the other half is left to the page cache and to what is not charged.
+//!
+//! A value that cannot be read is not guessed at silently: the budget falls back to a small
+//! constant (1,024 descriptors, 1 GiB of RAM) and its source says `fallback (unread: <why>)`.
+//! Each budget is logged once at start with its unit and its source (`rlimit`,
+//! `maxfilesperproc`, `file-max`, `cgroup`, `ram` or the fallback), each carve-out with its user,
+//! and `/metricz` shows the budgets and the carve-outs ([`render`]). Nothing is charged against
+//! them yet, so no `held` is shown.
+//!
+//! What the real descriptors obey is the soft limit: the count of open descriptors
+//! (`process_open_fds`) stays under it. What an account holds may be above or below that
+//! count, since a reservation is held before its descriptors are open.
+
+use std::fmt;
+use std::io;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use tierstore_limits::{Manager, Resource};
+
+use crate::server::config::Settings;
+
+/// The descriptors a process is taken to have when its soft limit cannot be read.
+pub(in crate::server) const FALLBACK_DESCRIPTORS: u64 = 1024;
+/// The RAM a process is taken to have when the machine's cannot be read.
+pub(in crate::server) const FALLBACK_RAM: u64 = 1 << 30;
+/// The least headroom left out of the descriptors.
+pub(in crate::server) const HEADROOM_FLOOR: u64 = 256;
+/// The least budget of descriptors, whatever the carve-outs take.
+pub(in crate::server) const DESCRIPTORS_FLOOR: u64 = 64;
+/// The most staged files of the put directory (`treefs/put/bounds.rs`, `MOST_STAGED`).
+pub(in crate::server) const MOST_STAGED: u64 = 131_072;
+/// The family of the budgets on `/metricz`: `tierstore_limits::BUDGET`, spelled out so that the
+/// pages that name it are held to this source.
+pub(in crate::server) const BUDGET: &str = "tierstore_resource_budget";
+/// The family of the carve-outs on `/metricz`: `tierstore_limits::CARVED`, spelled out likewise.
+pub(in crate::server) const CARVED: &str = "tierstore_resource_carved";
+/// A cgroup v1 limit at or above this is no limit (v1 writes "unlimited" as a value near 2^63).
+const CGROUP_V1_UNLIMITED: u64 = 1 << 62;
+
+/// What the limits are read from: the operating system, or a test's fake.
+pub(in crate::server) trait Os {
+    /// The soft `RLIMIT_NOFILE` (`u64::MAX` when it is infinite).
+    fn nofile_soft(&self) -> io::Result<u64>;
+    /// `kern.maxfilesperproc` (macOS); `None` elsewhere or when it cannot be read.
+    fn max_files_per_proc(&self) -> Option<u64>;
+    /// The lower of `fs.file-max` and `fs.nr_open` (Linux); `None` elsewhere or when neither can
+    /// be read.
+    fn system_file_cap(&self) -> Option<u64>;
+    /// The machine's RAM, in bytes.
+    fn ram_bytes(&self) -> io::Result<u64>;
+    /// The memory limit of the process's cgroup, in bytes; `None` when there is none.
+    fn memory_cgroup_limit(&self) -> Option<u64>;
+}
+
+/// The operating system: the calls of `rustix` and `sysctl`, and the files of `/proc` and
+/// `/sys/fs/cgroup` under `root` (`/`, or a test's scratch directory).
+pub(in crate::server) struct RealOs {
+    root: PathBuf,
+}
+
+impl RealOs {
+    /// The operating system of this process.
+    pub(in crate::server) fn host() -> RealOs {
+        RealOs::at(PathBuf::from("/"))
+    }
+
+    /// The operating system with its files under `root`.
+    pub(in crate::server) fn at(root: PathBuf) -> RealOs {
+        RealOs { root }
+    }
+
+    /// The text of the file at `path` under the root, if it can be read.
+    fn read(&self, path: &str) -> Option<String> {
+        std::fs::read_to_string(self.root.join(path)).ok()
+    }
+}
+
+impl Os for RealOs {
+    fn nofile_soft(&self) -> io::Result<u64> {
+        let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+        Ok(limit.current.unwrap_or(u64::MAX))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn max_files_per_proc(&self) -> Option<u64> {
+        kernel_number("kern.maxfilesperproc").ok()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn max_files_per_proc(&self) -> Option<u64> {
+        None
+    }
+
+    fn system_file_cap(&self) -> Option<u64> {
+        file_cap(&|path| self.read(path))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn ram_bytes(&self) -> io::Result<u64> {
+        let info = rustix::system::sysinfo();
+        ram_of(info.totalram, info.mem_unit)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn ram_bytes(&self) -> io::Result<u64> {
+        kernel_number("hw.memsize").map_err(io::Error::other)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn ram_bytes(&self) -> io::Result<u64> {
+        Err(io::Error::other("the RAM is read on Linux and macOS alone"))
+    }
+
+    fn memory_cgroup_limit(&self) -> Option<u64> {
+        cgroup_limit(&|path| self.read(path))
+    }
+}
+
+/// The kernel's number `name`, read in this process.
+#[cfg(target_os = "macos")]
+fn kernel_number(name: &str) -> Result<u64, String> {
+    use sysctl::Sysctl as _;
+    let text = sysctl::Ctl::new(name)
+        .and_then(|ctl| ctl.value_string())
+        .map_err(|why| format!("sysctl {name}: {why}"))?;
+    number(&text).ok_or_else(|| format!("sysctl {name}: {text:?} is not a number"))
+}
+
+/// The number a file or a value of the kernel holds, spaces and the newline left out.
+pub(in crate::server) fn number(text: &str) -> Option<u64> {
+    text.trim().parse().ok()
+}
+
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "sysinfo(2) is Linux's; elsewhere only the tests call it"
+    )
+)]
+/// The RAM `sysinfo(2)` says: `total` units of `unit` bytes, or an error when that overflows.
+pub(in crate::server) fn ram_of(total: u64, unit: u32) -> io::Result<u64> {
+    total
+        .checked_mul(u64::from(unit.max(1)))
+        .ok_or_else(|| io::Error::other(format!("sysinfo: {total} units of {unit} bytes overflow")))
+}
+
+/// The lower of `fs.file-max` and `fs.nr_open` that `read` can read.
+pub(in crate::server) fn file_cap(read: &dyn Fn(&str) -> Option<String>) -> Option<u64> {
+    ["proc/sys/fs/file-max", "proc/sys/fs/nr_open"]
+        .into_iter()
+        .filter_map(|path| read(path).as_deref().and_then(number))
+        .min()
+}
+
+/// The memory limit of the process's cgroup that `read` finds: the lowest `memory.max` (v2) or
+/// `memory.limit_in_bytes` (v1) of the process's cgroup and of each cgroup above it, or `None`
+/// when no limit is set (`max`, or a v1 value that stands for none).
+pub(in crate::server) fn cgroup_limit(read: &dyn Fn(&str) -> Option<String>) -> Option<u64> {
+    let table = read("proc/self/cgroup")?;
+    // `id:controllers:path`; a v1 memory hierarchy is the one that bounds memory on a hybrid host.
+    let entries: Vec<(&str, &str)> = table
+        .lines()
+        .filter_map(|line| line.split_once(':')?.1.split_once(':'))
+        .collect();
+    let v1 = entries
+        .iter()
+        .find(|(controllers, _)| controllers.split(',').any(|c| c == "memory"))
+        .map(|&(_, path)| ("sys/fs/cgroup/memory", path, "memory.limit_in_bytes"));
+    let v2 = || {
+        entries
+            .iter()
+            .find(|(controllers, _)| controllers.is_empty())
+            .map(|&(_, path)| ("sys/fs/cgroup", path, "memory.max"))
+    };
+    let (base, path, file) = v1.or_else(v2)?;
+    let mut dirs = vec![base.to_owned()];
+    let mut dir = base.to_owned();
+    for part in path.split('/').filter(|part| !part.is_empty()) {
+        dir = format!("{dir}/{part}");
+        dirs.push(dir.clone());
+    }
+    dirs.iter()
+        .filter_map(|dir| read(&format!("{dir}/{file}")).as_deref().and_then(number))
+        .filter(|&limit| limit < CGROUP_V1_UNLIMITED)
+        .min()
+}
+
+/// Where a budget was read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::server) enum Source {
+    /// The soft `RLIMIT_NOFILE`.
+    Rlimit,
+    /// `kern.maxfilesperproc`.
+    MaxFilesPerProc,
+    /// `fs.file-max` or `fs.nr_open`.
+    FileMax,
+    /// The cgroup's memory limit.
+    Cgroup,
+    /// The machine's RAM.
+    Ram,
+    /// A constant, because the value could not be read, and why.
+    Fallback(String),
+}
+
+impl fmt::Display for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Source::Rlimit => f.write_str("rlimit"),
+            Source::MaxFilesPerProc => f.write_str("maxfilesperproc"),
+            Source::FileMax => f.write_str("file-max"),
+            Source::Cgroup => f.write_str("cgroup"),
+            Source::Ram => f.write_str("ram"),
+            Source::Fallback(why) => write!(f, "fallback (unread: {why})"),
+        }
+    }
+}
+
+/// What a role of the process holds of descriptors that a constant bounds: the inputs of the
+/// carve-outs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::server) struct Fixed {
+    /// The S3 connection slots of every pool: endpoints times the slots of each.
+    pub(in crate::server) s3_slots: u64,
+    /// The S3 front's most connections (`server.max_connections`).
+    pub(in crate::server) front: u64,
+    /// The OCI front's most connections; 0 without an OCI front.
+    pub(in crate::server) oci_front: u64,
+    /// Whether the process has a hand-off's control socket.
+    pub(in crate::server) handoff: bool,
+    /// Whether the process serves a put directory, which holds its staged files open.
+    pub(in crate::server) staged: bool,
+}
+
+/// The connection slots of an S3 tier `spec` reached at `endpoint` and `more`, `per_endpoint`
+/// slots each; none for a tier that is not S3.
+fn slots(spec: &str, endpoint: Option<&String>, more: &[String], per_endpoint: usize) -> u64 {
+    if !spec.starts_with("s3:") {
+        return 0;
+    }
+    let endpoints = (usize::from(endpoint.is_some()) + more.len()).max(1);
+    let slots = endpoints.saturating_mul(per_endpoint.max(1));
+    u64::try_from(slots).unwrap_or(u64::MAX)
+}
+
+/// The OCI front's bound: `most` (64 when the file leaves it out) if the front listens at all.
+fn oci_bound(listen: &[std::net::SocketAddr], most: Option<u32>) -> u64 {
+    if listen.is_empty() {
+        0
+    } else {
+        u64::from(most.unwrap_or(crate::server::cli_oci::DEFAULT_OCI_CONNECTIONS))
+    }
+}
+
+/// `n` as a count of descriptors.
+fn count(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+impl Fixed {
+    /// The users of descriptors bounded by a constant of the role `settings` start.
+    pub(in crate::server) fn of(settings: &Settings) -> Fixed {
+        match settings {
+            Settings::Storage(cli) => Fixed::node(cli),
+            Settings::Combined(combined) => Fixed::node(&combined.node),
+            Settings::Cache(cache) => {
+                let up = &cache.upstream;
+                let per = cache.s3_client.tuning.connections_per_endpoint;
+                Fixed {
+                    s3_slots: slots(&up.spec, up.endpoint.as_ref(), &up.more_endpoints, per),
+                    front: count(cache.front.io.max_connections),
+                    oci_front: oci_bound(&cache.oci.listen, cache.oci.max_connections),
+                    handoff: cache.handoff.is_some(),
+                    staged: cache.fs.as_ref().is_some_and(|fs| fs.put.is_some()),
+                }
+            }
+            Settings::Cold(cold) => {
+                let up = &cold.cold;
+                let per = cold.s3_client.tuning.connections_per_endpoint;
+                Fixed {
+                    s3_slots: slots(&up.spec, up.endpoint.as_ref(), &up.more_endpoints, per),
+                    front: count(cold.front.io.max_connections),
+                    oci_front: oci_bound(&cold.oci.listen, cold.oci.max_connections),
+                    handoff: cold.handoff.is_some(),
+                    staged: false,
+                }
+            }
+        }
+    }
+
+    /// A storage node's: its hot, marks and cold tiers each a pool of their own.
+    fn node(cli: &crate::server::cli::Cli) -> Fixed {
+        let per = cli.s3_client.tuning.connections_per_endpoint;
+        let hot = (cli.hot_endpoint.as_ref(), cli.hot_more_endpoints.as_slice());
+        let cold = (
+            cli.cold_endpoint.as_ref(),
+            cli.cold_more_endpoints.as_slice(),
+        );
+        let s3_slots = [(&cli.hot, hot), (&cli.hot_marks, hot), (&cli.cold, cold)]
+            .into_iter()
+            .map(|(spec, (endpoint, more))| slots(spec, endpoint, more, per))
+            .fold(0u64, u64::saturating_add);
+        Fixed {
+            s3_slots,
+            front: count(cli.io_tuning.max_connections),
+            oci_front: oci_bound(&cli.oci_listen, cli.oci_max_connections),
+            handoff: cli.handoff.is_some(),
+            staged: false,
+        }
+    }
+}
+
+/// A budget read at start and where it was read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::server) struct Read {
+    /// The limit read (before carve-outs and headroom for descriptors; the whole memory).
+    pub(in crate::server) total: u64,
+    /// The budget.
+    pub(in crate::server) budget: u64,
+    /// Where `total` was read.
+    pub(in crate::server) source: Source,
+}
+
+/// The budgets of the machine as this process starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::server) struct Machine {
+    /// The descriptors: total, budget of the elastic pool, source.
+    pub(in crate::server) descriptors: Read,
+    /// The carve-outs from the descriptors, by user, in the order they are logged.
+    pub(in crate::server) carves: Vec<(&'static str, u64)>,
+    /// The descriptors left out for what is not modelled.
+    pub(in crate::server) headroom: u64,
+    /// The memory: the lower of RAM and the cgroup's limit, its half, source.
+    pub(in crate::server) memory: Read,
+}
+
+/// The sum of the carve-outs `carves`.
+fn sum(carves: &[(&'static str, u64)]) -> u64 {
+    carves.iter().fold(0, |sum, (_, n)| sum.saturating_add(*n))
+}
+
+/// The lower of `(total, source)` and `cap` (with its source); a tie keeps `total`'s source.
+fn lower(total: (u64, Source), cap: Option<u64>, source: Source) -> (u64, Source) {
+    match cap {
+        Some(cap) if cap < total.0 => (cap, source),
+        _ => total,
+    }
+}
+
+/// The budgets `os` gives a process whose fixed users are `fixed`.
+pub(in crate::server) fn read(os: &dyn Os, fixed: &Fixed) -> Machine {
+    let soft = match os.nofile_soft() {
+        Ok(soft) => (soft, Source::Rlimit),
+        Err(why) => (
+            FALLBACK_DESCRIPTORS,
+            Source::Fallback(format!("getrlimit: {why}")),
+        ),
+    };
+    let total = lower(soft, os.max_files_per_proc(), Source::MaxFilesPerProc);
+    let (total, source) = lower(total, os.system_file_cap(), Source::FileMax);
+    let sessions = count(crate::server::handoff::MOST_SESSIONS);
+    let carves: Vec<(&'static str, u64)> = [
+        ("s3", fixed.s3_slots.saturating_mul(2)),
+        ("front", fixed.front),
+        ("oci_front", fixed.oci_front),
+        ("handoff", u64::from(fixed.handoff) * sessions),
+        (
+            "staged_files",
+            u64::from(fixed.staged) * MOST_STAGED.min(total / 8),
+        ),
+    ]
+    .into_iter()
+    .filter(|&(_, n)| n > 0)
+    .collect();
+    let carved = sum(&carves);
+    let headroom = HEADROOM_FLOOR.max(total / 100);
+    let budget = total
+        .saturating_sub(carved)
+        .saturating_sub(headroom)
+        .max(DESCRIPTORS_FLOOR);
+    let ram = match os.ram_bytes() {
+        Ok(ram) => (ram, Source::Ram),
+        Err(why) => (FALLBACK_RAM, Source::Fallback(format!("RAM: {why}"))),
+    };
+    let (memory, memory_source) = lower(ram, os.memory_cgroup_limit(), Source::Cgroup);
+    // The budget is 500 thousandths of the memory: half.
+    let half = memory / 2;
+    Machine {
+        descriptors: Read {
+            total,
+            budget,
+            source,
+        },
+        carves,
+        headroom,
+        memory: Read {
+            total: memory,
+            budget: half,
+            source: memory_source,
+        },
+    }
+}
+
+impl Machine {
+    /// The sum of the carve-outs.
+    pub(in crate::server) fn carved(&self) -> u64 {
+        sum(&self.carves)
+    }
+
+    /// Logs one line for each budget and each carve-out, and a warning when the carve-outs take
+    /// more than half of the descriptors.
+    pub(in crate::server) fn log(&self) {
+        let d = &self.descriptors;
+        tracing::info!(
+            resource = Resource::Descriptors.label(),
+            budget = d.budget,
+            unit = Resource::Descriptors.unit(),
+            source = %d.source,
+            total = d.total,
+            headroom = self.headroom,
+            "tierstore: the budget of a resource"
+        );
+        let m = &self.memory;
+        tracing::info!(
+            resource = Resource::Memory.label(),
+            budget = m.budget,
+            unit = Resource::Memory.unit(),
+            source = %m.source,
+            total = m.total,
+            "tierstore: the budget of a resource"
+        );
+        for (user, n) in &self.carves {
+            tracing::info!(
+                resource = Resource::Descriptors.label(),
+                user = *user,
+                carved = *n,
+                "tierstore: a carve-out of a budget"
+            );
+        }
+        if self.carved() > d.total / 2 {
+            tracing::warn!(
+                carved = self.carved(),
+                total = d.total,
+                "tierstore: the carve-outs take more than half of the descriptors"
+            );
+        }
+    }
+
+    /// The manager of these budgets, with the carve-outs taken.
+    pub(in crate::server) fn manager(&self) -> Manager {
+        let d = &self.descriptors;
+        // The manager takes the carve-outs out of the budget it is given, so it is given them
+        // back on top: what is left is the budget of the elastic pool, floor included.
+        let manager = Manager::builder()
+            .budget(
+                Resource::Descriptors,
+                d.budget.saturating_add(self.carved()),
+                d.source.to_string(),
+            )
+            .budget(
+                Resource::Memory,
+                self.memory.budget,
+                self.memory.source.to_string(),
+            )
+            .build();
+        for (user, n) in &self.carves {
+            manager.carve(Resource::Descriptors, user, *n);
+        }
+        manager
+    }
+}
+
+/// Reads the budgets of the role `settings` start, logs them, and makes the process's manager of
+/// them, once, before any role starts; a second call gives the manager of the first.
+pub(in crate::server) fn install(settings: &Settings) -> &'static Manager {
+    MANAGER.get_or_init(|| {
+        let machine = read(&RealOs::host(), &Fixed::of(settings));
+        machine.log();
+        machine.manager()
+    })
+}
+
+/// The process's manager: the one [`install`] made, or one that bounds nothing.
+pub(in crate::server) fn manager() -> &'static Manager {
+    MANAGER.get_or_init(Manager::unlimited)
+}
+
+static MANAGER: OnceLock<Manager> = OnceLock::new();
+
+/// The families of `manager` that `/metricz` shows now: the budgets of the descriptors and the
+/// memory (`tierstore_resource_budget`) and the carve-outs (`tierstore_resource_carved`). Nothing
+/// is charged against them yet, so what is held is not shown.
+pub(in crate::server) fn render(manager: &Manager) -> String {
+    let mut text = format!(
+        "# HELP {BUDGET} The budget of each resource: the limit read at start, less the \
+         carve-outs and the headroom.\n# TYPE {BUDGET} gauge\n"
+    );
+    for resource in [Resource::Descriptors, Resource::Memory] {
+        let budget = manager.row(resource).budget;
+        text.push_str(&format!("{BUDGET}{{resource=\"{resource}\"}} {budget}\n"));
+    }
+    let carves = manager.snapshot().carves;
+    if !carves.is_empty() {
+        text.push_str(&format!(
+            "# HELP {CARVED} What is taken out of each budget for a user bounded by a constant.\n\
+             # TYPE {CARVED} gauge\n"
+        ));
+    }
+    for (resource, user, n) in carves {
+        text.push_str(&format!(
+            "{CARVED}{{resource=\"{resource}\",user=\"{user}\"}} {n}\n"
+        ));
+    }
+    text
+}
+
+#[cfg(test)]
+#[path = "limits_tests.rs"]
+mod tests;

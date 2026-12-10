@@ -61,6 +61,7 @@ server = [
     "dep:tierstore-format",
     "dep:tierstore-hashpool",
     "dep:tierstore-journal",
+    "dep:tierstore-limits",
     "dep:tierstore-list",
     "dep:tierstore-metrics",
     "dep:tierstore-mount-client",
@@ -125,8 +126,9 @@ percent-encoding = { workspace = true, optional = true }
 ring = { workspace = true, optional = true }
 # The user id the server runs as, which a key file must belong to, and the free space, the link count and
 # the times of the files of the local cache, and the listening sockets, which `std` cannot bind
-# with `IPV6_V6ONLY` set, and the size of a page, which a mapped tree list takes whole (`server`).
-rustix = { workspace = true, features = ["event", "fs", "mount", "net", "param", "pipe", "process"], optional = true }
+# with `IPV6_V6ONLY` set, and the size of a page, which a mapped tree list takes whole, and the
+# limits a start reads: the soft `RLIMIT_NOFILE` and the RAM of `sysinfo(2)` (`server`).
+rustix = { workspace = true, features = ["event", "fs", "mount", "net", "param", "pipe", "process", "system"], optional = true }
 # The body of a CompleteMultipartUpload request (`server`).
 roxmltree = { workspace = true, optional = true }
 # The TLS of the OCI read front (`server`): the certificate and key are read at start, and the
@@ -149,6 +151,8 @@ tierstore-evict = { workspace = true, optional = true }
 tierstore-fetch = { workspace = true, optional = true }
 tierstore-hashpool = { workspace = true, optional = true }
 tierstore-journal = { workspace = true, optional = true }
+# The process's one resource manager, whose budgets a start reads (`server::limits`).
+tierstore-limits = { workspace = true, optional = true }
 tierstore-metrics = { workspace = true, optional = true }
 # The generation of a large object, its ETag (`server`).
 tierstore-format = { workspace = true, optional = true }
