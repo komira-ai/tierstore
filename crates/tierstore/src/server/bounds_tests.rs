@@ -373,3 +373,76 @@ async fn metricz_shows_each_limit_beside_what_is_held() {
     );
     assert!(after.contains("\ntierstore_s3_reads_limit 2\n"), "{after}");
 }
+
+/// A manager of the process's resources whose budget of front connections is `most`.
+fn front_manager(most: u64) -> tierstore_limits::Manager {
+    tierstore_limits::Manager::builder()
+        .budget(
+            tierstore_limits::Resource::FrontConnections,
+            most,
+            "settings",
+        )
+        .build()
+}
+
+/// Asserts that what the manager shows held of the front connections is the server's open
+/// connections, all in use, read at each scrape: one while a client is attached and none once it
+/// has left, on `/metricz` and in the manager's row; and that the descriptors, which nothing
+/// charges yet, still show no `held` row. Catches a count read once when the server was made, a
+/// connection shown as unused, and the front's account not exported.
+#[tokio::test(start_paused = true)]
+async fn front_held_is_open_connections_at_render() {
+    let manager = front_manager(4);
+    let limits = manager.clone();
+    let rig = Rig::with(1 << 20, move |config| {
+        config.max_connections = 4;
+        config.limits = Some(limits);
+    })
+    .await;
+    let row = || manager.row(tierstore_limits::Resource::FrontConnections);
+    assert_eq!((row().held, row().in_use), (0, 0));
+    let client = attach(&rig.server);
+    until(&rig.server, |server| server.open_connections() == 1).await;
+    assert_eq!((row().held, row().in_use, row().unused), (1, 1, 0));
+    let text = rig.server.metrics_probe();
+    for line in [
+        "tierstore_resource_budget{resource=\"front_connections\"} 4\n",
+        "tierstore_resource_held{resource=\"front_connections\"} 1\n",
+        "tierstore_resource_in_use{resource=\"front_connections\"} 1\n",
+    ] {
+        assert!(text.contains(line), "{line}\n{text}");
+    }
+    assert!(!text.contains("tierstore_resource_held{resource=\"descriptors\"}"));
+    drop(client);
+    until(&rig.server, |server| server.open_connections() == 0).await;
+    assert_eq!(row().held, 0);
+}
+
+/// Asserts that the accept loop's wait for room is counted once in the manager's `waits_total`
+/// of the front connections each time it finds the most open, and never as a refusal: with a
+/// bound of one and one client attached, the wait is pending and counted, ends once that client
+/// leaves, and a look for room that finds it free at once counts nothing. Catches the gate's wait
+/// not reported, a wait counted per wakeup, and a wait reported as a refusal.
+#[tokio::test(start_paused = true)]
+async fn front_accept_wait_is_counted_in_waits_total_and_never_refused() {
+    let manager = front_manager(1);
+    let limits = manager.clone();
+    let rig = Rig::with(1 << 20, move |config| {
+        config.max_connections = 1;
+        config.limits = Some(limits);
+    })
+    .await;
+    let row = || manager.row(tierstore_limits::Resource::FrontConnections);
+    rig.server.room_for_a_connection().await;
+    assert_eq!(row().waits, 0, "room at once is no wait");
+    let client = attach(&rig.server);
+    until(&rig.server, |server| server.open_connections() == 1).await;
+    let room = rig.server.room_for_a_connection();
+    let mut room = std::pin::pin!(room);
+    assert!(futures::poll!(room.as_mut()).is_pending());
+    assert!(futures::poll!(room.as_mut()).is_pending());
+    assert_eq!((row().waits, row().refusals), (1, 0));
+    drop(client);
+    room.await;
+    assert_eq!((row().waits, row().refusals), (1, 0));
+}

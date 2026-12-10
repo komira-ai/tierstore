@@ -8,6 +8,11 @@ repository.workspace = true
 publish.workspace = true
 description = "The limits of a tierstore process as one resource manager: a closed list of resources, each with an account (budget, share, carve-outs, held, in use, peak, waits, refusals), all-or-nothing charges that take no lock, fixed leases and reservations released with atomics, the refusal that names the budget, what is held and what was needed, and the export of every account per resource."
 
+[features]
+# `testkit`: `Manager::hold_lock_while`, for the tests of another crate that prove a path of theirs
+# takes no lock of the manager (objstore-s3's `take`).
+testkit = []
+
 [dependencies]
 # The `Error` derive of `Over` and `Refusal`.
 thiserror.workspace = true

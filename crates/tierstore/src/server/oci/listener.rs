@@ -24,6 +24,7 @@ use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 
 use super::{OciError, OciFront, OciMode};
+use crate::server::bounds::{note_accept_wait, watch_front};
 use crate::server::door::Closing;
 use crate::server::drain::{self, Drain};
 use crate::server::idle::Watched;
@@ -229,6 +230,14 @@ impl OciListener {
         accept_loop(listeners, acceptor, front, limits, stop, shared).await
     }
 
+    /// This listener, its connections and its waits for a free slot reported to `manager`, the
+    /// process's, into the same account as the S3 front's (`bounds.rs`).
+    #[must_use]
+    pub(crate) fn reporting_to(mut self, manager: &tierstore_limits::Manager) -> Self {
+        self.shared.report_to(manager);
+        self
+    }
+
     /// The drain and the connection slots of the listener, for a test to watch.
     #[cfg(test)]
     pub(super) fn shared(&self) -> Shared {
@@ -247,15 +256,26 @@ pub(super) struct Shared {
     /// The connections that hold a slot: given one by the accept loop and not ended, their
     /// lingering close included. Not the permit the accept loop holds while it waits to accept.
     pub(super) held: Arc<AtomicUsize>,
+    /// The process's resource manager the listener reports to, if any ([`Shared::report_to`]).
+    manager: Option<tierstore_limits::Manager>,
 }
 
 impl Shared {
+    /// Has `manager` read the connections that hold a slot at each export, as what is held of
+    /// [`Resource::FrontConnections`](tierstore_limits::Resource::FrontConnections), and count
+    /// each wait of the accept loop for a free slot.
+    pub(super) fn report_to(&mut self, manager: &tierstore_limits::Manager) {
+        watch_front(manager, Arc::clone(&self.held));
+        self.manager = Some(manager.clone());
+    }
+
     /// What a listener with `drain` and room for `max_connections` shares.
     pub(super) fn new(drain: Drain, max_connections: usize) -> Self {
         Self {
             drain: Arc::new(drain),
             slots: Arc::new(Semaphore::new(max_connections)),
             held: Arc::new(AtomicUsize::new(0)),
+            manager: None,
         }
     }
 }
@@ -301,7 +321,12 @@ pub(super) async fn accept_loop<I>(
 where
     I: Incoming<Stream = TcpStream> + Send,
 {
-    let Shared { drain, slots, held } = shared;
+    let Shared {
+        drain,
+        slots,
+        held,
+        manager,
+    } = shared;
     let mut connections = JoinSet::new();
     let take =
         |accepted: io::Result<(TcpStream, SocketAddr)>, slot, connections: &mut JoinSet<()>| {
@@ -318,7 +343,10 @@ where
         };
     loop {
         // A slot is taken before the next accept, so a flood waits in the backlog and not
-        // in tasks.
+        // in tasks; a wait for one is counted in the front connections' waits.
+        if slots.available_permits() == 0 {
+            note_accept_wait(manager.as_ref());
+        }
         let slot = tokio::select! {
             slot = Arc::clone(&slots).acquire_owned() => slot,
             () = stopped(&mut stop) => break,

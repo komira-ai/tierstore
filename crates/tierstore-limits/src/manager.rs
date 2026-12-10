@@ -395,7 +395,9 @@ impl Manager {
         self.shared.account(resource).set_sampled(n);
     }
 
-    /// Adds `source` to what is exported of `resource`; it is called at each export.
+    /// Adds `source` to what is exported of `resource`; it is called at each export, with no lock
+    /// of the manager held, and its `(held, in_use)` added to what the account holds. A source is
+    /// kept for the manager's life: a holder registers its own once.
     pub fn watch(&self, resource: Resource, source: Source) {
         self.shared.account(resource).mark();
         self.shared.inner().watches.push((resource, source));
@@ -480,6 +482,29 @@ impl Manager {
     /// waits; otherwise takes the manager's lock briefly, so a kind may call it under its own lock.
     pub fn note_unused(&self) {
         self.shared.note_unused();
+    }
+
+    /// Counts one request that waited for `resource` in a queue of its holder's own (a semaphore,
+    /// a listening socket's backlog) rather than in [`Manager::admit`]'s: a holder that bounds its
+    /// users itself and reports to the manager only what it saw. Takes no lock, so it may be
+    /// called under any of the caller's locks.
+    pub fn note_wait(&self, resource: Resource) {
+        self.shared.account(resource).wait();
+    }
+
+    /// Counts one request its holder refused for want of `resource`, outside the manager (as
+    /// [`Manager::note_wait`]). Takes no lock.
+    pub fn note_refusal(&self, resource: Resource) {
+        self.shared.account(resource).refuse();
+    }
+
+    /// Runs `f` with the manager's lock held, for a test that proves a path of another crate
+    /// takes no lock of the manager: `f` lets that path run on another thread while it holds
+    /// the lock. Never called outside tests (feature `testkit`).
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn hold_lock_while<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _held = self.shared.inner();
+        f()
     }
 
     /// The numbers of `resource` now, its external gauges read.

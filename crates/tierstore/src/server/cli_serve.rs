@@ -471,7 +471,9 @@ pub(super) async fn bind_fronts(
         let listeners = bind_own()?;
         let oci = match (oci, front) {
             (Some(setup), Some(front)) => Some(
-                OciListener::bind_all(&setup.listen, setup.acceptor, front, setup.limits).await?,
+                OciListener::bind_all(&setup.listen, setup.acceptor, front, setup.limits)
+                    .await?
+                    .reporting_to(crate::server::runtime::limits::manager()),
             ),
             _ => None,
         };
@@ -520,12 +522,10 @@ pub(super) async fn bind_fronts(
         Some(predecessor) => (None, lock.map(|lock| (predecessor, lock))),
     };
     let oci = match (oci, front) {
-        (Some(setup), Some(front)) => Some(OciListener::over(
-            oci_sockets,
-            setup.acceptor,
-            front,
-            setup.limits,
-        )),
+        (Some(setup), Some(front)) => Some(
+            OciListener::over(oci_sockets, setup.acceptor, front, setup.limits)
+                .reporting_to(crate::server::runtime::limits::manager()),
+        ),
         _ => None,
     };
     let addresses = Addresses::taken(s3_addrs, oci_addrs, oci.as_ref().map(OciListener::mode));

@@ -8,15 +8,19 @@ repository.workspace = true
 publish.workspace = true
 
 # The object store trait, its key and page types and an S3 client (SigV4, multipart, conditional
-# writes), with no dependency on another crate of this workspace but, among the
-# dev-dependencies, `tierstore-testkit` (the loopback port helpers of its tests).
-# `tierstore` adapts the client.
+# writes), with no dependency on another crate of this workspace but `tierstore-limits` under the
+# feature `limits` (off by default) and, among the dev-dependencies, `tierstore-testkit` (the
+# loopback port helpers of its tests). `tierstore` adapts the client.
 
 [features]
 # `testkit`: `s3::fake`, an S3 service on loopback that keeps multipart uploads, for
 # other crates' tests (and this one's, through the dev-dependency on itself).
 # With `tokio-rustls`, the service also serves HTTPS (`FakeS3::start_tls`).
 testkit = ["dep:tokio-rustls", "tokio/net", "tokio/io-util", "tokio/sync"]
+# `limits`: `Connections::report_to`, which has a process's resource manager (`tierstore-limits`)
+# read the pools at each export and count the requests that waited or were refused. Off by
+# default, so that the client stays usable alone; `tierstore`'s `server` turns it on.
+limits = ["dep:tierstore-limits"]
 
 [dependencies]
 base64.workspace = true
@@ -39,6 +43,8 @@ rustls.workspace = true
 rustls-native-certs.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+# The resource manager the pools report to (`limits`).
+tierstore-limits = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 # The TLS of the loopback service (`testkit`).
 tokio-rustls = { workspace = true, optional = true }
@@ -51,7 +57,9 @@ http.workspace = true
 rcgen.workspace = true
 # Loopback ports nothing can take (tierstore_testkit::port).
 tierstore-testkit.workspace = true
-objstore-s3 = { workspace = true, features = ["testkit"] }
+objstore-s3 = { workspace = true, features = ["testkit", "limits"] }
+# The hook that holds the manager's lock (`testkit`), for the test that `take` takes none.
+tierstore-limits = { workspace = true, features = ["testkit"] }
 tokio = { workspace = true, features = ["macros", "net", "io-util", "rt-multi-thread", "test-util", "sync"] }
 
 [lints]
