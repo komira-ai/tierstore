@@ -28,8 +28,10 @@ fn set(now: &Mutex<Option<Stats>>, buffers: u64, buffers_peak: u64) {
 /// Asserts that the fetch buffers' account is the pool in whole cells (rounded down, one at the
 /// least), the buffers in use now, all in use, read at each export, the engine's own peak between
 /// two exports as `in_use_peak` (kept when the engine's falls), and nothing once the engine is
-/// gone. Catches a budget in bytes the pool never admits, a held read once, a peak seen only at a
-/// scrape, and a manager that keeps a dropped engine's numbers.
+/// gone; and that `/metricz` renders those numbers, the peak as `in_use_peak`, under the label
+/// `fetch_buffer_bytes`. Catches a budget in bytes the pool never admits, a held read once, a peak
+/// seen only at a scrape, a peak left off the page, and a manager that keeps a dropped engine's
+/// numbers.
 #[test]
 fn fetch_buffer_bytes_rows_report_budget_held_in_use() {
     let limits = Manager::unlimited();
@@ -45,6 +47,21 @@ fn fetch_buffer_bytes_rows_report_budget_held_in_use() {
         numbers(),
         (5 * CELL_BYTES, CELL_BYTES, CELL_BYTES, 4 * CELL_BYTES)
     );
+    let page = crate::server::runtime::limits::render(&limits);
+    for line in [
+        format!(
+            "tierstore_resource_budget{{resource=\"fetch_buffer_bytes\"}} {}",
+            5 * CELL_BYTES
+        ),
+        format!("tierstore_resource_held{{resource=\"fetch_buffer_bytes\"}} {CELL_BYTES}"),
+        format!("tierstore_resource_in_use{{resource=\"fetch_buffer_bytes\"}} {CELL_BYTES}"),
+        format!(
+            "tierstore_resource_in_use_peak{{resource=\"fetch_buffer_bytes\"}} {}",
+            4 * CELL_BYTES
+        ),
+    ] {
+        assert!(page.lines().any(|l| l == line), "{line}\n{page}");
+    }
     set(&now, 0, 0);
     assert_eq!(numbers(), (5 * CELL_BYTES, 0, 0, 4 * CELL_BYTES));
     *now.lock().unwrap() = None;

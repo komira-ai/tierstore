@@ -291,3 +291,65 @@ fn a_core_with_no_manager_and_a_manager_with_no_core_count_nothing() {
         assert_eq!((row.held, row.in_use), (0, 0), "{resource}");
     }
 }
+
+/// Asserts that what the core reports is on `/metricz` as the manager renders it there: the
+/// budget, held and in-use lines of the spans, the pins, the known directories, the reads of trees
+/// and the idle trees' bytes under their `resource` labels, the refusals of the spans and the pins
+/// the bounds skipped, and the core's open cache file as the carve-out `fs_core` that lowers the
+/// budget of the descriptors. Catches an account counted in the manager but left off the page, a
+/// resource under another label, and a carve-out not rendered.
+#[test]
+fn the_core_accounts_and_the_fs_core_carve_out_are_on_metricz() {
+    let rig = Rig::new("tfs-limits-page", sample());
+    let root = rig.upstream.built.lock().unwrap().root.clone();
+    let _ = rig.core.attach(&root, "run-1").unwrap();
+    let limits = Manager::builder()
+        .budget(Resource::Descriptors, 1_000, "rlimit")
+        .build();
+    rig.core.use_limits(limits.clone());
+    let core = &rig.core;
+    let handle = open_cached(core, ino::of(1, 3), false).unwrap();
+    core.look_around();
+    core.release(handle);
+    let loaded = kept(&rig, 70, (4, 4));
+    let open = Arc::new(File::open(&rig.cache).unwrap());
+    for first in 0..5 {
+        loaded.keep_span(&digest(first), &span(&open));
+        loaded.pinned.insert(digest(first));
+    }
+    core.dirs.note(1_001, "a".to_owned());
+    let dirs = core.dirs.len();
+    let read = core.tree_reads.enter();
+    assert!(core.detach("run-1").is_some());
+    core.count(ino::of(1, 0));
+    core.report_tree_memory();
+    let idle = limits.row(Resource::IdleTreeBytes).held;
+    assert!(idle > 0);
+    let page = crate::server::runtime::limits::render(&limits);
+    let lines = [
+        "tierstore_resource_budget{resource=\"descriptors\"} 999".to_owned(),
+        "tierstore_resource_carved{resource=\"descriptors\",user=\"fs_core\"} 1".to_owned(),
+        "tierstore_resource_budget{resource=\"tree_spans\"} 65536".to_owned(),
+        "tierstore_resource_held{resource=\"tree_spans\"} 4".to_owned(),
+        "tierstore_resource_in_use{resource=\"tree_spans\"} 4".to_owned(),
+        "tierstore_resource_refusals_total{resource=\"tree_spans\"} 1".to_owned(),
+        "tierstore_resource_budget{resource=\"tree_pins\"} 262144".to_owned(),
+        "tierstore_resource_held{resource=\"tree_pins\"} 4".to_owned(),
+        "tierstore_resource_refusals_total{resource=\"tree_pins\"} 1".to_owned(),
+        "tierstore_resource_budget{resource=\"known_dirs\"} 65536".to_owned(),
+        format!("tierstore_resource_held{{resource=\"known_dirs\"}} {dirs}"),
+        "tierstore_resource_budget{resource=\"tree_reads\"} 32".to_owned(),
+        "tierstore_resource_held{resource=\"tree_reads\"} 1".to_owned(),
+        "tierstore_resource_in_use{resource=\"tree_reads\"} 1".to_owned(),
+        format!(
+            "tierstore_resource_budget{{resource=\"idle_tree_bytes\"}} {}",
+            4_u64 << 30
+        ),
+        format!("tierstore_resource_held{{resource=\"idle_tree_bytes\"}} {idle}"),
+        "tierstore_resource_in_use{resource=\"idle_tree_bytes\"} 0".to_owned(),
+    ];
+    for line in lines {
+        assert!(page.lines().any(|l| l == line), "{line}\n{page}");
+    }
+    drop(read);
+}
