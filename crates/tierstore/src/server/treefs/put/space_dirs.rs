@@ -8,12 +8,19 @@
 //! - no request named it for the stage TTL (`fs.put.stage_ttl_secs`, longer than any job), at a
 //!   sweep;
 //! - it is among the least recently named directories that may go, and a sweep finds the table
-//!   above its high mark (`PUT_DIRS_HIGH_PERCENT` of `MOST_PUT_DIRS`, `bounds.rs`): the resource
-//!   manager's sweep (`limits.rs`) walks its list from the least recently named on, as far as its
-//!   cap of a pass, and lets go of those that may go until the table is at its low mark
-//!   (`PUT_DIRS_LOW_PERCENT`), so that a job start finds room;
-//! - it is the least recently named directory that may go, and a new directory finds the table at
-//!   its bound (`MOST_PUT_DIRS`): the backstop of a burst between two sweeps.
+//!   above its high mark (`PUT_DIRS_HIGH_PERCENT` of `MOST_PUT_DIRS`, `bounds.rs`), or a hand-over
+//!   left it there: the resource manager's sweep (`limits.rs`) walks its list from where its last
+//!   pass stopped, in the order of the namings, as far as its cap of a pass, and lets go of those
+//!   that may go until the table is at its low mark (`PUT_DIRS_LOW_PERCENT`), so that a job start
+//!   finds room;
+//! - it is among the first that may go on the manager's list from where its last pass stopped
+//!   (round to the oldest once it reaches the most recently named), and a new directory finds the
+//!   table at its bound (`MOST_PUT_DIRS`): the backstop of a burst between two sweeps, which lets
+//!   go of one and a small batch more.
+//!
+//! The sweep and the room-making ask about every directory in use they meet (up to the manager's
+//! cap of a pass, the next going on from there), and name none of them: a directory in use keeps
+//! the place its last request gave it, so once it may go it is among the first to go.
 //!
 //! A directory may go only when its answer stays the same once it is gone ([`PutSpace::may_let_go`]):
 //! it is at or under a prefix and not the prefix itself, no name of the store is at or below it,
@@ -37,10 +44,6 @@ use std::sync::MutexGuard;
 use super::super::bounds::{PUT_DIRS_HIGH_PERCENT, PUT_DIRS_LOW_PERCENT};
 use super::{Dir, PutSpace, State, parent_of};
 use crate::server::treefs::locked;
-
-/// The most directories a new directory at the bound looks at, the least recently named first,
-/// for one that may go. One that may not go is counted as named now, so the next looks past it.
-pub(super) const MOST_LOOKED_AT: usize = 64;
 
 /// The high and low marks of a table of `most` directories ([`PUT_DIRS_HIGH_PERCENT`] and
 /// [`PUT_DIRS_LOW_PERCENT`] of it, rounded down): the manager's marks of 900 and 800 thousandths
@@ -91,9 +94,10 @@ impl PutSpace {
     }
 
     /// Tells of the directory `ino` again, as the record of those let go of kept it, at `now`, if
-    /// the record has it. At the bound it first lets go of another that may go, with the lock
-    /// dropped (`limits.rs`); when none may, the table holds one more than its bound, a directory
-    /// the record held (so the two hold no more than their bounds together).
+    /// the record has it. At the bound it first has the manager make room, letting go of others
+    /// that may go, with the lock dropped (`limits.rs`); when none may, the table holds one more
+    /// than its bound, a directory the record held (so the two hold no more than their bounds
+    /// together).
     pub(super) fn recall<'a>(
         &'a self,
         mut state: MutexGuard<'a, State>,
@@ -114,6 +118,24 @@ impl PutSpace {
         state.dirs_recalled += u64::from(dir.is_some());
         state.dirs.extend(dir.map(|dir| (ino, dir)));
         state
+    }
+
+    /// After a hand-over that left the table above its high mark (every directory handed over is
+    /// told of, whatever the budget, as the node must start), has the manager let go of the least
+    /// recently named that may go down to the low mark, as a sweep would, and says so.
+    pub(super) fn trim_taken_over(&self) {
+        let took = locked(&self.state).dirs.len();
+        let trimmed = self.sweep_limits();
+        if trimmed > 0 {
+            let most = usize::try_from(self.most_dirs()).unwrap_or(usize::MAX);
+            let (high, low) = marks(most);
+            let held = locked(&self.state).dirs.len();
+            tracing::info!(
+                "tierstore fs: the put directory took over {took} directories, above its high \
+                 mark of {high}, and let go of {trimmed} of the least recently named that may go \
+                 down to its low mark of {low}: it holds {held}"
+            );
+        }
     }
 
     /// Lets go of the directories no request named for the stage TTL that may go, then, above the
