@@ -152,8 +152,9 @@ fn a_new_job_directory_is_found_after_the_bound_of_finished_ones_the_kernel_neve
 
 /// Asserts that a running job's directory, held by the kernel (the root of its bind mount) with no
 /// name in it, let go of at the bound as the least recently named (with `n1`, of the room-making's
-/// batch) and still let go of after a sweep past the stage TTL (which lets go of `n2`), is answered by its number as if it had never gone: its attributes, a
-/// create in it and the commit of the file. And that the record of the directories let go of
+/// batch) and still let go of after a sweep past the stage TTL (which lets go of `n2`), is
+/// answered by its number as if it had never gone: its attributes, a create in it and the commit
+/// of the file. And that the record of the directories let go of
 /// forgets one 48 hours after it was let go of, after which a request by its number alone is
 /// `ESTALE` and a lookup of its path tells of it again under the number it had.
 #[test]
@@ -211,7 +212,7 @@ fn a_directory_let_go_of_is_told_of_again_as_it_was_by_number_or_by_path() {
     let old = walk(space, "cas/b/old");
     let b = walk(space, "cas/b");
     let one = walk(space, "cas/b/one");
-    let _ = walk(space, "cas/b/two");
+    let two = walk(space, "cas/b/two");
     // `two` at the bound lets go of `old` and, of the room-making's batch, `one`.
     assert_eq!(held(space), 3);
     assert!(!told(space, old) && !told(space, one));
@@ -229,7 +230,6 @@ fn a_directory_let_go_of_is_told_of_again_as_it_was_by_number_or_by_path() {
     assert!(space.getattr(one).is_ok());
     space.forget(one, 1);
     assert_eq!(space.getattr(one), Err(Errno::STALE));
-    let two = walk(space, "cas/b/two");
     let three = walk(space, "cas/b/three");
     let _ = walk(space, "cas/b/four");
     assert!(!told(space, two) && !told(space, three));

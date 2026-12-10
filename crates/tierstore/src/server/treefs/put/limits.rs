@@ -13,10 +13,11 @@
 //! room-making goes on from where the manager's last pass over the directories stopped, to the
 //! most recently named and round to the oldest, and lets go of the first directory that may go
 //! and of up to [`INLINE_BATCH`](tierstore_limits::INLINE_BATCH) more that may: it asks about
-//! every directory in use on its way, however many, and names none of them, so each keeps the
-//! place its last naming gave it. What the manager counts in use is the directories that hold a
-//! name, from the store's count of the names of each directory, read by a sweep alone: no request
-//! asks each directory whether it may go.
+//! every directory in use on its way (up to the manager's cap of a pass, 4096 examined, the next
+//! room-making going on from there) and names none of them, so each keeps the place its last
+//! naming gave it. What the manager counts in use is the directories that hold a name, from the
+//! store's count of the names of each directory, read by a sweep alone: no request asks each
+//! directory whether it may go.
 
 use std::any::Any;
 use std::cell::Cell;

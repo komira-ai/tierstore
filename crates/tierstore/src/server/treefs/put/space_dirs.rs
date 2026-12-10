@@ -18,9 +18,9 @@
 //!   table at its bound (`MOST_PUT_DIRS`): the backstop of a burst between two sweeps, which lets
 //!   go of one and a small batch more.
 //!
-//! The sweep and the room-making ask about every directory in use they meet, however many, and
-//! name none of them: a directory in use keeps the place its last request gave it, so once it may
-//! go it is among the first to go.
+//! The sweep and the room-making ask about every directory in use they meet (up to the manager's
+//! cap of a pass, the next going on from there), and name none of them: a directory in use keeps
+//! the place its last request gave it, so once it may go it is among the first to go.
 //!
 //! A directory may go only when its answer stays the same once it is gone ([`PutSpace::may_let_go`]):
 //! it is at or under a prefix and not the prefix itself, no name of the store is at or below it,

@@ -47,16 +47,16 @@ pub(super) const MOST_COMMITTED: usize = 262_144;
 /// The most directories the kernel is told of at once: 65,536, each about 200 bytes with the order
 /// of its last naming (13 MiB in all, inferred). The kernel sends a FORGET for a directory only
 /// when it evicts it, which a node with free memory may never do, so the table does not wait for
-/// one: a new directory past the bound lets go of the least recently named directory whose answer
-/// stays the same without it (nothing of the store at or below it, not the prefix or above it;
-/// `space_dirs.rs`), and a sweep lets go of those no request named for the stage TTL. A directory
-/// let go of is kept in a record of its own (`let_go.rs`, bounded by 48 hours and 524,288
-/// directories), from which a request by its number or a lookup of its path tells of it again as
-/// it was, under the number it had. Only when no directory may go is a lookup of a new one
-/// answered that the name is not there (`ENOENT`), a `mkdir` `EDQUOT`; a directory already told
-/// of is never refused. The bound is the backstop of a burst between two sweeps: a sweep that finds
-/// the table above its high mark ([`PUT_DIRS_HIGH_PERCENT`]) first lets go of the least recently
-/// named directories that may go, however far back, down to its low mark
+/// one: a new directory past the bound lets go of the least recently named directories (one and a
+/// small batch more) whose answer stays the same without them (nothing of the store at or below it,
+/// not the prefix or above it; `space_dirs.rs`), and a sweep lets go of those no request named for
+/// the stage TTL. A directory let go of is kept in a record of its own (`let_go.rs`, bounded by 48
+/// hours and 524,288 directories), from which a request by its number or a lookup of its path tells
+/// of it again as it was, under the number it had. Only when no directory may go is a lookup of a
+/// new one answered that the name is not there (`ENOENT`), a `mkdir` `EDQUOT`; a directory already
+/// told of is never refused. The bound is the backstop of a burst between two sweeps: a sweep that
+/// finds the table above its high mark ([`PUT_DIRS_HIGH_PERCENT`]) first lets go of the least
+/// recently named directories that may go, however far back, down to its low mark
 /// ([`PUT_DIRS_LOW_PERCENT`]).
 #[cfg(any(target_os = "linux", test))]
 pub(super) const MOST_PUT_DIRS: usize = 65_536;
