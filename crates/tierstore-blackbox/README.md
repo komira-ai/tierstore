@@ -23,6 +23,14 @@ Five programs:
   to its upstream ([The passthrough bench](#the-passthrough-bench)); with `--pass heap`, the heap
   bench ([The heap bench](#the-heap-bench)).
 
+And one build step, not a driver: `deb-unzstd <in.deb> <out.deb>` copies a Debian package with its
+`data.tar.zst` decompressed into a `data.tar`, every other member as it is (`src/deb.rs`). The
+black-box runner unpacks `data.tar`, `data.tar.gz` and `data.tar.xz` and refuses `data.tar.zst`,
+which is what Ubuntu's packages have, so the Ubuntu packages a test unpacks are built through it
+(`unzstd_debs` in `blackbox.bzl`). It exits 0 when it wrote the package, 1 when the input is not an
+`ar` archive, has no `data.tar.zst` or cannot be decompressed (or the output is there already),
+and 2 when its arguments are not two paths.
+
 ## The node
 
 A cache node of the farm's shape (`src/config.rs`): a local cache over an S3 upstream, the
@@ -584,7 +592,8 @@ two `blackbox_test`s:
   `-c blackbox.tierstore_deb_url/_sha256/_size`); sccache, the client of the compiler-cache example,
   as a package of its own (`sccache_linux_x86_64`: the program alone at `usr/bin/sccache`, taken
   from sccache's release archive, pinned by URL, SHA-256 and size); and the Ubuntu packages `gcc`
-  and `make` and what they depend on (`ubuntu.bzl`, pinned at a snapshot of the archive). The
+  and `make` and what they depend on (`ubuntu.bzl`, pinned at a snapshot of the archive, each
+  rewritten by `deb-unzstd` into a package whose data member the runner reads). The
   driver, `:examples_driver`, is built for the farm's Linux.
 - `//crates/tierstore-blackbox:examples_macos_arm64`: a fresh account on a farm Mac
   (`platform = "macos-arm64"`, `access = ["loopback"]`: sccache binds a Unix socket below the

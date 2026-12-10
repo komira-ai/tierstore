@@ -777,7 +777,8 @@ the hosted runner only starts them and reads their result:
 - `//crates/tierstore-blackbox:examples_linux_x86_64`: a container of the bare Ubuntu 24.04 image
   (the farm's base image, pinned by digest), with the release's `tierstore_<version>_amd64.deb`,
   sccache (the client of the compiler-cache example) and the Ubuntu packages of `gcc` and `make`
-  (pinned by snapshot URL, SHA-256 and size) unpacked onto it, as an ordinary user;
+  (pinned by snapshot URL, SHA-256 and size, each with its zstd data member decompressed first, since
+  the runner reads no zstd) unpacked onto it, as an ordinary user;
 - `//crates/tierstore-blackbox:examples_macos_arm64`: a fresh account on a farm Mac, with the
   release's tarball of `tierstore`, the tarball of the Mac check and sccache unpacked below its
   root, and Unix sockets below its directory (`access = ["loopback"]`; sccache binds one).
