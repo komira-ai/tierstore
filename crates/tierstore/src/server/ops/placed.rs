@@ -47,6 +47,7 @@ use crate::server::local_cache::RangeError;
 use crate::server::local_cache::trees::{
     FetchError, Located, OpenFile, ReadError, ReadHold, Resolved, TreeStore,
 };
+use crate::server::outbox::node::Outbox;
 use crate::server::reply::{Answer, S3Error, answer};
 use crate::server::request::{Query, Target, header};
 
@@ -331,21 +332,62 @@ impl Server {
             backend: self.backend.as_ref(),
             trees: self.config.trees.as_ref(),
             bucket: &self.config.bucket,
+            outbox: self.outbox().map(Arc::as_ref),
         }
     }
 }
 
 /// The keys of a listing: the backend's, with the keys under a placement taken out, merged with
-/// the keys the placements show.
+/// the keys the placements show, and with the outbox's records (8.1): a key with a record not yet
+/// passed is listed as its newest record has it, live, or not at all, deleted.
 pub(in crate::server) struct Merged<'a> {
     backend: &'a dyn Backend,
     trees: Option<&'a TreeStore>,
     bucket: &'a str,
+    outbox: Option<&'a Outbox>,
 }
 
 #[async_trait]
 impl Keys for Merged<'_> {
     async fn list_page(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Listed>, Error> {
+        let Some(outbox) = self.outbox else {
+            return self.placed_page(prefix, after, limit).await;
+        };
+        // The pages up to the `limit`-th key the outbox does not hold, or to their end: the first
+        // `limit` keys of the merge are among those and the outbox's live keys up to the last one
+        // read.
+        let mut keys = Vec::new();
+        let mut cursor = after.map(str::to_owned);
+        let upto = loop {
+            let mut page = self.placed_page(prefix, cursor.as_deref(), limit).await?;
+            let more = !page.is_empty() && page.len() >= limit;
+            if let Some(last) = page.last() {
+                cursor = Some(last.key.clone());
+            }
+            outbox.unrecorded(&mut page);
+            keys.extend(page);
+            if !more {
+                break None;
+            }
+            if keys.len() >= limit {
+                break cursor;
+            }
+        };
+        keys.extend(outbox.listed(prefix, after, upto.as_deref(), limit));
+        keys.sort_by(|a, b| a.key.cmp(&b.key));
+        keys.truncate(limit);
+        Ok(keys)
+    }
+}
+
+impl Merged<'_> {
+    /// A page of the backend's keys and the placements', as [`Keys::list_page`] gives it.
+    async fn placed_page(
         &self,
         prefix: &str,
         after: Option<&str>,

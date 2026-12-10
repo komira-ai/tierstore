@@ -21,7 +21,7 @@ use super::layout::{
     Origin, Sidecar, data_path, meta_path, name_of, object_dir, objects_dir, stage_dir,
 };
 use super::metrics::read;
-use super::testing::{Rig, age, digest, pattern, set_dir_modes, tree};
+use super::testing::{Rig, age, digest, pattern, set_dir_modes, tree, until};
 use super::{Mode, Tick};
 use crate::{Backend, ByteRange, Error, Op};
 
@@ -395,4 +395,36 @@ async fn a_read_only_cache_changes_the_mode_of_no_directory() {
     assert_eq!(read(&reader.counters().hits), 1);
     assert_eq!(read(&reader.counters().misses), 1);
     assert_eq!(holder.mode(), Mode::ReadWrite);
+}
+
+/// Asserts that a read-only cache answers a HEAD of a key named by its content from its index: the
+/// holder filled `cas/l/<sha256 of the bytes>`, the scan of the reader found it, and the HEAD is
+/// a head hit with the size, with no read of the sidecar's version and no HEAD of the upstream
+/// (a content-named object never changes, so a read-only cache has nothing to check), and
+/// changes nothing in the directory. Catches a read-only cache that checks a content-named key
+/// against the sidecar on the disk as it does an ordinary key, or sends its HEAD upstream.
+#[tokio::test]
+async fn a_read_only_cache_answers_a_head_of_a_content_named_key_from_its_index() {
+    let rig = Rig::new("tscache-ro-content-head");
+    let bytes = pattern(30);
+    let key = format!("cas/l/{}", digest(&bytes));
+    rig.put(&key, &bytes).await;
+    let _ = rig.cache.get(&key, None).await.unwrap();
+    until("the object is kept", || rig.cache.held() == (30, 1)).await;
+    let holder = rig.locked();
+    let reader = rig.locked();
+    assert_eq!(reader.mode(), Mode::ReadOnly);
+    assert_eq!(holder.mode(), Mode::ReadWrite);
+    assert_eq!(reader.held(), (30, 1));
+    let root = &rig.config.path;
+    age(root);
+    let before = tree(root);
+    let heads = rig.calls(Op::Head);
+
+    assert_eq!(reader.head(&key).await.unwrap().size, 30);
+
+    assert_eq!(read(&reader.counters().head_hits), 1);
+    assert_eq!(read(&reader.counters().head_misses), 0);
+    assert_eq!(rig.calls(Op::Head), heads);
+    assert_eq!(tree(root), before);
 }

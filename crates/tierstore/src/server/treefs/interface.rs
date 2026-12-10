@@ -374,6 +374,13 @@ impl Taking {
             abandon(running).await;
             return Err(why);
         }
+        // The requests the instance before left unanswered stay so where the kernel refused to send
+        // them again: watched as at a restart that could not ask for them (`recover.rs`).
+        let hung = if predecessor.is_some() && running.resend_failed() {
+            super::launch::watch(&settings, &kernel)
+        } else {
+            hung
+        };
         let health = Arc::new(Health::default());
         let queue = connection
             .map(|number| kernel_queue::gauges(Connection::new(&kernel.connections, number)));

@@ -225,3 +225,27 @@ async fn a_cold_copy_of_the_same_bytes_without_the_token_is_written_again() {
     assert_eq!(rig.cold_calls.calls(Op::Put), 0);
     assert_eq!(rig.shape("k").await, None);
 }
+
+/// Asserts that where cold keeps no write tokens (`keeps_write_tokens` is false), the same bytes
+/// on both tiers (one MD5 tag) are a copy already made though cold's object has no token and
+/// hot's has one: the copier writes nothing to cold and clears the marker, and cold's object is
+/// left as it was, with no token.
+/// Catches: a copier that asks a token of a cold tier that cannot keep one, and so writes the
+/// object again at every pass, never taking it for copied.
+#[tokio::test]
+async fn a_cold_tier_without_write_tokens_takes_the_same_bytes_for_a_copy_already_made() {
+    let rig = Rig::with_md5_tags();
+    rig.activate().await;
+    land(&rig, "k", "same bytes").await;
+    rig.cold.put("k", bytes("same bytes")).await.unwrap();
+    rig.plant(named("k")).await;
+    let cold = Arc::new(FaultyBackend::new(rig.cold.clone()).without_write_tokens());
+    let mut leader = rig.leader_over(rig.hot_calls.clone(), cold.clone(), "r1");
+
+    assert_eq!(leader.step().await, report(1, 0));
+    assert_eq!(rig.shape("k").await, None);
+    assert_eq!(cold.calls(Op::Put), 0);
+    assert_eq!(cold.calls(Op::PutIfMatch), 0);
+    assert_eq!(cold_token(&rig, "k").await, None);
+    assert_eq!(rig.cold_body("k").await, Some(bytes("same bytes")));
+}

@@ -130,6 +130,39 @@ async fn a_connection_that_ends_is_made_again() {
     assert_eq!(second.calls(), ["Mount js.job-4 0"]);
 }
 
+/// Asserts that a call on a kept connection the provider has closed (as a provider that hands the
+/// node over closes its, once it said it goes away) is not sent there and is no "no answer": it is
+/// sent once on a new connection, to the provider that serves at the path then, and answered by
+/// it. It would catch a client that counts a call it never sent as one the provider cut.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_on_a_connection_the_provider_closed_is_sent_on_a_new_one() {
+    let dir = TestDir::under(support::SCRATCH, "provider-closed");
+    let socket = dir.path().join("p.sock");
+    let mut provider = Provider::new(&socket, Bounds::default());
+    let one = source("agent-1", "js.job-5", 0);
+    assert!(!provider.connected());
+    let first = FakeProvider::serve(&socket, &dir.path().join("trees"));
+    provider.prepare(&one, TREE).await.unwrap();
+    assert!(provider.connected());
+    first.stop().await;
+    std::fs::remove_file(&socket).unwrap();
+    let second = FakeProvider::serve(&socket, &dir.path().join("trees"));
+    // The client's end of the connection sees it closed.
+    while provider.connected() {
+        tokio::task::yield_now().await;
+    }
+    let unprepared = provider.mount(&one).await.unwrap_err();
+    assert_eq!(
+        unprepared,
+        Refusal {
+            code: Code::Unavailable,
+            message: "the source is not prepared here".to_owned(),
+        }
+    );
+    assert_eq!(second.calls(), ["Mount js.job-5 0"]);
+    assert!(provider.connected());
+}
+
 /// A fixed answer of a raw server.
 type Answer = fn() -> hyper::Response<Full<Bytes>>;
 

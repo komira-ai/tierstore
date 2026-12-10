@@ -4,11 +4,14 @@
 //! A `PUT` or `DELETE` of an object may ask for a level with the header `x-tierstore-ack`, and on
 //! a node with a local cache a `[[policy]]` may set one for the keys under its prefix
 //! (`policy.ack`; without a cache a policy has no effect). A level is a floor: a write is answered
-//! at the level it asked for or a stronger one, never a weaker one. This release writes nothing
-//! behind: every write the front takes reaches the node's upstream before it is answered, as
-//! before, so the level a write reaches is the node's own: `cold` on a cache node whose
-//! `local_cache.upstream_level` says its upstream is the final store, and `hot` on every other
-//! node. A `page`, `disk` or `hot` ask is answered at that level.
+//! at the level it asked for or a stronger one, never a weaker one. A write whose key is under a
+//! prefix open to write-behind, on a node whose cache has an outbox, and that asks for `page` or
+//! `disk` (or whose policy sets it) goes behind: it is answered once the outbox has it, at the
+//! level it asked for (`server::ops::behind`). No prefix is open while `writers = "node"` is
+//! refused at load, so in this release every write the front takes reaches the node's upstream
+//! before it is answered, as before, and the level a write reaches is the node's own: `cold` on a
+//! cache node whose `local_cache.upstream_level` says its upstream is the final store, and `hot`
+//! on every other node. A `page`, `disk` or `hot` ask is answered at that level.
 //!
 //! Before the body is read, a header whose value is not a level (or that is given twice) is 400
 //! `InvalidArgument`, and a level above the node's own is 501 `NotImplemented`, naming both
@@ -20,6 +23,8 @@
 #[path = "config_ack.rs"]
 pub(in crate::server) mod config_ack;
 
+use std::sync::Arc;
+
 use hyper::Method;
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use hyper::http::request::Parts;
@@ -27,11 +32,13 @@ use serde::Deserialize;
 
 use crate::server::ServerConfig;
 use crate::server::local_cache::{CacheConfig, LocalCache};
+use crate::server::outbox::format::Level;
+use crate::server::outbox::node::{Behind, Outbox};
 use crate::server::reply::{Answer, S3Error};
 use crate::server::request::Target;
 
 /// The header that asks for a level, and that names the level a write reached.
-const HEADER: &str = "x-tierstore-ack";
+pub(in crate::server) const HEADER: &str = "x-tierstore-ack";
 
 /// The refusal of a value of the header that is not a level.
 const NOT_A_LEVEL: &str = "x-tierstore-ack must be one of page, disk, hot and cold, given once";
@@ -141,17 +148,65 @@ pub(in crate::server) async fn answered<F>(
     config: &ServerConfig,
     parts: &Parts,
     target: Target,
-    dispatch: impl FnOnce(Target) -> F,
+    dispatch: impl FnOnce(Target, Option<WriteBehind>) -> F,
 ) -> Result<Answer, S3Error>
 where
     F: Future<Output = Result<Answer, S3Error>>,
 {
     let level = level_of(config, parts, &target)?;
-    dispatch(target).await.map(|answer| stamped(answer, level))
+    let behind = match &target {
+        Target::Object(key) if level.is_some() => behind_of(config, key, asked(&parts.headers)?),
+        _ => None,
+    };
+    dispatch(target, behind)
+        .await
+        .map(|answer| stamped(answer, level))
 }
 
-/// `answer`, naming `level` in its header if there is one.
+/// A write that may go behind: the outbox, and where in it.
+pub(in crate::server) struct WriteBehind {
+    /// The node's outbox.
+    pub(in crate::server) outbox: Arc<Outbox>,
+    /// The level and the order group of the write.
+    pub(in crate::server) behind: Behind,
+}
+
+/// Where a write of `key` that asked for `asked` (or none) goes behind on a server with the
+/// settings `config`: on a node whose cache has an outbox, under a prefix open to write-behind,
+/// at `page` or `disk`, asked or set by the key's policy. `None` for a write that goes through.
+pub(in crate::server) fn behind_of(
+    config: &ServerConfig,
+    key: &str,
+    asked: Option<AckLevel>,
+) -> Option<WriteBehind> {
+    let cache = config.cache.as_ref()?;
+    let level = match asked.or_else(|| set_for(cache.config(), key))? {
+        AckLevel::Page => Level::Page,
+        AckLevel::Disk => Level::Disk,
+        AckLevel::Hot | AckLevel::Cold => return None,
+    };
+    let outbox = cache.outbox()?;
+    let open = outbox.open_for(key)?.clone();
+    Some(WriteBehind {
+        outbox: Arc::clone(outbox),
+        behind: Behind { level, open },
+    })
+}
+
+/// The name of a level of the outbox, as the header spells it.
+pub(in crate::server) fn level_name(level: Level) -> &'static str {
+    match level {
+        Level::Page => AckLevel::Page.as_str(),
+        Level::Disk => AckLevel::Disk.as_str(),
+    }
+}
+
+/// `answer`, naming `level` in its header if there is one and the answer does not name one
+/// already (a write that went behind names its own).
 fn stamped(mut answer: Answer, level: Option<AckLevel>) -> Answer {
+    if answer.headers().contains_key(HEADER) {
+        return answer;
+    }
     if let Some(level) = level {
         let value = HeaderValue::from_static(level.as_str());
         answer
