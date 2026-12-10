@@ -603,14 +603,18 @@ impl Conn {
 
     /// Signs and sends a GET with no whole-request limit: the answer's headers must
     /// arrive within `request_timeout`; the body is then read with [`Conn::within`] a
-    /// piece at a time.
+    /// piece at a time. `sent` is called each time the GET is handed to a connection, once it
+    /// holds a place of the pool and before it is signed: once, or again for each send to the
+    /// next endpoint.
     async fn send_read(
         &self,
         key: &ObjectKey,
         headers: Vec<(&'static str, String)>,
+        sent: &(dyn Fn() + Sync),
     ) -> Result<Response, ObjectStoreError> {
         let resp = self
             .failing_over(RequestOp::Get, true, |keys, target| {
+                sent();
                 let req = self.signed_payload(
                     &keys,
                     target,
@@ -733,7 +737,8 @@ impl S3Store {
         range: ByteRange,
     ) -> Result<Bytes, ObjectStoreError> {
         let header = format!("bytes={}-{}", range.offset(), range.last());
-        let resp = self.conn.send_read(key, vec![("range", header)]).await?;
+        let resp = self.conn.send_read(key, vec![("range", header)], &|| {});
+        let resp = resp.await?;
         match resp.status() {
             StatusCode::PARTIAL_CONTENT => {}
             StatusCode::OK => {

@@ -17,7 +17,9 @@ use futures::StreamExt;
 use futures::future::Either;
 use tierstore_fetch_api::budget::{Observation, Outcome, Permit};
 use tierstore_fetch_api::ids::{ByteRange, CellRun, Class, ClientId, Rank};
-use tierstore_fetch_api::upstream::{DriveSignals, DriveState, GetRequest, Source, UpstreamError};
+use tierstore_fetch_api::upstream::{
+    DriveSignals, DriveState, GetRequest, Sent, Source, UpstreamError,
+};
 use tierstore_fetch_api::verify::{CellJob, Verdict, VerifyPriority};
 use tierstore_format::ids::Generation;
 use tokio::sync::mpsc;
@@ -193,9 +195,10 @@ impl Attempt {
             rank: self.rank,
         };
         let t0 = inner.now();
+        let sent = Sent::new(inner.parts.timer.clone());
         let answer = race(
             &inner,
-            inner.parts.upstream.get(req),
+            inner.parts.upstream.get_sent(req, &sent),
             TimerKind::FirstByte,
             t0 + first_byte,
         )
