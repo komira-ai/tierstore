@@ -422,8 +422,8 @@ async fn serve<R: Rig>(rig: &mut R, served_at: &mut Option<Duration>) -> Result<
 }
 
 /// With the load held, waits until the kernel's count of the connection's waiting requests is 0,
-/// at most until `within` after `from` ([`waiting_within`]); then lets the load go on. A count that stays
-/// above 0, or cannot be read, fails the case.
+/// at most until `within` after `from` ([`WAITING_WITHIN`] where a case counts them); then lets the
+/// load go on. A count that stays above 0, or cannot be read, fails the case.
 async fn drained<R: Rig + Loads>(
     rig: &mut R,
     p: &Params,

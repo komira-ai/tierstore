@@ -126,7 +126,8 @@ pub struct Rules {
 }
 
 /// The node's wait for a store that does not answer before a fill fails (`store.unavailable_wait`
-/// of its fetch engine, which the rig's node file leaves at its default).
+/// of its fetch engine, which the rig's node file leaves at its default: `unavailable_wait_ms` of
+/// `EngineConfig::default` in `crates/tierstore-fetch/src/config.rs`; a change there changes this).
 pub const UNAVAILABLE_WAIT: Duration = Duration::from_secs(600);
 
 /// The node's parked-read bound when its `fs.fetch_timeout` is `fetch_timeout`: a read of a tree

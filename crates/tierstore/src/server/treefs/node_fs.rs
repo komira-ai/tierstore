@@ -429,8 +429,8 @@ impl NodeFs {
             );
         }
         tracing::info!(
-            "tierstore fs: in the hand-over's settle a request waited at most {} ms for a thread \
-             of the fetches",
+            "tierstore fs: a request that a thread of the fetches took up in the hand-over's settle \
+             had waited at most {} ms for it",
             self.take_queued()
         );
         settled
@@ -472,8 +472,8 @@ impl NodeFs {
         self.fetches.busy()
     }
 
-    /// Answers `job` on a thread of the fetches (`fetches.rs`).
-    /// How long it waited in their queue for a thread is kept ([`NodeFs::take_queued`]).
+    /// Answers `job` on a thread of the fetches (`fetches.rs`), and keeps how long it waited in
+    /// their queue for that thread ([`NodeFs::take_queued`]).
     fn park(&self, job: impl FnOnce(&Core) + Send + 'static) -> Handled {
         let core = Arc::clone(&self.core);
         let queued = Arc::clone(&self.queued);

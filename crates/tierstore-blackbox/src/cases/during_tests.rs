@@ -215,16 +215,26 @@ async fn requests_left_waiting_fail() {
 /// Catches logs without the marks of a hand-over: its window cannot be judged, and fails.
 #[tokio::test]
 async fn a_hand_over_without_its_marks_fails() {
-    let mut model = Model::healthy();
-    model.load.unmarked = true;
-    let out = run_small(Case::FuseHandOver, &mut model).await;
-    for n in 1..=3 {
-        for (whose, mark) in [("new", "ack"), ("old", "bye")] {
-            let missing = format!(
-                "hand-over {n}: the {whose} instance's log has no {mark} within it, so its window cannot be judged"
-            );
-            assert!(has(&out, &missing), "{missing}: {:?}", out.failures);
+    for case in [Case::FuseHandOver, Case::FuseStalled] {
+        let mut model = Model::healthy();
+        model.load.unmarked = true;
+        let out = run_small(case, &mut model).await;
+        for n in 1..=3 {
+            for (whose, mark) in [("new", "ack"), ("old", "bye")] {
+                let missing = format!(
+                    "hand-over {n}: the {whose} instance's log has no {mark} within it, so its window cannot be judged"
+                );
+                assert!(has(&out, &missing), "{missing}: {:?}", out.failures);
+            }
         }
+        // `fuse-stalled` counts the waiting requests only once the upstream serves, not at the
+        // end of a hand-over whose bye is not seen.
+        assert!(
+            !out.failures.iter().any(|f| f.contains("still waited")),
+            "{}: {:?}",
+            case.name(),
+            out.failures
+        );
     }
 }
 
@@ -362,6 +372,25 @@ async fn a_step_that_cannot_be_done_is_said() {
     let out = run_small(Case::FuseStalled, &mut model).await;
     assert_eq!(out.failures, vec!["the rig: serve_as failed".to_owned()]);
     assert!(!model.calls.contains(&"load start".to_owned()));
+
+    // The upstream that fails to serve again is said once where only the case's end serves it,
+    // and once more where the killed hand-over's serve failed and the case's end tries again: the
+    // stalled reads must not stay held while the load stops.
+    for (case, times) in [(Case::FuseStalled, 1), (Case::FuseLostReply, 2)] {
+        let mut model = Model::healthy();
+        model.rig_fails = Some("serve_as all");
+        let out = run_small(case, &mut model).await;
+        let said = out.failures.iter().filter(|f| *f == "serve_as all failed");
+        assert_eq!(said.count(), times, "{}: {:?}", case.name(), out.failures);
+        assert!(
+            !out.failures
+                .iter()
+                .any(|f| f.starts_with("the upstream's serving")),
+            "{}: {:?}",
+            case.name(),
+            out.failures
+        );
+    }
 
     let p = Params {
         load_file_bytes: 0,

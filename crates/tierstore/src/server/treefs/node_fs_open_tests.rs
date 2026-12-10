@@ -281,8 +281,8 @@ fn a_settle_says_the_longest_wait_in_the_queue_of_the_fetches_during_it() {
     wire.rig.core.leave_errors(false);
     assert_eq!(locked(&device.0).len(), 2);
     assert!(locked(&device.0).iter().all(|reply| reply.error == 0));
-    let line = "tierstore fs: in the hand-over's settle a request waited at most 4000 ms for a \
-                thread of the fetches";
+    let line = "tierstore fs: a request that a thread of the fetches took up in the hand-over's \
+                settle had waited at most 4000 ms for it";
     assert_eq!(log.text().lines().collect::<Vec<_>>(), [line]);
     assert_eq!(wire.fs.take_queued(), 0);
 }

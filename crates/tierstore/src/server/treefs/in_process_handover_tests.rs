@@ -7,8 +7,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use tierstore_fetch_api::entry::{EntrySpec, EntryStore as _};
+use tierstore_fetch_api::ids::PackId;
 use tierstore_list::TreeListL2;
 use tokio::runtime::Handle;
+use tokio::time::Instant;
 
 use super::super::Missed;
 use super::{LONG, in_process, off_runtime};
@@ -162,6 +165,61 @@ async fn the_open_of_a_served_session_during_a_hand_over_waits_for_it() {
     );
     drop(holder);
     assert_eq!(taking.tick().unwrap(), Tick::Took);
+    assert_eq!(opening.await.unwrap(), Ok(()));
+    assert!(served.trees.at("jobs").is_some());
+}
+
+/// Asserts that the open of a served session whose pack the process before still holds (the
+/// entry of a pack a fill of its engine still writes stays locked until that process exits) is
+/// tried again every `PAUSE` on the paused clock: with the pack held throughout it is refused
+/// naming the open of the tree, not as an open with no answer, once `fs.fetch_timeout` would
+/// pass, after the tries of more than half of it; with the pack let go after the first refusal
+/// it opens the session. Catches the READs a hand-over left to this process answered `EIO` in the
+/// moment before the process before ended.
+#[tokio::test(start_paused = true)]
+async fn the_open_of_a_served_session_tries_again_while_the_process_before_holds_a_pack() {
+    const HELD: Duration = Duration::from_secs(5);
+    let rig = Rig::new("tfs-in-held-pack");
+    let cache = rig.locked();
+    let before = Served::in_process("tfs-in-held-pack-before", 1 << 30, 1 << 40);
+    let served = before.beside_in_process(1 << 30, 1 << 40);
+    assert!(cache.serve_trees(served.trees.clone()));
+    let pack = Pack::new("cas/pack/one", &[1000, 2000, 3000]);
+    let v2 = list_of(&pack).encode_v2().expect("a list");
+    let list = Arc::new(TreeListL2::open(sidecar_of(&pack, &v2)).expect("a list"));
+    let spec = EntrySpec {
+        pack: PackId {
+            key: list.pack_record(0).expect("a pack").key,
+            root: list.pack_root(0).expect("its root"),
+        },
+        size: list.pack_record(0).expect("a pack").pack_size,
+    };
+    assert!(served.trees.inherited((TreeDigest::of(&v2), "jobs"), list, || true));
+    let held = before.store.open(&spec).expect("the entry the process before holds");
+    let over = Arc::new(in_process(&cache, None, HELD));
+
+    let began = Instant::now();
+    let open = Arc::clone(&over);
+    let refused = off_runtime(move || open.open_served("jobs").err()).await;
+    let why = refused.expect("refused while the pack is held");
+    assert!(
+        why.starts_with("the session of the tree at jobs was not opened: the tree could not be opened: "),
+        "{why}"
+    );
+    let tried = Instant::now() - began;
+    assert!(tried > HELD / 2 && tried < HELD, "{tried:?}");
+    assert!(served.trees.at("jobs").is_none());
+
+    let tasks = || Handle::current().metrics().num_alive_tasks();
+    let idle = tasks();
+    let open = Arc::clone(&over);
+    let opening = tokio::spawn(off_runtime(move || open.open_served("jobs").map(|_| ())));
+    until("the open's task is spawned", || tasks() > idle + 1).await;
+    // The first try runs while this task sleeps, and is refused: the clock moves only once the
+    // open waits for its next try.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    drop(held);
+    assert_eq!(before.store.drop_unused(), 1, "the process before lets go");
     assert_eq!(opening.await.unwrap(), Ok(()));
     assert!(served.trees.at("jobs").is_some());
 }
