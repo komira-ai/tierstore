@@ -1,5 +1,6 @@
 """`blackbox_driver`: the driver of a `blackbox_test` (buildrules' rules/blackbox) of this crate; `bench_deb`: a Buck2-built binary as a .deb;
-`release_file`: a file a release passes; `archive_member_package`: one program of a pinned release archive as a package.
+`release_file`: a file a release passes; `archive_member_package`: one program of a pinned release archive as a package; `unzstd_debs`: pinned
+Debian packages whose data member is zstd, rewritten into the form the runner unpacks.
 
 The rule runs its driver as one program with one argument, the root the packages were unpacked onto. This crate's drivers, `tierstore-blackbox`
 and `tierstore-bench`, take `fake-s3` from beside their own binary under a root (src/driver.rs, src/bench/args.rs), so the binaries are copied
@@ -165,3 +166,41 @@ def archive_member_package(name, url, sha256, size, member, dest, max_output, ta
         tar_gz = tar_gz,
         visibility = visibility,
     )
+
+def _unzstd_impl(ctx):
+    exes = {out.basename: out for out in ctx.attrs.bins[DefaultInfo].default_outputs}
+    tool = exes.get("deb-unzstd")
+    if tool == None:
+        fail("{}: {} has no binary deb-unzstd (it has {})".format(ctx.label, ctx.attrs.bins.label, ", ".join(sorted(exes.keys()))))
+    out = ctx.actions.declare_output(ctx.label.name + ".deb")
+
+    # `deb-unzstd` of this member (src/deb.rs): the package with its `data.tar.zst` decompressed into a `data.tar`, every other member as it is.
+    ctx.actions.run(
+        cmd_args(tool, ctx.attrs.deb[DefaultInfo].default_outputs[0], out.as_output()),
+        category = "deb_unzstd",
+        identifier = ctx.label.name,
+    )
+    return [DefaultInfo(default_output = out)]
+
+_unzstd_deb = rule(
+    impl = _unzstd_impl,
+    attrs = {
+        # This member's binaries (`cargo_package`'s `:bin`), built for the farm's Linux, where the action runs.
+        "bins": attrs.dep(),
+        # The pinned package.
+        "deb": attrs.dep(),
+    },
+)
+
+def unzstd_debs(prefix, packages):
+    """The Debian packages `packages` (each `{"url", "sha256", "size"}`, as a `blackbox_test` takes a pinned package), pinned and rewritten by
+    `deb-unzstd`: buildrules' runner reads a package's `data.tar`, `data.tar.gz` or `data.tar.xz` and refuses `data.tar.zst` by name, and Ubuntu
+    compresses with zstd. One target for each, `<prefix>_<package name>` (the file name up to its first `_`), and the list of their labels, which a
+    `blackbox_test` takes as packages. A package whose data member is not zstd fails its build, by name."""
+    labels = []
+    for p in packages:
+        name = "{}_{}".format(prefix, p["url"].rsplit("/", 1)[-1].split("_", 1)[0])
+        pinned_file(name = name + "_zst", url = p["url"], sha256 = p["sha256"], size_bytes = p["size"])
+        _unzstd_deb(name = name, bins = ":bin", deb = ":" + name + "_zst")
+        labels.append(":" + name)
+    return labels

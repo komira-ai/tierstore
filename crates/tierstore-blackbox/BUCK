@@ -1,6 +1,6 @@
 load("@buildrules//rules/blackbox:defs.bzl", "blackbox_test")
 load("//:buildrules.bzl", "cargo_package")
-load(":blackbox.bzl", "archive_member_package", "bench_deb", "blackbox_driver", "release_file")
+load(":blackbox.bzl", "archive_member_package", "bench_deb", "blackbox_driver", "release_file", "unzstd_debs")
 load(":ubuntu.bzl", "UBUNTU_NOBLE_C_COMPILER")
 
 # What this package reads beyond src/, tests/ and build.rs, which a Buck2 action sees only when
@@ -230,8 +230,9 @@ blackbox_driver(
 
 # The examples of examples/ on a clean install of the release on Linux (`buck2 test`; README.md, "The examples on a clean install"): the bare
 # base image, the release's own .deb, sccache (the client of the compiler-cache example, its release's program as a package) and Ubuntu's gcc and
-# make (`ubuntu.bzl`) unpacked onto it, and `tierstore-examples-check` run with that root, which runs every example against
-# `/usr/libexec/tierstore/tierstore`. release.yml's `check-examples` runs it with the .deb the release published:
+# make (`ubuntu.bzl`; each with its data member, which Ubuntu compresses with zstd and the runner refuses, decompressed by `unzstd_debs`)
+# unpacked onto it, and `tierstore-examples-check` run with that root, which runs every example against `/usr/libexec/tierstore/tierstore`.
+# release.yml's `check-examples` runs it with the .deb the release published:
 # `-c blackbox.tierstore_deb_url=... -c blackbox.tierstore_deb_sha256=... -c blackbox.tierstore_deb_size=...`. Without them the .deb is no target
 # anyone can build (`release_file`), so the test is incompatible: it runs a release's own package or nothing.
 blackbox_test(
@@ -241,7 +242,7 @@ blackbox_test(
     packages = [
         ":tierstore_deb",
         ":sccache_linux_x86_64",
-    ] + UBUNTU_NOBLE_C_COMPILER,
+    ] + unzstd_debs("noble", UBUNTU_NOBLE_C_COMPILER),
     driver = ":examples_driver",
 )
 
