@@ -40,14 +40,14 @@ use hyper::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::Server;
-use super::auth::{Refusal, Signed};
-use super::keys::Role;
-use super::ops::ack::AckLevel;
-use super::outbox::node::barrier::GaveUp;
-use super::reply::{Answer, S3Error, answer};
-use super::request::{BoxError, Check, Reader};
 use crate::outbox_copier::Scope;
+use crate::server::Server;
+use crate::server::auth::{Refusal, Signed};
+use crate::server::keys::Role;
+use crate::server::ops::ack::AckLevel;
+use crate::server::outbox::node::barrier::{GaveUp, KEPT_NAMED};
+use crate::server::reply::{Answer, S3Error, answer};
+use crate::server::request::{BoxError, Check, Reader};
 
 /// The path of the call.
 const FLUSH: &str = "/_tierstore/v1/flush";
@@ -55,9 +55,6 @@ const FLUSH: &str = "/_tierstore/v1/flush";
 /// The most bytes of the body of a call: a group name and a prefix of the longest key S3 takes,
 /// escaped at worst, with room for the other fields.
 const BODY_LIMIT: usize = 16 * 1024;
-
-/// The most keys of kept records a `503` names.
-pub(super) const KEPT_NAMED: usize = 100;
 
 /// The refusal of a key that may not flush.
 const NOT_FULL: Refusal = Refusal {
@@ -70,8 +67,8 @@ const SHAPE: &str = "The body must be a JSON object with, optionally, \"group\" 
                      string, not both), \"level\" (a string) and \"deadline_ms\" (a number).";
 
 /// Whether a request is a `POST` to the path of the call.
-pub(super) fn asked(method: &Method, path: &str) -> bool {
-    super::ops::behind::BUILT && method == Method::POST && path == FLUSH
+pub(in crate::server) fn asked(method: &Method, path: &str) -> bool {
+    crate::server::ops::behind::BUILT && method == Method::POST && path == FLUSH
 }
 
 /// The body of a call. A field that is not here is ignored.
@@ -113,7 +110,7 @@ fn gave_up(level: AckLevel, gave: &GaveUp, wait: Duration) -> Answer {
 impl Server {
     /// Does the call of a signed request: see the module. The body is read here, whole, up to
     /// [`BODY_LIMIT`], and checked against the hash the signature covers.
-    pub(super) async fn flush<B>(
+    pub(in crate::server) async fn flush<B>(
         &self,
         parts: &Parts,
         signed: &Signed,
@@ -184,3 +181,7 @@ impl Server {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "flush_tests.rs"]
+mod tests;

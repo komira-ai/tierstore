@@ -48,6 +48,8 @@ mod copy_cache_tests;
 mod copy_scoped_tests;
 #[cfg(test)]
 mod copy_tests;
+#[path = "flush.rs"]
+pub(super) mod flush;
 mod landed;
 #[cfg(test)]
 mod pins_keys_tests;
@@ -442,10 +444,8 @@ pub(super) enum Writes<'a> {
 pub(super) struct Writing<'a> {
     /// What the key allows.
     pub(super) writes: Writes<'a>,
-    /// Where the write goes behind, if it may (`ack::behind_of`).
-    pub(super) behind: Option<ack::WriteBehind>,
-    /// The barrier of the write, if it is one (`ack::barrier_of`).
-    pub(super) barrier: Option<ack::Barrier>,
+    /// Where the write goes behind and its barrier, if it has them (`ack::Route`).
+    pub(super) route: ack::Route,
 }
 
 impl<'a> Writes<'a> {
@@ -477,11 +477,7 @@ impl Server {
         B::Data: Send,
         B::Error: Into<BoxError>,
     {
-        let Writing {
-            writes,
-            behind,
-            barrier,
-        } = writing;
+        let Writing { writes, route } = writing;
         let method = parts.method.as_str();
         let setting = bucket::asks_setting(method, &target, query);
         let buckets = bucket::asks_buckets(method, &target);
@@ -497,8 +493,8 @@ impl Server {
             return self.delete_objects(parts, reader, check).await;
         }
         let streams = conditional::streamed(&parts.headers, writes);
-        let ordered = self.ordered(parts, &target, query, barrier).await?;
-        let behind = self.taken_behind(parts, &target, query, streams, behind, ordered)?;
+        let ordered = self.ordered(parts, &target, query, route.barrier).await?;
+        let behind = self.taken_behind(parts, &target, query, streams, route.behind, ordered)?;
         let multipart = query.has_any(&MULTIPART);
         if let Some(id) = query.get("versionId") {
             named_version(method, &target, multipart, id)?;

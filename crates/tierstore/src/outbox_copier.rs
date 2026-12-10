@@ -180,7 +180,7 @@ impl Scope {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Hold {
     /// A record it waits for is kept for the operator: it will not pass until it is dropped.
-    Kept(KeptRecord),
+    Kept,
     /// A record it waits for has not passed yet.
     Waiting,
 }
@@ -329,8 +329,8 @@ impl Copier {
     }
 
     /// What holds a barrier that waits for the records of `scope`, and of `key` if it names one,
-    /// numbered up to `upto`: the first of them kept for the operator, or else whether one has not
-    /// passed; `None` once each has passed.
+    /// numbered up to `upto`: one of them kept for the operator, or else one not passed yet;
+    /// `None` once each has passed.
     pub(crate) fn hold(&self, scope: &Scope, key: Option<&str>, upto: Seq) -> Option<Hold> {
         self.queue().hold(scope, key, upto)
     }
@@ -346,7 +346,7 @@ impl Copier {
         not(test),
         expect(
             dead_code,
-            reason = "the barriers of slice 9 of docs/design/ack-levels.md read it; only its tests do before then"
+            reason = "only the tests read a watermark: a barrier asks `hold`, which looks at the first record of its group instead"
         )
     )]
     pub(crate) fn watermark(&self, group: &Group) -> Seq {

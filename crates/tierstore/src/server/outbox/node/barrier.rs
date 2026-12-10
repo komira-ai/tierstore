@@ -22,6 +22,9 @@ use std::time::Duration;
 use super::{Ordered, Outbox, order_group};
 use crate::outbox_copier::{Group, Hold, Scope, Seq, Waits};
 
+/// The most keys of kept records a refusal names; it counts the rest.
+pub(crate) const KEPT_NAMED: usize = 100;
+
 /// Why a barrier gave up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Why {
@@ -44,16 +47,22 @@ pub(crate) struct GaveUp {
 
 impl GaveUp {
     /// The text of the refusal of `what` (a write of a key, or a flush), which waited at most
-    /// `wait`: how many of its records have not passed, and the keys of the kept ones.
+    /// `wait`: how many of its records have not passed, and the keys of the first
+    /// [`KEPT_NAMED`] kept ones, with how many more there are.
     pub(crate) fn text(&self, what: &str, wait: Duration) -> String {
         let unpassed = self.waits.unpassed;
         match self.why {
             Why::Kept => {
-                let keys: Vec<&str> = self.waits.kept.iter().map(|k| k.key.as_str()).collect();
+                let kept = &self.waits.kept;
+                let named = kept.iter().take(KEPT_NAMED).map(|k| k.key.as_str());
+                let mut keys = named.collect::<Vec<_>>().join(", ");
+                let more = kept.len().saturating_sub(KEPT_NAMED);
+                if more > 0 {
+                    keys.push_str(&format!(" and {more} more"));
+                }
                 format!(
-                    "{what} waits for {unpassed} earlier writes that have not reached the upstream, and {} of them will not until the operator drops them: kept {}",
-                    keys.len(),
-                    keys.join(", ")
+                    "{what} waits for {unpassed} earlier writes that have not reached the upstream, and {} of them will not until the operator drops them: kept {keys}",
+                    kept.len()
                 )
             }
             Why::Deadline => format!(
@@ -141,7 +150,7 @@ impl Outbox {
             moved.borrow_and_update();
             let why = match self.copier.hold(scope, key, upto) {
                 None => return Ok(upto),
-                Some(Hold::Kept(_)) => Why::Kept,
+                Some(Hold::Kept) => Why::Kept,
                 Some(Hold::Waiting) => {
                     let now = self.shared.clock.now();
                     if now < deadline {

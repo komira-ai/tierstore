@@ -14,11 +14,13 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use super::behind_tests::{CREATE, DISK, Node, PAGE, Spec, node_on, rig};
-use crate::Sleeper;
+use crate::outbox_copier::{Kept, KeptRecord, Seq, Waits};
 use crate::server::local_cache::AckLevel;
 use crate::server::local_cache::testing::{Rig, wait_until};
+use crate::server::outbox::node::barrier::{GaveUp, Why};
 use crate::server::outbox::node::{OpenPrefix, Ordered};
 use crate::server::testing::{BUCKET, NOW, Reply, checksum, texts};
+use crate::{Backend as _, Sleeper};
 
 /// The path of the flush call.
 const FLUSH: &str = "/_tierstore/v1/flush";
@@ -495,4 +497,31 @@ async fn a_write_at_disk_that_goes_through_is_503_while_its_key_has_a_record() {
     assert_eq!(put.header("x-tierstore-ack"), "hot");
     assert_eq!(rig.tamper.memory.get("wb/x", None).await.unwrap(), "y");
     second.stop().await;
+}
+
+/// A refusal names the keys of the first hundred kept records it waited for and counts the rest,
+/// so that its message stays bounded however many are kept.
+#[test]
+fn a_refusal_names_the_first_hundred_kept_keys_and_counts_the_rest() {
+    let kept: Vec<KeptRecord> = (0..101_u64)
+        .map(|n| KeptRecord {
+            seq: Seq(n + 1),
+            key: format!("k{n}"),
+            why: Kept::Conflict,
+        })
+        .collect();
+    let gave = GaveUp {
+        through: Seq(102),
+        waits: Waits {
+            unpassed: 102,
+            kept,
+        },
+        why: Why::Kept,
+    };
+    let named: Vec<String> = (0..100).map(|n| format!("k{n}")).collect();
+    let wanted = format!(
+        "the flush waits for 102 earlier writes that have not reached the upstream, and 101 of them will not until the operator drops them: kept {} and 1 more",
+        named.join(", ")
+    );
+    assert_eq!(gave.text("the flush", Duration::ZERO), wanted);
 }

@@ -3,12 +3,14 @@
 
 use hyper::StatusCode;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
-use super::AccessKey;
-use super::local_cache::AckLevel;
-use super::local_cache::testing::Rig as CacheRig;
-use super::outbox::node::OutboxSettings;
-use super::testing::{Reply, Rig, texts};
+use crate::server::AccessKey;
+use crate::server::auth::sign_claiming;
+use crate::server::local_cache::AckLevel;
+use crate::server::local_cache::testing::Rig as CacheRig;
+use crate::server::outbox::node::OutboxSettings;
+use crate::server::testing::{Reply, Rig, texts};
 
 const MEBIBYTE: u64 = 1 << 20;
 
@@ -114,5 +116,46 @@ async fn only_the_full_key_may_flush() {
     assert_eq!(
         message(&reply),
         "Access Denied: only the full key may flush: the answer names keys of the bucket."
+    );
+}
+
+/// The body of a call is read whole, up to 16 KiB, and held to what the signature claims: a body
+/// a byte over the bound is 413 `EntityTooLarge`, a body whose SHA-256 is not the one signed is
+/// 400 `XAmzContentSHA256Mismatch`, and a signature that claims an aws-chunked body is 501.
+#[tokio::test]
+async fn a_flush_body_over_its_bound_or_not_the_one_signed_is_refused() {
+    let rig = Rig::new(MEBIBYTE).await;
+    let over = vec![b' '; 16 * 1024 + 1];
+    let reply = rig.send("POST", FLUSH, &[], &over).await;
+    assert_eq!(
+        reply.status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "{}",
+        reply.body
+    );
+    assert_eq!(reply.code(), "EntityTooLarge");
+    assert_eq!(
+        message(&reply),
+        "The request body is over the limit of 16384 bytes."
+    );
+
+    let key = (
+        rig.config.access_key_id.as_str(),
+        rig.config.secret_access_key.as_str(),
+    );
+    let claim = hex::encode(Sha256::digest(b"{}"));
+    let body = br#"{"group":"x"}"#;
+    let other = sign_claiming(&rig.config, key, "POST", FLUSH, &[], &claim, body);
+    let reply = rig.send_raw(other).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    assert_eq!(reply.code(), "XAmzContentSHA256Mismatch");
+
+    let chunked = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD";
+    let streamed = sign_claiming(&rig.config, key, "POST", FLUSH, &[], chunked, b"{}");
+    let reply = rig.send_raw(streamed).await;
+    assert_eq!(reply.status, StatusCode::NOT_IMPLEMENTED, "{}", reply.body);
+    assert_eq!(
+        message(&reply),
+        "an aws-chunked body is accepted only as the data of an object or a part"
     );
 }

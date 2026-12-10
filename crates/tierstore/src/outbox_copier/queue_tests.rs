@@ -268,7 +268,7 @@ fn a_barrier_is_held_by_the_records_of_its_group_and_its_key_up_to_its_number() 
             ..none
         }
     );
-    let held = Some(Hold::Kept(kept.clone()));
+    let held = Some(Hold::Kept);
     assert_eq!(queue.hold(&g, Some("k2"), Seq(3)), held);
     assert_eq!(queue.hold(&h, None, Seq(3)), held);
     assert_eq!(queue.hold(&h, None, Seq(1)), None);

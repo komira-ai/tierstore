@@ -213,13 +213,12 @@ impl Queue {
     }
 
     /// What holds a barrier that waits for the records of `scope` and of `key` numbered up to
-    /// `upto`: the first such record kept for the operator, or else whether one has not passed.
+    /// `upto`: one such record kept for the operator, or else one not passed yet.
     /// It looks only at the first record of the group and of the key, and at the kept records.
     pub(super) fn hold(&self, scope: &Scope, key: Option<&str>, upto: Seq) -> Option<Hold> {
         let mut kept = self.kept.range(..=upto).map(|(_, kept)| kept);
-        if let Some((_, record)) = kept.find(|(group, record)| scope.holds(group, key, &record.key))
-        {
-            return Some(Hold::Kept(record.clone()));
+        if kept.any(|(group, record)| scope.holds(group, key, &record.key)) {
+            return Some(Hold::Kept);
         }
         let first = match scope {
             Scope::All => self.records.keys().next(),
