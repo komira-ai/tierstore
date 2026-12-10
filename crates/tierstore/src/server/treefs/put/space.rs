@@ -108,7 +108,7 @@ struct Dir {
     /// Its charge on the manager's list, whose stamp orders the namings (`limits.rs`).
     lease: Lease,
     /// What the list's weak handle finds it by, kept for as long as the directory is told of.
-    _told: Arc<limits::Told>,
+    _told: limits::Handle,
 }
 
 /// What the lock `state` guards.

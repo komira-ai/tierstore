@@ -16,6 +16,7 @@
 //! the names of each directory, read by a sweep alone: no request asks each directory whether it
 //! may go.
 
+use std::any::Any;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -33,6 +34,9 @@ use crate::server::treefs::locked;
 pub(super) struct Told {
     ino: u64,
 }
+
+/// The strong hold of a directory's [`Told`], as the manager's list takes its weak handle.
+pub(super) type Handle = Arc<dyn Any + Send + Sync>;
 
 /// The manager of the put directory, and its kind of item.
 pub(super) struct Limits {
@@ -116,7 +120,7 @@ impl PutSpace {
         (lookups, made): (Option<u64>, bool),
         ms: u64,
     ) -> Dir {
-        let item = Arc::new(Told { ino });
+        let item: Handle = Arc::new(Told { ino });
         // The stamp of the next naming, not taken: a naming of it at once (every stamp is taken
         // with the lock `state` held) leaves its stamp at its key, so the list meets it only once.
         let stamp = self.limits.ticks.load(Ordering::Acquire) + 1;
