@@ -39,8 +39,15 @@ impl PutSpace {
     /// file is no longer staged is left out. Without a hand-over (`None`: a start after a crash),
     /// the directories of the store's names and those above them are known, with their lookups
     /// unknown, so that a directory the kernel holds that has a name is found again. Each is
-    /// counted as named now.
+    /// counted as named now. Every directory is told of whatever the budget; a table left above
+    /// its high mark is then trimmed to its low mark (`space_dirs.rs`).
     pub(in crate::server) fn take_over(&self, handed: Option<Handed>) {
+        self.adopt(handed);
+        self.trim_taken_over();
+    }
+
+    /// Tells of the directories and adopts the opens of `handed` (see [`PutSpace::take_over`]).
+    fn adopt(&self, handed: Option<Handed>) {
         let now = self.clock.now();
         let mut state = locked(&self.state);
         let Some(Handed { dirs, opens }) = handed else {

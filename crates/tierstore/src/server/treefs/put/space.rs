@@ -359,8 +359,9 @@ impl PutSpace {
 
     /// Tells of the directory `path` below `put/`, counting one lookup of it the kernel holds (or
     /// `made` by `mkdir`), and gives its attributes. A new directory at the manager's budget first
-    /// lets go of the least recently named one that may go, with the lock dropped (`limits.rs`);
-    /// none when none may, which is counted (a directory told of is never refused).
+    /// has the manager let go of directories that may go, the least recently named first, with
+    /// the lock dropped (`limits.rs`); none when none may, which is counted (a directory told of
+    /// is never refused).
     ///
     /// # Errors
     /// `EIO` when another directory the kernel holds has the same inode number.

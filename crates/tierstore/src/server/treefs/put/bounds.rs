@@ -9,8 +9,8 @@
 //! Each is a constant of the release, not a key of the file. At a bound nothing is dropped
 //! silently: a listing stops at a short page that is not the end, a create is refused with the
 //! errno of the directory's own quota (`EDQUOT`), a commit evicts the oldest committed name, and a
-//! new directory lets go of the least recently named one that may go, or, when none may, is told
-//! `ENOENT` (a `mkdir`, `EDQUOT`); each is counted.
+//! new directory lets go of the least recently named that may go (one and a small batch more), or,
+//! when none may, is told `ENOENT` (a `mkdir`, `EDQUOT`); each is counted.
 
 #[cfg(any(target_os = "linux", test))]
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};

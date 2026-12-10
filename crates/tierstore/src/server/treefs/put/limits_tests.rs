@@ -33,29 +33,38 @@ fn stage(rig: &SpaceRig, dir: u64, name: &str) {
     rig.space.release(fh);
 }
 
-/// Asserts that a new directory at the bound lets go of the directory named least recently, by the
-/// stamp of its lease and not by when it was told of: `x0`, told of first but named again since, is
-/// kept while `x1` goes, and then `x2`; `cas` and `cas/b`, named at each walk, may not go and
-/// stay. Catches a let-go order taken from the registration (`x0` would go) or from the
-/// cursor of an earlier room-making (the new `x3` would go before `x2`).
+/// Asserts that a new directory at the bound lets go of the directories named least recently, by
+/// the stamp of their leases and not by when they were told of: `x0`, told of first but named
+/// again since, is kept while the next 17 (one and the room-making's batch of 16 more) go, and the
+/// next new directory at the bound lets go of the 17 after them, not of those told of since;
+/// `cas` and `cas/b`, named at each walk, may not go and stay. Catches a let-go order taken from
+/// the registration (`x0` would go) or from the newest end (`y` or a `z` would go before `x18`).
 #[test]
 fn a_dir_let_go_order_is_least_recently_named_via_the_stamp() {
-    let rig = rig("put-dirs-stamp", 5);
+    let rig = rig("put-dirs-stamp", 40);
     let space = &rig.space;
-    let [x0, x1, x2] = walk_all(&rig, ["x0", "x1", "x2"]);
-    assert_eq!(held(space), 5);
-    assert_eq!(walk(space, "cas/b/x0"), x0);
-    let [x3] = walk_all(&rig, ["x3"]);
-    assert_eq!(
-        [x0, x1, x2, x3].map(|ino| told(space, ino)),
-        [true, false, true, true]
-    );
-    let [x4] = walk_all(&rig, ["x4"]);
-    let order = [x0, x2, x3, x4].map(|ino| told(space, ino));
-    assert_eq!(order, [true, false, true, true]);
-    assert_eq!(held(space), 5);
-    assert_eq!(shown(&rig), (5, 5, 0));
-    assert_eq!(locked_let_go_full(&rig), 2);
+    let xs: Vec<u64> = (0..38)
+        .map(|i| walk(space, &format!("cas/b/x{i}")))
+        .collect();
+    assert_eq!(held(space), 40);
+    assert_eq!(walk(space, "cas/b/x0"), xs[0]);
+    let [y] = walk_all(&rig, ["y"]);
+    for (i, &dir) in xs.iter().enumerate() {
+        assert_eq!(told(space, dir), i == 0 || i > 17, "x{i}");
+    }
+    assert_eq!(held(space), 24);
+    let zs: Vec<u64> = (0..16)
+        .map(|i| walk(space, &format!("cas/b/z{i}")))
+        .collect();
+    assert_eq!(held(space), 40);
+    let _ = walk_all(&rig, ["w"]);
+    for (i, &dir) in xs.iter().enumerate() {
+        assert_eq!(told(space, dir), i == 0 || i > 34, "x{i}");
+    }
+    assert!(told(space, y) && zs.iter().all(|&dir| told(space, dir)));
+    assert_eq!(held(space), 24);
+    assert_eq!(shown(&rig), (24, 40, 0));
+    assert_eq!(locked_let_go_full(&rig), 34);
 }
 
 /// The directories let go of at the bound since the start.
@@ -107,35 +116,38 @@ fn put_dirs_resource_rows_report_held_in_use_unused_peak() {
 /// Asserts that the kind's answers (whether a directory may go, and the let-go itself) never find
 /// the lock `state` held: at the bound a lookup, a `mkdir` and a request by the number of a
 /// directory let go of each make room with the lock dropped, and the answers take it themselves.
-/// Catches room made with the lock held, which deadlocks on the lock the kind takes again.
+/// `x1` holds a staged file, so each room-making has one directory that may go. Catches room made
+/// with the lock held, which deadlocks on the lock the kind takes again.
 #[test]
 fn tell_dir_never_calls_the_manager_blocking_path_under_the_state_lock() {
     let rig = rig("put-dirs-lock", 4);
     let space = &rig.space;
     let [x0, x1] = walk_all(&rig, ["x0", "x1"]);
+    stage(&rig, x1, "f.part");
     let [x2] = walk_all(&rig, ["x2"]);
     assert_eq!(
         [x0, x1, x2].map(|ino| told(space, ino)),
         [false, true, true]
     );
     let made = space.mkdir(walk(space, "cas/b"), "m").unwrap();
-    assert!(made.dir && !told(space, x1));
+    assert!(made.dir && !told(space, x2));
     assert_eq!(space.getattr(x0).map(|attr| attr.dir), Ok(true));
-    assert!(told(space, x0) && !told(space, x2));
+    assert!(told(space, x0) && !told(space, made.ino) && told(space, x1));
     let (answers, held_then) = &space.limits.answers;
     assert!(answers.load(Ordering::Acquire) > 0);
     assert_eq!(held_then.load(Ordering::Acquire), 0);
 }
 
-/// Asserts that a hand-over of more directories than the budget, and a directory taken back from
-/// the record when none may go, are each told of over the bound and charged, with no refusal
-/// counted: the manager holds them all. Catches a refused or uncharged hand-over, which would
-/// leave the kernel's directories unknown or the budget wrong.
+/// Asserts that a hand-over of more directories than the budget, none of which may go (`cas` leads
+/// to the prefix `cas/b`), and a directory taken back from the record when none may go, are each
+/// told of over the bound and charged, with no refusal counted: the manager holds them all.
+/// Catches a refused or uncharged hand-over, which would leave the kernel's directories unknown or
+/// the budget wrong.
 #[test]
 fn take_over_and_recall_charge_without_refusing() {
-    let rig = rig("put-dirs-take-over", 3);
+    let rig = rig("put-dirs-take-over", 1);
     let space = &rig.space;
-    let dirs = ["cas", "cas/b", "cas/b/x0", "cas/b/x1", "cas/b/x2"].map(|path| HeldDir {
+    let dirs = ["cas", "cas/b"].map(|path| HeldDir {
         lookups: Some(1),
         made: false,
         path: path.to_owned(),
@@ -145,14 +157,14 @@ fn take_over_and_recall_charge_without_refusing() {
         opens: Vec::new(),
     }));
     let row = space.dirs_row();
-    assert_eq!((row.held, row.refusals), (5, 0));
-    assert_eq!(held(space), 5);
+    assert_eq!((row.held, row.refusals), (2, 0));
+    assert_eq!(held(space), 2);
     let rig = self::rig("put-dirs-recall", 4);
     let space = &rig.space;
     let [x0, x1] = walk_all(&rig, ["x0", "x1"]);
+    stage(&rig, x1, "f.part");
     let [x2] = walk_all(&rig, ["x2"]);
     assert!(!told(space, x0));
-    stage(&rig, x1, "f.part");
     stage(&rig, x2, "f.part");
     assert_eq!(space.getattr(x0).map(|attr| attr.dir), Ok(true));
     assert!(told(space, x0) && told(space, x1) && told(space, x2));
@@ -336,10 +348,7 @@ fn a_dir_that_turns_unused_behind_the_cursor_is_found_after_wrap() {
         stage(&rig, dir, "f.part");
     }
     assert_eq!(held(space), 4 + FREE);
-    assert_eq!(
-        walked(space, "cas/b/last"),
-        Ok(Some(dir_ino("cas/b/last")))
-    );
+    assert_eq!(walked(space, "cas/b/last"), Ok(Some(dir_ino("cas/b/last"))));
     assert!(!told(space, x) && !told(space, s));
     assert!(kept.iter().chain([&n]).all(|&dir| told(space, dir)));
     assert_eq!(held(space), 3 + FREE);
@@ -385,9 +394,11 @@ fn take_over_past_the_budget_trims_instead_of_bypassing_it() {
         .collect();
     assert_eq!(
         said,
-        ["tierstore fs: the put directory took over 12 directories, above its high mark of 9, \
+        [
+            "tierstore fs: the put directory took over 12 directories, above its high mark of 9, \
           and let go of 4 of the least recently named that may go down to its low mark of 8: it \
-          holds 8"]
+          holds 8"
+        ]
     );
     assert_eq!(space.getattr(inos[2]).map(|attr| attr.ino), Ok(inos[2]));
     assert!(told(space, inos[2]));

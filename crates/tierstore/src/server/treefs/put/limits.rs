@@ -9,12 +9,14 @@
 //! budget is full from the manager's numbers, which runs no callback. At the bound it drops the
 //! lock, since the kind's answers take it again, has the manager make room once
 //! ([`Manager::make_room`]) and tries one reservation ([`Manager::try_reserve`], which counts a
-//! refusal), then charges its lease with the lock taken again before the reservation ends. Room made for a new directory at the bound lets go of one
-//! directory at most: the first that may go among the [`MOST_LOOKED_AT`] the manager hands over
-//! first, those that may not go being named again so that the next room-making looks past them.
-//! What the manager counts in use is the directories that hold a name, from the store's count of
-//! the names of each directory, read by a sweep alone: no request asks each directory whether it
-//! may go.
+//! refusal), then charges its lease with the lock taken again before the reservation ends. The
+//! room-making goes on from where the manager's last pass over the directories stopped, to the
+//! most recently named and round to the oldest, and lets go of the first directory that may go
+//! and of up to [`INLINE_BATCH`](tierstore_limits::INLINE_BATCH) more that may: it asks about
+//! every directory in use on its way, however many, and names none of them, so each keeps the
+//! place its last naming gave it. What the manager counts in use is the directories that hold a
+//! name, from the store's count of the names of each directory, read by a sweep alone: no request
+//! asks each directory whether it may go.
 
 use std::any::Any;
 use std::cell::Cell;
@@ -24,7 +26,6 @@ use std::sync::{Arc, Weak};
 use tierstore_limits::{Charge, ItemRef, Kind, KindId, LetGo, Manager, Reservation, Resource};
 
 use super::super::bounds::MOST_PUT_DIRS;
-use super::dirs::MOST_LOOKED_AT;
 use super::{Dir, PutSpace};
 use crate::server::treefs::locked;
 
@@ -56,16 +57,15 @@ pub(super) struct Limits {
     pub(super) asked: AtomicU64,
 }
 
-/// Where the room-making for a new directory at the bound is, on the thread that makes it (the
-/// manager asks the kind on that thread): how many directories it looked at, and whether one went.
-#[derive(Clone, Copy, Debug, Default)]
-struct Room {
-    looked: usize,
-    gone: bool,
-}
+/// The most directories one batch of the manager's sweep or room-making asks about under one
+/// hold of the lock `state`.
+const DIRS_PER_BATCH: usize = 64;
 
 thread_local! {
-    static ROOM: Cell<Option<Room>> = const { Cell::new(None) };
+    /// Whether the room-making on this thread (the manager asks the kind on the thread that makes
+    /// room) is for a new directory at the bound, so that the directories it lets go of are
+    /// counted as let go of at the bound.
+    static AT_BOUND: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The charge of one directory told of.
@@ -155,15 +155,15 @@ impl PutSpace {
     /// Runs `room` on the manager as the room-making for one new directory at the bound (see the
     /// module), with no lock of the put directory held.
     fn at_bound<T>(&self, room: impl FnOnce(&Manager) -> T) -> T {
-        ROOM.with(|at| at.set(Some(Room::default())));
+        AT_BOUND.with(|at| at.set(true));
         let made = room(&self.limits.manager);
-        ROOM.with(|at| at.set(None));
+        AT_BOUND.with(|at| at.set(false));
         made
     }
 
     /// Reserves one directory at the bound, room made once first: none when it still does not fit
-    /// (the directories that may go were not among those looked at), which the manager counts as
-    /// one refusal. The reservation holds the room until the directory's own lease is charged.
+    /// (no directory may go), which the manager counts as one refusal. The reservation holds the
+    /// room until the directory's own lease is charged.
     pub(super) fn reserve_one(&self) -> Option<Reservation> {
         self.at_bound(|manager| {
             let _ = manager.make_room(&one());
@@ -194,29 +194,14 @@ impl PutSpace {
         self.limits.manager.sweep().let_go
     }
 
-    /// Whether the directory `ino` (none: one gone) is in use: whether it may not go. At the bound,
-    /// once one went or past the [`MOST_LOOKED_AT`] first, every other is; one that may not go is
-    /// named again then, so that the next room-making looks past it.
+    /// Whether the directory `ino` (none: one gone) is in use: whether it may not go. It does not
+    /// name the directory, so one in use keeps its place among the others.
     pub(super) fn dir_in_use(&self, ino: Option<u64>) -> bool {
         #[cfg(test)]
         self.probe();
-        let mut room = ROOM.with(Cell::get);
-        if let Some(at) = room.as_mut() {
-            if at.gone || at.looked >= MOST_LOOKED_AT {
-                return true;
-            }
-            at.looked += 1;
-            ROOM.with(|cell| cell.set(room));
-        }
         let state = locked(&self.state);
-        let Some(dir) = ino.and_then(|ino| state.dirs.get(&ino)) else {
-            return true;
-        };
-        let kept = !self.may_let_go(dir);
-        if kept && room.is_some() {
-            dir.lease.touch(self.limits.tick());
-        }
-        kept
+        ino.and_then(|ino| state.dirs.get(&ino))
+            .is_none_or(|dir| !self.may_let_go(dir))
     }
 
     /// Lets go of the directories `inos` (none: one gone) that may go: what became of each.
@@ -224,14 +209,11 @@ impl PutSpace {
         #[cfg(test)]
         self.probe();
         let now = self.clock.now();
+        let at_bound = AT_BOUND.with(Cell::get);
         let mut state = locked(&self.state);
         inos.map(|ino| {
             let gone = ino.is_some_and(|ino| self.try_let_go(&mut state, ino, now));
-            let room = ROOM.with(Cell::get);
-            if gone && room.is_some() {
-                state.dirs_let_go_full += 1;
-                ROOM.with(|cell| cell.set(room.map(|at| Room { gone: true, ..at })));
-            }
+            state.dirs_let_go_full += u64::from(gone & at_bound);
             if gone { LetGo::Gone } else { LetGo::Busy }
         })
         .collect()
@@ -300,7 +282,7 @@ impl Kind for Dirs {
     }
 
     fn max_per_pass(&self) -> usize {
-        MOST_LOOKED_AT
+        DIRS_PER_BATCH
     }
 }
 
