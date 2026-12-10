@@ -18,6 +18,9 @@ bytes.workspace = true
 futures.workspace = true
 # The ids a location carries (node, drive, generation) are the storage tier's.
 tierstore-format.workspace = true
+# The refusal of an entry the store's budget has no room for names the resource and its numbers
+# (`EntryError::Budget`), as the process's one resource manager gives them.
+tierstore-limits.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

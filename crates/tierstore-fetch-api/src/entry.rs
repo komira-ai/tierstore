@@ -331,6 +331,30 @@ pub enum EntryError {
         /// The bound of the store's open entries.
         open: usize,
     },
+    /// The store's budget of a resource the entry would hold (its descriptors, its memory) has
+    /// no room for it, and only entries in use hold the rest, so the pack's entry was not opened
+    /// ([`EntryStore::open`] of a store whose entries are charged on a resource manager with
+    /// budgets): nothing was made or locked. The refusal names the resource, its budget, what is
+    /// held of it (and how much of that is in use) and what the entry needed. It may pass once
+    /// holders let go of entries.
+    #[error("{pack:?}: not opened: {refusal}")]
+    Budget {
+        /// The pack asked for.
+        pack: PackId,
+        /// The resource that had no room, with its numbers.
+        refusal: tierstore_limits::Refusal,
+    },
+    /// Another process holds the pack's entry: its data file is locked by an open file of another
+    /// process (the other process of a hand-over), or of another store in this one, so the entry
+    /// was not opened and nothing of it was changed. It passes once that process lets go of the
+    /// entry; the store does not wait for it.
+    #[error(
+        "{pack:?}: not opened: another process holds its entry (its data file is locked); ask again once it lets go"
+    )]
+    HeldByOtherProcess {
+        /// The pack asked for.
+        pack: PackId,
+    },
     /// The data file or the journal failed.
     #[error("{pack:?}: {op}: {source}")]
     Io {

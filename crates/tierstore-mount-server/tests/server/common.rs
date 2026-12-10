@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, ftruncate, memfd_create};
@@ -27,6 +27,7 @@ use tierstore_fetch_api::ids::{CellRun, HolderId, PackId, PackKey, PackRoot, Tre
 use tierstore_fetch_api::list::{CellDigest, ListL2, NodeIndex, PackRecord};
 use tierstore_fetch_api::page::{CounterRegion, MOUNT_SEALS, StatePageLayout};
 use tierstore_fetch_api::wire::{Epoch, FRAME_HEADER_LEN, Frame, Message};
+use tierstore_limits::Refusal;
 use tierstore_mount_server::{
     COUNTER_MEMFD_SEALS, Config, CounterMapper, MountServer, Parts, TreeError, Trees,
 };
@@ -371,9 +372,11 @@ pub struct FdStore {
     entries: Mutex<BTreeMap<PackId, Arc<FdEntry>>>,
     /// `open` fails with an I/O error.
     pub fail_open: AtomicBool,
-    /// When not 0, `open` is refused as by a store that holds this many entries open, every one
-    /// in use.
-    pub full_at: AtomicUsize,
+    /// When set, `open` is refused as by a store whose budget has no room for the entry: this
+    /// refusal.
+    pub full: Mutex<Option<Refusal>>,
+    /// `open` is refused as by a store whose entry of the pack another process holds.
+    pub held_elsewhere: AtomicBool,
     /// Entries are made without descriptors (as the in-process store's are).
     pub no_fds: AtomicBool,
     /// `register_holder` fails.
@@ -410,11 +413,15 @@ impl EntryStore for FdStore {
                 source: io::Error::from(io::ErrorKind::PermissionDenied),
             });
         }
-        let full_at = self.full_at.load(Ordering::SeqCst);
-        if full_at != 0 {
-            return Err(EntryError::TooManyOpen {
+        if let Some(refusal) = *self.full.lock().unwrap() {
+            return Err(EntryError::Budget {
                 pack: spec.pack.clone(),
-                open: full_at,
+                refusal,
+            });
+        }
+        if self.held_elsewhere.load(Ordering::SeqCst) {
+            return Err(EntryError::HeldByOtherProcess {
+                pack: spec.pack.clone(),
             });
         }
         let inner = self.inner.open(spec)?;
@@ -794,4 +801,61 @@ pub async fn until(mut done: impl FnMut() -> bool) {
 pub fn inode(fd: BorrowedFd<'_>) -> (u64, u64) {
     let st = rustix::fs::fstat(fd).unwrap();
     (st.st_dev, st.st_ino)
+}
+
+/// The events logged on the thread that installed it ([`Logged::install`]), one line each: the
+/// level, the message, then each field as ` name=value`, in the order logged. A
+/// `#[tokio::test]` runs the server's tasks on its own thread, so it sees what they log.
+#[derive(Clone, Default)]
+pub struct Logged(Arc<Mutex<Vec<String>>>);
+
+impl Logged {
+    /// Logs to this from now on, on this thread, until the guard drops.
+    pub fn install(&self) -> tracing::subscriber::DefaultGuard {
+        tracing::subscriber::set_default(self.clone())
+    }
+
+    /// The lines logged so far.
+    pub fn lines(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// One event's message and fields, as they are recorded.
+#[derive(Default)]
+struct Line {
+    message: String,
+    fields: String,
+}
+
+impl tracing::field::Visit for Line {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.message = format!("{value:?}");
+        } else {
+            self.fields += &format!(" {}={value:?}", field.name());
+        }
+    }
+}
+
+impl tracing::Subscriber for Logged {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut line = Line::default();
+        event.record(&mut line);
+        let level = event.metadata().level();
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("{level} {}{}", line.message, line.fields));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
 }

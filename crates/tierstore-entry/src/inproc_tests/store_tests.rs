@@ -25,6 +25,7 @@ use tierstore_fetch_api::entry::{Entry, EntryError, EntrySpec, EntryStore, Settl
 use tierstore_fetch_api::ids::{HolderId, PackId, PackKey, PackRoot};
 use tierstore_format::ids::Generation;
 use tierstore_journal::FileKind;
+use tierstore_limits::{Manager, Resource};
 
 use super::{
     BOOT, MIB, OTHER_BOOT, byte, cell_bytes, open, pack, publish, run, scratch, spec, state, store,
@@ -59,6 +60,45 @@ fn an_entry_lives_at_packs_v2_aa_bb_hash_with_its_journal_and_snapshot_beside_it
     );
 }
 
+/// Asserts that an open of a pack whose data file another store's open file has locked (as the
+/// other process of a hand-over has it) is refused as held by another process, with the pack and
+/// words that say it may pass, by exact equality; nothing of it is made or charged in the second
+/// store, and the refusal is not counted as one of the store's budget. Catches the lock surfaced
+/// as an I/O failure (which a mount server answers as a pack it cannot open, never to be asked
+/// again) and a charge left behind by the refused open.
+#[test]
+fn flock_held_by_another_process_is_its_own_refusal_not_unknown_pack() {
+    let dir = scratch("inproc-flock-held");
+    let first = store(&dir, Some(BOOT));
+    let _e = open(&first, "p", MIB);
+    let m = Manager::unlimited();
+    let second = store(&dir, Some(BOOT)).with_limits(m.clone());
+    let err = second.open(&spec("p", MIB)).err().unwrap();
+    assert!(
+        matches!(&err, EntryError::HeldByOtherProcess { pack: p } if *p == pack("p")),
+        "{err:?}"
+    );
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "{:?}: not opened: another process holds its entry (its data file is locked); ask \
+             again once it lets go",
+            pack("p")
+        )
+    );
+    assert!(second.packs().is_empty());
+    assert_eq!(
+        m.row(Resource::Descriptors).held,
+        0,
+        "nothing stays charged"
+    );
+    assert_eq!(
+        second.open_counts().refused,
+        0,
+        "not a refusal of the budget"
+    );
+}
+
 #[test]
 fn a_second_store_cannot_open_a_locked_entry_and_changes_nothing_of_it() {
     let dir = scratch("inproc-flock");
@@ -68,7 +108,7 @@ fn a_second_store_cannot_open_a_locked_entry_and_changes_nothing_of_it() {
     let second = store(&dir, Some(BOOT));
     let err = second.open(&spec("p", 2 * MIB)).err().unwrap();
     assert!(
-        matches!(err, EntryError::Io { op: "flock", .. }),
+        matches!(err, EntryError::HeldByOtherProcess { .. }),
         "the second opener loses the lock: {err:?}"
     );
     assert!(second.packs().is_empty());
@@ -554,7 +594,7 @@ fn letting_go_unlocks_the_entries_nothing_uses_and_keeps_those_in_use_until_they
     for name in ["in-use", "held"] {
         let err = second.open(&spec(name, MIB)).err().unwrap();
         assert!(
-            matches!(err, EntryError::Io { op: "flock", .. }),
+            matches!(err, EntryError::HeldByOtherProcess { .. }),
             "{name} stays locked by the first: {err:?}"
         );
     }
@@ -612,7 +652,7 @@ fn dropping_the_unused_entries_unlocks_them_without_a_fold_and_keeps_those_in_us
     for name in ["in-use", "held"] {
         let err = second.open(&spec(name, MIB)).err().unwrap();
         assert!(
-            matches!(err, EntryError::Io { op: "flock", .. }),
+            matches!(err, EntryError::HeldByOtherProcess { .. }),
             "{name} stays locked by the first: {err:?}"
         );
     }

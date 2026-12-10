@@ -3,6 +3,7 @@
 //! fold until it lets the folds go on. So a test checks what the store does while a fold runs
 //! from explicit progress events, never by racing the fold.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, mpsc};
 
 use tierstore_fetch_api::ids::PackId;
@@ -17,7 +18,8 @@ pub(crate) enum Step {
     /// An open of `pack` waits for a let-go's close of the same pack.
     OpenWaits(PackId),
     /// The store's close, a let-go of every unused entry or a drop of them waits for the closes
-    /// of a let-go in flight.
+    /// of a let-go in flight; or an open whose entry's charge does not fit the store's budget,
+    /// once room was made, waits for one of them to end.
     AwaitsCloses,
 }
 
@@ -29,6 +31,7 @@ type Watch = Box<dyn Fn(Step) + Send + Sync>;
 pub(crate) struct FoldHooks {
     watch: Mutex<Option<Watch>>,
     hold: Mutex<Option<mpsc::Receiver<()>>>,
+    folds: AtomicU64,
 }
 
 impl std::fmt::Debug for FoldHooks {
@@ -56,8 +59,15 @@ impl FoldHooks {
         }
     }
 
-    /// Before the fold of `pack`: tells the watcher, then waits for a go if folds are held.
+    /// The folds of a let-go so far.
+    pub(crate) fn folds(&self) -> u64 {
+        self.folds.load(Ordering::Relaxed)
+    }
+
+    /// Before the fold of `pack`: counts it, tells the watcher, then waits for a go if folds are
+    /// held.
     pub(crate) fn before_fold(&self, pack: &PackId) {
+        self.folds.fetch_add(1, Ordering::Relaxed);
         self.saw(Step::Folding(pack.clone()));
         if let Some(go) = lock(&self.hold).as_ref() {
             // An error is a dropped sender: the folds are no longer held.

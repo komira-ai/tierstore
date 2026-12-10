@@ -685,9 +685,15 @@ fn attach_refusal(e: &EntryError) -> RefusalCode {
                 needed: 1,
             }
         }
+        EntryError::Budget { refusal, .. } => RefusalCode::OpenEntriesFull {
+            budget: refusal.budget,
+            held: refusal.held,
+            needed: refusal.needed,
+        },
         // The pack cannot be cached here (too large, another size under the same id, I/O), or an
         // error of the cells, which neither `open` nor `attach` gives.
         EntryError::TooLarge { .. }
+        | EntryError::HeldByOtherProcess { .. }
         | EntryError::SizeMismatch { .. }
         | EntryError::Io { .. }
         | EntryError::CellOutOfRange { .. }
@@ -701,6 +707,7 @@ fn attach_refusal(e: &EntryError) -> RefusalCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tierstore_limits::{Refusal, Resource, Why};
 
     #[test]
     fn a_range_is_clamped_to_the_pack() {
@@ -725,7 +732,7 @@ mod tests {
     }
 
     /// The variants of [`EntryError`], as many as the arms of [`variant`].
-    const VARIANTS: usize = 13;
+    const VARIANTS: usize = 15;
 
     /// The name of each error of the store: an arm per variant, so an error the store gains
     /// fails to build here; once it has an arm (and [`VARIANTS`] counts it), the test below fails
@@ -744,15 +751,19 @@ mod tests {
             EntryError::BadRegion { .. } => "BadRegion",
             EntryError::CountersMap { .. } => "CountersMap",
             EntryError::TooManyOpen { .. } => "TooManyOpen",
+            EntryError::Budget { .. } => "Budget",
+            EntryError::HeldByOtherProcess { .. } => "HeldByOtherProcess",
             EntryError::Io { .. } => "Io",
         }
     }
 
     /// Asserts the refusal of every error of the store, one of each variant: only a missing
-    /// entry is `UnknownPack`; a full open-entry budget is `OpenEntriesFull` with the budget,
-    /// what it holds and the one more the open needs; the failures of a pack that cannot be
-    /// cached here are `EntryFailed`. Catches a full budget, or an I/O failure, told to the mount
-    /// as a pack that does not exist.
+    /// entry is `UnknownPack`; a full budget is `OpenEntriesFull` with the budget, what it holds
+    /// and the one more the open needs, in entries (the refusal's descriptors over the 3 the
+    /// refused entry needed); an entry another process holds is `HeldByOtherProcess`; the
+    /// failures of a pack that cannot be cached here are `EntryFailed`. Catches a full budget, an
+    /// entry held elsewhere or an I/O failure told to the mount as a pack that does not exist, and
+    /// a full budget told in descriptors as if they were entries.
     #[test]
     fn every_entry_error_is_refused_with_its_own_code() {
         let pack = PackId {
@@ -842,6 +853,28 @@ mod tests {
                     held: 1536,
                     needed: 1,
                 },
+            ),
+            (
+                EntryError::Budget {
+                    pack: p(),
+                    refusal: Refusal {
+                        resource: Resource::Descriptors,
+                        budget: 4608,
+                        held: 4608,
+                        needed: 3,
+                        in_use: 4600,
+                        why: Why::Full,
+                    },
+                },
+                RefusalCode::OpenEntriesFull {
+                    budget: 1536,
+                    held: 1536,
+                    needed: 1,
+                },
+            ),
+            (
+                EntryError::HeldByOtherProcess { pack: p() },
+                RefusalCode::HeldByOtherProcess,
             ),
             (
                 EntryError::Io {

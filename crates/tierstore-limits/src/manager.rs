@@ -137,6 +137,17 @@ impl Shared {
         self.wake();
     }
 
+    /// Counts `charge`, which a reservation holds in use exactly, as the charge of an item on the
+    /// list instead: still held, no longer in use exactly; and, as a new item does, ends the
+    /// back-off of the sweep of each of its resources.
+    pub(crate) fn list_reserved(&self, charge: &Charge) {
+        for (r, n) in charge.parts() {
+            let account = self.account(r);
+            account.set_exact(n, false);
+            account.unstick();
+        }
+    }
+
     /// Charges every part of `charge` whatever the budgets.
     pub(crate) fn charge_all(&self, charge: &Charge, listed: bool) {
         for (r, n) in charge.parts() {
@@ -428,13 +439,22 @@ impl Manager {
     /// that may wait or make room calls [`Manager::reserve`] or [`Manager::admit`] instead, which
     /// leave the room waiting requests need to them.
     pub fn try_reserve(&self, charge: &Charge) -> Result<Reservation, Over> {
+        self.try_reserve_uncounted(charge)
+            .inspect_err(|over| self.shared.account(over.resource).refuse())
+    }
+
+    /// [`Manager::try_reserve`], counting no refusal when the charge does not fit: for a caller
+    /// that, told [`Over`], makes room ([`Manager::make_room`]) or waits for its own items to
+    /// close, and tries again, and that counts the one refusal it gives in the end
+    /// ([`Manager::note_refusal`]), so that a request let in after it made room is never counted
+    /// refused. Takes no lock, as [`Manager::try_reserve`].
+    pub fn try_reserve_uncounted(&self, charge: &Charge) -> Result<Reservation, Over> {
         match self.shared.charge_within(charge) {
             Ok(()) => {
                 self.shared.charged(charge);
                 Ok(self.reservation(*charge))
             }
             Err((over, _)) => {
-                self.shared.account(over.resource).refuse();
                 self.shared.wake();
                 Err(over)
             }
@@ -480,17 +500,15 @@ impl Manager {
         charge: Charge,
         now: u64,
     ) -> Lease {
-        let _fits = charge.and(Resource::Memory, crate::MANAGER_ITEM_BYTES);
-        let cell = Arc::new(Cell::new(now, &charge));
-        let id = {
-            let mut inner = self.shared.inner();
-            inner.lru.reap_if_many(&self.shared.dead);
-            inner.lru.insert(kind, handle, Arc::clone(&cell), now)
-        };
-        self.shared.charge_all(&charge, true);
-        self.shared
-            .charge(Resource::Memory, crate::MANAGER_ITEM_BYTES, true);
-        Lease::listed(Arc::clone(&self.shared), charge, id, cell)
+        list(
+            &self.shared,
+            (kind, handle),
+            charge,
+            now,
+            |shared, charge| {
+                shared.charge_all(charge, true);
+            },
+        )
     }
 
     /// Notes that an item turned unused (its last holder let go of it), so that room may be made
@@ -639,6 +657,33 @@ struct Exported {
     peaks: Vec<(Resource, Peak)>,
 }
 
+/// Puts an item of the kind and handle `item` on the list, last used at `now`, its `charge`
+/// counted on the accounts by `count` (charged anew, or moved from a reservation that holds it),
+/// and charges [`MANAGER_ITEM_BYTES`](crate::MANAGER_ITEM_BYTES) of memory for its place on the
+/// list whatever the budget; the item's lease.
+///
+/// # Panics
+///
+/// When `charge` names four resources and none is memory, as [`Manager::register`].
+fn list(
+    shared: &Arc<Shared>,
+    (kind, handle): (KindId, Weak<dyn Any + Send + Sync>),
+    charge: Charge,
+    now: u64,
+    count: impl FnOnce(&Shared, &Charge),
+) -> Lease {
+    let _fits = charge.and(Resource::Memory, crate::MANAGER_ITEM_BYTES);
+    let cell = Arc::new(Cell::new(now, &charge));
+    let id = {
+        let mut inner = shared.inner();
+        inner.lru.reap_if_many(&shared.dead);
+        inner.lru.insert(kind, handle, Arc::clone(&cell), now)
+    };
+    count(shared, &charge);
+    shared.charge(Resource::Memory, crate::MANAGER_ITEM_BYTES, true);
+    Lease::listed(Arc::clone(shared), charge, id, cell)
+}
+
 /// A request's charge, held against the budgets before its items exist. Dropping it releases
 /// what it still holds.
 pub struct Reservation {
@@ -665,6 +710,24 @@ impl Reservation {
     pub fn into_fixed(mut self) -> Lease {
         let charge = mem::take(&mut self.charge);
         Lease::new(Arc::clone(&self.shared), charge)
+    }
+
+    /// The reservation as the lease of one item on the list, as [`Manager::register`] makes it:
+    /// of the kind and handle `item`, last used at `now`, charged what the reservation holds,
+    /// which moves to the item rather than being charged again, so that an item admitted within
+    /// the budgets ([`Manager::try_reserve`]) is never charged twice nor uncharged on the way to
+    /// the list. What it holds stops counting in use exactly, as an item's charge on the list
+    /// does ([`Lease::set_in_use`] marks it in use again), and the manager's own bytes for the
+    /// item's place on the list are charged beside it whatever the budget, as
+    /// [`Manager::register`] charges them. Takes the manager's lock briefly, as
+    /// [`Manager::register`] does, so the kind may call it under its own lock.
+    ///
+    /// # Panics
+    ///
+    /// When the reservation holds four resources and none is memory, as [`Manager::register`].
+    pub fn into_lease(mut self, item: (KindId, Weak<dyn Any + Send + Sync>), now: u64) -> Lease {
+        let charge = mem::take(&mut self.charge);
+        list(&self.shared, item, charge, now, Shared::list_reserved)
     }
 
     /// Moves `part` of this reservation into a reservation of its own, or `None`, with nothing
