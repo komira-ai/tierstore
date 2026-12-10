@@ -550,6 +550,14 @@ fn connections_are_held_above_10240_and_let_go() {
     }
 }
 
+/// Asserts that the descriptors the check may hold are its soft limit as it stands after the
+/// start, which raised it.
+#[test]
+fn the_descriptors_the_check_may_hold_are_its_soft_limit() {
+    let mac = mac();
+    assert_eq!(mac.descriptors(), getrlimit(Resource::Nofile).current);
+}
+
 /// Asserts that connections that cannot be made are an error naming the connection, the
 /// address, why and the check's limit, with none held; and that an address that is not one is
 /// named.
