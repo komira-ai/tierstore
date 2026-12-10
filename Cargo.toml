@@ -204,6 +204,8 @@ tierstore-testkit = { path = "crates/tierstore-testkit" }
 tierstore-format = { path = "crates/tierstore-format" }
 # The frozen interfaces of the read path on a cache node, and their fakes.
 tierstore-fetch-api = { path = "crates/tierstore-fetch-api" }
+# The limits of a process as one resource manager: accounts, charges, refusals and their export.
+tierstore-limits = { path = "crates/tierstore-limits" }
 # The L2 tree list: its reader and writer (pure: bytes in, bytes out).
 tierstore-list = { path = "crates/tierstore-list" }
 # The fetch engine of a cache node: the `Engine` of the read path.

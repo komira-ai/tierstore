@@ -616,6 +616,7 @@ pub(super) async fn serve_front(
     #[cfg(not(target_os = "linux"))]
     let ready_check = nfs_check;
     config.blocking = Some(Arc::clone(crate::blocking::slots()));
+    config.limits = Some(crate::server::runtime::limits::manager().clone());
     // The longest the instance a hand-over takes over from drains: then it has exited.
     let promise_bound = fronts.lb_wait.saturating_add(config.drain_deadline);
     let server = Server::with_ready_check(Arc::clone(&backend), config, ready_check, Source::own());
