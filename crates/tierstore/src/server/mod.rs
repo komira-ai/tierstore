@@ -655,8 +655,8 @@ impl Server {
     ) -> Self {
         Self {
             puts: admission::Slots::new(config.max_concurrent_puts),
-            reads: Arc::new(Semaphore::new(config.max_concurrent_reads)),
-            detached: detached::DetachedSlots::default(),
+            reads: bounds::read_permits(config.max_concurrent_reads, config.limits.as_ref()),
+            detached: detached::DetachedSlots::reporting_to(config.limits.as_ref()),
             drain: Arc::new(Drain::new(config.header_timeout, Arc::default())),
             backend,
             started: config.clock.now(),

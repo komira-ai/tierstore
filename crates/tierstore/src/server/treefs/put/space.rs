@@ -769,6 +769,12 @@ impl PutSpace {
             .report_holder(holder, (gauge.held, gauge.limit), gauge.refused);
     }
 
+    /// Reports the record of the directories let go of to `manager`, the process's resource
+    /// manager (`LetGo::report_to`).
+    pub(in crate::server::treefs) fn report_to(&self, manager: &tierstore_limits::Manager) {
+        locked(&self.state).let_go.report_to(manager);
+    }
+
     /// Tells the node of every table the put directory bounds: the staged files, the committed
     /// names, the directories the kernel is told of, and the listings.
     fn report_bounds(&self) {

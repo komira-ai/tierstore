@@ -57,6 +57,7 @@ mod book;
 mod cells;
 mod committed;
 mod entries_open;
+mod fetch_limits;
 pub(in crate::server) mod leftovers;
 pub(crate) mod stack;
 pub(crate) mod upstream;

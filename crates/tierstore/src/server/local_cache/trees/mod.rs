@@ -175,6 +175,7 @@ impl TreeStore {
     ) -> io::Result<Self> {
         limits.set_budget(Resource::Placements, config.max_placements as u64);
         limits.adopt(Resource::Placements);
+        cache.inner.record_budget.report_to(&limits);
         let root = cache.config().path.clone();
         let enabled = config.enabled;
         let shared = Arc::new(Shared {
