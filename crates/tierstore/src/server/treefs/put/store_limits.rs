@@ -134,7 +134,6 @@ pub(super) fn say_if_over(limits: &Manager) {
     }
 }
 
-#[cfg(test)]
 impl StagedStore {
     /// The lease of one new staged file, charged within the budget, with the lock `table` held.
     ///
@@ -178,6 +177,7 @@ impl StagedStore {
     }
 
     /// The manager's numbers of `resource`, for the tests.
+    #[cfg(test)]
     pub(super) fn row(&self, resource: Resource) -> tierstore_limits::Row {
         self.limits.row(resource)
     }
