@@ -332,7 +332,7 @@ async fn a_put_with_no_level_is_exactly_todays_put() {
     };
     let mut kept = made(&with);
     let settings = kept.cache.outbox.take();
-    let wanted = Some(OutboxSettings::at(outbox.clone()));
+    let wanted = Some(OutboxSettings::at(outbox.clone(), 1 << 30));
     assert_eq!(format!("{settings:?}"), format!("{wanted:?}"));
     assert_eq!(format!("{kept:?}"), format!("{:?}", made(&without)));
     let mut seen = Vec::new();

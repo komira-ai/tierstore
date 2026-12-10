@@ -9,6 +9,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures::{StreamExt as _, stream};
 use tierstore_journal::fake::{MemFs, Op};
+use tierstore_limits::Manager;
 use tokio::sync::Notify;
 
 use super::LaneError;
@@ -16,11 +17,12 @@ use super::files::{LaneFiles, LaneName};
 use super::format::FRAME_BYTES;
 use super::format::{Level, Outcome};
 use super::lanes::LaneConfig;
-use super::node::{Behind, Found, OpenPrefix, Outbox, OutboxSettings, Reserve, Slot};
+use super::node::{Behind, Found, OpenPrefix, Outbox, OutboxSettings, Reserve, Slot, Through};
 use super::replay_tests::{raw_fields, raw_record};
-use super::testing::{self, Unmade};
+use super::testing::{self, HeldSyncs, Unmade};
 use crate::outbox_copier::CopierConfig;
 use crate::server::local_cache::testing::wait_until;
+use crate::server::treefs::testing::{Logged, logged};
 use crate::{Backend, Error, MemoryBackend, TestClock, TokioSleeper};
 
 /// An outbox over `files` whose keys under `wb/` may be written behind, copying to `upstream`: at
@@ -35,8 +37,22 @@ fn opened(
     upstream: &Arc<MemoryBackend>,
     max_records: usize,
 ) -> Result<Outbox, LaneError> {
-    let settings = OutboxSettings {
+    opened_with(files, upstream, |settings| {
+        settings.copier.max_records = NonZeroUsize::new(max_records).unwrap();
+    })
+}
+
+/// The same, with the settings `change` makes: at most 10 records, lanes of one byte.
+fn opened_with(
+    files: Arc<dyn LaneFiles>,
+    upstream: &Arc<MemoryBackend>,
+    change: impl FnOnce(&mut OutboxSettings),
+) -> Result<Outbox, LaneError> {
+    let mut settings = OutboxSettings {
         path: "/unused".into(),
+        budget: 1 << 30,
+        high_water: 80,
+        max_age: Duration::from_secs(60),
         lanes: LaneConfig {
             lanes: NonZeroUsize::MIN,
             lane_bytes: 1,
@@ -45,9 +61,10 @@ fn opened(
             copy_parallel: NonZeroUsize::MIN,
             retry_min: Duration::from_millis(1),
             retry_max: Duration::from_millis(1),
-            max_records: NonZeroUsize::new(max_records).unwrap(),
+            max_records: NonZeroUsize::new(10).unwrap(),
         },
     };
+    change(&mut settings);
     let upstream: Arc<dyn Backend> = upstream.clone();
     let open = vec![OpenPrefix {
         prefix: "wb/".to_owned(),
@@ -61,6 +78,7 @@ fn opened(
         upstream,
         clock,
         Arc::new(TokioSleeper),
+        Manager::unlimited(),
     )
 }
 
@@ -80,10 +98,10 @@ fn ordered(order: Option<&str>) -> Behind {
 }
 
 fn slot(outbox: &Outbox, key: &str) -> Slot {
-    match outbox.reserve(key) {
+    match outbox.reserve(&behind(), key) {
         Reserve::Behind(slot) => slot,
-        Reserve::Through => panic!("{key} goes through"),
-        Reserve::Held => panic!("{key} is held"),
+        Reserve::Through(why) => panic!("{key} goes through: {why:?}"),
+        Reserve::Refused(why) => panic!("{key} is refused: {why}"),
     }
 }
 
@@ -152,7 +170,8 @@ async fn a_lane_file_is_removed_once_its_records_pass_unless_a_read_holds_it() {
 }
 
 /// Past `max_records` (the records held and the writes on their way), a write of a key with no
-/// record goes through, and one of a key with a record is held; a slot given up is free again.
+/// record goes through, and one of a key with a record is refused, naming the limit; a slot
+/// given up is free again.
 #[tokio::test]
 async fn a_write_past_max_records_goes_through_or_is_held_by_its_key() {
     let fs = MemFs::<LaneName>::default();
@@ -160,8 +179,18 @@ async fn a_write_past_max_records_goes_through_or_is_held_by_its_key() {
     let outbox = outbox(Arc::new(fs), &upstream, 1);
     drop(slot(&outbox, "wb/a"));
     put(&outbox, "wb/a", b"one").await;
-    assert!(matches!(outbox.reserve("wb/b"), Reserve::Through));
-    assert!(matches!(outbox.reserve("wb/a"), Reserve::Held));
+    assert!(matches!(
+        outbox.reserve(&behind(), "wb/b"),
+        Reserve::Through(Through::Records)
+    ));
+    let Reserve::Refused(why) = outbox.reserve(&behind(), "wb/a") else {
+        panic!("wb/a is taken");
+    };
+    assert_eq!(
+        why,
+        "wb/a has a write behind that has not reached the upstream yet, and the outbox is full: \
+         outbox_records: budget 1, held 1 (1 in use), needed 1: every item that holds it is in use"
+    );
     assert!(outbox.has_record("wb/a"));
     assert!(!outbox.has_record("wb/b"));
 }
@@ -177,7 +206,10 @@ async fn a_record_the_outbox_cannot_read_holds_the_floor_and_sends_writes_throug
     fs.sync_names().unwrap();
     let upstream = Arc::new(MemoryBackend::new());
     let outbox = outbox(Arc::new(fs.clone()), &upstream, 10);
-    assert!(matches!(outbox.reserve("wb/a"), Reserve::Through));
+    assert!(matches!(
+        outbox.reserve(&behind(), "wb/a"),
+        Reserve::Through(Through::Unreadable)
+    ));
     outbox.settle().await;
     assert_eq!(outbox.floor(), 6);
     assert_eq!(fs.current(LaneName(1)).unwrap(), kept);
@@ -252,7 +284,10 @@ async fn records_replayed_past_a_lowered_bound_are_all_copied() {
     for key in ["wb/a", "wb/b", "wb/c"] {
         assert!(matches!(outbox.lookup(key), Some(Found::Live(_))), "{key}");
     }
-    assert!(matches!(outbox.reserve("wb/d"), Reserve::Through));
+    assert!(matches!(
+        outbox.reserve(&behind(), "wb/d"),
+        Reserve::Through(Through::Records)
+    ));
     let halt = Arc::new(Notify::new());
     let running = tokio::spawn({
         let (outbox, halt) = (Arc::clone(&outbox), Arc::clone(&halt));
@@ -290,7 +325,10 @@ async fn a_put_whose_body_fails_and_whose_end_cannot_be_written_leaves_no_record
     assert_eq!(message, "the client went away");
     assert!(outbox.lookup("wb/a").is_none());
     assert_eq!(outbox.unpassed(), 0);
-    assert!(matches!(outbox.reserve("wb/a"), Reserve::Behind(_)));
+    assert!(matches!(
+        outbox.reserve(&behind(), "wb/a"),
+        Reserve::Behind(_)
+    ));
 }
 
 /// A record found in two lane files (a move of it cut short by a crash) is indexed once, from the
@@ -348,4 +386,115 @@ async fn a_settling_that_cannot_make_the_next_lane_file_goes_on() {
         "the name the failed make took is not used again"
     );
     assert_eq!(outbox.unpassed(), 3);
+}
+
+/// A failed sync of the lane file that holds a `page` record and the `disk` record whose sync
+/// failed, after the kernel dropped their pages: the `disk` put fails, both records are lost on
+/// the live node (named by key in the log, counted, out of the index and never sent), the record
+/// synced before them stays and is copied, and from then on a write goes through for
+/// `sync_failed`, or is refused for the key whose record stays.
+#[tokio::test]
+async fn a_failed_sync_names_the_records_it_lost_and_writes_through_after() {
+    let held = Arc::new(HeldSyncs::new(MemFs::<LaneName>::default()));
+    let upstream = Arc::new(MemoryBackend::new());
+    let outbox = Arc::new(
+        opened_with(held.clone(), &upstream, |settings| {
+            settings.lanes.lane_bytes = 1 << 20;
+        })
+        .unwrap(),
+    );
+    put(&outbox, "wb/z", b"synced").await;
+    let page = Behind {
+        level: Level::Page,
+        ..behind()
+    };
+    put_as(&outbox, &page, "wb/a", b"in the page cache").await;
+    held.drop_pages_at_next_sync();
+    let log = Logged::default();
+    let failed = {
+        let _logging = logged(&log, tracing::Level::WARN);
+        let body = stream::iter([Ok(Bytes::from_static(b"to be synced"))]).boxed();
+        let slot = slot(&outbox, "wb/b");
+        outbox.put(slot, &behind(), "wb/b", false, None, body).await
+    };
+    assert!(failed.is_err(), "{failed:?}");
+    let text = log.text();
+    for (seq, key) in [(2, "wb/a"), (3, "wb/b")] {
+        let line = format!(
+            "tierstore: outbox: record {seq} of {key} is lost: a sync of its lane file failed, and it does not read back"
+        );
+        assert!(text.contains(&line), "{key}: {text}");
+    }
+    assert!(!text.contains("wb/z"), "{text}");
+    assert_eq!(outbox.lost(), 2);
+    assert!(outbox.lookup("wb/a").is_none());
+    assert!(outbox.lookup("wb/b").is_none());
+    assert!(matches!(outbox.lookup("wb/z"), Some(Found::Live(_))));
+    assert_eq!(outbox.unpassed(), 1);
+
+    assert!(matches!(
+        outbox.reserve(&behind(), "wb/c"),
+        Reserve::Through(Through::SyncFailed)
+    ));
+    assert!(matches!(
+        outbox.reserve(&behind(), "wb/a"),
+        Reserve::Through(Through::SyncFailed)
+    ));
+    assert_eq!(outbox.written_through(Through::SyncFailed), 2);
+    let Reserve::Refused(why) = outbox.reserve(&behind(), "wb/z") else {
+        panic!("wb/z is not refused");
+    };
+    assert_eq!(
+        why,
+        "wb/z has a write behind that has not reached the upstream yet, and the outbox takes no \
+         write since a sync of its lane files failed"
+    );
+
+    let halt = Arc::new(Notify::new());
+    let running = tokio::spawn({
+        let (outbox, halt) = (Arc::clone(&outbox), Arc::clone(&halt));
+        async move { outbox.run(&halt).await }
+    });
+    wait_until("wb/z passed", || outbox.unpassed() == 0).await;
+    assert_eq!(upstream.get("wb/z", None).await.unwrap(), "synced");
+    for key in ["wb/a", "wb/b"] {
+        assert!(upstream.get(key, None).await.is_err(), "{key} was sent");
+    }
+    assert_eq!(outbox.copier().counts().lost, 2);
+    halt.notify_one();
+    running.await.unwrap();
+}
+
+/// A failed sync whose records all read back loses none: they stay and are copied, though the
+/// outbox takes no write behind after it.
+#[tokio::test]
+async fn a_failed_sync_whose_records_read_back_loses_none() {
+    let held = Arc::new(HeldSyncs::new(MemFs::<LaneName>::default()));
+    let upstream = Arc::new(MemoryBackend::new());
+    let outbox = Arc::new(
+        opened_with(held.clone(), &upstream, |settings| {
+            settings.lanes.lane_bytes = 1 << 20;
+        })
+        .unwrap(),
+    );
+    held.fail_next_sync();
+    let body = stream::iter([Ok(Bytes::from_static(b"kept"))]).boxed();
+    let slot = slot(&outbox, "wb/a");
+    let failed = outbox.put(slot, &behind(), "wb/a", false, None, body).await;
+    assert!(failed.is_err(), "{failed:?}");
+    assert_eq!(outbox.lost(), 0);
+    assert!(matches!(outbox.lookup("wb/a"), Some(Found::Live(_))));
+    assert!(matches!(
+        outbox.reserve(&behind(), "wb/b"),
+        Reserve::Through(Through::SyncFailed)
+    ));
+    let halt = Arc::new(Notify::new());
+    let running = tokio::spawn({
+        let (outbox, halt) = (Arc::clone(&outbox), Arc::clone(&halt));
+        async move { outbox.run(&halt).await }
+    });
+    wait_until("wb/a passed", || outbox.unpassed() == 0).await;
+    assert_eq!(upstream.get("wb/a", None).await.unwrap(), "kept");
+    halt.notify_one();
+    running.await.unwrap();
 }

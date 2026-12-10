@@ -10,6 +10,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full};
 use hyper::{Request, StatusCode};
 use sha2::{Digest as _, Sha256};
+use tierstore_limits::Manager;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
@@ -19,7 +20,7 @@ use crate::server::local_cache::testing::{Rig, wait_until};
 use crate::server::local_cache::{AckLevel, LocalCache};
 use crate::server::outbox::files::{DirLaneFiles, LaneFiles};
 use crate::server::outbox::lanes::LaneConfig;
-use crate::server::outbox::node::{OpenPrefix, Outbox, OutboxSettings};
+use crate::server::outbox::node::{OpenPrefix, Outbox, OutboxSettings, Through};
 use crate::server::testing::{BUCKET, KEY_ID, NOW, Reply, SECRET, checksum, texts};
 use crate::server::{Server, ServerConfig};
 use crate::{Backend, Op, TokioSleeper};
@@ -44,8 +45,18 @@ fn node(rig: &Rig, cache: &LocalCache) -> Node {
 
 /// The same, with at most `max_records` records not yet passed.
 fn node_with(rig: &Rig, cache: &LocalCache, max_records: usize) -> Node {
-    let settings = OutboxSettings {
+    node_set(rig, cache, |settings| {
+        settings.copier.max_records = NonZeroUsize::new(max_records).unwrap();
+    })
+}
+
+/// The same, with the settings `change` makes: at most 100 records, a budget of 1 GiB.
+fn node_set(rig: &Rig, cache: &LocalCache, change: impl FnOnce(&mut OutboxSettings)) -> Node {
+    let mut settings = OutboxSettings {
         path: rig.dir.path().join("outbox"),
+        budget: 1 << 30,
+        high_water: 80,
+        max_age: Duration::from_secs(60),
         lanes: LaneConfig {
             lanes: NonZeroUsize::MIN.saturating_add(1),
             lane_bytes: 1 << 20,
@@ -54,9 +65,10 @@ fn node_with(rig: &Rig, cache: &LocalCache, max_records: usize) -> Node {
             copy_parallel: NonZeroUsize::MIN,
             retry_min: Duration::from_millis(1),
             retry_max: Duration::from_millis(1),
-            max_records: NonZeroUsize::new(max_records).unwrap(),
+            max_records: NonZeroUsize::new(100).unwrap(),
         },
     };
+    change(&mut settings);
     let files: Arc<dyn LaneFiles> = Arc::new(DirLaneFiles::new(settings.path.clone()));
     let open = vec![OpenPrefix {
         prefix: "wb/".to_owned(),
@@ -71,6 +83,7 @@ fn node_with(rig: &Rig, cache: &LocalCache, max_records: usize) -> Node {
         upstream,
         clock,
         Arc::new(TokioSleeper),
+        Manager::unlimited(),
     );
     let outbox = Arc::new(opened.unwrap());
     assert!(cache.attach_outbox(Arc::clone(&outbox)));
@@ -516,5 +529,120 @@ async fn a_put_with_no_level_on_a_node_with_an_outbox_is_todays_put() {
     let other = node.put("other/n", &[DISK], b"through").await;
     assert_eq!(other.header("x-tierstore-ack"), "hot");
     assert!(!rig.dir.path().join("outbox").exists());
+    node.stop().await;
+}
+
+/// Past each bound of the outbox, a write behind of a key with no record not yet passed goes
+/// through: answered at the upstream's level (`hot`), the upstream holding it, counted by the
+/// bound's reason, and not a barrier: it is answered while the records before it wait for their
+/// copies. The bounds: the lane files past `high_water` percent of the budget (`bytes`), the
+/// records at `max_records` (`records`), the oldest record older than `max_age` (`age`).
+#[tokio::test]
+async fn a_write_behind_put_past_each_bound_is_written_through() {
+    let first = text(0, 2000);
+    let bounds: [(&str, Through, fn(&mut OutboxSettings)); 3] = [
+        ("bytes", Through::Bytes, |settings| {
+            (settings.budget, settings.high_water) = (100_000, 1);
+        }),
+        ("records", Through::Records, |settings| {
+            settings.copier.max_records = NonZeroUsize::MIN;
+        }),
+        ("age", Through::Age, |_| {}),
+    ];
+    for (name, reason, bound) in bounds {
+        let rig = rig(&format!("tsbehind-past-{name}"));
+        let _gate = rig.tamper.hold_puts();
+        let node = node_set(&rig, &rig.cache, bound);
+        let reply = node.put("wb/a", &[DISK, CREATE], &first).await;
+        assert_eq!(
+            reply.header("x-tierstore-ack"),
+            "disk",
+            "{name}: {}",
+            reply.body
+        );
+        if reason == Through::Age {
+            rig.clock.advance(Duration::from_secs(61));
+        }
+        let unpassed = node.outbox.unpassed();
+        let through = node.put("wb/c", &[DISK], b"through").await;
+        assert_eq!(through.status, StatusCode::OK, "{name}: {}", through.body);
+        assert_eq!(through.header("x-tierstore-ack"), "hot", "{name}");
+        assert_eq!(
+            rig.tamper.memory.get("wb/c", None).await.unwrap(),
+            "through"
+        );
+        assert_eq!(node.outbox.unpassed(), unpassed, "{name}: not a barrier");
+        assert!(!node.outbox.has_record("wb/c"), "{name}");
+        for other in [Through::Bytes, Through::Records, Through::Age] {
+            let counted = node.outbox.written_through(other);
+            assert_eq!(counted, u64::from(other == reason), "{name}: {other:?}");
+        }
+        node.kill().await;
+    }
+}
+
+/// Past a bound, a write of a key with a record not yet passed does not go through around it: it
+/// is written behind as asked while the outbox has room below its budget, and the upstream ends
+/// with the later bytes once the copies land, while a write of another key goes through.
+#[tokio::test]
+async fn a_put_past_a_bound_does_not_overtake_its_own_key() {
+    let rig = rig("tsbehind-overtake");
+    let gate = rig.tamper.hold_puts();
+    let node = node_set(&rig, &rig.cache, |settings| {
+        (settings.budget, settings.high_water) = (100_000, 1);
+    });
+    let reply = node.put("wb/a", &[DISK, CREATE], &text(0, 2000)).await;
+    assert_eq!(reply.header("x-tierstore-ack"), "disk", "{}", reply.body);
+    let again = node.put("wb/a", &[DISK], b"second").await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(again.header("x-tierstore-ack"), "disk");
+    let other = node.put("wb/b", &[DISK], b"other").await;
+    assert_eq!(other.header("x-tierstore-ack"), "hot");
+    assert_eq!(node.outbox.written_through(Through::Bytes), 1);
+    assert_eq!(node.outbox.unpassed(), 2);
+    gate.add_permits(1);
+    node.copied().await;
+    assert_eq!(rig.tamper.memory.get("wb/a", None).await.unwrap(), "second");
+    node.stop().await;
+}
+
+/// At the budget (here `max_records`), while the upstream refuses the copies, a write behind of
+/// a key with no record is `503 SlowDown` with `Retry-After`, naming the limit; nothing of it is
+/// stored, in the outbox or upstream. Once the upstream takes the copies again, the next write
+/// goes through.
+#[tokio::test]
+async fn a_put_at_the_budget_with_the_upstream_down_is_503() {
+    let rig = rig("tsbehind-down");
+    let node = node_with(&rig, &rig.cache, 1);
+    rig.upstream.set_down(true);
+    let reply = node.put("wb/a", &[DISK], b"first").await;
+    assert_eq!(reply.header("x-tierstore-ack"), "disk", "{}", reply.body);
+    wait_until("the upstream refuses", || node.outbox.copier().refusing()).await;
+    let refused = node.put("wb/b", &[DISK], b"refused").await;
+    assert_eq!(
+        refused.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        refused.body
+    );
+    assert_eq!(refused.code(), "SlowDown");
+    assert_eq!(refused.header("retry-after"), "1");
+    assert!(
+        refused.body.contains(
+            "the outbox is full and the upstream refuses its copies: outbox_records: budget 1, \
+             held 1 (1 in use), needed 1"
+        ),
+        "{}",
+        refused.body
+    );
+    assert!(!node.outbox.has_record("wb/b"));
+    assert!(rig.tamper.memory.get("wb/b", None).await.is_err());
+    assert_eq!(node.outbox.written_through(Through::Records), 0);
+    rig.upstream.set_down(false);
+    node.copied().await;
+    wait_until("the upstream takes", || !node.outbox.copier().refusing()).await;
+    let through = node.put("wb/b", &[DISK], b"through").await;
+    assert_eq!(through.status, StatusCode::OK, "{}", through.body);
+    assert_eq!(through.header("x-tierstore-ack"), "disk");
     node.stop().await;
 }
