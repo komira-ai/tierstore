@@ -69,7 +69,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 #[cfg(target_os = "linux")]
 use rustix::fs::{MemfdFlags, SealFlags};
 use tierstore_entry::inproc::InProcStore;
-use tierstore_evict::{Admission, Reservation, ReserveError};
+use tierstore_evict::{Admission, Reservation, ReserveError, Room};
 use tierstore_fetch_api::TREE_LOST_CAUSE;
 use tierstore_fetch_api::cell::CellState;
 use tierstore_fetch_api::clock::Clock;
@@ -748,7 +748,7 @@ impl ServedTrees {
         let image =
             Image::open(file, list.tree_id(), ImageOptions::default()).map_err(image_error)?;
         let held: u64 = image.packs().iter().map(|pack| pack.size).sum();
-        let reserved = self.admission.reserve(held)?;
+        let reserved = self.reserve(held).await?;
         let pack_client = PackClient::start(
             holder,
             Arc::new(connect::InProcess {
@@ -792,7 +792,7 @@ impl ServedTrees {
             .filter_map(|pack| list.pack_record(pack))
             .map(|record| record.pack_size)
             .sum();
-        let reserved = self.admission.reserve(held)?;
+        let reserved = self.reserve(held).await?;
         let parts = in_process::TreeParts {
             list: list.clone(),
             store: store.clone(),
@@ -893,6 +893,24 @@ impl ServedTrees {
         };
         self.forget(&mut state, &digest, path);
         true
+    }
+
+    /// Asks `room` before a tree is refused for `enospc` ([`Admission::share_room`]): once only,
+    /// whether this call attached it.
+    pub(in crate::server) fn share_room(&self, room: Room) -> bool {
+        self.admission.share_room(room)
+    }
+
+    /// `bytes` reserved from the admission, on a thread of the wait lane: a reservation the device
+    /// is short of asks the room beside it, a pass of the local cache's eviction that removes files
+    /// and waits for the pass that runs, which is no work for a runtime worker. A thread that
+    /// gives no answer is an error of the open.
+    async fn reserve(&self, bytes: u64) -> Result<Reservation, ServeError> {
+        let admission = self.admission.clone();
+        crate::blocking::wait(move || admission.reserve(bytes))
+            .await
+            .map_err(|error| ServeError::Open(error.to_string()))?
+            .map_err(ServeError::Refused)
     }
 
     /// The bytes the sessions reserve from the admission now.

@@ -1,6 +1,7 @@
 //! `reserve` at job assignment (section 7): the 0.9 x budget rule, the `oversize` and `enospc`
-//! refusals, each counted by reason, reservations released when dropped, and a held-only cache
-//! that admits a new job because punch eviction makes the room.
+//! refusals, each counted by reason, reservations released when dropped, a held-only cache
+//! that admits a new job because punch eviction makes the room, and the room asked of the object
+//! cache beside the store before an `enospc` refusal.
 //!
 //! Section 14 row: "Held-only cache: punch eviction admits a new job; admission refuses when
 //! estimate exceeds 0.9 x budget".
@@ -334,7 +335,11 @@ fn reserve_asks_the_legacy_cache_for_room_before_refusing() {
     let job = a.reserve(30 * MIB).unwrap();
     assert_eq!(job.bytes(), 30 * MIB);
     assert_eq!(a.held_bytes(), 55 * MIB);
-    assert_eq!(beside.asked(), vec![40 * MIB], "asked once, for what is lacking");
+    assert_eq!(
+        beside.asked(),
+        vec![40 * MIB],
+        "asked once, for what is lacking"
+    );
     assert_eq!(beside.unused(), 40 * MIB, "no more than what was lacking");
     assert_eq!(device.free_bytes().unwrap(), 40 * MIB);
     assert_eq!(refusals(&m, AdmissionReason::Enospc), 0);

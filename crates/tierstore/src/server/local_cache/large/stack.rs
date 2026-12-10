@@ -91,9 +91,7 @@ use std::time::Duration;
 use tierstore_budget::{BudgetConfig, ClientBudget, Topology};
 use tierstore_entry::PACKS_DIR;
 use tierstore_entry::inproc::InProcStore;
-use tierstore_evict::{
-    Admission, EvictConfig, EvictReport, Evictor, EvictorLock, SleepPause, Statvfs,
-};
+use tierstore_evict::{Admission, EvictConfig, EvictReport, Evictor, EvictorLock, SleepPause};
 use tierstore_fetch::timer::TokioTimer;
 use tierstore_fetch::{EngineConfig, EngineParts, FetchEngine, GetKind, Stats};
 use tierstore_fetch_api::clock::{Clock, MonotonicClock};
@@ -115,6 +113,7 @@ use crate::server::cli::{Error, s3_backend};
 use crate::server::config_cache::CacheSettings;
 use crate::server::config_cache::read_path::ReadPath;
 use crate::server::front::InvalidFlags;
+use crate::server::local_cache::disk::SpaceOf;
 use crate::server::local_cache::served::{ServedParts, ServedTrees};
 use crate::server::local_cache::{CacheConfig, Disk, LocalCache, Room, percent_of};
 use crate::server::provider::check::CheckObjects;
@@ -292,14 +291,16 @@ pub(in crate::server) fn for_cache_node(
 }
 
 /// Attaches the read path `stack` to `cache`: the S3 front's large objects, the trees it serves,
-/// and, when `packs-v2/` is on the file system of the cache (`shared`), the room its evictor
-/// makes there ([`LocalCache::share_room`]); on another file system its room frees none of the
-/// cache's.
+/// and, when `packs-v2/` is on the file system of the cache (`shared`), the room each makes there
+/// for the other: its evictor's for the cache ([`LocalCache::share_room`]), and the cache's own
+/// eviction for its admission, asked before a tree is refused for `enospc`
+/// ([`LocalCache::own_room`]). On another file system neither room frees the other's bytes.
 pub(super) fn attach(cache: &LocalCache, stack: &Stack, shared: bool) {
     cache.route_large(stack.large());
     cache.serve_trees(stack.served());
     if shared {
         cache.share_room(stack.room());
+        stack.served().share_room(cache.own_room());
     }
 }
 
@@ -490,7 +491,10 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         upstream: parts.upstream.clone(),
         admission: Admission::new(
             entries.clone(),
-            Arc::new(Statvfs::new(parts.root.clone())),
+            Arc::new(SpaceOf {
+                disk: parts.disk.clone(),
+                path: parts.root.clone(),
+            }),
             EvictConfig::new(budget),
             cache.clone(),
         ),

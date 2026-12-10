@@ -34,7 +34,8 @@ pub enum ReserveError {
         limit: u64,
     },
     /// The cache device cannot hold the reserved bytes and the estimate, even with every cached
-    /// byte not reserved evicted.
+    /// byte not reserved evicted and after the room attached with [`Admission::share_room`] was
+    /// asked for what it lacked.
     #[error(
         "{held} bytes held and {estimate} bytes needed exceed the {available} bytes the cache device can give"
     )]
@@ -44,7 +45,7 @@ pub enum ReserveError {
         /// The bytes already reserved.
         held: u64,
         /// The device's free bytes plus the cache's use: the cells of its open entries and the
-        /// files of its closed ones.
+        /// files of its closed ones, read after the room was asked.
         available: u64,
     },
     /// The free space of the cache device could not be read.
@@ -84,6 +85,19 @@ struct Inner {
     held: Mutex<u64>,
     /// The room asked before a refusal for `enospc`, once attached.
     room: OnceLock<Room>,
+}
+
+/// Why one look at the account did not admit a job, and, for `enospc`, the free bytes the device
+/// would need to have for it to.
+struct Refused {
+    error: ReserveError,
+    free: Option<u64>,
+}
+
+impl From<ReserveError> for Refused {
+    fn from(error: ReserveError) -> Self {
+        Self { error, free: None }
+    }
 }
 
 impl Inner {
@@ -154,7 +168,8 @@ impl Admission {
         }
     }
 
-    /// Asks `room` for the free bytes the device lacks before a refusal for `enospc`. Once only:
+    /// Asks `room` for the free bytes the device lacks before a refusal for `enospc` (the object
+    /// cache beside this one on the same device, which lets go of what nothing uses). Once only:
     /// whether this call attached it.
     pub fn share_room(&self, room: Room) -> bool {
         self.inner.room.set(room).is_ok()
@@ -172,8 +187,12 @@ impl Admission {
     /// plus the estimate exceed `0.9 x budget` ([`ReserveError::Budget`]), or when the cache
     /// device's free bytes plus the cache's use (with its closed entries,
     /// [`EntryStore::closed_bytes`]) are less than that sum
-    /// ([`ReserveError::Enospc`]). A refusal is counted by reason. Admission does not evict: the
-    /// evictor makes the room as the cells of the work are fetched.
+    /// ([`ReserveError::Enospc`]). Before that refusal, the room attached with
+    /// [`share_room`](Self::share_room) is asked once, with the account unlocked, for the device to
+    /// have free what it has and what it lacks; then the device and the store are read again and
+    /// the job is refused only if the device is still short. A refusal is counted by reason, once.
+    /// The room may block (it removes files): call this from a blocking thread. Admission does not
+    /// evict its own store: the evictor makes the room as the cells of the work are fetched.
     pub fn reserve(&self, estimate: u64) -> Result<Reservation, ReserveError> {
         let r = self.check(estimate);
         if let Err(e) = &r
@@ -185,11 +204,24 @@ impl Admission {
     }
 
     fn check(&self, estimate: u64) -> Result<Reservation, ReserveError> {
-        let inner = &self.inner;
-        let budget = inner.config.budget_bytes;
+        let budget = self.inner.config.budget_bytes;
         if estimate > budget {
             return Err(ReserveError::Oversize { estimate, budget });
         }
+        let refused = match self.admit(estimate) {
+            Ok(reservation) => return Ok(reservation),
+            Err(refused) => refused,
+        };
+        let (Some(room), Some(free)) = (self.inner.room.get(), refused.free) else {
+            return Err(refused.error);
+        };
+        room(free);
+        self.admit(estimate).map_err(|refused| refused.error)
+    }
+
+    /// One look at the account: `estimate` charged, or why not.
+    fn admit(&self, estimate: u64) -> Result<Reservation, Refused> {
+        let inner = &self.inner;
         // The device and the store are read before the account is locked: neither is
         // serialised with other admissions, only the account is.
         let free = inner
@@ -215,13 +247,18 @@ impl Admission {
                 estimate,
                 held: *held,
                 limit,
-            });
+            }
+            .into());
         }
         if wanted > available {
-            return Err(ReserveError::Enospc {
-                estimate,
-                held: *held,
-                available,
+            return Err(Refused {
+                error: ReserveError::Enospc {
+                    estimate,
+                    held: *held,
+                    available,
+                },
+                // What the device lacks, on top of what it has free.
+                free: Some(free.saturating_add(wanted - available)),
             });
         }
         *held = wanted;

@@ -153,7 +153,11 @@ async fn the_room_never_lets_go_of_an_object_another_name_holds() {
     let e = admission.reserve(100).unwrap_err();
     assert!(matches!(
         e,
-        ReserveError::Enospc { estimate: 100, held: 250, available: 250 }
+        ReserveError::Enospc {
+            estimate: 100,
+            held: 250,
+            available: 250
+        }
     ));
     assert_eq!(rig.cache.held(), (150, 3), "nothing in use let go of");
     assert_eq!(enospc(&stack), 1);
@@ -183,7 +187,10 @@ async fn the_room_of_a_local_cache_that_is_gone_does_nothing() {
     let inner = Arc::downgrade(&other.inner);
     stack::attach(&other, &stack, true);
     drop(other);
-    assert!(inner.upgrade().is_none(), "the room does not hold the cache");
+    assert!(
+        inner.upgrade().is_none(),
+        "the room does not hold the cache"
+    );
     let e = stack.served().admission().reserve(200).unwrap_err();
     assert_eq!(e.reason(), Some(AdmissionReason::Enospc));
     assert_eq!(rig.cache.held(), (250, 5));
