@@ -287,14 +287,18 @@ fn the_bound_keeps_the_prefix_and_what_holds_a_name_and_refuses_when_nothing_can
     let new = walk(space, "cas/b/new");
     assert_eq!(held(space), 4);
     assert!(!told(space, dir_ino("cas/b/deep")) && !told(space, deep));
+    // The node is told at that room-making: four held, the two refusals, and the two let go of in
+    // the record. A directory taken back below the bound tells it nothing until its next report.
+    assert_eq!(shown(&rig), (4, 5, 2));
+    assert_eq!(shown_let_go(&rig), (2, MOST_LET_GO as u64, 2));
     assert!(space.getattr(new).unwrap().dir);
     assert!(space.getattr(deep).is_ok());
     assert!(space.getattr(job).is_ok());
     assert!(space.getattr(ino::PUT).is_ok());
     assert!(space.getattr(dir_ino("cas")).is_ok());
     space.release(open);
-    assert_eq!(shown(&rig), (5, 5, 2));
-    assert_eq!(shown_let_go(&rig), (1, MOST_LET_GO as u64, 2));
+    assert_eq!(held(space), 5);
+    assert_eq!(locked(&space.state).let_go.gauge().held, 1);
 }
 
 /// Asserts that a directory `mkdir` made is let go of at the bound only when its answer stays the
