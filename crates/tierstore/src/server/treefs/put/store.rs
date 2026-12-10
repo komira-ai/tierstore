@@ -395,7 +395,7 @@ impl StagedStore {
         }
         let mut asked = false;
         let mut table = loop {
-            let mut table = locked(&self.table);
+            let table = locked(&self.table);
             if table.id_of(dir, name).is_some() {
                 return Err(PutError::Exists);
             }
