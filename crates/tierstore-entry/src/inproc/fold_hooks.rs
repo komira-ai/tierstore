@@ -1,6 +1,6 @@
 //! The test hooks of the let-go ([`super::InProcStore::let_go_unused_past`]): a test sees each
 //! fold of a let-go start, and each call that waits for a let-go's close, and it can hold every
-//! fold until it lets the folds go on. So a test checks what the store does while a fold runs
+//! fold until it lets the folds go on. It also sees each entry a drop of a holder visits. So a test checks what the store does while a fold runs
 //! from explicit progress events, never by racing the fold.
 
 use std::sync::{Mutex, mpsc};
@@ -19,6 +19,9 @@ pub(crate) enum Step {
     /// The store's close, a let-go of every unused entry or a drop of them waits for the closes
     /// of a let-go in flight.
     AwaitsCloses,
+    /// A drop of a holder ([`super::InProcStore`]'s `drop_holder` or `drop_holder_on`) forgets
+    /// the holder on the entry of `pack`.
+    Forgets(PackId),
 }
 
 /// The watcher of the steps.

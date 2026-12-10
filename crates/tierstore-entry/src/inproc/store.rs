@@ -540,6 +540,14 @@ impl InProcStore {
         self
     }
 
+    /// Forgets `holder` on the entry `e`, which a drop of the holder visits; whether the entry
+    /// had a region or a hold of it.
+    fn forget(&self, e: &InProcEntry, holder: HolderId) -> bool {
+        #[cfg(test)]
+        self.hooks.saw(Step::Forgets(e.pack().clone()));
+        e.forget_holder(holder)
+    }
+
     /// The test hooks of the let-go.
     #[cfg(test)]
     pub(crate) fn hooks(&self) -> &FoldHooks {
@@ -805,6 +813,6 @@ impl EntryStore for InProcStore {
         let entries: Vec<Arc<InProcEntry>> =
             lock(&self.map.entries).open.values().cloned().collect();
         // One entry per pack; a store does not hold 2^32 of them.
-        entries.iter().filter(|e| e.forget_holder(holder)).count() as u32
+        entries.iter().filter(|e| self.forget(e, holder)).count() as u32
     }
 }
