@@ -29,9 +29,9 @@ pub(in crate::server) fn for_process(_process: &Manager) -> Manager {
     manager((0, "unread"), (0, "unread"))
 }
 
+#[cfg(test)]
 impl StagedStore {
     /// The manager's numbers of `resource`, for the tests.
-    #[cfg(test)]
     pub(super) fn row(&self, resource: Resource) -> tierstore_limits::Row {
         self.limits.row(resource)
     }
