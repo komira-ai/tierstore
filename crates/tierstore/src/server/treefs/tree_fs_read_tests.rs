@@ -18,7 +18,8 @@
 //! - a drain of the READs answers a parked READ by the drain's bound when that is sooner than its
 //!   own, and says so.
 //! - a settle of the READs returns settled at once with none parked, unsettled once its time is
-//!   gone with a READ still parked, and settled once the READ is answered by the drain's bound.
+//!   gone with a READ still parked (which, without the cut, keeps its own bound), and settled once
+//!   the READ is answered by the drain's bound.
 //!
 //! Catches: a splice reply with the wrong length or header, a short read at the end of a file
 //! that is padded or dropped, a parked read answered twice or never, a lost pack that frees only
@@ -482,22 +483,29 @@ fn a_drain_answers_a_parked_read_by_the_drains_bound_and_says_so() {
 }
 
 /// Asserts a settle of the READs: settled at once with none parked; with a READ parked and no time
-/// left, unsettled at once and the READ still parked; with time left, settled once the READ is
-/// answered by the drain's bound.
+/// left, unsettled at once and the READ still parked; without the cut, unsettled once its time is
+/// gone, the READ waiting by its own bound still; with the cut and time left, settled once the READ
+/// is answered by the drain's bound.
 #[test]
 fn a_settle_waits_for_the_parked_reads_only_while_time_is_left() {
     let mut h = Harness::new("settle", &sample());
     let hour = Duration::from_secs(3600);
     h.fs.say_into((Some(hour), Some(Duration::ZERO)), Said::default().hook());
-    assert!(h.fs.reads.settle(&|| Duration::ZERO));
+    assert!(h.fs.reads.settle(&|| Duration::ZERO, true));
 
     let cc = h.resolve("bin/cc").nodeid;
     let (unique, handled) = h.submit(READ, cc, &read_body(0, 4096));
     assert!(matches!(handled, Handled::Parked));
     h.rig.until_parked(0, 1);
-    assert!(!h.fs.reads.settle(&|| Duration::ZERO));
+    assert!(!h.fs.reads.settle(&|| Duration::ZERO, true));
     assert_eq!(h.fs.stats().parked_answered, 0);
-    assert!(h.fs.reads.settle(&|| hour));
+    // One short wait, then no time left: nothing cut, so the READ is still parked.
+    let rests = Mutex::new(vec![Duration::ZERO, Duration::from_millis(1)]);
+    let shortening = || rests.lock().unwrap().pop().unwrap_or(Duration::ZERO);
+    assert!(!h.fs.reads.settle(&shortening, false));
+    assert!(rests.lock().unwrap().is_empty());
+    assert_eq!(h.fs.stats().parked_answered, 0);
+    assert!(h.fs.reads.settle(&|| hour, true));
     let msg = h.recv();
     assert_eq!((msg.unique, msg.errno()), (unique, EIO));
     assert_eq!(h.fs.stats().parked_answered, 1);

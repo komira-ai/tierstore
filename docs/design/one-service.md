@@ -615,7 +615,8 @@ long. So the lock passes in the hand-over:
   generation (`server/treefs/handle.rs`), and the new process answers any inode of the table of tree numbers, which it reads
   from the runtime directory (the table is reused on a take: `TreeTable::open`).
 - **Lookups and opens** between `ack` and `bye` are answered by the old process while it settles the requests it parked
-  (at most `fs.fetch_timeout`, each parked one answered by then), and then wait in the kernel's queue: the rest of the
+  (at most `fs.fetch_timeout`; what is still parked then is sent again to the new process, or, before Linux 6.9, has its
+  wait cut to that end), and then wait in the kernel's queue: the rest of the
   old process's quiesce (seconds; at most `params.handoff_wait`) and what the new one does between `done` and `ready` (seconds: it opened its cache and made its
   attachments before it asked, 2.2). A `stat` of the mount by any process waits the same.
 - **Fills** wait from `ready` to `written` (3.2).

@@ -3,7 +3,8 @@
 //! bytes `filled`, one refused `error`, each in the bucket of the time from its arrival to its
 //! answer on the core's clock; the opens parked are counted as waiting until each is answered,
 //! whatever its answer and whether or not the kernel took it; the report of the counts reaches the
-//! node's cache, which renders them.
+//! node's cache, which renders them. Also the frontend's part in a hand-over: the settle of the
+//! parked opens, and the errors left to a successor (`core/handing.rs`).
 
 use std::time::Duration;
 
@@ -215,4 +216,50 @@ fn the_stop_of_the_readers_reports_the_opens_once_they_are_answered() {
     let filled = "outcome=\"ok\",source=\"filled\"";
     let count = format!("tierstore_fs_open_seconds_count{{{filled}}}");
     assert_eq!(wire.metric(&count), 1);
+}
+
+/// Asserts a hand-over's settle over the frontend: settled with nothing parked; with an open parked
+/// on a fill that does not come and the settle's time gone on the core's clock, unsettled at once,
+/// the open still parked and not answered (nothing is cut where the kernel can send it again); and,
+/// once the fill comes, settled with the open answered. It would catch a settle that waits past its
+/// end, or one that answers what it leaves parked.
+#[test]
+fn a_settle_waits_for_the_parked_opens_until_its_end() {
+    let wire = Wire::new("nodefs-settle");
+    assert!(wire.fs.settle(false));
+    wire.rig.core.leave_errors(false);
+    wire.rig.upstream.gate_verb("fill");
+    let device = Arc::new(Recorder::default());
+    assert_eq!(hand(&wire, op::OPEN, node(TOOL), &device), Handled::Parked);
+    wire.rig.upstream.wait_for_verb("fill", 1);
+    // A settle begun before, whose end has passed on the core's clock: no time is left.
+    let end = wire.rig.core.settle_begins(false);
+    let past = end - wire.rig.core.now() + 1;
+    wire.rig.clock.advance(Duration::from_millis(past));
+    assert!(!wire.fs.settle(false));
+    assert_eq!(wire.fs.parked(), 1);
+    assert!(locked(&device.0).is_empty());
+    wire.rig.core.leave_errors(false);
+    wire.rig.upstream.permit_verb("fill", 1);
+    assert!(wire.fs.settle(false));
+    assert_eq!(locked(&device.0).len(), 1);
+}
+
+/// Asserts that while the core leaves errors to a successor, an error of a request of the node is
+/// not written as its answer and is counted as left: the replier is dropped (here, the session not
+/// handed over, its drop answers `EIO`; in a hand-over it writes nothing); an answer that is no
+/// error is written; and once errors are written again, the request is answered its own error. It
+/// would catch an old process that answers a request the successor is sent again.
+#[test]
+fn an_error_left_to_the_successor_is_not_written_as_the_answer() {
+    let wire = Wire::new("nodefs-leave");
+    wire.rig.core.leave_errors(true);
+    let below_file = wire.error(op::LOOKUP, node(CC), &cstr(b"x"));
+    assert_eq!(below_file, reads(rustix::io::Errno::IO));
+    assert_eq!(wire.rig.core.left(), 1);
+    assert_eq!(wire.ask(op::LOOKUP, node(BIN), &cstr(b"cc")).error, 0);
+    assert_eq!(wire.rig.core.left(), 1);
+    wire.rig.core.leave_errors(false);
+    let below_file = wire.error(op::LOOKUP, node(CC), &cstr(b"x"));
+    assert_eq!(below_file, reads(rustix::io::Errno::NOTDIR));
 }

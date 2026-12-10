@@ -440,12 +440,13 @@ impl Running {
     /// commit waiting for a release ends at once; one that uploads, by its deadline). Blocks until
     /// then.
     ///
-    /// The requests parked are settled first, while the readers still serve (`NodeFs::settle`):
-    /// each is answered by `fs.fetch_timeout` from the settle's start at the latest, those that
-    /// park meanwhile too (`core/handing.rs`), so the wait ends by then. Where the kernel can send
-    /// requests again, the stop then waits for none still parked: the successor asks for them
-    /// before it reads, and this process writes no error for them from the hold on. Where it
-    /// cannot, the stop waits for each, by its own time, as before.
+    /// The requests parked are settled first, while the readers still serve (`NodeFs::settle`): the
+    /// wait ends once none is parked, or `fs.fetch_timeout` from its start. Where the kernel can
+    /// send requests again, nothing is cut and the stop then waits for none still parked: the
+    /// successor asks for them before it reads, and this process writes no error of the node's
+    /// requests for them from the hold on. Where it cannot, the waits of the opens and the READs
+    /// are cut to the settle's end, and the stop waits for each, by its own time, as before
+    /// (`core/handing.rs`).
     ///
     /// What asks the node's cache is waited for next, while the readers still serve: the uploads
     /// of the commits that run now, the unpins of the detaches decided now, and the announcement
@@ -459,15 +460,13 @@ impl Running {
     pub(super) fn quiesce(&self) {
         let mut steps = Steps::new(Arc::new(MonotonicClock::new()));
         // The requests parked are settled first, while the readers still serve: at most
-        // `fs.fetch_timeout`, by which each parked before is answered, and each that parks
-        // meanwhile too (`core/handing.rs`).
-        let frontend = locked(&self.parts).serving.frontend();
-        if !frontend.settle() {
-            tracing::info!(
-                "tierstore fs: the hand-over's settle reached fs.fetch_timeout ({:?}) with requests still parked: the successor is sent those still unanswered when it reads",
-                self.settings.fetch_timeout
-            );
-        }
+        // `fs.fetch_timeout`, the waits cut to its end only where the kernel cannot send requests
+        // again (`core/handing.rs`).
+        let (frontend, cut) = {
+            let parts = locked(&self.parts);
+            (parts.serving.frontend(), !parts.serving.resends())
+        };
+        let _ = frontend.settle(cut);
         drop(frontend);
         steps.done("the hand-over's settle of the requests parked");
         if let Some(put) = self.core.put() {
@@ -481,7 +480,8 @@ impl Running {
         parts.serving.stop_reading();
         // What is still parked is the successor's to answer where the kernel sends it again: an
         // error found for it from the hold on (it may only say that the successor numbers the
-        // trees now) is not written.
+        // trees now) is not written. Set after the readers' hand-over, before which a replier
+        // dropped unanswered would write `EIO`: an error found between the two is written.
         self.core.leave_errors(parts.serving.resends());
         // From here the successor numbers trees and owns the pins of this mount: no idle tree is
         // detached (an unpin of a tree the successor pinned again) until a resume.

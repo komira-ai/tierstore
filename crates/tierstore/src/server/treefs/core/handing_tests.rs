@@ -28,11 +28,11 @@ fn a_settle_cuts_the_waits_begun_before_its_end() {
     let rig = Rig::new("tfs-handing-end", sample());
     let wait = wait(&rig);
     let start = rig.core.now();
-    let end = rig.core.settle_begins();
+    let end = rig.core.settle_begins(true);
     assert_eq!(end, start + wait);
     rig.clock.advance(Duration::from_millis(5));
     assert_eq!(
-        rig.core.settle_begins(),
+        rig.core.settle_begins(true),
         end,
         "a second start keeps the first"
     );
@@ -50,7 +50,30 @@ fn a_settle_cuts_the_waits_begun_before_its_end() {
     rig.core.leave_errors(false);
     assert_eq!(rig.core.anchored(begun, begun + wait), begun + wait);
     let again = rig.core.now();
-    assert_eq!(rig.core.settle_begins(), again + wait);
+    assert_eq!(rig.core.settle_begins(true), again + wait);
+}
+
+/// Asserts that a settle that does not cut (the kernel can send requests again) leaves every wait
+/// its own end, an open's too, and that one that cuts cuts the end of an open begun before its end:
+/// the end every try of the open is answered by (`Core::open_until`).
+#[test]
+fn only_a_settle_that_cuts_cuts_the_end_of_an_open() {
+    let rig = Rig::new("tfs-handing-cut", sample());
+    let wait = wait(&rig);
+    let begun = rig.core.now();
+    let _ = rig.core.settle_begins(false);
+    rig.clock.advance(Duration::from_millis(5));
+    let later = rig.core.now();
+    assert_eq!(rig.core.anchored(later, later + wait), later + wait);
+    assert_eq!(rig.core.open_until(later).end_ms, later + wait);
+    rig.core.leave_errors(false);
+
+    let end = rig.core.settle_begins(true);
+    assert_eq!(end, later + wait);
+    rig.clock.advance(Duration::from_millis(5));
+    let open = rig.core.now();
+    assert_eq!(rig.core.open_until(open).end_ms, end);
+    assert_eq!(rig.core.open_until(begun).end_ms, begun + wait);
 }
 
 /// Asserts that errors are written until they are left, each left one counted, and written
@@ -61,7 +84,7 @@ fn errors_left_to_the_successor_are_counted() {
     let rig = Rig::new("tfs-handing-left", sample());
     assert!(!rig.core.leaves());
     assert_eq!(rig.core.left(), 0);
-    let end = rig.core.settle_begins();
+    let end = rig.core.settle_begins(true);
     rig.core.leave_errors(true);
     assert!(rig.core.leaves());
     assert!(rig.core.leaves());

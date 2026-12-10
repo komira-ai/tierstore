@@ -59,7 +59,8 @@ struct Listening {
     /// Told when the socket closes: each connection then says it goes away (`GOAWAY`), answers
     /// the calls in flight, and ends.
     closing: watch::Sender<bool>,
-    /// Dropped after the listener and the connections: the file goes last.
+    /// Dropped with the listener, before the connections end: no client finds a file it cannot
+    /// connect to while they do.
     file: SocketFile,
 }
 
@@ -81,10 +82,10 @@ impl Listening {
         }
     }
 
-    /// Closes the socket: it accepts no more, each connection says it goes away and ends once the
-    /// calls in flight on it are answered, and a connection still open `bound` later is cut. The
-    /// client of a connection told it goes away sends its next call on a connection of its own, to
-    /// the socket at the path. The file is removed last, if its name still leads to it.
+    /// Closes the socket: it accepts no more and its file is removed, if its name still leads to
+    /// it; each connection says it goes away and ends once the calls in flight on it are answered,
+    /// and a connection still open `bound` later is cut. The client of a connection told it goes
+    /// away sends its next call on a connection of its own, to the socket at the path.
     async fn close(self, bound: Duration) {
         let Self {
             listener,
@@ -93,6 +94,7 @@ impl Listening {
             file,
         } = self;
         drop(listener);
+        drop(file);
         let _ = closing.send_replace(true);
         let ended = tokio::time::timeout(bound, async {
             while connections.join_next().await.is_some() {}
@@ -106,7 +108,6 @@ impl Listening {
             );
         }
         drop(connections);
-        drop(file);
     }
 }
 

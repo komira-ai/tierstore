@@ -214,10 +214,15 @@ impl TreeReads {
     }
 
     /// Waits until no READ is parked, or until `rest`, the time left of a hand-over's settle, is
-    /// none: whether none is parked. Meanwhile each READ is answered by the sooner of its bound
-    /// from when it parked and its drain's bound from when it saw the settle, as in a drain; one
-    /// parked after this returns waits by its first bound again.
-    pub(in crate::server) fn settle(&self, rest: &dyn Fn() -> std::time::Duration) -> bool {
+    /// none: whether none is parked. With `cut`, each READ is meanwhile answered by the sooner of
+    /// its bound from when it parked and its drain's bound from when it saw the settle, as in a
+    /// drain; one parked after this returns waits by its first bound again. Without, each keeps its
+    /// own bound.
+    pub(in crate::server) fn settle(
+        &self,
+        rest: &dyn Fn() -> std::time::Duration,
+        cut: bool,
+    ) -> bool {
         let mut count = self
             .parked
             .count
@@ -232,7 +237,7 @@ impl TreeReads {
             if left.is_zero() {
                 break false;
             }
-            if !draining {
+            if cut && !draining {
                 // Only while the settle waits: one with no time left cuts no wait.
                 draining = true;
                 self.draining.send_replace(true);

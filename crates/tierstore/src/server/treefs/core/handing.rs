@@ -2,20 +2,23 @@
 //! (`Running::quiesce`, `NodeFs::settle`).
 //!
 //! Before the readers stop, the process settles the requests it parked: it waits, while its readers
-//! still serve, for those to be answered, at most `fs.fetch_timeout` from the settle's start. That is
-//! the longest a request parked before the settle waits for its answer, and every wait of a
-//! request that parks from then on is cut to the same end ([`Core::anchored`]): an open whose fill
-//! does not come is answered `EIO` by the end of the settle, as it would have been by its own end,
-//! so the settle ends by then whatever keeps arriving. A request that arrives after that end keeps
-//! its own end; few do, since the readers stop at once.
+//! still serve, until none is parked, at most `fs.fetch_timeout` from the settle's start, and then
+//! goes on whatever is still parked.
 //!
-//! Once the readers have stopped, on a connection that can send requests again
-//! (`FUSE_HAS_RESEND`), the process does not wait for what is still parked: the successor asks the
-//! kernel to send it again before it reads (`Serving::restart`), and answers it. From the hold of
-//! the core on ([`Core::leave_errors`]) an error such a request would be answered with is not
-//! written ([`Core::leaves`]): the request is left to the successor, since the error may only say
-//! that the successor holds the table of tree numbers now (`core/implicit.rs`). An answer this
-//! process writes before the successor's ask is the request's; one after it, the kernel refuses.
+//! On a connection that cannot send requests again (no `FUSE_HAS_RESEND`, Linux before 6.9) every
+//! parked request is to be answered before the readers stop, so the settle cuts the waits: an open
+//! whose try begins before the settle's end waits no longer than that end ([`Core::anchored`]), and
+//! the READs of served trees wait at most their drain's bound (`TreeReads::settle`). The stop that
+//! follows waits for each by its own time, as before.
+//!
+//! On a connection that can, nothing is cut: a parked request keeps its own wait, and what is still
+//! parked once the readers stop is left to the successor, which asks the kernel to send it again
+//! before it reads (`Serving::restart`). From the hold of the core on ([`Core::leave_errors`]) an
+//! error the node's requests (`node_fs.rs`) would be answered with is not written ([`Core::leaves`]):
+//! it may only say that the successor holds the table of tree numbers now (`core/implicit.rs`). A
+//! parked READ of a served tree keeps its own bound and answers as it would without a hand-over.
+//! An answer this process writes before the successor's ask is the request's; one after it, the
+//! kernel refuses.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -29,6 +32,8 @@ const NONE: u64 = u64::MAX;
 pub(in crate::server::treefs) struct Handing {
     /// When the settle began, on the core's clock; [`NONE`] when none runs.
     from: AtomicU64,
+    /// Whether the settle that runs cuts the waits of the opens to its end (module docs).
+    cuts: AtomicBool,
     /// Whether an error a parked request would be answered with is left to the successor.
     leaving: AtomicBool,
     /// The requests left so since the errors were last left to a successor.
@@ -39,6 +44,7 @@ impl Default for Handing {
     fn default() -> Self {
         Self {
             from: AtomicU64::new(NONE),
+            cuts: AtomicBool::new(false),
             leaving: AtomicBool::new(false),
             left: AtomicU64::new(0),
         }
@@ -46,10 +52,11 @@ impl Default for Handing {
 }
 
 impl Core {
-    /// Begins the settle of a hand-over now, if none runs, and returns its end on the core's clock:
-    /// `fs.fetch_timeout` from its start.
-    pub(in crate::server::treefs) fn settle_begins(&self) -> u64 {
+    /// Begins the settle of a hand-over now, if none runs, cutting the waits of the opens to its
+    /// end with `cut`, and returns its end on the core's clock: `fs.fetch_timeout` from its start.
+    pub(in crate::server::treefs) fn settle_begins(&self, cut: bool) -> u64 {
         let now = self.now();
+        self.handing.cuts.store(cut, Ordering::SeqCst);
         let _ = self
             .handing
             .from
@@ -65,8 +72,11 @@ impl Core {
     }
 
     /// `end`, the end of a wait of a request that arrived at `begun`, cut to the end of the settle
-    /// that runs where the request arrived before that end (module docs).
+    /// that runs and cuts where the request arrived before that end (module docs).
     pub(super) fn anchored(&self, begun: u64, end: u64) -> u64 {
+        if !self.handing.cuts.load(Ordering::SeqCst) {
+            return end;
+        }
         match self.settle_end() {
             Some(settled) if begun <= settled => end.min(settled),
             _ => end,
