@@ -69,7 +69,7 @@ fn rename(space: &Arc<PutSpace>, dir: u64, name: &str, new: &str) -> Receiver<An
 fn a_commit_waiting_for_a_release_does_not_keep_the_calling_thread() {
     let rig = SpaceRig::new("put-rename-release");
     let puts = Arc::clone(&rig.puts);
-    let space = Arc::new(rig.space);
+    let space = rig.space;
     let dir = nonce(&space);
     let (_, fh) = closing(&space, dir, "pack.part", b"late");
     let answers = rename(&space, dir, "pack.part", "pack");
@@ -90,7 +90,7 @@ fn a_commit_waiting_for_a_release_does_not_keep_the_calling_thread() {
 #[test]
 fn a_release_wakes_only_the_commit_of_its_file() {
     let rig = SpaceRig::new("put-rename-wakes");
-    let space = Arc::new(rig.space);
+    let space = rig.space;
     let dir = nonce(&space);
     let mut commits = Vec::new();
     for n in 0..4 {
@@ -135,7 +135,7 @@ fn a_release_wakes_only_the_commit_of_its_file() {
 fn a_release_between_the_busy_answer_and_the_wait_is_not_lost() {
     let rig = SpaceRig::new("put-rename-lost");
     let puts = Arc::clone(&rig.puts);
-    let space = Arc::new(rig.space);
+    let space = rig.space;
     let dir = nonce(&space);
     let (_, fh) = closing(&space, dir, "pack.part", b"between");
     let weak = Arc::downgrade(&space);
@@ -157,7 +157,7 @@ fn a_release_between_the_busy_answer_and_the_wait_is_not_lost() {
 fn a_commit_not_released_by_the_deadline_is_ebusy() {
     let rig = SpaceRig::new("put-rename-deadline");
     let (puts, clock) = (Arc::clone(&rig.puts), rig.rig.clock.clone());
-    let space = Arc::new(rig.space);
+    let space = rig.space;
     let dir = nonce(&space);
     let (id, fh) = closing(&space, dir, "pack.part", b"held");
     let answers = rename(&space, dir, "pack.part", "pack");
@@ -180,7 +180,7 @@ fn a_commit_not_released_by_the_deadline_is_ebusy() {
 fn a_commit_of_a_file_still_open_is_answered_at_once_on_the_calling_thread() {
     let rig = SpaceRig::new("put-rename-open");
     let (_log, warnings) = warnings();
-    let space = Arc::new(rig.space);
+    let space = rig.space;
     let dir = nonce(&space);
     let (attr, fh) = space.create(dir, "pack.part").unwrap();
     let _ = space.write((attr.ino, fh), 0, b"open").unwrap();
@@ -204,7 +204,7 @@ fn a_commit_of_a_file_still_open_is_answered_at_once_on_the_calling_thread() {
 #[test]
 fn what_is_decided_at_once_is_answered_on_the_calling_thread() {
     let rig = SpaceRig::new("put-rename-at-once");
-    let space = Arc::new(rig.space);
+    let space = rig.space;
     let dir = nonce(&space);
     staged(&space, dir, "a.part", b"a");
     staged(&space, dir, "b.part", b"b");
@@ -245,7 +245,7 @@ fn what_is_decided_at_once_is_answered_on_the_calling_thread() {
 fn a_failed_upload_wakes_the_commit_of_its_key() {
     let rig = SpaceRig::new("put-rename-key");
     let puts = Arc::clone(&rig.puts);
-    let space = Arc::new(rig.space);
+    let space = rig.space;
     let dir = nonce(&space);
     staged(&space, dir, "a.part", b"first");
     staged(&space, dir, "b.part", b"second");
@@ -270,7 +270,7 @@ fn a_failed_upload_wakes_the_commit_of_its_key() {
 fn a_rename_of_the_name_waits_for_the_commit_of_the_file() {
     let rig = SpaceRig::new("put-rename-part-waits");
     let puts = Arc::clone(&rig.puts);
-    let space = Arc::new(rig.space);
+    let space = rig.space;
     let dir = nonce(&space);
     staged(&space, dir, "a.part", b"bytes");
     puts.hold();
@@ -290,7 +290,7 @@ fn a_commit_whose_thread_cannot_be_made_runs_on_the_calling_thread() {
     let rig = SpaceRig::new("put-rename-inline");
     let (_log, warnings) = warnings();
     let puts = Arc::clone(&rig.puts);
-    let space = Arc::new(rig.space);
+    let space = rig.space;
     let dir = nonce(&space);
     staged(&space, dir, "pack.part", b"inline");
     space.no_threads.store(true, Ordering::Release);
@@ -311,7 +311,7 @@ fn a_commit_whose_thread_cannot_be_made_runs_on_the_calling_thread() {
 #[test]
 fn a_commit_that_ends_in_an_error_answers_once() {
     let rig = SpaceRig::new("put-rename-error");
-    let space = Arc::new(rig.space);
+    let space = rig.space;
     let dir = nonce(&space);
     let name = format!(
         "pack.sha256-{}.part",
@@ -332,7 +332,7 @@ fn a_commit_that_ends_in_an_error_answers_once() {
 fn a_drain_waits_for_a_commit_that_uploads_and_its_answer() {
     let rig = SpaceRig::new("put-rename-drain");
     let puts = Arc::clone(&rig.puts);
-    let space = Arc::new(rig.space);
+    let space = rig.space;
     let dir = nonce(&space);
     staged(&space, dir, "pack.part", b"in flight");
     puts.hold();
@@ -361,7 +361,7 @@ fn a_drain_waits_for_a_commit_that_uploads_and_its_answer() {
 #[test]
 fn a_drain_of_the_uploads_waits_for_those_running_and_not_for_later_ones() {
     let rig = SpaceRig::new("put-rename-drain-uploads");
-    let space = Arc::new(rig.space);
+    let space = rig.space;
     space.drain_uploads();
     let early = space.commits.upload();
     let (marked, began) = mpsc::channel();
@@ -388,7 +388,7 @@ fn a_drain_of_the_uploads_waits_for_those_running_and_not_for_later_ones() {
 #[test]
 fn a_drain_returns_at_once_when_no_commit_runs() {
     let rig = SpaceRig::new("put-rename-drain-none");
-    let space = Arc::new(rig.space);
+    let space = rig.space;
     let dir = nonce(&space);
     let waited = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count = Arc::clone(&waited);
@@ -427,7 +427,7 @@ fn a_drain_returns_at_once_when_no_commit_runs() {
 #[test]
 fn a_hold_ends_a_commit_that_waits_for_a_release_at_once() {
     let rig = SpaceRig::new("put-rename-held");
-    let space = Arc::new(rig.space);
+    let space = rig.space;
     let dir = nonce(&space);
     let (_, _fh) = closing(&space, dir, "pack.part", b"never released");
     let answers = rename(&space, dir, "pack.part", "pack");
@@ -453,7 +453,7 @@ fn a_hold_ends_a_commit_that_waits_for_a_release_at_once() {
 fn commits_past_the_limit_run_on_the_calling_thread_and_none_is_refused() {
     let rig = SpaceRig::new("put-rename-limit");
     let puts = Arc::clone(&rig.puts);
-    let space = Arc::new(rig.space);
+    let space = rig.space;
     space.limit_commits(2);
     let dir = nonce(&space);
     for name in ["a", "b", "c", "d"] {

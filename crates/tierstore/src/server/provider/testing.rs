@@ -34,6 +34,11 @@ pub(super) const AGENT: &str = "agent-1";
 /// The mount of the tests' provider.
 pub(super) const MOUNT: &str = "/run/tierstore/fs";
 
+/// What a `Mount` of a source is told when the tree store takes no placement at all
+/// (`trees.max_placements` of 0): the refusal of the placements' account, with its numbers.
+pub(super) const NO_PLACEMENTS: &str = "the tree was not made: too many placements: placements: \
+     budget 0, held 0 (0 in use), needed 1: every item that holds it is in use";
+
 /// Bounds no test reaches.
 pub(super) fn settings() -> Settings {
     let long = Duration::from_secs(3600);

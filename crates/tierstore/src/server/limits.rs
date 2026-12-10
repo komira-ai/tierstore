@@ -26,8 +26,8 @@
 //! Each budget is logged once at start with its unit and its source (`rlimit`,
 //! `maxfilesperproc`, `file-max`, `cgroup`, `ram` or the fallback), each carve-out with its user,
 //! and `/metricz` shows the budgets and the carve-outs ([`render`]). Nothing is charged against
-//! the descriptors and the memory yet, so no `held` is shown of them; the connections show what
-//! their holders hold, their waits and their refusals.
+//! the descriptors and the memory yet, so no `held` is shown for them; the accounts of the
+//! connections, the placements, the sources and the attachments are shown whole.
 //!
 //! What the real descriptors obey is the soft limit: the count of open descriptors
 //! (`process_open_fds`) stays under it. What an account holds may be above or below that
@@ -531,27 +531,31 @@ pub(in crate::server) fn manager() -> &'static Manager {
 static MANAGER: OnceLock<Manager> = OnceLock::new();
 
 /// The families of `manager` that `/metricz` shows now: the budgets of the descriptors and the
-/// memory, and of every resource a holder reports (the connections)
-/// (`tierstore_resource_budget`), the carve-outs (`tierstore_resource_carved`), and what the
-/// reported resources hold, their waits and their refusals (`tierstore_limits::Snapshot::
-/// render_usage`). Nothing is charged against the descriptors and the memory yet, so what is
-/// held of them is not shown.
+/// memory and of every resource an adopter charges or a holder reports at each export (the
+/// connections) (`tierstore_resource_budget`), the carve-outs
+/// (`tierstore_resource_carved`), and the rest of the account of each resource an adopter charges:
+/// what is held (`tierstore_resource_held`), in use (`tierstore_resource_in_use`) and unused
+/// (`tierstore_resource_unused`), the peak of in use (`tierstore_resource_in_use_peak`), the waits
+/// (`tierstore_resource_waits_total`), the refusals (`tierstore_resource_refusals_total`) and
+/// whether its sweep backs off (`tierstore_resource_sweep_stuck`). Nothing is charged against the
+/// descriptors and the memory yet (a carve-out marks their accounts), so only their budgets are
+/// shown.
 pub(in crate::server) fn render(manager: &Manager) -> String {
     let snapshot = manager.snapshot();
-    let reported: Vec<Row> = snapshot
-        .rows
-        .into_iter()
-        .filter(|row| !matches!(row.resource, Resource::Descriptors | Resource::Memory))
-        .collect();
     let mut text = format!(
         "# HELP {BUDGET} The budget of each resource: the limit read at start, less the \
          carve-outs and the headroom, or the bound the settings give.\n# TYPE {BUDGET} gauge\n"
     );
-    for resource in [Resource::Descriptors, Resource::Memory] {
+    for resource in SHOWN {
         let budget = manager.row(resource).budget;
         text.push_str(&format!("{BUDGET}{{resource=\"{resource}\"}} {budget}\n"));
     }
-    for row in &reported {
+    let charged: Vec<Row> = snapshot
+        .rows
+        .into_iter()
+        .filter(|row| !SHOWN.contains(&row.resource))
+        .collect();
+    for row in &charged {
         let (resource, budget) = (row.resource, row.budget);
         text.push_str(&format!("{BUDGET}{{resource=\"{resource}\"}} {budget}\n"));
     }
@@ -567,13 +571,18 @@ pub(in crate::server) fn render(manager: &Manager) -> String {
             "{CARVED}{{resource=\"{resource}\",user=\"{user}\"}} {n}\n"
         ));
     }
-    let usage = Snapshot {
-        rows: reported,
+    // The other families of the accounts charged or read from their holders; their budgets
+    // are above.
+    let accounts = Snapshot {
+        rows: charged,
         carves: Vec::new(),
     };
-    text.push_str(&usage.render_usage());
+    text.push_str(&accounts.render_usage());
     text
 }
+
+/// The resources whose budgets `/metricz` shows whether or not anything is charged against them.
+const SHOWN: [Resource; 2] = [Resource::Descriptors, Resource::Memory];
 
 #[cfg(test)]
 #[path = "limits_tests.rs"]

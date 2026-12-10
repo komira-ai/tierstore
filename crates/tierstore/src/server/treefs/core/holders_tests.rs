@@ -2,6 +2,8 @@
 //! every failure is kept, and the most held and the count not kept once one is past the bound; of
 //! the attachments of runs and the attach refused at the most; and of the tree numbers given.
 
+use tierstore_limits::Refusal;
+
 use super::super::super::attach::{Failure, MOST_FAILURES};
 use super::super::AttachError;
 use crate::server::treefs::ino::MOST_TREES;
@@ -94,10 +96,22 @@ fn an_attach_past_the_most_attachments_is_refused_and_the_node_is_told() {
     // The run has this tree: the attach is answered, and counted as none.
     assert!(core.attach(&b, "run-1").is_ok());
     let why = core.attach(&c, "run-2").unwrap_err();
-    assert!(matches!(why, AttachError::Attachments(2)), "{why}");
+    assert!(
+        matches!(
+            why,
+            AttachError::Attachments(Refusal {
+                budget: 2,
+                held: 2,
+                needed: 1,
+                ..
+            })
+        ),
+        "{why}"
+    );
     assert_eq!(
         why.to_string(),
-        "the mount holds 2 attachments of runs, the most it keeps: detach a run first"
+        "too many attachments: attachments: budget 2, held 2 (2 in use), needed 1: every item that \
+         holds it is in use: detach a run first"
     );
     assert_eq!(core.attachments().len(), 2);
     let text = std::fs::read_to_string(rig.runtime.join("attachments")).unwrap();

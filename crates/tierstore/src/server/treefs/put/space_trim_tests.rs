@@ -13,7 +13,6 @@ use super::super::testing::{SpaceRig, logs};
 use super::dir_ino;
 use super::dirs::{MOST_LOOKED_AT, marks};
 use super::dirs_tests::{STAGE_TTL_MS, held, line, said, shown, shown_let_go, told, walk, walked};
-use crate::server::treefs::locked;
 
 /// The bound the tests give the table.
 const MOST: usize = 100;
@@ -21,7 +20,7 @@ const MOST: usize = 100;
 /// A rig named `name` whose table of directories is bounded at [`MOST`].
 fn rig(name: &str) -> SpaceRig {
     let rig = SpaceRig::new(name);
-    locked(&rig.space.state).most_dirs = MOST;
+    rig.space.bound_dirs(MOST);
     rig
 }
 
