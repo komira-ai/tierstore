@@ -142,15 +142,19 @@ fn copy_group(open: Option<&OpenPrefix>, header_group: &str) -> Group {
 pub(crate) enum Reserve {
     /// The write goes behind, holding this slot until its record is committed or given up.
     Behind(Slot),
-    /// The write goes through, as it would without an outbox, for this reason.
-    Through(Through),
+    /// The write goes through, as it would without an outbox; its reason is counted
+    /// ([`Outbox::written_through`]).
+    Through,
     /// The write may go neither way, for the reason given (it names the limit): the key has a
     /// record not yet passed, which a write through would go around upstream, and the outbox
     /// cannot take another; or the outbox is at its budget and the upstream refuses the copies.
     Refused(String),
 }
 
-pub(crate) use bounds::{Through, held_back};
+/// Why a write went through: tests read the counts by it until slice 8 exports them.
+#[cfg(test)]
+pub(crate) use bounds::Through;
+pub(crate) use bounds::held_back;
 
 /// The charge of one write on its way, a record and its framing: given back when it is dropped;
 /// once its record is committed, the record is counted among those not yet passed and its bytes

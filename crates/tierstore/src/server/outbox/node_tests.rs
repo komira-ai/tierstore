@@ -100,9 +100,19 @@ fn ordered(order: Option<&str>) -> Behind {
 fn slot(outbox: &Outbox, key: &str) -> Slot {
     match outbox.reserve(&behind(), key) {
         Reserve::Behind(slot) => slot,
-        Reserve::Through(why) => panic!("{key} goes through: {why:?}"),
+        Reserve::Through => panic!("{key} goes through"),
         Reserve::Refused(why) => panic!("{key} is refused: {why}"),
     }
+}
+
+/// Asserts that a write of `key` goes through, counted for `why`.
+fn goes_through(outbox: &Outbox, key: &str, why: Through) {
+    let before = outbox.written_through(why);
+    assert!(
+        matches!(outbox.reserve(&behind(), key), Reserve::Through),
+        "{key}"
+    );
+    assert_eq!(outbox.written_through(why), before + 1, "{key}: {why:?}");
 }
 
 async fn put(outbox: &Outbox, key: &str, bytes: &'static [u8]) {
@@ -179,10 +189,7 @@ async fn a_write_past_max_records_goes_through_or_is_held_by_its_key() {
     let outbox = outbox(Arc::new(fs), &upstream, 1);
     drop(slot(&outbox, "wb/a"));
     put(&outbox, "wb/a", b"one").await;
-    assert!(matches!(
-        outbox.reserve(&behind(), "wb/b"),
-        Reserve::Through(Through::Records)
-    ));
+    goes_through(&outbox, "wb/b", Through::Records);
     let Reserve::Refused(why) = outbox.reserve(&behind(), "wb/a") else {
         panic!("wb/a is taken");
     };
@@ -206,10 +213,7 @@ async fn a_record_the_outbox_cannot_read_holds_the_floor_and_sends_writes_throug
     fs.sync_names().unwrap();
     let upstream = Arc::new(MemoryBackend::new());
     let outbox = outbox(Arc::new(fs.clone()), &upstream, 10);
-    assert!(matches!(
-        outbox.reserve(&behind(), "wb/a"),
-        Reserve::Through(Through::Unreadable)
-    ));
+    goes_through(&outbox, "wb/a", Through::Unreadable);
     outbox.settle().await;
     assert_eq!(outbox.floor(), 6);
     assert_eq!(fs.current(LaneName(1)).unwrap(), kept);
@@ -284,10 +288,7 @@ async fn records_replayed_past_a_lowered_bound_are_all_copied() {
     for key in ["wb/a", "wb/b", "wb/c"] {
         assert!(matches!(outbox.lookup(key), Some(Found::Live(_))), "{key}");
     }
-    assert!(matches!(
-        outbox.reserve(&behind(), "wb/d"),
-        Reserve::Through(Through::Records)
-    ));
+    goes_through(&outbox, "wb/d", Through::Records);
     let halt = Arc::new(Notify::new());
     let running = tokio::spawn({
         let (outbox, halt) = (Arc::clone(&outbox), Arc::clone(&halt));
@@ -432,14 +433,8 @@ async fn a_failed_sync_names_the_records_it_lost_and_writes_through_after() {
     assert!(matches!(outbox.lookup("wb/z"), Some(Found::Live(_))));
     assert_eq!(outbox.unpassed(), 1);
 
-    assert!(matches!(
-        outbox.reserve(&behind(), "wb/c"),
-        Reserve::Through(Through::SyncFailed)
-    ));
-    assert!(matches!(
-        outbox.reserve(&behind(), "wb/a"),
-        Reserve::Through(Through::SyncFailed)
-    ));
+    goes_through(&outbox, "wb/c", Through::SyncFailed);
+    goes_through(&outbox, "wb/a", Through::SyncFailed);
     assert_eq!(outbox.written_through(Through::SyncFailed), 2);
     let Reserve::Refused(why) = outbox.reserve(&behind(), "wb/z") else {
         panic!("wb/z is not refused");
@@ -484,10 +479,7 @@ async fn a_failed_sync_whose_records_read_back_loses_none() {
     assert!(failed.is_err(), "{failed:?}");
     assert_eq!(outbox.lost(), 0);
     assert!(matches!(outbox.lookup("wb/a"), Some(Found::Live(_))));
-    assert!(matches!(
-        outbox.reserve(&behind(), "wb/b"),
-        Reserve::Through(Through::SyncFailed)
-    ));
+    goes_through(&outbox, "wb/b", Through::SyncFailed);
     let halt = Arc::new(Notify::new());
     let running = tokio::spawn({
         let (outbox, halt) = (Arc::clone(&outbox), Arc::clone(&halt));

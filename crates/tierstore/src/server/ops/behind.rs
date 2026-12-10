@@ -49,9 +49,9 @@ pub(super) struct Taken {
     slot: Slot,
 }
 
-/// The refusal of a write of `key` for the reason `why`: `503 SlowDown` with `Retry-After`.
+/// The refusal of a write for the reason `why`: `503 SlowDown` with `Retry-After`, `why` its text.
 fn refused(why: String) -> S3Error {
-    S3Error::from(Error::SlowDown(why))
+    S3Error::slow_down(why)
 }
 
 /// The refusal of a write through of `key`, which has a record not yet passed.
@@ -99,7 +99,7 @@ impl Server {
             return match write.outbox.reserve(&write.behind, key) {
                 Reserve::Behind(slot) => Ok(Some(Taken { write, slot })),
                 Reserve::Refused(why) => Err(refused(why)),
-                Reserve::Through(_) => Ok(None),
+                Reserve::Through => Ok(None),
             };
         }
         let writes_key = match *method {

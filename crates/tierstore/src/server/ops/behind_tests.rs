@@ -532,6 +532,14 @@ async fn a_put_with_no_level_on_a_node_with_an_outbox_is_todays_put() {
     node.stop().await;
 }
 
+/// A bound of the outbox a test reaches: its name, the reason a write past it is counted for, and
+/// the settings that make the first record reach it.
+struct Bound {
+    name: &'static str,
+    reason: Through,
+    set: fn(&mut OutboxSettings),
+}
+
 /// Past each bound of the outbox, a write behind of a key with no record not yet passed goes
 /// through: answered at the upstream's level (`hot`), the upstream holding it, counted by the
 /// bound's reason, and not a barrier: it is answered while the records before it wait for their
@@ -540,19 +548,27 @@ async fn a_put_with_no_level_on_a_node_with_an_outbox_is_todays_put() {
 #[tokio::test]
 async fn a_write_behind_put_past_each_bound_is_written_through() {
     let first = text(0, 2000);
-    let bounds: [(&str, Through, fn(&mut OutboxSettings)); 3] = [
-        ("bytes", Through::Bytes, |settings| {
-            (settings.budget, settings.high_water) = (100_000, 1);
-        }),
-        ("records", Through::Records, |settings| {
-            settings.copier.max_records = NonZeroUsize::MIN;
-        }),
-        ("age", Through::Age, |_| {}),
+    let bounds = [
+        Bound {
+            name: "bytes",
+            reason: Through::Bytes,
+            set: |settings| (settings.budget, settings.high_water) = (100_000, 1),
+        },
+        Bound {
+            name: "records",
+            reason: Through::Records,
+            set: |settings| settings.copier.max_records = NonZeroUsize::MIN,
+        },
+        Bound {
+            name: "age",
+            reason: Through::Age,
+            set: |_| {},
+        },
     ];
-    for (name, reason, bound) in bounds {
+    for Bound { name, reason, set } in bounds {
         let rig = rig(&format!("tsbehind-past-{name}"));
         let _gate = rig.tamper.hold_puts();
-        let node = node_set(&rig, &rig.cache, bound);
+        let node = node_set(&rig, &rig.cache, set);
         let reply = node.put("wb/a", &[DISK, CREATE], &first).await;
         assert_eq!(
             reply.header("x-tierstore-ack"),
@@ -627,11 +643,12 @@ async fn a_put_at_the_budget_with_the_upstream_down_is_503() {
     );
     assert_eq!(refused.code(), "SlowDown");
     assert_eq!(refused.header("retry-after"), "1");
-    assert!(
-        refused.body.contains(
+    assert_eq!(
+        texts(&refused.body, "Message"),
+        [
             "the outbox is full and the upstream refuses its copies: outbox_records: budget 1, \
-             held 1 (1 in use), needed 1"
-        ),
+             held 1 (1 in use), needed 1: every item that holds it is in use"
+        ],
         "{}",
         refused.body
     );

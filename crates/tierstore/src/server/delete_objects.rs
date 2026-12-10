@@ -61,18 +61,17 @@ async fn delete_one(backend: &dyn crate::Backend, key: &str, way: Way) -> Outcom
             let behind = &write.behind;
             write.outbox.delete(slot, behind, key).await.map(drop)
         }
-        Way::Refused(why) => Err(Error::SlowDown(why)),
+        Way::Refused(why) => return told(&S3Error::slow_down(why)),
     };
     match deleted {
         Ok(()) => Outcome::Deleted,
-        Err(error) => failed(error),
+        Err(error) => told(&S3Error::from(error)),
     }
 }
 
-/// The outcome a failed call is told as: the code and the text a single delete of the key gives.
+/// The outcome a refusal is told as: the code and the text a single delete of the key gives.
 /// What the store said goes to the log, as it does for a single call.
-fn failed(error: Error) -> Outcome {
-    let refusal = S3Error::from(error);
+fn told(refusal: &S3Error) -> Outcome {
     if let Some(why) = refusal.detail() {
         tracing::warn!("tierstore: DeleteObjects: a key failed: {why}");
     }
@@ -196,7 +195,7 @@ impl Server {
             return match write.outbox.reserve(&write.behind, key) {
                 Reserve::Behind(slot) => Way::Behind(write, slot),
                 Reserve::Refused(why) => Way::Refused(why),
-                Reserve::Through(_) => Way::Through,
+                Reserve::Through => Way::Through,
             };
         }
         match self.outbox() {
@@ -210,7 +209,7 @@ impl Server {
 /// tree (`placed`) or a version id is refused for that key alone.
 fn plan(object: &xml::DeleteObject, placed: bool) -> Plan {
     if is_reserved(&object.key) {
-        return Plan::Refuse(failed(Error::Reserved(object.key.clone())));
+        return Plan::Refuse(told(&S3Error::from(Error::Reserved(object.key.clone()))));
     }
     if placed {
         let refused = read_only();

@@ -163,7 +163,7 @@ impl Outbox {
     /// Counts a write that goes through for `why`.
     fn through(&self, why: Through) -> Reserve {
         self.shared.counted.through[why as usize].fetch_add(1, Ordering::Relaxed);
-        Reserve::Through(why)
+        Reserve::Through
     }
 
     /// Whether the oldest record not yet passed is older than `max_age`.
