@@ -483,8 +483,22 @@ pub trait Entry: Send + Sync {
     /// Drops `holder`'s hold; whether it held one.
     fn release(&self, holder: HolderId) -> bool;
 
-    /// The number of holders.
+    /// The number of holders: the holders of the entry ([`Entry::hold`]) and those of any of its
+    /// groups ([`EntryStore::hold_groups`]), each once. An entry with a holder is in use: it is
+    /// neither removed nor closed.
     fn holders(&self) -> u32;
+
+    /// Whether a holder holds `group` ([`EntryStore::hold_groups`]; section 5a.2 of
+    /// `docs/design/resource-budgets.md`), read `SeqCst`. The evictor takes no cell of a held
+    /// group: it skips the group when it lists its candidates, and reads this again after it has
+    /// won a cell (`present -> evicting`), putting the cell back when the group is held by then.
+    /// A hold raises the group's count before its holder reads the cells, so at least one of the
+    /// two sees the other. A group outside the pack is not held. This default holds nothing, as
+    /// a store with no holds of groups.
+    fn group_held(&self, group: u32) -> bool {
+        let _ = group;
+        false
+    }
 
     /// Makes the present cells written since the last commit durable: one `fdatasync` of the
     /// data file, the `durable` bit set on each, one journal record per run (section 8). The
@@ -521,7 +535,7 @@ pub trait EntryStore: Send + Sync {
     fn get(&self, pack: &PackId) -> Option<Arc<dyn Entry>>;
 
     /// Removes a whole unheld entry (7: eviction order 1); whether it removed one. A held entry
-    /// is not removed.
+    /// (a holder of it or of one of its groups, [`Entry::holders`]) is not removed.
     fn remove(&self, pack: &PackId) -> Result<bool, EntryError>;
 
     /// The packs of every entry.
@@ -564,7 +578,43 @@ pub trait EntryStore: Send + Sync {
     ) -> Result<(), EntryError>;
 
     /// The lifeline of `holder` hung up (`POLLHUP`, and only that: a flapping protocol connection
-    /// never calls it): forgets its counters and its regions, and drops its holds on every entry.
-    /// The number of entries that were released.
+    /// never calls it), or the holder ended: forgets its counters and its regions, and drops its
+    /// holds on every entry, those of groups included, and its holds of packs that are not open.
+    /// The number of entries, open or held by name, that were released.
     fn drop_holder(&self, holder: HolderId) -> u32;
+
+    /// Holds `groups` (16-cell groups) of `spec.pack` for `holder` until
+    /// [`EntryStore::drop_holder`] ends the holder (section 5a.2 of
+    /// `docs/design/resource-budgets.md`): no let-go of the store takes a cell of a held group,
+    /// and the entry, which the holder then holds ([`Entry::holders`]), is neither removed nor
+    /// closed. A pack that is not open is held by name: the store opens nothing (so charges no
+    /// descriptor), gives the holds to the entry when the pack is opened, and keeps a closed entry
+    /// of the pack on the volume. The holder need not be registered.
+    ///
+    /// A group is counted once, however many holders hold it: what this gives is how many of
+    /// `groups` no holder held before the call. A group the holder holds already changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// All or none: [`EntryError::SizeMismatch`] when the pack is open or held at another size,
+    /// [`EntryError::CellOutOfRange`] for a group past the pack's last (naming the group's first
+    /// cell), [`EntryError::TooLarge`] for a pack of more than `u32::MAX` cells; nothing is held by
+    /// a call refused. This default refuses every call ([`EntryError::Io`] of kind `Unsupported`),
+    /// as a store that keeps no holds of groups.
+    fn hold_groups(
+        &self,
+        holder: HolderId,
+        spec: &EntrySpec,
+        groups: &[u32],
+    ) -> Result<u32, EntryError> {
+        let _ = (holder, groups);
+        Err(EntryError::Io {
+            pack: spec.pack.clone(),
+            op: "hold groups",
+            source: std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "this store keeps no holds of groups",
+            ),
+        })
+    }
 }

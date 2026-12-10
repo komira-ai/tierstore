@@ -22,7 +22,7 @@ use support::*;
 use tierstore_evict::{EvictConfig, EvictError, EvictFailure, Evictor, EvictorLock};
 use tierstore_fetch_api::cell::CellState::{Absent, Bad, Claimed, Evicting, Present, Recheck};
 use tierstore_fetch_api::clock::ManualClock;
-use tierstore_fetch_api::entry::{Entry, EntryError, ReaderCounters, Settle};
+use tierstore_fetch_api::entry::{Entry, EntryError, EntryStore, ReaderCounters, Settle};
 use tierstore_fetch_api::ids::{CellRun, HolderId};
 use tierstore_journal::FileKind;
 use tierstore_journal::fake::{Crash, FsEntry, Keep, Op};
@@ -463,4 +463,25 @@ fn the_reports_and_errors_say_what_happened() {
     let shown = format!("{:?}", rig.evictor);
     assert!(shown.starts_with("Evictor { config: EvictConfig { budget_bytes: 67108864"));
     assert!(shown.contains("grace_until_ms: 60000"));
+}
+
+/// Asserts that a store that keeps no holds of groups (the trait's default, which this test's
+/// store has) refuses a hold with an I/O error of kind `Unsupported` that names the pack, and holds
+/// nothing: a caller is told, and never counts on a hold that is not kept.
+#[test]
+fn a_store_that_keeps_no_holds_of_groups_refuses_a_hold() {
+    let store = TestStore::new();
+    store.insert(mem(1, 4, 0..4));
+    let refused = store.hold_groups(HOLDER, &spec(1, 4 * MIB), &[0]);
+    assert!(
+        matches!(
+            &refused,
+            Err(EntryError::Io { pack: p, op: "hold groups", source })
+                if *p == pack(1) && source.kind() == ErrorKind::Unsupported
+        ),
+        "{refused:?}"
+    );
+    let entry = store.get(&pack(1)).unwrap();
+    assert!(!entry.group_held(0));
+    assert_eq!(entry.holders(), 0);
 }

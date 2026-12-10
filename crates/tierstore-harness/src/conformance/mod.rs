@@ -27,7 +27,14 @@
 //! "Crash after a batched PUNCH fsync ... one fsync per batch" (the punch contract,
 //! [`entry_store::punch_releases_runs_with_one_journal_sync_per_call`]); "Journal batching ...
 //! durable set only after it" (the commit contract,
-//! [`entry_store::commit_batch_makes_written_present_cells_durable_once`]).
+//! [`entry_store::commit_batch_makes_written_present_cells_durable_once`]). The holds of groups of
+//! section 5a.2 of `docs/design/resource-budgets.md` (step H1): a group counted once until its
+//! last holder ends ([`holders::a_group_is_held_once_however_many_hold_it_until_its_last_holder_ends`]),
+//! a hold refused whole ([`holders::a_hold_of_groups_is_refused_whole_past_the_pack_or_at_another_size`]),
+//! a hold by name given to the entry at its open
+//! ([`holders::a_pack_held_by_name_gives_its_holds_to_its_entry_when_it_is_opened`]) and the order
+//! of a hold and the evictor's win
+//! ([`holders::a_hold_taken_after_the_evictor_won_a_cell_is_seen_after_the_win`]).
 //!
 //! The cases use packs of up to 40 cells and 200 holders; a pack past `u32::MAX` cells is only
 //! named, never allocated by a conforming store.
@@ -197,6 +204,22 @@ pub const CASES: &[(&str, Case)] = &[
     (
         "two_hundred_holders_on_one_pack_are_all_served",
         holders::two_hundred_holders_on_one_pack_are_all_served,
+    ),
+    (
+        "a_group_is_held_once_however_many_hold_it_until_its_last_holder_ends",
+        holders::a_group_is_held_once_however_many_hold_it_until_its_last_holder_ends,
+    ),
+    (
+        "a_hold_of_groups_is_refused_whole_past_the_pack_or_at_another_size",
+        holders::a_hold_of_groups_is_refused_whole_past_the_pack_or_at_another_size,
+    ),
+    (
+        "a_pack_held_by_name_gives_its_holds_to_its_entry_when_it_is_opened",
+        holders::a_pack_held_by_name_gives_its_holds_to_its_entry_when_it_is_opened,
+    ),
+    (
+        "a_hold_taken_after_the_evictor_won_a_cell_is_seen_after_the_win",
+        holders::a_hold_taken_after_the_evictor_won_a_cell_is_seen_after_the_win,
     ),
 ];
 

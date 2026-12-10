@@ -75,6 +75,10 @@ pub struct EvictReport {
     pub groups_timed_out: u32,
     /// Cells put back `present` because their group stayed busy.
     pub cells_restored: u64,
+    /// Cells put back `present` at once because a holder held their group by the time they were
+    /// won (a hold taken after the candidates were listed; section 5a.2 of
+    /// `docs/design/resource-budgets.md`).
+    pub cells_held: u64,
     /// Entries the call could not finish.
     pub failures: Vec<EvictFailure>,
 }

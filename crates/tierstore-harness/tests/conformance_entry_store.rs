@@ -143,6 +143,14 @@ cases! {
         "A flapping connection keeps counters, regions and the single hold."),
     (holders, two_hundred_holders_on_one_pack_are_all_served,
         "More than 128 holders on one pack are all attached and summed."),
+    (holders, a_group_is_held_once_however_many_hold_it_until_its_last_holder_ends,
+        "A held group is counted once, holds its entry, and stays held until its last holder ends."),
+    (holders, a_hold_of_groups_is_refused_whole_past_the_pack_or_at_another_size,
+        "A hold of groups past the pack, at another size or of a too large pack holds nothing."),
+    (holders, a_pack_held_by_name_gives_its_holds_to_its_entry_when_it_is_opened,
+        "A pack held by name opens nothing and gives its holds to its entry when opened."),
+    (holders, a_hold_taken_after_the_evictor_won_a_cell_is_seen_after_the_win,
+        "A hold taken after the evictor won a cell is seen by the evictor's read after the win."),
 }
 
 /// `run_all` passes on the in-memory store, and every case of `CASES` has a test of its own here
@@ -253,6 +261,10 @@ enum Fault {
     DropForgetsNothing,
     /// `packs` and `entries` list in reverse pack order.
     ReversedOrder,
+    /// `hold_groups` refuses every hold, as a store that keeps no hold of a group.
+    NoGroupHolds,
+    /// `hold_groups` says every group it was given is new, held before or not.
+    CountsEveryGroup,
 }
 
 /// A `MemEntryStore` with one fault.
@@ -318,6 +330,26 @@ impl EntryStore for Faulty {
         }
         self.inner.drop_holder(holder)
     }
+
+    fn hold_groups(
+        &self,
+        holder: HolderId,
+        spec: &EntrySpec,
+        groups: &[u32],
+    ) -> Result<u32, EntryError> {
+        match self.fault {
+            Fault::NoGroupHolds => Err(EntryError::Io {
+                pack: spec.pack.clone(),
+                op: "hold groups",
+                source: std::io::Error::from(std::io::ErrorKind::Unsupported),
+            }),
+            Fault::CountsEveryGroup => self
+                .inner
+                .hold_groups(holder, spec, groups)
+                .map(|_| u32::try_from(groups.len()).unwrap()),
+            _ => self.inner.hold_groups(holder, spec, groups),
+        }
+    }
 }
 
 /// The fixture of the in-memory store with a fault.
@@ -367,6 +399,36 @@ fn a_store_whose_drop_holder_forgets_nothing_is_caught() {
         )
         .as_deref(),
         Some("conformance: three entries released the holder: got 0, want 3")
+    );
+}
+
+/// A store that keeps no hold of a group is caught by the case of holds of groups at its first
+/// hold.
+#[test]
+fn a_store_that_keeps_no_holds_of_groups_is_caught() {
+    let message = caught(
+        Fault::NoGroupHolds,
+        holders::a_group_is_held_once_however_many_hold_it_until_its_last_holder_ends,
+    );
+    assert!(
+        message.as_deref().is_some_and(|m| m
+            .starts_with("conformance: hold 0, 1: unexpected error: ")
+            && m.ends_with(": hold groups: unsupported")),
+        "{message:?}"
+    );
+}
+
+/// A store that counts a group held already as new (so a group two holders hold would be charged
+/// twice) is caught by the case of holds of groups, with the clause named.
+#[test]
+fn a_store_that_counts_a_held_group_again_is_caught() {
+    assert_eq!(
+        caught(
+            Fault::CountsEveryGroup,
+            holders::a_group_is_held_once_however_many_hold_it_until_its_last_holder_ends,
+        )
+        .as_deref(),
+        Some("conformance: group 1 is held already: only group 2 is new: got 2, want 1")
     );
 }
 
@@ -494,6 +556,10 @@ impl Entry for NoPunch {
         self.0.holders()
     }
 
+    fn group_held(&self, group: u32) -> bool {
+        self.0.group_held(group)
+    }
+
     fn commit_batch(&self) -> Result<CommitReport, EntryError> {
         self.0.commit_batch()
     }
@@ -544,6 +610,15 @@ impl EntryStore for NoPunchStore {
 
     fn drop_holder(&self, holder: HolderId) -> u32 {
         self.0.drop_holder(holder)
+    }
+
+    fn hold_groups(
+        &self,
+        holder: HolderId,
+        spec: &EntrySpec,
+        groups: &[u32],
+    ) -> Result<u32, EntryError> {
+        self.0.hold_groups(holder, spec, groups)
     }
 }
 

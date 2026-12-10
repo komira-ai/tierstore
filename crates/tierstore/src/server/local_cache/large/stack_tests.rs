@@ -109,7 +109,7 @@ pub(super) fn holding(objects: &[(&str, &Bytes, Generation)]) -> Arc<FakeUpstrea
 }
 
 /// A disk whose file system is `total` bytes with `free` of them free.
-fn disk(total: u64, free: u64) -> Arc<FakeDisk> {
+pub(super) fn disk(total: u64, free: u64) -> Arc<FakeDisk> {
     let disk = Arc::new(FakeDisk::new());
     disk.set_space(total, free);
     disk
@@ -840,7 +840,7 @@ async fn the_let_go_past_the_bound_counts_and_lets_go_an_entry_whose_close_fails
 /// An entry of `key` opened in the store of `stack` and let go of, its data file then holding
 /// `mib` MiB on disk last written `seconds` after the epoch: no entry of the store counts it, and
 /// no process has it open. Its data file.
-fn closed(stack: &Stack, key: &str, mib: u64, seconds: u64) -> PathBuf {
+pub(super) fn closed(stack: &Stack, key: &str, mib: u64, seconds: u64) -> PathBuf {
     let spec = EntrySpec {
         pack: pack_id(key, generation(1)),
         size: mib * MIB,
