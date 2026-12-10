@@ -15,6 +15,7 @@ use tierstore_fetch_api::entry::{
     CellCounts, ClaimedCell, CommitReport, Entry, EntryError, EntryFds, EntrySpec, EvictStep,
     HolderCounters, PunchReport, ReaderCounters, Settle, StateView,
 };
+use tierstore_fetch_api::holds::GroupHolds;
 use tierstore_fetch_api::ids::{CellRun, HolderId, PackId};
 use tierstore_fetch_api::page::{
     CELL_SHIFT, CounterRegion, GROUP_CELLS, StatePageLayout, epoch_of,
@@ -75,6 +76,8 @@ pub struct InProcEntry {
     readers: Box<[AtomicU32]>,
     last_use: AtomicU64,
     holders: Mutex<BTreeMap<HolderId, u32>>,
+    /// The holds of groups ([`tierstore_fetch_api::entry::EntryStore::hold_groups`]).
+    groups: GroupHolds,
     attached: Mutex<BTreeMap<HolderId, Attached>>,
     /// Whether the volume releases a punched run inside the file; when it does not,
     /// [`Entry::punch`] refuses and eviction takes whole entries only (5.6 (b)).
@@ -223,6 +226,7 @@ impl InProcEntry {
             readers: (0..groups).map(|_| AtomicU32::new(0)).collect(),
             last_use: AtomicU64::new(recovery.last_use),
             holders: Mutex::new(BTreeMap::new()),
+            groups: GroupHolds::new(groups),
             attached: Mutex::new(BTreeMap::new()),
             punch,
         };
@@ -275,12 +279,18 @@ impl InProcEntry {
         self.hold(holder);
     }
 
-    /// The lifeline of `holder` hung up: forgets its region and every hold of it. Whether it had
-    /// either.
+    /// The lifeline of `holder` hung up: forgets its region and every hold of it, those of groups
+    /// included. Whether it had any.
     pub(crate) fn forget_holder(&self, holder: HolderId) -> bool {
         let region = lock(&self.attached).remove(&holder).is_some();
         let held = lock(&self.holders).remove(&holder).is_some();
-        region || held
+        let groups = self.groups.forget(holder);
+        region || held || groups
+    }
+
+    /// Holds `groups` (checked by the store) for `holder`: how many no holder held before.
+    pub(crate) fn hold_groups(&self, holder: HolderId, groups: &[u32]) -> u32 {
+        self.groups.hold(holder, groups)
     }
 
     /// The data file, for reads.
@@ -576,8 +586,13 @@ impl Entry for InProcEntry {
     }
 
     fn holders(&self) -> u32 {
+        let holders = lock(&self.holders);
         // One map entry per distinct holder; holder ids are per mount session and Prepare.
-        lock(&self.holders).len() as u32
+        holders.len() as u32 + self.groups.holders_besides(|h| holders.contains_key(h))
+    }
+
+    fn group_held(&self, group: u32) -> bool {
+        self.groups.is_held(group)
     }
 
     /// The journal's commit ([`EntryJournal::commit_batch`]): one `F_FULLFSYNC` (macOS) or

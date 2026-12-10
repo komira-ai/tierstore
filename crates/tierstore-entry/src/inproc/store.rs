@@ -16,6 +16,12 @@
 //! again at each count ([`InProcStore::count_left`]). [`InProcStore::closed_bytes`] is what they
 //! take.
 //!
+//! **Holds of groups.** A hold of a pack that is open is its entry's, which is then in use: it is
+//! neither let go of nor removed. A hold of a pack that is not open is kept by name in the map of
+//! entries ([`NamedHolds`]), given to the entry when the pack is opened, and keeps a closed entry
+//! of the pack on the volume: [`InProcStore::remove_closed`] passes it over, in each of its
+//! callers.
+//!
 //! **The bound of the open entries.** Each open entry holds its data file's descriptor, and an
 //! entry a let-go took out of the map holds it until its close ends. A store made
 //! [`InProcStore::with_open_most`] never holds more than that many of the two together: an open of
@@ -36,6 +42,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use tierstore_fetch_api::entry::{
     Entry, EntryError, EntryInfo, EntrySpec, EntryStore, HolderCounters,
 };
+use tierstore_fetch_api::holds::{NamedHolds, check_groups};
 use tierstore_fetch_api::ids::{HolderId, PackId, PackKey, PackRoot};
 use tierstore_fetch_api::page::CounterRegion;
 use tierstore_journal::{BootId, DirFiles, EntryFiles, FileKind};
@@ -93,6 +100,8 @@ struct Entries {
     /// counts its entry here before the entry is dropped (and its pack leaves `closing`), so an
     /// open that waited for the pack finds it counted, and forgets it.
     closed: Closed,
+    /// The holds of packs that are not open: a closed entry of a pack held here is never removed.
+    named: NamedHolds,
 }
 
 /// The open entries of a store against their bound ([`InProcStore::open_counts`]).
@@ -447,7 +456,9 @@ impl InProcStore {
     /// journal and snapshot. An entry another process has open now (the instance an update hands
     /// the node to, or the one it took it from) is kept, and stays counted: its files take the
     /// volume still. So is one whose data file cannot be opened or whose files cannot all be
-    /// unlinked; one whose data file is gone already is removed.
+    /// unlinked; one whose data file is gone already is removed. So is one whose pack a holder
+    /// holds by name ([`EntryStore::hold_groups`]), checked under the map, which every hold is
+    /// taken under, before the entry is removed.
     pub fn remove_closed(&self, excess: u64) -> ClosedEntries {
         let mut removed = ClosedEntries::default();
         let mut cursor = None;
@@ -456,9 +467,13 @@ impl InProcStore {
             let Some((place, bytes)) = map.closed.after(cursor.as_ref()) else {
                 break;
             };
+            let held = map.named.packs().any(|pack| {
+                let (dir, stem) = entry_dir(&self.dir, pack);
+                dir.join(stem) == place.1
+            });
             // Its files may have grown since it was counted (another process opened it meanwhile).
             let freed = bytes.max(closed::files_bytes(&place.1));
-            if closed::remove_files(&place.1) {
+            if !held && closed::remove_files(&place.1) {
                 map.closed.forget(&place.1);
                 removed.entries += 1;
                 removed.bytes = removed.bytes.saturating_add(freed);
@@ -466,6 +481,16 @@ impl InProcStore {
             cursor = Some(place);
         }
         removed
+    }
+
+    /// Puts `entry` in `map` as the open entry of `pack`, with the holds a holder took of the pack
+    /// by name while it was not open: an entry newly opened, or one a failed removal puts back
+    /// (a hold taken while the removal ran found the pack not open).
+    fn put_open(map: &mut Entries, pack: PackId, entry: Arc<InProcEntry>) {
+        for (holder, groups) in map.named.take(&pack) {
+            entry.hold_groups(holder, &groups);
+        }
+        map.open.insert(pack, entry);
     }
 
     /// The store with eviction by punch turned off, as on a volume that cannot punch.
@@ -558,11 +583,12 @@ impl EntryStore for InProcStore {
             // The closes of the other let-goes end too: their descriptors count until then.
             map = self.lock_no_closing();
         }
+        map.named.check(&spec.pack, spec.size)?;
         let (dir, stem) = entry_dir(&self.dir, &spec.pack);
         let (entry, _) = InProcEntry::open(spec, &dir, &stem, self.boot, self.punch)?;
         map.closed.forget(&dir.join(&stem));
         let entry = Arc::new(entry);
-        map.open.insert(spec.pack.clone(), entry.clone());
+        Self::put_open(&mut map, spec.pack.clone(), entry.clone());
         Ok(entry)
     }
 
@@ -607,7 +633,7 @@ impl EntryStore for InProcStore {
         entry.retire();
         for file in REMOVAL_ORDER {
             if let Err(source) = unlink(&entry.path(file)) {
-                lock(&self.entries).open.insert(pack.clone(), entry);
+                Self::put_open(&mut lock(&self.entries), pack.clone(), entry);
                 return Err(EntryError::Io {
                     pack: pack.clone(),
                     op: "unlink entry file",
@@ -683,11 +709,39 @@ impl EntryStore for InProcStore {
     }
 
     /// Forgets the holder's counters first, so an [`EntryStore::attach`] that starts after can no
-    /// longer find them, then its regions and holds on every entry.
+    /// longer find them, then its regions and holds on every entry, and its holds by name.
     fn drop_holder(&self, holder: HolderId) -> u32 {
         lock(&self.holders).remove(&holder);
-        let entries: Vec<Arc<InProcEntry>> = lock(&self.entries).open.values().cloned().collect();
+        let (entries, by_name) = {
+            let mut map = lock(&self.entries);
+            let by_name = map.named.forget(holder);
+            (map.open.values().cloned().collect::<Vec<_>>(), by_name)
+        };
         // One entry per pack; a store does not hold 2^32 of them.
-        entries.iter().filter(|e| e.forget_holder(holder)).count() as u32
+        entries.iter().filter(|e| e.forget_holder(holder)).count() as u32 + by_name
+    }
+
+    /// Under the map of entries: a pack that is open is held in its entry, one that is not (closed,
+    /// being closed or removed, or never opened) by name.
+    fn hold_groups(
+        &self,
+        holder: HolderId,
+        spec: &EntrySpec,
+        groups: &[u32],
+    ) -> Result<u32, EntryError> {
+        let mut map = lock(&self.entries);
+        let Entries { open, named, .. } = &mut *map;
+        let Some(entry) = open.get(&spec.pack) else {
+            return named.hold(holder, &spec.pack, spec.size, groups);
+        };
+        if entry.size() != spec.size {
+            return Err(EntryError::SizeMismatch {
+                pack: spec.pack.clone(),
+                size: spec.size,
+                existing: entry.size(),
+            });
+        }
+        check_groups(&spec.pack, spec.size, groups)?;
+        Ok(entry.hold_groups(holder, groups))
     }
 }

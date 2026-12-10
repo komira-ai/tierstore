@@ -15,6 +15,7 @@ use tierstore_fetch_api::entry::{
     CellCounts, ClaimedCell, CommitReport, Entry, EntryError, EntryFds, EvictStep, HolderCounters,
     PunchReport, ReaderCounters, Settle, StateView,
 };
+use tierstore_fetch_api::holds::GroupHolds;
 use tierstore_fetch_api::ids::{CellRun, HolderId, PackId};
 use tierstore_fetch_api::page::{
     CELL_SHIFT, CounterRegion, GROUP_CELLS, StatePageLayout, epoch_of,
@@ -40,7 +41,8 @@ pub(crate) struct EntryPaths {
 
 /// One cache entry on Linux: a sparse data file held under `flock(LOCK_EX)`, a read-only
 /// descriptor of it for mounts, the sealed state memfd whose bytes are the cells, the journal,
-/// in-process reader counters, the counter regions of attached holders and the holds.
+/// in-process reader counters, the counter regions of attached holders, the holds and the holds of
+/// groups.
 ///
 /// The process that opened the entry holds the lock for the entry's life (the lock is released
 /// when the last reference drops); another process cannot open the entry, so it reads and evicts
@@ -60,6 +62,8 @@ pub struct FileEntry {
     /// The readers of this process (a re-hash reading a cell), per 16-cell group.
     readers: Vec<AtomicU32>,
     holders: Mutex<BTreeMap<HolderId, u32>>,
+    /// The holds of groups ([`tierstore_fetch_api::entry::EntryStore::hold_groups`]).
+    groups: GroupHolds,
     attached: Mutex<BTreeMap<HolderId, Attached>>,
     /// Cells published since the last commit.
     undurable: Mutex<BTreeSet<u32>>,
@@ -120,6 +124,7 @@ impl FileEntry {
                 .map(|_| AtomicU32::new(0))
                 .collect(),
             holders: Mutex::new(BTreeMap::new()),
+            groups: GroupHolds::new(layout.group_count()),
             attached: Mutex::new(BTreeMap::new()),
             undurable: Mutex::new(BTreeSet::new()),
             last_use: AtomicU64::new(0),
@@ -161,12 +166,18 @@ impl FileEntry {
         self.hold(holder);
     }
 
-    /// The lifeline of `holder` hung up: forgets its region and every hold of it. Whether it had
-    /// either.
+    /// The lifeline of `holder` hung up: forgets its region and every hold of it, those of groups
+    /// included. Whether it had any.
     pub(crate) fn forget_holder(&self, holder: HolderId) -> bool {
         let region = lock(&self.attached).remove(&holder).is_some();
         let held = lock(&self.holders).remove(&holder).is_some();
-        region || held
+        let groups = self.groups.forget(holder);
+        region || held || groups
+    }
+
+    /// Holds `groups` (checked by the store) for `holder`: how many no holder held before.
+    pub(crate) fn hold_groups(&self, holder: HolderId, groups: &[u32]) -> u32 {
+        self.groups.hold(holder, groups)
     }
 
     /// The paths, for the store to unlink them.
@@ -457,8 +468,13 @@ impl Entry for FileEntry {
     }
 
     fn holders(&self) -> u32 {
+        let holders = lock(&self.holders);
         // One map entry per distinct holder; holder ids are per mount session and Prepare.
-        lock(&self.holders).len() as u32
+        holders.len() as u32 + self.groups.holders_besides(|h| holders.contains_key(h))
+    }
+
+    fn group_held(&self, group: u32) -> bool {
+        self.groups.is_held(group)
     }
 
     /// One `fdatasync` of the data file for the cells published since the last commit, then the
