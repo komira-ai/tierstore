@@ -4,7 +4,10 @@
 #   (docs/mac-farm.md, "The check before the Macs are sent a release"; release.yml's job `check-mac`);
 # - `examples`: the examples of examples/ on a clean install of the release, on Linux and on a farm
 #   Mac, which `promote-check` of release.yml waits for (docs/ci-and-release.md, "The examples on a
-#   clean install"; release.yml's job `check-examples`).
+#   clean install"; release.yml's job `check-examples`);
+# - `linux`: the black-box suite of the release's .deb on the farm's Linux workers, which `deploy`
+#   of release.yml waits for (crates/tierstore-blackbox/README.md, "The release's gate";
+#   release.yml's job `check-linux`).
 #
 # release.yml calls this workflow once for each, once the release is published; nothing else starts it.
 #
@@ -14,7 +17,11 @@
 # the first (crates/tierstore-blackbox). `examples` is the targets
 # `//crates/tierstore-blackbox:examples_linux_x86_64` (the bare Ubuntu 24.04 image of the farm with
 # the release's .deb unpacked onto it) and `:examples_macos_arm64` (a fresh account on a farm Mac
-# with the release's tarball), which run the examples against the installed binary. They run through
+# with the release's tarball), which run the examples against the installed binary. `linux` is
+# the black-box tests of crates/tierstore-blackbox that take the release's .deb as their candidate
+# `tierstore` (`:released` today; the tests that wait for /dev/fuse in a farm job are named in the
+# step's log and not run), the .deb given by the same `-c blackbox.tierstore_*` keys a person
+# gives them by hand. They run through
 # komira's buck2-farm action, as farm.yml's build does: the same pinned buck2, the same Zig and
 # assert_remote sources, the same komira commit for farm-connect and buck2-farm, and the farm's
 # address and tailnet identity from the organisation's variables. farm-connect is given farm.yml's
@@ -27,7 +34,7 @@
 # The arguments of the test are made by one xtask step (`cargo xtask release mac-check-args --check
 # <check>`) from the run's `release-assets` artifact, the files `verify` checked and `publish`
 # published: it finds the files of the check in `dist` (the two tarballs, and for `examples` the
-# .deb for x86_64), holds each to its line of SHA256SUMS, and gives each to the test by the URL it
+# .deb for x86_64; for `linux` the .deb alone), holds each to its line of SHA256SUMS, and gives each to the test by the URL it
 # has on the release, its SHA-256 and its size. It refuses an empty property set the check reads, so
 # an unset variable fails this job, rather than Buck2 skipping the test as incompatible. buck2-farm
 # takes exactly that step's output as its arguments, and fails the step unless every summary line
@@ -42,7 +49,7 @@ on:
   workflow_call:
     inputs:
       check:
-        description: "The test: mac (the macOS build) or examples (the examples on a clean install)"
+        description: "The test: mac (the macOS build), examples (the examples on a clean install) or linux (the black-box suite of the .deb)"
         type: string
         required: true
       tag:

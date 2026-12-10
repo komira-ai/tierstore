@@ -215,13 +215,14 @@ buck2 test //crates/tierstore-blackbox:released \
 A farm job is an ordinary user with no capabilities, no `/dev/fuse` and no network but loopback, so
 `:released` runs `start-without-fs` alone. The cases that mount (every other case of the table
 above) wait for `blackbox_test` to offer `/dev/fuse` and a right to mount on the farm; until then
-nothing runs them but `:switch` and `:contract` (each red on the farm for that reason), and their code is tested against the model of a node. `:switch` runs the case `switch` alone
+nothing runs them but `:switch` and `:contract` (each red on the farm for that reason, and each waiting in the release's gate, below), and their code is tested against the model of a node. `:switch` runs the case `switch` alone
 against the package's pin, the latest release's `.deb` (`:switch_driver` is `:driver` with `--case switch`), with `devices = ["fuse"]`, which asks the farm for `/dev/fuse`; the driver makes its own namespaces
-for the node (above). The farm does not pass `/dev/fuse` to a job yet (buildrules' `rules/blackbox` README, "A FUSE mount"), so until it does `:switch` is red on the farm for that reason; it is in no workflow, and it takes a release's package by
+for the node (above). The farm does not pass `/dev/fuse` to a job yet (buildrules' `rules/blackbox` README, "A FUSE mount"), so until it does `:switch` is red on the farm for that reason, and the release's gate (below) names it as waiting; it takes a release's package by
 the same `-c blackbox.tierstore_*` keys as `:released`. Against the released package it fails `force`. The four `fuse-` cases run on the farm as three tests of the
-same kind, each with `devices = ["fuse"]` and in no workflow: `:fuse_during_update` (fs.threads 16) and `:fuse_during_update_64` (64) against the node built from this
+same kind, each with `devices = ["fuse"]`: `:fuse_during_update` (fs.threads 16) and `:fuse_during_update_64` (64) against the node built from this
 commit (`:tierstore_node_deb`), and `:fuse_during_update_released` against the latest release's `.deb` (v0.3.244), which has neither half of the fix of the hand-over.
-They are red on the farm while it does not pass `/dev/fuse` to a job, as `:switch` is.
+They are red on the farm while it does not pass `/dev/fuse` to a job, as `:switch` is. The first two are in no
+workflow; `:fuse_during_update_released` waits in the release's gate (below).
 
 The runner of a `blackbox_test` gives the driver its root alone, so a driver of chosen cases or flags (`:switch_driver`, `:fuse_driver`, `:fuse_driver_64`) has them
 written into `tierstore-blackbox.args` beside it (`blackbox.bzl`), one per line, which the driver reads before the root when it is given the root alone. The driver's other form
@@ -234,6 +235,34 @@ tierstore-blackbox --tierstore <binary> --fake-s3 <fake-s3> --scratch <dir> [--t
 Each case's directory keeps the node file and the logs of both programs (`logs/tierstore.out`,
 `.err`, `logs/fake-s3.out`, `.err`); a program that ends before its start line is reported with the
 first line it wrote to its standard error, since a farm job leaves no log to read.
+
+## The release's gate
+
+The build nodes are sent a release only once its black-box suite passed on the farm: `deploy` of
+`release.yml` needs `check-linux` and runs only when it succeeded, so a suite that failed, was
+cancelled or was skipped sends no build node the release, and nothing overrides that.
+`check-linux` calls `mac-check.yml` with `check: linux`, whose step `cargo xtask release
+mac-check-args --check linux` gives the tests the release's own `.deb` (its URL on the release, its
+SHA-256 and its size, held to the release's `SHA256SUMS`) as the candidate `tierstore`, and
+buck2-farm runs them with `buck2 test` on the farm (`local: 0`).
+
+The suite is every `blackbox_test` of this package that takes the candidate `tierstore`, and a test
+of the verb holds the two lists of `crates/xtask/src/release/mac_check_args.rs` to this BUCK file,
+so a new test of that kind is in the gate or fails that test:
+
+| target | cases | in the gate |
+|---|---|---|
+| `:released` | `start-without-fs` | run |
+| `:contract` | `node-file`, `presentation`, `t3-stall`, `release-burst`, `restart-held` | waiting for `/dev/fuse` in a farm job |
+| `:switch` | `switch` | waiting for `/dev/fuse` in a farm job |
+| `:fuse_during_update_released` | `fuse-handover`, `fuse-stalled`, `fuse-lost-reply`, `fuse-ways` | waiting for `/dev/fuse` in a farm job |
+
+A waiting target (`LINUX_WAITING`) mounts the node and asks for `/dev/fuse` (`devices = ["fuse"]`),
+which no farm job gets until the build farm passes the request on to the job service
+(buildrules' `rules/blackbox` README, "A FUSE mount"). Until then it is not
+run, since it would be red for that reason alone in every release, and the step's log names each
+one with that reason (`waiting: <target> is not run: ...`). When the farm passes the device, each
+moves to `LINUX_TARGETS` and the gate runs it.
 
 ## The TSTR tree path
 

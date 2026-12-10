@@ -36,11 +36,13 @@
 //! `--skip-superseded`, so a release a newer one superseded is not set), after the suite `testing`
 //! lists it ([`DEPLOY_CHECK_IF`], needing the plan and the three attempts of `testing-apt-write`),
 //! and `deploy` and `deploy-mac` are `set-desired` and `set-desired-mac` with the targets
-//! `deploy-check` hands on, under [`DEPLOY_IF`]; `deploy-mac` also needs `check-mac`, the black-box
-//! test of the macOS build (mac-check.yml, held by [`super::mac_check`]), and runs under
-//! [`DEPLOY_MAC_IF`], which adds that the test passed, so a failed or skipped test sends no Mac the
-//! release; `deploy` never waits for it, and nothing else does. Nothing else of the release (the
-//! install checks, the lab, the promotion) is in their `needs`: none of them holds the deploy.
+//! `deploy-check` hands on. Each also needs a black-box test of the release on the farm
+//! (mac-check.yml, held by [`super::mac_check`]) and runs only when it passed, so a failed or
+//! skipped test sends its hosts nothing: `deploy` needs `check-linux`, the suite of the release's
+//! .deb, and runs under [`DEPLOY_IF`]; `deploy-mac` needs `check-mac`, the test of the macOS
+//! build, and runs under [`DEPLOY_MAC_IF`]. Neither waits for the other's test, and nothing else
+//! waits for either test ([`WAITS_FOR`]). Nothing else of the release (the install checks, the
+//! lab, the promotion) is in their `needs`: none of them holds the deploy.
 //!
 //! [`coordinator_problems`] refuses a workflow that reads a coordinator setting other than
 //! hostkeeper's two variables ([`COORDINATOR_VARS`]) and the tailnet's name, or that names
@@ -75,17 +77,28 @@ pub const DEPLOY_CHECK_NEEDS: [&str; 4] = [
     "testing-apt-write-3",
 ];
 
-/// The `if:` of release.yml's `deploy` and `deploy-mac`: the variable, and `deploy-check` said
-/// `set=true` (which it says only when it ran, so the run is a release on main).
-pub const DEPLOY_IF: &str = "${{ !cancelled() && github.ref == 'refs/heads/main' && vars.TIERSTORE_SETS_DESIRED == 'true' && needs.deploy-check.outputs.set == 'true' }}";
+/// The `if:` of release.yml's `deploy`: the variable, `deploy-check` said `set=true` (which it
+/// says only when it ran, so the run is a release on main), and the black-box suite of the
+/// release's .deb (`check-linux`, mac-check.yml) passed: a failed or skipped suite sends no build
+/// node the release.
+pub const DEPLOY_IF: &str = "${{ !cancelled() && github.ref == 'refs/heads/main' && vars.TIERSTORE_SETS_DESIRED == 'true' && needs.deploy-check.outputs.set == 'true' && needs.check-linux.result == 'success' }}";
 
-/// The `if:` of release.yml's `deploy-mac`: that of `deploy`, and the black-box test of the
-/// release's macOS build (`check-mac`, mac-check.yml) passed: a failed or skipped test sends no
+/// What `deploy` waits for: the black-box suite of the release's .deb, and `deploy-check`.
+pub const DEPLOY_NEEDS: [&str; 2] = ["check-linux", "deploy-check"];
+
+/// The `if:` of release.yml's `deploy-mac`: that of `deploy` with the black-box test of the
+/// release's macOS build in place of the Linux suite (`check-mac`, mac-check.yml) passed: a failed or skipped test sends no
 /// Mac the release.
 pub const DEPLOY_MAC_IF: &str = "${{ !cancelled() && github.ref == 'refs/heads/main' && vars.TIERSTORE_SETS_DESIRED == 'true' && needs.deploy-check.outputs.set == 'true' && needs.check-mac.result == 'success' }}";
 
 /// What `deploy-mac` waits for: the test of the macOS build, and `deploy-check`.
 pub const DEPLOY_MAC_NEEDS: [&str; 2] = ["check-mac", "deploy-check"];
+
+/// Each black-box test of release.yml that holds a deploy, with the one job that waits for it.
+pub const WAITS_FOR: [(&str, &str); 2] = [
+    (super::mac_check::LINUX_CALLER, "deploy"),
+    (super::mac_check::CALLER, "deploy-mac"),
+];
 
 /// The command of the step `desired` of `deploy-check`: the release the run published, unless a
 /// newer one superseded it, with the lab's hostkeeper floor.
@@ -279,7 +292,7 @@ pub fn deploy_problems(doc: &Node, text: &str) -> Vec<String> {
         problems.push("deploy-check: env TAG is not ${{ needs.plan.outputs.tag }}".to_owned());
     }
     for (name, group, needs) in [
-        ("deploy", HOST_GROUP, &["deploy-check"][..]),
+        ("deploy", HOST_GROUP, &DEPLOY_NEEDS[..]),
         ("deploy-mac", MAC_HOST_GROUP, &DEPLOY_MAC_NEEDS[..]),
     ] {
         problems.extend(set_desired_problems(
@@ -291,8 +304,8 @@ pub fn deploy_problems(doc: &Node, text: &str) -> Vec<String> {
         ));
     }
     // Nothing but the report waits for the deploy: a job of the release that needed it would
-    // tie the release's checks or promotion to the fleet. `deploy-mac` alone waits for `check-mac`,
-    // the test of the macOS build: `deploy`, which sends the build nodes the release, never does.
+    // tie the release's checks or promotion to the fleet. Each test of `WAITS_FOR` is waited for by
+    // its one deploy: `deploy` alone waits for `check-linux`, `deploy-mac` alone for `check-mac`.
     for (name, job) in jobs {
         let name = name.as_str().unwrap_or_default();
         let waits = names(entry(job, "needs"));
@@ -305,11 +318,10 @@ pub fn deploy_problems(doc: &Node, text: &str) -> Vec<String> {
                 ));
             }
         }
-        if name != "deploy-mac" && waits.iter().any(|w| w == super::mac_check::CALLER) {
-            problems.push(format!(
-                "{name}: needs {}; only deploy-mac waits for it",
-                super::mac_check::CALLER
-            ));
+        for (test, waiter) in WAITS_FOR {
+            if name != waiter && waits.iter().any(|w| w == test) {
+                problems.push(format!("{name}: needs {test}; only {waiter} waits for it"));
+            }
         }
     }
     problems.extend(super::mac_check::caller_problems(jobs));
