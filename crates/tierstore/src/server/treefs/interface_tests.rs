@@ -642,8 +642,8 @@ async fn a_cache_node_says_ready_to_its_service_manager_with_or_without_a_mount(
 
 /// Asserts that `/metricz` of a node that serves a mount shows the kernel's queue of the mount's
 /// connection, read from the kernel's files at each scrape, and that a node without a mount shows
-/// none of it. Catches a scrape that reads another connection's files, or a number kept from an
-/// earlier scrape.
+/// none of it. Catches a scrape that keeps a number from an earlier scrape, and a node that shows
+/// the figures with no mount.
 #[test]
 fn metricz_shows_the_kernel_queue_of_the_connection_of_the_mount() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -692,7 +692,10 @@ fn metricz_shows_the_kernel_queue_of_the_connection_of_the_mount() {
             .unwrap();
         let manager = FakeManager::start(&node.dir.path().join("none.sock"));
         let system = OnSystem {
-            service: Some(Service::on(None, platform(&manager, None, node.kernel(false)))),
+            service: Some(Service::on(
+                None,
+                platform(&manager, None, node.kernel(false)),
+            )),
             nfs: None,
         };
         let mut started = start(settings, memory(), system);

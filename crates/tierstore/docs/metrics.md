@@ -1339,6 +1339,35 @@ The 99th percentile of a request over five minutes, by kind:
 histogram_quantile(0.99, sum by (kind, le) (rate(tierstore_fs_request_seconds_bucket[5m])))
 ```
 
+### Cache node: the kernel's queue of the mount
+
+The requests above are timed from the moment the mount's reader reads them. A request also waits
+before that, in the kernel's queue of the mount's FUSE connection, and that wait is in no
+histogram. So a Linux node that serves a mount shows the figures the kernel keeps of the
+connection (`/sys/fs/fuse/connections/<n>/`, where `<n>` is the minor number of the mount's
+device). Each scrape reads them again. Reading them makes no request of the mount, and needs no
+privilege: the kernel gives the directory to the user the mount was made for.
+
+A figure the kernel does not show has no line. A node with no mount of this file system at its
+mount point when the start got it (a node with no `fs` interface, a Mac, a node with the NFS
+frontend) has none of these series.
+
+| name | type | labels | value |
+|---|---|---|---|
+| `tierstore_fuse_kernel_waiting` | gauge | none | the requests of the connection that wait for an answer now: those the process has not read yet and those it read and has not answered |
+| `tierstore_fuse_kernel_max_background` | gauge | none | the most requests the kernel keeps in the background (reads ahead, writes back, the releases of files): what the process's answer to `INIT` asked, at most the kernel's `max_user_bgreq` |
+| `tierstore_fuse_kernel_congestion_threshold` | gauge | none | the number of requests in the background at which the kernel counts the connection as congested; a newer kernel may not act on it |
+
+`tierstore_fuse_kernel_waiting` counts the requests being answered too. A count in the hundreds
+while `tierstore_fs_request_seconds` stays under a millisecond is a wait in front of the process
+(too few readers, or a full background queue), not in it. During a hand-over both instances serve
+the same connection and show the same figures, so a sum over instances counts them twice.
+
+```promql ignore (queries need a live Prometheus)
+# Requests wait on the mount's connection now.
+tierstore_fuse_kernel_waiting > 100
+```
+
 ### Cache node: the attaches and detaches of runs
 
 The file system of the `fs` interface times each `attach <digest> for <run>` and each `detach <run>` of its control

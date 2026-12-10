@@ -67,19 +67,28 @@ fn the_bounds_of_the_background_queue_are_read_like_the_waiting_requests() {
     let root = TestDir::under(std::env::temp_dir(), "tfs-recover-bounds");
     let connection = Connection::new(root.path(), 45);
     assert_eq!(
-        (connection.max_background(), connection.congestion_threshold()),
+        (
+            connection.max_background(),
+            connection.congestion_threshold()
+        ),
         (None, None)
     );
     std::fs::create_dir(root.path().join("45")).unwrap();
     std::fs::write(root.path().join("45/max_background"), "1024\n").unwrap();
     std::fs::write(root.path().join("45/congestion_threshold"), "768\n").unwrap();
     assert_eq!(
-        (connection.max_background(), connection.congestion_threshold()),
+        (
+            connection.max_background(),
+            connection.congestion_threshold()
+        ),
         (Some(1024), Some(768))
     );
     std::fs::write(root.path().join("45/max_background"), "many").unwrap();
     assert_eq!(
-        (connection.max_background(), connection.congestion_threshold()),
+        (
+            connection.max_background(),
+            connection.congestion_threshold()
+        ),
         (None, Some(768))
     );
 }
