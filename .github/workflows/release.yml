@@ -30,11 +30,16 @@
 #          (cargo xtask release plan; by hand, cargo xtask release manual). The tag is the patch
 #          after the highest v<major>.<minor>.<patch> tag, or the version in the VERSION file at
 #          the root when that is higher. The commit is the newest of main, down to the highest
-#          tag, that is ready: ci, artifacts and beta each have a successful push run for it, and
-#          its artifacts run recorded that version (the `version-<X.Y.Z>` artifact), so its binary
-#          says the tag. A commit whose beta failed or has not finished, or that was built under
-#          an older version (a release was published after its build), is passed over, not
-#          retried: a newer commit's release carries its changes. No release when the repository
+#          tag, that is ready: ci, artifacts and beta each have a successful push run for it, its
+#          artifacts run recorded that version (the `version-<X.Y.Z>` artifact), so its binary
+#          says the tag, and its .github/ is that of the commit this run follows (`github.sha`).
+#          A commit whose beta failed or has not finished, that was built under an older version
+#          (a release was published after its build), or whose workflows differ, is passed over,
+#          not retried: a newer commit's release carries its changes. A manual run refuses a
+#          commit whose workflows differ. That keeps a run whole: this file is read from the tip
+#          of main, while every job after the plan checks out the commit released and runs its
+#          xtask, Buck2 targets and examples (the plan job alone runs the tip's), so the two must
+#          be the workflows and the code committed together. No release when the repository
 #          variable RELEASE_FREEZE is set to anything but empty or `false`; when an existing
 #          release already covers the tip; when no commit is ready; or when everything since the
 #          highest release tag is documentation (the paths are listed in docs/ci-and-release.md
@@ -219,11 +224,15 @@ jobs:
       commit: ${{ steps.auto.outputs.commit || steps.manual.outputs.commit }}
       note: ${{ steps.auto.outputs.note || steps.manual.outputs.note }}
     steps:
-      # For a `workflow_run`, `github.sha`: the newest commit of main, the tip the plan walks
-      # from, not the commit the completed run built. Its VERSION file is the one read.
+      # `github.sha`, the commit whose workflows this run follows: for a `workflow_run`, the
+      # newest commit of main, the tip the plan walks from, not the commit the completed run
+      # built; for a run by hand, main. Its VERSION file is the one read, and its xtask is the
+      # one that knows what this file asks of it. Every later job checks out the commit the plan
+      # names, which the plan refuses unless its .github/ is this commit's, so each job runs
+      # that commit's xtask with the workflows it was committed with.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'workflow_run' && github.sha || inputs.commit }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - run: rustup toolchain install
       - name: Compile xtask
@@ -245,8 +254,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
           COMMIT: ${{ inputs.commit }}
+          WORKFLOW_COMMIT: ${{ github.sha }}
           NOTE: ${{ inputs.note }}
-        run: cargo xtask release manual --repo "$GITHUB_REPOSITORY" --tag "$TAG" --commit "$COMMIT" --note "$NOTE" --output "$GITHUB_OUTPUT"
+        run: cargo xtask release manual --repo "$GITHUB_REPOSITORY" --tag "$TAG" --commit "$COMMIT" --workflow-commit "$WORKFLOW_COMMIT" --note "$NOTE" --output "$GITHUB_OUTPUT"
 
   verify:
     needs: [plan]
