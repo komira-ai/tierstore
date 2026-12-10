@@ -370,13 +370,17 @@ impl Running {
     }
 
     /// Starts the readers and the control socket of a connection [taken over](Running::take_over):
-    /// from here this process reads the device.
+    /// from here this process reads the device. Where the connection can, the kernel is first asked
+    /// to send again the requests the instance before read and did not answer (those its quiesce
+    /// left parked at its bound, or that it held when it died): this process answers them under
+    /// their resent ids, and an answer the instance before writes later is refused by the kernel.
+    /// [`Running::resend_failed`] says whether the kernel refused to send them.
     ///
     /// # Errors
     /// What the system said when the readers or the control socket cannot start.
     pub(super) fn start_reading(&self) -> std::io::Result<()> {
         let mut parts = locked(&self.parts);
-        parts.serving.restart(&self.core, &self.settings)?;
+        parts.serving.restart(&self.core, &self.settings, true)?;
         parts.control.resume()
     }
 
@@ -435,7 +439,15 @@ impl Running {
     /// commit waiting for a release ends at once; one that uploads, by its deadline). Blocks until
     /// then.
     ///
-    /// What asks the node's cache is waited for first, while the readers still serve: the uploads
+    /// The requests parked are settled first, while the readers still serve (`NodeFs::settle`): the
+    /// waits of the opens and the READs are cut so that each is answered by `fs.fetch_timeout`
+    /// from the settle's start, and the wait ends once none is parked, or then. Where the kernel
+    /// can send requests again, the stop then waits for none still parked: the successor asks for
+    /// them before it reads, and this process writes no error of the node's requests for them from
+    /// the hold on. Where it cannot, the stop waits for each, by its own time, as before
+    /// (`core/handing.rs`).
+    ///
+    /// What asks the node's cache is waited for next, while the readers still serve: the uploads
     /// of the commits that run now, the unpins of the detaches decided now, and the announcement
     /// being sent. Each lasts until its deadline while the cache does not answer (it is read-only
     /// while another process holds the lock of its directory, as at the node's restart), and with
@@ -446,6 +458,12 @@ impl Running {
     /// Each step says on stderr how long it took: the successor's start waits for all of them.
     pub(super) fn quiesce(&self) {
         let mut steps = Steps::new(Arc::new(MonotonicClock::new()));
+        // The requests parked are settled first, while the readers still serve: at most
+        // `fs.fetch_timeout`, the waits cut to its end (`core/handing.rs`).
+        let frontend = locked(&self.parts).serving.frontend();
+        let _ = frontend.settle();
+        drop(frontend);
+        steps.done("the hand-over's settle of the requests parked");
         if let Some(put) = self.core.put() {
             put.drain_uploads();
         }
@@ -455,6 +473,14 @@ impl Running {
         let mut parts = locked(&self.parts);
         parts.control.pause();
         parts.serving.stop_reading();
+        // What is still parked is the successor's to answer where the kernel sends it again: an
+        // error found for it from the hold on (it may only say that the successor numbers the
+        // trees now) is not written. Set after the readers' hand-over, before which a replier
+        // dropped unanswered would write `EIO`: an error found between the two is written.
+        self.core.leave_errors(parts.serving.resends());
+        // The READs still parked are the successor's too: ended here unanswered, so that none
+        // holds the hand-off of the trees and of the cache's write role for its own bound.
+        self.core.count_left(parts.serving.leave_parked());
         // From here the successor numbers trees and owns the pins of this mount: no idle tree is
         // detached (an unpin of a tree the successor pinned again) until a resume.
         self.core.hold(true);
@@ -476,7 +502,11 @@ impl Running {
             carry::remove_or_say(&self.settings.runtime_dir);
         }
         self.core.hold(false);
-        parts.serving.restart(&self.core, &self.settings)?;
+        // The requests still parked are this process's again, and answered as they end; those
+        // whose error was left to the successor are asked for again (`core/handing.rs`).
+        self.core.leave_errors(false);
+        let left = self.core.left() > 0;
+        parts.serving.restart(&self.core, &self.settings, left)?;
         parts.control.resume()
     }
 

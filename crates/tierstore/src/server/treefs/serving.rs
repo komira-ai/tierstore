@@ -12,7 +12,9 @@
 //! that descriptor, and the kernel's requests a process read and did not answer stay on the
 //! descriptor that outlives it (no clone a supervisor does not hold, `FUSE_DEV_IOC_CLONE`, is
 //! made). [`Serving::stop_reading`] ends the readers with every request they had read passed to
-//! the core and answered. The descriptor stays open, in this process and wherever else it is held,
+//! the core; where the kernel cannot send requests again each is answered first, and where it can
+//! the requests still parked are left to the next process, which asks the kernel to send them again
+//! before it reads ([`Serving::restart`] with `resend`, `core/handing.rs`). The descriptor stays open, in this process and wherever else it is held,
 //! so the kernel keeps the connection; a request that arrives meanwhile waits in the kernel for the
 //! next reader.
 
@@ -198,22 +200,7 @@ impl Serving {
         let negotiated = outcome.negotiated();
         let session = attach(&device, negotiated, readers(settings))?;
         adopt_backing(core, settings, &outcome, saved);
-        let resend_failed = resend
-            && outcome.flags.contains(InitFlags::HAS_RESEND)
-            && match session.resend() {
-                Ok(()) => {
-                    tracing::info!(
-                        "tierstore fs: asked the kernel to send again the requests the earlier process read and did not answer"
-                    );
-                    false
-                }
-                Err(why) => {
-                    tracing::warn!(
-                        "tierstore fs: the kernel was not asked to send requests again: {why}"
-                    );
-                    true
-                }
-            };
+        let resend_failed = resend && !ask_again(&session, outcome.flags);
         Self::start(
             session,
             (core, readers(settings)),
@@ -300,13 +287,26 @@ impl Serving {
         self.resend_failed
     }
 
-    /// Stops the readers and returns when each has answered the request it held and stopped, and
-    /// every request they parked on the fetches is answered (by `fs.fetch_timeout` after it was
-    /// parked, for an open). The
+    /// The frontend the readers answer from: a hand-over's quiesce settles its parked requests
+    /// with it (`NodeFs::settle`) while they still read, without holding the serving.
+    pub(super) fn frontend(&self) -> Arc<NodeFs> {
+        Arc::clone(&self.fs)
+    }
+
+    /// Whether the kernel can send the requests of this connection again (`FUSE_HAS_RESEND`, Linux
+    /// 6.9 and later): the next process to read it asks for those this one leaves unanswered.
+    pub(super) fn resends(&self) -> bool {
+        self.negotiated.granted.contains(InitFlags::HAS_RESEND)
+    }
+
+    /// Stops the readers and returns when each has answered the request it held and stopped. The
     /// connection stays open. Calling it again, with no restart between, does nothing. The stop is
     /// a hand-over of `tsfuse`: a request the file system had not answered when its reader stopped
-    /// (a commit of the put directory still running) is answered when it ends, and is never
-    /// answered `EIO` for being left behind.
+    /// (a commit of the put directory still running, a request parked) is answered when it ends,
+    /// and is never answered `EIO` for being left behind. Where the kernel cannot send requests
+    /// again ([`Serving::resends`]), it also waits until every request the readers parked is
+    /// answered (by `fs.fetch_timeout` after it was parked, for an open); where it can, it waits
+    /// for none of them: the next process asks for those still unanswered.
     pub(super) fn stop_reading(&mut self) {
         let Some(readers) = self.readers.take() else {
             return;
@@ -314,29 +314,48 @@ impl Serving {
         // A reader that failed has stopped too; the error is said.
         let ended = readers.hand_over();
         let _ = ended.inspect_err(|why| tracing::warn!("tierstore fs: a reader failed: {why}"));
-        // The requests the readers parked are answered too (`fetches.rs`), each by its time, and
-        // the READs of the trees served from the read path, each by `fs.fetch_timeout` from the
-        // drain's start at the latest (`TreeReads::drain`).
-        self.fs.drain();
+        // The requests the readers parked (`fetches.rs`), each by its time, and the READs of the
+        // trees served from the read path, each by `fs.fetch_timeout` from the drain's start at
+        // the latest (`TreeReads::drain`).
+        self.fs.drain(!self.resends());
+    }
+
+    /// Ends the READs still parked after [`Serving::stop_reading`], unanswered, for the successor
+    /// the kernel sends them to again (`NodeFs::leave_parked`): how many. Where the kernel cannot
+    /// send them again the stop waited for each, and none is left.
+    pub(super) fn leave_parked(&self) -> u64 {
+        self.fs.leave_parked()
     }
 
     /// Serves the connection again after [`Serving::stop_reading`], from the same descriptor and
-    /// outcome: the hand-over to a successor that did not complete. Nothing is asked of the kernel
-    /// again: every request the readers read was answered.
+    /// outcome. With `resend`, where the connection can, the kernel is first asked to send again
+    /// the requests the readers before read and did not answer: the successor of a hand-over, once
+    /// its predecessor said `bye`, for those the predecessor left parked or held when it died; and
+    /// the predecessor itself, serving on after a hand-over that did not complete, for those whose
+    /// error it left to the successor (`core/handing.rs`). Without it nothing is asked: the
+    /// requests still parked are answered where they are.
     ///
     /// # Errors
     /// What the system said.
-    pub(super) fn restart(&mut self, core: &Arc<Core>, settings: &FsSettings) -> io::Result<()> {
+    pub(super) fn restart(
+        &mut self,
+        core: &Arc<Core>,
+        settings: &FsSettings,
+        resend: bool,
+    ) -> io::Result<()> {
         self.stop_reading();
         let device = self.device.try_clone()?;
         let session = attach(&device, self.negotiated, readers(settings))?;
+        // Before any reader starts: the kernel puts back every request being processed, those
+        // the new readers would have taken too.
+        let resend_failed = resend && !ask_again(&session, self.negotiated.granted);
         // The new readers have no handle on the mount, if there was one: a later `unmount` leaves
         // the mount, as the successor that was to take it over would have.
         *self = Self::start(
             session,
             (core, readers(settings)),
             (device, self.negotiated),
-            (None, false),
+            (None, resend_failed),
         )?;
         Ok(())
     }
@@ -358,6 +377,27 @@ impl Serving {
         mount.unmount(false).map_err(system)?;
         readers.join().map_err(system)?;
         Ok(())
+    }
+}
+
+/// Asks the kernel to send again the requests the readers before read and did not answer, where
+/// the connection set up with `flags` can (`FUSE_HAS_RESEND`, Linux 6.9 and later): whether nothing
+/// is left unasked, which is false only when the kernel refused the notification (said on stderr).
+fn ask_again(session: &Session, flags: InitFlags) -> bool {
+    if !flags.contains(InitFlags::HAS_RESEND) {
+        return true;
+    }
+    match session.resend() {
+        Ok(()) => {
+            tracing::info!(
+                "tierstore fs: asked the kernel to send again the requests the earlier process read and did not answer"
+            );
+            true
+        }
+        Err(why) => {
+            tracing::warn!("tierstore fs: the kernel was not asked to send requests again: {why}");
+            false
+        }
     }
 }
 
