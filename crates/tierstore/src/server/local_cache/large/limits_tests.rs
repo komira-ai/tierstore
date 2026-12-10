@@ -1,5 +1,5 @@
 //! The read path's entries charged on the resource manager its stack is given (`limits.rs`): the
-//! gauges `/metricz` shows of them, and the one listing of the store's entries an evictor's pass
+//! resources it adopts, which `/metricz` shows whole, and the one listing of the store's entries an evictor's pass
 //! takes.
 
 use bytes::Bytes;
@@ -11,10 +11,11 @@ use tierstore_limits::Resource::{CacheDisk, Descriptors};
 use tierstore_limits::{Charge, Manager};
 use tierstore_testkit::dir::TestDir;
 
-use super::limits::render;
+use super::limits::{RESOURCES, store};
 use super::stack::{self, Stack};
 use super::stack_tests::{Front, holding, parts, settled};
 use super::testing::{MIB, generation, object};
+use crate::server::runtime::limits::render as page;
 
 /// A stack over a fresh root in `dir`, with a budget of 64 MiB, charging its entries on `limits`.
 fn stack_on(dir: &TestDir, limits: &Manager, upstream: &[(&str, &Bytes)]) -> Stack {
@@ -30,56 +31,53 @@ fn stack_on(dir: &TestDir, limits: &Manager, upstream: &[(&str, &Bytes)]) -> Sta
     stack::start(parts).unwrap()
 }
 
-/// Asserts the exact text of the gauges of what a manager holds: the four families, each with its
-/// help and type, one sample per resource the entries are charged (descriptors, memory and the
-/// cache's bytes), in that order, with no budget (the process's page shows those). Catches a
-/// family left out, a resource left out, and a gauge that shows another's value.
+/// Asserts that the store of the read path adopts the three resources its entries are charged, so
+/// that the process's `/metricz` shows each account whole (its budget, what is held, in use,
+/// unused, the peak, the waits, the refusals and the sweep's back-off) once, beside the budgets of
+/// the others, and that a manager no read path adopted shows the budgets of the descriptors and
+/// the memory alone. Catches a read path whose charges `/metricz` leaves out, a family shown twice,
+/// and a descriptor's account shown on a node with no read path.
 #[test]
-fn render_shows_the_four_gauges_of_the_three_resources() {
+fn the_store_adopts_its_resources_and_the_page_shows_them_whole() {
+    let dir = TestDir::under(std::env::temp_dir(), "tslimits-adopt");
     let m = Manager::unlimited();
+    let unadopted = page(&m);
+    assert!(
+        !unadopted.contains("tierstore_resource_held"),
+        "{unadopted}"
+    );
+    let store = store(&dir.path().join("new"), None, m.clone()).unwrap();
+    for resource in RESOURCES {
+        assert!(m.is_adopted(resource), "{resource}");
+    }
     let held = m.fixed(Charge::of(Descriptors, 7).and(CacheDisk, 5));
-    drop(m.fixed(Charge::of(Descriptors, 2)));
-    let text = render(&m);
-    let samples: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
+    let text = page(&m);
+    for family in ["held", "in_use", "unused", "in_use_peak", "sweep_stuck"] {
+        let name = format!("# TYPE tierstore_resource_{family} gauge");
+        assert_eq!(text.matches(&name).count(), 1, "{text}");
+    }
+    let samples: Vec<&str> = text
+        .lines()
+        .filter(|l| {
+            l.starts_with("tierstore_resource_held") || l.starts_with("tierstore_resource_unused")
+        })
+        .collect();
     assert_eq!(
         samples,
         [
             "tierstore_resource_held{resource=\"descriptors\"} 7",
             "tierstore_resource_held{resource=\"memory\"} 0",
             "tierstore_resource_held{resource=\"cache_disk\"} 5",
-            "tierstore_resource_in_use{resource=\"descriptors\"} 7",
-            "tierstore_resource_in_use{resource=\"memory\"} 0",
-            "tierstore_resource_in_use{resource=\"cache_disk\"} 5",
             "tierstore_resource_unused{resource=\"descriptors\"} 0",
             "tierstore_resource_unused{resource=\"memory\"} 0",
             "tierstore_resource_unused{resource=\"cache_disk\"} 0",
-            "tierstore_resource_in_use_peak{resource=\"descriptors\"} 9",
-            "tierstore_resource_in_use_peak{resource=\"memory\"} 0",
-            "tierstore_resource_in_use_peak{resource=\"cache_disk\"} 5",
         ]
     );
-    let types: Vec<&str> = text.lines().filter(|l| l.starts_with("# TYPE")).collect();
-    let names = [
-        tierstore_limits::HELD,
-        tierstore_limits::IN_USE,
-        tierstore_limits::UNUSED,
-        tierstore_limits::IN_USE_PEAK,
-    ];
-    assert_eq!(names.map(|n| format!("# TYPE {n} gauge")), types.as_slice());
-    assert_eq!(
-        types,
-        [
-            "# TYPE tierstore_resource_held gauge",
-            "# TYPE tierstore_resource_in_use gauge",
-            "# TYPE tierstore_resource_unused gauge",
-            "# TYPE tierstore_resource_in_use_peak gauge",
-        ]
-    );
-    drop(held);
+    drop((held, store));
 }
 
-/// Asserts that a stack charges the entries of its store on the manager it is given, and that its
-/// `/metricz` shows what that manager holds: after a large GET, the descriptors held are
+/// Asserts that a stack charges the entries of its store on the manager it is given, and that the
+/// process's `/metricz` shows what that manager holds: after a large GET, the descriptors held are
 /// [`FDS_PER_ENTRY`] for each open entry, and the cache's bytes held are the GET's cells. Catches
 /// a read path whose store charges a manager of its own, which no gauge shows.
 #[tokio::test]
@@ -96,7 +94,7 @@ async fn a_stack_charges_its_entries_on_the_manager_it_is_given() {
     assert_eq!(open, 1);
     assert_eq!(m.row(Descriptors).held, FDS_PER_ENTRY);
     assert_eq!(m.row(CacheDisk).held, 3 * MIB);
-    let page = front.page();
+    let page = page(&m);
     let line = format!("tierstore_resource_held{{resource=\"descriptors\"}} {FDS_PER_ENTRY}\n");
     assert!(page.contains(&line), "{page}");
     let line = format!(

@@ -90,8 +90,9 @@ pub(super) struct Gauge {
 #[cfg(any(target_os = "linux", test))]
 #[derive(Debug)]
 pub(super) struct Listings {
-    /// The most entries a call gives ([`MOST_READDIR_ITEMS`]; a test lowers it).
-    pub limit: usize,
+    /// The most entries a call gives ([`MOST_READDIR_ITEMS`]; a test lowers it, through the
+    /// shared space).
+    limit: AtomicUsize,
     most: AtomicUsize,
     cut: AtomicU64,
 }
@@ -101,10 +102,21 @@ impl Listings {
     /// Listings that give at most [`MOST_READDIR_ITEMS`] entries a call, none given yet.
     pub(super) fn new() -> Self {
         Self {
-            limit: MOST_READDIR_ITEMS,
+            limit: AtomicUsize::new(MOST_READDIR_ITEMS),
             most: AtomicUsize::new(0),
             cut: AtomicU64::new(0),
         }
+    }
+
+    /// The most entries a call gives.
+    pub(super) fn limit(&self) -> usize {
+        self.limit.load(Ordering::Acquire)
+    }
+
+    /// Sets the most entries a call gives, for the tests that reach it.
+    #[cfg(test)]
+    pub(super) fn set_limit(&self, limit: usize) {
+        self.limit.store(limit, Ordering::Release);
     }
 
     /// Notes a call that gave `items` entries, and `cut` if it stopped at the limit. Gives whether
@@ -121,7 +133,7 @@ impl Listings {
     pub(super) fn gauge(&self) -> Gauge {
         Gauge {
             held: self.most.load(Ordering::Acquire),
-            limit: self.limit,
+            limit: self.limit(),
             refused: self.cut.load(Ordering::Acquire),
         }
     }

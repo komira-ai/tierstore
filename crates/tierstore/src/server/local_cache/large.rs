@@ -131,7 +131,6 @@ pub(super) fn no_read_path() -> String {
         limit: stack::OPEN_MOST,
         refused: 0,
     }));
-    text.push_str(&limits::render(&tierstore_limits::Manager::unlimited()));
     text
 }
 

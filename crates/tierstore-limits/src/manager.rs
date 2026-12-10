@@ -379,7 +379,13 @@ impl Manager {
 
     /// Exports `resource` from now on, before anything is charged against it.
     pub fn adopt(&self, resource: Resource) {
-        self.shared.account(resource).mark();
+        self.shared.account(resource).adopt();
+    }
+
+    /// Whether an adopter charges `resource` ([`Manager::adopt`]). A resource only a carve-out or
+    /// a watch exports is not adopted: its account holds nothing of an item.
+    pub fn is_adopted(&self, resource: Resource) -> bool {
+        self.shared.account(resource).adopted()
     }
 
     /// Sets the part of what is in use of `resource` that a census measured (items held only

@@ -600,16 +600,18 @@ async fn a_node_at_its_placement_limit_defers_the_check() {
         "{detail}"
     );
     assert!(
-        detail
-            .contains("with UNAVAILABLE: the tree was not made: too many placements: 1 are alive"),
+        detail.contains(
+            "with UNAVAILABLE: the tree was not made: too many placements: placements: \
+                       budget 1, held 1 (1 in use), needed 1"
+        ),
         "{detail}"
     );
     assert_eq!(served.rig.bench.store.sizes().0, 1);
 }
 
 /// Asserts that on a node whose provider holds `trees.max_sources` sources (one, a job's), the
-/// check's `Prepare` is answered `UNAVAILABLE` with `the node holds 1 sources
-/// (trees.max_sources): release one, or retry`, and the check defers with `provider_busy` and
+/// check's `Prepare` is answered `UNAVAILABLE` with the refusal of the sources' account (`too many
+/// sources: sources: budget 1, held 1 ...`), and the check defers with `provider_busy` and
 /// leaves the job's source and placement alone. Catches an update failed for a burst of jobs.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_at_its_sources_bound_defers_the_check() {
@@ -637,8 +639,9 @@ async fn a_node_at_its_sources_bound_defers_the_check() {
     );
     assert!(
         detail.ends_with(
-            "answered Prepare of the tree with its L2 sidecar with UNAVAILABLE: the node holds 1 \
-             sources (trees.max_sources): release one, or retry"
+            "answered Prepare of the tree with its L2 sidecar with UNAVAILABLE: too many sources: \
+             sources: budget 1, held 1 (1 in use), needed 1: every item that holds it is in use \
+             (trees.max_sources): release one, or retry"
         ),
         "{detail}"
     );

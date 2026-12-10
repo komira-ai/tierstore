@@ -76,7 +76,8 @@ pub struct TreesConfig {
     pub max_request_bytes: u64,
     /// The most file bytes of one tree.
     pub max_bytes: u64,
-    /// The most placements alive at once.
+    /// The most placements alive at once: the budget of the placements' account in the
+    /// process's resource manager (`placements.rs`).
     pub max_placements: usize,
     /// The most ranged reads of creates that run at once, node-wide.
     pub fill_concurrency: usize,
@@ -84,7 +85,8 @@ pub struct TreesConfig {
     /// node-wide: each holds its tree's list (at most 256 MiB) and the walk of it meanwhile.
     pub prepare_concurrency: usize,
     /// The most sources the mount provider holds, from their `Prepare` to their `Release` or a
-    /// `Sweep`: a `Prepare` of a new source past it is refused `UNAVAILABLE`.
+    /// `Sweep`: the budget of the sources' account in the process's resource manager, past which
+    /// a `Prepare` of a new source is refused `UNAVAILABLE`.
     pub max_sources: usize,
     /// What a create with no `prefetch` did; checked, and used by no call.
     pub prefetch_default: Prefetch,

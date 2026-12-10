@@ -40,6 +40,9 @@ pub(crate) struct Account {
     refusals: AtomicU64,
     /// Whether the resource has an adopter, so that it is exported.
     charged: AtomicBool,
+    /// Whether an adopter said it charges the resource ([`Account::adopt`]), not only a carve-out
+    /// or a watch marked it.
+    adopted: AtomicBool,
     /// Whether a sweep is letting go of items of this resource now (one at a time).
     sweeping: AtomicBool,
     /// The back-off of the sweep: [`FREE`], [`PROBING`] or [`STUCK`].
@@ -82,6 +85,7 @@ impl Account {
             waits: AtomicU64::new(0),
             refusals: AtomicU64::new(0),
             charged: AtomicBool::new(false),
+            adopted: AtomicBool::new(false),
             sweeping: AtomicBool::new(false),
             stuck: AtomicU8::new(FREE),
             armed: AtomicBool::new(true),
@@ -152,6 +156,17 @@ impl Account {
     /// Marks the resource as having an adopter.
     pub(crate) fn mark(&self) {
         self.charged.store(true, Ordering::Release);
+    }
+
+    /// Marks the resource as charged by an adopter of its own.
+    pub(crate) fn adopt(&self) {
+        self.mark();
+        self.adopted.store(true, Ordering::Release);
+    }
+
+    /// Whether an adopter said it charges the resource.
+    pub(crate) fn adopted(&self) -> bool {
+        self.adopted.load(Ordering::Acquire)
     }
 
     /// Charges `n` as in use if `held` stays within the admission limit, without raising the peak

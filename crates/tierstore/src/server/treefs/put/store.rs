@@ -141,6 +141,8 @@ pub(super) struct Table {
     pub uploading_keys: BTreeSet<String>,
     /// What each directory uses.
     pub dirs: BTreeMap<String, DirUse>,
+    /// The directories that stopped holding a name since the start.
+    pub dirs_emptied: u64,
     /// The files a start found with no entry, removed ten minutes after it.
     pub orphans: Vec<Orphan>,
     /// The number the next staged file gets.
@@ -199,6 +201,7 @@ impl Table {
         }
         if use_.files == 0 {
             let _ = self.dirs.remove(&entry.dir);
+            self.dirs_emptied += 1;
         }
         Some(entry)
     }
@@ -677,6 +680,12 @@ impl StagedStore {
             .open_by_file
             .get(&id)
             .map_or_else(Vec::new, |open| open.iter().copied().collect())
+    }
+
+    /// How many directories hold a name, and how many stopped holding one since the start.
+    pub(in crate::server) fn dirs_named(&self) -> (usize, u64) {
+        let table = locked(&self.table);
+        (table.dirs.len(), table.dirs_emptied)
     }
 
     /// Whether a name is in the directory `dir` itself.

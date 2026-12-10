@@ -401,7 +401,7 @@ impl Puts {
 /// A put directory over the store of a [`Rig`], uploading to the cache of a [`Puts`], with the
 /// rig's clock, whose pauses between tries move that clock and are recorded.
 pub(in crate::server::treefs) struct SpaceRig {
-    pub space: PutSpace,
+    pub space: Arc<PutSpace>,
     pub puts: Arc<Puts>,
     /// The pauses the uploads took, in order.
     pub pauses: Arc<Mutex<Vec<Duration>>>,

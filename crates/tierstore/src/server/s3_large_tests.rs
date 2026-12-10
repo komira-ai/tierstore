@@ -202,8 +202,8 @@ fn sample(page: &str, series: &str) -> u64 {
 /// page's descriptor budget is that manager's, and the descriptors it shows held are at least
 /// [`FDS_PER_ENTRY`](tierstore_entry::inproc::FDS_PER_ENTRY) for each entry it shows open (exactly
 /// that in a process of its own, as the test runner gives each test; the manager is the process's,
-/// which another test in the same process may charge too). Catches a read path whose store charges
-/// a manager no gauge of the page shows.
+/// which another test in the same process may charge too), under one family of held. Catches a
+/// read path whose store charges a manager no gauge of the page shows, and a family shown twice.
 #[tokio::test]
 async fn large_stack_starts_with_the_real_descriptor_budget() {
     let dir = TestDir::under(std::env::temp_dir(), "tss3large-limits");
@@ -243,6 +243,8 @@ async fn large_stack_starts_with_the_real_descriptor_budget() {
     assert_eq!(sample(&page, series), budget, "{page}");
     let open = sample(&page, "tierstore_cache_entries_open");
     assert!(open >= 1, "{page}");
+    let families = page.matches("# TYPE tierstore_resource_held gauge").count();
+    assert_eq!(families, 1, "one family of held, the process's: {page}");
     let held = sample(&page, "tierstore_resource_held{resource=\"descriptors\"}");
     assert!(
         held >= tierstore_entry::inproc::FDS_PER_ENTRY * open,

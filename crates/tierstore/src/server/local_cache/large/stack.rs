@@ -948,7 +948,6 @@ impl Exported {
         }
         out.push_str(&super::wants_text::render(&self.engine.stats()));
         out.push_str(&super::entries_open::render(self.store.open_counts()));
-        out.push_str(&super::limits::render(self.store.limits()));
         out
     }
 

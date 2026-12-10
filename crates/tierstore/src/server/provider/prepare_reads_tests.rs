@@ -13,7 +13,7 @@ use tracing::subscriber::set_default;
 use super::names::SourceId;
 use super::prepare::{Job, run};
 use super::sources::Stage;
-use super::testing::{AGENT, Rig, list_of, member, sidecar_key_of};
+use super::testing::{AGENT, NO_PLACEMENTS, Rig, list_of, member, sidecar_key_of};
 use crate::Op;
 use crate::server::build_info::stderr_log::LineLog;
 use crate::server::local_cache::testing::{settled, until};
@@ -190,10 +190,7 @@ async fn a_tree_the_store_does_not_make_reads_none_of_its_files() {
     let rig = Rig::with("prov-reads-unmade", config, |_| {}).await;
     let before = pack_calls(&rig);
     let stage = prepared(&rig, "js.1", &rig.key).await;
-    assert_eq!(
-        stage,
-        Stage::Unmade("the tree was not made: too many placements: 0 are alive".to_owned())
-    );
+    assert_eq!(stage, Stage::Unmade(NO_PLACEMENTS.to_owned()));
     assert_eq!(pack_calls(&rig), before);
     assert_eq!(rig.provider.shared.queued.bytes(), 0);
 }

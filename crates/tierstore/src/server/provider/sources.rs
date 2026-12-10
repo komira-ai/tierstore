@@ -1,8 +1,9 @@
 //! The sources this process prepared, and the four calls of the contract over them.
 //!
 //! A source this process prepared is held in a table, with the stage of its preparation, which a
-//! `Mount` waits on. The table holds at most `trees.max_sources` sources: a `Prepare` of a new
-//! source past that is refused `UNAVAILABLE`, and a `Release` or a `Sweep` makes room. At most
+//! `Mount` waits on. The table holds at most `trees.max_sources` sources, each charged one slot of
+//! the sources' account (module `slots`): a `Prepare` of a new source past that is refused
+//! `UNAVAILABLE` with the numbers of the account, and a `Release` or a `Sweep` makes room. At most
 //! `trees.prepare_concurrency` preparations read and make their tree at once; the others wait for a
 //! turn (`local_cache/preparations.rs`). What a release, a sweep or a mount needs beyond the table
 //! it finds in the tree store by the source's path (module `names`), so that after a restart of
@@ -18,6 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use tierstore_limits::Lease;
 use tierstore_trees_api::provider::v1::{KeptAttempt, MountMode, Source};
 use tokio::sync::{Semaphore, watch};
 
@@ -26,15 +28,14 @@ use super::names::{SourceId, check_name, source_of};
 use super::prepare::{Job, run};
 use super::roots::renewed;
 use super::serving::{Mounted, mounted, released as forget_served, resume, resume_one};
+use super::slots;
 use super::timings::{Kept, Timings, keep, kept};
 use super::{
     HANDED_OVER, MOUNT_WAIT, NO_WRITER, NOT_PREPARED_HERE, ProviderError, ProviderFlags,
     WRITER_WAIT,
 };
 use crate::server::local_cache::trees::{LifeError, PlacementId, PreparePrefetch, TreeStore};
-use crate::server::local_cache::{
-    LocalCache, Mode, Preparations, ProviderLimits, QueuedReads, Unavailable,
-};
+use crate::server::local_cache::{LocalCache, Mode, Preparations, QueuedReads, Unavailable};
 use crate::{MAX_TREE_LIST_BYTES, Sleeper, TokioSleeper, TreeDigest};
 
 /// What a `Mount` of a source whose tree is lost says after the cause.
@@ -90,6 +91,8 @@ struct Held {
     /// The lease end of the last root written for the source (module `roots`): 0 while none was,
     /// as for a tree that gets none.
     rooted: Arc<AtomicU64>,
+    /// The source's slot in the account of the sources (`slots.rs`), released with the entry.
+    _slot: Lease,
 }
 
 /// The settings of the provider.
@@ -232,10 +235,7 @@ impl Provider {
         let turns = Semaphore::new(store.config().prepare_concurrency);
         let (queued, counts) = (cache.queued_reads(), cache.preparations());
         counts.set_sources(0);
-        counts.set_limits(ProviderLimits {
-            sources: store.config().max_sources as u64,
-            preparing: store.config().prepare_concurrency as u64,
-        });
+        counts.set_limits(slots::budget(&store));
         queued.set_limit(settings.max_queued_bytes);
         let missing = Missing::new(settings.most_missing);
         let provider = Self {
@@ -367,13 +367,10 @@ impl Provider {
             self.again_if_failed(&id, held);
             return Ok(());
         }
-        let most = self.shared.store.config().max_sources;
-        if sources.len() >= most {
+        let slot = slots::charge(&self.shared.store).map_err(|refusal| {
             self.shared.counts.refuse();
-            return Err(ProviderError::Unavailable(format!(
-                "the node holds {most} sources (trees.max_sources): release one, or retry"
-            )));
-        }
+            ProviderError::Unavailable(slots::refused(&refusal))
+        })?;
         let held = Held {
             key: reference.to_owned(),
             digest,
@@ -381,6 +378,7 @@ impl Provider {
             released: Arc::new(AtomicBool::new(false)),
             timings: Kept::default(),
             rooted: Arc::new(AtomicU64::new(0)),
+            _slot: slot,
         };
         self.start(&id, &held);
         sources.insert(id, held);
@@ -401,6 +399,7 @@ impl Provider {
             released: Arc::new(AtomicBool::new(false)),
             timings: Kept::default(),
             rooted: Arc::new(AtomicU64::new(0)),
+            _slot: slots::held(&self.shared.store),
         };
         let seen = held.stage.subscribe();
         let job = self.job(&id, &held);
