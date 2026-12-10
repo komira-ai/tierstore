@@ -354,8 +354,6 @@ impl Connections {
         }
     }
 
-    /// Counts a request that got no connection in `count`, logs it if its count is 1 or a power
-    /// of two, and gives its error.
     /// The place of `permit`, taken now by a request that asked for one at `asked`: its wait is
     /// counted.
     fn place(&self, permit: OwnedSemaphorePermit, asked: Instant) -> Place {
@@ -405,6 +403,8 @@ impl Connections {
         self.shared.recorded.held.of(op)
     }
 
+    /// Counts a request that got no connection in `count`, logs it if its count is 1 or a power
+    /// of two, and gives its error.
     fn refuse(&self, count: &AtomicU64, why: NoConnection) -> ObjectStoreError {
         let shared = &*self.shared;
         let refused = count.fetch_add(1, Ordering::Relaxed) + 1;
