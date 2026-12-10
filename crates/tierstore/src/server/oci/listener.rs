@@ -231,10 +231,12 @@ impl OciListener {
     }
 
     /// This listener, its connections and its waits for a free slot reported to `manager`, the
-    /// process's, into the same account as the S3 front's (`bounds.rs`).
+    /// process's, into the same account as the S3 front's (`bounds.rs`); and the front's detached
+    /// calls, into the same account as the S3 front's (`detached.rs`).
     #[must_use]
     pub(crate) fn reporting_to(mut self, manager: &tierstore_limits::Manager) -> Self {
         self.shared.report_to(manager);
+        self.front.metrics.bounds.slots.report_to(manager);
         self
     }
 

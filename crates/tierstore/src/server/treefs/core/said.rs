@@ -214,7 +214,8 @@ impl Core {
     /// What the thread that detaches idle trees does at each look besides (`core/implicit.rs`):
     /// tells the node how many files of the cache this process holds open and how many opens
     /// failed for lack of descriptors since it started (`descriptors`, for the node's metrics: a
-    /// total, so a report lost loses nothing the next one carries), and how long its opens took and
+    /// total, so a report lost loses nothing the next one carries; the files open are also the
+    /// core's carve-out of the process's descriptors, `Core::charge_descriptors`), and how long its opens took and
     /// how many wait now (`opens`, `core/opens.rs`, totals too), how long the requests of its
     /// frontend took if one was answered since the last look (`requests`, `core/requests.rs`,
     /// totals too), and the tree lists it holds mapped (`treelists`, `core/lists.rs`, the
@@ -222,10 +223,12 @@ impl Core {
     /// not said whose last line is [`SAY_EVERY_MS`] old, and says the trees in memory if they
     /// changed (`Core::say_memory`, `core/memory.rs`).
     pub(in crate::server::treefs) fn look_around(&self) {
+        let held = self.open_descriptors() as u64;
+        self.charge_descriptors(held);
         let report = Descriptors {
             mount: self.settings.mount_id.clone(),
             process: u64::from(std::process::id()),
-            held: self.open_descriptors() as u64,
+            held,
             short: self.open_files.short(),
         };
         self.fills.report(Report::Descriptors(report));

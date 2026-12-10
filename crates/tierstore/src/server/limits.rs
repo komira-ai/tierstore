@@ -29,16 +29,28 @@
 //!   `oci_front`). Their holders count themselves (a semaphore per endpoint, a count of open
 //!   connections) and are read when `/metricz` is rendered; a take or an accept makes no call to
 //!   the manager.
+//! - **The detached calls.** The budget is [`MAX_DETACHED`] for the S3 front and as many again
+//!   for an OCI front; each front's slots are read when `/metricz` is rendered.
+//! - **What the fs core holds open.** The files of the cache the fs core holds open are one more
+//!   carve-out of the descriptors (user `fs_core`), set to what it holds at each of its looks
+//!   around (`treefs/core/limits.rs`): no constant bounds them, so no number is carved out at start.
+//!
+//! The other bounded tables and memory users report to the same manager where they are made,
+//! each with its own bound as the budget: the spans, pins, known directories, reads and idle tree
+//! bytes of the fs core (`treefs/core/limits.rs`), the record of the put directory's directories
+//! let go of (`treefs/put/let_go.rs`), the bytes of the S3 front's reads (`bounds.rs`), the trees
+//! of records (`local_cache/trees/budget.rs`) and the fetch engine's buffers
+//! (`local_cache/large/fetch_limits.rs`).
 //!
 //! A value that cannot be read is not guessed at silently: the budget falls back to a small
 //! constant (1,024 descriptors, 1 GiB of RAM) and its source says `fallback (unread: <why>)`. Each
 //! budget is logged once at start with its unit and its source (`rlimit`, `rlimit (not raised:
 //! <why>)`, `maxfilesperproc`, `file-max`, `table-share`, `cgroup`, `ram` or the fallback), each
-//! carve-out with its user, and `/metricz` shows the budgets and the carve-outs ([`render`]). The
-//! accounts of the resources an adopter charges or reports are shown whole: the connections, the
-//! placements, the sources and the attachments, and on a node with a read path the descriptors,
-//! the memory and the cache's bytes of its pack entries (`server/local_cache/large/limits.rs`). No
-//! bound is enforced by the charges of the pack entries yet.
+//! carve-out with its user, and `/metricz` shows the budgets and the carve-outs ([`render`]).
+//! The accounts of the resources charged or reported other than the descriptors and the memory are
+//! shown whole; on a node with a read path so are those two and the cache's bytes, which its pack
+//! entries are charged (`server/local_cache/large/limits.rs`). No bound is enforced by the charges
+//! of the pack entries yet.
 //!
 //! What the real descriptors obey is the soft limit: the count of open descriptors
 //! (`process_open_fds`) stays under it. What an account holds may be above or below that
@@ -52,6 +64,7 @@ use std::sync::OnceLock;
 use tierstore_limits::{Manager, Resource, Row, Snapshot};
 
 use crate::server::config::Settings;
+use crate::server::detached::MAX_DETACHED;
 
 /// The descriptors a process is taken to have when its soft limit cannot be read.
 pub(in crate::server) const FALLBACK_DESCRIPTORS: u64 = 1024;
@@ -672,6 +685,12 @@ impl Machine {
                 self.carved_for("front")
                     .saturating_add(self.carved_for("oci_front")),
                 "settings",
+            )
+            // The detached calls: the S3 front's slots and, with an OCI front, its own as many.
+            .budget(
+                Resource::DetachedSlots,
+                count(MAX_DETACHED) * (1 + u64::from(self.carved_for("oci_front") > 0)),
+                "constant",
             )
             .build();
         for (user, n) in &self.carves {

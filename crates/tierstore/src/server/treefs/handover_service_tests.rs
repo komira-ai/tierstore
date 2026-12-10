@@ -41,13 +41,19 @@ struct One {
     rig: Rig,
 }
 
-/// [`One`], in a scratch directory called `name`.
+/// [`One`], in a scratch directory called `name`, on a connection that cannot send requests again.
 fn one(name: &str) -> One {
+    one_over(name, false)
+}
+
+/// [`One`], in a scratch directory called `name`, on a connection that can send requests again
+/// with `resend` (`FUSE_HAS_RESEND`).
+fn one_over(name: &str, resend: bool) -> One {
     let rig = Rig::new(name, sample());
     let settings = rig.settings();
     init_record::write(
         &rig.runtime,
-        &Record::first(outcome(false), "mount-1".to_owned()),
+        &Record::first(outcome(resend), "mount-1".to_owned()),
     )
     .unwrap();
     let (device, kernel) = pair();
@@ -187,6 +193,58 @@ async fn the_new_reads_the_device_only_after_bye() {
     assert_eq!(old.kernel.reply().unique, 2);
 }
 
+/// Asserts the take-over of a connection that can send requests again: from the old instance's
+/// hold on, an error of a request it parked is left to the successor, and the successor, after
+/// `bye`, first sends the kernel `FUSE_NOTIFY_RESEND` (the header alone, code 7), then reads and
+/// answers a request sent again (the resend bit set in its id). It would catch a successor that
+/// leaves waiting the requests its predecessor read and did not answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_successor_that_can_asks_the_kernel_to_send_again_what_it_did_not_answer() {
+    let old = one_over("tfs-svc-resend", true);
+    old.assert_answers(1);
+    let mut taken = take_one(&old, Box::new(|_| Ok(()))).await;
+    assert!(old.running.core().leaves(), "left to the successor");
+    let next = successor(&old, &mut taken);
+    let _predecessor = within("bye", taken.ready.take().unwrap().send_keeping())
+        .await
+        .unwrap();
+    old.kernel.assert_silent();
+    next.start_reading().unwrap();
+    let note = old.kernel.reply();
+    assert_eq!((note.unique, note.error, note.body.len()), (0, 7, 0));
+    let again = 2 | (1 << 63);
+    old.kernel.getattr(again, ino::ROOT);
+    let reply = old.kernel.reply();
+    assert_eq!((reply.unique, reply.error), (again, 0));
+    old.kernel.assert_silent();
+}
+
+/// Asserts the resume of an old instance on a connection that can send requests again, after a
+/// taker gone before `ready`: with no error left to the successor it asks the kernel for nothing,
+/// and the errors are written again; with one left (counted at `Core::leaves`) it first sends
+/// `FUSE_NOTIFY_RESEND`, so the request whose error it did not write is sent again and answered.
+/// It would catch an old instance that serves on with a request left waiting for ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resume_asks_the_kernel_again_for_the_requests_it_left() {
+    let old = one_over("tfs-svc-resume-resend", true);
+    let taken = take_one(&old, Box::new(|_| Ok(()))).await;
+    drop(taken);
+    old.assert_answers(1);
+    assert!(!old.running.core().leaves(), "written again");
+    old.socket_again().await;
+
+    let taken = take_one(&old, Box::new(|_| Ok(()))).await;
+    // An error the instance found for a parked request after its hold: not written.
+    assert!(old.running.core().leaves());
+    drop(taken);
+    let note = old.kernel.reply();
+    assert_eq!((note.unique, note.error, note.body.len()), (0, 7, 0));
+    assert!(old.running.reading(), "resumed");
+    assert!(!old.running.core().leaves());
+    old.assert_answers(2);
+    old.serving.abort();
+}
+
 impl One {
     /// Asserts that a request `unique` is answered.
     fn assert_answers(&self, unique: u64) {
@@ -225,6 +283,8 @@ async fn a_taker_gone_before_ready_leaves_the_old_resuming_and_one_gone_after_re
     let old = one("tfs-svc-gone");
     let taken = take_one(&old, Box::new(|_| Ok(()))).await;
     assert!(!old.running.reading());
+    // Where the kernel cannot send requests again, no error is left to the successor.
+    assert!(!old.running.core().leaves());
     drop(taken);
     old.assert_answers(1);
     assert!(old.running.reading(), "resumed");

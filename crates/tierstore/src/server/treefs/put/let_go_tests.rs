@@ -136,3 +136,45 @@ fn past_the_most_it_holds_the_record_forgets_the_first_let_go_of() {
     assert!(record.take(5).is_some());
     assert_eq!(record.forgotten(), 2);
 }
+
+/// Asserts that the record's account is its bound and the directories in it, all in use, read at
+/// each export after every change: one noted, one whose last lookup was forgotten, one taken back,
+/// those past the bound and those past their age forgotten; that `/metricz` renders them under the
+/// label `let_go_record`; and that a record dropped reads as empty. Catches a count not kept after
+/// one of the five changes, an account left off the page, and a manager that keeps the record
+/// alive.
+#[test]
+fn let_go_record_rows_report_budget_held_in_use() {
+    let limits = tierstore_limits::Manager::unlimited();
+    let mut record = LetGo::default();
+    record.report_to(&limits);
+    let numbers = || {
+        let row = limits.row(tierstore_limits::Resource::LetGoRecord);
+        (row.budget, row.held, row.in_use)
+    };
+    let most = MOST_LET_GO as u64;
+    assert_eq!(numbers(), (most, 0, 0));
+    for ino in 1..=4 {
+        record.note(ino, ("cas/b", Some(1), false), 10);
+    }
+    assert_eq!(numbers(), (most, 4, 4));
+    let page = crate::server::runtime::limits::render(&limits);
+    for line in [
+        format!("tierstore_resource_budget{{resource=\"let_go_record\"}} {most}"),
+        "tierstore_resource_held{resource=\"let_go_record\"} 4".to_owned(),
+        "tierstore_resource_in_use{resource=\"let_go_record\"} 4".to_owned(),
+    ] {
+        assert!(page.lines().any(|l| l == line), "{line}\n{page}");
+    }
+    record.forget(1, 1);
+    assert_eq!(numbers(), (most, 3, 3));
+    assert!(taken(&mut record, 2).is_some());
+    assert_eq!(numbers(), (most, 2, 2));
+    record.most = 2;
+    record.note(5, ("cas/c", None, false), LET_GO_KEPT);
+    assert_eq!(numbers(), (most, 2, 2));
+    assert_eq!(record.expire(LET_GO_KEPT + 10), 1);
+    assert_eq!(numbers(), (most, 1, 1));
+    drop(record);
+    assert_eq!(numbers(), (most, 0, 0));
+}

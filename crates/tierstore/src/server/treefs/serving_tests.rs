@@ -22,12 +22,109 @@ fn stopped_readers_are_stopped_once_and_start_again_where_they_were() {
     serving.stop_reading();
     kernel.getattr(2, ino::ROOT);
     kernel.assert_silent();
-    serving.restart(&rig.core, &settings).unwrap();
+    serving.restart(&rig.core, &settings, false).unwrap();
     assert_eq!(kernel.reply().unique, 2);
     assert_eq!(serving.outcome(), outcome);
     // A connection that was set up without resend is not asked to send anything again.
     assert!(!serving.resend_failed());
     kernel.assert_silent();
+}
+
+/// Asserts the restart of a successor after `bye` on a connection that can resend: the kernel is
+/// first sent `FUSE_NOTIFY_RESEND` (the header alone, code 7), before any reader reads, and a
+/// request it then sends again, with the resend bit, is answered once under that id. It would catch
+/// a successor that leaves the requests its predecessor read and did not answer waiting.
+#[test]
+fn a_restart_with_resend_asks_the_kernel_first_and_answers_what_it_sends_again() {
+    let rig = Rig::new("tfs-serving-resend", sample());
+    let settings = rig.settings();
+    let (device, kernel) = fakedev::pair();
+    let mut serving = Serving::adopt(
+        &rig.core,
+        &settings,
+        device,
+        fakedev::outcome(true),
+        (None, false),
+    )
+    .unwrap();
+    kernel.assert_silent();
+    serving.stop_reading();
+    // Queued before the restart: read only after the notification.
+    kernel.getattr(3, ino::ROOT);
+    serving.restart(&rig.core, &settings, true).unwrap();
+    let note = kernel.reply();
+    assert_eq!((note.unique, note.error, note.body.len()), (0, 7, 0));
+    assert_eq!(kernel.reply().unique, 3);
+    let again = 4 | (1 << 63);
+    kernel.getattr(again, ino::ROOT);
+    let reply = kernel.reply();
+    assert_eq!((reply.unique, reply.error), (again, 0));
+    kernel.assert_silent();
+    assert!(!serving.resend_failed());
+}
+
+/// Asserts that a restart that is not asked to resend (the predecessor's own resume after a
+/// hand-over that did not complete) sends the kernel nothing, even where the connection could:
+/// the requests its readers left parked are its own to answer, and a resend would run them twice.
+#[test]
+fn a_restart_without_resend_asks_nothing_where_the_kernel_could_send_again() {
+    let rig = Rig::new("tfs-serving-noresend", sample());
+    let settings = rig.settings();
+    let (device, kernel) = fakedev::pair();
+    let mut serving = Serving::adopt(
+        &rig.core,
+        &settings,
+        device,
+        fakedev::outcome(true),
+        (None, false),
+    )
+    .unwrap();
+    serving.stop_reading();
+    serving.restart(&rig.core, &settings, false).unwrap();
+    kernel.getattr(5, ino::ROOT);
+    assert_eq!(kernel.reply().unique, 5);
+    kernel.assert_silent();
+    assert!(!serving.resend_failed());
+}
+
+/// Asserts that a restart with resend on a connection set up without it (a kernel before Linux 6.9)
+/// sends nothing and is not a failed resend, and that one whose notification the kernel refuses
+/// says so ([`Serving::resend_failed`]), which the successor's watch of unanswered requests reads.
+#[test]
+fn a_resend_the_connection_cannot_make_is_skipped_and_one_refused_is_said() {
+    let rig = Rig::new("tfs-serving-resend-none", sample());
+    let settings = rig.settings();
+    let (device, kernel) = fakedev::pair();
+    let mut serving = Serving::adopt(
+        &rig.core,
+        &settings,
+        device,
+        fakedev::outcome(false),
+        (None, false),
+    )
+    .unwrap();
+    serving.stop_reading();
+    serving.restart(&rig.core, &settings, true).unwrap();
+    kernel.getattr(6, ino::ROOT);
+    assert_eq!(kernel.reply().unique, 6);
+    kernel.assert_silent();
+    assert!(!serving.resend_failed());
+
+    let (device, kernel) = fakedev::pair();
+    let mut serving = Serving::adopt(
+        &rig.core,
+        &settings,
+        device,
+        fakedev::outcome(true),
+        (None, false),
+    )
+    .unwrap();
+    serving.stop_reading();
+    // The kernel's end is gone, so the notification cannot be written.
+    drop(kernel);
+    serving.restart(&rig.core, &settings, true).unwrap();
+    assert!(serving.resend_failed());
+    serving.stop_reading();
 }
 
 /// Asserts that ending a serving that did not make its mount stops its readers rather than
