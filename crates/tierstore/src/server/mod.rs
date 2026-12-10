@@ -377,6 +377,9 @@ mod drain_switch_tests;
 mod drain_tests;
 mod first_beat;
 mod first_format;
+mod flush;
+#[cfg(test)]
+mod flush_tests;
 mod front;
 mod front_counts;
 pub mod gc;
@@ -912,6 +915,9 @@ impl Server {
             ops::refuse_unsigned_overrides(parts)?;
         }
         let signed = auth::verify(&self.config, parts)?;
+        if hosted.is_none() && flush::asked(&parts.method, parts.uri.path()) {
+            return self.flush(parts, &signed, body).await;
+        }
         let reads = matches!(parts.method, Method::GET | Method::HEAD);
         if self.config.cache.is_some() && !self.config.cache_writes && !reads {
             return Err(S3Error::read_cache());
@@ -963,9 +969,13 @@ impl Server {
             (None, Role::Full) => ops::Writes::Full,
             (None, _) => ops::Writes::Creates,
         };
-        let writing = |behind| ops::Writing { writes, behind };
+        let writing = |route: ops::ack::Route| ops::Writing {
+            writes,
+            behind: route.behind,
+            barrier: route.barrier,
+        };
         let dispatch =
-            |target, behind| self.dispatch(parts, target, &query, reader, check, writing(behind));
+            |target, route| self.dispatch(parts, target, &query, reader, check, writing(route));
         ops::ack::answered(&self.config, parts, target, dispatch).await
     }
 
