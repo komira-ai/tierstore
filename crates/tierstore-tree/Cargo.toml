@@ -36,7 +36,8 @@ rustix = { workspace = true, features = ["fs", "param"] }
 thiserror.workspace = true
 # The rig's entry store and server (`testing`).
 tierstore-entry = { workspace = true, optional = true }
-# The ids, the wait outcomes and the cell size of the read path.
+# The ids, the wait outcomes and the cell size of the read path; the entry store, the clock and the
+# touch epochs of recency.
 tierstore-fetch-api.workspace = true
 # The reader of the L2 list: the checks at open, and the decoding of one record.
 tierstore-list.workspace = true

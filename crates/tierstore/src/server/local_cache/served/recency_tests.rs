@@ -6,6 +6,11 @@
 //! Each test reads the cold item first and the one the evictor would take on a tie of stamps (the
 //! first by pack and group) last, so an eviction by pack order and not by recency fails it.
 
+#![expect(
+    clippy::expect_used,
+    reason = "test helpers: the module is cfg(all(test, linux)), which allow-expect-in-tests does not see"
+)]
+
 use std::sync::Arc;
 
 use tierstore_entry::inproc::InProcEntry;

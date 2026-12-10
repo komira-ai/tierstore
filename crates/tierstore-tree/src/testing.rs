@@ -30,7 +30,7 @@ use tierstore_testkit::dir::TestDir;
 use tokio::net::UnixStream;
 use tokio::runtime::Runtime;
 
-use crate::{Image, ImageOptions, Tree, TreeConfig};
+use crate::{Image, ImageOptions, Recency, Tree, TreeConfig};
 
 /// The client of every tree a rig opens.
 pub const CLIENT: ClientId = ClientId(7);
@@ -271,12 +271,25 @@ impl Rig {
         )
     }
 
-    /// The tree, opened for [`CLIENT`] with every pack open.
+    /// The tree, opened for [`CLIENT`] with every pack open, stamping the recency of its reads
+    /// through the rig's store on [`Rig::clock`].
     ///
     /// # Panics
     /// If it does not open.
     #[must_use]
     pub fn tree(&self, options: ImageOptions) -> Tree {
+        self.bare_tree(options).with_recency(Recency {
+            entries: self.store.clone(),
+            clock: Arc::new(self.clock.clone()),
+        })
+    }
+
+    /// The tree as [`Rig::tree`] opens it, with no recency: its reads stamp nothing.
+    ///
+    /// # Panics
+    /// If it does not open.
+    #[must_use]
+    pub fn bare_tree(&self, options: ImageOptions) -> Tree {
         let image = self.image(options);
         let config = TreeConfig {
             tree: tree_ref(),
