@@ -5,7 +5,7 @@
 use rustix::io::Errno;
 
 use super::super::testing::{OWNER, SpaceRig};
-use super::{Dir, PutAttr, PutItem, PutSpace, dir_ino};
+use super::{PutAttr, PutItem, PutSpace, dir_ino};
 use crate::server::treefs::ino::{self, PutIno};
 
 /// The inode number of the directory `path`, looked up from `put/` name by name, as the kernel
@@ -181,14 +181,9 @@ fn two_directories_of_one_number_are_refused() {
     let rig = SpaceRig::new("put-space-collide");
     let space = &rig.space;
     let b = walk(space, "cas/b");
-    let _ = space.state.lock().unwrap().dirs.insert(
-        dir_ino("cas/b/one"),
-        Dir {
-            path: "cas/b/two".to_owned(),
-            lookups: Some(1),
-            made: false,
-        },
-    );
+    let ino = dir_ino("cas/b/one");
+    let dir = space.told(ino, "cas/b/two".to_owned(), (Some(1), false), 0);
+    let _ = space.state.lock().unwrap().dirs.insert(ino, dir);
     assert_eq!(space.lookup(b, "one"), Err(Errno::IO));
     assert_eq!(
         warnings.text(),
@@ -213,14 +208,9 @@ fn a_directory_is_let_go_when_the_kernel_forgets_it() {
     assert_eq!(space.getattr(x), Err(Errno::STALE));
     space.forget(ino::put_file(1), 1);
     space.forget(dir_ino("cas/b/never"), 1);
-    let _ = space.state.lock().unwrap().dirs.insert(
-        dir_ino("cas/b/kept"),
-        Dir {
-            path: "cas/b/kept".to_owned(),
-            lookups: None,
-            made: false,
-        },
-    );
+    let ino = dir_ino("cas/b/kept");
+    let dir = space.told(ino, "cas/b/kept".to_owned(), (None, false), 0);
+    let _ = space.state.lock().unwrap().dirs.insert(ino, dir);
     space.forget(dir_ino("cas/b/kept"), 100);
     assert!(space.getattr(dir_ino("cas/b/kept")).is_ok());
 }

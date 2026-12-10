@@ -3,6 +3,8 @@
 
 use std::time::Duration;
 
+use tierstore_limits::{Refusal, Resource, Why};
+
 use super::files::{RECORDS, SOURCES, placement_file};
 use super::testing::{Bench, built, fs_at, s3_at, tree_path};
 use super::{CreateError, CreateRequest, Created, Location, PlacementId, TreesConfig};
@@ -243,7 +245,14 @@ async fn a_create_that_cannot_be_made_is_refused_by_kind() {
     };
     assert_eq!(
         bench.store.create(more).unwrap_err(),
-        CreateError::TooMany(1)
+        CreateError::TooMany(Refusal {
+            resource: Resource::Placements,
+            budget: 1,
+            held: 1,
+            needed: 1,
+            in_use: 1,
+            why: Why::Full,
+        })
     );
 
     let bench = Bench::new("trees-refuse-child").await;

@@ -500,15 +500,14 @@ pub(super) async fn serve_front(
     // Polled by a start that waits for the lock of its mount, and by the fronts once they serve.
     #[cfg(target_os = "linux")]
     let mut stop: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(stop);
+    let limits = super::runtime::limits::manager();
     let trees = fronts
         .trees
-        .map(|trees| TreeStore::open(cache.clone(), trees))
+        .map(|trees| TreeStore::open_with(cache.clone(), trees, limits.clone()))
         .transpose()
         .map_err(|why| {
-            format!(
-                "opening the trees at {}: {why}",
-                cache.config().path.display()
-            )
+            let path = cache.config().path.display();
+            format!("opening the trees at {path}: {why}")
         })?;
     config.trees.clone_from(&trees);
     fronts.times.done("reading the trees");

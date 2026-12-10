@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
+use tierstore_limits::{Charge, Refusal};
 
 use super::super::PinAnswer;
 use super::TreeStore;
@@ -150,9 +151,10 @@ pub enum CreateError {
         /// The limit.
         max: u64,
     },
-    /// `trees.max_placements` placements are alive.
-    #[error("too many placements: {0} are alive")]
-    TooMany(usize),
+    /// Every slot of the placements' account (`trees.max_placements`) is held by a placement in
+    /// use: the refusal names the budget, what is held and what was needed (`placements.rs`).
+    #[error("too many placements: {0}")]
+    TooMany(Refusal),
     /// The tree of records is new to the store, and the trees of records the store holds, with
     /// it, would hold more than the budget of the version 1 trees (`budget.rs`).
     #[error(
@@ -523,13 +525,16 @@ impl TreeStore {
             return Err(why);
         }
         let old = state.placements.get(&id);
-        if old.is_none() && state.placements.len() >= config.max_placements {
-            return Err(CreateError::TooMany(state.placements.len()));
-        }
+        // A released placement of the same tree at the same places that something still holds is
+        // made again in its slot; any other takes a new one, or is refused.
+        let lease = match old {
+            Some(_) => shared.limits.fixed(Charge::EMPTY),
+            None => shared.charge_placement()?,
+        };
         let (created_ms, attachments, reads) = old.map_or((now, Default::default(), 0), |old| {
             (old.created_ms, old.attachments.clone(), old.reads)
         });
-        let placement = Placement {
+        let mut placement = Placement {
             id: id.clone(),
             tree: root,
             locations: at,
@@ -538,6 +543,7 @@ impl TreeStore {
             released: false,
             attachments,
             reads,
+            lease,
         };
         let new_tree = !state.trees.contains_key(&root);
         let mut pins = PinAnswer::default();
@@ -571,6 +577,9 @@ impl TreeStore {
         }
         for location in &placement.locations {
             state.table.insert(location.key(), id.clone());
+        }
+        if let Some(old) = state.placements.get_mut(&id) {
+            std::mem::swap(&mut old.lease, &mut placement.lease);
         }
         state.placements.insert(id, placement);
         Ok(Created {

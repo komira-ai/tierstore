@@ -203,6 +203,7 @@ pub(super) fn core_of(
         table,
         &settings.runtime_dir,
     ));
+    core.use_limits(crate::server::runtime::limits::manager().clone());
     let saved =
         Attachments::saved(&settings.runtime_dir).map_err(io("reading the attachments file"))?;
     let restored = saved.len();

@@ -107,6 +107,7 @@ mod queued;
 mod roots;
 mod service;
 mod serving;
+mod slots;
 mod socket;
 mod sources;
 mod timings;
@@ -169,6 +170,8 @@ mod served_handover_tests;
 mod served_tests;
 #[cfg(test)]
 mod service_tests;
+#[cfg(test)]
+mod slots_tests;
 #[cfg(test)]
 mod sources_tests;
 #[cfg(test)]

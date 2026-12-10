@@ -2,7 +2,6 @@
 //! the wait for the release of the file and for another commit of the key, the deadline, the
 //! renames that are not commits, the abort, the sweep, and what a successor is handed.
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -482,7 +481,7 @@ fn the_sweep_runs_unless_held() {
 #[test]
 fn the_sweep_thread_sweeps_and_ends_with_the_space() {
     let rig = SpaceRig::new("put-commit-sweeper");
-    let space = Arc::new(rig.space);
+    let space = rig.space;
     let dir = nonce(&space);
     let _ = staged(&space, dir, "a.part", b"a");
     rig.rig.clock.advance(43_200_000);

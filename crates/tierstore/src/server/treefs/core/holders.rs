@@ -3,6 +3,8 @@
 //! attachments of runs and the commits of renames that run, and the numbers the table of trees has
 //! given (`local_cache/fs_holders.rs`).
 
+use tierstore_limits::Manager;
+
 use crate::server::local_cache::fs_holders::{Holder, HolderReport};
 
 use super::super::attach::{Failure, MOST_FAILURES};
@@ -31,6 +33,12 @@ impl Core {
 }
 
 impl Core {
+    /// Charges the attachments of runs to `limits`, the process's resource manager, from now on:
+    /// given at the start, before the file's attachments are made again.
+    pub(in crate::server::treefs) fn use_limits(&self, limits: Manager) {
+        self.state().attachments.set_limits(limits);
+    }
+
     /// Records `failure` for every attachment of the tree `number` (`Attachments::fail`), and tells
     /// the node when the tree held [`MOST_FAILURES`] and did not keep it.
     pub(in crate::server::treefs) fn record_failure(&self, number: u64, failure: &Failure) {
