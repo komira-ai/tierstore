@@ -434,6 +434,12 @@ impl NodeFs {
         self.core.report_tree_lists();
     }
 
+    /// Ends the READs of served trees still parked, unanswered, for the successor the kernel sends
+    /// them to again (`TreeReads::leave`): how many.
+    pub(super) fn leave_parked(&self) -> u64 {
+        self.reads.as_ref().map_or(0, TreeReads::leave)
+    }
+
     /// The requests parked on the fetches and not answered yet.
     #[cfg(test)]
     pub(super) fn parked(&self) -> usize {

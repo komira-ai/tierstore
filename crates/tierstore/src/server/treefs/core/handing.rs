@@ -13,7 +13,10 @@
 //! On a connection that cannot send requests again (no `FUSE_HAS_RESEND`, Linux before 6.9) the
 //! stop that follows waits for each request still parked, by its own time. On a connection that
 //! can, what is still parked once the readers stop is left to the successor, which asks the kernel
-//! to send it again before it reads (`Serving::restart`). From the hold of the core on
+//! to send it again before it reads (`Serving::restart`): a READ of a served tree still parked is
+//! ended then, unanswered (`TreeReads::leave`), since waiting on by its own bound it would hold the
+//! session of its tree, and with it the hand-off of the trees and of the cache's write role, which
+//! the successor's lookups of placements wait for; it counts as left. From the hold of the core on
 //! ([`Core::leave_errors`]) an error the node's requests (`node_fs.rs`) would be answered with is
 //! not written ([`Core::leaves`]): it may only say that the successor holds the table of tree
 //! numbers now (`core/implicit.rs`). An answer this process writes before the successor's ask is
@@ -132,6 +135,12 @@ impl Core {
             let _ = self.handing.left.fetch_add(1, Ordering::SeqCst);
         }
         leaving
+    }
+
+    /// Counts `left` requests more as left to the successor: the READs parked that the stop of a
+    /// hand-over ended unanswered (`TreeReads::leave`).
+    pub(in crate::server::treefs) fn count_left(&self, left: u64) {
+        let _ = self.handing.left.fetch_add(left, Ordering::SeqCst);
     }
 
     /// The requests left to a successor in the last hand-over: a process that serves on after a

@@ -479,6 +479,9 @@ impl Running {
         // trees now) is not written. Set after the readers' hand-over, before which a replier
         // dropped unanswered would write `EIO`: an error found between the two is written.
         self.core.leave_errors(parts.serving.resends());
+        // The READs still parked are the successor's too: ended here unanswered, so that none
+        // holds the hand-off of the trees and of the cache's write role for its own bound.
+        self.core.count_left(parts.serving.leave_parked());
         // From here the successor numbers trees and owns the pins of this mount: no idle tree is
         // detached (an unpin of a tree the successor pinned again) until a resume.
         self.core.hold(true);

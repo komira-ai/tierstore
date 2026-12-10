@@ -320,6 +320,13 @@ impl Serving {
         self.fs.drain(!self.resends());
     }
 
+    /// Ends the READs still parked after [`Serving::stop_reading`], unanswered, for the successor
+    /// the kernel sends them to again (`NodeFs::leave_parked`): how many. Where the kernel cannot
+    /// send them again the stop waited for each, and none is left.
+    pub(super) fn leave_parked(&self) -> u64 {
+        self.fs.leave_parked()
+    }
+
     /// Serves the connection again after [`Serving::stop_reading`], from the same descriptor and
     /// outcome. With `resend`, where the connection can, the kernel is first asked to send again
     /// the requests the readers before read and did not answer: the successor of a hand-over, once

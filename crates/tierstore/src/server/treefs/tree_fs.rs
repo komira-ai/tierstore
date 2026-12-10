@@ -107,6 +107,8 @@ pub(in crate::server) struct TreeReads {
     /// When the drain or the settle that runs began ([`TreeReads::drain`],
     /// [`TreeReads::settle_begins`]); none while none runs.
     draining: Arc<tokio::sync::watch::Sender<Option<tokio::time::Instant>>>,
+    /// Whether the READs parked are left to a hand-over's successor ([`TreeReads::leave`]).
+    leaving: Arc<tokio::sync::watch::Sender<bool>>,
 }
 
 /// The bounds of a parked READ's wait: the longest from when it parked, and the longest once a
@@ -172,6 +174,7 @@ impl TreeReads {
             answered: Arc::new(AtomicU64::new(0)),
             parked: Arc::new(Parked::default()),
             draining: Arc::new(tokio::sync::watch::Sender::new(None)),
+            leaving: Arc::new(tokio::sync::watch::Sender::new(false)),
         }
     }
 
@@ -201,6 +204,7 @@ impl TreeReads {
                     answered: Arc::clone(&self.answered),
                     bounds: self.bounds,
                     draining: self.draining.subscribe(),
+                    leaving: self.leaving.subscribe(),
                     say: self.say.clone(),
                     _parked: self.parked.enter(),
                 };
@@ -273,6 +277,31 @@ impl TreeReads {
         }
         drop(count);
         self.draining.send_replace(None);
+    }
+
+    /// Ends every READ parked now, unanswered, and returns how many: for a hand-over's successor
+    /// that asks the kernel to send them again, once the readers stopped, after which a READ
+    /// dropped unanswered writes nothing (`tsfuse::Replier`). Waiting on here by its own bound, a
+    /// READ would hold the session of its tree, and with it the hand-off of the trees and of the
+    /// cache's write role, which the successor's lookups of placements wait for.
+    pub(in crate::server) fn leave(&self) -> u64 {
+        let mut count = self
+            .parked
+            .count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let left = *count;
+        self.leaving.send_replace(true);
+        while *count > 0 {
+            count = self
+                .parked
+                .none
+                .wait(count)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        drop(count);
+        self.leaving.send_replace(false);
+        left
     }
 }
 
@@ -440,6 +469,8 @@ struct ParkedRead {
     bounds: Bounds,
     /// When the drain of the reads that runs began, if one does.
     draining: tokio::sync::watch::Receiver<Option<tokio::time::Instant>>,
+    /// Whether the READs parked are left to a hand-over's successor.
+    leaving: tokio::sync::watch::Receiver<bool>,
     say: Option<SayEio>,
     _parked: ParkedGuard,
 }
@@ -458,6 +489,7 @@ async fn parked(read: ParkedRead, mut replier: Replier, mut wait: Wait) {
         answered,
         bounds,
         mut draining,
+        mut leaving,
         say: said,
         _parked,
     } = read;
@@ -474,6 +506,9 @@ async fn parked(read: ParkedRead, mut replier: Replier, mut wait: Wait) {
                     // The session answered the INTERRUPT with `EINTR`; the replier writes nothing
                     // more.
                     () = cancel.cancelled() => return,
+                    // Left to the successor, which the kernel sends the READ to again: the
+                    // replier, dropped, writes nothing.
+                    _ = leaving.wait_for(|left| *left) => return,
                     // The end passed: the READ is answered as a fill that failed.
                     () = until(end.at) => {
                         answer(replier, Err(Errno::EIO));

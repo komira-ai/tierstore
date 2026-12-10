@@ -550,3 +550,29 @@ fn a_settle_waits_for_the_parked_reads_only_while_time_is_left() {
     assert_eq!((msg.unique, msg.errno()), (unique, EIO));
     assert_eq!(h.fs.stats().parked_answered, 1);
 }
+
+/// Asserts that leaving the parked READs to a hand-over's successor ends each at once, unanswered
+/// by the READ itself: `leave` counts the one parked, none is answered by its wait or said, none
+/// is parked after it (a settle with no time left settles), the replier dropped unanswered is
+/// what writes (here `EIO`, the session not handed over; after a hand-over it writes nothing), and
+/// the READs parked later wait again. With none parked, `leave` counts none. Catches a stop that
+/// leaves the READs waiting by their own bound, holding the hand-off of the trees.
+#[test]
+fn leaving_the_parked_reads_ends_each_at_once_unanswered() {
+    let hour = Duration::from_secs(3600);
+    let mut h = Harness::new("leave", &sample());
+    let said = Said::default();
+    h.fs.say_into((Some(hour), Some(hour)), said.hook());
+    assert_eq!(h.fs.reads.leave(), 0);
+    let cc = h.resolve("bin/cc").nodeid;
+    let (unique, handled) = h.submit(READ, cc, &read_body(0, 4096));
+    assert!(matches!(handled, Handled::Parked));
+    h.rig.until_parked(0, 1);
+    assert_eq!(h.fs.reads.leave(), 1);
+    assert!(h.fs.reads.settle_begins().settle(&|| Duration::ZERO));
+    assert_eq!(h.fs.stats().parked_answered, 0);
+    assert!(said.take().is_empty());
+    let msg = h.recv();
+    assert_eq!((msg.unique, msg.errno()), (unique, EIO));
+    assert!(!*h.fs.reads.leaving.borrow());
+}
