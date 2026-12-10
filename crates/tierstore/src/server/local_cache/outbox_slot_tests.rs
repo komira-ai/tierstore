@@ -97,8 +97,20 @@ impl Front {
 
     /// A call on `uri` (the path after the bucket), signed with the full key.
     async fn call(&self, method: &str, uri: &str, extra: &[(&str, &str)], body: &[u8]) -> Reply {
-        let uri = format!("/{BUCKET}{uri}");
-        let request: Request<Full<Bytes>> = sign(&self.config, method, &uri, extra, body);
+        self.call_on(method, &format!("/{BUCKET}{uri}"), extra, body)
+            .await
+    }
+
+    /// A flush of every record, waiting at most a millisecond.
+    async fn flush(&self) -> Reply {
+        let body = br#"{"deadline_ms":1}"#;
+        self.call_on("POST", "/_tierstore/v1/flush", &[], body)
+            .await
+    }
+
+    /// A call on the path `uri`, signed with the full key.
+    async fn call_on(&self, method: &str, uri: &str, extra: &[(&str, &str)], body: &[u8]) -> Reply {
+        let request: Request<Full<Bytes>> = sign(&self.config, method, uri, extra, body);
         let response = self.server.handle(request).await;
         let (parts, body) = response.into_parts();
         let bytes = body.collect().await.unwrap().to_bytes();
@@ -295,8 +307,10 @@ async fn a_hand_over_loses_no_page_write_and_waits_for_copies_in_flight() {
 /// A cache that loses its lock (its lock file replaced) stops its outbox for the rest of the
 /// process: it takes no write behind, writes no key under the open prefix, and starts no copy;
 /// the copy in flight answers, and nothing of its passing is written to a directory another
-/// process may hold now: the records stay for the process that takes the lock. Catches two
-/// processes copying one outbox after a lost lock.
+/// process may hold now: the records stay for the process that takes the lock. A flush there is
+/// answered as where the outbox is not open, and waits for none of the records it no longer
+/// orders. Catches two processes copying one outbox after a lost lock, and a flush or barrier
+/// that waits on records no copier of the process will pass.
 #[tokio::test]
 async fn a_cache_that_loses_its_lock_stops_its_outbox() {
     let rig = rig("tsoutbox-lost");
@@ -318,6 +332,17 @@ async fn a_cache_that_loses_its_lock_stops_its_outbox() {
     .await;
     let floor = cache.outbox().unwrap().floor();
     refused(&front.put("wb/c", &[PAGE], b"late").await, "after the loss");
+    // A flush waits for no record the process no longer orders.
+    let flushed = front.flush().await;
+    assert_eq!(
+        flushed.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        flushed.body
+    );
+    let text = "This tierstore does not hold the lock of its cache directory now, so its outbox \
+                is not open; retry after a moment.";
+    assert!(flushed.body.contains(text), "{}", flushed.body);
     gate.add_permits(10);
     front.running.await.unwrap();
     assert_eq!(

@@ -1,9 +1,12 @@
 //! DeleteObjects (`POST /<bucket>?delete`): up to 1000 keys in one call, each deleted by the
 //! single-key path ([`Backend::delete`](crate::Backend::delete)), with a result for each. A key
 //! whose policy writes it behind is deleted in the outbox, as a single delete of it would be
-//! (`ops::behind`), and a key with a record in the outbox that is not deleted there is
-//! `SlowDown`: its delete through would go around the record. So is a key under an open prefix in
-//! a process that does not own the outbox (it does not hold the cache lock).
+//! (`ops::behind`). On a node with an outbox, the delete of every other key whose policy sets no
+//! level, `hot` or `cold` is a barrier, as a single delete of it is: it is sent once the records of
+//! its order group and of its key, committed before the call arrived, have passed, and is
+//! `SlowDown` when the barrier gives up. A key with a record in the outbox whose delete is neither
+//! is `SlowDown`: its delete through would go around the record. So is the delete of a key under
+//! an open prefix in a process that does not own the outbox (it does not hold the cache lock).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -17,12 +20,13 @@ use hyper::http::request::Parts;
 
 use crate::Error;
 use crate::journal::is_reserved;
+use crate::outbox_copier::{Scope, Seq};
 
 use super::Server;
 use super::detached::detached;
 use super::digests::Algorithm;
-use super::ops::ack::{WriteBehind, behind_of};
-use super::ops::behind::not_owner;
+use super::ops::ack::{Barrier, WriteBehind, barrier_of, behind_of};
+use super::ops::behind::{gave_up, not_owner};
 use super::ops::placed::read_only;
 use super::outbox::node::{Reserve, Slot};
 use super::reply::{Answer, S3Error, xml_answer};
@@ -49,6 +53,9 @@ enum Way {
     Through,
     /// Into the outbox, in this place.
     Behind(WriteBehind, Slot),
+    /// Through the backend, once the records up to this number of the barrier's group and of the
+    /// key have passed.
+    Ordered(Barrier, Seq),
     /// Nowhere: the key has a record in the outbox that a delete through would go around.
     Held,
     /// Nowhere: the key is under this open prefix, and another process owns the outbox.
@@ -62,6 +69,21 @@ async fn delete_one(backend: &dyn crate::Backend, key: &str, way: Way) -> Outcom
         Way::Behind(write, slot) => {
             let behind = &write.behind;
             write.outbox.delete(slot, behind, key).await.map(drop)
+        }
+        Way::Ordered(barrier, upto) => {
+            let outbox = &barrier.outbox;
+            let wait = outbox.barrier_wait();
+            let scope = Scope::Group(barrier.group);
+            match outbox.barrier(&scope, Some(key), upto, wait).await {
+                Ok(_) => backend.delete(key).await,
+                Err(gave) => {
+                    let refusal = gave_up(key, &gave, wait);
+                    return Outcome::Failed {
+                        code: refusal.code(),
+                        message: refusal.message().to_owned(),
+                    };
+                }
+            }
         }
         Way::Held => {
             let why = format!("{key} has a write behind that has not reached the upstream yet");
@@ -196,7 +218,8 @@ impl Server {
 }
 
 impl Server {
-    /// Where the delete of `key` goes: behind where its policy's level and the outbox say so.
+    /// Where the delete of `key` goes: behind where its policy's level and the outbox say so,
+    /// and after its barrier where it is one.
     fn way_of(&self, key: &str) -> Way {
         let cache = self.config.cache.as_ref();
         if let Some(open) = cache.and_then(|cache| cache.unowned_open(key)) {
@@ -209,6 +232,10 @@ impl Server {
                 Reserve::Through => Way::Through,
                 Reserve::NotOwner => Way::NotOwner(write.behind.open.prefix),
             };
+        }
+        if let Some(barrier) = barrier_of(&self.config, key, None) {
+            let upto = barrier.outbox.arrived();
+            return Way::Ordered(barrier, upto);
         }
         match self.outbox() {
             Some(outbox) if outbox.has_record(key) => Way::Held,

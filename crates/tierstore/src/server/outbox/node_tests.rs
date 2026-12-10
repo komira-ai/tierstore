@@ -51,6 +51,7 @@ fn opened(
             prefix: "wb/".to_owned(),
             order: None,
         }],
+        ..OutboxSettings::at("/unused".into())
     };
     let upstream: Arc<dyn Backend> = upstream.clone();
     let clock = Arc::new(TestClock::new());

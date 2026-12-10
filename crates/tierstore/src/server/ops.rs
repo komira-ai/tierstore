@@ -33,6 +33,8 @@ use super::xml::{
 #[path = "ack.rs"]
 pub(super) mod ack;
 mod admit;
+#[cfg(test)]
+mod barrier_tests;
 pub(super) mod behind;
 #[cfg(test)]
 mod behind_tests;
@@ -46,6 +48,8 @@ mod copy_cache_tests;
 mod copy_scoped_tests;
 #[cfg(test)]
 mod copy_tests;
+#[path = "flush.rs"]
+pub(super) mod flush;
 mod landed;
 #[cfg(test)]
 mod pins_keys_tests;
@@ -435,12 +439,13 @@ pub(super) enum Writes<'a> {
     Swaps(&'a str),
 }
 
-/// How a request may write: as its key allows, and behind, where the outbox may take it.
+/// How a request may write: as its key allows, behind, where the outbox may take it, and after
+/// the barrier of its order group, where it is one.
 pub(super) struct Writing<'a> {
     /// What the key allows.
     pub(super) writes: Writes<'a>,
-    /// Where the write goes behind, if it may (`ack::behind_of`).
-    pub(super) behind: Option<ack::WriteBehind>,
+    /// Where the write goes behind and its barrier, if it has them (`ack::Route`).
+    pub(super) route: ack::Route,
 }
 
 impl<'a> Writes<'a> {
@@ -472,7 +477,7 @@ impl Server {
         B::Data: Send,
         B::Error: Into<BoxError>,
     {
-        let Writing { writes, behind } = writing;
+        let Writing { writes, route } = writing;
         let method = parts.method.as_str();
         let setting = bucket::asks_setting(method, &target, query);
         let buckets = bucket::asks_buckets(method, &target);
@@ -488,7 +493,8 @@ impl Server {
             return self.delete_objects(parts, reader, check).await;
         }
         let streams = conditional::streamed(&parts.headers, writes);
-        let behind = self.taken_behind(parts, &target, query, streams, behind)?;
+        let ordered = self.ordered(parts, &target, query, route.barrier).await?;
+        let behind = self.taken_behind(parts, &target, query, streams, route.behind, ordered)?;
         let multipart = query.has_any(&MULTIPART);
         if let Some(id) = query.get("versionId") {
             named_version(method, &target, multipart, id)?;
