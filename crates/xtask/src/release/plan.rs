@@ -345,7 +345,8 @@ fn workflow_skew(
         Some("ahead" | "identical") => {}
         other => {
             return Ok(Some(format!(
-                "it is not on the history of {tip} (compare says {other:?}), so its workflows are not known to be the ones this run follows"
+                "it is not on the history of {tip} (compare says {:?}), so its workflows are not known to be the ones this run follows",
+                other.unwrap_or_default()
             )));
         }
     }

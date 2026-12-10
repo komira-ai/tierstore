@@ -649,8 +649,8 @@ fn a_change_of_xtask_alone_after_a_ready_commit_does_not_hold_it() {
 
 #[test]
 fn the_walk_goes_on_past_a_commit_whose_workflows_differ() {
-    // sha(3) is below a change of the workflows that sha(2) made and the tip reverted, so its
-    // workflows are the tip's again; sha(2)'s are not.
+    // sha(3) made a change of the workflows that the tip reverted: its workflows are not the
+    // tip's, while sha(2), below the change, has the tip's again.
     // Catches: a walk that stops at the first commit with other workflows instead of judging the
     // ones below it, and a reason that is not per commit.
     let gh = history(
