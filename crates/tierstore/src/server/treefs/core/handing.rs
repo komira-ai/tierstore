@@ -26,7 +26,10 @@
 //! the trees it ended stops ([`Core::free_trees`]): the hand-over waits for the unpins under way
 //! (`Core::wait_freeing`), and the unpins of thousands of trees would hold it for minutes. The
 //! pins and holds left are ended by the next announcement (`core/live.rs`): the successor's, or
-//! this process's own if it serves on.
+//! this process's own if it serves on, which is owed from then ([`Core::leave_errors`]). Owed
+//! during the settle, it would be sent by the next request that changes what the node holds, and
+//! the lookups of placements, which wait for it, would wait for the pins of every tree in memory
+//! to be told again.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -46,6 +49,8 @@ pub(in crate::server::treefs) struct Handing {
     leaving: AtomicBool,
     /// The requests left so since the errors were last left to a successor.
     left: AtomicU64,
+    /// Whether the settle cut unpins short, which the announcement ends if the process serves on.
+    cut: AtomicBool,
 }
 
 impl Default for Handing {
@@ -54,6 +59,7 @@ impl Default for Handing {
             from: AtomicU64::new(NONE),
             leaving: AtomicBool::new(false),
             left: AtomicU64::new(0),
+            cut: AtomicBool::new(false),
         }
     }
 }
@@ -84,13 +90,14 @@ impl Core {
 
     /// Unpins the trees of `freed`, which a detach found that nothing attaches
     /// ([`Core::free_tree`]), one after the other, until a hand-over begins: those left are then
-    /// the announcement's, which is owed again (module docs), and each that is still not attached
-    /// forgets the blobs it pinned, so that an attach after it pins them again.
+    /// the next announcement's, owed again if the process serves on (module docs), and each that
+    /// is still not attached forgets the blobs it pinned, so that an attach after it pins them
+    /// again.
     pub(super) fn free_trees(&self, freed: &[(u64, TreeDigest)]) {
         let mut left = freed.iter();
         for (number, digest) in left.by_ref() {
             if self.handing_over() {
-                self.owe_announcement();
+                self.handing.cut.store(true, Ordering::SeqCst);
                 self.forget_pins(*number);
                 break;
             }
@@ -117,12 +124,16 @@ impl Core {
 
     /// Leaves to the successor (`on`) the errors parked requests would be answered with, or writes
     /// them again: on at the hold of a hand-over whose successor asks the kernel to send the
-    /// requests again; off, with the settle ended, when the process serves on (`Running::resume`).
+    /// requests again; off, with the settle ended, when the process serves on (`Running::resume`),
+    /// which owes the announcement again if the settle cut unpins short (module docs).
     pub(in crate::server::treefs) fn leave_errors(&self, on: bool) {
         if on {
             self.handing.left.store(0, Ordering::SeqCst);
         } else {
             self.handing.from.store(NONE, Ordering::SeqCst);
+            if self.handing.cut.swap(false, Ordering::SeqCst) {
+                self.owe_announcement();
+            }
         }
         self.handing.leaving.store(on, Ordering::SeqCst);
     }

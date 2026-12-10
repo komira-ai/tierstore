@@ -420,8 +420,9 @@ fn from_a_hand_overs_settle_no_idle_tree_is_detached_until_it_serves_on() {
 }
 
 /// Asserts that a detach decided after a hand-over's settle began makes no unpin, the tree's blob
-/// staying pinned, and owes the announcement again; that the announcement then sent, once the
-/// process serves on, ends the pin; and that with no settle a detach unpins at once.
+/// staying pinned, and that the announcement is not sent again during the settle; that once the
+/// process serves on the announcement is owed, and the one then sent ends the pin; and that with
+/// no settle a detach unpins at once.
 #[test]
 fn the_unpins_a_hand_over_cuts_short_are_ended_by_the_next_announcement() {
     let rig = Rig::new("tfs-imp-owed", sample());
@@ -433,6 +434,10 @@ fn the_unpins_a_hand_over_cuts_short_are_ended_by_the_next_announcement() {
     assert_eq!(rig.node.pinned_bytes(), BIG);
     let _ = rig.core.settle_begins();
     assert!(rig.core.detach("run-1").is_some());
+    assert_eq!(rig.node.pinned_bytes(), BIG);
+    // During the settle the announcement is not sent again: a request that changes what the node
+    // holds finds it told, and the pins stay for the successor's to end.
+    assert!(rig.core.settled().is_ok());
     assert_eq!(rig.node.pinned_bytes(), BIG);
     rig.core.leave_errors(false);
     assert!(rig.core.settled().is_ok());

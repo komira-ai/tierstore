@@ -28,6 +28,7 @@
 //! a read is admitted all the same, and what is held is bounded by the attachments
 //! (`MOST_ATTACHMENTS`) and the requests themselves.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard, RwLockReadGuard, TryLockError};
 
@@ -117,6 +118,8 @@ impl Core {
             freeing,
         };
         let now = self.now();
+        let mut chosen = Vec::new();
+        let mut implicits = BTreeSet::new();
         for (number, loaded) in idle {
             if bytes <= most {
                 break;
@@ -143,15 +146,22 @@ impl Core {
             } else if recent(now) || !loaded.lookups.remove() {
                 continue;
             }
-            // A lookup's attachment ended above stays ended if the tree is not taken out here
-            // (another change of the map came first): the tree is then an idle one with no
-            // attachment, as after the sweep's `detach_idle`, and its next lookup attaches it again.
-            if let Some(taken) = self.unmap(number, Arc::clone(loaded)) {
-                bytes = bytes.saturating_sub(loaded.held_bytes());
-                trimmed.implicit += usize::from(implicit);
-                trimmed.gone.push(taken);
+            bytes = bytes.saturating_sub(loaded.held_bytes());
+            if implicit {
+                let _ = implicits.insert(number);
             }
+            chosen.push((number, Arc::clone(loaded)));
         }
+        // All taken out with one change of the map (`Trees::take_out_all`). A lookup's attachment
+        // ended above stays ended if the tree is not taken out here (another change of the map
+        // came first): the tree is then an idle one with no attachment, as after the sweep's
+        // `detach_idle`, and its next lookup attaches it again.
+        trimmed.gone = self.unmap_all(chosen);
+        trimmed.implicit = trimmed
+            .gone
+            .iter()
+            .filter(|gone| implicits.contains(&gone.number()))
+            .count();
         trimmed
     }
 

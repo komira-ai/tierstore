@@ -102,6 +102,13 @@ pub(super) struct Gone {
     loaded: Arc<Loaded>,
 }
 
+impl Gone {
+    /// The number of the tree taken out.
+    pub(super) fn number(&self) -> u64 {
+        self.number
+    }
+}
+
 /// A read of a tree that is running, and its end, which the requests that wait for it take.
 #[derive(Default)]
 pub(in crate::server::treefs) struct Flight {
@@ -331,16 +338,30 @@ impl Core {
     /// lookup has put it back since: what is to be freed after every lock is released
     /// ([`Core::free`]).
     pub(super) fn unmap(&self, number: u64, loaded: Arc<Loaded>) -> Option<Gone> {
+        self.unmap_all(vec![(number, loaded)]).pop()
+    }
+
+    /// [`Core::unmap`] for each tree of `chosen`, with one change of the map for all of them
+    /// (`Trees::take_out_all`): what is to be freed, the trees taken out.
+    pub(super) fn unmap_all(&self, chosen: Vec<(u64, Arc<Loaded>)>) -> Vec<Gone> {
+        if chosen.is_empty() {
+            return Vec::new();
+        }
         #[cfg(test)]
         if let Some(hook) = locked(&self.hooks.marked).as_ref() {
-            hook(self);
+            chosen.iter().for_each(|_| hook(self));
         }
-        let map = self.trees.take_out(number, &loaded)?;
-        Some(Gone {
-            number,
-            map,
-            loaded,
-        })
+        let Some((map, taken)) = self.trees.take_out_all(chosen) else {
+            return Vec::new();
+        };
+        taken
+            .into_iter()
+            .map(|(number, loaded)| Gone {
+                number,
+                map: Arc::clone(&map),
+                loaded,
+            })
+            .collect()
     }
 
     /// Frees the tree `gone`, with no lock of the core held, and says the counts of its failures
@@ -439,7 +460,8 @@ impl Core {
     /// has named for `idle` milliseconds of the core's clock, whatever lookups of it the kernel
     /// holds (module docs); how many. The trees are chosen and taken out of the map under the
     /// lifecycle lock, under which every attach attaches, so that no tree attached since it was
-    /// found detached leaves; they are freed after it is released.
+    /// found detached leaves, with one change of the map for all of them (`Trees::take_out_all`);
+    /// they are freed after it is released.
     pub(super) fn drop_idle(&self, idle: u64) -> usize {
         // Every tree in memory is held here until the lock is released, so that none is freed
         // under it, the trees that stay included.
@@ -447,14 +469,16 @@ impl Core {
         let gone: Vec<Gone> = {
             let _lifecycle = locked(&self.lifecycle);
             let now = self.now();
-            all.iter()
+            let chosen = all
+                .iter()
                 .filter(|(number, loaded)| {
                     now.saturating_sub(loaded.used.load(Ordering::Acquire)) >= idle
                         && !self.attached(*number)
                         && loaded.lookups.remove()
                 })
-                .filter_map(|(number, loaded)| self.unmap(*number, Arc::clone(loaded)))
-                .collect()
+                .map(|(number, loaded)| (*number, Arc::clone(loaded)))
+                .collect();
+            self.unmap_all(chosen)
         };
         drop(all);
         self.lists.idle(gone.iter().map(|gone| &gone.loaded));
