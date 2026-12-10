@@ -461,8 +461,8 @@ fn release_plan_reads_the_version_file_and_the_freeze_and_appends_its_outputs() 
 
 #[test]
 fn release_manual_hands_the_tag_commit_and_note_on_and_refuses_a_bad_tag_with_status_2() {
-    // Catches: the flags of `release manual` not reaching it, and a bad tag not being a
-    // usage error.
+    // Catches: the flags of `release manual` not reaching it (`--workflow-commit` among them: a
+    // commit whose `.github/` is not main's is refused), and a bad tag not being a usage error.
     let d = dir("manual");
     put(&d, &format!("repos/{REPO}/git/matching-refs/tags/v"), "[]");
     let o = run(
@@ -475,6 +475,8 @@ fn release_manual_hands_the_tag_commit_and_note_on_and_refuses_a_bad_tag_with_st
             "--tag",
             "v1.2.3",
             "--commit",
+            COMMIT,
+            "--workflow-commit",
             COMMIT,
             "--note",
             "by hand",
@@ -489,12 +491,23 @@ fn release_manual_hands_the_tag_commit_and_note_on_and_refuses_a_bad_tag_with_st
         std::fs::read_to_string(d.join("github-output")).expect("out"),
         format!("release=true\ntag=v1.2.3\ncommit={COMMIT}\nnote=by hand\n")
     );
-    let o = run(
+    let main = "fedcba9876543210fedcba9876543210fedcba98";
+    let files = "[{\"filename\":\".github/workflows/release.yml\"}]";
+    put(
         &d,
-        &[
-            "release", "manual", "--repo", REPO, "--tag", "1.2", "--commit", COMMIT, "--gh", FAKE,
-        ],
+        &format!("repos/{REPO}/compare/{COMMIT}...{main}"),
+        &format!("{{\"status\":\"ahead\",\"files\":{files}}}"),
     );
+    let mut args = vec!["release", "manual", "--repo", REPO, "--tag", "1.2"];
+    args.extend(["--commit", COMMIT, "--workflow-commit", main, "--gh", FAKE]);
+    let o = run(&d, &[&args[..4], &["--tag", "v1.2.3"], &args[6..]].concat());
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("release.yml changed after it"),
+        "{}",
+        stderr(&o)
+    );
+    let o = run(&d, &args);
     assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
     // A tag already covers the commit: refused, exit status 1, naming the tag.
     put(
@@ -510,7 +523,17 @@ fn release_manual_hands_the_tag_commit_and_note_on_and_refuses_a_bad_tag_with_st
     let o = run(
         &d,
         &[
-            "release", "manual", "--repo", REPO, "--tag", "v1.2.1", "--commit", COMMIT, "--gh",
+            "release",
+            "manual",
+            "--repo",
+            REPO,
+            "--tag",
+            "v1.2.1",
+            "--commit",
+            COMMIT,
+            "--workflow-commit",
+            COMMIT,
+            "--gh",
             FAKE,
         ],
     );

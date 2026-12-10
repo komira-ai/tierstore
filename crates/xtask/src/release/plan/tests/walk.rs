@@ -78,6 +78,14 @@ fn history(history: &[Pushed], extra: &[&str], files: &[&str]) -> FakeGh {
             "commits": listed[index..].iter().rev().cloned().collect::<Vec<_>>(),
         });
         api.push((format!("repos/{REPO}/compare/{TAG}...{}", c.sha), compared));
+        // Each older commit compared with the tip, whose workflows the run follows: nothing
+        // under `.github/` changed in between unless a test says so ([`workflows_changed`]).
+        if c.sha != COMMIT {
+            api.push((
+                to_tip(&c.sha),
+                json!({ "status": "ahead", "files": [{ "filename": "crates/tierstore/src/lib.rs" }] }),
+            ));
+        }
         if c.green {
             api.push((
                 runs_of("artifacts.yml", &c.sha),
@@ -94,6 +102,28 @@ fn history(history: &[Pushed], extra: &[&str], files: &[&str]) -> FakeGh {
         api,
         ..FakeGh::default()
     }
+}
+
+/// GitHub's compare of `commit` with the tip `COMMIT`.
+fn to_tip(commit: &str) -> String {
+    format!("repos/{REPO}/compare/{commit}...{COMMIT}")
+}
+
+/// `gh` with the compare of `commit` with the tip listing `files` (each `(filename, previous
+/// filename)`) as changed after it.
+fn workflows_changed(mut gh: FakeGh, commit: &str, files: &[(&str, Option<&str>)]) -> FakeGh {
+    let listed: Vec<Value> = files
+        .iter()
+        .map(|(name, previous)| match previous {
+            Some(previous) => json!({ "filename": name, "previous_filename": previous }),
+            None => json!({ "filename": name }),
+        })
+        .collect();
+    let path = to_tip(commit);
+    gh.api.retain(|(p, _)| *p != path);
+    gh.api
+        .push((path, json!({ "status": "ahead", "files": listed })));
+    gh
 }
 
 /// The plan of the tip `COMMIT`, and what it appended to the output file.
@@ -533,5 +563,176 @@ fn a_parent_github_does_not_know_or_a_compare_without_its_base_is_an_error() {
     assert_eq!(
         e.to_string(),
         format!("GitHub's compare names no commit for {TAG}")
+    );
+}
+
+/// What release v0.3.265 ran into: the tip of main changed release.yml and mac-check.yml (with
+/// the xtask they call) after the newest ready commit, so the run would follow the tip's
+/// workflows with that commit's xtask, which does not know what they ask of it.
+const WORKFLOW_CHANGE: [(&str, Option<&str>); 3] = [
+    (".github/workflows/mac-check.yml", None),
+    (".github/workflows/release.yml", None),
+    ("crates/xtask/src/release/mac_check_args.rs", None),
+];
+
+#[test]
+fn a_ready_commit_older_than_a_change_of_the_workflows_is_passed_over() {
+    // The tip changed the workflows and its beta has not finished; its parent is ready.
+    // Catches: the parent released by the tip's release.yml, every job of which then checks out
+    // the parent and runs its xtask with arguments only the tip's xtask knows (v0.3.265's
+    // `check-linux` failed on `--check linux` and the Linux deploy was skipped).
+    let gh = history(
+        &[
+            pushed(COMMIT, &sha(2), Some("0.3.56"), true),
+            pushed(&sha(2), &sha(1), Some("0.3.56"), true),
+        ],
+        &[],
+        &["crates/tierstore/src/lib.rs"],
+    );
+    let gh = workflows_changed(beta_not_green(gh, COMMIT), &sha(2), &WORKFLOW_CHANGE);
+    let (printed, written) = plan_tip(&gh, "walk-skew");
+    let reason = format!(
+        "no commit of main is ready to be v0.3.56: \
+         {COMMIT}: no successful push run of beta.yml on main yet; \
+         {}: this run follows the workflows of {COMMIT}, and .github/workflows/mac-check.yml, \
+         .github/workflows/release.yml changed after it; a newer commit's release carries it",
+        sha(2)
+    );
+    assert_eq!(written, format!("release=false\nreason={reason}\n"));
+    assert_eq!(printed[0], format!("no release: {reason}"));
+}
+
+#[test]
+fn the_tip_is_released_without_a_compare_of_its_own_workflows() {
+    // The tip is the commit whose workflows run: nothing to compare.
+    // Catches: a compare of the tip with itself asked on every run, or a tip refused because a
+    // change of the workflows is in its own commit.
+    let gh = history(
+        &[pushed(COMMIT, &sha(1), Some("0.3.56"), true)],
+        &[],
+        &[".github/workflows/release.yml", "crates/xtask/src/lib.rs"],
+    );
+    let (printed, _) = plan_tip(&gh, "walk-skew-tip");
+    assert_eq!(printed[0], format!("release v0.3.56 of {COMMIT}"));
+    assert!(
+        !gh.asked.borrow().iter().any(|p| *p == to_tip(COMMIT)),
+        "{:?}",
+        gh.asked.borrow()
+    );
+}
+
+#[test]
+fn a_change_of_xtask_alone_after_a_ready_commit_does_not_hold_it() {
+    // Only the workflows run from the tip; every job checks out the commit released, its xtask
+    // and the workflows it was tested with.
+    // Catches: a rule wider than the skew (any code change after the commit), which would leave
+    // every commit below the tip unreleasable while the tip's runs finish.
+    let gh = history(
+        &[
+            pushed(COMMIT, &sha(2), None, false),
+            pushed(&sha(2), &sha(1), Some("0.3.56"), true),
+        ],
+        &[],
+        &["crates/tierstore/src/lib.rs"],
+    );
+    let gh = workflows_changed(
+        gh,
+        &sha(2),
+        &[
+            ("crates/xtask/src/release/mac_check_args.rs", None),
+            ("docs/github/workflows.md", None),
+        ],
+    );
+    let (printed, _) = plan_tip(&gh, "walk-skew-xtask");
+    assert_eq!(printed[0], format!("release v0.3.56 of {}", sha(2)));
+}
+
+#[test]
+fn the_walk_goes_on_past_a_commit_whose_workflows_differ() {
+    // sha(3) made a change of the workflows that the tip reverted: its workflows are not the
+    // tip's, while sha(2), below the change, has the tip's again.
+    // Catches: a walk that stops at the first commit with other workflows instead of judging the
+    // ones below it, and a reason that is not per commit.
+    let gh = history(
+        &[
+            pushed(COMMIT, &sha(3), None, false),
+            pushed(&sha(3), &sha(2), Some("0.3.56"), true),
+            pushed(&sha(2), &sha(1), Some("0.3.56"), true),
+        ],
+        &[],
+        &["crates/tierstore/src/lib.rs"],
+    );
+    let gh = workflows_changed(gh, &sha(3), &[(".github/workflows/ci.yml", None)]);
+    let (printed, _) = plan_tip(&gh, "walk-skew-on");
+    assert_eq!(printed[0], format!("release v0.3.56 of {}", sha(2)));
+}
+
+#[test]
+fn a_file_moved_out_of_github_or_a_cut_file_list_counts_as_a_change_of_the_workflows() {
+    // Catches: a rename judged by its new path alone (a workflow moved out of `.github/` is gone
+    // from the tip's), and a compare GitHub cut at 300 files taken as complete.
+    let many: Vec<String> = (0..300).map(|n| format!("crates/x/src/f{n}.rs")).collect();
+    let cut: Vec<(&str, Option<&str>)> = many.iter().map(|f| (f.as_str(), None)).collect();
+    for (files, says) in [
+        (
+            vec![(
+                "ci/old-release.yml",
+                Some(".github/workflows/old-release.yml"),
+            )],
+            ".github/workflows/old-release.yml changed after it".to_owned(),
+        ),
+        (
+            cut,
+            "300 files or more changed after it, so the workflows may differ".to_owned(),
+        ),
+    ] {
+        let gh = history(
+            &[
+                pushed(COMMIT, &sha(2), None, false),
+                pushed(&sha(2), &sha(1), Some("0.3.56"), true),
+            ],
+            &[],
+            &["crates/tierstore/src/lib.rs"],
+        );
+        let gh = workflows_changed(gh, &sha(2), &files);
+        let (_, written) = plan_tip(&gh, "walk-skew-rename");
+        assert!(written.starts_with("release=false\n"), "{written}");
+        assert!(written.contains(&says), "{written}");
+    }
+}
+
+#[test]
+fn a_compare_with_the_tip_that_is_not_ahead_or_is_unknown_is_not_taken_for_no_change() {
+    // Catches: a commit off the tip's history (GitHub lists the files from the merge base, not
+    // the commit's own) taken as having the tip's workflows, and a missing compare read as an
+    // empty one.
+    let gh = history(
+        &[
+            pushed(COMMIT, &sha(2), None, false),
+            pushed(&sha(2), &sha(1), Some("0.3.56"), true),
+        ],
+        &[],
+        &["crates/tierstore/src/lib.rs"],
+    );
+    let mut diverged = workflows_changed(gh, &sha(2), &[]);
+    for (p, v) in &mut diverged.api {
+        if *p == to_tip(&sha(2)) {
+            v["status"] = json!("diverged");
+        }
+    }
+    let (_, written) = plan_tip(&diverged, "walk-skew-diverged");
+    assert!(
+        written.contains(&format!(
+            "{}: it is not on the history of {COMMIT} (compare says \"diverged\")",
+            sha(2)
+        )),
+        "{written}"
+    );
+    let mut unknown = diverged;
+    unknown.api.retain(|(p, _)| *p != to_tip(&sha(2)));
+    let e = plan(&unknown, &request(None, "", None)).expect_err("unknown");
+    assert_eq!(
+        e.to_string(),
+        format!("GitHub does not know {}...{COMMIT}", sha(2))
     );
 }

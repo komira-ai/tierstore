@@ -28,6 +28,8 @@ mod apt;
 mod apt_tests;
 mod channels;
 mod channels_tests;
+mod checkout;
+mod checkout_tests;
 mod checks;
 mod checks_tests;
 mod desired;
@@ -752,7 +754,9 @@ fn artifacts_yml_has_its_own_non_cancelling_group_per_commit() {
 fn the_plan_job_if_is_pinned_whole_and_its_inputs_are_pinned() {
     // Catches: one `&&` turned into `||` (every substring of the condition stays in the text),
     // the plan given the commit the completed run built instead of the tip of main it walks from
-    // (it would plan a commit a release has since passed by, and fail), a freeze that is not passed on or
+    // (it would plan a commit a release has since passed by, and fail), the plan job checking out
+    // another commit than the one whose workflows run (its xtask is then not the one that knows
+    // what they ask of it), a freeze that is not passed on or
     // not read from the repository variable, and a group that does not need a push from this
     // repository.
     let text = text_of("release.yml");
@@ -768,13 +772,13 @@ fn the_plan_job_if_is_pinned_whole_and_its_inputs_are_pinned() {
             "plan: `if` is not",
         ),
         (
+            "ref: ${{ github.sha }}",
             "ref: ${{ github.event_name == 'workflow_run' && github.sha || inputs.commit }}",
-            "ref: ${{ inputs.commit }}",
             "plan: checkout ref",
         ),
         (
-            "ref: ${{ github.event_name == 'workflow_run' && github.sha || inputs.commit }}",
-            "ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || inputs.commit }}",
+            "ref: ${{ github.sha }}",
+            "ref: ${{ github.event.workflow_run.head_sha }}",
             "plan: checkout ref",
         ),
         (
