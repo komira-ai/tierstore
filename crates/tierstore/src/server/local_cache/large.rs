@@ -57,7 +57,6 @@ mod book;
 mod cells;
 mod committed;
 mod entries_open;
-#[cfg(test)]
 mod limits;
 pub(in crate::server) mod leftovers;
 pub(crate) mod stack;

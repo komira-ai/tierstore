@@ -108,6 +108,7 @@ use tierstore_metrics::{Cache, CopyGeneration, Fetch, FetchEngineConfig, Metrics
 
 use super::committed::{Committed, Wake};
 use super::leftovers::Leftovers;
+pub(crate) use super::limits::overlap_budget;
 use super::upstream::S3Upstream;
 use super::{LargeObjects, LargeParts, TagOf};
 use crate::ContentAddressed;
@@ -906,30 +907,6 @@ impl Evicting {
         let open = target.saturating_sub(self.packs.closed_bytes());
         evictor.as_ref()?.evict(open).ok()
     }
-}
-
-/// `budget`, or half of it while the layout of the release before under `legacy` holds a file.
-#[must_use]
-pub(crate) fn overlap_budget(budget: u64, legacy: &Path) -> u64 {
-    let overlap = LEGACY_DIRS
-        .iter()
-        .any(|dir| holds_a_file(&legacy.join(dir)));
-    if overlap { budget / 2 } else { budget }
-}
-
-/// Whether `dir`, or a directory under it, holds anything that is not a directory. Links are
-/// not followed.
-fn holds_a_file(dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            holds_a_file(&entry.path())
-        } else {
-            true
-        }
-    })
 }
 
 /// The families of the read path's registry, with the engine's and the budget's counts copied
