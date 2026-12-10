@@ -179,9 +179,7 @@ impl Core {
             tracing::warn!("{}", ended_with((digest, *number), failures));
         }
         gone.into_iter().for_each(|gone| self.free(gone));
-        for (number, digest) in &ended {
-            self.free_tree(*number, digest);
-        }
+        self.free_trees(&ended);
         drop(freeing);
         taken
     }

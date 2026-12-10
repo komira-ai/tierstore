@@ -396,27 +396,21 @@ impl NodeFs {
     }
 
     /// Settles the requests parked, while the readers still serve: waits until none is parked, at
-    /// most `fs.fetch_timeout` from the start of the hand-over's settle; with `cut`, the waits of
-    /// the opens and of the READs of served trees are cut so that they are answered by then
-    /// (`core/handing.rs`). Whether none was left parked; one that was is said on stderr.
-    pub(super) fn settle(&self, cut: bool) -> bool {
-        let end = self.core.settle_begins(cut);
+    /// most `fs.fetch_timeout` from the start of the hand-over's settle, the waits of the opens and
+    /// of the READs of served trees cut so that they are answered by then (`core/handing.rs`).
+    /// Whether none was left parked; one that was is said on stderr.
+    pub(super) fn settle(&self) -> bool {
+        let end = self.core.settle_begins();
         let rest = || Duration::from_millis(end.saturating_sub(self.core.now()));
+        // The READs' waits are cut from now, while the fetches are waited for.
+        let reads = self.reads.as_ref().map(TreeReads::settle_begins);
         let fetched = self.fetches.settle(&rest);
-        let read = self
-            .reads
-            .as_ref()
-            .is_none_or(|reads| reads.settle(&rest, cut));
+        let read = reads.is_none_or(|settling| settling.settle(&rest));
         let settled = fetched && read;
         if !settled {
             tracing::info!(
                 "tierstore fs: the hand-over's settle reached fs.fetch_timeout with requests still \
-                 parked: {}",
-                if cut {
-                    "the stop of the readers waits for them"
-                } else {
-                    "the successor is sent those still unanswered when it reads"
-                }
+                 parked"
             );
         }
         settled

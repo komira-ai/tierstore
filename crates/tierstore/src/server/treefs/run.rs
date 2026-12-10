@@ -441,11 +441,11 @@ impl Running {
     /// then.
     ///
     /// The requests parked are settled first, while the readers still serve (`NodeFs::settle`): the
-    /// wait ends once none is parked, or `fs.fetch_timeout` from its start. Where the kernel can
-    /// send requests again, nothing is cut and the stop then waits for none still parked: the
-    /// successor asks for them before it reads, and this process writes no error of the node's
-    /// requests for them from the hold on. Where it cannot, the waits of the opens and the READs
-    /// are cut to the settle's end, and the stop waits for each, by its own time, as before
+    /// waits of the opens and the READs are cut so that each is answered by `fs.fetch_timeout`
+    /// from the settle's start, and the wait ends once none is parked, or then. Where the kernel
+    /// can send requests again, the stop then waits for none still parked: the successor asks for
+    /// them before it reads, and this process writes no error of the node's requests for them from
+    /// the hold on. Where it cannot, the stop waits for each, by its own time, as before
     /// (`core/handing.rs`).
     ///
     /// What asks the node's cache is waited for next, while the readers still serve: the uploads
@@ -460,13 +460,9 @@ impl Running {
     pub(super) fn quiesce(&self) {
         let mut steps = Steps::new(Arc::new(MonotonicClock::new()));
         // The requests parked are settled first, while the readers still serve: at most
-        // `fs.fetch_timeout`, the waits cut to its end only where the kernel cannot send requests
-        // again (`core/handing.rs`).
-        let (frontend, cut) = {
-            let parts = locked(&self.parts);
-            (parts.serving.frontend(), !parts.serving.resends())
-        };
-        let _ = frontend.settle(cut);
+        // `fs.fetch_timeout`, the waits cut to its end (`core/handing.rs`).
+        let frontend = locked(&self.parts).serving.frontend();
+        let _ = frontend.settle();
         drop(frontend);
         steps.done("the hand-over's settle of the requests parked");
         if let Some(put) = self.core.put() {

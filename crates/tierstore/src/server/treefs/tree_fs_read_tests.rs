@@ -17,9 +17,11 @@
 //!   parked READ whose bound passed; a READ answered with its bytes, `EISDIR` or `ENOENT` is not.
 //! - a drain of the READs answers a parked READ by the drain's bound when that is sooner than its
 //!   own, and says so.
+//! - a drain's end is its bound from when the READ parked, or from the drain's start if it parked
+//!   after it, when that is sooner than its own end.
 //! - a settle of the READs returns settled at once with none parked, unsettled once its time is
-//!   gone with a READ still parked (which, without the cut, keeps its own bound), and settled once
-//!   the READ is answered by the drain's bound.
+//!   gone with a READ still parked, and settled once the READ is answered by the drain's bound;
+//!   a READ parked after it waits by its own bound again.
 //!
 //! Catches: a splice reply with the wrong length or header, a short read at the end of a file
 //! that is padded or dropped, a parked read answered twice or never, a lost pack that frees only
@@ -33,7 +35,7 @@ use tierstore_fetch_api::engine::WaitOutcome;
 use tsfuse::{Handled, Interrupted, ReplyDevice};
 
 use super::tree_fs_harness::*;
-use super::{SayEio, TreeFsStats};
+use super::{End, SayEio, TreeFsStats};
 
 const EIO: i32 = 5;
 const ENOENT: i32 = 2;
@@ -482,30 +484,68 @@ fn a_drain_answers_a_parked_read_by_the_drains_bound_and_says_so() {
     assert_eq!(said.take(), [(cc, 0, why.to_owned())]);
 }
 
-/// Asserts a settle of the READs: settled at once with none parked; with a READ parked and no time
-/// left, unsettled at once and the READ still parked; without the cut, unsettled once its time is
-/// gone, the READ waiting by its own bound still; with the cut and time left, settled once the READ
-/// is answered by the drain's bound.
+/// Asserts the end a drain gives a parked READ, on instants given by hand: its bound from when the
+/// READ parked where the drain began after that, from the drain's start where it began before;
+/// never later than the READ's own end; and none with no bound or no start. It would catch a
+/// drain measured from its own start for a READ that has waited already: sent again to a
+/// successor, it would wait its whole bound once more.
+#[test]
+fn a_drains_end_is_its_bound_from_the_park_or_from_the_drains_start() {
+    let (second, hour) = (Duration::from_secs(1), Duration::from_secs(3600));
+    let mut end = End::of(Some(hour));
+    let parked = end.parked;
+    end.drain(Some(second), Some(parked + 5 * second));
+    assert_eq!((end.at, end.by), (Some(parked + second), (second, true)));
+
+    let mut early = End::of(Some(hour));
+    let before = early.parked.checked_sub(5 * second).unwrap();
+    early.drain(Some(second), Some(before));
+    assert_eq!(early.at, Some(before + second));
+
+    let mut sooner = End::of(Some(second));
+    sooner.drain(Some(hour), Some(sooner.parked));
+    assert_eq!(
+        (sooner.at, sooner.by),
+        (Some(sooner.parked + second), (second, false))
+    );
+
+    let mut unbound = End::of(None);
+    unbound.drain(None, Some(unbound.parked));
+    assert_eq!(unbound.at, None);
+    let mut unstarted = End::of(Some(hour));
+    unstarted.drain(Some(second), None);
+    assert_eq!(unstarted.at, Some(unstarted.parked + hour));
+}
+
+/// Asserts a settle of the READs: settled at once with none parked; with a READ parked whose drain
+/// bound is long and no time left, unsettled at once, the READ still parked and the settle over (no
+/// drain set for the READs parked later); with a drain bound of nothing and time left, settled
+/// once the READ is answered `EIO` by it.
 #[test]
 fn a_settle_waits_for_the_parked_reads_only_while_time_is_left() {
-    let mut h = Harness::new("settle", &sample());
     let hour = Duration::from_secs(3600);
-    h.fs.say_into((Some(hour), Some(Duration::ZERO)), Said::default().hook());
-    assert!(h.fs.reads.settle(&|| Duration::ZERO, true));
+    let mut h = Harness::new("settle-left", &sample());
+    h.fs.say_into((Some(hour), Some(hour)), Said::default().hook());
+    assert!(h.fs.reads.settle_begins().settle(&|| Duration::ZERO));
+    let cc = h.resolve("bin/cc").nodeid;
+    let (_, handled) = h.submit(READ, cc, &read_body(0, 4096));
+    assert!(matches!(handled, Handled::Parked));
+    h.rig.until_parked(0, 1);
+    // One short wait, then no time left: the READ is still parked.
+    let rests = Mutex::new(vec![Duration::ZERO, Duration::from_millis(1)]);
+    let shortening = || rests.lock().unwrap().pop().unwrap_or(Duration::ZERO);
+    assert!(!h.fs.reads.settle_begins().settle(&shortening));
+    assert!(rests.lock().unwrap().is_empty());
+    assert_eq!(h.fs.stats().parked_answered, 0);
+    assert!(h.fs.reads.draining.borrow().is_none());
 
+    let mut h = Harness::new("settle-cut", &sample());
+    h.fs.say_into((Some(hour), Some(Duration::ZERO)), Said::default().hook());
     let cc = h.resolve("bin/cc").nodeid;
     let (unique, handled) = h.submit(READ, cc, &read_body(0, 4096));
     assert!(matches!(handled, Handled::Parked));
     h.rig.until_parked(0, 1);
-    assert!(!h.fs.reads.settle(&|| Duration::ZERO, true));
-    assert_eq!(h.fs.stats().parked_answered, 0);
-    // One short wait, then no time left: nothing cut, so the READ is still parked.
-    let rests = Mutex::new(vec![Duration::ZERO, Duration::from_millis(1)]);
-    let shortening = || rests.lock().unwrap().pop().unwrap_or(Duration::ZERO);
-    assert!(!h.fs.reads.settle(&shortening, false));
-    assert!(rests.lock().unwrap().is_empty());
-    assert_eq!(h.fs.stats().parked_answered, 0);
-    assert!(h.fs.reads.settle(&|| hour, true));
+    assert!(h.fs.reads.settle_begins().settle(&|| hour));
     let msg = h.recv();
     assert_eq!((msg.unique, msg.errno()), (unique, EIO));
     assert_eq!(h.fs.stats().parked_answered, 1);

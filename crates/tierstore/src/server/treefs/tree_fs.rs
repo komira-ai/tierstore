@@ -104,12 +104,14 @@ pub(in crate::server) struct TreeReads {
     say: Option<SayEio>,
     answered: Arc<AtomicU64>,
     parked: Arc<Parked>,
-    /// Set while [`TreeReads::drain`] runs.
-    draining: Arc<tokio::sync::watch::Sender<bool>>,
+    /// When the drain or the settle that runs began ([`TreeReads::drain`],
+    /// [`TreeReads::settle_begins`]); none while none runs.
+    draining: Arc<tokio::sync::watch::Sender<Option<tokio::time::Instant>>>,
 }
 
-/// The bounds of a parked READ's wait: the longest from when it parked, and the longest from when
-/// a drain began (`TreeReads::drain`); none, no bound.
+/// The bounds of a parked READ's wait: the longest from when it parked, and the longest once a
+/// drain began, from when it parked or from the drain's start if it parked after it
+/// (`TreeReads::drain`); none, no bound.
 pub(in crate::server) type Bounds = (Option<std::time::Duration>, Option<std::time::Duration>);
 
 impl std::fmt::Debug for TreeReads {
@@ -169,7 +171,7 @@ impl TreeReads {
             say,
             answered: Arc::new(AtomicU64::new(0)),
             parked: Arc::new(Parked::default()),
-            draining: Arc::new(tokio::sync::watch::Sender::new(false)),
+            draining: Arc::new(tokio::sync::watch::Sender::new(None)),
         }
     }
 
@@ -213,22 +215,24 @@ impl TreeReads {
         self.answered.load(Ordering::Relaxed)
     }
 
-    /// Waits until no READ is parked, or until `rest`, the time left of a hand-over's settle, is
-    /// none: whether none is parked. With `cut`, each READ is meanwhile answered by the sooner of
-    /// its bound from when it parked and its drain's bound from when it saw the settle, as in a
-    /// drain; one parked after this returns waits by its first bound again. Without, each keeps its
-    /// own bound.
-    pub(in crate::server) fn settle(
-        &self,
-        rest: &dyn Fn() -> std::time::Duration,
-        cut: bool,
-    ) -> bool {
+    /// Begins a hand-over's settle: from now each READ parked is answered by its drain's bound
+    /// from when it parked, or from now if it parks later, if not sooner by its own bound, until
+    /// [`TreeReads::settle`] returns.
+    pub(in crate::server) fn settle_begins(&self) -> &Self {
+        self.draining
+            .send_replace(Some(tokio::time::Instant::now()));
+        self
+    }
+
+    /// Waits until no READ is parked, or until `rest`, the time left of the hand-over's settle
+    /// ([`TreeReads::settle_begins`]), is none: whether none is parked. A READ parked after this
+    /// returns waits by its first bound again.
+    pub(in crate::server) fn settle(&self, rest: &dyn Fn() -> std::time::Duration) -> bool {
         let mut count = self
             .parked
             .count
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut draining = false;
         let settled = loop {
             if *count == 0 {
                 break true;
@@ -236,11 +240,6 @@ impl TreeReads {
             let left = rest();
             if left.is_zero() {
                 break false;
-            }
-            if cut && !draining {
-                // Only while the settle waits: one with no time left cuts no wait.
-                draining = true;
-                self.draining.send_replace(true);
             }
             count = self
                 .parked
@@ -250,17 +249,16 @@ impl TreeReads {
                 .0;
         };
         drop(count);
-        if draining {
-            self.draining.send_replace(false);
-        }
+        self.draining.send_replace(None);
         settled
     }
 
-    /// Returns once no READ is parked: each is answered by its bound from when it parked, or by
-    /// its drain's bound from now, whichever is sooner, if it has one. A READ parked after this
-    /// returns waits by its first bound again.
+    /// Returns once no READ is parked: each is answered by its bound or by its drain's bound,
+    /// whichever is sooner, both from when it parked. A READ parked after this returns waits by
+    /// its first bound again.
     pub(in crate::server) fn drain(&self) {
-        self.draining.send_replace(true);
+        self.draining
+            .send_replace(Some(tokio::time::Instant::now()));
         let mut count = self
             .parked
             .count
@@ -274,7 +272,7 @@ impl TreeReads {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         drop(count);
-        self.draining.send_replace(false);
+        self.draining.send_replace(None);
     }
 }
 
@@ -440,8 +438,8 @@ struct ParkedRead {
     answered: Arc<AtomicU64>,
     /// The longest it waits, if it has a bound, and the longest once a drain began.
     bounds: Bounds,
-    /// Whether a drain of the reads has begun.
-    draining: tokio::sync::watch::Receiver<bool>,
+    /// When the drain of the reads that runs began, if one does.
+    draining: tokio::sync::watch::Receiver<Option<tokio::time::Instant>>,
     say: Option<SayEio>,
     _parked: ParkedGuard,
 }
@@ -484,11 +482,11 @@ async fn parked(read: ParkedRead, mut replier: Replier, mut wait: Wait) {
                         return;
                     }
                     // A drain began, before the READ parked or since (or the reads went): the READ
-                    // waits at most the drain's bound more.
-                    () = async { drop(draining.wait_for(|draining| *draining).await) },
-                        if !drained => {
+                    // waits at most the drain's bound from when it parked, or from the drain's
+                    // start if it parked after it.
+                    began = draining.wait_for(Option::is_some), if !drained => {
                         drained = true;
-                        end.drain(bounds.1);
+                        end.drain(bounds.1, began.ok().and_then(|began| *began));
                     }
                 }
             }
@@ -526,8 +524,11 @@ async fn until(at: Option<tokio::time::Instant>) {
 }
 
 /// When a parked READ is answered `EIO` if its wait has not ended, and why: its bound after it
-/// parked, or the drain's bound after a drain began, whichever is sooner; never, with neither.
+/// parked, or once a drain began the drain's bound after it parked (after the drain's start, if
+/// it parked after it), whichever is sooner; never, with neither.
 struct End {
+    /// When the READ parked.
+    parked: tokio::time::Instant,
     at: Option<tokio::time::Instant>,
     /// The bound that set `at`, and whether it is the drain's.
     by: (std::time::Duration, bool),
@@ -538,17 +539,21 @@ impl End {
     fn of(bound: Option<std::time::Duration>) -> Self {
         let now = tokio::time::Instant::now();
         Self {
+            parked: now,
             at: bound.map(|bound| now + bound),
             by: (bound.unwrap_or_default(), false),
         }
     }
 
-    /// A drain began now: the end is `bound` from now, if there is one and it is sooner.
-    fn drain(&mut self, bound: Option<std::time::Duration>) {
-        let Some(bound) = bound else {
+    /// A drain began at `began`: the end is `bound` from when the READ parked, or from `began` if
+    /// it parked after it, if there is a bound and that is sooner. A READ that has waited `bound`
+    /// already is answered at once: the successor of a hand-over, sent it again, would wait its
+    /// whole bound once more.
+    fn drain(&mut self, bound: Option<std::time::Duration>, began: Option<tokio::time::Instant>) {
+        let (Some(bound), Some(began)) = (bound, began) else {
             return;
         };
-        let at = tokio::time::Instant::now() + bound;
+        let at = self.parked.min(began) + bound;
         if self.at.is_none_or(|end| at < end) {
             self.at = Some(at);
             self.by = (bound, true);

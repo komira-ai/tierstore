@@ -1,8 +1,9 @@
 //! Trees that resolve on lookup: a lookup of a digest no run has attached reads and attaches the
 //! tree with no run; the answers for a tree that cannot be read; the end of an implicit attachment
 //! after `fs.tree_idle_secs` of no use, on the rig's clock, which only the test moves; the pins of
-//! such a tree; a lookup and an idle detach while a successor takes over; and the thread that
-//! detaches.
+//! such a tree; a lookup and an idle detach while a successor takes over, and from the start of a
+//! hand-over's settle; the unpins a hand-over cuts short, left to the next announcement; and the
+//! thread that detaches.
 
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -395,6 +396,53 @@ fn while_held_a_lookup_numbers_and_attaches_nothing_and_nothing_is_detached() {
     rig.core.hold(false);
     assert_eq!(rig.core.detach_idle(), 1);
     assert!(rig.core.implicit().is_empty());
+}
+
+/// Asserts that from the start of a hand-over's settle no idle tree is detached, its blob staying
+/// pinned, and that once the process serves on (the errors written again) the idle tree is
+/// detached and unpinned. It would catch a sweep that begins unpinning thousands of trees while a
+/// hand-over waits for the unpins under way.
+#[test]
+fn from_a_hand_overs_settle_no_idle_tree_is_detached_until_it_serves_on() {
+    let rig = Rig::new("tfs-imp-settle", sample());
+    let root = root_of(&rig);
+    assert_eq!(resolved(&rig.core, &root), ROOT);
+    let big = child(&rig.core, ROOT, "big.bin");
+    let _ = open_cached(&rig.core, big, false).unwrap();
+    rig.clock.advance(TREE_IDLE);
+    let _ = rig.core.settle_begins();
+    assert_eq!(rig.core.detach_idle(), 0);
+    assert_eq!(rig.core.implicit(), vec![1]);
+    assert_eq!(rig.node.pinned_bytes(), BIG);
+    rig.core.leave_errors(false);
+    assert_eq!(rig.core.detach_idle(), 1);
+    assert_eq!(rig.node.pinned_bytes(), 0);
+}
+
+/// Asserts that a detach decided after a hand-over's settle began makes no unpin, the tree's blob
+/// staying pinned, and owes the announcement again; that the announcement then sent, once the
+/// process serves on, ends the pin; and that with no settle a detach unpins at once.
+#[test]
+fn the_unpins_a_hand_over_cuts_short_are_ended_by_the_next_announcement() {
+    let rig = Rig::new("tfs-imp-owed", sample());
+    let root = root_of(&rig);
+    let _ = rig.core.attach(&root, "run-1").unwrap();
+    assert_eq!(resolved(&rig.core, &root), ROOT);
+    let big = child(&rig.core, ROOT, "big.bin");
+    let _ = open_cached(&rig.core, big, false).unwrap();
+    assert_eq!(rig.node.pinned_bytes(), BIG);
+    let _ = rig.core.settle_begins();
+    assert!(rig.core.detach("run-1").is_some());
+    assert_eq!(rig.node.pinned_bytes(), BIG);
+    rig.core.leave_errors(false);
+    assert!(rig.core.settled().is_ok());
+    assert_eq!(rig.node.pinned_bytes(), 0);
+
+    let _ = rig.core.attach(&root, "run-2").unwrap();
+    let _ = open_cached(&rig.core, big, false).unwrap();
+    assert_eq!(rig.node.pinned_bytes(), BIG);
+    assert!(rig.core.detach("run-2").is_some());
+    assert_eq!(rig.node.pinned_bytes(), 0);
 }
 
 /// Asserts that the thread started by `sweep_idle` detaches a tree once the clock is past its idle

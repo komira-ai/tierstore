@@ -3,24 +3,31 @@
 //!
 //! Before the readers stop, the process settles the requests it parked: it waits, while its readers
 //! still serve, until none is parked, at most `fs.fetch_timeout` from the settle's start, and then
-//! goes on whatever is still parked.
+//! goes on whatever is still parked. The settle cuts the waits so that each parked request is
+//! answered by then: an open whose try begins before the settle's end waits no longer than that
+//! end ([`Core::anchored`]), and a READ of a served tree waits at most `fs.fetch_timeout` from when
+//! it parked (`TreeReads::settle`). It cuts them whether or not the kernel can send requests again:
+//! a request sent again waits its whole bound once more in the successor, which cannot know how
+//! long it waited here.
 //!
-//! On a connection that cannot send requests again (no `FUSE_HAS_RESEND`, Linux before 6.9) every
-//! parked request is to be answered before the readers stop, so the settle cuts the waits: an open
-//! whose try begins before the settle's end waits no longer than that end ([`Core::anchored`]), and
-//! the READs of served trees wait at most their drain's bound (`TreeReads::settle`). The stop that
-//! follows waits for each by its own time, as before.
+//! On a connection that cannot send requests again (no `FUSE_HAS_RESEND`, Linux before 6.9) the
+//! stop that follows waits for each request still parked, by its own time. On a connection that
+//! can, what is still parked once the readers stop is left to the successor, which asks the kernel
+//! to send it again before it reads (`Serving::restart`). From the hold of the core on
+//! ([`Core::leave_errors`]) an error the node's requests (`node_fs.rs`) would be answered with is
+//! not written ([`Core::leaves`]): it may only say that the successor holds the table of tree
+//! numbers now (`core/implicit.rs`). An answer this process writes before the successor's ask is
+//! the request's; one after it, the kernel refuses.
 //!
-//! On a connection that can, nothing is cut: a parked request keeps its own wait, and what is still
-//! parked once the readers stop is left to the successor, which asks the kernel to send it again
-//! before it reads (`Serving::restart`). From the hold of the core on ([`Core::leave_errors`]) an
-//! error the node's requests (`node_fs.rs`) would be answered with is not written ([`Core::leaves`]):
-//! it may only say that the successor holds the table of tree numbers now (`core/implicit.rs`). A
-//! parked READ of a served tree keeps its own bound and answers as it would without a hand-over.
-//! An answer this process writes before the successor's ask is the request's; one after it, the
-//! kernel refuses.
+//! From the settle's start no sweep of idle trees ends an attachment, and one that is unpinning
+//! the trees it ended stops ([`Core::free_trees`]): the hand-over waits for the unpins under way
+//! (`Core::wait_freeing`), and the unpins of thousands of trees would hold it for minutes. The
+//! pins and holds left are ended by the next announcement (`core/live.rs`): the successor's, or
+//! this process's own if it serves on.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use crate::tree_manifest::TreeDigest;
 
 use super::Core;
 
@@ -32,8 +39,6 @@ const NONE: u64 = u64::MAX;
 pub(in crate::server::treefs) struct Handing {
     /// When the settle began, on the core's clock; [`NONE`] when none runs.
     from: AtomicU64,
-    /// Whether the settle that runs cuts the waits of the opens to its end (module docs).
-    cuts: AtomicBool,
     /// Whether an error a parked request would be answered with is left to the successor.
     leaving: AtomicBool,
     /// The requests left so since the errors were last left to a successor.
@@ -44,7 +49,6 @@ impl Default for Handing {
     fn default() -> Self {
         Self {
             from: AtomicU64::new(NONE),
-            cuts: AtomicBool::new(false),
             leaving: AtomicBool::new(false),
             left: AtomicU64::new(0),
         }
@@ -52,11 +56,10 @@ impl Default for Handing {
 }
 
 impl Core {
-    /// Begins the settle of a hand-over now, if none runs, cutting the waits of the opens to its
-    /// end with `cut`, and returns its end on the core's clock: `fs.fetch_timeout` from its start.
-    pub(in crate::server::treefs) fn settle_begins(&self, cut: bool) -> u64 {
+    /// Begins the settle of a hand-over now, if none runs, and returns its end on the core's
+    /// clock: `fs.fetch_timeout` from its start.
+    pub(in crate::server::treefs) fn settle_begins(&self) -> u64 {
         let now = self.now();
-        self.handing.cuts.store(cut, Ordering::SeqCst);
         let _ = self
             .handing
             .from
@@ -71,12 +74,38 @@ impl Core {
         (from != NONE).then(|| from.saturating_add(wait))
     }
 
-    /// `end`, the end of a wait of a request that arrived at `begun`, cut to the end of the settle
-    /// that runs and cuts where the request arrived before that end (module docs).
-    pub(super) fn anchored(&self, begun: u64, end: u64) -> u64 {
-        if !self.handing.cuts.load(Ordering::SeqCst) {
-            return end;
+    /// Whether a hand-over's settle has begun and this process has not served on since.
+    pub(super) fn handing_over(&self) -> bool {
+        self.handing.from.load(Ordering::SeqCst) != NONE
+    }
+
+    /// Unpins the trees of `freed`, which a detach found that nothing attaches
+    /// ([`Core::free_tree`]), one after the other, until a hand-over begins: those left are then
+    /// the announcement's, which is owed again (module docs), and each that is still not attached
+    /// forgets the blobs it pinned, so that an attach after it pins them again.
+    pub(super) fn free_trees(&self, freed: &[(u64, TreeDigest)]) {
+        let mut left = freed.iter();
+        for (number, digest) in left.by_ref() {
+            if self.handing_over() {
+                self.owe_announcement();
+                self.forget_pins(*number);
+                break;
+            }
+            self.free_tree(*number, digest);
         }
+        left.for_each(|(number, _)| self.forget_pins(*number));
+    }
+
+    /// Forgets the blobs the tree `number` pinned, if it is in memory and not attached.
+    fn forget_pins(&self, number: u64) {
+        if let Some(loaded) = self.trees.get(number).filter(|_| !self.attached(number)) {
+            loaded.pinned.clear();
+        }
+    }
+
+    /// `end`, the end of a wait of a request that arrived at `begun`, cut to the end of the settle
+    /// that runs where the request arrived before that end (module docs).
+    pub(super) fn anchored(&self, begun: u64, end: u64) -> u64 {
         match self.settle_end() {
             Some(settled) if begun <= settled => end.min(settled),
             _ => end,

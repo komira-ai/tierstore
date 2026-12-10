@@ -220,28 +220,28 @@ fn the_stop_of_the_readers_reports_the_opens_once_they_are_answered() {
 
 /// Asserts a hand-over's settle over the frontend: settled with nothing parked; with an open parked
 /// on a fill that does not come and the settle's time gone on the core's clock, unsettled at once,
-/// the open still parked and not answered (nothing is cut where the kernel can send it again); and,
-/// once the fill comes, settled with the open answered. It would catch a settle that waits past its
-/// end, or one that answers what it leaves parked.
+/// the open still parked and not answered; and, once the fill comes, settled with the open
+/// answered. It would catch a settle that waits past its end, or one that answers what it leaves
+/// parked.
 #[test]
 fn a_settle_waits_for_the_parked_opens_until_its_end() {
     let wire = Wire::new("nodefs-settle");
-    assert!(wire.fs.settle(false));
+    assert!(wire.fs.settle());
     wire.rig.core.leave_errors(false);
     wire.rig.upstream.gate_verb("fill");
     let device = Arc::new(Recorder::default());
     assert_eq!(hand(&wire, op::OPEN, node(TOOL), &device), Handled::Parked);
     wire.rig.upstream.wait_for_verb("fill", 1);
     // A settle begun before, whose end has passed on the core's clock: no time is left.
-    let end = wire.rig.core.settle_begins(false);
+    let end = wire.rig.core.settle_begins();
     let past = end - wire.rig.core.now() + 1;
     wire.rig.clock.advance(Duration::from_millis(past));
-    assert!(!wire.fs.settle(false));
+    assert!(!wire.fs.settle());
     assert_eq!(wire.fs.parked(), 1);
     assert!(locked(&device.0).is_empty());
     wire.rig.core.leave_errors(false);
     wire.rig.upstream.permit_verb("fill", 1);
-    assert!(wire.fs.settle(false));
+    assert!(wire.fs.settle());
     assert_eq!(locked(&device.0).len(), 1);
 }
 
