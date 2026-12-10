@@ -600,10 +600,32 @@ whatever its clients do: a Mac whose upstream has five endpoints holds at most 3
 in all. An upstream
 that is not an S3 store shows each family with no endpoint and every value 0.
 
+The pools also time the requests of both clients, on the process's clock, in three histograms:
+each request's wait for a connection (none for one that found one free; a request refused is not
+in it), its time from just before it is signed until its answer's headers arrived or it failed, by
+operation and outcome, and how long it held its connection, by operation, counted when the
+connection is let go: when the request failed, or when its answer was dropped, body and all. So a
+wait that grows says the connections are all taken, and a held time far past the request's time
+says the answers' bodies are slow to come or to be read. An operation and outcome with no request
+has no series; an upstream that is not an S3 store shows the three `# TYPE` lines and the wait's
+series at 0.
+
 | name | type | labels | value |
 |---|---|---|---|
+| `tierstore_upstream_connection_held_seconds` | histogram | `op`: `get`, `head`, `put`, `copy`, `delete`, `list`, `multipart`, `session`; `le` on `_bucket`: 0.001, 0.002, 0.003, 0.005, 0.007, 0.01, 0.015, 0.02, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, `+Inf` | one sample per request that took a connection, when the connection is let go: the seconds it held it |
+| `tierstore_upstream_connection_held_seconds_bucket` | counter | `op`, `le` | the requests that held their connection at most `le` seconds |
+| `tierstore_upstream_connection_held_seconds_sum` | counter | `op` | their seconds |
+| `tierstore_upstream_connection_held_seconds_count` | counter | `op` | the requests |
+| `tierstore_upstream_connection_wait_seconds` | histogram | `le` on `_bucket`: 0.001, 0.002, 0.003, 0.005, 0.007, 0.01, 0.015, 0.02, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, `+Inf` | one sample per request that took a connection: the seconds from asking for one to taking it |
+| `tierstore_upstream_connection_wait_seconds_bucket` | counter | `le` | the requests that waited at most `le` seconds |
+| `tierstore_upstream_connection_wait_seconds_sum` | counter | none | their seconds |
+| `tierstore_upstream_connection_wait_seconds_count` | counter | none | the requests |
 | `tierstore_upstream_connections_in_use` | gauge | `endpoint`: the address of `[cold_store]`'s `endpoints` as the file gives it | the requests that hold a connection of that endpoint now, from before the request is sent until its answer is dropped |
 | `tierstore_upstream_connections_limit` | gauge | none | the most that may, for each endpoint: 64, a constant of the release |
+| `tierstore_upstream_request_seconds` | histogram | `op` as above; `outcome`: `2xx`, `3xx`, `4xx`, `5xx`, `other` (the answer's status class), `failed` (no answer); `le` as above | one sample per request sent: the seconds from just before it was signed until its answer's headers arrived, or it failed |
+| `tierstore_upstream_request_seconds_bucket` | counter | `op`, `outcome`, `le` | the requests at or under `le` seconds |
+| `tierstore_upstream_request_seconds_sum` | counter | `op`, `outcome` | their seconds |
+| `tierstore_upstream_request_seconds_count` | counter | `op`, `outcome` | the requests |
 | `tierstore_upstream_requests_waiting` | gauge | none | the requests that wait for a connection now, every endpoint together |
 | `tierstore_upstream_requests_waiting_limit` | gauge | none | the most that may wait: 4096, a constant of the release |
 | `tierstore_upstream_requests_refused_total` | counter | `reason`: `queue_full`, `waited_out` | a request got no connection and was not sent: the queue held 4096 already, or no connection of its endpoint came free in `server.s3_request_timeout` |
@@ -620,6 +642,9 @@ the budget is the places of the request's endpoint, held those taken when it was
 tierstore_upstream_connections_in_use >= on() group_left tierstore_upstream_connections_limit
 # Requests not sent for want of a connection.
 increase(tierstore_upstream_requests_refused_total[5m]) > 0
+# The 99th percentile of the wait for a connection, and of the time a GET held one.
+histogram_quantile(0.99, sum by (le) (rate(tierstore_upstream_connection_wait_seconds_bucket[5m])))
+histogram_quantile(0.99, sum by (le) (rate(tierstore_upstream_connection_held_seconds_bucket{op="get"}[5m])))
 ```
 
 ### The bounds of the S3 front

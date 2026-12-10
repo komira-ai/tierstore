@@ -544,12 +544,12 @@ impl LocalCache {
         let short = inner.upstream.short_objects();
         text.push_str(&short_objects(short));
         text.push_str(&super::upstream_answers::render(&short));
-        let connections = inner
-            .upstream
-            .connections()
-            .as_ref()
-            .map(Connections::counts);
-        text.push_str(&super::upstream_connections::render(connections));
+        let connections = inner.upstream.connections();
+        let counts = connections.as_ref().map(Connections::counts);
+        text.push_str(&super::upstream_connections::render(counts));
+        text.push_str(&super::upstream_connections::render_times(
+            connections.as_ref(),
+        ));
         text.push_str(&inner.extents.counters.render(
             entries,
             filled,
