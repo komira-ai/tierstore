@@ -116,6 +116,7 @@ pub struct Rig {
     ids: Vec<PackId>,
     packs: Vec<Vec<u8>>,
     client: PackClient,
+    clock: ManualClock,
     image: Mutex<Option<std::path::PathBuf>>,
 }
 
@@ -204,6 +205,7 @@ impl Rig {
             ids,
             packs,
             client,
+            clock: ManualClock::new(),
             image: Mutex::new(None),
         }
     }
@@ -218,6 +220,13 @@ impl Rig {
     #[must_use]
     pub const fn client(&self) -> &PackClient {
         &self.client
+    }
+
+    /// The clock the reads of the rig's trees are stamped on (their recency, 7). It reads 0 until
+    /// the test moves it; it is not the client's timer.
+    #[must_use]
+    pub const fn clock(&self) -> &ManualClock {
+        &self.clock
     }
 
     /// A runtime the test may run tasks on (the server's).
