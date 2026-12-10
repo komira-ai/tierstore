@@ -47,7 +47,10 @@
 //!   closed entries first, oldest first ([`InProcStore::remove_closed`]), so `packs-v2/` stays
 //!   within its budget however many packs the node serves, and a pass short of the free floor
 //!   takes the room from entries nothing uses before it touches a cell a read may want.
-//!   `tierstore_closed_bytes` shows what they take after each pass;
+//!   `tierstore_closed_bytes` shows what they take after each pass. A removal keeps the entries of
+//!   the packs the live placements of the node's tree store name (`trees/named.rs`), and on a cache
+//!   node every closed entry until that store, opened after the read path, has read them
+//!   ([`StackParts::keep_until_named`]);
 //! - the budget of section 4.3 over one device (the store,
 //!   [`STORE`](super::upstream::STORE)) that takes
 //!   [`QUEUE_DEPTH`] parts at once, the hash pool (one thread: an S3 object has no cell
@@ -107,6 +110,7 @@ use tierstore_metrics::{Cache, CopyGeneration, Fetch, FetchEngineConfig, Metrics
 
 use super::committed::{Committed, Wake};
 use super::leftovers::Leftovers;
+pub(crate) use super::overlap::overlap_budget;
 use super::upstream::S3Upstream;
 use super::{LargeObjects, LargeParts, TagOf};
 use crate::ContentAddressed;
@@ -170,9 +174,6 @@ pub(crate) const EVICT_EVERY: Duration = Duration::from_secs(1);
 /// The parts the store is sent at once (the queue depth of its one device, 4.3).
 pub(crate) const QUEUE_DEPTH: u32 = 8;
 
-/// The directories of the layout of the release before under `local_cache.path`.
-pub(crate) const LEGACY_DIRS: [&str; 2] = ["obj", "extents-v1"];
-
 /// The bytes the local cache holds now ([`LocalCache::held`]), read at each pass of the evictor of
 /// a read path that shares its budget.
 pub(crate) type Held = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -206,6 +207,9 @@ pub(crate) struct StackParts {
     pub free_floor: u8,
     /// The buffers of the pool the S3 front reads present cells into (`local_cache.read_buffers`).
     pub read_buffers: usize,
+    /// Whether the store keeps every closed entry until the tree store says which it keeps (a
+    /// cache node's, whose tree store is opened after the read path: `trees/named.rs`).
+    pub keep_until_named: bool,
 }
 
 /// The read path, running (see the module).
@@ -289,6 +293,7 @@ pub(in crate::server) fn for_cache_node(
         disk: disk.clone(),
         free_floor: settings.cache.free_floor,
         read_buffers: settings.cache.read_buffers,
+        keep_until_named: true,
     })?;
     let shared = device(nearest(&read.root)) == device(nearest(&settings.cache.path));
     attach(cache, &stack, shared);
@@ -455,6 +460,9 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
     let store = InProcStore::new(&parts.root, parts.boot);
     let store = store.map_err(|error| format!("the new cache: {error}"))?;
     let store = Arc::new(store.with_open_most(OPEN_MOST));
+    if parts.keep_until_named {
+        store.keep_packs(Arc::new(|| None));
+    }
     let leftovers = Arc::new(Leftovers::new(
         store.clone(),
         parts.disk.clone(),
@@ -864,11 +872,11 @@ impl Evicting {
     /// The eviction of a pass, with `free` the bytes the file system is to have free (0: the floor
     /// alone): the lock if it is not held yet (without it, only the entries no process has open are
     /// removed, for what the file system lacks: [`Leftovers::bytes`]), then the cells published so
-    /// far committed, then the
-    /// closed entries removed, oldest first, for what the store takes past the target (and at
-    /// least what the file system lacks of the free space kept), then the open entries evicted
-    /// down to what the closed ones left leave of the target. One at a time: the pass of the loop
-    /// and the room a writer asks for each hold the evictor for the whole of it.
+    /// far committed, then the closed entries removed, oldest first, those of the packs a live
+    /// placement names kept ([`InProcStore::remove_closed`]), for what the store takes past the
+    /// target (and at least what the file system lacks of the free space kept), then the open
+    /// entries evicted down to what the closed ones left leave of the target. One at a time: the
+    /// pass of the loop and the room a writer asks for each hold the evictor for the whole of it.
     fn evict_for(&self, free: u64) -> Option<EvictReport> {
         if !self.take_lock() {
             // Not the evictor (the other side of a hand-over holds the lock): the entries no
@@ -896,30 +904,6 @@ impl Evicting {
         let open = target.saturating_sub(self.packs.closed_bytes());
         evictor.as_ref()?.evict(open).ok()
     }
-}
-
-/// `budget`, or half of it while the layout of the release before under `legacy` holds a file.
-#[must_use]
-pub(crate) fn overlap_budget(budget: u64, legacy: &Path) -> u64 {
-    let overlap = LEGACY_DIRS
-        .iter()
-        .any(|dir| holds_a_file(&legacy.join(dir)));
-    if overlap { budget / 2 } else { budget }
-}
-
-/// Whether `dir`, or a directory under it, holds anything that is not a directory. Links are
-/// not followed.
-fn holds_a_file(dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            holds_a_file(&entry.path())
-        } else {
-            true
-        }
-    })
 }
 
 /// The families of the read path's registry, with the engine's and the budget's counts copied

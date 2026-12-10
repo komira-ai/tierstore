@@ -38,7 +38,9 @@ fn node_parts(
     legacy: &Path,
     upstream: &std::sync::Arc<FakeUpstream>,
 ) -> StackParts {
-    parts(root, budget, legacy, upstream)
+    let mut parts = parts(root, budget, legacy, upstream);
+    parts.keep_until_named = true;
+    parts
 }
 
 /// Opens the pack `key` of `cells` cells in the store of `stack` and publishes every cell, as a
@@ -216,4 +218,22 @@ async fn the_packs_of_a_released_or_ended_placement_are_removed() {
             "ended {ended}: removed once no live placement names it"
         );
     }
+}
+
+/// Asserts that once the tree store is dropped (the process stops), a removal keeps every closed
+/// entry again rather than none: what the placements named can no longer be told, so nothing is
+/// removed for want of a name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn once_the_tree_store_is_dropped_every_closed_entry_is_kept() {
+    let dir = TestDir::under(std::env::temp_dir(), "tsnamed-dropped");
+    let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
+    let upstream = holding(&[]);
+    let (rig, _placement) = placed("tsnamed-dropped-cache", None).await;
+    let first = stack::start(node_parts(&root, MIB, &legacy, &upstream)).unwrap();
+    drop(trees_of(&rig, &first));
+    let named = written(&first, PACK, 2);
+    let other = written(&first, OTHER, 2);
+    assert_eq!(first.store().let_go_unused().unwrap(), 2);
+    assert!(first.pass().is_some());
+    assert!(whole(&named) && whole(&other), "both are kept");
 }

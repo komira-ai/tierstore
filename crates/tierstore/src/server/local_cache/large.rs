@@ -59,6 +59,7 @@ mod committed;
 mod entries_open;
 mod fetch_limits;
 pub(in crate::server) mod leftovers;
+mod overlap;
 pub(crate) mod stack;
 pub(crate) mod upstream;
 mod wants_text;

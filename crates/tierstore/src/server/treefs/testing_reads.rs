@@ -127,6 +127,7 @@ pub(in crate::server) fn read_path(
         disk,
         free_floor: 10,
         read_buffers: crate::server::local_cache::large::READ_BUFFERS,
+        keep_until_named: false,
     };
     let stack = stack::start(parts).unwrap();
     assert!(cache.serve_trees(stack.served()));

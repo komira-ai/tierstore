@@ -59,6 +59,7 @@ impl Rig {
             disk,
             free_floor: 10,
             read_buffers: super::super::super::large::READ_BUFFERS,
+            keep_until_named: false,
         })
         .unwrap();
         let session = stack.served().objects().unwrap();
