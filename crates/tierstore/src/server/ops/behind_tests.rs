@@ -56,22 +56,15 @@ fn node_with(rig: &Rig, cache: &LocalCache, max_records: usize) -> Node {
             retry_max: Duration::from_millis(1),
             max_records: NonZeroUsize::new(max_records).unwrap(),
         },
+        open: vec![OpenPrefix {
+            prefix: "wb/".to_owned(),
+            order: None,
+        }],
     };
     let files: Arc<dyn LaneFiles> = Arc::new(DirLaneFiles::new(settings.path.clone()));
-    let open = vec![OpenPrefix {
-        prefix: "wb/".to_owned(),
-        order: None,
-    }];
     let upstream: Arc<dyn Backend> = Arc::new(cache.clone());
     let clock = rig.clock.clone();
-    let opened = Outbox::open(
-        files,
-        &settings,
-        open,
-        upstream,
-        clock,
-        Arc::new(TokioSleeper),
-    );
+    let opened = Outbox::open(files, &settings, upstream, clock, Arc::new(TokioSleeper));
     let outbox = Arc::new(opened.unwrap());
     assert!(cache.attach_outbox(Arc::clone(&outbox)));
     let mut config = ServerConfig::new(BUCKET, KEY_ID, SECRET, rig.clock.clone());

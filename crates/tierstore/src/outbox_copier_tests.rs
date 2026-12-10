@@ -648,6 +648,97 @@ async fn a_put_that_fails_with_a_delete_behind_it_is_cancelled() {
     assert_eq!(rig.timer.asked(), Vec::<Duration>::new());
 }
 
+/// 6.5: a copier told to stop starts no copy from then on (a record waiting for its turn and one
+/// waiting for its retry are left), and its loop ends only once the copy in flight has answered;
+/// the records it did not copy stay unpassed, for the process that replays the outbox next.
+/// Catches a hand-over that passes the cache lock while a copy is in flight, and a copier that
+/// goes on copying in a process that handed its lock over.
+#[tokio::test]
+async fn a_stopped_copier_starts_no_copy_and_ends_once_its_copies_in_flight_answer() {
+    let config = CopierConfig {
+        copy_parallel: NonZeroUsize::MIN,
+        ..config()
+    };
+    let rig = rig(config);
+    let failing = rig.gated.gate(Op::Put, "s/0", Phase::Pre);
+    let held = rig.gated.gate(Op::Put, "s/1", Phase::Pre);
+    rig.put(1, "s/0", "zero", WriteMode::Create);
+    rig.put(2, "s/1", "one", WriteMode::Create);
+    rig.put(3, "s/2", "two", WriteMode::Create);
+    failing.parked().await;
+    assert!(failing.release_with(Error::Unavailable("reset".to_owned())));
+    // `s/0` waits for its retry, `s/1` is in flight, `s/2` waits for its turn.
+    rig.timer.until_asked(1).await;
+    held.parked().await;
+
+    rig.copier.stop();
+    let waiting = tokio::spawn({
+        let copier = rig.copier.clone();
+        async move { copier.stopped().await }
+    });
+    for _ in 0..1000 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!waiting.is_finished(), "a copy is in flight");
+    assert!(held.release());
+    waiting.await.unwrap();
+
+    // The loop has ended: the retry that falls due and the record behind start nothing.
+    rig.timer.advance(Duration::from_secs(60));
+    assert_eq!(rig.copier.unpassed(), 2);
+    let expected = Counts {
+        created: 1,
+        failed_attempts: 1,
+        ..Counts::default()
+    };
+    assert_eq!(rig.copier.counts(), expected);
+    assert!(rig.calls_on("s/0").is_empty());
+    assert_eq!(rig.calls_on("s/1"), vec![Op::Put]);
+    assert!(rig.calls_on("s/2").is_empty());
+    assert!(rig.absent("s/0").await);
+    assert!(rig.absent("s/2").await);
+    // Stopped already: a second wait returns at once.
+    assert_eq!(rig.copier.stopped().now_or_never(), Some(()));
+}
+
+/// 6.5: a stopped copier whose loop is dropped with a copy in flight (the drain's end cuts it) is
+/// stopped at once, its record unpassed; one whose loop never ran is stopped at once too, and its
+/// loop, run after the stop, copies nothing and ends. Catches a hand-over that waits for ever on a
+/// loop that is gone or was never started.
+#[tokio::test]
+async fn a_copier_whose_loop_is_cut_or_never_ran_is_stopped_at_once() {
+    let rig = rig(config());
+    let held = rig.gated.gate(Op::Put, "t/1", Phase::Pre);
+    rig.put(1, "t/1", "one", WriteMode::Create);
+    held.parked().await;
+    rig.copier.stop();
+    rig._running.0.abort();
+    rig.copier.stopped().await;
+    assert_eq!(rig.copier.unpassed(), 1);
+    assert_eq!(rig.copier.counts(), Counts::default());
+
+    let idle = Arc::new(Copier::new(
+        rig.gated.clone(),
+        rig.shelf.clone(),
+        Arc::new(Mono::new()),
+        rig.timer.clone(),
+        config(),
+    ));
+    rig.shelve(1, Shelved::Body(bytes("one")));
+    let record = Record {
+        seq: Seq(1),
+        key: "t/2".to_owned(),
+        group: group("g"),
+        action: put_of("one", WriteMode::Create),
+    };
+    idle.commit(record).unwrap();
+    idle.stop();
+    assert_eq!(idle.stopped().now_or_never(), Some(()));
+    idle.run().await;
+    assert_eq!(idle.unpassed(), 1);
+    assert!(rig.calls_on("t/2").is_empty());
+}
+
 /// Section 14: the copier's settings default to 16 copies in flight, retries from 1 s doubling to
 /// 60 s, and 1,000,000 records held.
 #[test]
