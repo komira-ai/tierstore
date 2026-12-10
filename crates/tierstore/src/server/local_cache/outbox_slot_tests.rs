@@ -20,6 +20,7 @@ use crate::outbox_copier::CopierConfig;
 use crate::server::auth::sign;
 use crate::server::lock::Received;
 use crate::server::ops::ack::AckLevel;
+use crate::server::ops::behind::not_owner;
 use crate::server::outbox::files::{DirLaneFiles, LaneFiles};
 use crate::server::outbox::lanes::LaneConfig;
 use crate::server::outbox::node::{OpenPrefix, Outbox, OutboxSettings};
@@ -128,7 +129,9 @@ impl Front {
     }
 }
 
-/// Asserts the answer is `503 SlowDown` naming the open prefix and the lock.
+/// Asserts the answer is `503 SlowDown` with the store's text for it: the client is told to
+/// retry, and the reason (the key is under an open prefix this process does not write) is for the
+/// log alone, as for every `SlowDown`.
 fn refused(reply: &Reply, what: &str) {
     assert_eq!(
         reply.status,
@@ -141,8 +144,8 @@ fn refused(reply: &Reply, what: &str) {
         "{what}: {}",
         reply.body
     );
-    assert!(reply.body.contains("under wb/"), "{what}: {}", reply.body);
-    assert!(reply.body.contains("cache lock"), "{what}: {}", reply.body);
+    let text = "<Message>The key is being changed by another request; retry.</Message>";
+    assert!(reply.body.contains(text), "{what}: {}", reply.body);
 }
 
 /// A process that waits read-only for the cache lock opens no outbox and writes no key under the
@@ -427,4 +430,15 @@ async fn a_write_into_a_stopped_outbox_is_503() {
         "no delete reached the upstream"
     );
     front.stop().await;
+}
+
+/// The reason a write under an open prefix is refused in a process that does not hold the cache
+/// lock, as the log says it (the client is told only to retry): the key, the prefix and the lock.
+#[test]
+fn the_refusal_without_the_lock_names_the_key_the_prefix_and_the_lock() {
+    assert_eq!(
+        not_owner("wb/k", "wb/").to_string(),
+        "busy: wb/k is under wb/, which only the process that holds the cache lock writes; \
+         this one does not hold it"
+    );
 }
