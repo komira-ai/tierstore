@@ -41,6 +41,8 @@ fn outbox(fs: &MemFs<LaneName>) -> Arc<Outbox> {
             max_records: NonZeroUsize::MIN.saturating_add(9),
         },
         open: vec![open_prefix()],
+        barrier_wait: OutboxSettings::BARRIER_WAIT,
+        ordered: Vec::new(),
     };
     let files: Arc<dyn LaneFiles> = Arc::new(fs.clone());
     let upstream: Arc<dyn Backend> = Arc::new(MemoryBackend::new());

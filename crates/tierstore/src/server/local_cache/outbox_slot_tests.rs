@@ -53,6 +53,8 @@ fn with_outbox(config: &mut CacheConfig) {
             prefix: "wb/".to_owned(),
             order: None,
         }],
+        barrier_wait: OutboxSettings::BARRIER_WAIT,
+        ordered: Vec::new(),
     });
 }
 
