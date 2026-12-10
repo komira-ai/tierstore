@@ -150,7 +150,11 @@ impl Evictor {
 
     /// [`Evictor::evict`] from `infos`, the entries of the store a caller has just listed for its
     /// own count of the use, so that one pass lists the store's entries once.
-    pub fn evict_from(&self, target: u64, infos: Vec<EntryInfo>) -> Result<EvictReport, EvictError> {
+    pub fn evict_from(
+        &self,
+        target: u64,
+        infos: Vec<EntryInfo>,
+    ) -> Result<EvictReport, EvictError> {
         self.evict_by(target, || infos)
     }
 

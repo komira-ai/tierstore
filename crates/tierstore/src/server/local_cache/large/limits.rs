@@ -68,7 +68,10 @@ pub(super) fn render(manager: &Manager) -> String {
         text.push_str(&format!("# HELP {family} {help}\n# TYPE {family} gauge\n"));
         for row in &rows {
             let resource = row.resource;
-            text.push_str(&format!("{family}{{resource=\"{resource}\"}} {}\n", value(row)));
+            text.push_str(&format!(
+                "{family}{{resource=\"{resource}\"}} {}\n",
+                value(row)
+            ));
         }
     }
     text

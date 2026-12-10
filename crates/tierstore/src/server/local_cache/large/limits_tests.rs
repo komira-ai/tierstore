@@ -92,7 +92,10 @@ async fn a_stack_charges_its_entries_on_the_manager_it_is_given() {
     let page = front.page();
     let line = format!("tierstore_resource_held{{resource=\"descriptors\"}} {FDS_PER_ENTRY}\n");
     assert!(page.contains(&line), "{page}");
-    let line = format!("tierstore_resource_held{{resource=\"cache_disk\"}} {}\n", 3 * MIB);
+    let line = format!(
+        "tierstore_resource_held{{resource=\"cache_disk\"}} {}\n",
+        3 * MIB
+    );
     assert!(page.contains(&line), "{page}");
 }
 

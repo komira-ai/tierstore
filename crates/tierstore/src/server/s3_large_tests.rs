@@ -192,7 +192,9 @@ fn sample(page: &str, series: &str) -> u64 {
             .is_some_and(|rest| rest.starts_with(' '))
     });
     let value = line.and_then(|line| line.rsplit(' ').next());
-    value.and_then(|v| v.parse().ok()).unwrap_or_else(|| panic!("{series}: {page}"))
+    value
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("{series}: {page}"))
 }
 
 /// Asserts that a node started from its file charges the entries of its read path on the
@@ -242,7 +244,10 @@ async fn large_stack_starts_with_the_real_descriptor_budget() {
     let open = sample(&page, "tierstore_cache_entries_open");
     assert!(open >= 1, "{page}");
     let held = sample(&page, "tierstore_resource_held{resource=\"descriptors\"}");
-    assert!(held >= tierstore_entry::inproc::FDS_PER_ENTRY * open, "{page}");
+    assert!(
+        held >= tierstore_entry::inproc::FDS_PER_ENTRY * open,
+        "{page}"
+    );
 }
 
 /// Asserts that a node whose file has no `[cache]` serves the same GET through the read path of

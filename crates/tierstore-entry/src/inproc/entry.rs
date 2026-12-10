@@ -365,9 +365,8 @@ impl InProcEntry {
     #[cfg(test)]
     pub(crate) fn force(&self, cell: u32, byte: CellByte) {
         let was = CellByte(self.slot(cell).unwrap().swap(byte.0, SEQ));
-        self.charged.shift(
-            i64::from(counts_as_use(byte.state())) - i64::from(counts_as_use(was.state())),
-        );
+        self.charged
+            .shift(i64::from(counts_as_use(byte.state())) - i64::from(counts_as_use(was.state())));
     }
 
     /// The entry's charge, for the test hook of its release.

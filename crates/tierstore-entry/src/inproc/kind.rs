@@ -12,8 +12,9 @@
 //!   does no file work but the closing of its descriptors and a look at the sizes of its files. Its
 //!   files stay, and it is counted closed. An entry taken into use between the sweep's look and the
 //!   let-go is kept, and answered busy.
-//! - **Census.** What the entries that are in use only through a reference hold (no holder: an
-//!   entry a holder holds is counted in use exactly, as it is held).
+//! - **Census.** What the entries in use and held by no holder hold: of descriptors and memory, the
+//!   entries in use only through a reference; of any other resource, every such entry, as `in use`
+//!   says. An entry a holder holds is counted in use exactly, as it is held, and not here.
 
 use std::sync::{Arc, Weak};
 
@@ -89,7 +90,7 @@ impl Kind for OpenEntries {
             lock(&map.entries)
                 .open
                 .values()
-                .filter(|e| !unused(e) && e.holders() == 0)
+                .filter(|e| (!frees(resource) || !unused(e)) && e.holders() == 0)
                 .fold(0u64, |sum, e| sum.saturating_add(e.charge().get(resource)))
         });
         Charge::of(resource, in_use)

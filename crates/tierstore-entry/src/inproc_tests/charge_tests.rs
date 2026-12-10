@@ -217,7 +217,11 @@ fn used_cells_tally_matches_counts_after_random_ops() {
                 e.abandon(ClaimedCell::won(c));
                 (1, e.counts() != before)
             }
-            Op::Publish(c) => (2, e.publish(ClaimedCell::won(c), &cell_bytes(&e, c, 9)).is_ok()),
+            Op::Publish(c) => (
+                2,
+                e.publish(ClaimedCell::won(c), &cell_bytes(&e, c, 9))
+                    .is_ok(),
+            ),
             Op::Bad(c) => {
                 let before = e.counts();
                 e.mark_bad(ClaimedCell::won(c));
@@ -389,8 +393,15 @@ fn a_let_go_never_takes_a_newer_entry_of_the_pack() {
     drop(new);
     let report = m.sweep();
     assert_eq!((report.let_go, report.skipped_in_use), (1, 1));
-    assert!(s.get(&pack("p")).is_none(), "the newer entry, let go by its own turn");
-    assert_eq!(held(&m, Descriptors), FDS_PER_ENTRY, "the removed one, still referenced");
+    assert!(
+        s.get(&pack("p")).is_none(),
+        "the newer entry, let go by its own turn"
+    );
+    assert_eq!(
+        held(&m, Descriptors),
+        FDS_PER_ENTRY,
+        "the removed one, still referenced"
+    );
     drop(old);
     assert_eq!(held(&m, Descriptors), 0);
 }
@@ -430,7 +441,11 @@ fn gauges_split_held_into_in_use_and_unused_after_a_sweep() {
         (row.held, row.in_use, row.unused),
         (3 * FDS_PER_ENTRY, 2 * FDS_PER_ENTRY, FDS_PER_ENTRY)
     );
-    assert_eq!(s.count_left().entries, 0, "the let-go entry is counted closed");
+    assert_eq!(
+        s.count_left().entries,
+        0,
+        "the let-go entry is counted closed"
+    );
     assert_eq!(held(&m, CacheDisk), s.closed_bytes());
 }
 
@@ -473,6 +488,27 @@ fn a_sweep_for_cache_bytes_lets_go_of_no_entry() {
     assert_eq!((report.let_go, report.skipped_in_use), (0, 1));
     assert!(s.get(&pack("p")).is_some());
     assert_eq!(held(&m, CacheDisk), MIB);
+    assert_eq!(m.row(CacheDisk).in_use, MIB, "the census counts it in use");
+    assert_eq!(m.row(CacheDisk).unused, 0);
+}
+
+/// Asserts that an entry a holder holds is never let go, though nothing but the store references
+/// it: its hold, not a reference, keeps it in use. Catches an in-use test that counts references
+/// alone and closes an entry a mount holds.
+#[test]
+fn a_held_entry_is_never_let_go() {
+    let dir = scratch("inproc-charge-held");
+    let m = Manager::builder()
+        .budget(Descriptors, FDS_PER_ENTRY, "test")
+        .build();
+    let s = charged(&dir, &m);
+    let e = open(&s, "p", MIB);
+    e.hold(HolderId(1));
+    drop(e);
+    let report = m.sweep();
+    assert_eq!((report.let_go, report.skipped_in_use), (0, 1));
+    assert!(s.get(&pack("p")).is_some());
+    assert_eq!(held(&m, Descriptors), FDS_PER_ENTRY);
 }
 
 /// Asserts that once the store is dropped, a sweep lets go of none of the entries a reference

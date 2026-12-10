@@ -124,6 +124,7 @@ impl Entries {
 #[derive(Debug)]
 struct Limits {
     manager: On,
+    #[cfg(test)]
     entries: Arc<OpenEntries>,
     kind: KindId,
 }
@@ -135,6 +136,7 @@ impl Limits {
         let kind = manager.register_kind(entries.clone());
         Self {
             manager: On(manager),
+            #[cfg(test)]
             entries,
             kind,
         }
@@ -800,7 +802,8 @@ impl EntryStore for InProcStore {
     /// longer find them, then its regions and holds on every entry.
     fn drop_holder(&self, holder: HolderId) -> u32 {
         lock(&self.holders).remove(&holder);
-        let entries: Vec<Arc<InProcEntry>> = lock(&self.map.entries).open.values().cloned().collect();
+        let entries: Vec<Arc<InProcEntry>> =
+            lock(&self.map.entries).open.values().cloned().collect();
         // One entry per pack; a store does not hold 2^32 of them.
         entries.iter().filter(|e| e.forget_holder(holder)).count() as u32
     }

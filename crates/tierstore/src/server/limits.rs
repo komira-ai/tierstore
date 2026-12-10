@@ -18,8 +18,9 @@
 //! constant (1,024 descriptors, 1 GiB of RAM) and its source says `fallback (unread: <why>)`.
 //! Each budget is logged once at start with its unit and its source (`rlimit`,
 //! `maxfilesperproc`, `file-max`, `cgroup`, `ram` or the fallback), each carve-out with its user,
-//! and `/metricz` shows the budgets and the carve-outs ([`render`]). Nothing is charged against
-//! them yet, so no `held` is shown.
+//! and `/metricz` shows the budgets and the carve-outs ([`render`]). A node with a read path
+//! charges its open and closed pack entries on this manager, and shows what they hold
+//! (`server/local_cache/large/limits.rs`); no bound is enforced by those charges yet.
 //!
 //! What the real descriptors obey is the soft limit: the count of open descriptors
 //! (`process_open_fds`) stays under it. What an account holds may be above or below that
@@ -503,8 +504,8 @@ pub(in crate::server) fn manager() -> &'static Manager {
 static MANAGER: OnceLock<Manager> = OnceLock::new();
 
 /// The families of `manager` that `/metricz` shows now: the budgets of the descriptors and the
-/// memory (`tierstore_resource_budget`) and the carve-outs (`tierstore_resource_carved`). Nothing
-/// is charged against them yet, so what is held is not shown.
+/// memory (`tierstore_resource_budget`) and the carve-outs (`tierstore_resource_carved`). What the
+/// read path's entries hold is shown by the read path (`server/local_cache/large/limits.rs`).
 pub(in crate::server) fn render(manager: &Manager) -> String {
     let mut text = format!(
         "# HELP {BUDGET} The budget of each resource: the limit read at start, less the \
