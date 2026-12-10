@@ -14,12 +14,20 @@
 //!   cgroup (Linux; v2 `memory.max` or v1 `memory.limit_in_bytes`, the lowest on the way to the
 //!   root); the other half is left to the page cache and to what is not charged.
 //!
+//! - **S3 and front connections.** Their budgets are the bounds the settings give, the same
+//!   numbers their carve-outs are made of: the S3 connection slots of every pool (half the `s3`
+//!   carve-out), and the S3 front's and the OCI front's most connections (`front` and
+//!   `oci_front`). Their holders count themselves (a semaphore per endpoint, a count of open
+//!   connections) and are read when `/metricz` is rendered; a take or an accept makes no call to
+//!   the manager.
+//!
 //! A value that cannot be read is not guessed at silently: the budget falls back to a small
 //! constant (1,024 descriptors, 1 GiB of RAM) and its source says `fallback (unread: <why>)`.
 //! Each budget is logged once at start with its unit and its source (`rlimit`,
 //! `maxfilesperproc`, `file-max`, `cgroup`, `ram` or the fallback), each carve-out with its user,
 //! and `/metricz` shows the budgets and the carve-outs ([`render`]). Nothing is charged against
-//! them yet, so no `held` is shown.
+//! the descriptors and the memory yet, so no `held` is shown of them; the connections show what
+//! their holders hold, their waits and their refusals.
 //!
 //! What the real descriptors obey is the soft limit: the count of open descriptors
 //! (`process_open_fds`) stays under it. What an account holds may be above or below that
@@ -30,7 +38,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use tierstore_limits::{Manager, Resource};
+use tierstore_limits::{Manager, Resource, Row, Snapshot};
 
 use crate::server::config::Settings;
 
@@ -422,6 +430,12 @@ impl Machine {
         sum(&self.carves)
     }
 
+    /// The carve-out of `user`; 0 for a user the process does not have.
+    fn carved_for(&self, user: &str) -> u64 {
+        let of_user = self.carves.iter().filter(|(u, _)| *u == user);
+        of_user.fold(0, |total, (_, n)| total.saturating_add(*n))
+    }
+
     /// Logs one line for each budget and each carve-out, and a warning when the carve-outs take
     /// more than half of the descriptors.
     pub(in crate::server) fn log(&self) {
@@ -477,6 +491,20 @@ impl Machine {
                 self.memory.budget,
                 self.memory.source.to_string(),
             )
+            // The connections' budgets are the bounds their carve-outs are made of (two
+            // descriptors for each S3 slot, one for each front connection), so the two never
+            // disagree.
+            .budget(
+                Resource::S3Connections,
+                self.carved_for("s3") / 2,
+                "settings",
+            )
+            .budget(
+                Resource::FrontConnections,
+                self.carved_for("front")
+                    .saturating_add(self.carved_for("oci_front")),
+                "settings",
+            )
             .build();
         for (user, n) in &self.carves {
             manager.carve(Resource::Descriptors, user, *n);
@@ -503,18 +531,31 @@ pub(in crate::server) fn manager() -> &'static Manager {
 static MANAGER: OnceLock<Manager> = OnceLock::new();
 
 /// The families of `manager` that `/metricz` shows now: the budgets of the descriptors and the
-/// memory (`tierstore_resource_budget`) and the carve-outs (`tierstore_resource_carved`). Nothing
-/// is charged against them yet, so what is held is not shown.
+/// memory, and of every resource a holder reports (the connections)
+/// (`tierstore_resource_budget`), the carve-outs (`tierstore_resource_carved`), and what the
+/// reported resources hold, their waits and their refusals (`tierstore_limits::Snapshot::
+/// render_usage`). Nothing is charged against the descriptors and the memory yet, so what is
+/// held of them is not shown.
 pub(in crate::server) fn render(manager: &Manager) -> String {
+    let snapshot = manager.snapshot();
+    let reported: Vec<Row> = snapshot
+        .rows
+        .into_iter()
+        .filter(|row| !matches!(row.resource, Resource::Descriptors | Resource::Memory))
+        .collect();
     let mut text = format!(
         "# HELP {BUDGET} The budget of each resource: the limit read at start, less the \
-         carve-outs and the headroom.\n# TYPE {BUDGET} gauge\n"
+         carve-outs and the headroom, or the bound the settings give.\n# TYPE {BUDGET} gauge\n"
     );
     for resource in [Resource::Descriptors, Resource::Memory] {
         let budget = manager.row(resource).budget;
         text.push_str(&format!("{BUDGET}{{resource=\"{resource}\"}} {budget}\n"));
     }
-    let carves = manager.snapshot().carves;
+    for row in &reported {
+        let (resource, budget) = (row.resource, row.budget);
+        text.push_str(&format!("{BUDGET}{{resource=\"{resource}\"}} {budget}\n"));
+    }
+    let carves = snapshot.carves;
     if !carves.is_empty() {
         text.push_str(&format!(
             "# HELP {CARVED} What is taken out of each budget for a user bounded by a constant.\n\
@@ -526,6 +567,11 @@ pub(in crate::server) fn render(manager: &Manager) -> String {
             "{CARVED}{{resource=\"{resource}\",user=\"{user}\"}} {n}\n"
         ));
     }
+    let usage = Snapshot {
+        rows: reported,
+        carves: Vec::new(),
+    };
+    text.push_str(&usage.render_usage());
     text
 }
 

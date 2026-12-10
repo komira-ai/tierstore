@@ -717,22 +717,20 @@ fn carved_for(machine: &Machine, user: &str) -> u64 {
 /// Asserts that the budgets of the S3 and the front connections are what the role's settings bound
 /// them to, and that the carve-outs of their descriptors follow them: two per S3 slot, one per
 /// front connection, the OCI front's included. A storage node (three pools of 64, the S3 front's
-/// 8,192 and an OCI front of 16), a cache node with two upstream endpoints and a front of 100, and
-/// the same node with its front raised to 300 and an OCI front of 64. Catches a bound raised in
+/// 8,192 and an OCI front of 16), a cache node with two upstream endpoints and a front of 100, the
+/// same node with its front raised to 300, and a node over memory tiers with an OCI front of 64. Catches a bound raised in
 /// the settings without the carve-out following, or the other way round, since both come from
 /// the same settings.
 #[test]
 fn carve_out_matches_the_connection_settings() {
     let cache = format!("{SERVER}{CACHE}{COLD_S3}");
-    let raised = format!(
-        "{}{}",
-        cache.replace("max_connections = 100", "max_connections = 300"),
-        oci_interface("127.0.0.1:0", "")
-    );
+    let raised = cache.replace("max_connections = 100", "max_connections = 300");
+    let oci = format!("{MINIMAL}{}", oci_interface("127.0.0.1:0", ""));
     for (text, slots, front) in [
         (GOLDEN.to_owned(), 3 * 64, 8192 + 16),
         (cache, 128, 100),
-        (raised, 128, 300 + 64),
+        (raised, 128, 300),
+        (oci, 0, 8192 + 64),
     ] {
         let machine = read(&Fake::linux(1_048_576), &fixed_of(&text));
         let manager = machine.manager();

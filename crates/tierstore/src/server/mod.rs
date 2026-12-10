@@ -616,8 +616,8 @@ pub struct Server {
     drain_requested: Notify,
     /// The requests that have begun and not ended.
     inflight: AtomicUsize,
-    /// The connections that are open.
-    open: AtomicUsize,
+    /// The connections that are open (`bounds::open_count`).
+    open: Arc<AtomicUsize>,
     next_request: AtomicU64,
     /// One permit for each body, streamed or held whole, that may be taken at once.
     puts: Arc<admission::Slots>,
@@ -666,10 +666,10 @@ impl Server {
             drain: Arc::new(Drain::new(config.header_timeout, Arc::default())),
             backend,
             started: config.clock.now(),
+            open: bounds::open_count(config.limits.as_ref()),
             config,
             drain_requested: Notify::new(),
             inflight: AtomicUsize::new(0),
-            open: AtomicUsize::new(0),
             next_request: AtomicU64::new(1),
             counts: front_counts::FrontCounts::default(),
             process,

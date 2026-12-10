@@ -99,6 +99,11 @@ jobs:
         if: ${{ !cancelled() }}
       - run: cargo clippy -p tierstore --features server --lib --bins --locked -- -D warnings
         if: ${{ !cancelled() }}
+      # The S3 client alone, without its `limits` feature: the workspace run above has it on, since
+      # `tierstore`'s `server` turns it on, so the client built with no resource manager, as a
+      # crate that uses it alone builds it, is compiled and linted only here.
+      - run: cargo clippy -p objstore-s3 --lib --locked -- -D warnings
+        if: ${{ !cancelled() }}
       # The workflow lint is a test (crates/xtask/tests/workflows). The coverage run below runs
       # it too; running it alone here makes a bad workflow red in seconds, not after that run.
       - run: cargo test -p xtask --locked --test workflows

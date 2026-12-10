@@ -29,6 +29,17 @@
 //! ends the wait of a caller that holds the answers of an endpoint's every place and asks it for
 //! one more: it fails, as a request to a stalled store does, rather than waiting for ever.
 //!
+//! A refusal names the places of its endpoint (the budget), those taken when it was refused (held)
+//! and the one it needed ([`NoConnection`]).
+//!
+//! With the feature `limits`, the pools may report to a process's resource manager
+//! (`Connections::report_to`): the manager reads each endpoint's semaphore when it exports its
+//! accounts, as what is held and in use of `Resource::S3Connections` (`tierstore-limits`), and
+//! counts each request that waited in the queue and each one refused. A take makes no call to the
+//! manager while a place is free, and holds no lease of it: the semaphore stays the only thing a
+//! request touches, and the waits and refusals are counted with atomics alone, under no lock of
+//! the manager.
+//!
 //! The health probes of endpoints set aside (`health.rs`) take no place: at most one runs for each
 //! endpoint aside, on a connection of its own.
 
@@ -42,9 +53,11 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::ObjectStoreError;
 
 /// How many connections to one endpoint a store carries requests on at once, and keeps idle at
-/// most besides. A Mac whose upstream has five endpoints then holds at most 320 connections in use
-/// and 320 idle for each client, well under the 10,240 descriptors past which macOS starts no
-/// program, and a node still sends 64 requests at once to each endpoint. This is the default of
+/// most besides: a node sends 64 requests at once to each endpoint, and a Mac whose upstream has
+/// five endpoints holds at most 320 connections in use and 320 idle for each client. A process
+/// that bounds its descriptors (`tierstore`) takes two for each place (one in use, one idle) out
+/// of its budget of descriptors at start, from the limit of open files it reads then; this bound
+/// is not derived from a count of descriptors. This is the default of
 /// [`S3Tuning::connections_per_endpoint`].
 ///
 /// [`S3Tuning::connections_per_endpoint`]: super::S3Tuning::connections_per_endpoint
@@ -93,13 +106,25 @@ pub enum NoConnection {
 impl fmt::Display for NoConnection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::QueueFull { waiting, .. } => write!(
+            Self::QueueFull {
+                waiting,
+                budget,
+                held,
+                needed,
+            } => write!(
                 f,
-                "not sent: {waiting} requests already wait for a connection to the store"
+                "not sent: s3_connections of its endpoint: budget {budget}, held {held}, needed \
+                 {needed}: {waiting} requests already wait for a connection to the store"
             ),
-            Self::WaitedOut { waited, .. } => write!(
+            Self::WaitedOut {
+                waited,
+                budget,
+                held,
+                needed,
+            } => write!(
                 f,
-                "not sent: no connection to the store came free in {waited:?}"
+                "not sent: s3_connections of its endpoint: budget {budget}, held {held}, needed \
+                 {needed}: no connection to the store came free in {waited:?}"
             ),
         }
     }
@@ -126,6 +151,9 @@ struct Shared {
     most_waiting: usize,
     queue_full: AtomicU64,
     waited_out: AtomicU64,
+    /// The manager the pools report to, once one is given ([`Connections::report_to`]).
+    #[cfg(feature = "limits")]
+    report: std::sync::OnceLock<tierstore_limits::Manager>,
 }
 
 impl fmt::Debug for Connections {
@@ -193,6 +221,8 @@ impl Connections {
                 most_waiting,
                 queue_full: AtomicU64::new(0),
                 waited_out: AtomicU64::new(0),
+                #[cfg(feature = "limits")]
+                report: std::sync::OnceLock::new(),
             }),
         }
     }
@@ -247,12 +277,13 @@ impl Connections {
             drop(waiting);
             let full = NoConnection::QueueFull {
                 waiting: shared.most_waiting,
-                budget: 0,
-                held: 0,
-                needed: 0,
+                budget: shared.per_endpoint,
+                held: self.held(index),
+                needed: 1,
             };
             return Err(self.refuse(&shared.queue_full, full));
         }
+        self.tell(false);
         let waited = tokio::time::timeout(wait, pool.acquire_owned()).await;
         drop(waiting);
         match waited {
@@ -268,9 +299,9 @@ impl Connections {
             Err(_) => {
                 let out = NoConnection::WaitedOut {
                     waited: wait,
-                    budget: 0,
-                    held: 0,
-                    needed: 0,
+                    budget: shared.per_endpoint,
+                    held: self.held(index),
+                    needed: 1,
                 };
                 Err(self.refuse(&shared.waited_out, out))
             }
@@ -282,6 +313,7 @@ impl Connections {
     fn refuse(&self, count: &AtomicU64, why: NoConnection) -> ObjectStoreError {
         let shared = &*self.shared;
         let refused = count.fetch_add(1, Ordering::Relaxed) + 1;
+        self.tell(true);
         if refused.is_power_of_two() {
             tracing::warn!(
                 refused,
@@ -296,10 +328,54 @@ impl Connections {
     /// Has `manager` read these pools at each export, as what is held of
     /// [`Resource::S3Connections`](tierstore_limits::Resource::S3Connections), and count each
     /// request that waits for a place or is refused one.
+    ///
+    /// The pools report to the first manager they are given: a second call, for this handle or
+    /// another of the same pools (a store that shares them), changes nothing, so that the pools
+    /// are never counted twice. The manager keeps a handle of each endpoint's semaphore.
     #[cfg(feature = "limits")]
     pub fn report_to(&self, manager: &tierstore_limits::Manager) {
-        let _stub = manager;
+        let shared = &*self.shared;
+        if shared.report.set(manager.clone()).is_err() {
+            return;
+        }
+        for (_, pool) in &shared.endpoints {
+            let pool = Arc::clone(pool);
+            let per_endpoint = shared.per_endpoint;
+            let taken = move || {
+                let taken = per_endpoint.saturating_sub(pool.available_permits());
+                let taken = u64::try_from(taken).unwrap_or(u64::MAX);
+                // A place taken is a request in flight: all of what is held is in use.
+                (taken, taken)
+            };
+            manager.watch(tierstore_limits::Resource::S3Connections, Arc::new(taken));
+        }
     }
+
+    /// The places of endpoint `index` taken now.
+    fn held(&self, index: usize) -> usize {
+        let shared = &*self.shared;
+        let free = shared.endpoints[index].1.available_permits();
+        shared.per_endpoint.saturating_sub(free)
+    }
+
+    /// Tells the manager the pools report to, if any, of a request that waited for a place
+    /// (`refused` false) or was refused one. Atomics alone: no lock of the manager.
+    #[cfg(feature = "limits")]
+    fn tell(&self, refused: bool) {
+        let Some(manager) = self.shared.report.get() else {
+            return;
+        };
+        let resource = tierstore_limits::Resource::S3Connections;
+        if refused {
+            manager.note_refusal(resource);
+        } else {
+            manager.note_wait(resource);
+        }
+    }
+
+    /// Without the feature `limits` the pools report to no manager.
+    #[cfg(not(feature = "limits"))]
+    fn tell(&self, _refused: bool) {}
 
     /// What the connections are doing now: those of every store that shares them.
     #[must_use]

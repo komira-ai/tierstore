@@ -28,7 +28,9 @@
 //!   starvation; the queue's limit and each request's own deadline bound the wait.
 //! - What a request was admitted for can be kept in a pool ([`Manager::pool`]) that its owner
 //!   draws on, never refused, as it makes its items ([`Manager::draw`]).
-//! - The accounts are exported per resource by [`Manager::render`].
+//! - The accounts are exported per resource by [`Manager::render`]. A holder whose own counts
+//!   already say what it holds (a semaphore, a count of open connections) is read at each export
+//!   instead ([`Manager::watch`]), so that its hot path makes no call to the manager.
 //!
 //! # Lock order
 //!
@@ -40,8 +42,10 @@
 //! take its own locks and call the manager back. A charge ([`Manager::try_reserve`],
 //! [`Manager::fixed`]), a release, a [`Lease`]'s changes and its drop take no lock while no
 //! request waits in a queue, and take the manager's lock briefly only to grant a waiting request
-//! the room a release lets it fit; a [`Lease::touch`] takes none at all; so they may run under any
-//! caller's lock.
+//! the room a release lets it fit; a [`Lease::touch`], [`Manager::note_wait`] and
+//! [`Manager::note_refusal`] (the waits and refusals of a holder that bounds its users itself and
+//! reports what it saw, a semaphore or a listening socket) take none at all; so they may run under
+//! any caller's lock.
 //! [`Manager::register`], [`Manager::register_kind`], [`Manager::note_unused`], the pools and
 //! the budget changes take the manager's lock briefly. [`Manager::sweep`],
 //! [`Manager::make_room`] and [`Manager::reserve`] run with no lock of a caller or a kind held,

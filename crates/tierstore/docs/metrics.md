@@ -610,9 +610,10 @@ that is not an S3 store shows each family with no endpoint and every value 0.
 
 The process also logs the refusals, the first of each reason and each after it whose count is a
 power of two (1, 2, 4, 8, ...), as a warning: `a request got no connection to the store: not sent:
-4096 requests already wait for a connection to the store` (or `... not sent: no connection to the
-store came free in 60s`), with the count (`refused`), the queue's bound (`waiting`) and the pool's
-size (`per_endpoint`) as fields.
+s3_connections of its endpoint: budget 64, held 64, needed 1: 4096 requests already wait for a
+connection to the store` (or `... needed 1: no connection to the store came free in 60s`), with the
+count (`refused`), the queue's bound (`waiting`) and the pool's size (`per_endpoint`) as fields:
+the budget is the places of the request's endpoint, held those taken when it was refused.
 
 ```promql ignore (queries need a live Prometheus)
 # An endpoint at its pool: its requests wait; slow answers or answers held unread by their readers.
@@ -702,12 +703,29 @@ half the lower of the RAM and the cgroup's memory limit. A value that cannot be 
 go: two per S3 connection slot of every store (`s3`), the S3 front's `server.max_connections`
 (`front`), the OCI front's `max_connections` (`oci_front`), the hand-off's 16 sessions
 (`handoff`) and the put directory's staged files, the lower of 131,072 and an eighth of the
-descriptors (`staged_files`). Nothing is charged against the budgets yet, so only the budgets and
-the carve-outs are shown. Every process started by the binary has these series.
+descriptors (`staged_files`). Nothing is charged against the descriptors and the memory yet, so
+only their budgets and the carve-outs are shown. The S3 and the front connections are two more
+resources whose budgets are the bounds their carve-outs are made of: the S3 connection slots of
+every store (`s3_connections`, in requests) and the S3 front's and the OCI front's most
+connections (`front_connections`). What they hold is read from their holders when the page is
+rendered (each endpoint's pool of connection places; the fronts' open connections, all in use),
+and a take or an accept makes no call to the manager. A request that waited for a place of an
+endpoint, and each accept loop's wait for room, is a wait; a request not sent for want of a
+connection (the queue full, or the wait run out) is a refusal. A front's wait is never a refusal:
+its client waits in the listening socket's backlog. Every process started by the binary has the
+budgets and carve-outs; the connections' rows appear once a store's pools or a front report to the
+process's manager.
 
 | name | type | labels | value |
 |---|---|---|---|
-| `tierstore_resource_budget` | gauge | `resource` (`descriptors`, `memory`) | the budget of the resource: what is left of the limit read at start after the carve-outs and the headroom (descriptors), half the lower of RAM and the cgroup's limit (memory, bytes) |
+| `tierstore_resource_budget` | gauge | `resource` (`descriptors`, `memory`, `s3_connections`, `front_connections`) | the budget of the resource: what is left of the limit read at start after the carve-outs and the headroom (descriptors), half the lower of RAM and the cgroup's limit (memory, bytes), the bound the settings give (connections) |
+| `tierstore_resource_held` | gauge | `resource` (`s3_connections`, `front_connections`) | what is held of the resource, read from its holders at this scrape: the places of the S3 pools taken, the fronts' open connections |
+| `tierstore_resource_in_use` | gauge | `resource`, as `held` | what of `held` is in use: all of it for the connections |
+| `tierstore_resource_unused` | gauge | `resource`, as `held` | `held` less `in_use` |
+| `tierstore_resource_in_use_peak` | gauge | `resource`, as `held` | the highest `in_use` seen at a scrape since start |
+| `tierstore_resource_waits_total` | counter | `resource`, as `held` | the requests that waited for a place of an S3 endpoint, and the fronts' accept loops' waits for room |
+| `tierstore_resource_refusals_total` | counter | `resource`, as `held` | the S3 requests not sent for want of a connection (`queue_full` and `waited_out` together); the fronts refuse none |
+| `tierstore_resource_sweep_stuck` | gauge | `resource`, as `held` | 1 while the sweep backs off from the resource; always 0 for the connections, which are never let go |
 | `tierstore_resource_carved` | gauge | `resource` (`descriptors`), `user` (`s3`, `front`, `oci_front`, `handoff`, `staged_files`) | what is taken out of the budget for the user; a user the process does not have has no series |
 
 The descriptors the process really has open, `process_open_fds`, stay under the soft
