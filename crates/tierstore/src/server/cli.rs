@@ -881,8 +881,10 @@ pub fn main(args: Vec<OsString>) -> ExitCode {
         Ok(handed) => handed,
         Err(status) => return status,
     };
-    // The lanes of the blocking calls, before the runtime and any call (`crate::blocking`).
+    // The lanes of the blocking calls and the budgets of the resources, before the runtime and any
+    // call (`crate::blocking`, `runtime::limits`).
     crate::blocking::install(settings.blocking_threads());
+    super::runtime::limits::install(&settings);
     let started = match settings {
         Settings::Storage(cli) => blocking(serve_until_signalled(*cli)),
         Settings::Cache(c) => blocking(serve_cache_until_signalled(*c, handed)).and_then(exec_next),

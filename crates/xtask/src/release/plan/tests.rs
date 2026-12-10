@@ -624,6 +624,27 @@ fn a_plan_asks_for_a_full_commit() {
     assert!(matches!(plan(&gh, &r), Err(Error::Usage(_))));
 }
 
+/// A manual release of `commit` as `tag` by a run that follows the workflows of `COMMIT`.
+fn manual_at(
+    gh: &FakeGh,
+    tag: &str,
+    commit: &str,
+    note: &str,
+    output: Option<&Path>,
+) -> Result<Vec<String>, Error> {
+    manual(
+        gh,
+        &ManualRequest {
+            repo: REPO,
+            tag,
+            commit,
+            workflow_commit: COMMIT,
+            note,
+            output,
+        },
+    )
+}
+
 #[test]
 fn a_manual_release_passes_its_tag_commit_and_note_on() {
     // Catches: the manual run not producing the outputs the jobs after the plan read, a note
@@ -631,22 +652,33 @@ fn a_manual_release_passes_its_tag_commit_and_note_on() {
     let dir = scratch("manual");
     let out = dir.join("out");
     let none = FakeGh::default();
-    let printed =
-        manual(&none, REPO, "v1.2.3", COMMIT, "first\nsecond", Some(&out)).expect("manual");
+    let printed = manual_at(&none, "v1.2.3", COMMIT, "first\nsecond", Some(&out)).expect("manual");
     assert!(printed.contains(&"tag=v1.2.3".to_owned()), "{printed:?}");
     assert_eq!(
         std::fs::read_to_string(&out).expect("out"),
         format!("release=true\ntag=v1.2.3\ncommit={COMMIT}\nnote=first second\n")
     );
-    assert!(manual(&none, REPO, "v1.2.3", COMMIT, "", None).is_ok());
+    assert!(manual_at(&none, "v1.2.3", COMMIT, "", None).is_ok());
     assert!(matches!(
-        manual(&none, REPO, "1.2", COMMIT, "", None),
+        manual_at(&none, "1.2", COMMIT, "", None),
         Err(Error::Usage(_))
     ));
     assert!(matches!(
-        manual(&none, REPO, "v1.2.3", "abc", "", None),
+        manual_at(&none, "v1.2.3", "abc", "", None),
         Err(Error::Usage(_))
     ));
+    let mut short = ManualRequest {
+        repo: REPO,
+        tag: "v1.2.3",
+        commit: COMMIT,
+        workflow_commit: "0123456789ab",
+        note: "",
+        output: None,
+    };
+    let e = manual(&none, &short).expect_err("short");
+    assert!(e.to_string().starts_with("--workflow-commit "), "{e}");
+    short.workflow_commit = COMMIT;
+    assert!(manual(&none, &short).is_ok());
 }
 
 #[test]
@@ -656,7 +688,7 @@ fn a_manual_release_of_a_commit_a_tag_already_covers_is_refused() {
     // and a commit GitHub does not know (verify refuses it later) are not stopped here.
     for status in ["identical", "behind"] {
         let gh = repo(&["v0.3.1"], status, &["Cargo.lock"], &["fix"]);
-        let e = manual(&gh, REPO, "v0.3.2", COMMIT, "", None).expect_err(status);
+        let e = manual_at(&gh, "v0.3.2", COMMIT, "", None).expect_err(status);
         assert!(
             e.to_string().contains("v0.3.1 already covers"),
             "{status}: {e}"
@@ -665,13 +697,51 @@ fn a_manual_release_of_a_commit_a_tag_already_covers_is_refused() {
     for status in ["ahead", "diverged"] {
         let gh = repo(&["v0.3.1"], status, &["Cargo.lock"], &["fix"]);
         assert!(
-            manual(&gh, REPO, "v0.3.2", COMMIT, "", None).is_ok(),
+            manual_at(&gh, "v0.3.2", COMMIT, "", None).is_ok(),
             "{status}"
         );
     }
     let mut gh = repo(&["v0.3.1"], "ahead", &[], &[]);
     gh.api.retain(|(p, _)| *p != compare_path("v0.3.1"));
-    assert!(manual(&gh, REPO, "v0.3.2", COMMIT, "", None).is_ok());
+    assert!(manual_at(&gh, "v0.3.2", COMMIT, "", None).is_ok());
+}
+
+#[test]
+fn a_manual_release_of_a_commit_whose_workflows_are_not_the_runs_is_refused() {
+    // The run follows the workflows of COMMIT (main); BASE is older, and release.yml changed
+    // after it.
+    // Catches: a run by hand mixing main's release.yml with an older commit's xtask, as the
+    // automatic run of v0.3.265 did, and a refusal of an older commit whose `.github/` is main's.
+    let tip = format!("repos/{REPO}/compare/{BASE}...{COMMIT}");
+    let compared = |files: &[&str]| {
+        json!({
+            "status": "ahead",
+            "files": files.iter().map(|f| json!({ "filename": f })).collect::<Vec<_>>(),
+        })
+    };
+    let mut gh = FakeGh::default();
+    gh.api.push((
+        tip.clone(),
+        compared(&[".github/workflows/release.yml", "crates/xtask/src/lib.rs"]),
+    ));
+    let e = manual_at(&gh, "v0.3.2", BASE, "", None).expect_err("skew");
+    assert_eq!(
+        e.to_string(),
+        format!(
+            "{BASE} is not released by this run: this run follows the workflows of {COMMIT}, and \
+             .github/workflows/release.yml changed after it; release a commit of main at or after \
+             that change"
+        )
+    );
+    let mut gh = FakeGh::default();
+    gh.api
+        .push((tip.clone(), compared(&["crates/xtask/src/lib.rs"])));
+    assert!(manual_at(&gh, "v0.3.2", BASE, "", None).is_ok());
+    let e = manual_at(&FakeGh::default(), "v0.3.2", BASE, "", None).expect_err("unknown");
+    assert_eq!(
+        e.to_string(),
+        format!("GitHub does not know {BASE}...{COMMIT}")
+    );
 }
 
 #[test]

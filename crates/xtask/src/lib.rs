@@ -323,6 +323,10 @@ enum ReleaseVerb {
         tag: String,
         #[arg(long)]
         commit: String,
+        /// The commit of `main` whose workflows the run follows (`github.sha`): a commit whose
+        /// `.github/` differs from it is refused.
+        #[arg(long)]
+        workflow_commit: String,
         /// A paragraph for the release notes.
         #[arg(long, default_value = "")]
         note: String,
@@ -770,16 +774,20 @@ fn run(cli: Cli) -> Result<Vec<String>, Error> {
             repo,
             tag,
             commit,
+            workflow_commit,
             note,
             output,
             gh,
         }) => release::manual(
             &release::RealGh(gh),
-            &repo,
-            &tag,
-            &commit,
-            &note,
-            output.as_deref(),
+            &release::ManualRequest {
+                repo: &repo,
+                tag: &tag,
+                commit: &commit,
+                workflow_commit: &workflow_commit,
+                note: &note,
+                output: output.as_deref(),
+            },
         ),
         Verb::Release(ReleaseVerb::HostkeeperPackage {
             binary,

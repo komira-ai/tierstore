@@ -223,6 +223,21 @@ cache  = true
     files.secret("check.toml", &text).display().to_string()
 }
 
+/// What a start that was refused said about why: its stderr less the lines a start logs before
+/// any role starts (the budget of each resource and each carve-out, `server/limits.rs`), which a
+/// start whose file loads prints before a role refuses it, and `--check-config` does not.
+fn refusal_of(started: &str) -> String {
+    let budget = |line: &str| {
+        line.starts_with("tierstore: the budget of a resource ")
+            || line.starts_with("tierstore: a carve-out of a budget ")
+    };
+    started
+        .lines()
+        .filter(|line| !budget(line))
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
 fn checking(config: &str) -> Vec<String> {
     ["--config", config, "--check-config"]
         .map(str::to_owned)
@@ -344,7 +359,8 @@ fn check_config_accepts_a_storage_node_with_oci_without_a_warning_or_a_bind() {
 
 /// Asserts that `--check-config` refuses an `oci` interface a start refuses, with the start's
 /// message and status 2: a certificate file that is not there, and a prefix that overlaps
-/// `_journal/`; and a certificate without its key.
+/// `_journal/`; and a certificate without its key. The start says the same after the lines of its
+/// budgets, which it logs before it reads the interface ([`refusal_of`]).
 #[test]
 fn check_config_refuses_a_bad_oci_interface_with_the_message_of_a_start() {
     let files = Files::new("bin-check-oci-bad");
@@ -363,13 +379,14 @@ fn check_config_refuses_a_bad_oci_interface_with_the_message_of_a_start() {
         assert_eq!((code, out.as_str()), (2, ""), "{params}");
         assert!(said.contains(want), "{want}: {said}");
         let (_, _, started) = run(&["--config".to_owned(), config]);
-        assert_eq!(said, started, "{params}");
+        assert_eq!(said, refusal_of(&started), "{params}");
     }
 }
 
 /// Asserts that `--check-config` of a cache-node file with an `oci` interface passes with no
 /// output and status 0 on an address that is not loopback (no warning, no bind), and refuses a bad
-/// certificate and a certificate without its key with the start's message and status 2.
+/// certificate and a certificate without its key with the start's message and status 2 (after the
+/// lines of the start's budgets, [`refusal_of`]).
 #[test]
 fn check_config_checks_the_oci_interface_of_a_cache_node() {
     let files = Files::new("bin-check-oci-cache");
@@ -407,7 +424,11 @@ fn check_config_checks_the_oci_interface_of_a_cache_node() {
         assert!(said.contains(want), "{want}: {said}");
         let (code, _, started) = run(&["--config".to_owned(), config]);
         assert_eq!(code, started_status, "{params}");
-        assert_eq!(said, started, "{params}");
+        assert_eq!(said, refusal_of(&started), "{params}");
+        // A file that loads is refused by its role, after the start has logged its budgets.
+        let logged =
+            started.contains("tierstore: the budget of a resource resource=\"descriptors\"");
+        assert_eq!(logged, started_status == 1, "{started}");
     }
 }
 

@@ -509,9 +509,9 @@ const PLAN_GUARDS: [&str; 4] = [
 /// for a push to `main` of this repository.
 const PLAN_IF: &str = "${{ github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository)) }}";
 
-/// The checkout of the plan job: the tip of `main` it walks from, or the commit a manual run
-/// names.
-const PLAN_REF: &str = "${{ github.event_name == 'workflow_run' && github.sha || inputs.commit }}";
+/// The checkout of the plan job: the commit whose workflows the run follows (the tip of `main`
+/// it walks from, or `main` for a manual run), whose xtask knows what they ask of it.
+const PLAN_REF: &str = "${{ github.sha }}";
 
 /// The commit the plan is given: the tip of `main` (for a `workflow_run`, the newest commit of
 /// the default branch), not the commit the completed run built, which may be one a release has
@@ -745,6 +745,7 @@ pub fn release_problems(text: &str) -> Vec<String> {
     problems.extend(super::apt::apt_problems(&doc));
     problems.extend(super::rpm::rpm_problems(&doc));
     problems.extend(super::checks::check_problems(&doc));
+    problems.extend(super::checkout::checkout_problems(&doc));
     problems.extend(super::graph::graph_problems(&doc));
     problems.extend(super::desired::deploy_problems(&doc, text));
     problems.extend(super::red::release_red_problems(&doc));
