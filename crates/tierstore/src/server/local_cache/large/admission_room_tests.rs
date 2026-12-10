@@ -93,13 +93,14 @@ async fn beside(name: &str, shared: bool) -> (Rig, Stack, TestDir) {
     (rig, stack, dir)
 }
 
-/// The refusals of the read path's admission for `enospc`.
+/// The refusals of the read path's admission for `enospc`, as its families on `/metricz` say them
+/// (none said is none).
 fn enospc(stack: &Stack) -> u64 {
-    stack
-        .cache_metrics()
-        .admission_refusals_total
-        .with(AdmissionReason::Enospc)
-        .get()
+    let text = stack.large().metrics();
+    let line = "tierstore_admission_refusals_total{reason=\"enospc\"} ";
+    (text.lines())
+        .find_map(|said| said.strip_prefix(line))
+        .map_or(0, |count| count.parse().unwrap())
 }
 
 /// Asserts that a tree the file system is short of is admitted once the local cache beside the

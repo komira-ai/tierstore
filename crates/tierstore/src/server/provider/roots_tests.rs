@@ -11,10 +11,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use super::roots::{FIRST_WAIT, look, prepared, renewed};
-use super::sources::Stage;
-use super::testing::{READ_ONLY, Rig, list_of, source, unavailable};
-use super::{Provider, ProviderError};
+use super::roots::{FIRST_WAIT, Lifetime, look, prepared, renewed};
+use super::testing::{READ_ONLY, Rig, list_of, node_bounds, source, unavailable};
+use super::{DEFAULT_FETCH_TIMEOUT, Provider, ProviderError};
 use crate::server::local_cache::testing::TURNS;
 use crate::server::local_cache::trees::{PlacementId, TreeStore};
 use crate::{Backend as _, Error, Op, RecordingSleeper, Sleeper, TreeDigest, tree_list_digest};
@@ -420,28 +419,30 @@ async fn a_failed_root_write_is_not_tried_again_once_the_placement_is_gone() {
     assert!(!roots(&rig, &id).await.contains(&name(end)));
 }
 
-/// Asserts that a listing of the roots, and a root write, that pass the bound of a read (the
-/// interface's `params.fetch_timeout`) fail naming the folder or the key and the bound: here a
-/// bound of nothing, over a store that answers each in an hour. Catches a preparation that waits
-/// on the store for ever while it holds a turn of the node's.
-#[tokio::test]
-async fn a_listing_of_the_roots_or_a_root_write_past_its_bound_fails() {
+/// Asserts that a listing of the roots, and a root write, that the store answers only past a
+/// node's fetch timeout (each a second past 60 s, on a paused clock that the store's waits move)
+/// are not cut: the listing says what the roots say, and the root is written. Catches a
+/// preparation whose call of the store is cut while the store is still answering it, so that a
+/// node whose store is slow fails every start whose tree has a time to live.
+#[tokio::test(start_paused = true)]
+async fn a_listing_of_the_roots_or_a_root_write_slower_than_the_fetch_timeout_completes() {
     let sleeper = Arc::new(RecordingSleeper::new());
-    let rig = rig("prov-roots-bound", &sleeper).await;
+    let rig = rig("prov-roots-slow", &sleeper).await;
     let id = id_of(&rig.key);
+    let expiry = T0 + 30 * MINUTE_MS;
+    put_root(&rig, &id, &name(expiry)).await;
     let upstream = &rig.bench.rig.upstream;
-    upstream.set_delay(Op::List, Some(Duration::from_secs(3600)));
-    upstream.set_delay(Op::Put, Some(Duration::from_secs(3600)));
+    let slower = DEFAULT_FETCH_TIMEOUT + Duration::from_secs(1);
+    upstream.set_delay(Op::List, Some(slower));
+    upstream.set_delay(Op::Put, Some(slower));
     let mut settings = super::testing::settings();
-    settings.list_timeout = Duration::ZERO;
+    node_bounds(&mut settings);
     let (store, cache) = (rig.bench.store.clone(), rig.bench.rig.cache.clone());
     let provider = Provider::with_sleeper(store, cache, settings, sleeper as _);
 
     let looked = look(&provider.shared, &id).await;
-    let listed = format!("the roots {} were not listed within 0ns", prefix(&id));
-    assert_eq!(looked, Err(listed));
+    assert_eq!(looked, Ok(Lifetime::Until(expiry)));
     let end = T0 + LEASE_MS;
-    let wrote = prepared(&provider.shared, &id, T0, end).await;
-    let written = format!("the root {} was not written within 0ns", root(&id, end));
-    assert_eq!(wrote, Err(Stage::Failed(written)));
+    assert_eq!(prepared(&provider.shared, &id, expiry, end).await, Ok(()));
+    assert!(roots(&rig, &id).await.contains(&name(end)));
 }

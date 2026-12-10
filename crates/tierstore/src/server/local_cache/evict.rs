@@ -265,6 +265,13 @@ impl LocalCache {
         self.inner.room.set(room).is_ok()
     }
 
+    /// Asks `leftovers` for the free space a fill refused for it lacks, before it is refused
+    /// ([`Inner::reserve_between`]): the entries of the read path on the same file system that no
+    /// process has open. Once only: whether this call attached it.
+    pub(in crate::server) fn share_leftovers(&self, leftovers: Room) -> bool {
+        self.inner.leftovers.set(leftovers).is_ok()
+    }
+
     /// Runs a pass every `interval` until `halt` is notified, then writes the record of use.
     /// This, and the fills the misses start, are all the cache does on its own.
     pub async fn maintain(&self, interval: Duration, halt: Arc<Notify>) {

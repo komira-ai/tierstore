@@ -57,6 +57,7 @@ mod book;
 mod cells;
 mod committed;
 mod entries_open;
+pub(in crate::server) mod leftovers;
 pub(crate) mod stack;
 pub(crate) mod upstream;
 mod wants_text;
@@ -75,6 +76,8 @@ mod committed_tests;
 mod front_tests;
 #[cfg(test)]
 mod hand_over_tests;
+#[cfg(test)]
+mod leftovers_tests;
 #[cfg(test)]
 mod open_bound_tests;
 #[cfg(test)]

@@ -153,9 +153,19 @@ impl Disk for SystemDisk {
 /// cache on the same file system read one answer, and a test sets it.
 pub(in crate::server) struct SpaceOf {
     /// The file system.
-    pub(in crate::server) disk: Arc<dyn Disk>,
+    disk: Arc<dyn Disk>,
     /// A path on it.
-    pub(in crate::server) path: PathBuf,
+    path: PathBuf,
+}
+
+impl SpaceOf {
+    /// The free space of the file system of `disk` that holds `path`.
+    pub(in crate::server) fn new(disk: Arc<dyn Disk>, path: &Path) -> Self {
+        Self {
+            disk,
+            path: path.to_owned(),
+        }
+    }
 }
 
 impl tierstore_evict::CacheDevice for SpaceOf {
