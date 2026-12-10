@@ -8,6 +8,12 @@
 //! live record is `412`, answered from the index. A write the outbox does not take goes through,
 //! as without one.
 //!
+//! Only the process whose cache holds its lock orders the outbox (6.5): in a process that waits
+//! read-only, that handed the lock over or lost it, every write of a key under an open prefix
+//! (a put, a delete, a copy to it, or the completion of a multipart upload of it) is
+//! `503 SlowDown` and stores nothing, as a write behind is: the owner may hold a record of the key
+//! that a write through would go around.
+//!
 //! A write through the upstream may not go around a record of its key that has not passed:
 //! landing first, it would be overwritten by the older record's copy. A put, delete, copy (of the
 //! key or from it) or completion of a multipart upload of such a key is `503 SlowDown`, as is a
@@ -49,6 +55,14 @@ fn held(key: &str) -> S3Error {
     S3Error::from(Error::SlowDown(why))
 }
 
+/// The refusal of a write of `key`, under the open prefix `prefix`, by a process that does not
+/// own the outbox.
+pub(in crate::server) fn not_owner(key: &str, prefix: &str) -> Error {
+    Error::SlowDown(format!(
+        "{key} is under {prefix}, which only the process that holds the cache lock writes; this one does not hold it"
+    ))
+}
+
 impl Server {
     /// The outbox of the node's cache, if it has one.
     pub(in crate::server) fn outbox(&self) -> Option<&Arc<Outbox>> {
@@ -61,7 +75,8 @@ impl Server {
     ///
     /// # Errors
     /// `503 SlowDown` for a write of a key with a record not yet passed that does not go behind,
-    /// or a copy from such a key.
+    /// a copy from such a key, and a write of a key under an open prefix in a process that does
+    /// not own the outbox.
     pub(super) fn taken_behind(
         &self,
         parts: &Parts,
@@ -70,10 +85,22 @@ impl Server {
         writes: Option<Writes<'_>>,
         behind: Option<WriteBehind>,
     ) -> Result<Option<Taken>, S3Error> {
-        let (Some(outbox), Target::Object(key)) = (self.outbox(), target) else {
+        let Target::Object(key) = target else {
             return Ok(None);
         };
         let multipart = query.has_any(&MULTIPART);
+        let writes_key = match parts.method {
+            Method::PUT | Method::DELETE => !multipart,
+            Method::POST => query.has("uploadId"),
+            _ => false,
+        };
+        let cache = self.config.cache.as_ref();
+        if writes_key && let Some(open) = cache.and_then(|cache| cache.unowned_open(key)) {
+            return Err(S3Error::from(not_owner(key, &open.prefix)));
+        }
+        let Some(outbox) = self.outbox() else {
+            return Ok(None);
+        };
         let source = header(&parts.headers, "x-amz-copy-source");
         let method = &parts.method;
         let goes = matches!(
@@ -90,13 +117,9 @@ impl Server {
                 Reserve::Behind(slot) => Ok(Some(Taken { write, slot })),
                 Reserve::Held => Err(held(key)),
                 Reserve::Through => Ok(None),
+                Reserve::NotOwner => Err(S3Error::from(not_owner(key, &write.behind.open.prefix))),
             };
         }
-        let writes_key = match *method {
-            Method::PUT | Method::DELETE => !multipart,
-            Method::POST => query.has("uploadId"),
-            _ => false,
-        };
         if writes_key && outbox.has_record(key) {
             return Err(held(key));
         }

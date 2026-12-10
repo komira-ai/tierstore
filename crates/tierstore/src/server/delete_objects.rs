@@ -2,7 +2,8 @@
 //! single-key path ([`Backend::delete`](crate::Backend::delete)), with a result for each. A key
 //! whose policy writes it behind is deleted in the outbox, as a single delete of it would be
 //! (`ops::behind`), and a key with a record in the outbox that is not deleted there is
-//! `SlowDown`: its delete through would go around the record.
+//! `SlowDown`: its delete through would go around the record. So is a key under an open prefix in
+//! a process that does not own the outbox (it does not hold the cache lock).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -21,6 +22,7 @@ use super::Server;
 use super::detached::detached;
 use super::digests::Algorithm;
 use super::ops::ack::{WriteBehind, behind_of};
+use super::ops::behind::not_owner;
 use super::ops::placed::read_only;
 use super::outbox::node::{Reserve, Slot};
 use super::reply::{Answer, S3Error, xml_answer};
@@ -49,6 +51,8 @@ enum Way {
     Behind(WriteBehind, Slot),
     /// Nowhere: the key has a record in the outbox that a delete through would go around.
     Held,
+    /// Nowhere: the key is under this open prefix, and another process owns the outbox.
+    NotOwner(String),
 }
 
 /// The outcome of the delete of one key.
@@ -63,6 +67,7 @@ async fn delete_one(backend: &dyn crate::Backend, key: &str, way: Way) -> Outcom
             let why = format!("{key} has a write behind that has not reached the upstream yet");
             Err(Error::SlowDown(why))
         }
+        Way::NotOwner(prefix) => Err(not_owner(key, &prefix)),
     };
     match deleted {
         Ok(()) => Outcome::Deleted,
@@ -193,11 +198,16 @@ impl Server {
 impl Server {
     /// Where the delete of `key` goes: behind where its policy's level and the outbox say so.
     fn way_of(&self, key: &str) -> Way {
+        let cache = self.config.cache.as_ref();
+        if let Some(open) = cache.and_then(|cache| cache.unowned_open(key)) {
+            return Way::NotOwner(open.prefix.clone());
+        }
         if let Some(write) = behind_of(&self.config, key, None) {
             return match write.outbox.reserve(key) {
                 Reserve::Behind(slot) => Way::Behind(write, slot),
                 Reserve::Held => Way::Held,
                 Reserve::Through => Way::Through,
+                Reserve::NotOwner => Way::NotOwner(write.behind.open.prefix),
             };
         }
         match self.outbox() {

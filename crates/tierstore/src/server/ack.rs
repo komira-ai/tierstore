@@ -172,8 +172,10 @@ pub(in crate::server) struct WriteBehind {
 }
 
 /// Where a write of `key` that asked for `asked` (or none) goes behind on a server with the
-/// settings `config`: on a node whose cache has an outbox, under a prefix open to write-behind,
-/// at `page` or `disk`, asked or set by the key's policy. `None` for a write that goes through.
+/// settings `config`: on a node whose cache owns an outbox that takes writes (it holds the cache
+/// lock), under a prefix open to write-behind, at `page` or `disk`, asked or set by the key's
+/// policy. `None` for a write that goes through, or that the front refuses because another
+/// process owns the outbox (`LocalCache::unowned_open`).
 pub(in crate::server) fn behind_of(
     config: &ServerConfig,
     key: &str,
@@ -185,7 +187,7 @@ pub(in crate::server) fn behind_of(
         AckLevel::Disk => Level::Disk,
         AckLevel::Hot | AckLevel::Cold => return None,
     };
-    let outbox = cache.outbox()?;
+    let outbox = cache.owned_outbox()?;
     let open = outbox.open_for(key)?.clone();
     Some(WriteBehind {
         outbox: Arc::clone(outbox),

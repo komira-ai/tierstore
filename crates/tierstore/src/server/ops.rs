@@ -33,7 +33,7 @@ use super::xml::{
 #[path = "ack.rs"]
 pub(super) mod ack;
 mod admit;
-mod behind;
+pub(super) mod behind;
 #[cfg(test)]
 mod behind_tests;
 mod conditional;
