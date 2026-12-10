@@ -751,6 +751,9 @@ async fn a_put_at_the_budget_with_the_upstream_down_is_503() {
     assert!(rig.tamper.memory.get("wb/b", None).await.is_err());
     assert_eq!(node.outbox.written_through(Through::Records), 0);
     rig.upstream.set_down(false);
+    // The copier times its retries by the rig's clock, which only the test moves: past the
+    // retry of the refused copy (1 ms), its record is copied again.
+    rig.clock.advance(1);
     node.copied().await;
     wait_until("the upstream takes", || !node.outbox.copier().refusing()).await;
     let through = node.put("wb/b", &[DISK], b"through").await;
