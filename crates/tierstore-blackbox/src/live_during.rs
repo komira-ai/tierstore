@@ -14,7 +14,7 @@ use tierstore_trees_api::provider::v1::Source;
 use super::{Live, SOCKET_LOOK};
 use crate::clock::Stopwatch;
 use crate::during::calls::{Answer, Call, Mark, Marker, Op};
-use crate::during::load::{Files, Load, handles};
+use crate::during::load::{Files, Load, NEWEST, handles};
 use crate::during::marks::Watch;
 use crate::during::{BOUND, Loads, Plan, gauge};
 use crate::provider::{Bounds, Provider, Refusal, source};
@@ -24,8 +24,21 @@ use crate::tree::Tree;
 /// The agent the placer's sources are of.
 const AGENT: &str = "blackbox-agent";
 
-/// The placed sources the placer keeps; the oldest is released when it places one more.
-const KEPT: usize = 32;
+/// The placed sources the placer keeps at least; the oldest is released when it places one more
+/// and no lookup of it can still be within its bound ([`releasable`]).
+pub(super) const KEPT: usize = 32;
+
+/// Whether the oldest of `kept`, the sources placed with when each was given to the lanes, oldest
+/// first, may be released at `now`: more than [`KEPT`] are kept, and [`BOUND`] has passed since
+/// it left the newest the lanes look up (`NEWEST`), when the source `NEWEST` places after it was
+/// given. A lookup of it made before then is answered within the bound or fails by it anyway, so
+/// a release does not answer one `ENOENT` that the node did not choose.
+pub(super) fn releasable<T>(kept: &VecDeque<(T, Duration)>, now: Duration) -> bool {
+    kept.len() > KEPT
+        && kept
+            .get(NEWEST)
+            .is_some_and(|(_, placed)| now >= placed.saturating_add(BOUND))
+}
 
 /// The load of a live rig, while it runs, and the reading of its logs.
 #[derive(Debug, Default)]
@@ -77,7 +90,8 @@ fn answer_of<T>(result: &Result<T, Refusal>) -> Answer {
 
 /// The placer (module docs), as lane `lane` of `load`: until the load stops, a Prepare and a Mount
 /// of a fresh source of `tree` every [`crate::during::load::PACE`] while the load is not held,
-/// each directory answered given to the lanes; the oldest source released past [`KEPT`].
+/// each directory answered given to the lanes; the oldest source released past [`KEPT`] once no
+/// lookup of it can be within its bound ([`releasable`]).
 async fn placer(
     load: Arc<Load>,
     lane: usize,
@@ -119,9 +133,12 @@ async fn placer(
         ));
         if let Ok(at) = mounted {
             load.place(at);
-            kept.push_back(source);
+            kept.push_back((source, clock.elapsed()));
         }
-        while let Some(oldest) = (kept.len() > KEPT).then(|| kept.pop_front()).flatten() {
+        while let Some((oldest, _)) = releasable(&kept, clock.elapsed())
+            .then(|| kept.pop_front())
+            .flatten()
+        {
             let _ = provider.release(&oldest).await;
         }
     }

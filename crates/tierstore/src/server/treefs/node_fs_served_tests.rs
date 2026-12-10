@@ -217,7 +217,7 @@ async fn a_served_read_that_waits_counts_before_prepare_and_is_eio_once_the_tree
     until(|| served.engine.parked(&pack) == 1);
     served.engine.complete(&pack, WaitOutcome::Lost);
     let draining = Arc::clone(&front);
-    tokio::task::spawn_blocking(move || draining.fs.drain())
+    tokio::task::spawn_blocking(move || draining.fs.drain(true))
         .await
         .unwrap();
     let replies = front.device.take();
@@ -260,7 +260,7 @@ async fn a_served_read_of_a_bad_cell_is_eio_and_has_the_kernel_drop_the_file() {
     until(|| served.engine.parked(&pack) == 1);
     served.engine.complete(&pack, WaitOutcome::Eio { cell: 0 });
     let draining = Arc::clone(&front);
-    tokio::task::spawn_blocking(move || draining.fs.drain())
+    tokio::task::spawn_blocking(move || draining.fs.drain(true))
         .await
         .unwrap();
     assert_eq!(front.device.take(), [(EIO, vec![])]);
@@ -316,7 +316,7 @@ async fn a_read_of_a_handle_of_the_process_before_goes_through_the_session() {
             let (earlier, other) = (handle::make(1, 5), handle::make(1, 6));
             assert_eq!(front.read(2, tool, earlier, 1 << 16), Handled::Parked);
             assert_eq!(front.read(3, bin, other, 16), Handled::Parked);
-            front.fs.drain();
+            front.fs.drain(true);
             assert!(next.served_open(earlier).is_some());
             front.device.take()
         })
@@ -365,7 +365,7 @@ async fn a_served_read_answered_eio_is_said_with_its_file_and_why() {
     until(|| served.engine.parked(&pack) == 1);
     served.engine.complete(&pack, WaitOutcome::Lost);
     let draining = Arc::clone(&front);
-    tokio::task::spawn_blocking(move || draining.fs.drain())
+    tokio::task::spawn_blocking(move || draining.fs.drain(true))
         .await
         .unwrap();
     assert_eq!(front.device.take(), [(EIO, Vec::new())]);

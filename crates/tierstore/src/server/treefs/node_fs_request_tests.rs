@@ -186,7 +186,7 @@ fn the_stop_of_the_readers_tells_the_node_of_the_requests() {
     );
     assert_eq!(told(&wire), [0; KINDS.len()]);
     assert!(!wire.rig.node.metrics().contains(&mapped));
-    wire.fs.drain();
+    wire.fs.drain(true);
     assert_eq!(told(&wire), of(&[RequestKind::Getattr]));
     assert_eq!(counts(&wire), of(&[RequestKind::Getattr]));
     let report = wire.rig.core.requests_report();
@@ -199,6 +199,6 @@ fn the_stop_of_the_readers_tells_the_node_of_the_requests() {
         ..report
     });
     assert_eq!(told(&wire), of(&[RequestKind::Getattr]));
-    wire.fs.drain();
+    wire.fs.drain(true);
     assert_eq!(told(&wire), of(&[RequestKind::Getattr]));
 }

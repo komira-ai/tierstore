@@ -82,6 +82,40 @@ fn the_sweep_takes_the_idle_trees_named_longest_ago_until_the_rest_fit() {
     assert_eq!(in_memory(core), [4, 5, 6]);
 }
 
+/// Asserts that the sweep takes all the idle trees it finds out of memory with one change of the
+/// map, however many there are: a change for each held the lifecycle lock, which a lookup that
+/// attaches a tree waits for, for seconds at a sweep of thousands.
+#[test]
+fn the_sweep_takes_its_idle_trees_out_with_one_change_of_the_map() {
+    let rig = attached("tfs-idle-cap-sweep-once", 5);
+    let core = &rig.core;
+    for number in 1..=5 {
+        assert!(core.detach(&run_of(number)).is_some());
+    }
+    let before = core.trees.swaps();
+    assert_eq!(core.drop_idle(0), 5);
+    assert_eq!(in_memory(core), Vec::<u64>::new());
+    assert_eq!(core.trees.swaps(), before + 1);
+    assert_eq!(core.drop_idle(0), 0);
+    assert_eq!(core.trees.swaps(), before + 1, "no tree, no change");
+}
+
+/// Asserts the same of the bound: the idle trees over it are taken out with one change of the map.
+#[test]
+fn the_bound_takes_its_trees_out_with_one_change_of_the_map() {
+    let rig = attached("tfs-idle-cap-bound-once", 4);
+    let core = &rig.core;
+    for number in 1..=4 {
+        assert!(core.detach(&run_of(number)).is_some());
+    }
+    core.trees.set_idle_cap(0);
+    let before = core.trees.swaps();
+    assert_eq!(core.trim_idle(), 4);
+    assert_eq!(in_memory(core), Vec::<u64>::new());
+    assert_eq!(core.trees.counts.evicted.load(Ordering::Acquire), 4);
+    assert_eq!(core.trees.swaps(), before + 1);
+}
+
 /// Asserts that a tree a run has attached and a tree a request holds are never taken out for the
 /// bound, even at a bound of zero, that the others are, and that a read of a tree that was taken
 /// out is admitted and answered.
