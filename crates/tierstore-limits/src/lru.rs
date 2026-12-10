@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use crate::MANAGER_ITEM_BYTES;
-use crate::charge::{Charge, MAX_PARTS};
+use crate::charge::{Charge, Published};
 use crate::kind::{ItemId, ItemRef, KindId};
 use crate::resource::Resource;
 
@@ -27,34 +27,21 @@ const LEAVING: u8 = 1;
 /// The item's lease is dropped: the slot waits to be taken out.
 const DEAD: u8 = 2;
 
-/// The bits of a published part that hold its amount; the bits above hold its resource's index
-/// plus one (0 for no part).
-const AMOUNT_BITS: u32 = 56;
-/// The largest amount a published part holds; more reads as this much.
-const AMOUNT_MAX: u64 = (1 << AMOUNT_BITS) - 1;
-
 /// What the list and an item's lease share: the item's stamp, its state, and its charge as the
 /// lease last published it. Atomics alone, so a touch, a resize and a drop take no lock.
 pub(crate) struct Cell {
     stamp: AtomicU64,
     state: AtomicU8,
-    parts: [AtomicU64; MAX_PARTS],
-}
-
-/// The tag of `resource` in a published part.
-fn tag(resource: Resource) -> u64 {
-    resource.index() as u64 + 1
+    charge: Published,
 }
 
 impl Cell {
     pub(crate) fn new(stamp: u64, charge: &Charge) -> Cell {
-        let cell = Cell {
+        Cell {
             stamp: AtomicU64::new(stamp),
             state: AtomicU8::new(LISTED),
-            parts: std::array::from_fn(|_| AtomicU64::new(0)),
-        };
-        cell.publish(charge);
-        cell
+            charge: Published::new(charge),
+        }
     }
 
     /// Raises the stamp to `now` if it is lower.
@@ -62,27 +49,15 @@ impl Cell {
         self.stamp.fetch_max(now, Ordering::AcqRel);
     }
 
-    /// Publishes the item's charge for the scan. Each part is one atomic word, so a reader sees
-    /// each part whole, though maybe a mix of the charges before and after.
+    /// Publishes the item's charge for the scan.
     pub(crate) fn publish(&self, charge: &Charge) {
-        let mut parts = charge.parts();
-        for word in &self.parts {
-            let part = parts.next().map_or(0, |(resource, n)| {
-                (tag(resource) << AMOUNT_BITS) | n.min(AMOUNT_MAX)
-            });
-            word.store(part, Ordering::Release);
-        }
+        self.charge.publish(charge);
     }
 
     /// What letting the item go would free of `resource`, as last published: its part of it,
     /// and for memory also the manager's own bytes for the item.
     fn amount(&self, resource: Resource) -> u64 {
-        let own = self
-            .parts
-            .iter()
-            .map(|word| word.load(Ordering::Acquire))
-            .find(|part| part >> AMOUNT_BITS == tag(resource))
-            .map_or(0, |part| part & AMOUNT_MAX);
+        let own = self.charge.get(resource);
         if resource == Resource::Memory {
             own.saturating_add(MANAGER_ITEM_BYTES)
         } else {
@@ -123,14 +98,27 @@ struct Met {
 }
 
 /// Where one pass of a resource's sweep is: the cursor it started from, whether it wrapped, how
-/// many items it examined, and whether it is over (it went round, or reached the cap).
+/// many items it examined and how many it may, and whether it has gone round to where it started.
 pub(crate) struct Scan {
     resource: Resource,
     start: Option<Key>,
     wrapped: bool,
-    cap: usize,
+    cap: u64,
     pub(crate) examined: u64,
     done: bool,
+}
+
+impl Scan {
+    /// Lets the pass examine `n` more items (a pass of `make_room` that goes on where the last
+    /// call stopped).
+    pub(crate) fn extend(&mut self, n: usize) {
+        self.cap = self.cap.saturating_add(n as u64);
+    }
+
+    /// Whether the pass has gone round the list to where it started.
+    pub(crate) fn gone_round(&self) -> bool {
+        self.done
+    }
 }
 
 /// The list.
@@ -187,7 +175,7 @@ impl Lru {
             resource,
             start: self.cursors[resource.index()],
             wrapped: false,
-            cap,
+            cap: cap as u64,
             examined: 0,
             done: false,
         }
@@ -197,8 +185,7 @@ impl Lru {
     /// once to the front; `None` once the pass has gone round to where it started or examined
     /// its cap.
     fn advance(&mut self, scan: &mut Scan) -> Option<Met> {
-        if scan.done || scan.examined >= scan.cap as u64 {
-            scan.done = true;
+        if scan.done || scan.examined >= scan.cap {
             return None;
         }
         let at = scan.resource.index();
@@ -238,15 +225,15 @@ impl Lru {
     }
 
     /// Takes the next batch of the pass: unused-looking items, least recently used first, whose
-    /// charge names the pass's resource, until what they hold of it reaches `need` or one kind
-    /// has `limit(kind)` items in the batch. Each is marked leaving. On the way, a dead slot is
-    /// taken out, an item touched since it was indexed is indexed again at its new stamp, and an
+    /// charge names the pass's resource, until what they hold of it reaches `need`, one kind
+    /// has `limit(kind)` items in the batch, or the batch has `most` items. Each is marked
+    /// leaving. On the way, a dead slot is taken out, an item touched since it was indexed is indexed again at its new stamp, and an
     /// item already leaving (in another pass's batch) or that does not hold the resource is left
     /// where it is.
     pub(crate) fn take_batch(
         &mut self,
         scan: &mut Scan,
-        need: u64,
+        (need, most): (u64, usize),
         limit: impl Fn(KindId) -> usize,
         dead: &AtomicU64,
     ) -> Vec<Taken> {
@@ -288,7 +275,7 @@ impl Lru {
                 item: ItemRef::new(met.key.1, met.handle),
                 cell: met.cell,
             });
-            if sum >= need || full {
+            if sum >= need || full || batch.len() >= most {
                 break;
             }
         }

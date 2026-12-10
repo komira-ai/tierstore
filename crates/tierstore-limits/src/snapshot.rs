@@ -38,8 +38,8 @@ pub struct Row {
     pub unused: u64,
     /// The highest `in_use` seen.
     pub in_use_peak: u64,
-    /// The requests that waited for the resource (no request waits yet: a charge is answered at
-    /// once, so this is 0 until the queue of waiting requests exists).
+    /// The requests that waited in the resource's queue
+    /// ([`Manager::admit`](crate::Manager::admit)), each counted once.
     pub waits: u64,
     /// The requests refused for want of the resource.
     pub refusals: u64,

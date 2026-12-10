@@ -56,6 +56,9 @@ impl Manager {
     /// is already letting go of is passed over. Dead slots are taken off the list first when they
     /// are many.
     ///
+    /// Each call ends by asking the request at the head of each queue of waiting requests to try
+    /// again to make room for itself (see [`Manager::admit`]).
+    ///
     /// Call it with no lock of a caller or a kind held, and not on a thread of an async runtime:
     /// the kinds' callbacks take their own locks and may block.
     pub fn sweep(&self) -> SweepReport {
@@ -75,6 +78,8 @@ impl Manager {
                 self.pass(resource, &mut report);
             }
         }
+        // Each sweep is a tick at which the heads of the queues try again to make room.
+        self.shared.kick();
         report
     }
 
@@ -89,18 +94,11 @@ impl Manager {
         while account.above(LOW_PERMILLE) {
             let (batch, kinds) = self
                 .shared
-                .take_batch(&mut scan, account.excess(LOW_PERMILLE));
+                .take_batch(&mut scan, (account.excess(LOW_PERMILLE), usize::MAX));
             if batch.is_empty() {
                 break;
             }
-            let before = account.held();
-            let out = Out {
-                shared: &self.shared,
-                batch,
-            };
-            answer(&out.batch, &kinds, resource, report);
-            freed = freed.saturating_add(before.saturating_sub(account.held()));
-            drop(out);
+            freed = freed.saturating_add(send(&self.shared, batch, &kinds, resource, report));
         }
         report.examined += scan.examined;
         report.freed.push((resource, freed));
@@ -110,7 +108,7 @@ impl Manager {
     }
 
     /// Sets the sampled in-use part of `resource` to what the kinds' census says.
-    fn census(&self, resource: Resource) {
+    pub(crate) fn census(&self, resource: Resource) {
         let in_use = self.shared.kinds().iter().fold(0u64, |sum, kind| {
             sum.saturating_add(kind.census(resource).get(resource))
         });
@@ -139,6 +137,24 @@ impl Drop for Out<'_> {
     fn drop(&mut self) {
         self.shared.settle(mem::take(&mut self.batch));
     }
+}
+
+/// Sends `batch` out to its kinds to free `resource` ([`answer`]) and settles it; says what `held`
+/// of `resource` fell by meanwhile.
+pub(crate) fn send(
+    shared: &Shared,
+    batch: Vec<Taken>,
+    kinds: &[Arc<dyn Kind>],
+    resource: Resource,
+    report: &mut SweepReport,
+) -> u64 {
+    let account = shared.account(resource);
+    let before = account.held();
+    let out = Out { shared, batch };
+    answer(&out.batch, kinds, resource, report);
+    let freed = before.saturating_sub(account.held());
+    drop(out);
+    freed
 }
 
 /// Asks each kind of the batch which of its items are in use and lets go of the others, one

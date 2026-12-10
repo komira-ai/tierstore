@@ -6,8 +6,8 @@
 //!   what is held of it, what of that is in use, the highest in use seen, and its waits and
 //!   refusals.
 //! - Every item or request is charged for everything it holds, as one [`Charge`] of a few
-//!   resources: [`Manager::try_reserve`] charges all of it or none of it, takes no lock, and a
-//!   charge that does not fit is told [`Over`], which a caller turns into a [`Refusal`] that
+//!   resources: [`Manager::try_reserve`] charges all of it or none of it, takes no lock while no
+//!   request waits, and a charge that does not fit is told [`Over`], which a caller turns into a [`Refusal`] that
 //!   names the resource, its budget, what is held and what was needed.
 //! - A [`Reservation`] holds a request's charge before its items exist; a fixed [`Lease`] holds
 //!   the charge of an item that is never let go. Dropping either releases it with atomics alone.
@@ -18,19 +18,35 @@
 //!   an item in use, moves an item only to the stamp of a later touch (an item it finds in use
 //!   keeps its place), examines at most [`SCAN_CAP`]
 //!   items a pass, and backs off from a resource whose pass freed nothing.
+//! - A request that may block is admitted whole: [`Manager::make_room`] lets go of the least
+//!   recently used unused items that hold what it lacks, just enough and [`INLINE_BATCH`] items
+//!   more; [`Manager::reserve`] makes room and charges the whole request, or refuses it with the
+//!   numbers when only items in use hold what it lacks; [`Manager::admit`] instead waits, holding
+//!   nothing, in a bounded first-in, first-out queue per resource, and is granted its whole charge
+//!   by hand-off, so that small requests cannot starve a large one. A head that needs more than
+//!   is free blocks the requests behind it: that is chosen on purpose, as the price of no
+//!   starvation; the queue's limit and each request's own deadline bound the wait.
+//! - What a request was admitted for can be kept in a pool ([`Manager::pool`]) that its owner
+//!   draws on, never refused, as it makes its items ([`Manager::draw`]).
 //! - The accounts are exported per resource by [`Manager::render`].
 //!
 //! # Lock order
 //!
-//! The manager has one mutex (its `Inner`: the list, the kinds, the budget sources, carve-outs
-//! and gauges). It is always the last lock taken: a caller's locks, then a kind's locks, then the
-//! manager's. No callback runs with it held: [`Kind`]'s methods, the gauges of
+//! The manager has one mutex (its `Inner`: the list, the kinds, the budget sources, carve-outs,
+//! gauges, queues and pools; each waiting request has a small lock of its own, taken after it and
+//! under which nothing else is taken). It is always the last lock taken: a caller's locks, then a
+//! kind's locks, then the manager's. No callback runs with it held: [`Kind`]'s methods, the gauges of
 //! [`Manager::watch`] and the [`Pressure`] callback are called after it is dropped, so each may
 //! take its own locks and call the manager back. A charge ([`Manager::try_reserve`],
-//! [`Manager::fixed`]), a release, a [`Lease`]'s changes, its touch and its drop take no lock,
-//! so they may run under any caller's lock. [`Manager::register`] and [`Manager::register_kind`]
-//! take the manager's lock briefly. [`Manager::sweep`] runs with no lock of a caller or a kind
-//! held.
+//! [`Manager::fixed`]), a release, a [`Lease`]'s changes and its drop take no lock while no
+//! request waits in a queue, and take the manager's lock briefly only to grant a waiting request
+//! the room a release lets it fit; a [`Lease::touch`] takes none at all; so they may run under any
+//! caller's lock.
+//! [`Manager::register`], [`Manager::register_kind`], [`Manager::note_unused`], the pools and
+//! the budget changes take the manager's lock briefly. [`Manager::sweep`],
+//! [`Manager::make_room`] and [`Manager::reserve`] run with no lock of a caller or a kind held,
+//! and not on an async runtime's thread; [`Manager::admit`] runs its room-making on the
+//! [`Blocking`] runner it was built with.
 
 #![forbid(unsafe_code)]
 
@@ -40,8 +56,11 @@ mod kind;
 mod lease;
 mod lru;
 mod manager;
+mod pool;
+mod queue;
 mod refusal;
 mod resource;
+mod room;
 mod snapshot;
 mod sweep;
 
@@ -49,8 +68,11 @@ pub use charge::{Charge, MAX_PARTS};
 pub use kind::{ItemId, ItemRef, Kind, KindId, LetGo};
 pub use lease::Lease;
 pub use manager::{Builder, Manager, Pressure, Reservation, Source};
+pub use pool::Owner;
+pub use queue::{Blocking, BoxFuture};
 pub use refusal::{Over, Refusal, Why};
 pub use resource::{Overlap, Resource};
+pub use room::{INLINE_BATCH, RoomResult};
 pub use snapshot::{
     BUDGET, CARVED, HELD, IN_USE, IN_USE_PEAK, REFUSALS, Row, SWEEP_STUCK, Snapshot, UNUSED, WAITS,
 };

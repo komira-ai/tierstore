@@ -242,6 +242,20 @@ impl LocalCache {
         })
     }
 
+    /// The room of this cache's own eviction alone ([`Inner::room_pass`]), as a [`Room`] for the
+    /// admission of the read path beside it on the same file system. It does not ask the read
+    /// path's room back, as [`make_room`](Self::make_room) does: that admission counts the read
+    /// path's bytes as room already. And it does not keep the cache alive (the cache holds the read
+    /// path's trees, which hold their admission): once the cache is gone it does nothing.
+    pub(in crate::server) fn own_room(&self) -> Room {
+        let inner = Arc::downgrade(&self.inner);
+        Arc::new(move |free| {
+            if let Some(inner) = inner.upgrade() {
+                let _ = inner.room_pass(free);
+            }
+        })
+    }
+
     /// Asks `room` for what the eviction of this cache cannot free, in each [`make_room`]
     /// (the read path's evictor, on the same file system). Once only: whether this call attached
     /// it.
