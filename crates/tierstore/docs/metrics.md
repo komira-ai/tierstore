@@ -361,7 +361,10 @@ line. The engine's GET counts, the bytes it fetched, the copies it found at
 another generation, and the budget's ceiling, parts in flight and reason are copied in each time
 the page is read; the evictor counts into its families as it runs. Over an S3 store the budget's
 ceiling is the process's `s3_connections` budget and does not move, and its reason is always
-`steady`: it has no pacing and no ladder (`local_cache/large/fetch_budget.rs`). A family no
+`steady`: it has no pacing and no ladder (`local_cache/large/fetch_budget.rs`), so
+`budget_ladder_step` is 0. A part's wait for its permit counts into
+`part_permit_wait_seconds{class}`, and its pre-first-byte timeout runs from when its GET takes a
+connection of the store's pool, not from when it asked for one. A family no
 part of this release counts into yet stays at 0.
 
 The node cache's `cache_budget_bytes` is the budget the evictor keeps `packs-v2/` within:

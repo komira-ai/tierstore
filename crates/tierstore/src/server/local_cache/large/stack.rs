@@ -105,9 +105,10 @@ use tierstore_fetch_api::upstream::Upstream;
 use tierstore_hashpool::HashPool;
 use tierstore_journal::{BootId, CommitPolicy, Committer};
 use tierstore_limits::Manager;
-use tierstore_metrics::labels::{BudgetReason, GetKind as GetLabel};
+use tierstore_metrics::labels::GetKind as GetLabel;
 use tierstore_metrics::{Cache, CopyGeneration, Fetch, FetchEngineConfig, Metrics};
 
+use super::budget_shown::Timed;
 use super::committed::{Committed, Wake};
 use super::fetch_budget::FetchBudget;
 use super::leftovers::Leftovers;
@@ -486,11 +487,13 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
     let pool = pool.map_err(|error| format!("the hash pool of the new cache: {error}"))?;
     let registry = Metrics::new(VERSION);
     let cache = registry.node_cache().cache;
+    let fetch = registry.fetch_engine(&FetchEngineConfig { drives: Vec::new() });
+    let timed = Timed::new(client.clone(), timer.clone(), fetch.fetch.clone());
     let engine = Arc::new(FetchEngine::new(
         EngineParts {
             store: entries.clone(),
             upstream: parts.upstream.clone(),
-            budget: client.clone(),
+            budget: Arc::new(timed),
             verifier: Arc::new(pool),
             timer,
             // The engine's dirty bytes and writeback stalls count into the node cache's families.
@@ -500,7 +503,6 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         &tokio::runtime::Handle::current(),
     ));
     super::fetch_limits::report_engine(crate::server::runtime::limits::manager(), &engine);
-    let fetch = registry.fetch_engine(&FetchEngineConfig { drives: Vec::new() });
     let served_parts = ServedParts {
         entries: entries.clone(),
         store: store.clone(),
@@ -970,14 +972,6 @@ impl Exported {
             .store_copy_generation_mismatch_total
             .add((), mismatched);
         *seen = now;
-        // The budget has no ladder: its ceiling is the connections, and it never moves.
-        let budget = &self.budget;
-        self.fetch
-            .budget_ceiling_parts
-            .set((), f64::from(budget.ceiling()));
-        self.fetch
-            .parts_in_flight
-            .set((), f64::from(budget.in_flight()));
-        self.fetch.budget_reason.set((), BudgetReason::Steady);
+        super::budget_shown::show(&self.fetch, &self.budget);
     }
 }
