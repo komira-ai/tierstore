@@ -86,6 +86,24 @@ fn uncharged_resource_is_not_rendered() {
     assert!(!text.contains("tierstore_resource_carved"), "{text}");
 }
 
+/// Asserts that only `adopt` makes a resource adopted: a carve-out and a watch export its account
+/// but leave it not adopted, and an adoption is seen at once. Catches an exporter that cannot tell
+/// a resource an adopter charges from one a carve-out alone marked.
+#[test]
+fn only_an_adopter_makes_a_resource_adopted() {
+    let m = Manager::builder()
+        .budget(Descriptors, 100, "rlimit")
+        .build();
+    m.carve(Descriptors, "s3", 30);
+    m.watch(S3Connections, Arc::new(|| (0, 0)));
+    assert_eq!(m.snapshot().rows.len(), 2, "both are exported");
+    assert!(!m.is_adopted(Descriptors));
+    assert!(!m.is_adopted(S3Connections));
+    m.adopt(Descriptors);
+    assert!(m.is_adopted(Descriptors));
+    assert!(!m.is_adopted(Memory));
+}
+
 /// An adopted resource with a budget of 0 renders its rows, every value 0. Catches a zero budget
 /// left out or divided by.
 #[test]

@@ -203,3 +203,6 @@ async fn a_request_whose_endpoint_is_full_takes_a_free_place_of_the_next_in_turn
 
 #[path = "limits_tests.rs"]
 mod limits;
+
+#[path = "times_tests.rs"]
+mod times;

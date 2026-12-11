@@ -25,6 +25,7 @@ use std::time::Duration;
 use tierstore_trees_api::provider::v1::Source;
 
 use super::check::descriptors::OPEN_MAX;
+use super::real::FILES;
 use super::{Asked, Exit, Mac, Ran, Reads, Signal, Started};
 use crate::tree::Tree;
 
@@ -224,6 +225,9 @@ pub(crate) struct Model {
     /// Whether the node's descriptors are counted without the connections the check holds (a
     /// front that took none of them).
     pub held_uncounted: bool,
+    /// The most descriptors the check may hold; `None`: no limit. [`FILES`], what the check raises
+    /// its limit to, unless a test says otherwise.
+    pub descriptors: Option<u64>,
 }
 
 impl Model {
@@ -309,6 +313,7 @@ impl Model {
             spawns_itself: false,
             fds_shown: true,
             held_uncounted: false,
+            descriptors: Some(FILES),
         }
     }
 
@@ -884,6 +889,10 @@ impl Mac for Model {
 
     fn let_go_connections(&mut self) {
         self.held = 0;
+    }
+
+    fn descriptors(&self) -> Option<u64> {
+        self.descriptors
     }
 
     fn now(&self) -> Duration {

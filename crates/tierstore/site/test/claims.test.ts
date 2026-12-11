@@ -91,12 +91,14 @@ const EXPORTERS = new Set([
   'server/local_cache/trees/budget.rs',
   'server/local_cache/upstream_answers.rs',
   'server/local_cache/upstream_connections.rs',
+  'server/local_cache/upstream_times.rs',
   'server/metricz.rs',
   'server/mod.rs',
   'server/oci/bounds.rs',
   'server/oci/metrics.rs',
   'server/process.rs',
   'server/read_buffers.rs',
+  'server/treefs/kernel_queue.rs',
 ]);
 
 /** What in the source no longer matches the pages. Each problem names the pages to change. */

@@ -23,6 +23,17 @@ fn each_refusal_has_its_errno() {
         (PutError::BadHandle, Errno::BADF),
         (PutError::NoSpace { free: 1, min: 2 }, Errno::NOSPC),
         (PutError::Quota("files"), Errno::DQUOT),
+        (
+            PutError::Budget(tierstore_limits::Refusal {
+                resource: tierstore_limits::Resource::StagedFiles,
+                budget: 1,
+                held: 1,
+                needed: 1,
+                in_use: 1,
+                why: tierstore_limits::Why::Full,
+            }),
+            Errno::DQUOT,
+        ),
         (PutError::TooLarge, Errno::FBIG),
         (PutError::Busy("x"), Errno::BUSY),
         (

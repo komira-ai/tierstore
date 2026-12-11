@@ -38,6 +38,7 @@ use super::init_record::{self, Record};
 use super::locked;
 use super::put::carry;
 use super::put::space::{PutSpace, SWEEP_EVERY};
+use super::put::store_limits;
 use super::put::{StagedStore, Uploader};
 use super::recover;
 use super::serving::Serving;
@@ -72,6 +73,7 @@ fn serve_put(
         &settings.cache_path,
         Arc::new(SystemClock),
         (Arc::new(SystemDisk), reach.cache.room()),
+        store_limits::for_process(crate::server::runtime::limits::manager()),
     )?;
     tracing::info!(?replayed, "tierstore fs: the put directory's stage is open");
     let clock = Arc::new(MonotonicClock::new());
@@ -89,6 +91,7 @@ fn serve_put(
         put.commit_deadline,
         clock,
     );
+    space.report_to(crate::server::runtime::limits::manager());
     if let Some(handed) = handed {
         space.take_over(handed);
     }

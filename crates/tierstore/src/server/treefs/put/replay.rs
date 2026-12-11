@@ -2,7 +2,9 @@
 //! staged files on disk, and the journal rewritten with the live entries alone.
 //!
 //! - A staged entry whose file is there is staged again, with the file's length as its size and its
-//!   digest unknown (the commit reads the file to hash it). No handle is open.
+//!   digest unknown (the commit reads the file to hash it). No handle is open. Each is charged one
+//!   staged file on the store's manager whatever its budget, and the start says so when they are
+//!   more than the budget (`store_limits.rs`): none is refused.
 //! - A staged entry whose file is gone is dropped.
 //! - A committed entry is shown again until its committed TTL.
 //! - A file named like a staged file that has no staged entry (the process stopped between the
@@ -24,16 +26,18 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use rustix::fs::{Mode, OFlags};
+use tierstore_limits::Manager;
 
-use super::bounds::{MOST_COMMITTED, MOST_STAGED};
 use super::error::OpenError;
 use super::hasher::InlineHash;
 use super::journal::{self, Journal, Record};
 use super::names::{PutDir, Sha256Digest, check_component, check_prefixes, is_part};
 use super::store::{Body, DirUse, Entry, PutSettings, StagedStore, Table, open_beneath, stage_id};
+use super::store_limits::{new_table, reopened, say_if_over};
 use super::sweep::Orphan;
 use crate::Clock;
 use crate::server::local_cache::{Disk, Room};
+use crate::server::treefs::locked;
 
 /// What a start found.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -184,7 +188,8 @@ fn open_dir(path: &Path) -> io::Result<OwnedFd> {
 impl StagedStore {
     /// Opens the store over the stage directory `stage` (made, mode 0700, if it is not there), which
     /// must be on the volume of the cache directory `cache`, and replays its journal (see the
-    /// module). `room` asks the cache on that volume to make room there (see `create`).
+    /// module). `room` asks the cache on that volume to make room there (see `create`). `limits`
+    /// is the manager of the store's staged files and committed names (`store_limits.rs`).
     ///
     /// # Errors
     /// - [`OpenError::Prefix`]: a prefix of the settings is not a key prefix ending in `/`.
@@ -197,6 +202,7 @@ impl StagedStore {
         cache: &Path,
         clock: Arc<dyn Clock>,
         (disk, room): (Arc<dyn Disk>, Room),
+        limits: Manager,
     ) -> Result<(Self, Replayed), OpenError> {
         check_prefixes(&settings.prefixes).map_err(OpenError::Prefix)?;
         let at = |path: &Path| {
@@ -255,6 +261,7 @@ impl StagedStore {
             let body = Body {
                 file,
                 hash: InlineHash::unknown(),
+                _staged: reopened(&limits),
             };
             let _ = bodies.insert(id, Arc::new(Mutex::new(body)));
             let _ = kept.insert(id, entry);
@@ -266,7 +273,8 @@ impl StagedStore {
             .collect();
         replayed.orphans = orphans.len() as u64;
         let journal = Journal::rewrite(stage, &live_records(&kept)).map_err(at(stage))?;
-        let mut table = Table {
+        say_if_over(&limits);
+        let table = new_table(&limits, now, |committed_lease| Table {
             entries: BTreeMap::new(),
             names: BTreeMap::new(),
             bodies,
@@ -281,14 +289,16 @@ impl StagedStore {
             next_handle: 0,
             journal,
             captured: None,
-            most_staged: MOST_STAGED,
-            staged_refused: 0,
-            most_committed: MOST_COMMITTED,
+            limits: limits.clone(),
             committed_order: BTreeSet::new(),
+            committed_lease,
             committed_evicted: 0,
-        };
-        for (id, entry) in kept {
-            table.insert(id, entry);
+        });
+        {
+            let mut table = locked(&table);
+            for (id, entry) in kept {
+                table.insert(id, entry);
+            }
         }
         let store = Self {
             settings,
@@ -299,10 +309,13 @@ impl StagedStore {
             room,
             #[cfg(test)]
             failing_writes: Mutex::new(Vec::new()),
-            table: Mutex::new(table),
+            limits,
+            table,
             rewriting: Mutex::new(()),
             #[cfg(test)]
             while_rewriting: Mutex::new(None),
+            #[cfg(test)]
+            while_making_room: Mutex::new(None),
         };
         Ok((store, replayed))
     }

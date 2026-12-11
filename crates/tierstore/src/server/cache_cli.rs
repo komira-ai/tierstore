@@ -615,6 +615,11 @@ pub(super) async fn serve_front(
     #[cfg(not(target_os = "linux"))]
     let ready_check = nfs_check;
     config.blocking = Some(Arc::clone(crate::blocking::slots()));
+    // `/metricz` shows the kernel's queue of the connection of the mount this process serves.
+    #[cfg(target_os = "linux")]
+    {
+        config.fuse_queue = served.as_ref().and_then(Served::fuse_queue);
+    }
     config.limits = Some(crate::server::runtime::limits::manager().clone());
     // The longest the instance a hand-over takes over from drains: then it has exited.
     let promise_bound = fronts.lb_wait.saturating_add(config.drain_deadline);

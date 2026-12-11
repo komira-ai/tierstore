@@ -379,6 +379,7 @@ fn open_err(rig: &Rig) -> OpenError {
         &rig.cache(),
         rig.clock.clone(),
         (rig.disk.clone(), rig.room.clone()),
+        rig.manager(),
     )
     .unwrap_err()
 }

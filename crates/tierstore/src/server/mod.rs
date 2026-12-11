@@ -655,8 +655,8 @@ impl Server {
     ) -> Self {
         Self {
             puts: admission::Slots::new(config.max_concurrent_puts),
-            reads: Arc::new(Semaphore::new(config.max_concurrent_reads)),
-            detached: detached::DetachedSlots::default(),
+            reads: bounds::read_permits(config.max_concurrent_reads, config.limits.as_ref()),
+            detached: detached::DetachedSlots::reporting_to(config.limits.as_ref()),
             drain: Arc::new(Drain::new(config.header_timeout, Arc::default())),
             backend,
             started: config.clock.now(),
@@ -912,6 +912,9 @@ impl Server {
             ops::refuse_unsigned_overrides(parts)?;
         }
         let signed = auth::verify(&self.config, parts)?;
+        if hosted.is_none() && ops::flush::asked(&parts.method, parts.uri.path()) {
+            return self.flush(parts, &signed, body).await;
+        }
         let reads = matches!(parts.method, Method::GET | Method::HEAD);
         if self.config.cache.is_some() && !self.config.cache_writes && !reads {
             return Err(S3Error::read_cache());
@@ -963,9 +966,9 @@ impl Server {
             (None, Role::Full) => ops::Writes::Full,
             (None, _) => ops::Writes::Creates,
         };
-        let writing = |behind| ops::Writing { writes, behind };
+        let writing = |route| ops::Writing { writes, route };
         let dispatch =
-            |target, behind| self.dispatch(parts, target, &query, reader, check, writing(behind));
+            |target, route| self.dispatch(parts, target, &query, reader, check, writing(route));
         ops::ack::answered(&self.config, parts, target, dispatch).await
     }
 

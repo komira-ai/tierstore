@@ -242,8 +242,10 @@ impl Core {
             .map(|(_, loaded)| loaded.held_bytes())
             .sum();
         drop(state);
+        let idle: u64 = idle.iter().map(|(_, loaded)| loaded.held_bytes()).sum();
+        self.trees.counts.idle_held.store(idle, Ordering::Release);
         TreeMemory {
-            idle: idle.iter().map(|(_, loaded)| loaded.held_bytes()).sum(),
+            idle,
             implicit,
             trees: all.len(),
             bytes: all.iter().map(|(_, loaded)| loaded.held_bytes()).sum(),

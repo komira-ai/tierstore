@@ -20,6 +20,9 @@ tierstore-fetch-api.workspace = true
 # The journal, snapshot, restart, boot id and recheck of the in-process store, and its files
 # (`DirFiles`: `F_FULLFSYNC` on macOS).
 tierstore-journal.workspace = true
+# The process's one resource manager, on which the in-process store charges each entry for its
+# descriptors, the memory of its cells and its cache bytes, and lists it for the manager's sweep.
+tierstore-limits.workspace = true
 
 # The Linux store.
 [target.'cfg(target_os = "linux")'.dependencies]

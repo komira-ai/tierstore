@@ -185,6 +185,73 @@ async fn s3_get_of_a_large_object_goes_through_the_engine_in_a_started_server() 
     );
 }
 
+/// The value of the sample `series` (its name and labels) on the page `page`.
+fn sample(page: &str, series: &str) -> u64 {
+    let line = page.lines().find(|line| {
+        line.strip_prefix(series)
+            .is_some_and(|rest| rest.starts_with(' '))
+    });
+    let value = line.and_then(|line| line.rsplit(' ').next());
+    value
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("{series}: {page}"))
+}
+
+/// Asserts that a node started from its file charges the entries of its read path on the
+/// process's resource manager, the one whose budgets its `/metricz` shows: after a large GET, the
+/// page's descriptor budget is that manager's, and the descriptors it shows held are at least
+/// [`FDS_PER_ENTRY`](tierstore_entry::inproc::FDS_PER_ENTRY) for each entry it shows open (exactly
+/// that in a process of its own, as the test runner gives each test; the manager is the process's,
+/// which another test in the same process may charge too), under one family of held. Catches a
+/// read path whose store charges a manager no gauge of the page shows, and a family shown twice.
+#[tokio::test]
+async fn large_stack_starts_with_the_real_descriptor_budget() {
+    let dir = TestDir::under(std::env::temp_dir(), "tss3large-limits");
+    let fake = FakeS3::start().await;
+    let direct = fake.store(Capabilities {
+        conditional_put: true,
+        object_lock: false,
+    });
+    let key = ObjectKey::new("cas/big/charged").unwrap();
+    let bytes = object(3 * MIB, 4);
+    direct.put_new(&key, bytes.clone(), None).await.unwrap();
+    let root = dir.path().join("cache");
+    let settings = with_cache(&dir, &fake, &root);
+    let (stop, stopped) = oneshot::channel::<()>();
+    let (told, bound) = oneshot::channel::<Addresses>();
+    let running = run_cache(
+        &settings,
+        async move {
+            let _ = stopped.await;
+        },
+        move |at| drop(told.send(at)),
+    );
+    let driving = async move {
+        let at = bound.await.unwrap();
+        let asked = ByteRange::new(0, 3 * MIB).unwrap();
+        let got: Bytes = front(at.s3).get_range(&key, asked).await.unwrap();
+        let (_, page) = probe(at.s3, "/metricz").await;
+        let _ = stop.send(());
+        (got, page)
+    };
+    let (ran, (got, page)) = tokio::join!(running, driving);
+    ran.unwrap();
+    assert_eq!(got, bytes);
+    let manager = crate::server::runtime::limits::manager();
+    let budget = manager.row(tierstore_limits::Resource::Descriptors).budget;
+    let series = "tierstore_resource_budget{resource=\"descriptors\"}";
+    assert_eq!(sample(&page, series), budget, "{page}");
+    let open = sample(&page, "tierstore_cache_entries_open");
+    assert!(open >= 1, "{page}");
+    let families = page.matches("# TYPE tierstore_resource_held gauge").count();
+    assert_eq!(families, 1, "one family of held, the process's: {page}");
+    let held = sample(&page, "tierstore_resource_held{resource=\"descriptors\"}");
+    assert!(
+        held >= tierstore_entry::inproc::FDS_PER_ENTRY * open,
+        "{page}"
+    );
+}
+
 /// Asserts that a node whose file has no `[cache]` serves the same GET through the read path of
 /// its local cache: of the reads the cold store saw of the object, the front's own first one is
 /// ranged with no `If-Match` and every other a ranged one with `If-Match` of its tag, nothing of it in `obj/`, and its pack under `packs-v2/` of `local_cache.path`.

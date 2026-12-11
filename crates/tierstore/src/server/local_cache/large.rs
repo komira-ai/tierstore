@@ -58,13 +58,17 @@ mod budget_shown;
 mod cells;
 mod committed;
 mod entries_open;
+mod fetch_limits;
 pub(in crate::server) mod leftovers;
+mod limits;
 pub(crate) mod stack;
 pub(crate) mod upstream;
 mod wants_text;
 
 #[cfg(test)]
 mod admission_room_tests;
+#[cfg(test)]
+mod answer_tests;
 #[cfg(test)]
 mod book_tests;
 #[cfg(test)]
@@ -81,6 +85,10 @@ mod front_tests;
 mod hand_over_tests;
 #[cfg(test)]
 mod leftovers_tests;
+#[cfg(test)]
+mod limits_tests;
+#[cfg(test)]
+mod named_tests;
 #[cfg(test)]
 mod open_bound_tests;
 #[cfg(test)]
@@ -186,6 +194,22 @@ enum Ask {
     Book,
     /// The book, else `LOCATE`: once the read's GET said the object is large.
     Upstream,
+}
+
+/// An object `LOCATE` routed to the engine, once the read's own GET was answered
+/// (`Inner::locate_answered`); its read is the engine's.
+pub(super) struct Routed {
+    large: Arc<LargeObjects>,
+    known: Known,
+    epoch: u64,
+}
+
+impl Routed {
+    /// The read of `span` of `key` through the engine. An error is the engine's: its first cell
+    /// could not be served.
+    pub(super) async fn read(self, key: &str, span: Option<Span>) -> Result<Opened, Error> {
+        self.large.cells_of(key, span, self.known, self.epoch).await
+    }
 }
 
 /// What the large-object path did, counted.
@@ -445,18 +469,40 @@ impl LargeObjects {
         (limit, ask): (u64, Ask),
         (known, epoch): (Option<Known>, u64),
     ) -> Result<Option<Opened>, Error> {
+        match self.routable(known, limit, ask) {
+            Some(known) => self.cells_of(key, span, known, epoch).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// What the book or `LOCATE` found of an object, if the engine serves it: known, and over
+    /// `limit`. One that is not is counted: a size over nothing as not routable (only after
+    /// `LOCATE`, [`Ask::Upstream`]), a size at most `limit` as small.
+    fn routable(&self, known: Option<Known>, limit: u64, ask: Ask) -> Option<Known> {
         let Some(known) = known else {
             if ask == Ask::Upstream {
                 bump(&self.counters.unroutable);
             }
-            return Ok(None);
+            return None;
         };
-        let size = known.size;
-        if size <= limit {
+        if known.size <= limit {
             bump(&self.counters.small);
-            return Ok(None);
+            return None;
         }
         bump(&self.counters.routed);
+        Some(known)
+    }
+
+    /// The read of `span` of the object `known` through the engine, the book told of it at
+    /// `epoch`. An error is the engine's: its first cell could not be served.
+    async fn cells_of(
+        self: &Arc<Self>,
+        key: &str,
+        span: Option<Span>,
+        known: Known,
+        epoch: u64,
+    ) -> Result<Opened, Error> {
+        let size = known.size;
         let window = Window::of(span, size);
         let range = match window {
             Window::Whole => Some((0, size)),
@@ -471,11 +517,11 @@ impl LargeObjects {
             }
             None => stream::empty().boxed(),
         };
-        Ok(Some(Opened {
+        Ok(Opened {
             meta: known.meta(),
             window,
             body,
-        }))
+        })
     }
 }
 
@@ -539,7 +585,7 @@ impl Inner {
     /// The read of `span` of `key` through the engine, if a large-object path is attached, the
     /// cache keeps the key and holds none of it, and the book knows the object as large (or a
     /// miss); else `None`, and the read takes the path of `obj/`, whose GET may still find the
-    /// object large ([`Self::open_large_answered`]). Nothing is asked of the upstream here.
+    /// object large ([`Self::locate_answered`]). Nothing is asked of the upstream here.
     pub(super) async fn open_large(
         &self,
         key: &str,
@@ -562,34 +608,30 @@ impl Inner {
         large.open_as(key, span, limits, Ask::Book).await
     }
 
-    /// The read of `span` of a key the cache holds none of through the engine, once the answer
-    /// to the read's own GET says the object has `size` bytes, over `whole_fill_limit`: `LOCATE`,
-    /// then the engine, as for an object the book knows. `None` (the read goes on with the GET's
-    /// answer) without a large-object path, for a small object or a key the cache does not keep,
-    /// and when `LOCATE` does not route the object: small or gone by then, not routable, or failed.
-    /// An error is the engine's, once the object is routed: its first cell could not be served.
-    pub(super) async fn open_large_answered(
-        &self,
-        key: &str,
-        span: Option<Span>,
-        size: u64,
-    ) -> Result<Option<Opened>, Error> {
-        let Some(large) = self.large.get() else {
-            return Ok(None);
-        };
-        if self.served_name(key).is_none() {
-            return Ok(None);
-        }
-        if size <= self.config.whole_limit {
-            bump(&large.counters.small);
-            return Ok(None);
-        }
+    /// Whether the engine serves the read of a key the cache holds none of, once the answer to
+    /// the read's own GET says the object has `size` bytes, over `whole_fill_limit`: `LOCATE`, as
+    /// for an object the book knows. `None` (the read goes on with the GET's answer) without a
+    /// large-object path, for a small object or a key the cache does not keep, and when `LOCATE`
+    /// does not route the object: small or gone by then, not routable, or failed. The read itself
+    /// is [`Routed::read`], which the caller asks once it has let go of the GET's answer: that
+    /// answer holds a connection of the upstream, body unread, and the engine's first cell may be
+    /// long in coming.
+    pub(super) async fn locate_answered(&self, key: &str, size: u64) -> Option<Routed> {
+        let large = self.large.get()?;
+        self.served_name(key)?;
         let limit = self.config.whole_limit;
+        if size <= limit {
+            bump(&large.counters.small);
+            return None;
+        }
         // What `LOCATE` could not say leaves the read with the GET's answer it holds.
-        let Ok(found) = large.identify(key, self.clock.now()).await else {
-            return Ok(None);
-        };
-        large.route(key, span, (limit, Ask::Upstream), found).await
+        let (known, epoch) = large.identify(key, self.clock.now()).await.ok()?;
+        let known = large.routable(known, limit, Ask::Upstream)?;
+        Some(Routed {
+            large: Arc::clone(large),
+            known,
+            epoch,
+        })
     }
 
     /// Forgets what the large-object path knows of `key`, if one is attached.
