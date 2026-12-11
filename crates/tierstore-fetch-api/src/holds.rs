@@ -185,7 +185,7 @@ impl NamedHolds {
         self.packs.contains_key(pack)
     }
 
-    /// Whether a holder holds a group of any pack.
+    /// Whether no holder holds a group of any pack.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.packs.is_empty()
