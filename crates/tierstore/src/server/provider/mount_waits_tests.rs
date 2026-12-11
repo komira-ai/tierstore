@@ -6,10 +6,11 @@ use std::io::{self, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use tierstore_limits::{Resource, Row};
 use tracing::Level;
 use tracing::subscriber::set_default;
 
-use super::testing::{READ_ONLY, Rig, node_bounds, sidecar_key_of, source};
+use super::testing::{READ_ONLY, Rig, node_bounds, sidecar_key_of, sidecar_of, source};
 use super::{ProviderError, sources::PREFETCH_QUEUE_BYTES};
 use crate::server::build_info::stderr_log::LineLog;
 use crate::server::local_cache::testing::until;
@@ -69,27 +70,29 @@ fn not_ready() -> Result<std::path::PathBuf, ProviderError> {
     Err(ProviderError::Unavailable("not ready".to_owned()))
 }
 
-/// The preparations that hold a turn, as `/metricz` shows them.
+/// The preparations admitted that read their list or make their tree, as `/metricz` shows them.
 fn preparing(rig: &Rig) -> u64 {
     rig.provider.shared.counts.counts().1
 }
 
-// Catches: a `Mount` that waits behind a full table of turns, answered "not ready" for minutes
+/// The account of the tree lists of the rig's resource manager.
+fn lists(rig: &Rig) -> Row {
+    rig.bench.store.limits().row(Resource::TreeLists)
+}
+
+// Catches: a `Mount` that waits for the admission of its list, answered "not ready" for minutes
 // with nothing in the log, so that a burst of failed starts cannot be told from the node.
-/// Asserts that with the node's one turn held by a preparation whose sidecar read the store holds,
-/// a `Mount` of another source, whose preparation waits for that turn, is answered "not ready"
-/// after its 25 s as before, and that the log says, once past 5 s and once at the answer, what
-/// the preparation waits on and the numbers of the table of turns: the turns held and by what,
-/// and the preparations waiting, each with the age of the oldest. A placed source is not in the
-/// numbers. The same `Mount` again within 30 s on the cache's clock adds no line; one 30 s later
-/// adds each line again, saying how many were not written meanwhile.
+/// Asserts that with the budget of the tree lists held by a preparation whose sidecar's body the
+/// store holds, a `Mount` of another source, whose preparation waits for the admission of its list,
+/// is answered "not ready" after its 25 s as before, and that the log says, once past 5 s and once
+/// at the answer, what the preparation waits on, the bytes and its place in the queue, and the
+/// numbers of the tree lists: the bytes held of the budget, the admitted by what they do, and the
+/// preparations waiting, each with the age of the oldest. A placed source is not in the numbers.
+/// The same `Mount` again within 30 s on the cache's clock adds no line; one 30 s later adds each
+/// line again, saying how many were not written meanwhile.
 #[tokio::test(start_paused = true)]
-async fn a_mount_behind_a_full_table_of_turns_says_what_it_waits_on_once_for_each_condition() {
-    let config = TreesConfig {
-        prepare_concurrency: 1,
-        ..TreesConfig::default()
-    };
-    let rig = Rig::with("prov-waits-turns", config, node_bounds).await;
+async fn a_mount_behind_a_full_budget_of_lists_says_what_it_waits_on_once_for_each_condition() {
+    let rig = Rig::with("prov-waits-lists", TreesConfig::default(), node_bounds).await;
     let lines = Lines::default();
     let _log = set_default(LineLog::new(lines.clone(), Level::INFO));
     let clock = &rig.bench.rig.clock;
@@ -101,31 +104,40 @@ async fn a_mount_behind_a_full_table_of_turns_says_what_it_waits_on_once_for_eac
         rig.provider.mount(source("js.0", 0)).await,
         Ok(Rig::path_of("js.0", 0))
     );
-    until("the placed preparation gives its turn back", || {
+    until("the placed preparation gives its list back", || {
         preparing(&rig) == 0
     })
     .await;
     let other = rig.put_list_v2(&tree(1)).await;
-    let _gate = rig.bench.rig.tamper.hold_key(&sidecar_key_of(&rig.key));
+    let bytes = sidecar_of(&rig.bench.pack, &tree(1).encode_v2().expect("a list")).len();
+    let _gate = rig
+        .bench
+        .rig
+        .tamper
+        .mid_body
+        .hold(&sidecar_key_of(&rig.key));
     rig.provider
         .prepare(source("js.1", 0), &rig.key, READ_ONLY)
         .expect("prepared");
-    until("the first preparation takes the turn", || {
-        preparing(&rig) == 1
-    })
-    .await;
+    until("the first preparation is admitted", || preparing(&rig) == 1).await;
+    let full = lists(&rig).held;
+    rig.bench
+        .store
+        .limits()
+        .set_budget(Resource::TreeLists, full);
     clock.advance(10_000);
     rig.provider
         .prepare(source("js.2", 0), &other, READ_ONLY)
         .expect("prepared");
+    until("the second waits for admission", || lists(&rig).waits == 1).await;
     clock.advance(30_000);
 
     assert_eq!(rig.provider.mount(source("js.2", 0)).await, not_ready());
-    let waits = |turn: u64, read: u64| {
+    let waits = |wait: u64, read: u64| {
         format!(
-            "its preparation waits for a turn to read and make its tree, for {turn} s; turns: 1 \
-             of 1 held, 1 reading a list (the oldest for {read} s); 1 waiting (the oldest for \
-             {turn} s)"
+            "its preparation waits for the admission of its tree's list of {bytes} bytes, 1 of 1 \
+             in the queue, for {wait} s; tree lists: {full} of {full} bytes held, 1 reading a \
+             list (the oldest for {read} s); 1 waiting for admission (the oldest for {wait} s)"
         )
     };
     let path = Rig::place_of("js.2", 0);
@@ -163,18 +175,24 @@ async fn a_mount_behind_a_full_table_of_turns_says_what_it_waits_on_once_for_eac
 }
 
 /// Asserts that a `Mount` held past 5 s while its preparation reads the tree's sidecar says so
-/// once, with the age of the read, and is answered the directory once the store answers, with no
-/// line of a refusal.
+/// once, with the age of the read and the bytes of its list held, and is answered the directory
+/// once the store answers, with no line of a refusal.
 #[tokio::test(start_paused = true)]
 async fn a_mount_held_past_a_few_seconds_says_so_and_is_answered_once_the_tree_is_placed() {
     let rig = Rig::with("prov-waits-held", TreesConfig::default(), node_bounds).await;
     let lines = Lines::default();
     let _log = set_default(LineLog::new(lines.clone(), Level::INFO));
-    let gate = rig.bench.rig.tamper.hold_key(&sidecar_key_of(&rig.key));
+    let gate = rig
+        .bench
+        .rig
+        .tamper
+        .mid_body
+        .hold(&sidecar_key_of(&rig.key));
     rig.provider
         .prepare(source("js.1", 0), &rig.key, READ_ONLY)
         .expect("prepared");
-    until("the preparation takes its turn", || preparing(&rig) == 1).await;
+    until("the preparation is admitted", || preparing(&rig) == 1).await;
+    let (held, budget) = (lists(&rig).held, lists(&rig).budget);
     rig.bench.rig.clock.advance(7_000);
     let provider = rig.provider.clone();
     let mount = tokio::spawn(async move { provider.mount(source("js.1", 0)).await });
@@ -194,8 +212,8 @@ async fn a_mount_held_past_a_few_seconds_says_so_and_is_answered_once_the_tree_i
         lines.calls(),
         vec![format!(
             "tierstore: mount provider: a Mount of {path} waits past 5 s: its preparation reads \
-             the tree's list from the store, for 7 s; turns: 1 of 8 held, 1 reading a list (the \
-             oldest for 7 s); 0 waiting"
+             the tree's list from the store, for 7 s; tree lists: {held} of {budget} bytes held, \
+             1 reading a list (the oldest for 7 s); 0 waiting for admission"
         )]
     );
 }
@@ -213,19 +231,25 @@ async fn a_mount_whose_wait_is_shorter_than_a_few_seconds_logs_only_its_answer()
     .await;
     let lines = Lines::default();
     let _log = set_default(LineLog::new(lines.clone(), Level::INFO));
-    let _gate = rig.bench.rig.tamper.hold_key(&sidecar_key_of(&rig.key));
+    let _gate = rig
+        .bench
+        .rig
+        .tamper
+        .mid_body
+        .hold(&sidecar_key_of(&rig.key));
     rig.provider
         .prepare(source("js.1", 0), &rig.key, READ_ONLY)
         .expect("prepared");
-    until("the preparation takes its turn", || preparing(&rig) == 1).await;
+    until("the preparation is admitted", || preparing(&rig) == 1).await;
+    let (held, budget) = (lists(&rig).held, lists(&rig).budget);
     assert_eq!(rig.provider.mount(source("js.1", 0)).await, not_ready());
     let path = Rig::place_of("js.1", 0);
     assert_eq!(
         lines.calls(),
         vec![format!(
             "tierstore: mount provider: a Mount of {path} is answered not ready after 1 s: its \
-             preparation reads the tree's list from the store, for 0 s; turns: 1 of 8 held, 1 \
-             reading a list (the oldest for 0 s); 0 waiting"
+             preparation reads the tree's list from the store, for 0 s; tree lists: {held} of \
+             {budget} bytes held, 1 reading a list (the oldest for 0 s); 0 waiting for admission"
         )]
     );
 }

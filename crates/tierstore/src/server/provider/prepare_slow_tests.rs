@@ -5,6 +5,8 @@
 
 use std::time::Duration;
 
+use tierstore_limits::Resource;
+
 use super::testing::{READ_ONLY, Rig, node_bounds, sidecar_key_of, source, unavailable};
 use super::{DEFAULT_FETCH_TIMEOUT, MOUNT_WAIT, ProviderError};
 use crate::server::local_cache::testing::until;
@@ -131,15 +133,16 @@ async fn a_slow_sidecar_read_the_store_then_fails_is_begun_again_by_the_next_mou
     assert_eq!(gets(&rig, &sidecar), 2);
 }
 
-/// Asserts that the agent giving up on a source whose sidecar read the store holds (its `Release`
-/// after five `Mount`s, past its 120 s) ends the read at once: the turn of the node is given back,
-/// nothing is placed, the store had the one GET, and a `Mount` of the source then finds it is not
-/// prepared here.
+/// Asserts that the agent giving up on a source whose sidecar's body the store holds (its
+/// `Release` after five `Mount`s, past its 120 s) ends the read at once: the bytes of its list are
+/// given back to the account of the tree lists and the preparation is no longer counted, nothing
+/// is placed, the store had the one GET, and a `Mount` of the source then finds it is not prepared
+/// here.
 #[tokio::test(start_paused = true)]
 async fn a_release_ends_a_sidecar_read_held_past_the_agents_wait() {
     let rig = node_rig("prov-slow-release").await;
     let sidecar = sidecar_key_of(&rig.key);
-    let _gate = rig.bench.rig.tamper.hold_key(&sidecar);
+    let _gate = rig.bench.rig.tamper.mid_body.hold(&sidecar);
     rig.provider
         .prepare(source("js.1", 0), &rig.key, READ_ONLY)
         .expect("prepared");
@@ -150,11 +153,12 @@ async fn a_release_ends_a_sidecar_read_held_past_the_agents_wait() {
         waited += MOUNT_WAIT;
     }
     let shared = &rig.provider.shared;
-    let turns = rig.bench.store.config().prepare_concurrency;
-    assert_eq!(shared.turns.available_permits(), turns - 1);
+    let lists = || rig.bench.store.limits().row(Resource::TreeLists).held;
+    assert!(lists() > 0);
+    assert_eq!(shared.counts.counts().1, 1);
     rig.provider.release(source("js.1", 0)).expect("released");
     until("the read is given up", || {
-        shared.turns.available_permits() == turns
+        lists() == 0 && shared.counts.counts().1 == 0
     })
     .await;
     assert!(rig.bench.store.mount_paths().is_empty());

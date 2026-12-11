@@ -43,8 +43,8 @@ use super::documented;
 pub(crate) const MOUNTPOINT: &str = "/n/fs";
 
 /// The limits the model shows beside the gauges of `crate::metrics::BOUNDED`, in that order:
-/// 256 MiB of queued reads, 8 preparations, 16,384 sources, 64 blocking threads.
-pub(crate) const LIMITS: [u64; 4] = [256 << 20, 8, 16_384, 64];
+/// 256 MiB of queued reads, 16,384 sources, 64 blocking threads.
+pub(crate) const LIMITS: [u64; 3] = [256 << 20, 16_384, 64];
 
 /// The blocking threads the model shows.
 const THREADS: u64 = 4;
@@ -133,7 +133,8 @@ pub(crate) struct Model {
     /// The next answers of a call, by its name and the run of its source ("" for any), before
     /// the model's own.
     pub next: VecDeque<(&'static str, &'static str, Refusal)>,
-    /// The rig fails at this call, by its name.
+    /// The rig fails at this call, by its name (`serve_as all`: only a `serve_as` that has the
+    /// upstream serve all again).
     pub rig_fails: Option<&'static str>,
     /// The instances that run, by letter.
     pub running: Vec<char>,
@@ -470,11 +471,10 @@ impl Rig for Model {
         let busy = u64::from(self.queues_stuck);
         let values = [
             self.heap,
-            0,
             (self.sources.len() + self.lingering) as u64,
             THREADS,
         ];
-        let mut bounded = [Bounded::default(); 4];
+        let mut bounded = [Bounded::default(); 3];
         if !self.gauges_unshown {
             for (at, value) in values.into_iter().enumerate() {
                 bounded[at] = Bounded {
@@ -518,6 +518,7 @@ impl Rig for Model {
     async fn serve_as(&mut self, serving: Serving) -> Result<(), String> {
         self.rig("serve_as")?;
         if serving == Serving::All {
+            self.rig("serve_as all")?;
             self.heap = 0;
         }
         // A stall armed after the load began reading the stalled tree finds its pack, one cell,

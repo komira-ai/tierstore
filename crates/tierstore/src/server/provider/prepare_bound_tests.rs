@@ -240,10 +240,6 @@ async fn metricz_shows_the_queued_reads_held_under_their_limit_until_a_release()
             "tierstore_provider_sources_limit",
             config.max_sources as u64,
         ),
-        (
-            "tierstore_provider_preparing_limit",
-            config.prepare_concurrency as u64,
-        ),
     ];
     for (name, limit) in limits {
         assert_eq!(sample(&rig, name), limit, "{name}");

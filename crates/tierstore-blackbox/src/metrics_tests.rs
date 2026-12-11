@@ -31,10 +31,6 @@ tierstore_cache_bytes 99
                     value: Some(1_048_576),
                     limit: None,
                 },
-                Bounded {
-                    value: Some(7),
-                    limit: None,
-                },
                 Bounded::default(),
                 Bounded::default(),
             ],
@@ -45,15 +41,7 @@ tierstore_cache_bytes 99
         Gauges {
             queued_bytes: None,
             preparing: Some(2),
-            bounded: [
-                Bounded::default(),
-                Bounded {
-                    value: Some(2),
-                    limit: None,
-                },
-                Bounded::default(),
-                Bounded::default(),
-            ],
+            bounded: [Bounded::default(); 3],
         }
     );
     assert_eq!(Gauges::of(""), Gauges::default());
@@ -105,14 +93,14 @@ async fn a_fresh_node_s_own_page_shows_every_gauge_and_is_idle() {
 
 /// Asserts that each bounded gauge is read beside its `_limit`, and that a gauge over its limit is
 /// named with both, one at its limit is not, and a gauge or a limit the node does not show is named
-/// as not shown, in the order of [`BOUNDED`].
+/// as not shown, in the order of [`BOUNDED`]; the preparations, which a node admits by the bytes of
+/// their lists and shows no limit of, are not judged, whatever their count.
 #[test]
 fn a_bounded_gauge_is_judged_by_the_limit_the_node_shows() {
     let text = "\
 tierstore_provider_prefetch_queued_bytes 268435456
 tierstore_provider_prefetch_queued_bytes_limit 268435456
 tierstore_provider_preparing 9
-tierstore_provider_preparing_limit 8
 tierstore_provider_sources_limit 16384
 tierstore_blocking_threads 64
 ";
@@ -124,13 +112,13 @@ tierstore_blocking_threads 64
             limit: Some(268_435_456),
         }
     );
-    assert_eq!(gauges.bounded(PREPARING), Some(9));
+    assert_eq!(gauges.preparing, Some(9));
+    assert_eq!(gauges.bounded(PREPARING), None);
     assert_eq!(gauges.bounded(SOURCES), None);
     assert_eq!(gauges.bounded("tierstore_no_such_gauge"), None);
     assert_eq!(
         gauges.over(),
         [
-            format!("{PREPARING} 9, over its limit 8"),
             format!("{SOURCES} not shown"),
             format!("{BLOCKING_THREADS}_limit not shown"),
         ]
@@ -138,8 +126,7 @@ tierstore_blocking_threads 64
     let within = Gauges::of(
         "tierstore_provider_prefetch_queued_bytes 0\n\
          tierstore_provider_prefetch_queued_bytes_limit 268435456\n\
-         tierstore_provider_preparing 8\n\
-         tierstore_provider_preparing_limit 8\n\
+         tierstore_provider_preparing 12\n\
          tierstore_provider_sources 3000\n\
          tierstore_provider_sources_limit 16384\n\
          tierstore_blocking_threads 12\n\

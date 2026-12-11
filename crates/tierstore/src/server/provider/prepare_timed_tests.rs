@@ -7,6 +7,8 @@
 
 use std::sync::Arc;
 
+use tierstore_limits::{Charge, Manager, Resource};
+
 use super::names::SourceId;
 use super::prepare::run;
 use super::sources::Stage;
@@ -79,28 +81,34 @@ fn placed(rig: &Rig, sum: &str, count: u64) {
     }
 }
 
-/// Asserts that a tree with a sidecar is timed step by step: 7 ms waited for a turn while the test
-/// held every turn, 11 ms read the sidecar while the test held its read, and the parse and the
+/// Asserts that a tree with a sidecar is timed step by step: 7 ms waited for the admission of its
+/// list while the test held the budget of the tree lists, 11 ms read the sidecar while the test
+/// held the rest of its body, and the parse and the
 /// place 0 on a clock the test did not move; that `/metricz` samples each step taken in its
 /// bucket and the whole as 18 ms, and the list, not read, not at all; and that the `Mount` of the
 /// source answers the same times, the steps in the order taken.
 #[tokio::test]
 async fn each_step_of_a_tree_with_a_sidecar_is_timed_and_answered() {
-    let rig = Rig::new("prov-timed-sidecar").await;
+    let limits = Manager::builder()
+        .budget(Resource::TreeLists, 1 << 30, "test")
+        .build();
+    let full = limits.fixed(Charge::of(Resource::TreeLists, 1 << 30));
+    let rig = Rig::limited("prov-timed-sidecar", limits).await;
     let shared = &rig.provider.shared;
     let clock = &rig.bench.rig.clock;
-    let every = shared.turns.available_permits();
-    let turns = shared
-        .turns
-        .acquire_many(every as u32)
-        .await
-        .expect("turns");
-    let gate = rig.bench.rig.tamper.hold_key(&sidecar_key_of(&rig.key));
+    let gate = rig
+        .bench
+        .rig
+        .tamper
+        .mid_body
+        .hold(&sidecar_key_of(&rig.key));
     let (job, seen) = rig.provider.hold(id("js.1"), &rig.key);
     let preparing = tokio::spawn(run(Arc::clone(shared), job));
+    let waits = || rig.bench.store.limits().row(Resource::TreeLists).waits;
+    until("the preparation waits for admission", || waits() == 1).await;
     clock.advance(7);
-    drop(turns);
-    until("the preparation takes a turn", || {
+    drop(full);
+    until("the preparation is admitted", || {
         shared.counts.counts().1 == 1
     })
     .await;
@@ -140,7 +148,8 @@ async fn each_step_of_a_tree_with_a_sidecar_is_timed_and_answered() {
 }
 
 /// Asserts that a tree with no sidecar is timed with the read of its list, 13 ms while the test
-/// held it, after a read of the sidecar that found none; that the tree is remembered, so a
+/// held the rest of its body, after a read of the sidecar that found none and the admission of the
+/// list; that the tree is remembered, so a
 /// preparation of it for another source reads its list from the cache and asks the store for no
 /// sidecar (no HEAD and no GET of it more than the first preparation's), and times no read of a
 /// sidecar; and that both are still counted as missing their sidecar and placed from their list.
@@ -150,7 +159,7 @@ async fn a_tree_with_no_sidecar_is_timed_and_its_sidecar_not_asked_for_again() {
     let key = rig.put_bytes(&bare(&rig, 1).encode_v2().unwrap()).await;
     let sidecar = sidecar_key_of(&key);
     let clock = &rig.bench.rig.clock;
-    let gate = rig.bench.rig.tamper.hold_key(&key);
+    let gate = rig.bench.rig.tamper.mid_body.hold(&key);
     let (job, seen) = rig.provider.hold(id("js.1"), &key);
     let preparing = tokio::spawn(run(Arc::clone(&rig.provider.shared), job));
     until("the sidecar is found missing", || {
@@ -161,6 +170,10 @@ async fn a_tree_with_no_sidecar_is_timed_and_its_sidecar_not_asked_for_again() {
             .contains("tierstore_l2_sidecar_missing_total 1\n")
     })
     .await;
+    until("the list is admitted and read", || {
+        rig.bench.rig.tamper.mid_body.at_gate() == 1
+    })
+    .await;
     clock.advance(13);
     gate.add_permits(64);
     preparing.await.expect("the preparation ends");
@@ -168,8 +181,8 @@ async fn a_tree_with_no_sidecar_is_timed_and_its_sidecar_not_asked_for_again() {
     let first = Timings {
         total_ms: 13,
         steps: vec![
-            (Step::Turn, 0),
             (Step::Sidecar, 0),
+            (Step::Turn, 0),
             (Step::List, 13),
             (Step::Parse, 0),
             (Step::Place, 0),
@@ -262,7 +275,7 @@ async fn past_the_bound_the_tree_remembered_longest_ago_is_asked_for_again() {
     );
 }
 
-/// Asserts that a refused sidecar samples the steps it took (the turn and the read of the
+/// Asserts that a refused sidecar samples the steps it took (its admission and the read of the
 /// sidecar), and no parse, no place and no whole; that the refusal is not remembered as a missing
 /// sidecar; and that the `Mount` is refused with no times.
 #[tokio::test]

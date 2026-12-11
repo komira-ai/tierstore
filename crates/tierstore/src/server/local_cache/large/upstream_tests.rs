@@ -11,11 +11,12 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures::StreamExt as _;
 use objstore_s3::s3::fake::{Failure, FakeRead, FakeS3};
-use objstore_s3::s3::{Addressing, Credentials, S3Config, S3Store};
+use objstore_s3::s3::{Addressing, Credentials, S3Config, S3Store, S3Tuning};
 use objstore_s3::{Capabilities, ObjectKey, ObjectStore as _};
+use tierstore_fetch_api::clock::ManualClock;
 use tierstore_fetch_api::ids::{ByteRange as PackRange, Class, ClientId, PackKey, Rank};
 use tierstore_fetch_api::upstream::{
-    DriveSignals, GetRequest, Located, Location, PartResponse, Report, Source, SourceKind,
+    DriveSignals, GetRequest, Located, Location, PartResponse, Report, Sent, Source, SourceKind,
     Upstream, UpstreamError,
 };
 use tierstore_format::ids::Generation;
@@ -36,7 +37,13 @@ fn backend_as(s3: &FakeS3, key_id: &str, secret: &str) -> Arc<S3Backend> {
 
 /// A backend over the bucket of the service at `endpoint`, signing with `key_id` and `secret`.
 fn backend_at(endpoint: &str, key_id: &str, secret: &str) -> Arc<S3Backend> {
-    let config = S3Config {
+    Arc::new(S3Backend::new(config_at(endpoint, key_id, secret)).unwrap())
+}
+
+/// The configuration of a backend over the bucket of the service at `endpoint`, signing with
+/// `key_id` and `secret`.
+fn config_at(endpoint: &str, key_id: &str, secret: &str) -> S3Config {
+    S3Config {
         endpoint: endpoint.to_owned(),
         region: "us-east-1".to_owned(),
         bucket: "tier-test".to_owned(),
@@ -47,8 +54,7 @@ fn backend_at(endpoint: &str, key_id: &str, secret: &str) -> Arc<S3Backend> {
         connect_timeout: Duration::from_secs(5),
         request_timeout: Duration::from_secs(60),
         min_body_rate: None,
-    };
-    Arc::new(S3Backend::new(config).unwrap())
+    }
 }
 
 /// The upstream over the bucket of `s3`.
@@ -514,4 +520,44 @@ async fn the_read_path_of_a_node_with_a_mount_provider_finds_the_check_objects_i
         assert_eq!(located, Located::DefinitiveMiss, "{key}");
     }
     assert_eq!(heads(&s3), heads_before + 3);
+}
+
+/// Asserts that a part is out of the process only once its GET takes a connection of the store's
+/// pool: with the one place held by an answer whose body is unread, the part's `Sent` reads
+/// waiting (its wait is the node's own, not the store's); once the place is free, 10 s later on
+/// the engine's clock, the part is sent, its `Sent` reads that time, and it gives its bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_is_out_only_once_its_get_takes_a_connection_of_the_store() {
+    let (s3, _store, _etag) = holding("cas/pooled", b"abcdefgh").await;
+    let tuning = S3Tuning {
+        connections_per_endpoint: 1,
+        ..S3Tuning::default()
+    };
+    let config = config_at(s3.endpoint(), "test-key", "test-secret");
+    let backend = Arc::new(S3Backend::new_tuned(config, tuning).unwrap());
+    let upstream = Arc::new(S3Upstream::new(backend.clone()));
+    let located = found(upstream.locate(&pack("cas/pooled")).await.unwrap());
+    let held = backend
+        .store
+        .get_stream(&object("cas/pooled"), None)
+        .await
+        .unwrap();
+    let clock = ManualClock::new();
+    clock.advance(7);
+    let sent = Arc::new(Sent::new(Arc::new(clock.clone())));
+
+    let get = tokio::spawn({
+        let (upstream, sent) = (upstream.clone(), sent.clone());
+        let part = part("cas/pooled", located.generation, 2, 3);
+        async move { upstream.get_sent(part, &sent).await }
+    });
+    while backend.store.connection_counts().waiting == 0 && !get.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(sent.at(), None);
+    clock.advance(10_000);
+    drop(held);
+    let response = get.await.unwrap().unwrap();
+    assert_eq!(sent.at(), Some(10_007));
+    assert_eq!(bytes_of(response).await.unwrap(), b"cde");
 }

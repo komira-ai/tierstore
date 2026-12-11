@@ -61,13 +61,23 @@ impl Manager {
     /// [`Why::Full`](crate::Why) when only items in use hold what it lacks;
     /// [`Why::Claimed`](crate::Why) when there would be room but waiting requests claim it.
     pub fn reserve(&self, charge: &Charge) -> Result<Reservation, Refusal> {
-        match self.reserve_quiet(charge) {
-            Ok(()) => Ok(self.reservation(*charge)),
-            Err(short) => {
-                self.shared.account(short.over.resource).refuse();
-                Err(short.refusal())
-            }
-        }
+        self.reserve_uncounted(charge)
+            .inspect_err(|refusal| self.shared.account(refusal.resource).refuse())
+    }
+
+    /// [`Manager::reserve`], counting no refusal: for a caller that, refused, may still wait for
+    /// its own items' room to come back (a close in flight) and try again, and counts the one
+    /// refusal it gives in the end ([`Manager::note_refusal`]), so that a request let in after
+    /// it waited is never counted refused. Called as [`Manager::reserve`] is: with no lock of a
+    /// caller or a kind held.
+    ///
+    /// # Errors
+    ///
+    /// The [`Refusal`] [`Manager::reserve`] gives, uncounted.
+    pub fn reserve_uncounted(&self, charge: &Charge) -> Result<Reservation, Refusal> {
+        self.reserve_quiet(charge)
+            .map(|()| self.reservation(*charge))
+            .map_err(crate::queue::Short::refusal)
     }
 
     /// [`Manager::reserve`], charging `charge` and counting no refusal.
