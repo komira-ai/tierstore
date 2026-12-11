@@ -40,7 +40,9 @@ impl Write for Lines {
 /// Asserts that the budget of `packs-v2/` and the free floor its evictor keeps are on `/metricz`
 /// as gauges (`tierstore_cache_budget_bytes`, the budget the evictor keeps it within, halved while the
 /// layout of the release before is on disk; `tierstore_cache_free_floor_ratio`, the configured
-/// percent as a share), and that the start says them on stderr, word for word.
+/// percent as a share), and that the start says them on stderr, word for word, with the floor in
+/// bytes of the volume, its size and its free bytes (the file system of the tests: 1 TiB, half
+/// free).
 /// Catches a node whose budget and floor are only in its configuration file, which only root
 /// reads, so nobody can tell whether a full cache volume with no eviction is within them.
 #[tokio::test]
@@ -65,7 +67,8 @@ async fn the_budget_and_the_free_floor_are_on_the_metrics_page_and_said_at_the_s
             said,
             [format!(
                 "tierstore: new cache at {}: budget {shown} bytes, free floor 10 percent of the \
-                 file system, evictor: true",
+                 file system (109951162777 bytes of a volume of 1099511627776 bytes, \
+                 549755813888 free), evictor: true",
                 packs.display()
             )]
         );

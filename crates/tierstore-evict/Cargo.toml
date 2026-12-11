@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "Eviction and admission of the node cache (docs/design/fetch-cache-serve.md, section 7, task T8): whole unheld entries by LRU, then cell-group eviction of held entries by the per-cell CAS protocol of 5.1 with evict_wait and one batched, journaled PUNCH per entry; reserve with the 0.9 x budget rule; the 60 s grace window; the evictor lock packs-v2/.lock."
+description = "Eviction and admission of the node cache (docs/design/fetch-cache-serve.md, section 7, task T8): whole unheld entries by LRU, then cell-group eviction of held entries by the per-cell CAS protocol of 5.1 with evict_wait and one batched, journaled PUNCH per entry; reserve with the 0.9 x budget rule on the resource manager's account of the bytes reserved; the 60 s grace window; the evictor lock packs-v2/.lock."
 
 [dependencies]
 # `flock` of the evictor lock and `statvfs` of the cache device's free space.
@@ -14,6 +14,9 @@ rustix = { workspace = true, features = ["fs"] }
 thiserror.workspace = true
 # The frozen `Entry`/`EntryStore` traits, the cell byte, the page constants and the injected clock.
 tierstore-fetch-api.workspace = true
+# The process's resource manager, whose account of the bytes whole-tree reservations hold
+# (`CacheReserved`) admission charges, and whose refusal it answers with.
+tierstore-limits.workspace = true
 # The node cache's families this component updates (section 12): held bytes, holds, admission
 # refusals by reason, punched bytes, evictions and evict timeouts.
 tierstore-metrics.workspace = true

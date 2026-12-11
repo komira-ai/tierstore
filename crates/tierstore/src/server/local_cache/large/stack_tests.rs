@@ -109,7 +109,7 @@ pub(super) fn holding(objects: &[(&str, &Bytes, Generation)]) -> Arc<FakeUpstrea
 }
 
 /// A disk whose file system is `total` bytes with `free` of them free.
-fn disk(total: u64, free: u64) -> Arc<FakeDisk> {
+pub(super) fn disk(total: u64, free: u64) -> Arc<FakeDisk> {
     let disk = Arc::new(FakeDisk::new());
     disk.set_space(total, free);
     disk
@@ -543,7 +543,7 @@ async fn entries_left_by_an_earlier_process_are_removed_oldest_first_past_the_bu
 
 /// Opens the pack `key` of `cells` cells in the store of `stack` and publishes every cell, as a
 /// fill does: the path of its data file. Nothing holds the entry or uses it once this returns.
-fn written(stack: &Stack, key: &str, cells: u32) -> PathBuf {
+pub(super) fn written(stack: &Stack, key: &str, cells: u32) -> PathBuf {
     let spec = EntrySpec {
         pack: pack_id(key, generation(1)),
         size: u64::from(cells) * MIB,

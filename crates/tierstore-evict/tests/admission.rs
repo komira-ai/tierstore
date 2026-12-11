@@ -1,7 +1,9 @@
-//! `reserve` at job assignment (section 7): the 0.9 x budget rule, the `oversize` and `enospc`
-//! refusals, each counted by reason, reservations released when dropped, a held-only cache
-//! that admits a new job because punch eviction makes the room, and the room asked of the object
-//! cache beside the store before an `enospc` refusal.
+//! `reserve` at job assignment (section 7): the 0.9 x budget rule on the resource manager's account
+//! of the bytes reserved (`CacheReserved`), refused with the manager's numbers, the `oversize` and
+//! `enospc` refusals, each counted by reason, reservations released when dropped, the account of
+//! the cache's bytes (`CacheDisk`) never summed with the reservations, a held-only cache that
+//! admits a new job because punch eviction makes the room, and the room asked of the object cache
+//! beside the store before an `enospc` refusal, again while it frees more.
 //!
 //! Section 14 row: "Held-only cache: punch eviction admits a new job; admission refuses when
 //! estimate exceeds 0.9 x budget".
@@ -17,10 +19,14 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use support::*;
-use tierstore_evict::{Admission, CacheDevice, EvictConfig, ReserveError, Room, Statvfs};
+use tierstore_evict::{
+    Admission, CacheDevice, EvictConfig, ROOM_ASKS, ReserveError, Room, Statvfs,
+};
 use tierstore_fetch_api::cell::CellState::{Absent, Present};
 use tierstore_fetch_api::entry::{Entry, EntryStore};
 use tierstore_fetch_api::ids::HolderId;
+use tierstore_limits::Resource::{CacheDisk, CacheReserved};
+use tierstore_limits::{Charge, Manager, Refusal, Why};
 use tierstore_metrics::Cache;
 use tierstore_metrics::labels::AdmissionReason;
 
@@ -28,14 +34,37 @@ use tierstore_metrics::labels::AdmissionReason;
 const BUDGET: u64 = 100 * MIB;
 
 fn admission(store: Arc<dyn EntryStore>, free: u64) -> (Admission, Arc<Cache>) {
+    let (a, m, _) = admission_on(store, free, Manager::unlimited());
+    (a, m)
+}
+
+/// The admission of `store` on a device with `free` bytes free, charging the manager `limits`.
+fn admission_on(
+    store: Arc<dyn EntryStore>,
+    free: u64,
+    limits: Manager,
+) -> (Admission, Arc<Cache>, Manager) {
     let m = metrics();
     let a = Admission::new(
         store,
         FakeDevice::new(free),
         EvictConfig::new(BUDGET),
         m.clone(),
+        limits.clone(),
     );
-    (a, m)
+    (a, m, limits)
+}
+
+/// The refusal of a job of `needed` bytes when `held` are reserved and jobs may hold `budget`.
+fn over(budget: u64, held: u64, needed: u64) -> ReserveError {
+    ReserveError::Budget(Refusal {
+        resource: CacheReserved,
+        budget,
+        held,
+        needed,
+        in_use: held,
+        why: Why::Full,
+    })
 }
 
 fn refusals(m: &Cache, reason: AdmissionReason) -> u64 {
@@ -53,10 +82,7 @@ fn jobs_are_admitted_up_to_nine_tenths_of_the_budget_and_no_further() {
     assert_eq!(m.held_bytes.with(()).get(), (90 * MIB) as f64);
 
     let e = a.reserve(1).unwrap_err();
-    assert!(matches!(
-        e,
-        ReserveError::Budget { estimate: 1, held, limit } if held == 90 * MIB && limit == 90 * MIB
-    ));
+    assert_eq!(e.to_string(), over(90 * MIB, 90 * MIB, 1).to_string());
     assert_eq!(e.reason(), Some(AdmissionReason::Budget));
     assert_eq!(refusals(&m, AdmissionReason::Budget), 1);
     assert_eq!(a.held_bytes(), 90 * MIB, "a refusal charges nothing");
@@ -136,6 +162,7 @@ fn a_device_whose_space_cannot_be_read_is_an_error_not_a_refusal() {
         FakeDevice::failing(),
         EvictConfig::new(BUDGET),
         m.clone(),
+        Manager::unlimited(),
     );
     let e = a.reserve(MIB).unwrap_err();
     assert_eq!(
@@ -206,31 +233,40 @@ fn statvfs_reads_the_free_space_of_the_cache_directory() {
     );
 }
 
+/// Asserts that jobs may hold 900 thousandths of the budget, rounded down, and that a budget of
+/// `u64::MAX` does not overflow: the limit of the manager's account. Catches a limit rounded up,
+/// or one taken from the budget whole.
 #[test]
-fn the_admit_limit_rounds_down_and_does_not_overflow() {
-    assert_eq!(EvictConfig::new(1000).admit_limit(), 900);
-    assert_eq!(EvictConfig::new(999).admit_limit(), 899);
-    assert_eq!(
-        EvictConfig::new(u64::MAX).admit_limit(),
-        (u128::from(u64::MAX) * 9 / 10) as u64
-    );
-    let c = EvictConfig {
-        admit_permille: 2000,
-        ..EvictConfig::new(u64::MAX)
-    };
-    assert_eq!(c.admit_limit(), u64::MAX);
+fn the_limit_is_nine_tenths_of_the_budget_rounded_down_and_does_not_overflow() {
+    for (budget, limit) in [
+        (1000, 900),
+        (999, 899),
+        (u64::MAX, (u128::from(u64::MAX) * 9 / 10) as u64),
+    ] {
+        let a = Admission::new(
+            TestStore::new(),
+            FakeDevice::new(u64::MAX),
+            EvictConfig::new(budget),
+            metrics(),
+            Manager::unlimited(),
+        );
+        let fits = a.reserve(limit).unwrap();
+        let e = a.reserve(1).unwrap_err();
+        assert_eq!(e.to_string(), over(limit, limit, 1).to_string(), "{budget}");
+        drop(fits);
+        assert_eq!(
+            a.reserve(limit + 1).unwrap_err().reason(),
+            Some(AdmissionReason::Budget),
+            "{budget}"
+        );
+    }
 }
 
 #[test]
 fn refusals_and_the_account_say_what_happened() {
-    let budget = ReserveError::Budget {
-        estimate: 3,
-        held: 4,
-        limit: 5,
-    };
     assert_eq!(
-        budget.to_string(),
-        "4 bytes held and 3 bytes needed exceed 5 bytes, 0.9 of the budget"
+        over(5, 4, 3).to_string(),
+        "cache_reserved: budget 5, held 4 (4 in use), needed 3: every item that holds it is in use"
     );
     let oversize = ReserveError::Oversize {
         estimate: 7,
@@ -253,7 +289,7 @@ fn refusals_and_the_account_say_what_happened() {
     let r = a.reserve(3).unwrap();
     assert_eq!(
         format!("{a:?}"),
-        "Admission { config: EvictConfig { budget_bytes: 104857600, admit_permille: 900, evict_wait_ms: 2000, grace_ms: 60000 }, held: 3, .. }"
+        "Admission { config: EvictConfig { budget_bytes: 104857600, evict_wait_ms: 2000, grace_ms: 60000 }, held: 3, .. }"
     );
     assert!(format!("{r:?}").contains("bytes: 3"));
     let c = a.clone();
@@ -263,19 +299,27 @@ fn refusals_and_the_account_say_what_happened() {
 
 /// The object cache beside the store, on the same device, as admission's [`Room`] sees it: it
 /// holds `unused` bytes it may let go of (and others in use, which it never lets go of), and a
-/// call frees what is asked of the unused, as far as they go, raising the device's free bytes by
-/// what it freed. It notes the free bytes each call asked for.
+/// call frees what is asked of the unused, as far as they go and at most `pass` bytes (a pass that
+/// stops short), raising the device's free bytes by what it freed. It notes the free bytes each
+/// call asked for.
 struct Beside {
     device: Arc<FakeDevice>,
     unused: Mutex<u64>,
+    pass: u64,
     asked: Mutex<Vec<u64>>,
 }
 
 impl Beside {
     fn new(device: &Arc<FakeDevice>, unused: u64) -> Arc<Self> {
+        Self::passes_of(device, unused, u64::MAX)
+    }
+
+    /// An object cache whose every call frees at most `pass` bytes.
+    fn passes_of(device: &Arc<FakeDevice>, unused: u64, pass: u64) -> Arc<Self> {
         Arc::new(Self {
             device: device.clone(),
             unused: Mutex::new(unused),
+            pass,
             asked: Mutex::new(Vec::new()),
         })
     }
@@ -292,7 +336,7 @@ impl Beside {
             return;
         };
         let mut unused = self.unused.lock().unwrap();
-        let freed = free.saturating_sub(now).min(*unused);
+        let freed = free.saturating_sub(now).min(*unused).min(self.pass);
         *unused -= freed;
         *device = Some(now + freed);
     }
@@ -310,12 +354,26 @@ impl Beside {
 /// each on it. The admission of the store on it, with `beside` holding `unused` cells that may go
 /// attached as its room, and the room's device.
 fn beside_the_object_cache(unused: u64) -> (Admission, Arc<Cache>, Arc<Beside>, Arc<FakeDevice>) {
+    beside_one_that_frees(unused, u64::MAX)
+}
+
+/// [`beside_the_object_cache`], with an object cache whose every pass frees at most `pass`.
+fn beside_one_that_frees(
+    unused: u64,
+    pass: u64,
+) -> (Admission, Arc<Cache>, Arc<Beside>, Arc<FakeDevice>) {
     let store = TestStore::new();
     *store.closed.lock().unwrap() = 3 * 5 * MIB;
     let device = FakeDevice::new(20 * MIB);
     let m = metrics();
-    let a = Admission::new(store, device.clone(), EvictConfig::new(BUDGET), m.clone());
-    let beside = Beside::new(&device, unused);
+    let a = Admission::new(
+        store,
+        device.clone(),
+        EvictConfig::new(BUDGET),
+        m.clone(),
+        Manager::unlimited(),
+    );
+    let beside = Beside::passes_of(&device, unused, pass);
     assert!(a.share_room(beside.room()));
     (a, m, beside, device)
 }
@@ -369,8 +427,10 @@ fn reserve_refuses_when_the_legacy_cache_has_only_objects_in_use() {
 
 /// Asserts that room that frees less than the device lacks still ends in a refusal, whose
 /// `available` is what the device can give after the room was made (20 free, then 30 with the 10
-/// the object cache could let go of, and the 15 in closed entries), and that the next reservation
-/// asks again: what was let go of is not counted twice.
+/// the object cache could let go of, and the 15 in closed entries), that the room is asked a
+/// second time because the first ask freed something (and that second ask, which frees nothing,
+/// is the last), and that the next reservation asks again: what was let go of is not counted
+/// twice.
 #[test]
 fn room_that_frees_less_than_is_lacking_is_refused_with_what_it_made() {
     let (a, m, beside, _device) = beside_the_object_cache(10 * MIB);
@@ -381,11 +441,11 @@ fn room_that_frees_less_than_is_lacking_is_refused_with_what_it_made() {
         ReserveError::Enospc { held, available, .. }
             if held == 25 * MIB && available == 45 * MIB
     ));
-    assert_eq!(beside.asked(), vec![40 * MIB]);
+    assert_eq!(beside.asked(), vec![40 * MIB, 40 * MIB]);
     assert_eq!(beside.unused(), 0);
     // 20 now fit the 45 with the 25 held: no room is asked.
     let _fits = a.reserve(20 * MIB).unwrap();
-    assert_eq!(beside.asked(), vec![40 * MIB]);
+    assert_eq!(beside.asked(), vec![40 * MIB, 40 * MIB]);
     assert_eq!(refusals(&m, AdmissionReason::Enospc), 1);
 }
 
@@ -420,6 +480,7 @@ fn a_device_that_cannot_be_read_after_the_room_is_an_error_not_a_refusal() {
         device.clone(),
         EvictConfig::new(BUDGET),
         m.clone(),
+        Manager::unlimited(),
     );
     let failing: Room = {
         let device = device.clone();
@@ -455,6 +516,7 @@ fn the_outage_numbers_admit_the_tree_once_the_object_cache_lets_go() {
         device.clone(),
         EvictConfig::new(200_000_000_000),
         m.clone(),
+        Manager::unlimited(),
     );
     let beside = Beside::new(&device, 173_000_000_000);
     assert!(a.share_room(beside.room()));
@@ -469,4 +531,224 @@ fn the_outage_numbers_admit_the_tree_once_the_object_cache_lets_go() {
     assert_eq!(beside.unused(), 173_000_000_000 - lacking);
     assert_eq!(a.held_bytes(), 52_790_148_992);
     assert_eq!(refusals(&m, AdmissionReason::Enospc), 0);
+}
+
+/// Asserts that a job over 900 thousandths of the budget is refused with the manager's refusal of
+/// `cache_reserved`, word for word: its budget (the 90 MiB jobs may hold), what is held, all in
+/// use, and what was needed; that the refusal is counted on the account as well as by reason; and
+/// that it charges nothing. Catches a refusal that names neither the budget nor what is held, and
+/// one the account of the bytes reserved does not count.
+#[test]
+fn a_reservation_over_90_percent_of_cache_reserved_is_refused_with_numbers() {
+    let (a, m, limits) = admission_on(TestStore::new(), BUDGET, Manager::unlimited());
+    let _held = a.reserve(60 * MIB).unwrap();
+    let e = a.reserve(31 * MIB).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "cache_reserved: budget 94371840, held 62914560 (62914560 in use), needed 32505856: \
+         every item that holds it is in use"
+    );
+    assert_eq!(
+        e.to_string(),
+        over(90 * MIB, 60 * MIB, 31 * MIB).to_string()
+    );
+    assert_eq!(refusals(&m, AdmissionReason::Budget), 1);
+    let row = limits.row(CacheReserved);
+    assert_eq!((row.budget, row.held, row.refusals), (BUDGET, 60 * MIB, 1));
+}
+
+/// Asserts that the bytes reserved are the manager's account of `cache_reserved`, whose budget is
+/// the cache's budget, and that it, `held_bytes` and the gauge `held_bytes` agree as reservations
+/// are made and dropped: all of it in use while held, nothing once the last is dropped, and a
+/// refusal for `enospc` leaves it as it was. Catches a reservation the account does not hold, and
+/// a drop that releases one but not the other.
+#[test]
+fn reservation_and_account_agree_after_drop() {
+    let store = TestStore::new();
+    store.insert(mem(1, 10, 0..10));
+    let (a, m, limits) = admission_on(store, 30 * MIB, Manager::unlimited());
+    assert!(
+        limits.is_adopted(CacheReserved),
+        "exported once admission is made"
+    );
+    let agree = |bytes: u64| {
+        let row = limits.row(CacheReserved);
+        assert_eq!((row.held, row.in_use, row.budget), (bytes, bytes, BUDGET));
+        assert_eq!(a.held_bytes(), bytes);
+        assert_eq!(m.held_bytes.with(()).get(), bytes as f64);
+    };
+    let first = a.reserve(25 * MIB).unwrap();
+    let second = a.reserve(15 * MIB).unwrap();
+    agree(40 * MIB);
+    // 30 free and 10 cached: the device gives 40, all of it reserved.
+    assert_eq!(
+        a.reserve(MIB).unwrap_err().reason(),
+        Some(AdmissionReason::Enospc)
+    );
+    agree(40 * MIB);
+    drop(first);
+    agree(15 * MIB);
+    drop(second);
+    agree(0);
+    assert_eq!(
+        limits.row(CacheReserved).refusals,
+        0,
+        "enospc is not the account's"
+    );
+}
+
+/// Asserts that a cache whose bytes are 85 percent of its budget (data the evictor may let go of)
+/// still admits a whole tree that fits 0.9 of the budget beside the bytes
+/// reserved: the two accounts are never summed, the cached bytes count only as room the device can
+/// give, and the reservation charges `cache_reserved` alone. Catches an admission that adds the
+/// cache's bytes to the bytes reserved, which refuses every mount once the cache is 80 to 90
+/// percent full, as it is by design.
+#[test]
+fn a_whole_tree_reservation_succeeds_when_the_cache_is_85_percent_full_of_data() {
+    let store = TestStore::new();
+    store.insert(mem(1, 85, 0..85));
+    let limits = Manager::builder().budget(CacheDisk, BUDGET, "test").build();
+    let cells = limits.fixed(Charge::of(CacheDisk, 85 * MIB));
+    let (a, m, limits) = admission_on(store, 15 * MIB, limits);
+    let tree = a.reserve(80 * MIB).unwrap();
+    assert_eq!(tree.bytes(), 80 * MIB);
+    assert_eq!(limits.held(CacheReserved), 80 * MIB);
+    assert_eq!(
+        limits.held(CacheDisk),
+        85 * MIB,
+        "the cache's bytes are not charged again"
+    );
+    assert_eq!(refusals(&m, AdmissionReason::Budget), 0);
+    drop(cells);
+}
+
+/// Asserts that a cache whose bytes are above the manager's high mark of their own budget (95 of
+/// 100 cells) does not refuse a job: admission does not evict and does not read that account, and
+/// the evictor makes the room as the job's cells arrive. Catches an admission that refuses for the
+/// cache's own bytes.
+#[test]
+fn a_cache_above_its_high_mark_still_admits_a_job() {
+    let limits = Manager::builder().budget(CacheDisk, BUDGET, "test").build();
+    let cells = limits.fixed(Charge::of(CacheDisk, 95 * MIB));
+    let (a, _m, limits) = admission_on(TestStore::new(), BUDGET, limits);
+    let job = a.reserve(50 * MIB).unwrap();
+    assert_eq!(limits.held(CacheReserved), job.bytes());
+    drop(cells);
+}
+
+/// Asserts that room whose first pass stops short of what the device lacks is asked again while
+/// each pass frees more, and the job is admitted once the device can hold it: 20 lacking, 8 freed a
+/// pass, admitted at the third ask, with nothing counted as a refusal. Catches the refusal of a
+/// mount while the object cache beside the store still holds bytes nothing uses, because one pass
+/// freed too little.
+#[test]
+fn room_that_frees_part_of_what_is_lacking_is_asked_again_until_the_job_fits() {
+    let (a, m, beside, device) = beside_one_that_frees(60 * MIB, 8 * MIB);
+    let _running = a.reserve(25 * MIB).unwrap();
+    let job = a.reserve(30 * MIB).unwrap();
+    assert_eq!(job.bytes(), 30 * MIB);
+    // Each ask is for what the device has free and what it still lacks.
+    assert_eq!(beside.asked(), vec![40 * MIB, 40 * MIB, 40 * MIB]);
+    assert_eq!(device.free_bytes().unwrap(), 40 * MIB);
+    assert_eq!(beside.unused(), 40 * MIB, "no more than what was lacking");
+    assert_eq!(refusals(&m, AdmissionReason::Enospc), 0);
+}
+
+/// Asserts that room that frees a little at every pass and never enough is asked [`ROOM_ASKS`]
+/// times and no more, and the job is then refused with `enospc` and the numbers after the last
+/// pass, counted once. Catches an admission that asks without end while each pass frees a byte.
+#[test]
+fn room_that_keeps_freeing_too_little_is_asked_at_most_room_asks_times() {
+    let (a, m, beside, _device) = beside_one_that_frees(60 * MIB, MIB);
+    let _running = a.reserve(25 * MIB).unwrap();
+    let e = a.reserve(30 * MIB).unwrap_err();
+    assert_eq!(beside.asked().len(), ROOM_ASKS);
+    let freed = ROOM_ASKS as u64 * MIB;
+    assert!(matches!(
+        e,
+        ReserveError::Enospc { held, available, .. }
+            if held == 25 * MIB && available == 35 * MIB + freed
+    ));
+    assert_eq!(refusals(&m, AdmissionReason::Enospc), 1);
+    assert_eq!(a.held_bytes(), 25 * MIB);
+}
+
+/// Asserts the case of the second outage with its numbers, in bytes: 55,363,149,251 reserved by
+/// the mounted trees, a tree of 1,195,154,334 to mount, the device giving 56,219,652,096 (its free
+/// bytes and the store's use), and an object cache of 165,424,571,946 bytes beside it on the same
+/// device, whose first pass frees only 200,000,000 of the 338,651,489 lacking. The tree is
+/// admitted at the second ask. Catches the refusal of a mount for `enospc` while the object cache
+/// beside it holds bytes it could let go of, because its one pass freed too little.
+#[test]
+fn the_second_outage_numbers_admit_the_tree_when_one_pass_frees_too_little() {
+    let (free, closed) = (28_000_000_000, 28_219_652_096);
+    let (held, estimate) = (55_363_149_251, 1_195_154_334);
+    let store = TestStore::new();
+    *store.closed.lock().unwrap() = closed;
+    let device = FakeDevice::new(free);
+    let m = metrics();
+    let a = Admission::new(
+        store,
+        device.clone(),
+        EvictConfig::new(200_000_000_000),
+        m.clone(),
+        Manager::unlimited(),
+    );
+    let beside = Beside::passes_of(&device, 165_424_571_946, 200_000_000);
+    assert!(a.share_room(beside.room()));
+    let _mounted = a.reserve(held).unwrap();
+    assert_eq!(free + closed, 56_219_652_096);
+
+    let tree = a.reserve(estimate).unwrap();
+    assert_eq!(tree.bytes(), estimate);
+    let lacking = held + estimate - (free + closed);
+    assert_eq!(lacking, 338_651_489);
+    assert_eq!(beside.asked(), vec![free + lacking, free + lacking]);
+    assert_eq!(beside.unused(), 165_424_571_946 - lacking);
+    assert_eq!(refusals(&m, AdmissionReason::Enospc), 0);
+}
+
+/// Asserts that a job whose second look, after the room, is refused for the budget is refused
+/// with the manager's numbers, and the room not asked again: 20 free and 15 in closed entries give
+/// 35, a reservation of 25 is live, so one of 30 is 20 short; the room frees the device and,
+/// while it runs, another job of 40 is admitted, so the second look finds 65 held and 30 more past
+/// the 90 jobs may hold. Counted once, as `budget`. Catches a retry that loops on, or returns the
+/// earlier `enospc`, when the account refuses after the room.
+#[test]
+fn a_job_refused_for_the_budget_after_the_room_is_refused_with_the_managers_numbers() {
+    let store = TestStore::new();
+    *store.closed.lock().unwrap() = 3 * 5 * MIB;
+    let device = FakeDevice::new(20 * MIB);
+    let m = metrics();
+    let a = Admission::new(
+        store,
+        device.clone(),
+        EvictConfig::new(BUDGET),
+        m.clone(),
+        Manager::unlimited(),
+    );
+    let other = Arc::new(Mutex::new(Vec::new()));
+    let asked = Arc::new(Mutex::new(0_u32));
+    let room: Room = {
+        let (a, other, asked) = (a.clone(), other.clone(), asked.clone());
+        Arc::new(move |_free| {
+            *asked.lock().unwrap() += 1;
+            *device.free.lock().unwrap() = Some(100 * MIB);
+            other.lock().unwrap().push(a.reserve(40 * MIB).unwrap());
+        })
+    };
+    assert!(a.share_room(room));
+    let _running = a.reserve(25 * MIB).unwrap();
+
+    let e = a.reserve(30 * MIB).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        over(90 * MIB, 65 * MIB, 30 * MIB).to_string()
+    );
+    assert_eq!(*asked.lock().unwrap(), 1);
+    assert_eq!(refusals(&m, AdmissionReason::Budget), 1);
+    assert_eq!(refusals(&m, AdmissionReason::Enospc), 0);
+    assert_eq!(a.held_bytes(), 65 * MIB);
+    other.lock().unwrap().clear();
+    assert_eq!(a.held_bytes(), 25 * MIB);
 }

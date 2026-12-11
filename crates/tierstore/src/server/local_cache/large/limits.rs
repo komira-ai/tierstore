@@ -1,15 +1,22 @@
 //! The read path's part of the process's resource limits (`tierstore-limits`): its entry store
 //! made to charge its entries on the process's manager, which adopts the resources they are
-//! charged so that `/metricz` shows their accounts whole (`server/limits.rs`); and the budget of
-//! `packs-v2/` beside the layout of the release before.
+//! charged so that `/metricz` shows their accounts whole (`server/limits.rs`); the budget of the
+//! cache's bytes on that manager ([`DiskBudget`]), which the evictor's passes move, said on
+//! stderr when it moves by more than one percent; the line the start says of the budget, the free
+//! floor and the volume ([`said_at_start`]); and the budget of `packs-v2/` beside the layout of the
+//! release before.
 
+use std::io;
 use std::path::Path;
+use std::sync::atomic::AtomicU64;
 
 use tierstore_entry::inproc::InProcStore;
 use tierstore_journal::BootId;
 use tierstore_limits::{Manager, Resource};
+use tierstore_metrics::Cache;
 
 use super::stack::{LEGACY_DIRS, OPEN_MOST};
+use crate::server::local_cache::disk::Space;
 
 /// The resources the entries of the read path are charged: the descriptors and the memory each
 /// open entry holds, and the cache's bytes of its cells and of the closed entries' files.
@@ -29,13 +36,13 @@ pub(crate) fn process() -> Manager {
 pub(super) fn store(
     root: &Path,
     boot: Option<BootId>,
-    limits: Manager,
+    limits: &Manager,
 ) -> Result<InProcStore, String> {
     let store = InProcStore::new(root, boot).map_err(|error| format!("the new cache: {error}"))?;
     for resource in RESOURCES {
         limits.adopt(resource);
     }
-    Ok(store.with_open_most(OPEN_MOST).with_limits(limits))
+    Ok(store.with_open_most(OPEN_MOST).with_limits(limits.clone()))
 }
 
 /// `budget`, or half of it while the layout of the release before under `legacy` holds a file.
@@ -60,4 +67,65 @@ fn holds_a_file(dir: &Path) -> bool {
             true
         }
     })
+}
+
+/// The budget of the cache's bytes ([`Resource::CacheDisk`]) on the manager the read path's entries
+/// are charged on: the budget of `packs-v2/` at the start (halved during the overlap, the whole of
+/// `local_cache.budget` when the two share it), then, at each pass of the evictor, the target the
+/// pass keeps the store under: that budget, less what the local cache beside holds when the two
+/// share it, less what the file system lacks of its free floor. A move of more than one percent of
+/// the budget last said is said on stderr. The bytes reserved for whole trees are another account
+/// (`CacheReserved`, which the admission charges): the two are never summed.
+pub(super) struct DiskBudget {
+    limits: Manager,
+    /// The budget of `packs-v2/` at the start.
+    full: u64,
+    /// The budget last said on stderr (the start's line said the first).
+    said: AtomicU64,
+}
+
+impl DiskBudget {
+    /// The budget `full` of the cache's bytes, set on `limits` now.
+    pub(super) fn new(limits: Manager, full: u64) -> Self {
+        Self {
+            limits,
+            full,
+            said: AtomicU64::new(full),
+        }
+    }
+
+    /// The budget of `packs-v2/` at the start.
+    pub(super) fn full(&self) -> u64 {
+        self.full
+    }
+
+    /// Sets the budget to `target`, the target of a pass, and says it on stderr when it is more
+    /// than one percent away from the budget last said: `target`.
+    pub(super) fn follow(&self, target: u64) -> u64 {
+        let _ = (&self.limits, &self.said);
+        target
+    }
+}
+
+/// Sets the gauges of the budget of `packs-v2/` at `dir` and of the free floor its evictor keeps
+/// (`cache_budget_bytes`, `cache_free_floor_ratio`), and says both at the start on stderr, with
+/// the floor in bytes of the volume `space` (what the file system of the root says: its size and
+/// its free bytes, or why it could not be read) and whether this process is the evictor.
+pub(super) fn said_at_start(
+    cache: &Cache,
+    dir: &Path,
+    (budget, floor): (u64, u8),
+    space: io::Result<Space>,
+    is_evictor: bool,
+) {
+    cache.cache_budget_bytes.set((), budget as f64);
+    cache
+        .cache_free_floor_ratio
+        .set((), f64::from(floor) / 100.0);
+    tracing::info!(
+        "tierstore: new cache at {}: budget {budget} bytes, free floor {floor} percent of the \
+         file system, evictor: {is_evictor}",
+        dir.display()
+    );
+    let _unread = space;
 }

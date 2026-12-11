@@ -11,6 +11,7 @@ use tierstore_evict::ReserveError;
 use tierstore_fetch_api::entry::{Entry as _, EntrySpec, EntryStore as _};
 use tierstore_fetch_api::ids::{CellRun, Class, PackId};
 use tierstore_fetch_api::list::ListL2 as _;
+use tierstore_limits::{Refusal, Resource, Why};
 use tierstore_metrics::labels::AdmissionReason;
 use tierstore_tree::ReadStep;
 
@@ -194,7 +195,9 @@ async fn reserve_refuses_a_tree_over_the_budget_as_oversize() {
     assert_eq!(served.trees.reserved(), 0);
 }
 
-/// Asserts that a tree that fits the budget but not 0.9 of it is refused `budget`.
+/// Asserts that a tree that fits the budget but not 0.9 of it is refused `budget`, with the resource
+/// manager's refusal of the bytes reserved (`cache_reserved`): its budget, what is held and what
+/// was needed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reserve_refuses_a_tree_over_nine_tenths_of_the_budget_as_budget() {
     let rig = Rig::new("prov-served-budget").await;
@@ -208,11 +211,14 @@ async fn reserve_refuses_a_tree_over_nine_tenths_of_the_budget_as_budget() {
     )
     .await;
     rig.prepared("js.1", 0);
-    let why = ReserveError::Budget {
-        estimate: size,
+    let why = ReserveError::Budget(Refusal {
+        resource: Resource::CacheReserved,
+        budget: size * 900 / 1000,
         held: 0,
-        limit: size * 900 / 1000,
-    };
+        needed: size,
+        in_use: 0,
+        why: Why::Full,
+    });
     assert_eq!(rig.provider.mount(source("js.1", 0)).await, refused(&why));
     // A `Mount` that found the preparation refused begins it again: one refusal or two.
     assert!(

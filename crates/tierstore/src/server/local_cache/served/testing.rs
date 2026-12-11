@@ -139,7 +139,13 @@ impl Served {
             committer: committer.clone(),
             engine: engine.clone(),
             upstream: Arc::new(FakeUpstream::new()),
-            admission: Admission::new(store.clone(), free, EvictConfig::new(budget), cache.clone()),
+            admission: Admission::new(
+                store.clone(),
+                free,
+                EvictConfig::new(budget),
+                cache.clone(),
+                tierstore_limits::Manager::unlimited(),
+            ),
             fetch: fetch.clone(),
             #[cfg(target_os = "linux")]
             touches: touches.clone(),
