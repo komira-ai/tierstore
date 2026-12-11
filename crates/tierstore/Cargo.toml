@@ -54,7 +54,6 @@ server = [
     "dep:tokio-rustls",
     "dep:x509-parser",
     "dep:toml",
-    "dep:tierstore-budget",
     "dep:tierstore-entry",
     "dep:tierstore-evict",
     "dep:tierstore-fetch",
@@ -145,10 +144,9 @@ rustls-native-certs = { workspace = true, optional = true }
 # and its entry store (`server`, section 9 of docs/design/fetch-cache-serve.md).
 tierstore-fetch-api = { workspace = true, optional = true }
 # The read path the daemon builds under `[cache]` (`server`, `local_cache::large::stack`): the
-# fetch engine and its budget, the hash pool, the in-process entry store with its journal and
+# fetch engine, the hash pool, the in-process entry store with its journal and
 # committer, the evictor behind `packs-v2/.lock`, and the registry of the section 12 families
 # that `/metricz` shows.
-tierstore-budget = { workspace = true, optional = true }
 tierstore-entry = { workspace = true, optional = true }
 tierstore-evict = { workspace = true, optional = true }
 tierstore-fetch = { workspace = true, optional = true }
