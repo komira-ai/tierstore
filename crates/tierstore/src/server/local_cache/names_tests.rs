@@ -229,9 +229,9 @@ fn write_previous(rig: &Rig, sha: &str, bytes: &[u8]) -> String {
 /// Asserts that the entries of the previous layout are renamed to their digests at start: the
 /// data file and the sidecar are at the digest's name and the old names are gone; the sidecar
 /// reads as an entry of origin `span` under `cas/l/<sha256>`; the entry is in the index with its
-/// size, a fill socket request finds it present and asks the upstream nothing, a pin that the
-/// previous release saved under the old name is restored under the new one (and saved under it),
-/// and the cache of the next start reads the same.
+/// size, a fill socket request finds it present and asks the upstream nothing, the pins file the
+/// previous release saved (naming the old name) is not read and is removed, a pin by the digest is
+/// made on the renamed entry, and the cache of the next start reads the same.
 #[tokio::test]
 async fn entries_of_the_previous_layout_are_renamed_at_start() {
     let rig = Rig::with("tnames-rename", |config| config.pin_limit = 1 << 20);
@@ -257,13 +257,14 @@ async fn entries_of_the_previous_layout_are_renamed_at_start() {
         let sidecar: Sidecar = serde_json::from_slice(&text).unwrap();
         assert_eq!(sidecar.key, format!("cas/l/{sha}"));
         assert_eq!(sidecar.origin, Origin::Span);
-        assert_eq!(cache.pinned_bytes(), 800);
+        // The pins end with their holder: the previous release's file is not read, and is gone.
+        assert_eq!(cache.pinned_bytes(), 0);
+        assert!(!rig.config.path.join("pins").exists());
         let blobs = [sha.clone()];
         let answer = cache.pin("m1", "t1", &blobs).unwrap();
         assert_eq!((answer.pinned, answer.absent), (1, 0));
+        assert_eq!(cache.pinned_bytes(), 800);
         assert_eq!(rig.calls(Op::Get), 0);
-        // The pins file now names the digest, as the next start reads it.
-        cache.inner.save_pins(true);
     }
 }
 
@@ -297,8 +298,9 @@ async fn an_old_entry_is_removed_when_its_digest_name_is_taken_or_cannot_be_made
 
     let cache = rig.reopen();
     assert_eq!(cache.held(), (600, 1));
-    // The pin of the removed old entry is on the entry at the digest's name.
-    assert_eq!(cache.pinned_bytes(), 600);
+    // The previous release's pins file is not read: no pin moves to the entry at the digest's name.
+    assert_eq!(cache.pinned_bytes(), 0);
+    assert!(!rig.config.path.join("pins").exists());
     for gone in [&old, &stuck, &jammed] {
         assert!(!data_path(root, gone).exists());
         assert!(!meta_path(root, gone).exists());
