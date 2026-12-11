@@ -14,6 +14,7 @@ use std::task::{Context, Poll};
 
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, OptionFuture, Shared};
+use objstore_s3::s3::RequestClass;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt as _;
 use tokio::sync::{OwnedSemaphorePermit, oneshot, watch};
@@ -665,12 +666,18 @@ impl Inner {
             hex: name.hex.clone(),
             _gate: None,
         };
-        let task = tokio::spawn(async move {
+        // The fill's requests of the store are of the class of the read that started it (its
+        // task is outside the scope of that read's), or `metadata` for a manifest's.
+        let class = match &plan {
+            Plan::Manifest => RequestClass::Metadata,
+            Plan::Object | Plan::Blob { .. } => RequestClass::current(),
+        };
+        let task = tokio::spawn(class.scope(async move {
             let _flight = flight;
             let ended = inner.fill(&key, &name, &plan, &live).await;
             drop(permit);
             ended
-        });
+        }));
         // The receiver is in the fill that is in the table, and in the caller: it is there.
         let _ = sender.send(task);
     }

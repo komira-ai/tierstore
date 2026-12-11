@@ -112,6 +112,22 @@ pub enum NoConnection {
         /// The places it needed: one.
         needed: usize,
     },
+    /// It waited in the queue, the queue held its bound, and a request of a better class came:
+    /// the newest waiting request of the worst class gave its place in the queue to it.
+    Outranked {
+        /// Its class.
+        class: RequestClass,
+        /// The class of the request it gave its place to.
+        by: RequestClass,
+        /// The bound of the queue.
+        waiting: usize,
+        /// The places of its endpoint, as for [`NoConnection::QueueFull`].
+        budget: usize,
+        /// The places of its endpoint taken when it gave its place.
+        held: usize,
+        /// The places it needed: one.
+        needed: usize,
+    },
 }
 
 impl fmt::Display for NoConnection {
@@ -136,6 +152,19 @@ impl fmt::Display for NoConnection {
                 f,
                 "not sent: s3_connections of its endpoint: budget {budget}, held {held}, needed \
                  {needed}: no connection to the store came free in {waited:?}"
+            ),
+            Self::Outranked {
+                class,
+                by,
+                waiting,
+                budget,
+                held,
+                needed,
+            } => write!(
+                f,
+                "not sent: s3_connections of its endpoint: budget {budget}, held {held}, needed \
+                 {needed}: {waiting} requests already wait for a connection to the store, and \
+                 this {class} request gave its place in the queue to a {by} request"
             ),
         }
     }
@@ -297,9 +326,11 @@ impl Connections {
     pub(super) async fn take(
         &self,
         index: usize,
+        class: RequestClass,
         aside: impl FnOnce() -> Vec<bool>,
         wait: Duration,
     ) -> Result<(usize, Place), ObjectStoreError> {
+        let _ = class;
         let shared = &*self.shared;
         let asked = Instant::now();
         let free = |at: usize| {

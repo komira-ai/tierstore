@@ -2,6 +2,7 @@
 //!
 //! Catches:
 //! - a `locate` that ignores a scripted answer, answers a hit for an unknown key, or is not logged;
+//! - a `locate_as` of an upstream with no classes that answers otherwise than its `locate`;
 //! - a part whose bytes, chunking or generation differ from the range asked;
 //! - an `If-Match` of another generation that is served, or a 412 that loses the actual generation;
 //! - a range outside the object, or one whose end overflows, that is served;
@@ -103,6 +104,18 @@ async fn locate_answers_the_location_of_a_known_object() {
 async fn locate_of_an_unknown_key_is_a_definitive_miss() {
     let u = upstream();
     assert_eq!(u.locate(&key("zz")).await.unwrap(), Located::DefinitiveMiss);
+}
+
+/// Asserts that `locate_as`, which an upstream that does not order its requests by class does
+/// not implement, is its `locate` for every class: the same answers, each logged.
+#[tokio::test]
+async fn locate_as_a_class_is_locate_for_an_upstream_with_no_classes() {
+    let u = upstream();
+    for class in [Class::Demand, Class::Prepare, Class::Background] {
+        let got = u.locate_as(&key("a"), class).await.unwrap();
+        assert_eq!(got, Located::Found(location(generation_of(1), 10)));
+    }
+    assert_eq!(u.locates(), vec![key("a"); 3]);
 }
 
 #[tokio::test]
