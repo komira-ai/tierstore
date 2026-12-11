@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, ftruncate, memfd_create};
@@ -416,7 +416,7 @@ impl EntryStore for FdStore {
         if let Some(refusal) = *self.full.lock().unwrap() {
             return Err(EntryError::Budget {
                 pack: spec.pack.clone(),
-                refusal,
+                refusal: Box::new(refusal),
             });
         }
         if self.held_elsewhere.load(Ordering::SeqCst) {

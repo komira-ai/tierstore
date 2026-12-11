@@ -341,8 +341,9 @@ pub enum EntryError {
     Budget {
         /// The pack asked for.
         pack: PackId,
-        /// The resource that had no room, with its numbers.
-        refusal: tierstore_limits::Refusal,
+        /// The resource that had no room, with its numbers (boxed, so that every result of the
+        /// store's calls stays as small as its other errors make it).
+        refusal: Box<tierstore_limits::Refusal>,
     },
     /// Another process holds the pack's entry: its data file is locked by an open file of another
     /// process (the other process of a hand-over), or of another store in this one, so the entry

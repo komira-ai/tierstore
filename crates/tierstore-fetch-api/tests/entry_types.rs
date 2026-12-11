@@ -188,7 +188,7 @@ fn every_entry_error_names_the_pack_the_cell_and_the_numbers() {
     assert_eq!(
         EntryError::Budget {
             pack: p.clone(),
-            refusal
+            refusal: Box::new(refusal),
         }
         .to_string(),
         format!(

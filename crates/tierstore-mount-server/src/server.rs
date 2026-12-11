@@ -857,14 +857,14 @@ mod tests {
             (
                 EntryError::Budget {
                     pack: p(),
-                    refusal: Refusal {
+                    refusal: Box::new(Refusal {
                         resource: Resource::Descriptors,
                         budget: 4608,
                         held: 4608,
                         needed: 3,
                         in_use: 4600,
                         why: Why::Full,
-                    },
+                    }),
                 },
                 RefusalCode::OpenEntriesFull {
                     budget: 1536,

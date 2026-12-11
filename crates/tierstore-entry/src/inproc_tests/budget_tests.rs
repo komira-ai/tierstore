@@ -68,7 +68,7 @@ fn full(entries: u64) -> Refusal {
 
 /// Whether `r` is the budget's refusal `want` of the open of `name`.
 fn is_refused(r: &Result<(), EntryError>, name: &str, want: Refusal) -> bool {
-    matches!(r, Err(EntryError::Budget { pack: p, refusal }) if *p == pack(name) && *refusal == want)
+    matches!(r, Err(EntryError::Budget { pack: p, refusal }) if *p == pack(name) && **refusal == want)
 }
 
 /// Asserts that with the budget of 4 entries' descriptors filled by 4 entries in use (each held

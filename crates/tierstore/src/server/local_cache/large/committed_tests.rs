@@ -198,7 +198,7 @@ fn an_open_the_store_refuses_at_its_bound_is_given_as_the_store_gives_it() {
     for _ in 0..3 {
         let refused = store.open(&other).err().unwrap();
         assert!(
-            matches!(&refused, EntryError::Budget { pack, refusal } if *pack == other.pack && *refusal == full),
+            matches!(&refused, EntryError::Budget { pack, refusal } if *pack == other.pack && **refusal == full),
             "{refused:?}"
         );
     }
