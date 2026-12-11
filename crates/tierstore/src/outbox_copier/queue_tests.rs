@@ -200,6 +200,56 @@ fn the_watermark_of_a_group_is_before_its_first_unpassed_record() {
     assert_eq!(queue.counts().deleted, 1);
 }
 
+/// A record the node lost passes as lost and is never started, whether it waits for its first
+/// attempt or for a retry; one in flight, or one not held, is not lost.
+#[test]
+fn a_lost_record_passes_as_lost_unless_its_copy_is_in_flight() {
+    let mut queue = queue(10);
+    for (seq, key) in [(1, "a"), (2, "b"), (3, "c")] {
+        queue.commit(put(seq, key)).unwrap();
+    }
+    assert_eq!(seqs(&queue.start(0, 2)), [1, 2]);
+    queue.finish(Seq(2), retry(), 0, MIN, MAX);
+    assert!(!queue.lose(Seq(1)), "in flight");
+    assert!(queue.lose(Seq(2)), "waiting for its retry");
+    assert!(queue.lose(Seq(3)), "waiting for its first attempt");
+    assert!(!queue.lose(Seq(3)), "no longer held");
+    assert!(!queue.lose(Seq(9)), "never held");
+    assert_eq!(queue.next_due(), None);
+    assert_eq!(queue.start(MAX.as_millis() as u64, 16), Vec::new());
+    assert_eq!(
+        queue.take_passed(),
+        [(Seq(2), Passed::Lost), (Seq(3), Passed::Lost)]
+    );
+    assert_eq!(queue.counts().lost, 2);
+    assert_eq!(queue.unpassed(), 1);
+}
+
+/// The upstream refuses the copies from an attempt that fails for a reason that can pass until
+/// one ends with the upstream's answer: a copy made or found the same, or a record kept for an
+/// answer that will not change. A body that does not read back is not the upstream's answer.
+#[test]
+fn the_upstream_refuses_from_a_failed_attempt_until_one_is_answered() {
+    let mut queue = queue(10);
+    assert!(!queue.refusing());
+    for (seq, key) in [(1, "a"), (2, "b"), (3, "c"), (4, "d")] {
+        queue.commit(put(seq, key)).unwrap();
+    }
+    assert_eq!(seqs(&queue.start(0, 16)), [1, 2, 3, 4]);
+    queue.finish(Seq(1), retry(), 0, MIN, MAX);
+    assert!(queue.refusing());
+    let unread = Kept::ReadBack(Error::Other("short".to_owned()));
+    queue.finish(Seq(2), Attempt::Kept(unread), 0, MIN, MAX);
+    assert!(queue.refusing(), "a body that does not read back");
+    queue.finish(Seq(3), Attempt::Kept(Kept::Conflict), 0, MIN, MAX);
+    assert!(!queue.refusing(), "a conflict is the upstream's answer");
+    assert_eq!(seqs(&queue.start(1000, 16)), [1]);
+    queue.finish(Seq(1), retry(), 1000, MIN, MAX);
+    assert!(queue.refusing());
+    queue.finish(Seq(4), Attempt::Passed(Passed::Created), 1000, MIN, MAX);
+    assert!(!queue.refusing());
+}
+
 /// A put of `key` numbered `seq` in the group `group`.
 fn put_in(seq: u64, key: &str, group: &str) -> Record {
     Record {

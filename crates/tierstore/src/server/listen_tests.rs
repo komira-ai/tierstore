@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
+use tierstore_testkit::port::Lent;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
@@ -137,15 +138,13 @@ async fn a_v6_wildcard_and_a_v4_wildcard_bind_on_one_port() {
 }
 
 /// Asserts that the sockets bound before a failed bind of the same set are released: the set
-/// `[free, busy]` fails on `busy`, and then the `free` address (a port found by binding one and
-/// giving it up) can be bound again.
+/// `[free, busy]` fails on `busy`, and then the `free` address (a lent port) can be bound again.
 #[tokio::test]
 async fn the_sockets_bound_before_a_failed_bind_are_released() {
     let held = bind(addr("127.0.0.1:0")).expect("a first listener");
     let busy = held.local_addr().expect("an address");
-    let probe = bind(addr("127.0.0.1:0")).expect("a probe");
-    let free = probe.local_addr().expect("an address");
-    drop(probe);
+    let lent = Lent::new();
+    let free = lent.addr();
     let failed = bind_all(&[free, busy]).err();
     assert_eq!(failed.expect("the set is refused").0, busy);
     let again = bind(free).expect("the first address of the failed set is free again");

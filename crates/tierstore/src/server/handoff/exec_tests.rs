@@ -10,9 +10,10 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 
 use rustix::io::{FdFlags, fcntl_getfd};
+use tierstore_testkit::port::Lent;
 
 use super::{Handing, Image, Own, handed_input, next_args, read};
-use crate::server::handoff::testing::{identity, listening, scratch, socket, within};
+use crate::server::handoff::testing::{identity, listening, listening_on, scratch, socket, within};
 use crate::server::handoff::wire;
 use crate::server::handoff::{Front, HandoffError, Want};
 use crate::server::lock::try_take;
@@ -281,7 +282,9 @@ async fn an_offer_that_is_not_the_images_is_refused_and_closed_whole() {
         ),
     ];
     for (case, extra, other_address, own, kind) in cases {
-        let (s3, s3_addr) = listening();
+        let lent = Lent::new();
+        let s3_addr = lent.addr();
+        let s3 = listening_on(&lent);
         let mut held = try_take(&lock_path).unwrap().unwrap();
         let shared = held.share().unwrap();
         let mut lines = vec!["offer".to_owned(), format!("s3 {s3_addr}")];
@@ -532,7 +535,9 @@ fn the_image_side_of_the_exec() {
 #[tokio::test]
 async fn a_line_this_release_does_not_know_is_skipped_and_its_descriptor_closed() {
     let (s3, s3_addr) = listening();
-    let (later, later_addr) = listening();
+    let lent = Lent::new();
+    let later_addr = lent.addr();
+    let later = listening_on(&lent);
     let want = Want {
         s3: &[s3_addr],
         oci: &[],

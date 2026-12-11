@@ -10,6 +10,7 @@ use bytes::Bytes;
 use futures::channel::mpsc;
 use futures::{StreamExt as _, stream};
 use tierstore_journal::fake::{Crash, Keep, MemFs, Op};
+use tierstore_limits::Manager;
 
 use crate::outbox_copier::CopierConfig;
 use crate::server::outbox::files::{LaneFiles, LaneName};
@@ -30,6 +31,9 @@ fn open_prefix() -> OpenPrefix {
 fn outbox(fs: &MemFs<LaneName>) -> Arc<Outbox> {
     let settings = OutboxSettings {
         path: "/unused".into(),
+        budget: 1 << 30,
+        high_water: 80,
+        max_age: Duration::from_secs(60),
         lanes: LaneConfig {
             lanes: NonZeroUsize::MIN.saturating_add(1),
             lane_bytes: 1 << 20,
@@ -47,7 +51,15 @@ fn outbox(fs: &MemFs<LaneName>) -> Arc<Outbox> {
     let files: Arc<dyn LaneFiles> = Arc::new(fs.clone());
     let upstream: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
     let clock = Arc::new(TestClock::new());
-    let opened = Outbox::open(files, &settings, upstream, clock, Arc::new(TokioSleeper));
+    let sleeper = Arc::new(TokioSleeper);
+    let opened = Outbox::open(
+        files,
+        &settings,
+        upstream,
+        clock,
+        sleeper,
+        Manager::unlimited(),
+    );
     Arc::new(opened.unwrap())
 }
 
@@ -60,7 +72,7 @@ fn page() -> Behind {
 
 /// Writes a `page` put of `bytes` to `key` behind.
 async fn put(outbox: &Outbox, key: &str, bytes: &'static [u8]) {
-    let Reserve::Behind(slot) = outbox.reserve(key) else {
+    let Reserve::Behind(slot) = outbox.reserve(&page(), key) else {
         panic!("{key} is not taken behind");
     };
     let body = stream::iter([Ok(Bytes::from_static(bytes))]).boxed();
@@ -97,8 +109,8 @@ async fn a_hand_over_syncs_every_lane_so_a_power_loss_after_it_keeps_every_page_
 
     outbox.hand_over().await;
     assert!(!outbox.takes_writes());
-    assert!(matches!(outbox.reserve("wb/d"), Reserve::NotOwner));
-    assert!(matches!(outbox.reserve("wb/a"), Reserve::NotOwner));
+    assert!(matches!(outbox.reserve(&page(), "wb/d"), Reserve::NotOwner));
+    assert!(matches!(outbox.reserve(&page(), "wb/a"), Reserve::NotOwner));
     let after = fs.crash(Crash::Power(Keep::Nothing));
     assert_eq!(live_after(&after, &keys), keys);
     outbox.hand_over().await;
@@ -113,10 +125,10 @@ async fn a_hand_over_syncs_every_lane_so_a_power_loss_after_it_keeps_every_page_
 async fn a_hand_over_waits_for_the_writes_on_their_way() {
     let fs = MemFs::<LaneName>::default();
     let outbox = outbox(&fs);
-    let Reserve::Behind(given_up) = outbox.reserve("wb/gone") else {
+    let Reserve::Behind(given_up) = outbox.reserve(&page(), "wb/gone") else {
         panic!("wb/gone is not taken behind");
     };
-    let Reserve::Behind(slot) = outbox.reserve("wb/slow") else {
+    let Reserve::Behind(slot) = outbox.reserve(&page(), "wb/slow") else {
         panic!("wb/slow is not taken behind");
     };
     let (chunks, body) = mpsc::unbounded::<Result<Bytes, Error>>();
@@ -133,7 +145,10 @@ async fn a_hand_over_waits_for_the_writes_on_their_way() {
         .unbounded_send(Ok(Bytes::from_static(b"first ")))
         .unwrap();
     outbox.stop();
-    assert!(matches!(outbox.reserve("wb/late"), Reserve::NotOwner));
+    assert!(matches!(
+        outbox.reserve(&page(), "wb/late"),
+        Reserve::NotOwner
+    ));
     let handing = tokio::spawn({
         let outbox = Arc::clone(&outbox);
         async move { outbox.hand_over().await }
@@ -164,7 +179,7 @@ async fn a_hand_over_after_the_lock_is_lost_syncs_nothing() {
     let outbox = outbox(&fs);
     put(&outbox, "wb/a", b"page").await;
     outbox.lose();
-    assert!(matches!(outbox.reserve("wb/b"), Reserve::NotOwner));
+    assert!(matches!(outbox.reserve(&page(), "wb/b"), Reserve::NotOwner));
     outbox.hand_over().await;
     let after = fs.crash(Crash::Power(Keep::Nothing));
     assert!(

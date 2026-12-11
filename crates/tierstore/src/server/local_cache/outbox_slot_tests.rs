@@ -11,6 +11,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full};
 use hyper::{Request, StatusCode};
+use tierstore_limits::Manager;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
@@ -39,6 +40,9 @@ fn with_outbox(config: &mut CacheConfig) {
     let path = config.path.parent().unwrap().join("outbox");
     config.outbox = Some(OutboxSettings {
         path,
+        budget: 1 << 30,
+        high_water: 80,
+        max_age: Duration::from_secs(60),
         lanes: LaneConfig {
             lanes: NonZeroUsize::MIN.saturating_add(1),
             lane_bytes: 1 << 20,
@@ -77,7 +81,7 @@ struct Front {
 impl Front {
     /// The front over `cache`, with its outbox opened as a start opens it, and its loop running.
     async fn of(rig: &Rig, cache: &LocalCache) -> Self {
-        cache.open_outbox().await.unwrap();
+        cache.open_outbox(Manager::unlimited()).await.unwrap();
         let mut config = ServerConfig::new(BUCKET, KEY_ID, SECRET, rig.clock.clone());
         config.rate_clock = rig.clock.clone();
         config.cache = Some(cache.clone());
@@ -86,7 +90,7 @@ impl Front {
         let halt = Arc::new(Notify::new());
         let running = tokio::spawn({
             let (cache, halt) = (cache.clone(), Arc::clone(&halt));
-            async move { cache.run_outbox(&halt).await }
+            async move { cache.run_outbox(&halt, &Manager::unlimited()).await }
         });
         Self {
             server,
@@ -370,7 +374,7 @@ async fn an_outbox_that_does_not_open_leaves_its_prefixes_unwritten() {
     std::fs::write(&path, b"not a directory").unwrap();
     let cache = rig.locked();
     assert_eq!(cache.mode(), Mode::ReadWrite);
-    assert!(cache.open_outbox().await.is_err());
+    assert!(cache.open_outbox(Manager::unlimited()).await.is_err());
     let mut config = ServerConfig::new(BUCKET, KEY_ID, SECRET, rig.clock.clone());
     config.rate_clock = rig.clock.clone();
     config.cache = Some(cache.clone());
@@ -382,7 +386,11 @@ async fn an_outbox_that_does_not_open_leaves_its_prefixes_unwritten() {
         halt: Arc::new(Notify::new()),
         running: tokio::spawn({
             let cache = cache.clone();
-            async move { cache.run_outbox(&Notify::new()).await }
+            async move {
+                cache
+                    .run_outbox(&Notify::new(), &Manager::unlimited())
+                    .await
+            }
         }),
     };
     (&mut front.running).await.unwrap();
@@ -406,7 +414,15 @@ async fn an_outbox_opened_after_its_cache_let_the_lock_go_is_not_attached() {
         let files: Arc<dyn LaneFiles> = Arc::new(DirLaneFiles::new(settings.path.clone()));
         let upstream: Arc<dyn Backend> = Arc::new(cache.clone());
         let clock = rig.clock.clone();
-        let opened = Outbox::open(files, &settings, upstream, clock, Arc::new(TokioSleeper));
+        let sleeper = Arc::new(TokioSleeper);
+        let opened = Outbox::open(
+            files,
+            &settings,
+            upstream,
+            clock,
+            sleeper,
+            Manager::unlimited(),
+        );
         Arc::new(opened.unwrap())
     };
     let handed = rig.locked();

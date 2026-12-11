@@ -1,6 +1,6 @@
 //! The outbox a cache's S3 front writes behind into (`docs/design/ack-levels.md`, sections 3 and
 //! 6.5): it sits beside the cache, under the cache's lock, and only the process that holds the
-//! lock orders it.
+//! lock orders it. Its bounds are accounts of the process's resource manager.
 //!
 //! - A cache that holds the lock at start opens and attaches the outbox then
 //!   ([`LocalCache::open_outbox`]); one that waits read-only opens it when it takes the lock, at a
@@ -15,16 +15,66 @@
 //!   writes no key under an open prefix ([`LocalCache::unowned_open`]): the S3 front answers
 //!   `503 SlowDown`, since the outbox's owner may hold a record of the key that the write would
 //!   go around.
+//!
+//! **The budget check** (7.3): the outbox refuses a `budget` larger than the size of its file
+//! system less the cache's `budget` when the two share one file system (the size alone when they
+//! do not), so that its bound is reached before the disk is full. It runs each time the outbox is
+//! opened, on the file system of the outbox's directory, or of the nearest directory above it that
+//! is there (the directory is made by the first write behind).
 
+use std::io;
+use std::path::Path;
 use std::sync::Arc;
 
+use tierstore_limits::Manager;
 use tokio::sync::Notify;
 
-use super::{LocalCache, Mode};
+use super::{Disk, LocalCache, Mode};
+use crate::server::config::fs::volume_of;
 use crate::server::outbox::LaneError;
 use crate::server::outbox::files::{DirLaneFiles, LaneFiles};
 use crate::server::outbox::node::{OpenPrefix, Outbox};
 use crate::{Backend, SystemClock, TokioSleeper, blocking};
+
+/// What is left of a file system of `total` bytes for an outbox beside a cache of `cache_budget`
+/// bytes, which counts only when the two share the file system (`shared`).
+fn room_of(total: u64, cache_budget: u64, shared: bool) -> (u64, u64) {
+    let cache = if shared { cache_budget } else { 0 };
+    (total.saturating_sub(cache), cache)
+}
+
+/// The size of the file system of `path`, or of the nearest directory above it that is there.
+fn size_of(disk: &dyn Disk, path: &Path) -> io::Result<u64> {
+    let there = path
+        .ancestors()
+        .find(|above| above.exists())
+        .unwrap_or(path);
+    disk.space(there).map(|space| space.total)
+}
+
+/// Refuses an outbox `budget` in `outbox` larger than its file system holds beside the cache of
+/// `cache_budget` bytes in `cache` (see the module).
+fn check_budget(
+    disk: &dyn Disk,
+    outbox: &Path,
+    budget: u64,
+    cache: &Path,
+    cache_budget: u64,
+) -> Result<(), LaneError> {
+    let total = size_of(disk, outbox).map_err(|source| LaneError::Dir { source })?;
+    let shared = volume_of(outbox).map_err(|source| LaneError::Dir { source })?
+        == volume_of(cache).map_err(|source| LaneError::Dir { source })?;
+    let (room, cache) = room_of(total, cache_budget, shared);
+    if budget > room {
+        return Err(LaneError::Budget {
+            budget,
+            total,
+            cache,
+            room,
+        });
+    }
+    Ok(())
+}
 
 impl LocalCache {
     /// Opens the outbox of [`CacheConfig::outbox`](super::CacheConfig::outbox), if the settings
@@ -33,8 +83,9 @@ impl LocalCache {
     /// opens none here: [`run_outbox`](Self::run_outbox) opens it when the cache takes the lock.
     ///
     /// # Errors
-    /// The directory cannot be listed or replayed, or its floor file does not read.
-    pub(in crate::server) async fn open_outbox(&self) -> Result<(), LaneError> {
+    /// The outbox's budget is more than its file system holds beside the cache, the directory
+    /// cannot be listed or replayed, or its floor file does not read.
+    pub(in crate::server) async fn open_outbox(&self, manager: Manager) -> Result<(), LaneError> {
         let Some(settings) = self.config().outbox.clone() else {
             return Ok(());
         };
@@ -44,11 +95,20 @@ impl LocalCache {
             );
             return Ok(());
         }
+        let config = self.config();
+        let (outbox, budget) = (&settings.path, settings.budget);
+        check_budget(
+            &*self.inner.disk,
+            outbox,
+            budget,
+            &config.path,
+            config.budget,
+        )?;
         let files: Arc<dyn LaneFiles> = Arc::new(DirLaneFiles::new(settings.path.clone()));
         let upstream: Arc<dyn Backend> = Arc::new(self.clone());
         let opened = blocking::work(move || {
             let (clock, sleeper) = (Arc::new(SystemClock), Arc::new(TokioSleeper));
-            Outbox::open(files, &settings, upstream, clock, sleeper)
+            Outbox::open(files, &settings, upstream, clock, sleeper, manager)
         })
         .await;
         let outbox = opened.map_err(|error| LaneError::Dir {
@@ -60,11 +120,11 @@ impl LocalCache {
     }
 
     /// Runs the outbox of the settings until `halt` is notified: once the cache holds its lock it
-    /// opens the outbox, if [`open_outbox`](Self::open_outbox) has not, and runs its copier
+    /// opens the outbox on `manager`, if [`open_outbox`](Self::open_outbox) has not, and runs its copier
     /// ([`Outbox::run`]) until the copier is stopped, at a hand-over (`handing.rs`) or when the
     /// cache loses the lock, which stops the outbox here. An outbox that does not open is said on
     /// stderr; the process then writes no key under an open prefix until it is started again.
-    pub(in crate::server) async fn run_outbox(&self, halt: &Notify) {
+    pub(in crate::server) async fn run_outbox(&self, halt: &Notify, manager: &Manager) {
         if self.config().outbox.is_none() {
             return;
         }
@@ -74,7 +134,7 @@ impl LocalCache {
                 break Arc::clone(outbox);
             }
             if *modes.borrow_and_update() == Mode::ReadWrite {
-                if let Err(error) = self.open_outbox().await {
+                if let Err(error) = self.open_outbox(manager.clone()).await {
                     tracing::error!(
                         "tierstore: outbox: not opened at the take of the cache lock: {error}; no key under an open prefix is written until the process starts again"
                     );

@@ -498,7 +498,9 @@ pub(super) async fn serve_front(
     // The outbox of a cache that holds its lock replays here, and its copier runs from the loops
     // below; the fronts write behind into it. A cache that waits read-only opens it when it takes
     // the lock (`LocalCache::run_outbox`).
-    cache.open_outbox().await?;
+    cache
+        .open_outbox(super::runtime::limits::manager().clone())
+        .await?;
     // Polled by a start that waits for the lock of its mount, and by the fronts once they serve.
     #[cfg(target_os = "linux")]
     let mut stop: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(stop);
@@ -805,7 +807,9 @@ pub(super) async fn serve_front(
     // write goes behind any more. A cache that waits read-only opens the outbox when it takes the
     // lock; one that hands the lock over stops its copier before it says `written`.
     let outboxing = async {
-        cache.run_outbox(&outbox_halt).await;
+        cache
+            .run_outbox(&outbox_halt, super::runtime::limits::manager())
+            .await;
         tracing::debug!("tierstore: outbox ended");
     };
     // The mount is served while the fronts drain, and left once they have (`fs_halt`); on macOS a

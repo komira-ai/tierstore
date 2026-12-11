@@ -16,7 +16,7 @@ use super::files::{LaneFiles, LaneName};
 use super::floor;
 use super::format::{
     CHUNK_BYTES, Decoded, FRAME_BYTES, HEADER_PREFIX_BYTES, Header, MAX_HEADER_BYTES,
-    MAX_TRAILER_BYTES, Outcome, RECORD_MAGIC, TRAILER_MAGIC, TRAILER_PREFIX_BYTES,
+    MAX_TRAILER_BYTES, Outcome, RECORD_MAGIC, ReadTrailer, TRAILER_MAGIC, TRAILER_PREFIX_BYTES,
     TRAILER_V1_BYTES, decode_frame, decode_header, decode_trailer,
 };
 use super::lanes::{RecordAt, Stored};
@@ -148,6 +148,34 @@ fn replay_file<F: LaneFiles>(files: &F, file: LaneName, out: &mut Replay) -> Res
                 });
             }
         }
+    }
+    Ok(())
+}
+
+/// Checks that the record `stored` is in its lane file as it was written: a record whose framing
+/// and CRC hold at its offset, of its length, whose trailer has its sequence number, body length
+/// and SHA-256 and the outcome `live`. Its body's chunks are not read.
+///
+/// # Errors
+/// [`LaneError::Record`] when it is not, or a read of the file that failed.
+pub(crate) fn check<F: LaneFiles>(files: &F, stored: &Stored) -> Result<(), LaneError> {
+    let file = stored.at.file;
+    let len = files
+        .len(file)
+        .map_err(|source| LaneError::file("read", file, source))?;
+    let found = (Scan { files, file, len }).record(stored.at.offset)?;
+    let read = found.map(|found| (found.at, decode_trailer(&found.trailer)));
+    let written = ReadTrailer {
+        seq: stored.seq,
+        body_len: stored.body_len,
+        sha256: stored.sha256,
+        outcome: Some(Outcome::Live),
+    };
+    if read != Some((stored.at, written)) {
+        return Err(LaneError::Record {
+            file,
+            offset: stored.at.offset,
+        });
     }
     Ok(())
 }

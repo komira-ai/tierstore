@@ -360,6 +360,28 @@ impl Manager {
         self.shared.kick();
     }
 
+    /// Sets the budget of `resource` to `n`, read from `source`, and the thousandths of it that
+    /// reservations may fill (`admit_permille`, at most 1000), as [`Builder::budget`] and
+    /// [`Builder::admit_permille`] do: for a holder whose bounds are read after the manager is
+    /// made (the outbox of a cache, opened once the cache holds its lock). Wakes the waiting
+    /// requests as [`Manager::set_budget`] does.
+    pub fn set_bound(
+        &self,
+        resource: Resource,
+        n: u64,
+        admit_permille: u32,
+        source: impl Into<String>,
+    ) {
+        // One source for each resource, as the builder made them.
+        self.shared.inner().sources[resource.index()] = source.into();
+        let account = self.shared.account(resource);
+        account.set_admit(admit_permille);
+        account.set_budget(n);
+        account.mark();
+        self.shared.check_pressure(resource);
+        self.shared.kick();
+    }
+
     /// Sets the thousandths of the budget of `resource` this process uses (at most 1000). Wakes
     /// the waiting requests as [`Manager::set_budget`] does.
     pub fn set_share(&self, resource: Resource, permille: u32) {
