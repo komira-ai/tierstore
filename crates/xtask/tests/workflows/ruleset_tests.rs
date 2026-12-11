@@ -167,7 +167,8 @@ fn a_ruleset_without_its_merge_queue_or_its_checks_rule_is_refused() {
 
 #[test]
 fn a_ruleset_with_no_rules_or_that_is_not_json_is_refused() {
-    // Catches: a file emptied or broken by a merge, which would set a ruleset that holds nothing.
+    // Catches: a file emptied or broken by a merge, which would set a ruleset that holds nothing:
+    // no rules, an empty or absent list of checks, a check with no name, text that is not JSON.
     assert_eq!(
         changed(|doc| doc["rules"] = json!(null)),
         [
@@ -188,6 +189,25 @@ fn a_ruleset_with_no_rules_or_that_is_not_json_is_refused() {
             "check \"test\" is a required check of the merge queue (merge_queue::REQUIRED) and the ruleset does not name it, so the queue lands a pull request whose run of it failed",
             "check \"\" is not a job of merge_queue::REQUIRED, so no queue run reports it and the queue waits for it until it gives up",
         ]
+    );
+    let none_named: Vec<String> = required_checks()
+        .iter()
+        .map(|c| format!("check {c:?} is a required check of the merge queue (merge_queue::REQUIRED) and the ruleset does not name it, so the queue lands a pull request whose run of it failed"))
+        .collect();
+    assert_eq!(changed(|doc| checks(doc).clear()), none_named);
+    assert_eq!(
+        changed(|doc| {
+            doc["rules"]
+                .as_array_mut()
+                .expect("rules")
+                .iter_mut()
+                .find(|r| r["type"] == "required_status_checks")
+                .expect("the rule")
+                .as_object_mut()
+                .expect("an object")
+                .remove("parameters");
+        }),
+        none_named
     );
     assert_eq!(
         ruleset_problems("{"),

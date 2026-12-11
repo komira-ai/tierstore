@@ -54,8 +54,8 @@ required check counts as passed); `beta.yml`'s run on linux-arm64 and macOS unde
 `if: ${{ github.event_name != 'pull_request' }}`, so a pull request reports them as skipped (it runs
 on Linux x86_64 alone) and a queue run runs them, and `red` stands beside them only under its
 condition of `main` alone. A job added to `ci.yml` or `beta.yml` is refused until it is listed there
-and in `.github/rulesets/main.json`, and the file names exactly the jobs listed there. Without the ruleset,
-GitHub requires no check by name and a pull request is merged by hand.
+and in `.github/rulesets/main.json`, and the file names exactly the jobs listed there. Without the
+ruleset, GitHub requires no check by name and a pull request is merged by hand.
 
 The ruleset's text is `.github/rulesets/main.json`, the body GitHub's REST API takes. GitHub does
 not read the file: the ruleset is set from it by hand, by a maintainer with admin rights on the
