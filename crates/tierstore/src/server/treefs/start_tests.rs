@@ -243,10 +243,10 @@ fn sigterm_and_sigint_end_the_wait_even_if_they_came_first() {
 /// attachments file that cannot be read, and a control socket whose directory is not there.
 #[test]
 fn preflight_passes_what_can_start_and_names_what_cannot() {
-    let rig = Rig::new("tfs-start-preflight", sample());
+    let rig = Rig::new("tfs-preflight", sample());
     let mut settings = settings(&rig);
-    settings.runtime_dir = rig.dir.path().join("made/runtime");
-    settings.control_socket = settings.runtime_dir.join("control.sock");
+    settings.runtime_dir = rig.dir.path().join("made/run");
+    settings.control_socket = settings.runtime_dir.join("c.sock");
     Setup::preflight(&settings).unwrap();
     assert!(settings.runtime_dir.is_dir());
     assert!(
@@ -264,7 +264,47 @@ fn preflight_passes_what_can_start_and_names_what_cannot() {
     assert!(why.starts_with("reading the attachments file:"), "{why}");
     std::fs::remove_dir(settings.runtime_dir.join("attachments")).unwrap();
 
-    settings.control_socket = rig.dir.path().join("none/control.sock");
+    settings.control_socket = rig.dir.path().join("none/c.sock");
     let why = Setup::preflight(&settings).unwrap_err().to_string();
     assert!(why.starts_with("fs.control_socket: "), "{why}");
+}
+
+/// Asserts that the preflight and a start of the mount of this boot touch nothing at the mount
+/// point, which may be a live mount that no one serves until this start does (a `stat` of it would
+/// wait for this start's own serving): a mount point under a file, which a `mkdir` or a `stat`
+/// fails on, stops neither, while a start of a new mount still makes its mount point and names the
+/// key when it cannot. Catches a start that makes the mount point of a mount it takes over.
+#[test]
+fn the_preflight_and_a_start_of_the_boot_touch_nothing_at_the_mount_point() {
+    let rig = Rig::new("tfs-mp-untouched", sample());
+    let file = rig.dir.path().join("a-file");
+    std::fs::write(&file, "x").unwrap();
+    let settings = FsSettings {
+        mountpoint: file.join("mnt"),
+        ..settings(&rig)
+    };
+    Setup::preflight(&settings).unwrap();
+    let setup = Setup::start(
+        (&settings, &rig.calls()),
+        (false, Restore::Before),
+        Identity::Boot(7),
+        None,
+    )
+    .unwrap();
+    assert!(setup.core.attachments().is_empty());
+    drop(setup);
+
+    let fresh = FsSettings {
+        mountpoint: rig.dir.path().join("made/mnt"),
+        control_socket: rig.dir.path().join("f.sock"),
+        ..settings
+    };
+    let _made = Setup::start(
+        (&fresh, &rig.calls()),
+        (true, Restore::Before),
+        Identity::Fresh,
+        None,
+    )
+    .unwrap();
+    assert!(fresh.mountpoint.is_dir());
 }

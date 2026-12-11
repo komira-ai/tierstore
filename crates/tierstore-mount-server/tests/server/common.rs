@@ -380,10 +380,15 @@ pub struct FdStore {
     pub fail_register: AtomicBool,
     /// `register_holder` panics.
     pub panic_register: AtomicBool,
-    /// The holders `drop_holder` was called for, in order.
+    /// The holders `drop_holder` or `drop_holder_on` was called for, in order.
     pub dropped: Mutex<Vec<HolderId>>,
+    /// The calls of `drop_holder_on`, in order: the holder and the packs named.
+    pub dropped_on: Mutex<Vec<(HolderId, Vec<PackId>)>>,
     /// The next `attach`, once done, says so on the first channel and waits on the second.
     pub attach_pause: Mutex<Option<AttachPause>>,
+    /// The next `attach`, before it attaches, says so on the first channel and waits on the
+    /// second.
+    pub attach_gate: Mutex<Option<AttachPause>>,
 }
 
 /// The two channels of [`FdStore::attach_pause`].
@@ -464,6 +469,11 @@ impl EntryStore for FdStore {
         holder: HolderId,
         region: CounterRegion,
     ) -> Result<(), EntryError> {
+        let gate = self.attach_gate.lock().unwrap().take();
+        if let Some((attaching, proceed)) = gate {
+            attaching.send(()).unwrap();
+            proceed.recv().unwrap();
+        }
         self.inner.attach(pack, holder, region)?;
         if let Some((attached, proceed)) = self.attach_pause.lock().unwrap().take() {
             attached.send(()).unwrap();
@@ -474,6 +484,14 @@ impl EntryStore for FdStore {
     fn drop_holder(&self, holder: HolderId) -> u32 {
         self.dropped.lock().unwrap().push(holder);
         self.inner.drop_holder(holder)
+    }
+    fn drop_holder_on(&self, holder: HolderId, packs: &[PackId]) -> u32 {
+        self.dropped.lock().unwrap().push(holder);
+        self.dropped_on
+            .lock()
+            .unwrap()
+            .push((holder, packs.to_vec()));
+        self.inner.drop_holder_on(holder, packs)
     }
 }
 

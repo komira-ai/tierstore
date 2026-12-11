@@ -86,7 +86,7 @@ async fn a_flush_to_cold_where_the_upstream_is_the_final_store_is_answered_cold(
 async fn a_flush_where_the_outbox_is_not_open_is_503() {
     let cache = CacheRig::with("flush-unopened", |config| {
         config.write_through = true;
-        config.outbox = Some(OutboxSettings::at("/unopened-outbox".into()));
+        config.outbox = Some(OutboxSettings::at("/unopened-outbox".into(), 1 << 30));
     });
     let rig = in_front_of(&cache).await;
     let reply = rig.send("POST", FLUSH, &[], b"{}").await;

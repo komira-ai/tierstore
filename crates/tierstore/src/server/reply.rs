@@ -309,6 +309,15 @@ impl S3Error {
         Self::new(StatusCode::SERVICE_UNAVAILABLE, "SlowDown", text).with("retry-after", "1")
     }
 
+    /// A write the outbox of a node that writes behind does not take now
+    /// (`docs/design/ack-levels.md` 7.3): `SlowDown` with `Retry-After`, whose text is `reason`,
+    /// the outbox's own words (the key, and the limit with its budget, held and needed), so the
+    /// client reads why. Unlike [`Error::SlowDown`] from a store, whose text goes to the log only,
+    /// it holds nothing of the host.
+    pub(crate) fn slow_down(reason: impl Into<String>) -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, "SlowDown", reason).with("retry-after", "1")
+    }
+
     /// A write to a server that is a read cache.
     pub(crate) fn read_cache() -> Self {
         let text = "This tierstore is a read cache: it does not accept writes; send them to the \

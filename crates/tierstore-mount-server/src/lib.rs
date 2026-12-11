@@ -28,8 +28,9 @@
 //!   with [`tierstore_fetch_api::entry::EntryStore::attach`], which remaps the memfd before it
 //!   returns, so the reply is sent only after the server's mapping covers the region.
 //! - **Lifeline.** Only the lifeline's `POLLHUP` ends a holder that did not `release`: the server
-//!   then drops the holder's counters, regions, handles and holds
-//!   ([`tierstore_fetch_api::entry::EntryStore::drop_holder`]). A connection that closes ends
+//!   then drops the holder's handles, its counters, and its regions and holds on the packs it
+//!   opened or was attaching, and on no other entry
+//!   ([`tierstore_fetch_api::entry::EntryStore::drop_holder_on`]). A connection that closes ends
 //!   nothing but its own requests: a mount that reconnects with the same holder id keeps its
 //!   counters, regions, holds and handles, and a re-sent `open-pack` returns the same handle and
 //!   region.

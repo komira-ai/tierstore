@@ -62,7 +62,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use files::LaneName;
 use lanes::BodyFault;
 
-/// Why a call on the lanes failed.
+/// Why a call on the lanes, or the opening of the outbox, failed.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum LaneError {
     /// A call on one lane file failed.
@@ -117,6 +117,29 @@ pub(crate) enum LaneError {
     /// The floor file does not read: a start does not go on over it.
     #[error("outbox: {0}")]
     Floor(#[from] floor::FloorError),
+    /// A record read back is not as it was written: its header or trailer does not check.
+    #[error("outbox: the record at {offset} of lane file {file} is not as it was written")]
+    Record {
+        /// The lane file.
+        file: LaneName,
+        /// The offset of the record's header.
+        offset: u64,
+    },
+    /// The outbox's budget is more than its file system holds beside the cache: the bound would
+    /// not be reached before the disk is full (7.3).
+    #[error(
+        "outbox: a budget of {budget} bytes is more than its file system holds for it: {total} bytes, less the cache's budget of {cache} bytes when the cache is on the same file system, leaves {room}"
+    )]
+    Budget {
+        /// The outbox's budget.
+        budget: u64,
+        /// The size of the outbox's file system.
+        total: u64,
+        /// The cache's budget, counted when the cache shares the file system (else 0).
+        cache: u64,
+        /// What is left for the outbox.
+        room: u64,
+    },
     /// A body read back does not check.
     #[error("outbox: the body in lane file {file} at {offset}: {fault}")]
     Body {
