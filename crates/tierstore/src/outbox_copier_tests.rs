@@ -14,8 +14,8 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::outbox_copier::{
-    Action, Bodies, Copier, CopierConfig, Counts, Group, Kept, KeptRecord, PutRecord, Record, Seq,
-    WriteMode,
+    Action, Bodies, Copier, CopierConfig, Counts, DropError, Failure, Group, Kept, KeptRecord,
+    Passed, PutRecord, Record, Seq, WriteMode,
 };
 use crate::{
     Backend, ByteRange, Clock, Error, FaultyBackend, GateBackend, Listed, MemoryBackend, Meta,
@@ -278,6 +278,13 @@ impl Rig {
         let log = self.store.call_log().into_iter();
         log.filter(|(_, on)| on == key).map(|(op, _)| op).collect()
     }
+}
+
+/// The failure counts of one failed attempt for `why`.
+fn failed(why: Failure) -> [u64; 8] {
+    let mut counts = [0; 8];
+    counts[why as usize] = 1;
+    counts
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -641,6 +648,7 @@ async fn a_put_that_fails_with_a_delete_behind_it_is_cancelled() {
         cancelled: 1,
         deleted: 1,
         failed_attempts: 1,
+        failures: failed(Failure::Unavailable),
         ..Counts::default()
     };
     assert_eq!(rig.copier.counts(), expected);
@@ -689,6 +697,7 @@ async fn a_stopped_copier_starts_no_copy_and_ends_once_its_copies_in_flight_answ
     let expected = Counts {
         created: 1,
         failed_attempts: 1,
+        failures: failed(Failure::Unavailable),
         ..Counts::default()
     };
     assert_eq!(rig.copier.counts(), expected);
@@ -748,4 +757,35 @@ fn the_default_settings_are_those_of_the_design() {
     assert_eq!(config.retry_min, Duration::from_secs(1));
     assert_eq!(config.retry_max, Duration::from_secs(60));
     assert_eq!(config.max_records.get(), 1_000_000);
+}
+
+/// 5.2: a kept record is dropped by the operator: it passes as dropped, never sent again, and the
+/// record of its key that waited behind it starts and lands upstream; a record that is waiting,
+/// one that has passed and one never committed are refused. Catches a drop that leaves the loop
+/// asleep so that the records behind the dropped one wait for the next commit.
+#[tokio::test]
+async fn a_dropped_kept_record_lets_the_next_record_of_its_key_land() {
+    let rig = rig(config());
+    rig.memory.put("d/k", bytes("theirs")).await.unwrap();
+    rig.put(1, "d/k", "mine!!", WriteMode::Create);
+    rig.until(|copier| copier.kept().len() == 1).await;
+    rig.put(2, "d/k", "after", WriteMode::Replace);
+
+    assert_eq!(rig.copier.drop_kept(Seq(2)), Err(DropError::NotKept));
+    assert_eq!(rig.copier.drop_kept(Seq(3)), Err(DropError::NotHeld));
+    let dropped = rig.copier.drop_kept(Seq(1)).unwrap();
+    let expected = KeptRecord {
+        seq: Seq(1),
+        key: "d/k".to_owned(),
+        why: Kept::Conflict,
+    };
+    assert_eq!(dropped, expected);
+    rig.until(|copier| copier.unpassed() == 0).await;
+    assert_eq!(rig.stored("d/k").await, bytes("after"));
+    assert_eq!(rig.copier.drop_kept(Seq(1)), Err(DropError::NotHeld));
+    let counts = rig.copier.counts();
+    assert_eq!((counts.dropped, counts.created), (1, 1));
+    assert_eq!(counts.failures, failed(Failure::Exists));
+    let passed = vec![(Seq(1), Passed::Dropped), (Seq(2), Passed::Created)];
+    assert_eq!(rig.copier.take_passed(), passed);
 }

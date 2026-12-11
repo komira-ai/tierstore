@@ -59,6 +59,9 @@ fn with_outbox(config: &mut CacheConfig) {
         }],
         barrier_wait: OutboxSettings::BARRIER_WAIT,
         ordered: Vec::new(),
+        state_prefix: None,
+        report_interval: OutboxSettings::REPORT_INTERVAL,
+        report_keys: OutboxSettings::REPORT_KEYS,
     });
 }
 

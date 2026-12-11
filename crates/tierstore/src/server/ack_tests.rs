@@ -14,17 +14,28 @@ use hyper::body::{Body, Frame};
 use hyper::header::HeaderValue;
 use hyper::{Request, StatusCode};
 
+use super::is_object_write;
 use crate::server::auth::sign;
 use crate::server::config::settings_from_text;
 use crate::server::config_testing::DEFAULTS;
-use crate::server::local_cache::testing::{Rig, never_expires};
-use crate::server::outbox::node::{Ordered, OutboxSettings};
-use crate::server::testing::{BUCKET, KEY_ID, NOW, Reply, Rig as StorageRig, SECRET, texts};
+use crate::server::local_cache::AckLevel;
+use crate::server::local_cache::testing::{Rig, never_expires, wait_until};
+use crate::server::ops::behind_tests::{
+    CREATE, DISK, Node, PAGE, Spec, node_on, rig as writing_rig, text,
+};
+use crate::server::outbox::node::{Ordered, OutboxSettings, Through};
+use crate::server::request::Target;
+use crate::server::testing::{
+    BUCKET, KEY_ID, NOW, Reply, Rig as StorageRig, SECRET, checksum, texts,
+};
 use crate::server::{Server, ServerConfig};
 use crate::{Backend, Op};
 
 /// The header of the levels.
 const ACK: &str = "x-tierstore-ack";
+
+/// The header that asks for `hot`.
+const HOT: (&str, &str) = (ACK, "hot");
 
 /// The refusal of a header that is not a level.
 const NOT_A_LEVEL: &str = "x-tierstore-ack must be one of page, disk, hot and cold, given once";
@@ -445,4 +456,283 @@ async fn a_node_without_a_cache_answers_at_hot() {
     let reply = rig.send("DELETE", &uri, &[(ACK, "disk")], b"").await;
     assert_eq!(reply.status, StatusCode::NO_CONTENT, "{}", reply.body);
     assert_eq!(reply.header(ACK), "hot");
+}
+
+/// The value of the series `series` (its name and its labels) in the `/metricz` text `metricz`.
+fn series(metricz: &str, series: &str) -> String {
+    let found = metricz
+        .lines()
+        .find_map(|line| line.strip_prefix(series)?.strip_prefix(' '));
+    found
+        .unwrap_or_else(|| panic!("no {series} in\n{metricz}"))
+        .to_owned()
+}
+
+/// The node of a rig that writes through, its outbox open to `wb/` alone.
+fn counting_node(name: &str) -> (Rig, Node) {
+    let rig = writing_rig(name);
+    let node = node_on(&rig, &rig.cache, Spec::new());
+    (rig, node)
+}
+
+/// The answer to the put of `key` through `node`, which is a 200.
+async fn put_ok(node: &Node, key: &str, extra: &[(&str, &str)]) -> Reply {
+    let reply = node.put(key, extra, b"body").await;
+    assert_eq!(reply.status, StatusCode::OK, "{key}: {}", reply.body);
+    reply
+}
+
+/// The bytes of the lane files in the outbox directory of `rig`.
+fn lane_bytes_on_disk(rig: &Rig) -> u64 {
+    let files = std::fs::read_dir(rig.dir.path().join("outbox")).unwrap();
+    let lanes = files
+        .map(|file| file.unwrap())
+        .filter(|file| file.path().extension().is_some_and(|ext| ext == "lane"));
+    lanes.map(|file| file.metadata().unwrap().len()).sum()
+}
+
+/// Asserts that each gauge of section 10 on `/metricz` equals the state after each step of a node
+/// whose upstream holds its copies on the test's word: nothing held; three records written behind
+/// (their records, their bytes, the bytes of the lane files, and the age of the oldest on the
+/// injected clock); one copied, one found the same upstream and one a conflict kept for the
+/// operator (the gauges of what is left, the kept record, the copy times and the failed
+/// attempt); and the kept record dropped (everything back at 0, and the loss counted).
+#[tokio::test]
+async fn the_outbox_gauges_match_the_records() {
+    let rig = writing_rig("tsack-gauges");
+    rig.put("wb/same", &text(1, 10)).await;
+    rig.put("wb/conf", b"theirs").await;
+    let gate = rig.tamper.hold_puts();
+    let node = node_on(&rig, &rig.cache, Spec::new());
+    let read = || {
+        let metricz = rig.cache.metrics();
+        [
+            "tierstore_outbox_unpassed_records",
+            "tierstore_outbox_unpassed_bytes",
+            "tierstore_outbox_lane_bytes",
+            "tierstore_outbox_oldest_unpassed_seconds",
+            "tierstore_outbox_kept_records",
+        ]
+        .map(|name| series(&metricz, name))
+    };
+    assert_eq!(read(), ["0", "0", "0", "0", "0"]);
+
+    let written = [
+        ("wb/a", DISK, text(0, 10)),
+        ("wb/same", PAGE, text(1, 10)),
+        ("wb/conf", DISK, text(2, 20)),
+    ];
+    for (key, level, body) in &written {
+        let reply = node.put(key, &[*level, CREATE], body).await;
+        assert_eq!(reply.status, StatusCode::OK, "{key}: {}", reply.body);
+    }
+    let lanes = lane_bytes_on_disk(&rig).to_string();
+    assert_eq!(read(), ["3", "40", lanes.as_str(), "0", "0"]);
+    let metricz = rig.cache.metrics();
+    assert_eq!(
+        series(&metricz, "tierstore_outbox_acks_total{level=\"page\"}"),
+        "1"
+    );
+    assert_eq!(
+        series(&metricz, "tierstore_outbox_acks_total{level=\"disk\"}"),
+        "2"
+    );
+
+    rig.clock.advance(1500);
+    assert_eq!(read()[3], "1.5");
+    gate.add_permits(3);
+    wait_until("one record is kept and the others passed", || {
+        let metrics = node.outbox.metrics();
+        metrics.unpassed_records == 1 && metrics.kept_records == 1
+    })
+    .await;
+    let [records, bytes, lanes, oldest, kept] = read();
+    assert_eq!((records.as_str(), bytes.as_str()), ("1", "20"));
+    assert!(lanes.parse::<u64>().unwrap() >= 20, "{lanes}");
+    assert_eq!((oldest.as_str(), kept.as_str()), ("1.5", "1"));
+    let metricz = rig.cache.metrics();
+    let expected = [
+        ("tierstore_outbox_passed_total{outcome=\"created\"}", "1"),
+        ("tierstore_outbox_passed_total{outcome=\"same\"}", "1"),
+        (
+            "tierstore_outbox_copy_failures_total{reason=\"exists\"}",
+            "1",
+        ),
+        ("tierstore_outbox_copy_seconds_bucket{le=\"1\"}", "0"),
+        ("tierstore_outbox_copy_seconds_bucket{le=\"2.5\"}", "2"),
+        ("tierstore_outbox_copy_seconds_bucket{le=\"+Inf\"}", "2"),
+        ("tierstore_outbox_copy_seconds_sum", "3"),
+        ("tierstore_outbox_copy_seconds_count", "2"),
+        ("tierstore_outbox_lost_records_total{why=\"dropped\"}", "0"),
+    ];
+    for (name, value) in expected {
+        assert_eq!(series(&metricz, name), value, "{name}");
+    }
+
+    let kept = node.outbox.kept();
+    assert_eq!(kept.len(), 1);
+    node.outbox.drop_kept(kept[0].seq.0).unwrap();
+    wait_until("the dropped record left", || {
+        node.outbox.metrics().unpassed_records == 0
+    })
+    .await;
+    let [records, bytes, _, oldest, kept] = read();
+    assert_eq!(
+        (
+            records.as_str(),
+            bytes.as_str(),
+            oldest.as_str(),
+            kept.as_str()
+        ),
+        ("0", "0", "0", "0")
+    );
+    let metricz = rig.cache.metrics();
+    let dropped = series(
+        &metricz,
+        "tierstore_outbox_lost_records_total{why=\"dropped\"}",
+    );
+    assert_eq!(dropped, "1");
+    node.stop().await;
+}
+
+/// Asserts that a node with an outbox counts each `PUT` and `DELETE` of an object it answers
+/// 2xx, by the level its answer names, or the level its writes reach (`hot`) when the answer
+/// names none; and counts no read, no put refused 412, and no request that is not a `PUT` or
+/// `DELETE` of an object. The count is on `/metricz`.
+#[tokio::test]
+async fn the_answers_of_a_node_with_an_outbox_are_counted_by_their_level() {
+    let (rig, node) = counting_node("tsack-acks");
+    assert_eq!(
+        put_ok(&node, "wb/a", &[DISK, CREATE]).await.header(ACK),
+        "disk"
+    );
+    assert_eq!(put_ok(&node, "wb/b", &[PAGE]).await.header(ACK), "page");
+    node.copied().await;
+    assert_eq!(put_ok(&node, "wb/c", &[]).await.header(ACK), "");
+    assert_eq!(put_ok(&node, "other/h", &[HOT]).await.header(ACK), "hot");
+    assert_eq!(put_ok(&node, "other/d", &[DISK]).await.header(ACK), "hot");
+    assert_eq!(put_ok(&node, "other/p", &[PAGE]).await.header(ACK), "hot");
+    let deleted = node.call("DELETE", "/wb/a", &[DISK], b"").await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    assert_eq!(deleted.header(ACK), "disk");
+    let deleted = node.call("DELETE", "/other/h", &[], b"").await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    assert_eq!(node.outbox.metrics().acks, [1, 2, 5, 0]);
+
+    let again = node.put("wb/c", &[CREATE], b"body").await;
+    assert_eq!(again.status, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(node.get("wb/c", &[]).await.status, StatusCode::OK);
+    let list = node.call("GET", "?list-type=2", &[], b"").await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.body);
+    assert_eq!(node.outbox.metrics().acks, [1, 2, 5, 0]);
+    node.copied().await;
+    let metricz = rig.cache.metrics();
+    for (level, count) in [("page", "1"), ("disk", "2"), ("hot", "5"), ("cold", "0")] {
+        let name = format!("tierstore_outbox_acks_total{{level=\"{level}\"}}");
+        assert_eq!(series(&metricz, &name), count, "{level}");
+    }
+    node.stop().await;
+}
+
+/// Asserts that DeleteObjects counts each key it deletes as an answer: the keys of a policy that
+/// writes behind at `disk` as `disk`, and the keys deleted through, after a barrier or for a key
+/// under a policy at `page` that no open prefix holds, as `hot`; and counts a key it refuses
+/// (`_journal/` is the proxy's) not at all. The key outside every open prefix is counted written
+/// through as `not_open`.
+#[tokio::test]
+async fn delete_objects_counts_each_key_it_deletes() {
+    let rig = Rig::with("tsack-delete-objects", |config| {
+        config.write_through = true;
+        config.acks = vec![
+            ("wb/".to_owned(), Some(AckLevel::Disk)),
+            ("tables/".to_owned(), Some(AckLevel::Page)),
+        ];
+    });
+    rig.clock.set(NOW);
+    for key in ["wb/x", "wb/y", "other/z", "tables/t"] {
+        rig.put(key, b"up").await;
+    }
+    let node = node_on(&rig, &rig.cache, Spec::new());
+    let keys = ["wb/x", "wb/y", "other/z", "tables/t", "_journal/k"];
+    let objects: String = keys
+        .iter()
+        .map(|key| format!("<Object><Key>{key}</Key></Object>"))
+        .collect();
+    let doc = format!("<Delete>{objects}</Delete>");
+    let md5 = checksum("content-md5", doc.as_bytes());
+    let reply = node
+        .call("POST", "?delete", &[("content-md5", &md5)], doc.as_bytes())
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(
+        texts(&reply.body, "Code"),
+        ["AccessDenied"],
+        "{}",
+        reply.body
+    );
+    let metrics = node.outbox.metrics();
+    assert_eq!(metrics.acks, [0, 2, 2, 0]);
+    assert_eq!(node.outbox.written_through(Through::NotOpen), 1);
+    node.copied().await;
+    node.stop().await;
+}
+
+/// Asserts that a write that asks for `page` or `disk` of a key under no open prefix, in the
+/// header or by the key's policy, is answered at `hot` and counted written through as `not_open`
+/// once; and that a write behind under the open prefix, a write at `hot` and a write that asks
+/// nothing are not counted so. The count is on `/metricz`.
+#[tokio::test]
+async fn a_page_or_disk_write_under_no_open_prefix_is_counted_as_not_open() {
+    let (rig, node) = counting_node("tsack-not-open");
+    for (key, level) in [("other/a", DISK), ("other/b", PAGE)] {
+        let reply = node.put(key, &[level], b"through").await;
+        assert_eq!(reply.status, StatusCode::OK, "{key}: {}", reply.body);
+        assert_eq!(reply.header(ACK), "hot", "{key}");
+    }
+    let deleted = node.call("DELETE", "/other/a", &[PAGE], b"").await;
+    assert_eq!(deleted.header(ACK), "hot");
+    assert_eq!(node.outbox.written_through(Through::NotOpen), 3);
+
+    for (key, extra) in [("wb/c", [DISK, CREATE]), ("other/c", [HOT, CREATE])] {
+        let reply = node.put(key, &extra, b"x").await;
+        assert_eq!(reply.status, StatusCode::OK, "{key}: {}", reply.body);
+    }
+    let reply = node.put("other/d", &[], b"x").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(node.outbox.written_through(Through::NotOpen), 3);
+    for why in Through::ALL.iter().filter(|why| **why != Through::NotOpen) {
+        assert_eq!(node.outbox.written_through(*why), 0, "{}", why.label());
+    }
+    let metricz = rig.cache.metrics();
+    let name = "tierstore_outbox_written_through_total{reason=\"not_open\"}";
+    assert_eq!(series(&metricz, name), "3");
+    node.copied().await;
+    node.stop().await;
+}
+
+/// Asserts which requests are the whole write of an object that an answer is counted for: a `PUT`
+/// or `DELETE` of an object, with or without a query that is no part of a multipart upload; and
+/// not a part of an upload, the abort of one, its start, a read, or a request of the bucket.
+#[test]
+fn only_the_whole_write_of_an_object_is_an_answer_to_count() {
+    let parts = |method: &str, uri: &str| {
+        let request = Request::builder().method(method).uri(uri).body(()).unwrap();
+        request.into_parts().0
+    };
+    let object = Target::Object("k".to_owned());
+    for (method, uri, counted) in [
+        ("PUT", "/b/k", true),
+        ("DELETE", "/b/k", true),
+        ("PUT", "/b/k?x-id=PutObject", true),
+        ("PUT", "/b/k?partNumber=1&uploadId=u", false),
+        ("DELETE", "/b/k?uploadId=u", false),
+        ("PUT", "/b/k?uploads", false),
+        ("GET", "/b/k", false),
+        ("POST", "/b/k", false),
+    ] {
+        let found = is_object_write(&parts(method, uri), &object);
+        assert_eq!(found, counted, "{method} {uri}");
+    }
+    let bucket = is_object_write(&parts("PUT", "/b"), &Target::Bucket);
+    assert!(!bucket);
 }
