@@ -4,16 +4,16 @@
 //! The provider holds a source in a table from its `Prepare` until its `Release` or a `Sweep`,
 //! and holds at most `trees.max_sources` of them: a `Prepare` of a new source past that is
 //! refused `UNAVAILABLE` and counted. A preparation reads its tree's list whole (at most 256 MiB)
-//! and walks it, so at most `trees.prepare_concurrency` of them read and make their tree at once;
-//! the others wait for a turn, holding nothing of their list, and a `Mount` of their source waits
-//! as for any preparation.
+//! and walks it, so it does so only once admitted by its list's bytes in the account of the tree
+//! lists of the resource manager (`provider/lists.rs`), whose budget, held bytes, waits and
+//! refusals are the resource families (`tree_lists`); the others wait in that account's queue,
+//! holding nothing of their list, and a `Mount` of their source waits as for any preparation.
 //!
 //! Families: `tierstore_provider_sources` (a gauge, the sources the table holds),
-//! `tierstore_provider_preparing` (a gauge, the preparations that hold a turn),
-//! `tierstore_provider_prepare_refused_total` (a counter, the `Prepare` calls refused at the bound
-//! of the table), and, once a provider has said its bounds, `tierstore_provider_sources_limit`
-//! (`trees.max_sources`) and `tierstore_provider_preparing_limit` (`trees.prepare_concurrency`),
-//! two gauges.
+//! `tierstore_provider_preparing` (a gauge, the preparations admitted that read their list or make
+//! their tree), `tierstore_provider_prepare_refused_total` (a counter, the `Prepare` calls refused
+//! at the bound of the table), and, once a provider has said its bound,
+//! `tierstore_provider_sources_limit` (`trees.max_sources`), a gauge.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -23,7 +23,7 @@ use super::LocalCache;
 /// The gauge of the sources held.
 const SOURCES: &str = "tierstore_provider_sources";
 
-/// The gauge of the preparations that hold a turn.
+/// The gauge of the preparations admitted that read their list or make their tree.
 const PREPARING: &str = "tierstore_provider_preparing";
 
 /// The counter of the `Prepare` calls refused at the bound of the table.
@@ -32,15 +32,10 @@ const REFUSED: &str = "tierstore_provider_prepare_refused_total";
 /// The gauge of the most sources the table holds.
 const SOURCES_LIMIT: &str = "tierstore_provider_sources_limit";
 
-/// The gauge of the most preparations that hold a turn at once.
-const PREPARING_LIMIT: &str = "tierstore_provider_preparing_limit";
-
-/// The bounds of a provider: the most sources it holds and the most preparations that hold a
-/// turn at once.
+/// The bound of a provider: the most sources it holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::server) struct ProviderLimits {
     pub sources: u64,
-    pub preparing: u64,
 }
 
 /// The counts of the provider of the node.
@@ -49,11 +44,11 @@ pub(in crate::server) struct Preparations {
     sources: AtomicU64,
     preparing: AtomicU64,
     refused: AtomicU64,
-    /// The bounds the provider holds the table and the turns to: none until it has said them.
+    /// The bound the provider holds the table to: none until it has said it.
     limits: Mutex<Option<ProviderLimits>>,
 }
 
-/// A preparation that holds a turn, counted until it is dropped.
+/// A preparation admitted, counted until it is dropped.
 pub(in crate::server) struct Preparing(Arc<Preparations>);
 
 impl Drop for Preparing {
@@ -68,12 +63,12 @@ impl Preparations {
         self.sources.store(sources as u64, Ordering::Release);
     }
 
-    /// Says the bounds the provider holds the table and the turns to.
+    /// Says the bound the provider holds the table to.
     pub(in crate::server) fn set_limits(&self, limits: ProviderLimits) {
         *self.limits.lock().unwrap_or_else(PoisonError::into_inner) = Some(limits);
     }
 
-    /// The bounds a provider said, if one has.
+    /// The bound a provider said, if one has.
     pub(in crate::server) fn limits(&self) -> Option<ProviderLimits> {
         *self.limits.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -83,13 +78,13 @@ impl Preparations {
         self.refused.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Counts a preparation that took its turn, until the guard is dropped.
+    /// Counts a preparation admitted, until the guard is dropped.
     pub(in crate::server) fn enter(self: &Arc<Self>) -> Preparing {
         self.preparing.fetch_add(1, Ordering::AcqRel);
         Preparing(Arc::clone(self))
     }
 
-    /// The sources held, the preparations that hold a turn, and the refusals so far.
+    /// The sources held, the preparations admitted, and the refusals so far.
     pub(in crate::server) fn counts(&self) -> (u64, u64, u64) {
         (
             self.sources.load(Ordering::Acquire),
@@ -105,18 +100,17 @@ impl Preparations {
     }
 }
 
-/// The text of the families: two gauges and a counter, each with its type line, and the two
-/// gauges of the `limits` when there are any.
+/// The text of the families: two gauges and a counter, each with its type line, and the gauge of
+/// the `limits` when there are any.
 fn families(sources: u64, preparing: u64, refused: u64, limits: Option<ProviderLimits>) -> String {
     let mut text = format!(
         "# TYPE {SOURCES} gauge\n{SOURCES} {sources}\n\
          # TYPE {PREPARING} gauge\n{PREPARING} {preparing}\n\
          # TYPE {REFUSED} counter\n{REFUSED} {refused}\n"
     );
-    if let Some(ProviderLimits { sources, preparing }) = limits {
+    if let Some(ProviderLimits { sources }) = limits {
         text.push_str(&format!(
-            "# TYPE {SOURCES_LIMIT} gauge\n{SOURCES_LIMIT} {sources}\n\
-             # TYPE {PREPARING_LIMIT} gauge\n{PREPARING_LIMIT} {preparing}\n"
+            "# TYPE {SOURCES_LIMIT} gauge\n{SOURCES_LIMIT} {sources}\n"
         ));
     }
     text
@@ -136,7 +130,7 @@ mod tests {
     /// Asserts that the gauges follow what they are told and the guards they gave, and that the
     /// families are their full text, by exact equality.
     #[test]
-    fn the_counts_follow_the_table_and_the_turns_and_render_in_full() {
+    fn the_counts_follow_the_table_and_the_admitted_and_render_in_full() {
         let counts = Arc::new(Preparations::default());
         counts.set_sources(3);
         let first = counts.enter();
@@ -159,18 +153,16 @@ mod tests {
         assert_eq!(counts.counts(), (0, 0, 1));
     }
 
-    /// Asserts that the gauges of the bounds are absent until a provider says them, and then
-    /// follow the families with the values said, by exact equality.
+    /// Asserts that the gauge of the bound is absent until a provider says it, and then follows
+    /// the families with the value said, by exact equality; no gauge of a count of preparations
+    /// at once is shown (the account of the tree lists bounds them).
     #[test]
     fn the_limits_render_once_a_provider_says_them() {
         let counts = Preparations::default();
         assert_eq!(counts.limits(), None);
         assert!(!counts.render().contains("_limit"), "{}", counts.render());
         counts.set_sources(2);
-        counts.set_limits(ProviderLimits {
-            sources: 16_384,
-            preparing: 8,
-        });
+        counts.set_limits(ProviderLimits { sources: 16_384 });
         assert_eq!(
             counts.render(),
             "# TYPE tierstore_provider_sources gauge\n\
@@ -180,9 +172,7 @@ mod tests {
              # TYPE tierstore_provider_prepare_refused_total counter\n\
              tierstore_provider_prepare_refused_total 0\n\
              # TYPE tierstore_provider_sources_limit gauge\n\
-             tierstore_provider_sources_limit 16384\n\
-             # TYPE tierstore_provider_preparing_limit gauge\n\
-             tierstore_provider_preparing_limit 8\n"
+             tierstore_provider_sources_limit 16384\n"
         );
     }
 }

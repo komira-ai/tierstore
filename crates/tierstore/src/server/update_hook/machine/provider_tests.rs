@@ -648,30 +648,26 @@ async fn a_node_at_its_sources_bound_defers_the_check() {
     assert_eq!(served.rig.bench.store.sizes().0, 1);
 }
 
-/// Asserts that on a node whose preparations are all taken (`trees.prepare_concurrency` of one,
-/// held by a job's preparation whose list read the store does not answer), the check's `Prepare`
-/// is taken and waits for a turn, its `Mount` is answered `UNAVAILABLE` `not ready` once the
+/// Asserts that on a node whose preparations cannot be admitted (the budget of its tree lists set
+/// to nothing while a job's preparation waits for its list's admission), the check's `Prepare` is
+/// taken and waits for admission, its `Mount` is answered `UNAVAILABLE` `not ready` once the
 /// provider's wait for the tree has passed, and the check defers with `provider_busy`, leaving no
-/// placement. The job's read never ends while the check runs, so the answer does not depend on how
-/// long the wait is. Catches an update failed while the node's preparations are busy.
+/// placement. No preparation is admitted while the check runs, so the answer does not depend on
+/// how long the wait is. Catches an update failed while the node's preparations are busy.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_whose_preparations_are_all_taken_defers_the_check() {
-    use crate::server::provider::testing::sidecar_key_of;
+    use tierstore_limits::Resource;
 
-    let config = TreesConfig {
-        prepare_concurrency: 1,
-        ..TreesConfig::default()
-    };
+    let config = TreesConfig::default();
     let rig = Rig::bounded("hook-load-turns", config, Duration::from_millis(200), QUEUE).await;
-    let gate = rig
-        .bench
-        .rig
-        .tamper
-        .hold_key_after_read(&sidecar_key_of(&rig.key));
+    let limits = rig.bench.store.limits().clone();
+    let budget = limits.row(Resource::TreeLists).budget;
+    limits.set_budget(Resource::TreeLists, 0);
     rig.prepared("js.job", 0);
-    let tamper = Arc::clone(&rig.bench.rig.tamper);
-    crate::server::local_cache::testing::until("the job's read is held", || tamper.parked() > 0)
-        .await;
+    crate::server::local_cache::testing::until("the job's preparation waits", || {
+        limits.row(Resource::TreeLists).waits > 0
+    })
+    .await;
     let served = Served::over(rig, "hook-load-turns", false).await;
     let (outcome, reason, class, detail) = deferred(&served).await;
     assert_eq!(
@@ -689,7 +685,7 @@ async fn a_node_whose_preparations_are_all_taken_defers_the_check() {
         "{detail}"
     );
     assert_eq!(served.rig.bench.store.sizes().0, 0);
-    gate.add_permits(1);
+    limits.set_budget(Resource::TreeLists, budget);
 }
 
 /// Asserts that on a node whose read-ahead queue has no room (its bound is 0 bytes here, as a

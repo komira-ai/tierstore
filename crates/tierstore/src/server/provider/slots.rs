@@ -22,15 +22,13 @@ fn one() -> Charge {
 }
 
 /// Makes `trees.max_sources` of `store`'s settings the budget of the sources in the store's
-/// resource manager, and gives the bounds the cache's counts show: that budget, and
-/// `trees.prepare_concurrency`.
+/// resource manager, and gives the bound the cache's counts show: that budget.
 pub(super) fn budget(store: &TreeStore) -> ProviderLimits {
     let limits = store.limits();
     limits.set_budget(Resource::Sources, store.config().max_sources as u64);
     limits.adopt(Resource::Sources);
     ProviderLimits {
         sources: limits.row(Resource::Sources).budget,
-        preparing: store.config().prepare_concurrency as u64,
     }
 }
 

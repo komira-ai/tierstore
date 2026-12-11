@@ -68,17 +68,17 @@ tierstore crate, no clock, no I/O, no unsafe. The reads of the operating system 
 
 One process-wide `Manager` (a cheap `Clone` over an `Arc`). Its parts:
 
-- **`Resource`**: a closed enum that names every resource from the first pull request, so the
-  list does not change later, but for the two accounts of the outbox of write-behind
-  (`docs/design/ack-levels.md` 7.3), which came with it: `Descriptors`, `Memory`, `CacheDisk`,
+- **`Resource`**: a closed enum that names every resource (the two accounts of the outbox of
+  write-behind are those of `docs/design/ack-levels.md` 7.3): `Descriptors`, `Memory`, `CacheDisk`,
   `CacheReserved`,
   `OutboxBytes`,
   `OutboxRecords`,
   `PutDirs`,
   `StagedFiles`, `CommittedNames`, `S3Connections`, `FrontConnections`, `Placements`, `Sources`,
   `Attachments`, `TreeSpans`, `TreePins`, `KnownDirs`, `LetGoRecord`, `TreeReads`,
-  `DetachedSlots`, `RecordBytes`, `IdleTreeBytes`, `ConcurrentReadBytes`, `FetchBufferBytes`. Its
-  label is the `resource` label on `/metricz`.
+  `DetachedSlots`, `RecordBytes`, `IdleTreeBytes`, `ConcurrentReadBytes`, `FetchBufferBytes`, and
+  `TreeLists`, added last when the mount provider's count of preparations was retired. Its label is
+  the `resource` label on `/metricz`.
 - **`Charge`**: a short inline list (at most four) of `(Resource, amount)` pairs, for example
   `Charge::of(Descriptors, 3).and(Memory, m)`. Each registered item also charges 64 bytes of
   Memory for the manager's own record of it, so the manager's overhead shows.
@@ -443,6 +443,7 @@ stores.
 | `S3Connections` | requests in flight to one endpoint | 64 for each endpoint (the tuning value stays) | the tokio semaphore and the queues of its endpoint are the only objects on the hot path; the manager reads the semaphore at scrape time; its descriptors are a carve-out | a request in flight; idle pooled connections are unused and close after the idle timeout | none | a bounded queue for each class, served by class (metadata, demand, prepare, background) and in arrival order inside a class, with no place set aside for a class (`objstore-s3`, not this crate's FIFO), and the request timeout; the refusal names the class, the budget, held and needed | per process (upstream concurrency may double during the overlap) |
 | `FrontConnections` | accepted client connections | 8,192 (the OCI front reports into the same resource with its own bound) | an atomic through the drain's connection guard; read at scrape time; descriptors carved out | while the connection is open | none | the accept waits in the kernel backlog, as today; `waits_total` counts the waits | per process (the old process stops accepting) |
 | `Placements` | placement slots | `trees.max_placements` (1024) | 1 for each placement at insert, released at purge only when it is not retained; the placements read at start charge without a refusal | held, or its lease is live | an early purge of expired unheld placements above 90% (their order is the end of the lease) | `CreateError::TooMany` carries the refusal | per process; for the overlap both processes may count the same placements |
+| `TreeLists` | bytes of the tree lists the mount provider's preparations hold | an eighth of the `Memory` budget, and never under the largest list (256 MiB); or `trees.tree_lists_bytes` (256 MiB to 1 TiB) when the file sets it | a preparation's list whole, by the size the store's answer gives before any of it is read; once admitted, from that admission until its tree is made or refused | always | never | the preparation waits first in, first out, holding nothing of its list, then is refused with the numbers past the queue's bound | per process |
 | `Sources`, `Attachments` | prepared sources (16,384, `trees.max_sources`); attachments of runs to trees (65,536) | as the constants | 1 at `prepare` or `Attachments::add`; start-up charges without a refusal; fixed leases | always | never | the existing errors carry the refusal | per process |
 | `TreeSpans` | spans of one tree | 65,536 for each tree; the account is the highest over the trees | at the existing insert and remove points | as their items | the spans of closed files (`spans.retain(strong_count > 0)` is the kind's let-go) | as today, with the numbers | per process |
 | `TreePins` | pins of one tree | 262,144 for each tree | at the existing insert and remove points | as their items | never | as today, with the numbers | per process |
@@ -516,7 +517,7 @@ During a live hand-over two processes share one volume, one machine and one kern
 |---|---|
 | `Memory` | split 500/500 |
 | `Descriptors` | the rlimit part is per process; tierstore takes half of the machine's table of open files and splits it 500/500, so each process budgets from the lower of the rlimit part and a quarter of the table (`table-share`), and the jobs and the system keep the other half |
-| `S3Connections`, `FrontConnections`, the put tables, `Placements`, `Sources`, `Attachments` | per process |
+| `S3Connections`, `FrontConnections`, the put tables, `Placements`, `Sources`, `Attachments`, `TreeLists` | per process |
 | `CacheDisk`, `CacheReserved` | the volume's |
 | `OutboxBytes` | the volume's |
 | `OutboxRecords` | per process |

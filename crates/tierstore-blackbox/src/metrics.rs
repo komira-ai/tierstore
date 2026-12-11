@@ -1,6 +1,6 @@
 //! The gauges of a node's `/metricz` (the Prometheus text format) that say how full its queues of
-//! preparations and reads and its pool of blocking threads are, each beside the limit the node
-//! shows for it: what the case of a stalled upstream samples during the stall, and waits on after
+//! preparations and reads and its pool of blocking threads are, each but the preparations beside
+//! the limit the node shows for it: what the case of a stalled upstream samples during the stall, and waits on after
 //! it.
 
 /// The heap bytes held by the reads of preparations not yet sent upstream.
@@ -16,8 +16,9 @@ pub(crate) const SOURCES: &str = "tierstore_provider_sources";
 pub(crate) const BLOCKING_THREADS: &str = "tierstore_blocking_threads";
 
 /// The gauges a node shows beside a limit of its own, each named `<gauge>_limit`, in the order a
-/// report names them.
-pub(crate) const BOUNDED: [&str; 4] = [QUEUED_BYTES, PREPARING, SOURCES, BLOCKING_THREADS];
+/// report names them. The preparations are not among them: a node admits them by the bytes of
+/// their lists, not by a count, and shows no limit of their number.
+pub(crate) const BOUNDED: [&str; 3] = [QUEUED_BYTES, SOURCES, BLOCKING_THREADS];
 
 /// A gauge and the limit the node shows for it; either is none when the text does not have it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -36,7 +37,7 @@ pub struct Gauges {
     /// [`PREPARING`].
     pub preparing: Option<u64>,
     /// Each gauge of [`BOUNDED`] with its limit, in that order.
-    pub bounded: [Bounded; 4],
+    pub bounded: [Bounded; 3],
 }
 
 impl Gauges {
