@@ -585,3 +585,67 @@ async fn locate_asks_the_store_as_of_the_engines_class() {
     assert_eq!(order, ["demand", "prepare", "background"], "{sent:?}");
     assert_eq!(counts().queue_full, 0);
 }
+
+/// Asserts that a part is asked of the store as of its class: with the one connection of the
+/// store held by a `LOCATE` the service stalls, and a background, a prepare and a demand part
+/// queued in that order (their generations remembered, so each is one GET), the service takes
+/// their GETs demand first, then prepare, then background, each giving the bytes of its object,
+/// none refused. Catches an upstream that sends the engine's parts as of one class, so that a pack
+/// fill of the background is sent ahead of the part a job waits for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_part_asks_the_store_as_of_its_class() {
+    let s3 = FakeS3::start().await;
+    let store = s3.store(CONDITIONAL);
+    let parts = [
+        ("wait/background", Class::Background, &b"background"[..]),
+        ("wait/prepare", Class::Prepare, &b"prepare"[..]),
+        ("wait/demand", Class::Demand, &b"demand"[..]),
+    ];
+    for (name, _, bytes) in parts {
+        let body = Bytes::copy_from_slice(bytes);
+        store.put_new(&object(name), body, None).await.unwrap();
+    }
+    let backend = backend_of_one_connection(&s3);
+    let up = Arc::new(S3Upstream::new(Arc::clone(&backend)));
+    let mut generations = Vec::new();
+    for (name, _, _) in parts {
+        generations.push(found(up.locate(&pack(name)).await.unwrap()).generation);
+    }
+    s3.serve_as(Serving::Stalled {
+        prefix: "held/".to_owned(),
+    });
+    let held = {
+        let up = Arc::clone(&up);
+        tokio::spawn(async move { up.locate(&pack("held/k")).await })
+    };
+    while s3.stalled_requests() != 1 {
+        tokio::task::yield_now().await;
+    }
+    let counts = || backend.store.connection_counts();
+    let mut asked = Vec::new();
+    for (n, ((name, class, _), g)) in parts.into_iter().zip(generations).enumerate() {
+        let request = GetRequest {
+            class,
+            ..part(name, g, 0, 4)
+        };
+        let up = Arc::clone(&up);
+        asked.push(tokio::spawn(async move { up.get(request).await }));
+        while counts().waiting != n + 1 {
+            tokio::task::yield_now().await;
+        }
+    }
+    s3.serve_as(Serving::All);
+    assert_eq!(held.await.unwrap().unwrap(), Located::DefinitiveMiss);
+    for (served, (_, _, bytes)) in asked.into_iter().zip(parts) {
+        let served = served.await.unwrap().unwrap();
+        assert_eq!(bytes_of(served).await.unwrap(), bytes[..4]);
+    }
+    let order: Vec<String> = s3
+        .reads()
+        .into_iter()
+        .map(|read| read.key)
+        .filter(|key| key.starts_with("wait/"))
+        .collect();
+    assert_eq!(order, ["wait/demand", "wait/prepare", "wait/background"]);
+    assert_eq!(counts().queue_full, 0);
+}
