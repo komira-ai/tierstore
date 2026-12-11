@@ -26,6 +26,17 @@
 //! **Sources.** The store is one device, [`STORE`], which holds the whole of every object: a
 //! location has one source, a hot copy of the object from its first byte to its last.
 //!
+//! **Time.** A part's GET may wait in this process before it is sent, for a place of the store's
+//! pool of connections (`objstore-s3`'s `slots.rs`, shared with the cache's own reads and the
+//! mount provider's). That is not the store's time: [`Upstream::get_sent`] marks the part's
+//! `Sent` waiting from when its GET asks for a place until it is handed to a connection, so the
+//! engine's pre-first-byte timeout and the first-byte time it records (its baselines, and what
+//! the budget is told) run from there (4.3: local time is excluded): a busy pool neither cancels
+//! a part as a stall nor stretches the baseline its timeout is made of. The HEAD that
+//! finds the tag of a generation not remembered is a round trip to the store, before the mark: it
+//! is the part's time. A GET sent again after a failure is timed from its new send; the wait
+//! before it (the retry's pause and the pool) is not marked, and counts as before.
+//!
 //! **Failures.** A HEAD that finds no object is a definitive miss (a GET's is
 //! [`UpstreamError::NotFound`]); a `412` is [`UpstreamError::PreconditionFailed`]; a `503`, a
 //! `500` or another answer of the 5xx class is [`UpstreamError::Unavailable`], to be retried after
@@ -42,7 +53,7 @@ use objstore_s3::{ByteRange, ObjectKey, ObjectStoreError};
 use sha2::{Digest as _, Sha256};
 use tierstore_fetch_api::ids::{ByteRange as PackRange, Class, PackKey};
 use tierstore_fetch_api::upstream::{
-    DeviceRef, DriveSignals, GetRequest, Located, Location, PartResponse, Report, Source,
+    DeviceRef, DriveSignals, GetRequest, Located, Location, PartResponse, Report, Sent, Source,
     SourceKind, Upstream, UpstreamError,
 };
 use tierstore_format::ids::{Generation, NodeId};
@@ -179,16 +190,24 @@ impl S3Upstream {
         }))
     }
 
-    /// A part: one ranged GET with `If-Match`, after a HEAD if the tag is not remembered.
-    async fn part(&self, req: GetRequest) -> Result<PartResponse, UpstreamError> {
+    /// One part: a ranged GET with `If-Match`, after a HEAD if the tag is not remembered;
+    /// `waiting` called once its tag is known and before the GET asks for a connection, `sent`
+    /// each time the GET is handed to one (see the module).
+    async fn part(
+        &self,
+        req: GetRequest,
+        waiting: &(dyn Fn() + Sync),
+        sent: &(dyn Fn() + Sync),
+    ) -> Result<PartResponse, UpstreamError> {
         let etag = self.tag_of(&req.key, req.generation).await?;
+        waiting();
         let object = object_key(&req.key)?;
         let range = ByteRange::new(req.range.offset, req.range.len)
             .ok_or_else(|| transport(&req.key, format!("no bytes in the range {:?}", req.range)))?;
         let read = self
             .backend
             .store
-            .get_stream_if_match(&object, range, &etag);
+            .get_stream_if_match_sent(&object, range, &etag, sent);
         let read = read.await.map_err(|error| failed(&req.key, &error))?;
         // The tag of the answer is the one the bytes are of (see the module).
         let Some(answered) = read.etag.as_deref() else {
@@ -222,7 +241,15 @@ impl Upstream for S3Upstream {
     }
 
     async fn get(&self, req: GetRequest) -> Result<PartResponse, UpstreamError> {
-        request_class(req.class).scope(self.part(req)).await
+        let class = request_class(req.class);
+        class.scope(self.part(req, &|| {}, &|| {})).await
+    }
+
+    async fn get_sent(&self, req: GetRequest, sent: &Sent) -> Result<PartResponse, UpstreamError> {
+        let class = request_class(req.class);
+        class
+            .scope(self.part(req, &|| sent.waiting(), &|| sent.now()))
+            .await
     }
 
     async fn report(&self, _key: &PackKey, _source: &Source, _range: PackRange, _report: Report) {}

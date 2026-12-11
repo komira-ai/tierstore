@@ -8,6 +8,8 @@
     reason = "each test binary uses a different subset of the helpers; a failed expect is the failure a test reports"
 )]
 
+pub mod engine;
+
 use std::sync::Arc;
 
 use futures::FutureExt;

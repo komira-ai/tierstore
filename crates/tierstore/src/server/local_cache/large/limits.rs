@@ -21,8 +21,9 @@ pub(crate) fn process() -> Manager {
     crate::server::runtime::limits::manager().clone()
 }
 
-/// The entry store of the read path at `root`, in the boot `boot`, bounded by [`OPEN_MOST`] open
-/// entries, charging its entries on `limits`, which adopts each of [`RESOURCES`].
+/// The entry store of the read path at `root`, in the boot `boot`, with no bound of its own on the
+/// count of open entries ([`OPEN_MOST`]), charging its entries on `limits`, which adopts each of
+/// [`RESOURCES`]: an open is bounded by the budgets of descriptors and memory of `limits`.
 ///
 /// # Errors
 /// The store's own, named: `packs-v2/` could not be made.

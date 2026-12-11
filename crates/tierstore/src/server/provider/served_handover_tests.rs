@@ -43,8 +43,8 @@ fn pack_at(served: &Served, run: &str, index: u32) -> PackId {
 /// the second once the first has handed its writes over: the second's `Mount` is answered with the
 /// tree's directory, through a session that holds the pack in the second's store, not
 /// `UNAVAILABLE` "the tree could not be opened: tree pack 0: the server refused open-pack of ...:
-/// EntryFailed"; and the first holds no entry of the pack any more. Catches a successor that cannot
-/// open a pack until the instance it took over from has exited.
+/// HeldByOtherProcess: ..."; and the first holds no entry of the pack any more. Catches a
+/// successor that cannot open a pack until the instance it took over from has exited.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn after_the_hand_over_the_second_instance_mounts_a_tree_whose_pack_the_first_had_open() {
     let first_served = Served::new("prov-handed-first-served", 1 << 30, 1 << 40);
@@ -130,9 +130,10 @@ async fn after_the_hand_over_the_first_instance_opens_no_tree_again() {
 
 /// Asserts that an entry still in use when the first instance hands over (here a reference the
 /// test keeps, as a fill under way keeps one) stays locked: the second instance's `Mount` is
-/// answered `UNAVAILABLE` with the `open-pack` refusal `EntryFailed` (the data file is locked: an
-/// I/O failure, not a pack that does not exist), and once the use has ended and a let-go
-/// has run (the evictor's pass runs one), the next `Mount` of the second instance mounts the tree.
+/// answered `UNAVAILABLE` with the `open-pack` refusal `HeldByOtherProcess` (the data file is
+/// locked by the first: neither an I/O failure nor a pack that does not exist), and once the use
+/// has ended and a let-go has run (the evictor's pass runs one), the next `Mount` of the second
+/// instance mounts the tree.
 /// Catches a let-go that unlocks an entry still in use, or a successor that never retries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_entry_in_use_at_the_hand_over_is_let_go_once_its_use_has_ended() {
@@ -152,7 +153,9 @@ async fn an_entry_in_use_at_the_hand_over_is_let_go_once_its_use_has_ended() {
     assert_eq!(
         why,
         format!(
-            "the tree could not be opened: tree pack 0: the server refused open-pack of {pack:?}: EntryFailed"
+            "the tree could not be opened: tree pack 0: the server refused open-pack of {pack:?}: \
+             HeldByOtherProcess: another process holds the pack's entry in the server's store; ask \
+             again once it lets go"
         )
     );
     drop(in_use);
@@ -317,10 +320,10 @@ async fn after_its_take_the_second_instance_counts_what_the_first_let_go_of_as_r
 }
 
 /// Asserts that an entry still in use at the hand-over, which the second instance's open of its
-/// pack is refused for (`EntryFailed`: the first holds its data file's lock), is let go by the next
-/// let-go once its use has ended without a fold of its journal, as the hand-over's own let-go
-/// drops the entries: its snapshot is the one it had, and the second instance then mounts the
-/// tree. Catches a let-go after the hand-over that folds each entry it lets go, one after the
+/// pack is refused for (`HeldByOtherProcess`: the first holds its data file's lock), is let go
+/// by the next let-go once its use has ended without a fold of its journal, as the hand-over's own
+/// let-go drops the entries: its snapshot is the one it had, and the second instance then mounts
+/// the tree. Catches a let-go after the hand-over that folds each entry it lets go, one after the
 /// other (a snapshot written and synced each), so that each entry not reached yet stays locked,
 /// and the successor's opens of the packs of a tree of thousands of entries are refused one pack
 /// further on each try, until the last fold.
@@ -342,7 +345,8 @@ async fn an_entry_in_use_at_the_hand_over_is_let_go_after_it_without_a_fold() {
         mount_of(&second, "js.2").await,
         Err(ProviderError::Unavailable(format!(
             "the tree could not be opened: tree pack 0: the server refused open-pack of {pack:?}: \
-             EntryFailed"
+             HeldByOtherProcess: another process holds the pack's entry in the server's store; ask \
+             again once it lets go"
         )))
     );
     drop(in_use);

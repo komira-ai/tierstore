@@ -13,9 +13,10 @@ use futures::StreamExt as _;
 use objstore_s3::s3::fake::{Failure, FakeRead, FakeS3, Serving};
 use objstore_s3::s3::{Addressing, Credentials, S3Config, S3Store, S3Tuning};
 use objstore_s3::{Capabilities, ObjectKey, ObjectStore as _};
+use tierstore_fetch_api::clock::ManualClock;
 use tierstore_fetch_api::ids::{ByteRange as PackRange, Class, ClientId, PackKey, Rank};
 use tierstore_fetch_api::upstream::{
-    DriveSignals, GetRequest, Located, Location, PartResponse, Report, Source, SourceKind,
+    DriveSignals, GetRequest, Located, Location, PartResponse, Report, Sent, Source, SourceKind,
     Upstream, UpstreamError,
 };
 use tierstore_format::ids::Generation;
@@ -39,8 +40,8 @@ fn backend_at(endpoint: &str, key_id: &str, secret: &str) -> Arc<S3Backend> {
     Arc::new(S3Backend::new(config_at(endpoint, key_id, secret)).unwrap())
 }
 
-/// The settings of a backend over the bucket of the service at `endpoint`, signing with `key_id`
-/// and `secret`.
+/// The configuration of a backend over the bucket of the service at `endpoint`, signing with
+/// `key_id` and `secret`.
 fn config_at(endpoint: &str, key_id: &str, secret: &str) -> S3Config {
     S3Config {
         endpoint: endpoint.to_owned(),
@@ -650,4 +651,44 @@ async fn a_part_asks_the_store_as_of_its_class() {
         .collect();
     assert_eq!(order, ["wait/demand", "wait/prepare", "wait/background"]);
     assert_eq!(counts().queue_full, 0);
+}
+
+/// Asserts that a part is out of the process only once its GET takes a connection of the store's
+/// pool: with the one place held by an answer whose body is unread, the part's `Sent` reads
+/// waiting (its wait is the node's own, not the store's); once the place is free, 10 s later on
+/// the engine's clock, the part is sent, its `Sent` reads that time, and it gives its bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_part_is_out_only_once_its_get_takes_a_connection_of_the_store() {
+    let (s3, _store, _etag) = holding("cas/pooled", b"abcdefgh").await;
+    let tuning = S3Tuning {
+        connections_per_endpoint: 1,
+        ..S3Tuning::default()
+    };
+    let config = config_at(s3.endpoint(), "test-key", "test-secret");
+    let backend = Arc::new(S3Backend::new_tuned(config, tuning).unwrap());
+    let upstream = Arc::new(S3Upstream::new(backend.clone()));
+    let located = found(upstream.locate(&pack("cas/pooled")).await.unwrap());
+    let held = backend
+        .store
+        .get_stream(&object("cas/pooled"), None)
+        .await
+        .unwrap();
+    let clock = ManualClock::new();
+    clock.advance(7);
+    let sent = Arc::new(Sent::new(Arc::new(clock.clone())));
+
+    let get = tokio::spawn({
+        let (upstream, sent) = (upstream.clone(), sent.clone());
+        let part = part("cas/pooled", located.generation, 2, 3);
+        async move { upstream.get_sent(part, &sent).await }
+    });
+    while backend.store.connection_counts().waiting == 0 && !get.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(sent.at(), None);
+    clock.advance(10_000);
+    drop(held);
+    let response = get.await.unwrap().unwrap();
+    assert_eq!(sent.at(), Some(10_007));
+    assert_eq!(bytes_of(response).await.unwrap(), b"cde");
 }

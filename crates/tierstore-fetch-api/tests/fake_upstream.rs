@@ -8,20 +8,25 @@
 //! - a range outside the object, or one whose end overflows, that is served;
 //! - a `Hang` that yields a byte, a `Truncate` that delivers a wrong count, a `Corrupt` that flips
 //!   another byte, or flips one outside the range;
-//! - a request or a report that is not logged in order.
+//! - a request or a report that is not logged in order;
+//! - a `get_sent` of an upstream that does not override it that answers otherwise than `get`, or
+//!   moves the time the engine took the request for sent.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
     reason = "an integration test: a failed unwrap or expect is the failure it reports"
 )]
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use futures::{FutureExt, StreamExt};
+use tierstore_fetch_api::clock::ManualClock;
 use tierstore_fetch_api::fake::{FakeObject, FakeUpstream, PartScript};
 use tierstore_fetch_api::ids::{ByteRange, Class, ClientId, PackKey, Rank};
 use tierstore_fetch_api::upstream::{
     DeviceRef, DriveSignals, DriveState, GetRequest, Located, Location, NotDefinitive,
-    PartResponse, Report, Source, SourceKind, Upstream, UpstreamError,
+    PartResponse, Report, Sent, Source, SourceKind, Upstream, UpstreamError,
 };
 use tierstore_format::ids::{Generation, NodeId};
 
@@ -394,4 +399,23 @@ async fn insert_replaces_an_object_under_the_same_key() {
     let r = u.get(req(0, 2, generation_of(2))).await.unwrap();
     assert_eq!(r.generation, generation_of(2));
     assert_eq!(chunks(r).await, vec![Ok(vec![7, 7])]);
+}
+
+/// The default `get_sent` (an upstream that sends at once) answers as `get` does and leaves the
+/// request sent at the time the engine made its `Sent`, however long the answer took.
+#[tokio::test]
+async fn the_default_get_sent_answers_as_get_and_leaves_the_send_at_the_call() {
+    let u = upstream();
+    let clock = ManualClock::new();
+    clock.advance(3);
+    let sent = Sent::new(Arc::new(clock.clone()));
+    clock.advance(100);
+    let r = u
+        .get_sent(req(2, 5, generation_of(1)), &sent)
+        .await
+        .unwrap();
+    assert_eq!(r.generation, generation_of(1));
+    assert_eq!(chunks(r).await, vec![Ok(vec![2, 3, 4, 5, 6])]);
+    assert_eq!(sent.at(), Some(3));
+    assert_eq!(u.gets(), vec![req(2, 5, generation_of(1))]);
 }

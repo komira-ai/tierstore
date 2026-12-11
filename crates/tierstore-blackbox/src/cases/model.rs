@@ -133,7 +133,8 @@ pub(crate) struct Model {
     /// The next answers of a call, by its name and the run of its source ("" for any), before
     /// the model's own.
     pub next: VecDeque<(&'static str, &'static str, Refusal)>,
-    /// The rig fails at this call, by its name.
+    /// The rig fails at this call, by its name (`serve_as all`: only a `serve_as` that has the
+    /// upstream serve all again).
     pub rig_fails: Option<&'static str>,
     /// The instances that run, by letter.
     pub running: Vec<char>,
@@ -518,6 +519,7 @@ impl Rig for Model {
     async fn serve_as(&mut self, serving: Serving) -> Result<(), String> {
         self.rig("serve_as")?;
         if serving == Serving::All {
+            self.rig("serve_as all")?;
             self.heap = 0;
         }
         // A stall armed after the load began reading the stalled tree finds its pack, one cell,
