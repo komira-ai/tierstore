@@ -180,7 +180,6 @@ pub(in crate::server) enum ServeError {
     /// The resource manager did not admit the mount of the tree as a whole for want of a
     /// resource other than the tree's bytes (`reserve.rs`).
     #[cfg(target_os = "linux")]
-    #[cfg_attr(not(test), expect(dead_code, reason = "the stub of the tests' commit"))]
     #[error("the mount of the tree was not admitted: {0}")]
     Admit(tierstore_limits::Refusal),
     /// This instance handed its trees over to the one an update started
@@ -776,9 +775,8 @@ impl ServedTrees {
         let file = image_file(list).map_err(|error| ServeError::Image(error.to_string()))?;
         let image =
             Image::open(file, list.tree_id(), ImageOptions::default()).map_err(image_error)?;
-        let held: u64 = image.packs().iter().map(|pack| pack.size).sum();
-        let _ = deadline;
-        let reserved = reserve::Held::bytes(self.reserve(held).await?);
+        let sizes: Vec<u64> = image.packs().iter().map(|pack| pack.size).collect();
+        let (reserved, pool) = self.admit_mount(&sizes, holder, deadline).await?;
         let pack_client = PackClient::start(
             holder,
             Arc::new(connect::InProcess {
@@ -793,8 +791,10 @@ impl ServedTrees {
             tree: tree_ref(digest),
             client,
         };
-        let tree = Tree::open(image, &pack_client, config)
-            .await
+        let opened = Tree::open(image, &pack_client, config).await;
+        // What the pool holds past the opens goes back to the budgets.
+        drop(pool);
+        let tree = opened
             .map_err(|error| ServeError::Open(error.to_string()))?
             .with_touch_metrics(TouchMetrics {
                 families: self.touches.clone(),

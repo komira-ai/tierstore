@@ -772,8 +772,9 @@ impl Reservation {
     /// Moves all this reservation holds of `resource` into a reservation of its own (an empty one
     /// when it holds none of it): nothing is charged again or released.
     pub fn take(&mut self, resource: Resource) -> Reservation {
-        let _ = resource;
-        Reservation::new(Arc::clone(&self.shared), Charge::EMPTY)
+        let part = Charge::of(resource, self.charge.get(resource));
+        self.charge = self.charge.saturating_sub(&part);
+        Reservation::new(Arc::clone(&self.shared), part)
     }
 
     /// Releases `part` of the reservation now (no more of a resource than it holds).

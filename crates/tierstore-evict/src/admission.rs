@@ -6,9 +6,13 @@
 //! that budget, what is held and what was needed. That account is never summed with the cache's
 //! bytes ([`Resource::CacheDisk`]): the cells and closed entries the cache keeps count only as
 //! room the device can give, and a cache above its high mark still admits a job, whose cells the
-//! evictor makes room for as they are fetched.
+//! evictor makes room for as they are fetched. A job admitted whole on the manager with other
+//! resources (a mount: its bytes, descriptors and memory, `Manager::admit`) takes its bytes'
+//! charge from [`Admission::charge`] and gives the manager's reservation to
+//! [`Admission::adopt`], which checks the device as [`Admission::reserve`] does.
 
 use std::io;
+use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use tierstore_fetch_api::entry::EntryStore;
@@ -91,6 +95,23 @@ struct Inner {
     turn: Mutex<()>,
     /// The room asked before a refusal for `enospc`, once attached.
     room: OnceLock<Room>,
+}
+
+/// The bytes one look at the account checks: an estimate it charges itself ([`Admission::reserve`]),
+/// or a reservation of the manager that holds them already ([`Admission::adopt`]).
+enum Bytes {
+    Estimate(u64),
+    Reserved(tierstore_limits::Reservation),
+}
+
+impl Bytes {
+    /// The bytes.
+    fn estimate(&self) -> u64 {
+        match self {
+            Self::Estimate(estimate) => *estimate,
+            Self::Reserved(reserved) => reserved.charge().get(Resource::CacheReserved),
+        }
+    }
 }
 
 /// Why one look at the account did not admit a job, and, for `enospc`, what the device would need
@@ -234,7 +255,55 @@ impl Admission {
     /// The room may block (it removes files): call this from a blocking thread. Admission does not
     /// evict its own store: the evictor makes the room as the cells of the work are fetched.
     pub fn reserve(&self, estimate: u64) -> Result<Reservation, ReserveError> {
-        let r = self.check(estimate);
+        let r = self
+            .fits_budget(estimate)
+            .and_then(|()| self.check(Bytes::Estimate(estimate)));
+        self.counted(r)
+    }
+
+    /// The charge of a job of `estimate` bytes on the manager's account of
+    /// [`Resource::CacheReserved`], for a caller that admits the job's bytes together with what
+    /// else it needs ([`Manager::admit`], a mount: its bytes, descriptors and memory in one
+    /// request) and then gives the reservation to [`Admission::adopt`]. Refused, and counted, as
+    /// [`ReserveError::Oversize`] when the estimate exceeds the budget: such a job never fits, so
+    /// it is refused before it would wait.
+    pub fn charge(&self, estimate: u64) -> Result<Charge, ReserveError> {
+        let r = self
+            .fits_budget(estimate)
+            .map(|()| Charge::of(Resource::CacheReserved, estimate));
+        self.counted(r)
+    }
+
+    /// Admits the job whose bytes `reserved` holds of [`Resource::CacheReserved`], a reservation
+    /// of this admission's manager that charged them already ([`Admission::charge`]): the device
+    /// is checked as [`Admission::reserve`] checks it, the room attached with
+    /// [`share_room`](Self::share_room) asked as it asks it, and the job refused, and counted, with
+    /// [`ReserveError::Enospc`] when the device cannot hold the reserved bytes, `reserved` then
+    /// released; [`ReserveError::Device`] when the device cannot be read. The reservation it gives
+    /// releases what `reserved` holds when dropped. It may block, as [`Admission::reserve`] may.
+    pub fn adopt(
+        &self,
+        reserved: tierstore_limits::Reservation,
+    ) -> Result<Reservation, ReserveError> {
+        let r = self.check(Bytes::Reserved(reserved));
+        self.counted(r)
+    }
+
+    /// Counts `refusal`, the manager's refusal of a request whose charge held a job's bytes
+    /// ([`Admission::charge`]), as a refusal of the admission for `budget` when it was for want of
+    /// [`Resource::CacheReserved`], as [`Admission::reserve`] counts one; the manager counts it on
+    /// the account of its resource already.
+    pub fn count_refusal(&self, refusal: &Refusal) {
+        if refusal.resource == Resource::CacheReserved {
+            self.inner
+                .metrics
+                .admission_refusals_total
+                .inc(AdmissionReason::Budget);
+        }
+    }
+
+    /// `r`, its refusal counted by reason.
+    fn counted<T>(&self, r: Result<T, ReserveError>) -> Result<T, ReserveError> {
         if let Err(e) = &r
             && let Some(reason) = e.reason()
         {
@@ -243,35 +312,18 @@ impl Admission {
         r
     }
 
-    /// The charge of a job of `estimate` bytes on the manager's account of
-    /// [`Resource::CacheReserved`] (stub).
-    pub fn charge(&self, estimate: u64) -> Result<Charge, ReserveError> {
-        let _ = estimate;
-        Ok(Charge::EMPTY)
-    }
-
-    /// Admits the job whose bytes `reserved` holds (stub: refused).
-    pub fn adopt(
-        &self,
-        reserved: tierstore_limits::Reservation,
-    ) -> Result<Reservation, ReserveError> {
-        Err(ReserveError::Oversize {
-            estimate: reserved.charge().get(Resource::CacheReserved),
-            budget: 0,
-        })
-    }
-
-    /// Counts `refusal` (stub: counts nothing).
-    pub fn count_refusal(&self, refusal: &Refusal) {
-        let _ = refusal;
-    }
-
-    fn check(&self, estimate: u64) -> Result<Reservation, ReserveError> {
+    /// [`ReserveError::Oversize`] when `estimate` exceeds the budget.
+    fn fits_budget(&self, estimate: u64) -> Result<(), ReserveError> {
         let budget = self.inner.config.budget_bytes;
         if estimate > budget {
             return Err(ReserveError::Oversize { estimate, budget });
         }
-        let mut refused = match self.admit(estimate) {
+        Ok(())
+    }
+
+    /// `bytes` admitted, after the room was asked for what the device lacks, or why not.
+    fn check(&self, mut bytes: Bytes) -> Result<Reservation, ReserveError> {
+        let mut refused = match self.admit(&mut bytes) {
             Ok(reservation) => return Ok(reservation),
             Err(refused) => refused,
         };
@@ -281,7 +333,7 @@ impl Admission {
         // Asked again only after an ask that made the device give more (see `reserve`).
         while let Some(short) = refused.short {
             room(short.free);
-            refused = match self.admit(estimate) {
+            refused = match self.admit(&mut bytes) {
                 Ok(reservation) => return Ok(reservation),
                 Err(refused) => refused,
             };
@@ -295,9 +347,12 @@ impl Admission {
         Err(refused.error)
     }
 
-    /// One look at the account: `estimate` charged, or why not.
-    fn admit(&self, estimate: u64) -> Result<Reservation, Refused> {
+    /// One look at the account: `bytes` charged (or, reserved already, kept), or why not. On a
+    /// refusal, `bytes` is what to look with again: a reservation given is put back, an
+    /// estimate's charge is released.
+    fn admit(&self, bytes: &mut Bytes) -> Result<Reservation, Refused> {
         let inner = &self.inner;
+        let estimate = bytes.estimate();
         // The device and the store are read before the account is taken: neither is
         // serialised with other admissions, only the account is.
         let free = inner
@@ -316,15 +371,21 @@ impl Admission {
             .saturating_add(inner.store.closed_bytes());
 
         let turn = inner.turn();
-        let charge = Charge::of(Resource::CacheReserved, estimate);
-        let reserved = inner
-            .limits
-            .try_reserve(&charge)
-            .map_err(|over| ReserveError::Budget(over.refusal(Why::Full)))?;
+        // Taken out of `bytes`, which holds the estimate meanwhile.
+        let (reserved, given) = match mem::replace(bytes, Bytes::Estimate(estimate)) {
+            Bytes::Reserved(reserved) => (reserved, true),
+            Bytes::Estimate(_) => {
+                let charge = Charge::of(Resource::CacheReserved, estimate);
+                let reserved = inner
+                    .limits
+                    .try_reserve(&charge)
+                    .map_err(|over| ReserveError::Budget(over.refusal(Why::Full)))?;
+                (reserved, false)
+            }
+        };
         let wanted = inner.held();
         if wanted > available {
-            drop(reserved);
-            return Err(Refused {
+            let refused = Refused {
                 error: ReserveError::Enospc {
                     estimate,
                     held: wanted.saturating_sub(estimate),
@@ -335,7 +396,12 @@ impl Admission {
                     free: free.saturating_add(wanted - available),
                     available,
                 }),
-            });
+            };
+            // A reservation given is kept for the next look; an estimate's charge is released.
+            if given {
+                *bytes = Bytes::Reserved(reserved);
+            }
+            return Err(refused);
         }
         inner.metrics.held_bytes.set((), wanted as f64);
         drop(turn);

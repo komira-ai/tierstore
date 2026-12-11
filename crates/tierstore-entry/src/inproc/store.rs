@@ -40,7 +40,10 @@
 //! open entry is unused (another pass is letting go of it); and when no entry is closing and every
 //! open entry is in use, it is refused with [`EntryError::Budget`], which names the resource, its
 //! budget, what is held and in use and what the entry needed, nothing made or locked, and counted
-//! once, by the store ([`OpenCounts::refused`]) and the manager.
+//! once, by the store ([`OpenCounts::refused`]) and the manager. An open on behalf of a holder
+//! whose mount was admitted as a whole ([`EntryStore::open_as`]) draws its entry's charge from the
+//! mount's pool instead (`pooled.rs`), and a holder's drop ([`EntryStore::drop_holder`],
+//! [`EntryStore::drop_holder_on`]) asks the mounts that wait for room to make it again.
 
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, btree_map};
@@ -55,7 +58,7 @@ use tierstore_fetch_api::holds::check_groups;
 use tierstore_fetch_api::ids::{HolderId, PackId, PackKey, PackRoot};
 use tierstore_fetch_api::page::{CounterRegion, StatePageLayout};
 use tierstore_journal::{BootId, DirFiles, EntryFiles, FileKind};
-use tierstore_limits::{Charge, KindId, Lease, Manager, Reservation, Resource, Why};
+use tierstore_limits::{Charge, KindId, Lease, Manager, Owner, Reservation, Resource, Why};
 
 use super::charge::{FDS_PER_ENTRY, On, cost_of};
 use super::closed::{self, Closed};
@@ -64,6 +67,7 @@ use super::fold_hooks::{FoldHooks, Step};
 use super::held::Held;
 use super::holes::REMOVAL_ORDER;
 use super::kind::OpenEntries;
+use super::pooled;
 use super::{InProcEntry, lock};
 use crate::layout::{StoreError, entry_dir, packs_dir, region_end, unlink};
 
@@ -216,6 +220,8 @@ pub struct InProcStore {
     open_most: usize,
     /// The opens refused at the budget.
     refused: AtomicU64,
+    /// The opens on behalf of a holder that went beyond its mount's pool.
+    beyond_pool: AtomicU64,
     /// What the entries are charged on ([`InProcStore::with_limits`]).
     limits: Limits,
     #[cfg(test)]
@@ -248,6 +254,7 @@ impl InProcStore {
             holders: Mutex::new(BTreeMap::new()),
             open_most: usize::MAX,
             refused: AtomicU64::new(0),
+            beyond_pool: AtomicU64::new(0),
             limits,
             #[cfg(test)]
             hooks: FoldHooks::default(),
@@ -310,10 +317,11 @@ impl InProcStore {
     }
 
     /// The opens of a new entry on behalf of a holder ([`EntryStore::open_as`]) whose mount's pool
-    /// did not cover the entry's charge, so far.
+    /// did not cover the entry's charge, so far: the mount's estimate was short (a mistake of the
+    /// estimate), and the open reserved its charge as any other open does.
     #[must_use]
     pub fn opens_beyond_pool(&self) -> u64 {
-        0
+        self.beyond_pool.load(Ordering::Relaxed)
     }
 
     /// The directory of the entries.
@@ -672,12 +680,15 @@ impl Drop for Closing {
     }
 }
 
-impl EntryStore for InProcStore {
-    /// An open of a pack a let-go is closing waits until it is closed ([`Entries::closing`]),
-    /// then opens it again. An open of a pack that is not open whose entry's charge does not fit
-    /// the budget makes room, waits for a close in flight, or is refused (module docs); one whose
-    /// charge fits waits for no let-go.
-    fn open(&self, spec: &EntrySpec) -> Result<Arc<dyn Entry>, EntryError> {
+impl InProcStore {
+    /// [`EntryStore::open`], or [`EntryStore::open_as`] with `pool` the owner of the holder's pool:
+    /// a new entry's charge is drawn from that pool if it covers it, once; a pack open already
+    /// gives back what the pool held for it (`pooled.rs`).
+    fn open_for(
+        &self,
+        spec: &EntrySpec,
+        mut pool: Option<Owner>,
+    ) -> Result<Arc<dyn Entry>, EntryError> {
         let layout = StatePageLayout::for_pack(spec.size);
         let manager = &self.limits.manager.0;
         // The reservation a round of room-making gave, and whether one ran.
@@ -697,6 +708,7 @@ impl EntryStore for InProcStore {
                         existing: e.size(),
                     });
                 }
+                pooled::give_back(manager, pool, spec.size);
                 return Ok(e.clone());
             }
             let Some(layout) = layout else {
@@ -708,8 +720,10 @@ impl EntryStore for InProcStore {
             // A pack held by name at another size is refused before anything is reserved.
             map.held.named.check(&spec.pack, spec.size)?;
             let cost = cost_of(&layout);
+            // The pool is drawn on once: an open past it reserves as any other open does.
             let over = match reserved
                 .take()
+                .or_else(|| pooled::draw(manager, pool.take(), &cost, &self.beyond_pool))
                 .map_or_else(|| manager.try_reserve_uncounted(&cost), Ok)
             {
                 Ok(reservation) => break (reservation, layout),
@@ -753,6 +767,25 @@ impl EntryStore for InProcStore {
         let entry = InProcEntry::open(spec, layout, (&dir, &stem), self.boot, self.punch, charge)?;
         Self::put_open(&mut map, spec.pack.clone(), entry.clone());
         Ok(entry)
+    }
+}
+
+impl EntryStore for InProcStore {
+    /// An open of a pack a let-go is closing waits until it is closed ([`Entries::closing`]),
+    /// then opens it again. An open of a pack that is not open whose entry's charge does not fit
+    /// the budget makes room, waits for a close in flight, or is refused (module docs); one whose
+    /// charge fits waits for no let-go.
+    fn open(&self, spec: &EntrySpec) -> Result<Arc<dyn Entry>, EntryError> {
+        self.open_for(spec, None)
+    }
+
+    /// [`EntryStore::open`] on behalf of `holder`: an entry the open makes draws its charge from
+    /// the pool of `holder`'s mount on the store's manager, when the pool covers it, and is then
+    /// never refused nor makes room; the entry of a pack open already is given as `open` gives it,
+    /// and what the pool held for it goes back to the budgets at once (`pooled.rs`). With no pool
+    /// for `holder`, or one that does not cover the entry, it is `open`.
+    fn open_as(&self, spec: &EntrySpec, holder: HolderId) -> Result<Arc<dyn Entry>, EntryError> {
+        self.open_for(spec, Some(pooled::owner_of(holder)))
     }
 
     fn get(&self, pack: &PackId) -> Option<Arc<dyn Entry>> {
@@ -883,6 +916,8 @@ impl EntryStore for InProcStore {
         };
         // One entry per pack; a store does not hold 2^32 of them.
         let open = entries.iter().filter(|e| self.forget(e, holder)).count() as u32;
+        // An entry the holder let go of may be what a mount that waits for room lacks.
+        self.limits.manager.0.note_unused();
         open.saturating_add(not_open)
     }
 
@@ -895,15 +930,20 @@ impl EntryStore for InProcStore {
     /// use of its charge, nothing on disk.
     fn drop_holder_on(&self, holder: HolderId, packs: &[PackId]) -> u32 {
         lock(&self.holders).remove(&holder);
-        let mut map = lock(&self.map.entries);
-        let not_open = map.held.named.forget_on(holder, packs);
-        let released = packs
-            .iter()
-            .filter_map(|pack| map.open.get(pack))
-            .filter(|e| self.forget(e, holder))
-            .count();
-        // At most one entry per pack named; a mount does not open 2^32 packs.
-        (released as u32).saturating_add(not_open)
+        let released = {
+            let mut map = lock(&self.map.entries);
+            let not_open = map.held.named.forget_on(holder, packs);
+            let released = packs
+                .iter()
+                .filter_map(|pack| map.open.get(pack))
+                .filter(|e| self.forget(e, holder))
+                .count();
+            // At most one entry per pack named; a mount does not open 2^32 packs.
+            (released as u32).saturating_add(not_open)
+        };
+        // An entry the holder let go of may be what a mount that waits for room lacks.
+        self.limits.manager.0.note_unused();
+        released
     }
 
     /// Under the map of entries: a pack that is open is held in its entry, one that is not (closed,

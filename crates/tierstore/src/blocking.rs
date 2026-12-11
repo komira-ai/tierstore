@@ -360,8 +360,12 @@ pub(crate) struct WorkLane;
 
 impl tierstore_limits::Blocking for WorkLane {
     fn run(&self, job: Box<dyn FnOnce() + Send>) -> tierstore_limits::BoxFuture {
-        drop(job);
-        Box::pin(async {})
+        let spawned = spawn_work(job);
+        Box::pin(async move {
+            // A job that panicked, or a runtime that shut down first: the manager's request then
+            // waits as one that made no room.
+            let _ = spawned.await;
+        })
     }
 }
 

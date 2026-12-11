@@ -33,20 +33,42 @@ use std::pin::pin;
 use std::task::Poll;
 
 use futures::future::BoxFuture;
+#[cfg(target_os = "linux")]
+use tierstore_entry::inproc::open_charge;
 use tierstore_evict::Reservation;
+#[cfg(target_os = "linux")]
+use tierstore_evict::ReserveError;
+#[cfg(target_os = "linux")]
+use tierstore_fetch_api::ids::HolderId;
+#[cfg(target_os = "linux")]
+use tierstore_limits::{Charge, Manager, Owner, Refusal, Resource};
 
 use super::{ServeError, ServedTrees};
 
 /// The descriptors the mount client of this process keeps for each pack of a tree it opened: the
 /// read-only descriptor of the pack's data file and its state memfd, which `open-pack` passes and
 /// the mount holds for its life.
-#[cfg(test)]
+#[cfg(target_os = "linux")]
 pub(super) const CLIENT_FDS_PER_PACK: u64 = 2;
 
 /// How long a mount waits for its turn, on the trees' timer: for another mount of its tree to open
 /// it, then for room in the budgets. Half the time an agent gives a mount before it calls the
 /// mount not ready, so that it hears the refusal and its numbers first.
 pub(super) const ADMIT_WAIT_MS: u64 = 60_000;
+
+/// The charge of a mount whose bytes' charge is `bytes` ([`Admission::charge`]) and whose packs
+/// are `sizes` bytes each: `bytes`, and for each pack what an open of a new entry of it reserves
+/// ([`open_charge`]) and [`CLIENT_FDS_PER_PACK`] descriptors.
+///
+/// [`Admission::charge`]: tierstore_evict::Admission::charge
+#[cfg(target_os = "linux")]
+pub(super) fn charge_of(bytes: Charge, sizes: &[u64]) -> Charge {
+    sizes.iter().fold(bytes, |charge, &size| {
+        charge
+            .saturating_add(&open_charge(size))
+            .and(Resource::Descriptors, CLIENT_FDS_PER_PACK)
+    })
+}
 
 /// What a session holds for its tree: its bytes, reserved from the evictor's admission, and the
 /// descriptors of its mount client's view of its packs (none for a tree read in this process).
@@ -58,11 +80,27 @@ pub(in crate::server) struct Held {
 
 impl Held {
     /// The bytes `bytes` alone.
+    #[cfg(any(target_os = "macos", test))]
     pub(super) fn bytes(bytes: Reservation) -> Self {
         Self {
             _bytes: bytes,
             _client: None,
         }
+    }
+}
+
+/// The pool of a mount's holder on the manager while its tree is opened: dropped, it gives what
+/// the pool still holds back to the budgets (`Manager::refund_pool`).
+#[cfg(target_os = "linux")]
+pub(super) struct Pooled {
+    manager: Manager,
+    owner: Owner,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Pooled {
+    fn drop(&mut self) {
+        self.manager.refund_pool(self.owner);
     }
 }
 
@@ -121,10 +159,73 @@ impl ServedTrees {
         self.timer.sleep_until(deadline)
     }
 
+    /// Admits a mount of a tree whose packs are `sizes` bytes, for the mount client of `holder`,
+    /// waiting until `deadline` at most (module docs): what the session keeps, and the pool the
+    /// mount's opens draw on until it is dropped.
+    ///
+    /// # Errors
+    /// [`ServeError::Refused`] when the admission refuses the tree's bytes (`oversize` at once;
+    /// `enospc` once admitted, the room asked), or the manager refuses them (`budget`);
+    /// [`ServeError::Admit`] when the manager refuses the mount for want of another resource:
+    /// `full` at once when it cannot fit with nothing else held, its queue full, or `deadline`
+    /// reached first; [`ServeError::Open`] when the device check gave no answer.
+    #[cfg(target_os = "linux")]
+    pub(super) async fn admit_mount(
+        &self,
+        sizes: &[u64],
+        holder: HolderId,
+        deadline: u64,
+    ) -> Result<(Held, Pooled), ServeError> {
+        let manager = self.store.limits().clone();
+        let bytes = self.admission.charge(sizes.iter().sum());
+        let charge = charge_of(bytes.map_err(ServeError::Refused)?, sizes);
+        // A mount that cannot fit with nothing else held is told so now, not at its deadline.
+        manager
+            .refuse_beyond_limit(&charge)
+            .map_err(|refusal| self.refused(refusal))?;
+        let mut admitted = manager
+            .admit(&charge, self.give_up(deadline))
+            .await
+            .map_err(|refusal| self.refused(refusal))?;
+        let client = Charge::of(
+            Resource::Descriptors,
+            CLIENT_FDS_PER_PACK * sizes.len() as u64,
+        );
+        let client = admitted.split(&client);
+        let bytes = admitted.take(Resource::CacheReserved);
+        let admission = self.admission.clone();
+        // The device check may ask the room beside it, which removes files and waits for its pass.
+        let bytes = crate::blocking::wait(move || admission.adopt(bytes))
+            .await
+            .map_err(|error| ServeError::Open(error.to_string()))?
+            .map_err(ServeError::Refused)?;
+        let owner = Owner(holder.0);
+        manager.pool(owner, admitted);
+        let held = Held {
+            _bytes: bytes,
+            _client: client,
+        };
+        Ok((held, Pooled { manager, owner }))
+    }
+
+    /// The error of a mount the manager refused for `refusal`, counted by the admission: a
+    /// refusal of the tree's bytes is the admission's (`budget`), as a reservation of them alone
+    /// is refused; any other is the manager's own.
+    #[cfg(target_os = "linux")]
+    fn refused(&self, refusal: Refusal) -> ServeError {
+        self.admission.count_refusal(&refusal);
+        if refusal.resource == Resource::CacheReserved {
+            ServeError::Refused(ReserveError::Budget(refusal))
+        } else {
+            ServeError::Admit(refusal)
+        }
+    }
+
     /// `bytes` reserved from the admission, on a thread of the wait lane: a reservation the device
     /// is short of asks the room beside it, a pass of the local cache's eviction that removes files
     /// and waits for the pass that runs, which is no work for a runtime worker. A thread that
     /// gives no answer is an error of the open.
+    #[cfg(any(target_os = "macos", test))]
     pub(super) async fn reserve(&self, bytes: u64) -> Result<Reservation, ServeError> {
         let admission = self.admission.clone();
         crate::blocking::wait(move || admission.reserve(bytes))

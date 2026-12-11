@@ -80,8 +80,7 @@ pub(super) fn cost_of(layout: &StatePageLayout) -> Charge {
 /// tree as a whole is admitted for this of each of its packs, which its opens draw on.
 #[must_use]
 pub fn open_charge(size: u64) -> Charge {
-    let _ = size;
-    Charge::EMPTY
+    StatePageLayout::for_pack(size).map_or(Charge::EMPTY, |layout| cost_of(&layout))
 }
 
 /// The manager a store charges its entries on, shown by its `Debug` as no more than that.

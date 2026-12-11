@@ -555,8 +555,13 @@ impl Manager {
     ///
     /// A [`Refusal`] ([`Why::Full`]) of the first such resource, with its numbers, counted.
     pub fn refuse_beyond_limit(&self, charge: &Charge) -> Result<(), Refusal> {
-        let _ = charge;
-        Ok(())
+        match charge
+            .parts()
+            .find(|&(resource, n)| n > self.shared.account(resource).limit())
+        {
+            Some((resource, _)) => Err(self.shared.refuse(resource, charge, Why::Full)),
+            None => Ok(()),
+        }
     }
 
     /// Admits a request for the whole of `charge`: at once if it fits; else after letting go of

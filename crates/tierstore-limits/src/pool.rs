@@ -41,8 +41,7 @@ impl Manager {
     /// from its pool only what the pool covers, and reserves what goes beyond it as any request
     /// does.
     pub fn pooled(&self, owner: Owner) -> Option<Charge> {
-        let _ = owner;
-        None
+        self.shared.inner().pools.get(&owner).copied()
     }
 
     /// Gives `charge` of `owner`'s pool back to the budgets now (no more of a resource than the

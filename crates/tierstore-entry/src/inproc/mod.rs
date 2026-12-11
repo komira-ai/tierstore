@@ -44,6 +44,7 @@ pub(crate) mod fold_hooks;
 mod held;
 mod holes;
 pub(crate) mod kind;
+mod pooled;
 mod read;
 mod store;
 
