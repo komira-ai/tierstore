@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use super::copy::Attempt;
 use super::{
-    Action, CommitError, Counts, Group, Hold, Kept, KeptRecord, Passed, Record, Scope, Seq, Waits,
+    Action, CommitError, Counts, DropError, Failure, Group, Hold, Kept, KeptRecord, Passed, Record,
+    Scope, Seq, Waits,
 };
 use crate::entry_reconciler::retry_delay;
 
@@ -182,6 +183,7 @@ impl Queue {
                 self.pass(seq, entry.record, how);
             }
             Attempt::Kept(why) => {
+                self.failed(Failure::of_kept(&why));
                 // A body that does not read back is the node's, not the upstream's answer.
                 self.refusing &= matches!(why, Kept::ReadBack(_));
                 let kept = KeptRecord {
@@ -193,7 +195,8 @@ impl Queue {
                 entry.state = State::Kept(why);
                 self.records.insert(seq, entry);
             }
-            Attempt::Retry(_) => {
+            Attempt::Retry(error) => {
+                self.failed(Failure::of_retry(&error));
                 self.refusing = true;
                 self.counts.failed_attempts += 1;
                 if self.deleted_later(&entry.record.key, seq) {
@@ -261,17 +264,12 @@ impl Queue {
         }
     }
 
+    /// The records kept for the operator, in sequence order.
     pub(super) fn kept(&self) -> Vec<KeptRecord> {
-        let records = self.records.iter();
-        let kept = records.filter_map(|(&seq, entry)| match &entry.state {
-            State::Kept(why) => Some(KeptRecord {
-                seq,
-                key: entry.record.key.clone(),
-                why: why.clone(),
-            }),
-            State::Waiting { .. } | State::InFlight => None,
-        });
-        kept.collect()
+        self.kept
+            .values()
+            .map(|(_, record)| record.clone())
+            .collect()
     }
 
     pub(super) fn refusing(&self) -> bool {
@@ -292,6 +290,24 @@ impl Queue {
         true
     }
 
+    /// Passes the record `seq`, which is kept, as dropped, and gives it as it was kept.
+    pub(super) fn drop_kept(&mut self, seq: Seq) -> Result<KeptRecord, DropError> {
+        let Some(entry) = self.records.remove(&seq) else {
+            return Err(DropError::NotHeld);
+        };
+        let State::Kept(why) = &entry.state else {
+            self.records.insert(seq, entry);
+            return Err(DropError::NotKept);
+        };
+        let dropped = KeptRecord {
+            seq,
+            key: entry.record.key.clone(),
+            why: why.clone(),
+        };
+        self.pass(seq, entry.record, Passed::Dropped);
+        Ok(dropped)
+    }
+
     pub(super) fn unpassed(&self) -> usize {
         self.records.len()
     }
@@ -302,6 +318,12 @@ impl Queue {
 
     pub(super) fn take_passed(&mut self) -> Vec<(Seq, Passed)> {
         std::mem::take(&mut self.passed)
+    }
+
+    /// Counts an attempt that failed for `why`.
+    fn failed(&mut self, why: Failure) {
+        let count = &mut self.counts.failures[why as usize];
+        *count = count.saturating_add(1);
     }
 
     fn is_waiting(&self, seq: Seq) -> bool {
@@ -341,6 +363,7 @@ impl Queue {
             Passed::Cancelled => &mut self.counts.cancelled,
             Passed::Deleted => &mut self.counts.deleted,
             Passed::Lost => &mut self.counts.lost,
+            Passed::Dropped => &mut self.counts.dropped,
         };
         *count += 1;
         self.passed.push((seq, how));

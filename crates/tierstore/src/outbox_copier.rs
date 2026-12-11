@@ -43,6 +43,10 @@
 //! - **A lost record** (6.2). A record the outbox finds it lost (its lane file failed a sync and
 //!   it does not read back) is passed as [`Passed::Lost`] and never sent, unless its copy is in
 //!   flight ([`Copier::lose`]).
+//! - **A dropped record** (5.2). The operator drops a record that is kept ([`Copier::drop_kept`]):
+//!   it passes as [`Passed::Dropped`], never sent, and the records behind it go on.
+//! - **Failures** (7.2). Each attempt that does not end with the record passed is counted by why
+//!   ([`Failure`], [`Counts::failures`]).
 //!
 //! - **Stopping** (6.5). At a hand-over of the cache lock, or when the cache loses it, the copier
 //!   is told to stop ([`Copier::stop`]): it starts no copy from then on, a record waiting for a
@@ -71,10 +75,14 @@ use crate::{Backend, Clock, Error, PartBody, Sleeper, TreeDigest};
 mod copy;
 #[cfg(test)]
 mod copy_tests;
+mod failure;
+#[cfg(test)]
+mod failure_tests;
 mod queue;
 #[cfg(test)]
 mod queue_tests;
 
+pub(crate) use failure::Failure;
 use queue::Queue;
 
 /// The sequence number of an outbox record: the order records were committed in. Numbers start at
@@ -158,6 +166,8 @@ pub(crate) enum Passed {
     Deleted,
     /// It was lost on the node before it was sent: its bytes do not read back (6.2).
     Lost,
+    /// It was kept, and the operator dropped it: it was never sent (5.2).
+    Dropped,
 }
 
 /// Why a record is kept for the operator: it holds its key and its group until it is dropped.
@@ -235,8 +245,13 @@ pub(crate) struct Counts {
     pub(crate) deleted: u64,
     /// Records passed as [`Passed::Lost`].
     pub(crate) lost: u64,
+    /// Records passed as [`Passed::Dropped`].
+    pub(crate) dropped: u64,
     /// Attempts that failed and are tried again.
     pub(crate) failed_attempts: u64,
+    /// Every attempt that failed, those kept for the operator included, by why: the place of a
+    /// [`Failure`] is `Failure as usize`.
+    pub(crate) failures: [u64; Failure::ALL.len()],
 }
 
 /// The settings of a copier (`docs/design/ack-levels.md` section 14).
@@ -262,6 +277,17 @@ impl Default for CopierConfig {
             max_records: NonZeroUsize::MIN.saturating_add(999_999),
         }
     }
+}
+
+/// Why a record was not dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum DropError {
+    /// The copier holds no record of this number that has not passed.
+    #[error("no record of that number that has not passed")]
+    NotHeld,
+    /// The record has not passed, and is not kept.
+    #[error("the record is not kept: only a kept record is dropped")]
+    NotKept,
 }
 
 /// Why a record was not taken.
@@ -390,13 +416,6 @@ impl Copier {
     }
 
     /// The records kept for the operator, in sequence order.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the report and `tierstore outbox list` of slice 8 of docs/design/ack-levels.md read it; only its tests do before then"
-        )
-    )]
     pub(crate) fn kept(&self) -> Vec<KeptRecord> {
         self.queue().kept()
     }
@@ -406,7 +425,7 @@ impl Copier {
         not(test),
         expect(
             dead_code,
-            reason = "the gauges of slice 8 of docs/design/ack-levels.md read it; only its tests do before then"
+            reason = "the outbox counts the records it holds itself; only the tests read the copier's count"
         )
     )]
     pub(crate) fn unpassed(&self) -> usize {
@@ -414,13 +433,6 @@ impl Copier {
     }
 
     /// What the copier has done.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the metrics of slice 8 of docs/design/ack-levels.md read it; only its tests do before then"
-        )
-    )]
     pub(crate) fn counts(&self) -> Counts {
         self.queue().counts()
     }
@@ -440,6 +452,20 @@ impl Copier {
             self.moved();
         }
         lost
+    }
+
+    /// Drops the record `seq`, which is kept for the operator: it passes as [`Passed::Dropped`],
+    /// never sent, and the records of its key and its group behind it go on. The record, as it
+    /// was kept.
+    ///
+    /// # Errors
+    /// [`DropError::NotHeld`] when no record `seq` has not passed; [`DropError::NotKept`] when it
+    /// has, and it is waiting or in flight.
+    pub(crate) fn drop_kept(&self, seq: Seq) -> Result<KeptRecord, DropError> {
+        let dropped = self.queue().drop_kept(seq)?;
+        self.wake.notify_one();
+        self.moved();
+        Ok(dropped)
     }
 
     /// The records that passed since the last call, in the order they passed, each with how: the

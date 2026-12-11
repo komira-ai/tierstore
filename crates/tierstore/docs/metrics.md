@@ -1511,6 +1511,52 @@ The share of the commits' time that is their upload, over an hour:
 sum(increase(tierstore_fs_put_commit_part_seconds_sum{part="upload",outcome="ok"}[1h])) / sum(increase(tierstore_fs_put_commit_seconds_sum{outcome="ok"}[1h]))
 ```
 
+### Cache node: the outbox
+
+A cache node with `[local_cache.outbox]` shows these families in the cache's block, each with a
+`# TYPE` line and a sample for every value of its label, whether or not anything has been counted.
+A node without an outbox shows none of them. The outbox holds the writes a node has answered at
+`page` or `disk` and not yet copied to its upstream (its records), and copies them in the order
+they were written. No prefix is open to write-behind in this release (`writers = "node"` is still
+refused at load), so the gauges stay at 0 and the counters of copies, losses and barriers stay at
+0 too; the answers and the writes that went through are counted from the first write.
+
+| name | type | labels | what it says |
+|---|---|---|---|
+| `tierstore_outbox_acks_total` | counter | `level`: `page`, `disk`, `hot`, `cold` | the `PUT`s and `DELETE`s of an object answered 2xx, by the level the answer's `x-tierstore-ack` names; an answer that names none is counted at the level the node's writes reach. A part of a multipart upload, a `DeleteObjects` call as a whole and an answer that is not 2xx are not counted; each key of a `DeleteObjects` that is deleted is counted |
+| `tierstore_outbox_unpassed_records` | gauge | none | the records not yet copied to the upstream, those kept for the operator included |
+| `tierstore_outbox_unpassed_bytes` | gauge | none | the bytes of the bodies of those records: what is left to copy |
+| `tierstore_outbox_lane_bytes` | gauge | none | the bytes of the outbox's lane files on disk, which the outbox's byte bound (`local_cache.outbox.budget`, `high_water`) is judged on |
+| `tierstore_outbox_oldest_unpassed_seconds` | gauge | none | the age of the oldest record not yet copied: how far the copies lag behind the answers; 0 when none is held |
+| `tierstore_outbox_copy_seconds` | histogram | `le` on `_bucket` | one sample per record that reached the upstream (created, found the same, or a delete that landed): the seconds from its commit to the upstream's answer; a record found at the start counts from the start |
+| `tierstore_outbox_copy_seconds_bucket` | counter | `le` | the copies at or under `le` seconds; the buckets are those of `tierstore_request_to_start_seconds` |
+| `tierstore_outbox_copy_seconds_sum` | counter | none | their seconds |
+| `tierstore_outbox_copy_seconds_count` | counter | none | the copies sampled |
+| `tierstore_outbox_passed_total` | counter | `outcome`: `created`, `same`, `cancelled`, `deleted` | the records that left the outbox without loss: copied as a new key (`created`), found the same bytes already upstream (`same`), a put made needless by a delete of its key behind it (`cancelled`), a delete that landed upstream (`deleted`). A record that is dropped or lost is not passed: it counts in `tierstore_outbox_lost_records_total` |
+| `tierstore_outbox_copy_failures_total` | counter | `reason`: `unavailable`, `slow_down`, `upstream_conflict`, `full`, `not_found`, `refused`, `read_back`, `exists` | the attempts to copy a record that failed, each counted once, by the reason: the upstream did not answer (`unavailable`), asked to slow down (`slow_down`), answered 409 (`upstream_conflict`), had no room (`full`), did not find what the copy needed (`not_found`), refused it for good (`refused`); the record's body did not read back from the lane (`read_back`); a copy that must create the key found other bytes there (`exists`, the record is kept as a conflict). The retried reasons count each retry |
+| `tierstore_outbox_kept_records` | gauge | none | the records kept for the operator: a conflict or a refusal, which no retry changes, holding the barriers of its order group until it is dropped |
+| `tierstore_outbox_written_through_total` | counter | `reason`: `bytes`, `records`, `age`, `sync_failed`, `not_open`, `unreadable` | the writes that asked for `page` or `disk` and were written through to the upstream and answered at `hot` instead: the lane files are past `high_water` (`bytes`), the records are at `max_records` (`records`), the oldest record is older than `max_age` (`age`), a sync of a lane file failed (`sync_failed`), the key is under no prefix open to write-behind (`not_open`: today every such write), or the outbox holds a record of a kind this release cannot read (`unreadable`) |
+| `tierstore_outbox_barrier_waits_total` | counter | `outcome`: `passed`, `deadline`, `kept` | the barriers and flushes that waited for the records before them: every record passed (`passed`), the deadline (`outbox.barrier_wait`, or the flush's) came first (`deadline`), a record they waited for is kept for the operator (`kept`) |
+| `tierstore_outbox_dropped_total` | counter | `why`: `torn` | the lane files cut at a bad record when the outbox was opened; the records before the cut are kept |
+| `tierstore_outbox_lost_records_total` | counter | `why`: `sync_failed`, `read_back`, `missing_at_start`, `dropped`, `fenced` | the records the node had answered and lost: those a failed sync left suspect and that did not read back (`sync_failed`), whose body did not read back when copied (`read_back`), that the last report lists and the outbox at start lacked (`missing_at_start`), that the operator dropped (`dropped`); `fenced` is kept at 0, since no record is fenced before the claims of a prefix exist |
+
+What they do not count:
+
+- A read of the outbox, a write that is not a `PUT` or `DELETE` of an object, and a write refused before it is answered.
+- A write that goes through for a reason of the table above is still an answer: it is counted in `tierstore_outbox_acks_total` at the level it was answered, `hot`.
+
+Records waiting to be copied, and the age of the oldest, which a healthy node keeps low:
+
+```promql ignore (queries need a live Prometheus)
+max by (instance) (tierstore_outbox_oldest_unpassed_seconds)
+```
+
+Records lost, over a day, which must stay at 0:
+
+```promql ignore (queries need a live Prometheus)
+sum by (instance, why) (increase(tierstore_outbox_lost_records_total[1d]))
+```
+
 ## Cache queries (v1)
 
 All of these use a `5m` window. Every `sum` is outside the `rate`. Shorten the window to see a

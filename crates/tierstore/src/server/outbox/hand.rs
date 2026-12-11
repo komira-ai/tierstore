@@ -86,8 +86,8 @@ impl Outbox {
         }
     }
 
-    /// Whether this outbox takes writes: it was not stopped.
-    #[cfg(test)]
+    /// Whether this outbox takes writes: it was not stopped. The report is written only while it
+    /// does.
     pub(crate) fn takes_writes(&self) -> bool {
         !self.shared.state().stopped
     }

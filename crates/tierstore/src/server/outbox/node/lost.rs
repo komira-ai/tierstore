@@ -19,6 +19,7 @@
 
 use std::sync::atomic::Ordering;
 
+use super::ledger::{LostRecord, LostWhy};
 use super::{Held, Shared, take_out};
 use crate::outbox_copier::{Copier, Seq};
 
@@ -41,7 +42,11 @@ impl Shared {
                 );
                 continue;
             }
-            self.counted.lost.fetch_add(1, Ordering::Relaxed);
+            self.ledger.lose(LostRecord {
+                seq,
+                key: key.clone(),
+                why: LostWhy::SyncFailed,
+            });
             tracing::error!(
                 "tierstore: outbox: record {seq} of {key} is lost: a sync of its lane file failed, and it does not read back ({why})"
             );

@@ -83,6 +83,16 @@ impl AckLevel {
     }
 }
 
+impl From<Level> for AckLevel {
+    /// The level of a write behind.
+    fn from(level: Level) -> Self {
+        match level {
+            Level::Page => Self::Page,
+            Level::Disk => Self::Disk,
+        }
+    }
+}
+
 /// The level the request asks for in its header, if it has the header.
 fn asked(headers: &HeaderMap) -> Result<Option<AckLevel>, S3Error> {
     let mut values = headers.get_all(HEADER).iter();
@@ -145,7 +155,9 @@ fn level_of(
 /// What `dispatch` answers to the request `parts` of `target` on a server with the settings
 /// `config`, naming in its header the level a write reached (`level_of`); a request whose level
 /// is refused is answered with the refusal, and `dispatch` is not called, so no body is read.
-/// `dispatch` is told where a `PUT` or `DELETE` of an object goes ([`Route`]).
+/// `dispatch` is told where a `PUT` or `DELETE` of an object goes ([`Route`]). On a node with an
+/// outbox, each such write that is answered 2xx counts in `tierstore_outbox_acks_total` under
+/// the level its answer names, or the level the node's writes reach when it names none.
 ///
 /// # Errors
 /// The refusal of `level_of`, or the error `dispatch` answers with.
@@ -160,6 +172,7 @@ where
 {
     let level = level_of(config, parts, &target)?;
     let writes = matches!(parts.method, Method::PUT | Method::DELETE);
+    let acks = counting(config).filter(|_| is_object_write(parts, &target));
     let route = match &target {
         Target::Object(key) if writes => {
             let asked = asked(&parts.headers)?;
@@ -170,9 +183,36 @@ where
         }
         _ => Route::default(),
     };
-    dispatch(target, route)
-        .await
-        .map(|answer| stamped(answer, level))
+    let answer = stamped(dispatch(target, route).await?, level);
+    if let Some((outbox, reached)) = acks
+        && answer.status().is_success()
+    {
+        let named = answer
+            .headers()
+            .get(HEADER)
+            .and_then(|name| name.to_str().ok());
+        outbox.acked(named.and_then(AckLevel::named).unwrap_or(reached));
+    }
+    Ok(answer)
+}
+
+/// The outbox of the node, if its cache has one, and the level the node's writes reach: what a
+/// `PUT` or `DELETE` answered with no level named is counted at.
+pub(in crate::server) fn counting(config: &ServerConfig) -> Option<(Arc<Outbox>, AckLevel)> {
+    let cache = config.cache.as_ref()?;
+    let outbox = cache.outbox()?;
+    Some((Arc::clone(outbox), cache.config().upstream_level))
+}
+
+/// Whether the request `parts` of `target` is a `PUT` or `DELETE` of an object that writes it
+/// whole: not a part of an upload (nor the abort of one), which writes the key only when the
+/// upload is completed.
+fn is_object_write(parts: &Parts, target: &Target) -> bool {
+    let names = parts.uri.query().unwrap_or_default().split('&');
+    let mut names = names.map(|pair| pair.split_once('=').map_or(pair, |(name, _)| name));
+    let multipart = names.any(|name| matches!(name, "partNumber" | "uploadId" | "uploads"));
+    let writes = matches!(parts.method, Method::PUT | Method::DELETE);
+    writes && matches!(target, Target::Object(_)) && !multipart
 }
 
 /// Where a `PUT` or `DELETE` of an object goes: behind, or through after the barrier of its order
@@ -229,7 +269,8 @@ pub(in crate::server) struct WriteBehind {
 /// settings `config`: on a node whose cache owns an outbox that takes writes (it holds the cache
 /// lock), under a prefix open to write-behind, at `page` or `disk`, asked or set by the key's
 /// policy. `None` for a write that goes through, or that the front refuses because another
-/// process owns the outbox (`LocalCache::unowned_open`).
+/// process owns the outbox (`LocalCache::unowned_open`). A write at `page` or `disk` of a key
+/// under no open prefix goes through, and the outbox counts it (`Outbox::not_open`).
 pub(in crate::server) fn behind_of(
     config: &ServerConfig,
     key: &str,
@@ -242,7 +283,11 @@ pub(in crate::server) fn behind_of(
         AckLevel::Hot | AckLevel::Cold => return None,
     };
     let outbox = cache.owned_outbox()?;
-    let open = outbox.open_for(key)?.clone();
+    let Some(open) = outbox.open_for(key).cloned() else {
+        // The write asked for `page` or `disk` and is written through: no prefix is open to it.
+        outbox.not_open();
+        return None;
+    };
     Some(WriteBehind {
         outbox: Arc::clone(outbox),
         behind: Behind { level, open },
@@ -251,10 +296,7 @@ pub(in crate::server) fn behind_of(
 
 /// The name of a level of the outbox, as the header spells it.
 pub(in crate::server) fn level_name(level: Level) -> &'static str {
-    match level {
-        Level::Page => AckLevel::Page.as_str(),
-        Level::Disk => AckLevel::Disk.as_str(),
-    }
+    AckLevel::from(level).as_str()
 }
 
 /// `answer`, naming `level` in its header if there is one and the answer does not name one

@@ -51,8 +51,13 @@ mod node_tests;
 pub(crate) mod replay;
 #[cfg(test)]
 mod replay_tests;
+mod report;
+#[cfg(test)]
+mod report_tests;
 #[cfg(test)]
 mod start_tests;
+#[cfg(test)]
+mod stored_format_tests;
 #[cfg(test)]
 mod testing;
 
