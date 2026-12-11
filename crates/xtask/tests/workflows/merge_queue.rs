@@ -49,7 +49,7 @@ pub enum Gate {
 
 /// The required checks of the merge queue of `main`, by workflow file: how they run for a pull
 /// request and the ids of its jobs. The ruleset that turns the queue on names exactly these jobs
-/// as its required status checks.
+/// as its required status checks (`.github/rulesets/main.json`, held by [`super::ruleset`]).
 pub const REQUIRED: [(&str, Gate, &[&str]); 2] = [
     (
         "beta.yml",

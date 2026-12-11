@@ -31,7 +31,7 @@ of `mac-check.yml` they call, for the same join).
 
 A pull request is merged only when every check of its head commit has passed, but `farm.yml`'s
 `build`, which is advisory (a farm outage turns it red and holds nothing). `main` can take pull
-requests through GitHub's merge queue: a ruleset on `main` with a merge queue rule (merge commits,
+requests through GitHub's merge queue: a ruleset on `main` with a merge queue rule (squash merges,
 up to five pull requests built and merged at once, each group landing only when all of its checks
 are green) and a required status checks rule naming `ci.yml`'s `lint` and `test` and `beta.yml`'s
 `beta-linux-arm64` and `beta-macos-arm64`, the checks of the GitHub Actions app. The queue builds
@@ -54,8 +54,21 @@ required check counts as passed); `beta.yml`'s run on linux-arm64 and macOS unde
 `if: ${{ github.event_name != 'pull_request' }}`, so a pull request reports them as skipped (it runs
 on Linux x86_64 alone) and a queue run runs them, and `red` stands beside them only under its
 condition of `main` alone. A job added to `ci.yml` or `beta.yml` is refused until it is listed there
-and in the ruleset, and the ruleset names exactly the jobs listed there. Without the ruleset,
+and in `.github/rulesets/main.json`, and the file names exactly the jobs listed there. Without the ruleset,
 GitHub requires no check by name and a pull request is merged by hand.
+
+The ruleset's text is `.github/rulesets/main.json`, the body GitHub's REST API takes. GitHub does
+not read the file: the ruleset is set from it by hand, by a maintainer with admin rights on the
+repository, with `gh api --method PUT repos/<owner>/<repo>/rulesets/<id> --input
+.github/rulesets/main.json` (`gh api repos/<owner>/<repo>/rulesets` lists the ids), after a pull
+request that changes it is merged. The workflow lint holds the file to the queue's table
+(`crates/xtask/tests/workflows/ruleset.rs`): it is active on `refs/heads/main`, has the merge queue
+rule, and its one required status checks rule names exactly the required jobs of `merge_queue.rs`,
+each once, of the GitHub Actions app. A required job the ruleset leaves out is not waited for: the
+queue lands a pull request whose run of it failed, and the failure is first seen on `main`, where
+it holds the release. A check it names that no queue run reports holds every queued pull request
+until the queue gives up. `gh api repos/<owner>/<repo>/rulesets/<id>` shows what is set, to compare
+with the file.
 
 Pull requests run on Linux x86_64
 alone (`ci.yml`, `farm.yml`, and `artifacts.yml`'s `linux-x86_64`, `version` and `sums` jobs), because those
