@@ -20,7 +20,8 @@
 //!    number `n` is, and the one before is deleted when it has landed (a failed delete is logged and
 //!    left). A put that fails, or finds the number taken (a report of the same node written by
 //!    another process, or by an earlier put whose answer was lost), is tried again at the next
-//!    tick, at the number after.
+//!    tick, at the number after; the report taken is left, and only the report this node wrote
+//!    is deleted.
 //!
 //! The report is JSON, `format` 1. A reader ignores the fields it does not know, and the node
 //! carries those of the last report it read, at the top level, into the reports it writes
@@ -157,9 +158,27 @@ pub(super) fn key_of(reports: &str, n: u64) -> String {
     format!("{reports}{n:0NUMBER_DIGITS$}")
 }
 
+/// The most bytes of a last report this release reads: 64 KiB, and 2 KiB for each of `report_keys`
+/// (a report names at most that many oldest records and that many losses). A larger one is not
+/// read; it is treated as one that does not read, and its number is kept.
+fn last_report_bound(report_keys: usize) -> u64 {
+    let keys = u64::try_from(report_keys).unwrap_or(u64::MAX);
+    LAST_BASE_BYTES.saturating_add(keys.saturating_mul(LAST_KEY_BYTES))
+}
+
+/// The bytes of a last report besides its keys.
+const LAST_BASE_BYTES: u64 = 64 * 1024;
+
+/// The bytes a last report may have for each of `report_keys`.
+const LAST_KEY_BYTES: u64 = 2 * 1024;
+
+/// The most bytes (serialized) of a field of a later release that is carried; a larger one is
+/// dropped, and logged, so a report does not grow without end.
+const CARRIED_FIELD_BYTES: usize = 64 * 1024;
+
 /// The number of the report `key` names under `reports`, if it names one: the prefix and 20
 /// digits.
-fn number_of(reports: &str, key: &str) -> Option<u64> {
+pub(super) fn number_of(reports: &str, key: &str) -> Option<u64> {
     let digits = key.strip_prefix(reports).unwrap_or(key);
     if digits.len() != NUMBER_DIGITS || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
@@ -189,16 +208,27 @@ impl Last {
     }
 }
 
-/// The number and the bytes of the report with the highest number under `reports`, or none.
-async fn find(outbox: &Outbox, reports: &str) -> Result<Option<(u64, Bytes)>, Error> {
+/// The report with the highest number under `reports`, or none. One larger than
+/// [`last_report_bound`] (by its size in the listing) is not got: it leaves only its number.
+async fn find(outbox: &Outbox, reports: &str) -> Result<Option<Last>, Error> {
     let upstream = outbox.upstream();
     let listed = upstream.list(reports).await?;
-    let numbers = listed.iter().filter_map(|it| number_of(reports, &it.key));
-    let Some(n) = numbers.max() else {
+    let numbered = listed.iter().filter_map(|it| {
+        let n = number_of(reports, &it.key)?;
+        Some((n, it.size))
+    });
+    let Some((n, size)) = numbered.max_by_key(|(n, _)| *n) else {
         return Ok(None);
     };
+    let bound = last_report_bound(outbox.report_keys());
+    if size > bound {
+        tracing::error!(
+            "tierstore: outbox: the last report, number {n}, is {size} bytes, over the {bound} this node reads: it is not read, and what it lists is not checked against the start"
+        );
+        return Ok(Some(Last { n, report: None }));
+    }
     let bytes = upstream.get(&key_of(reports, n), None).await?;
-    Ok(Some((n, bytes)))
+    Ok(Some(Last::of(n, &bytes)))
 }
 
 /// The last report of the node: read again, after the waits of the copier's retries, while the
@@ -208,7 +238,7 @@ async fn read_last(outbox: &Outbox, reports: &str) -> Option<Last> {
     let mut failures = 0_u32;
     loop {
         match find(outbox, reports).await {
-            Ok(found) => return found.map(|(n, bytes)| Last::of(n, &bytes)),
+            Ok(found) => return found,
             Err(error) => {
                 failures = failures.saturating_add(1);
                 tracing::warn!(
@@ -224,25 +254,29 @@ async fn read_last(outbox: &Outbox, reports: &str) -> Option<Last> {
 }
 
 /// The start check (section 9): the records the last report lists that the replay lacks are lost
-/// `missing_at_start`, and the losses it names are named again.
+/// `missing_at_start`, and the losses it names are named again (those whose reason this release
+/// does not know, and those it did not name, are carried as a count).
 fn check_start(outbox: &Outbox, last: &Report) {
-    let carried = last.lost.iter().filter_map(|loss| {
+    let mut unnamed = last.more_lost;
+    let mut carried = Vec::new();
+    for loss in &last.lost {
         let Some(why) = LostWhy::parse(&loss.why) else {
             tracing::warn!(
-                "tierstore: outbox: the last report names record {} of {} lost for {:?}, which this release does not know: it is not named again",
+                "tierstore: outbox: the last report names record {} of {} lost for {:?}, which this release does not know: it is counted among the losses not named",
                 loss.seq,
                 loss.key,
                 loss.why
             );
-            return None;
+            unnamed = unnamed.saturating_add(1);
+            continue;
         };
-        Some(LostRecord {
+        carried.push(LostRecord {
             seq: loss.seq,
             key: loss.key.clone(),
             why,
-        })
-    });
-    outbox.carry_lost(carried.collect());
+        });
+    }
+    outbox.carry_lost(carried, unnamed);
     let Some(replayed) = outbox.take_replayed() else {
         return;
     };
@@ -271,14 +305,25 @@ impl Writer {
     fn after(reports: String, last: Option<Last>) -> Self {
         let n = last.as_ref().map(|last| last.n);
         let mut report = last.and_then(|last| last.report);
+        let mut carried = report
+            .as_mut()
+            .map(|report| std::mem::take(&mut report.extra))
+            .unwrap_or_default();
+        carried.retain(|name, value| {
+            let size = value.to_string().len();
+            let keep = size <= CARRIED_FIELD_BYTES;
+            if !keep {
+                tracing::error!(
+                    "tierstore: outbox: the field {name:?} of the last report is {size} bytes, over the {CARRIED_FIELD_BYTES} this node carries: it is dropped"
+                );
+            }
+            keep
+        });
         Self {
             reports,
             next: n.map_or(1, |n| n.saturating_add(1)),
             previous: n,
-            carried: report
-                .as_mut()
-                .map(|report| std::mem::take(&mut report.extra))
-                .unwrap_or_default(),
+            carried,
             shown: report,
         }
     }
@@ -308,7 +353,6 @@ impl Writer {
             }
             Err(Error::AlreadyExists(_)) => {
                 self.next = n.saturating_add(1);
-                self.previous = Some(n);
             }
             Err(error) => tracing::warn!(
                 "tierstore: outbox: the report number {n} is not written yet: {error}"
@@ -319,7 +363,7 @@ impl Writer {
     /// Puts `report` under its number, only if there is no object there.
     async fn put(&self, outbox: &Outbox, report: &Report) -> Result<(), Error> {
         let key = key_of(&self.reports, report.n);
-        let body = serde_json::to_vec(report).map_err(|error| Error::Other(error.to_string()))?;
+        let body = serde_json::to_vec(report).unwrap_or_default();
         let len = u64::try_from(body.len()).ok();
         let body = stream::iter([Ok(Bytes::from(body))]).boxed();
         outbox.upstream().put_stream(&key, len, body).await
@@ -350,6 +394,8 @@ pub(super) async fn report(outbox: &Outbox) {
     let last = read_last(outbox, &reports).await;
     if let Some(last) = last.as_ref().and_then(|last| last.report.as_ref()) {
         check_start(outbox, last);
+    } else {
+        drop(outbox.take_replayed());
     }
     let mut writer = Writer::after(reports, last);
     loop {

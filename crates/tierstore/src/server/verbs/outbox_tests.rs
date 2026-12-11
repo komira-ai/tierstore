@@ -15,7 +15,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
-use super::{Listing, address, lines, refusal};
+use super::{Listing, address, escaped, lines, refusal};
 use crate::server::config_testing::GOLDEN;
 use crate::server::local_cache::testing::{Rig as CacheRig, wait_until};
 use crate::server::ops::outbox_calls::testing::{CREATE, DISK, Node};
@@ -464,5 +464,33 @@ fn the_address_called_is_the_first_one_on_loopback() {
     assert_eq!(
         address(&[], path),
         Err("node.toml: the file has no s3 interface".to_owned())
+    );
+}
+
+/// A key or a text with a tab, a newline, a carriage return, a backslash or another control
+/// character cannot forge a line or a field: the list, the refusal and `escaped` write each as an
+/// escape, and a plain key is as it was.
+#[test]
+fn control_characters_in_keys_and_texts_are_escaped() {
+    assert_eq!(escaped("wb/plain key"), "wb/plain key");
+    assert_eq!(escaped("a\tb\nc\rd\\e\u{1}"), "a\\tb\\nc\\rd\\\\e\\u{1}");
+    let answer = json!({
+        "unpassed": 1,
+        "kept": [{"seq": 1, "key": "k\n1\tx", "why": "refused", "detail": "no\nkept\t2"}],
+        "lost": [{"seq": 9, "key": "l\nlost\t8", "why": "dropped"}],
+    });
+    let listing: Listing = serde_json::from_value(answer).unwrap();
+    let (out, _) = lines(&listing, false);
+    assert_eq!(
+        out,
+        [
+            "kept\t1\trefused\tk\\n1\\tx\tno\\nkept\\t2",
+            "lost\t9\tdropped\tl\\nlost\\t8"
+        ]
+    );
+    let xml = "<Error><Code>A\tB</Code><Message>x\ny</Message></Error>";
+    assert_eq!(
+        refusal(StatusCode::BAD_REQUEST, xml.as_bytes()),
+        "the node answered 400 Bad Request: A\\tB: x\\ny"
     );
 }

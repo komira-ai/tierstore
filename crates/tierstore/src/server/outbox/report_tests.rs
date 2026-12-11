@@ -658,8 +658,8 @@ async fn a_report_that_cannot_be_deleted_is_left_and_logged() {
 }
 
 /// A report whose number another writer took (the put is refused as existing) is not written
-/// over: the loop goes on at the next number at the next tick, and deletes the report it found
-/// taken once its own has landed.
+/// over: the loop goes on at the next number at the next tick; once its own has landed it deletes
+/// the report it wrote before (number 1), and leaves the one it found taken.
 #[tokio::test]
 async fn a_taken_number_is_passed_at_the_next_tick() {
     let rig = Rig::new();
@@ -687,7 +687,11 @@ async fn a_taken_number_is_passed_at_the_next_tick() {
     );
     steps.go();
     assert_eq!(steps.reached().await, INTERVAL);
-    assert_eq!(rig.numbers().await, [1, 3]);
+    assert_eq!(
+        rig.numbers().await,
+        [2, 3],
+        "our report before is deleted, the taken one is left"
+    );
     assert_eq!(
         rig.read(3).await["oldest"],
         json!([{"seq": 1, "key": "wb/a"}])
@@ -696,7 +700,9 @@ async fn a_taken_number_is_passed_at_the_next_tick() {
 }
 
 /// A reason in a last report that this release does not know is left out of the losses named
-/// again, and logged with its record; the reasons it knows are named.
+/// again, and logged with its record; the reasons it knows are named. The record of the unknown
+/// reason, and the losses the last report did not list (`more_lost`), are carried as a count: the
+/// view, and so every report after, shows them in `more_lost`, and the metrics do not count them.
 #[tokio::test]
 async fn a_loss_of_a_reason_a_later_release_has_is_logged_and_not_named_again() {
     let rig = Rig::new();
@@ -706,6 +712,7 @@ async fn a_loss_of_a_reason_a_later_release_has_is_logged_and_not_named_again() 
             (3, "wb/c", "cut_by_a_later_release"),
             (4, "wb/d", "dropped"),
         ],
+        more_lost: 6,
         ..Shown::default()
     };
     rig.put(1, &last.value()).await;
@@ -716,11 +723,13 @@ async fn a_loss_of_a_reason_a_later_release_has_is_logged_and_not_named_again() 
     assert_eq!(steps.reached().await, INTERVAL);
     assert_eq!(
         log.text(),
-        "tierstore: outbox: the last report names record 3 of wb/c lost for \"cut_by_a_later_release\", which this release does not know: it is not named again\n"
+        "tierstore: outbox: the last report names record 3 of wb/c lost for \"cut_by_a_later_release\", which this release does not know: it is counted among the losses not named\n"
     );
     let named = outbox.view(10).lost;
     assert_eq!(named.len(), 1);
     assert_eq!((named[0].seq, named[0].why), (4, LostWhy::Dropped));
+    assert_eq!(outbox.view(10).more_lost, 1 + 6);
+    assert_eq!(outbox.metrics().lost, [0; 5]);
     stop(task).await;
 }
 
@@ -839,4 +848,95 @@ fn the_report_is_format_1_json_under_a_key_of_20_digits() {
     );
     let parsed: super::report::Report = serde_json::from_value(value.clone()).unwrap();
     assert_eq!(serde_json::to_value(&parsed).unwrap(), value);
+}
+
+/// A node with no readable last report takes the replay anyway, so it is not held for the life
+/// of the process: after the first report the replay is gone.
+#[tokio::test]
+async fn the_replay_is_taken_when_there_is_no_last_report() {
+    let rig = Rig::new();
+    let (outbox, mut steps) = rig.open(|_| {});
+    let task = start(&outbox);
+    assert_eq!(steps.reached().await, INTERVAL);
+    assert_eq!(outbox.take_replayed(), None);
+    stop(task).await;
+}
+
+/// A last report over the bound (64 KiB and 2 KiB a key of `report_keys`) is not read: its error
+/// is logged with its size and the bound, its number is kept (the next report is the next
+/// number), and what it lists is not checked against the start.
+#[tokio::test]
+async fn a_last_report_over_the_bound_is_not_read() {
+    let rig = Rig::new();
+    let mut big = Shown {
+        n: 4,
+        ..Shown::default()
+    }
+    .value();
+    big["pad"] = json!("x".repeat(64 * 1024 + 3 * 2 * 1024));
+    let size = big.to_string().len();
+    rig.put(4, &big).await;
+    let (outbox, mut steps) = rig.open(|settings| settings.report_keys = 3);
+    let log = Logged::default();
+    let _logging = logged(&log, tracing::Level::ERROR);
+    let task = start(&outbox);
+    assert_eq!(steps.reached().await, INTERVAL);
+
+    let bound = 64 * 1024 + 3 * 2 * 1024;
+    assert_eq!(
+        log.text(),
+        format!(
+            "tierstore: outbox: the last report, number 4, is {size} bytes, over the {bound} this node reads: it is not read, and what it lists is not checked against the start\n"
+        )
+    );
+    assert_eq!(rig.numbers().await, [5]);
+    assert!(rig.read(5).await.get("pad").is_none());
+    stop(task).await;
+}
+
+/// A field of a later release over 64 KiB is not carried into the reports, and is logged with its
+/// name and size; a smaller one is.
+#[tokio::test]
+async fn a_carried_field_over_64_kib_is_dropped_and_logged() {
+    let rig = Rig::new();
+    let mut later = Shown {
+        n: 2,
+        ..Shown::default()
+    }
+    .value();
+    let huge = json!("y".repeat(64 * 1024));
+    let size = huge.to_string().len();
+    later["huge"] = huge;
+    later["small"] = json!("kept");
+    rig.put(2, &later).await;
+    let (outbox, mut steps) = rig.open(|settings| settings.report_keys = 1000);
+    put(&outbox, "wb/a", "abc").await;
+    let log = Logged::default();
+    let _logging = logged(&log, tracing::Level::ERROR);
+    let task = start(&outbox);
+    assert_eq!(steps.reached().await, INTERVAL);
+
+    assert_eq!(
+        log.text(),
+        format!(
+            "tierstore: outbox: the field \"huge\" of the last report is {size} bytes, over the 65536 this node carries: it is dropped\n"
+        )
+    );
+    let report = rig.read(3).await;
+    assert_eq!(report["small"], "kept");
+    assert!(report.get("huge").is_none());
+    stop(task).await;
+}
+
+/// A report key of 20 digits above `u64::MAX` is not a report number.
+#[test]
+fn a_key_of_20_digits_above_u64_max_is_not_a_number() {
+    assert_eq!(
+        super::report::number_of("r/", "r/99999999999999999999"),
+        None
+    );
+    assert_eq!(
+        super::report::number_of("r/", "r/00000000000000000007"),
+        Some(7)
+    );
 }

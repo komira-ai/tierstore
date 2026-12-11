@@ -287,6 +287,24 @@ async fn exchange(
     Ok((parts.status, body.to_bytes()))
 }
 
+/// `text` with the characters that would forge a line or a field written as they are: a backslash,
+/// a tab, a newline, a carriage return and every other control character, as `\\`, `\t`, `\n`,
+/// `\r` and `\u{..}`. The key of a record and the text of a node are the node's, and may hold any.
+fn escaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            ch if ch.is_control() => out.extend(ch.escape_default()),
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
 /// The words of a refusal: the status and, when the body is an S3 error document, its code and
 /// message.
 fn refusal(status: StatusCode, body: &[u8]) -> String {
@@ -298,7 +316,10 @@ fn refusal(status: StatusCode, body: &[u8]) -> String {
         found.text().map(str::to_owned)
     };
     match (field("Code"), field("Message")) {
-        (Some(code), Some(message)) => format!("the node answered {status}: {code}: {message}"),
+        (Some(code), Some(message)) => {
+            let (code, message) = (escaped(&code), escaped(&message));
+            format!("the node answered {status}: {code}: {message}")
+        }
         _ => format!("the node answered {status}"),
     }
 }
@@ -324,6 +345,7 @@ fn lines(listing: &Listing, conflicts: bool) -> (Vec<String>, String) {
                 why,
                 detail,
             } = entry;
+            let (key, detail) = (escaped(key), escaped(detail));
             format!("kept\t{seq}\t{why}\t{key}\t{detail}")
         })
         .collect();
@@ -331,6 +353,7 @@ fn lines(listing: &Listing, conflicts: bool) -> (Vec<String>, String) {
         let lost = listing.lost.iter();
         out.extend(lost.map(|entry| {
             let LostEntry { seq, key, why } = entry;
+            let key = escaped(key);
             format!("lost\t{seq}\t{why}\t{key}")
         }));
     }
@@ -375,6 +398,7 @@ async fn drop_record(
     let body = format!("{{\"seq\": {seq}}}");
     let answer: Dropped = front.ask(knobs, "POST", DROP, body.as_bytes()).await?;
     let KeptEntry { seq, key, why, .. } = answer.dropped;
+    let key = escaped(&key);
     let line = format!("dropped record {seq} of {key} (kept as {why}); it is counted lost");
     say(out, &line)
 }

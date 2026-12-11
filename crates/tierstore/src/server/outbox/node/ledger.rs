@@ -7,7 +7,8 @@
 //! list because the design has it; nothing fences a record in this release, so it stays 0.
 //!
 //! The ledger counts every loss by its reason, and names the first `report_keys` of them (the
-//! limit of the report's list); the rest are only counted, and [`Ledger::named`] says how many.
+//! limit of the report's list); the rest are only counted, and [`Ledger::named`] says how many. A count of losses the last report did not name is carried
+//! the same way.
 //! A loss a restart finds in the last report is carried: named again, not counted again, so the
 //! counts are of this process's own findings and the names outlive a restart.
 
@@ -83,6 +84,8 @@ struct State {
     named: Vec<LostRecord>,
     /// The losses past the list.
     more: u64,
+    /// The losses the last report counted and did not name, carried: never counted in `counts`.
+    unnamed: u64,
 }
 
 impl Ledger {
@@ -107,6 +110,12 @@ impl Ledger {
         state.name(record, self.limit);
     }
 
+    /// Carries a count of losses an earlier process did not name, without counting them.
+    pub(super) fn carry_unnamed(&self, count: u64) {
+        let mut state = lock(&self.state);
+        state.unnamed = state.unnamed.saturating_add(count);
+    }
+
     /// The losses of this process by [`LostWhy`].
     pub(super) fn counts(&self) -> [u64; LostWhy::ALL.len()] {
         lock(&self.state).counts
@@ -115,7 +124,10 @@ impl Ledger {
     /// The records named, in the order they came, and how many more there are.
     pub(super) fn named(&self) -> (Vec<LostRecord>, u64) {
         let state = lock(&self.state);
-        (state.named.clone(), state.more)
+        (
+            state.named.clone(),
+            state.more.saturating_add(state.unnamed),
+        )
     }
 }
 

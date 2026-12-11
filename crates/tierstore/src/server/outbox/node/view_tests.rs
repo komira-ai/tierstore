@@ -279,7 +279,8 @@ async fn the_view_names_the_oldest_records_and_counts_all_of_them() {
 
 /// Losses the start check names are counted `missing_at_start` and named; those carried from the
 /// last report are named and not counted; the view lists the first `keys` of them, and the ledger's
-/// own limit (`report_keys`) leaves the rest to the count of those not named.
+/// own limit (`report_keys`) leaves the rest to the count of those not named, to which the count
+/// the last report did not name (here 4) is added; the metrics do not count it.
 #[tokio::test]
 async fn missing_and_carried_losses_are_named_up_to_the_report_keys() {
     let rig = Rig::new();
@@ -291,21 +292,22 @@ async fn missing_and_carried_losses_are_named_up_to_the_report_keys() {
     }
     let line = "tierstore: outbox: record 7 of wb/m is lost: the last report lists it and the outbox at start does not have it";
     assert!(log.text().contains(line), "{}", log.text());
-    outbox.carry_lost(vec![
+    let carried = vec![
         lost(9, "wb/c", LostWhy::SyncFailed),
         lost(10, "wb/d", LostWhy::Dropped),
-    ]);
+    ];
+    outbox.carry_lost(carried, 4);
     let named = vec![
         lost(7, "wb/m", LostWhy::MissingAtStart),
         lost(8, "wb/n", LostWhy::MissingAtStart),
         lost(9, "wb/c", LostWhy::SyncFailed),
     ];
     let view = outbox.view(10);
-    assert_eq!((view.lost.clone(), view.more_lost), (named.clone(), 1));
+    assert_eq!((view.lost.clone(), view.more_lost), (named.clone(), 5));
     assert_eq!(outbox.metrics().lost, [0, 0, 2, 0, 0]);
     let view = outbox.view(2);
     assert_eq!(view.lost, named[..2]);
-    assert_eq!(view.more_lost, 2);
+    assert_eq!(view.more_lost, 6);
 }
 
 /// What the replay found, taken once: the floor, and the sequence number of each record found,

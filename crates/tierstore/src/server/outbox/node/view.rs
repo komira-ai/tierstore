@@ -183,11 +183,13 @@ impl Outbox {
     }
 
     /// Names the losses the last report lists, which an earlier start found: named again, not
-    /// counted again.
-    pub(crate) fn carry_lost(&self, lost: Vec<LostRecord>) {
+    /// counted again, and a count of the losses it did not name, or named for a reason this release
+    /// does not know, which the view adds to its losses not listed.
+    pub(crate) fn carry_lost(&self, lost: Vec<LostRecord>, unnamed: u64) {
         for record in lost {
             self.shared.ledger.carry(record);
         }
+        self.shared.ledger.carry_unnamed(unnamed);
     }
 
     /// What the replay at the open found, once: the next call gives none. Recorded only when the
