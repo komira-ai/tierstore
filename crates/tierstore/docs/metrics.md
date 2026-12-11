@@ -600,10 +600,27 @@ whatever its clients do: a Mac whose upstream has five endpoints holds at most 3
 in all. An upstream
 that is not an S3 store shows each family with no endpoint and every value 0.
 
+The pools also time the requests of both clients, on the process's clock, in three histograms:
+each request's wait for a connection (none for one that found one free; a request refused is not
+in it), its time from just before it is signed until its answer's headers arrived or it failed, by
+operation and outcome, and how long it held its connection, by operation, counted when the
+connection is let go: when the request failed, or when its answer was dropped, body and all. So a
+wait that grows says the connections are all taken, and a held time far past the request's time
+says the answers' bodies are slow to come or to be read. The held time and the request time show
+their `_bucket`, `_sum` and `_count` series for each operation (and outcome) only once it has had a
+request, so a node that has sent none shows only their `# TYPE` lines; an upstream that is not an
+S3 store shows the three `# TYPE` lines and the wait's series at 0.
+
 | name | type | labels | value |
 |---|---|---|---|
+| `tierstore_upstream_connection_held_seconds` | histogram | `op`: `get`, `head`, `put`, `copy`, `delete`, `list`, `multipart`, `session`; `le` on `_bucket`: 0.001, 0.002, 0.003, 0.005, 0.007, 0.01, 0.015, 0.02, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, `+Inf` | one sample per request that took a connection, when the connection is let go: the seconds it held it |
+| `tierstore_upstream_connection_wait_seconds` | histogram | `le` on `_bucket`: 0.001, 0.002, 0.003, 0.005, 0.007, 0.01, 0.015, 0.02, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, `+Inf` | one sample per request that took a connection: the seconds from asking for one to taking it |
+| `tierstore_upstream_connection_wait_seconds_bucket` | counter | `le` | the requests that waited at most `le` seconds |
+| `tierstore_upstream_connection_wait_seconds_sum` | counter | none | their seconds |
+| `tierstore_upstream_connection_wait_seconds_count` | counter | none | the requests |
 | `tierstore_upstream_connections_in_use` | gauge | `endpoint`: the address of `[cold_store]`'s `endpoints` as the file gives it | the requests that hold a connection of that endpoint now, from before the request is sent until its answer is dropped |
 | `tierstore_upstream_connections_limit` | gauge | none | the most that may, for each endpoint: 64, a constant of the release |
+| `tierstore_upstream_request_seconds` | histogram | `op` as above; `outcome`: `2xx`, `3xx`, `4xx`, `5xx`, `other` (the answer's status class), `failed` (no answer); `le` as above | one sample per request sent: the seconds from just before it was signed until its answer's headers arrived, or it failed |
 | `tierstore_upstream_requests_waiting` | gauge | none | the requests that wait for a connection now, every endpoint together |
 | `tierstore_upstream_requests_waiting_limit` | gauge | none | the most that may wait: 4096, a constant of the release |
 | `tierstore_upstream_requests_refused_total` | counter | `reason`: `queue_full`, `waited_out` | a request got no connection and was not sent: the queue held 4096 already, or no connection of its endpoint came free in `server.s3_request_timeout` |
@@ -620,6 +637,8 @@ the budget is the places of the request's endpoint, held those taken when it was
 tierstore_upstream_connections_in_use >= on() group_left tierstore_upstream_connections_limit
 # Requests not sent for want of a connection.
 increase(tierstore_upstream_requests_refused_total[5m]) > 0
+# The 99th percentile of the wait for a connection.
+histogram_quantile(0.99, sum by (le) (rate(tierstore_upstream_connection_wait_seconds_bucket[5m])))
 ```
 
 ### The bounds of the S3 front
@@ -710,9 +729,7 @@ half the lower of the RAM and the cgroup's memory limit. A value that cannot be 
 go: two per S3 connection slot of every store (`s3`), the S3 front's `server.max_connections`
 (`front`), the OCI front's `max_connections` (`oci_front`), the hand-off's 16 sessions
 (`handoff`) and the put directory's staged files, the lower of 131,072 and an eighth of the
-descriptors (`staged_files`). Nothing is charged against the descriptors and the memory yet, so
-only their budgets and the carve-outs are shown. Every process started by the binary has these
-series.
+descriptors (`staged_files`). Every process started by the binary has these series.
 
 The tree store's placements, the mount provider's sources and the file system's attachments of
 runs are charged, one slot each, and each of their accounts is shown whole from the moment its
@@ -735,17 +752,53 @@ request not sent for want of a connection (the queue full, or the wait run out) 
 front's wait is never a refusal: its client waits in the listening socket's backlog. Their rows
 appear once a store's pools or a front report to the process's manager.
 
+The other bounded tables and memory users are read from their holders when the page is rendered,
+each with its own bound as the budget, and none of their requests calls the manager unless it is
+refused or waits. The detached calls of the fronts (`detached_slots`, budget 1,024 for the S3 front
+and as many again for an OCI front): the slots taken, a call refused for want of one is a refusal.
+The bytes of the S3 front's GETs (`concurrent_read_bytes`): the budget is
+`server.max_concurrent_reads` times 16 MiB, two 8 MiB chunks of a cache's fill, and what is held
+the permits taken times the same, an estimate from above rather than a count; a GET refused is a
+refusal. The fs core's spans and pins of a tree (`tree_spans`, 65,536, and `tree_pins`, 262,144,
+each the bound of one tree): what the fullest tree in memory holds; the spans of a closed pack
+file are the unused part, which the bound drops first, and a span or a pin not kept at the bound is
+a refusal. The directories the fs core knows (`known_dirs`, 65,536): the map is cleared whole at
+its bound, which is no refusal (`tierstore_fs_known_dirs_cleared_total` counts it). The reads of
+trees of manifests (`tree_reads`, 32 permits): a read that waits for a permit is a wait. The bytes
+of the trees nothing holds (`idle_tree_bytes`, 4 GiB): what the fs core last summed, all unused;
+a tree taken out for the bound is not a refusal (`tierstore_fs_holder_refused_total` counts it).
+The put directory's record of the directories let go of (`let_go_record`, 524,288). The tree
+store's trees of records (`record_bytes`, 4 GiB): the account of
+`tierstore_trees_record_bytes`, read from it, and a create refused for it is a refusal. The fetch
+engine's cell buffers (`fetch_buffer_bytes`, the engine's pool): the buffers in use, and as
+`in_use_peak` the most the engine has seen in use at once, between two scrapes too. The files of
+the cache the fs core holds open are the carve-out `fs_core` of the descriptors, set to what it
+holds at each of its looks around: no constant bounds them. The lanes of the blocking threads and
+the bodies of `server.max_concurrent_puts` have no resource of their own and keep their families
+(`tierstore_blocking_calls_*`, `tierstore_s3_bodies_*`).
+
+A node with a read path (a cache node) charges the entries of its store on the same manager, and
+shows what they hold of three resources: each open entry holds its descriptors (three on Linux: its
+data file, the read-only descriptor it passes to mounts and its state memfd; one on macOS) and the
+memory of its cells, and is charged a whole cell (1 MiB) of `cache_disk` for each cell that counts as
+use (`present`, `claimed`, `recheck`); each closed entry is charged the bytes of its files, until its
+pack is opened again or it is removed. An entry a mount holds is in use exactly; one held only by a
+reference (a fill, a read) is counted in use at the manager's last census; the rest is unused, what
+the entry's let-go would free. The read path adopts the three resources, so their accounts are
+shown whole under the same families as the accounts below; nothing sets a budget of `cache_disk`
+(it is unlimited, `18446744073709551615`), and nothing is bounded by these charges yet.
+
 | name | type | labels | value |
 |---|---|---|---|
-| `tierstore_resource_budget` | gauge | `resource` (`descriptors`, `memory`, and the charged or reported `s3_connections`, `front_connections`, `placements`, `sources`, `attachments`) | the budget of the resource: what is left of the limit read at start after the carve-outs and the headroom (descriptors), half the lower of RAM and the cgroup's limit (memory, bytes); the bound the settings give (connections); `trees.max_placements`, `trees.max_sources` and 65,536 for the placements, the sources and the attachments |
-| `tierstore_resource_carved` | gauge | `resource` (`descriptors`), `user` (`s3`, `front`, `oci_front`, `handoff`, `staged_files`) | what is taken out of the budget for the user; a user the process does not have has no series |
-| `tierstore_resource_held` | gauge | `resource` (`s3_connections`, `front_connections`, `placements`, `sources`, `attachments`) | what is charged against the budget, or read from its holders at this scrape: the places of the S3 pools taken, the fronts' open connections, the placements the tree store holds, the sources of the provider's table, the attachments of runs |
-| `tierstore_resource_in_use` | gauge | `resource` | what of `held` cannot be let go; all of it for the connections and these three |
-| `tierstore_resource_in_use_peak` | gauge | `resource` | the highest `in_use` since the start |
-| `tierstore_resource_refusals_total` | counter | `resource` | the requests refused for want of the resource: an S3 request not sent for want of a connection (`queue_full` and `waited_out` together), a create of a placement, a `Prepare` of a new source, an attach of a run; the fronts refuse none |
-| `tierstore_resource_sweep_stuck` | gauge | `resource` | 1 while the sweep of the resource backs off, having let go of nothing; always 0 for the connections and these three, which have no sweep |
+| `tierstore_resource_budget` | gauge | `resource` (`descriptors`, `memory`, and the charged or reported `cache_disk`, `s3_connections`, `front_connections`, `placements`, `sources`, `attachments`, `tree_spans`, `tree_pins`, `known_dirs`, `let_go_record`, `tree_reads`, `detached_slots`, `record_bytes`, `idle_tree_bytes`, `concurrent_read_bytes`, `fetch_buffer_bytes`) | the budget of the resource: what is left of the limit read at start after the carve-outs and the headroom (descriptors), half the lower of RAM and the cgroup's limit (memory, bytes); unlimited (`cache_disk`, bytes, which nothing bounds yet); the bound the settings give (connections); `trees.max_placements`, `trees.max_sources` and 65,536 for the placements, the sources and the attachments; the holder's own bound for the rest (above) |
+| `tierstore_resource_carved` | gauge | `resource` (`descriptors`), `user` (`s3`, `front`, `oci_front`, `handoff`, `staged_files`, `fs_core`) | what is taken out of the budget for the user; a user the process does not have has no series; `fs_core` is what the fs core holds open at its last look around |
+| `tierstore_resource_held` | gauge | `resource` (every resource but `descriptors` and `memory`, and those two on a node with a read path) | what is charged against the budget, or read from its holders at this scrape: the read path's pack entries (descriptors, memory and `cache_disk` in bytes, on a node with a read path), the places of the S3 pools taken, the fronts' open connections, the placements the tree store holds, the sources of the provider's table, the attachments of runs, and the rest as above |
+| `tierstore_resource_in_use` | gauge | `resource` | what of `held` cannot be let go: for the pack entries, exact for the closed ones and those a mount holds, sampled at the last census for those held through a reference; all of it for the connections, these three and the rest, but the spans of closed pack files and the idle tree bytes |
+| `tierstore_resource_in_use_peak` | gauge | `resource` | the highest `in_use` since the start, as seen at a scrape or, for `fetch_buffer_bytes`, recorded by the engine |
+| `tierstore_resource_refusals_total` | counter | `resource` | the requests refused for want of the resource: an S3 request not sent for want of a connection (`queue_full` and `waited_out` together), a create of a placement, a `Prepare` of a new source, an attach of a run, a detached call, a GET for want of a read permit, a span or a pin not kept, a create of a tree of records; the fronts refuse none, and nothing refuses a pack entry yet |
+| `tierstore_resource_sweep_stuck` | gauge | `resource` | 1 while the sweep of the resource backs off, having let go of nothing; always 0 for the resources read from their holders and these three, which have no sweep, and for the pack entries' resources, whose sweep nothing runs yet |
 | `tierstore_resource_unused` | gauge | `resource` | `held` less `in_use` |
-| `tierstore_resource_waits_total` | counter | `resource` | the requests that waited for room: an S3 request that waited for a place of its endpoint, a front's accept loop that waited for room; none waits for the three charged tables, which are refused at once |
+| `tierstore_resource_waits_total` | counter | `resource` | the requests that waited for room: an S3 request that waited for a place of its endpoint, a front's accept loop that waited for room, a read of a tree of manifests that waited for a permit; none waits for the three charged tables, which are refused at once, nor for a pack entry, which nothing bounds yet |
 
 The descriptors the process really has open, `process_open_fds`, stay under the soft
 limit; what the budget's account holds may be above or below that count, since a reservation is
@@ -1298,11 +1351,11 @@ its count or its refusals change (`attach_failures`, whose count falls at a deta
 | `control_connections` | the connections of the control socket served now, a thread each | 256 | always 0: at the limit the socket accepts no more until a connection closes, and the next waits in the backlog |
 | `prefetch_threads` | the prefetch threads that run now | 256 | the attaches with `prefetch all` whose tree was not prefetched because the limit ran (the attach was answered) |
 | `put_commits` | the commits of renames counted now, which run on a thread of their own | 256 | always 0: a rename past the limit runs on the thread of its request |
-| `put_committed` | the committed names the put directory's store shows until their TTL | 262144 | the committed names evicted, oldest first, because the store held the limit (a commit is never refused; an evicted name is answered as an expired one) |
+| `put_committed` | the committed names the put directory's store shows until their TTL | 262144 | the committed names evicted, oldest first: for a commit at the limit (one and up to 16 more, never below 80 % of the limit), and at a sweep that finds more than 90 % of the limit (down to 80 %) (a commit is never refused; an evicted name is answered as an expired one) |
 | `put_dirs` | the directories the put directory has told the kernel of and neither the kernel forgot nor the put directory let go of | 65536 | the lookups of a new directory answered "not there" (`ENOENT`) and the `mkdir`s answered `EDQUOT` because the limit was held and none could go |
 | `put_dirs_let_go` | the directories the put directory let go of while the kernel may hold them (those no request named for the stage TTL, at a sweep; the least recently named that may go, at a sweep that finds `put_dirs` above 90 % of its limit, down to 80 %; and the least recently named that may go, one and up to 16 more, for a new one at the `put_dirs` limit) and keeps a record of, so that a request by number tells of them again; each is kept 48 hours | 524288 | every directory let go of |
 | `put_readdir_items` | the most entries one listing call of a put directory has given since the start (`.` and `..` included) | 4096 | the listing calls that gave the limit and stopped there, a short page that is not the end (the kernel asks again from the last position) |
-| `put_staged` | the staged files of the put directory's store, an open descriptor each | 131072 | the creates refused with `EDQUOT` because the store held the limit, before any file or journal line was written |
+| `put_staged` | the staged files of the put directory's store, an open descriptor each | 131072, or the descriptors the process carved out for staged files when fewer | the creates refused with `EDQUOT` because the store held the limit, before any file or journal line was written |
 
 The put directory's holders (`put_committed`, `put_dirs`, `put_dirs_let_go`, `put_readdir_items` and `put_staged`) are told to the node when a
 table refuses or evicts, when a listing sets a new most, after each commit and at each 60-second sweep, so a gauge may be up to a minute old. A mount whose
@@ -1355,6 +1408,35 @@ The 99th percentile of a request over five minutes, by kind:
 
 ```promql ignore (queries need a live Prometheus)
 histogram_quantile(0.99, sum by (kind, le) (rate(tierstore_fs_request_seconds_bucket[5m])))
+```
+
+### Cache node: the kernel's queue of the mount
+
+The requests above are timed from the moment the mount's reader reads them. A request also waits
+before that, in the kernel's queue of the mount's FUSE connection, and that wait is in no
+histogram. So a Linux node that serves a mount shows the figures the kernel keeps of the
+connection (`/sys/fs/fuse/connections/<n>/`, where `<n>` is the minor number of the mount's
+device). Each scrape reads them again. Reading them makes no request of the mount, and needs no
+privilege: the kernel gives the directory to the user the mount was made for.
+
+A figure the kernel does not show has no line. A node with no mount of this file system at its
+mount point when the start got it (a node with no `fs` interface, a Mac, a node with the NFS
+frontend) has none of these series.
+
+| name | type | labels | value |
+|---|---|---|---|
+| `tierstore_fuse_kernel_waiting` | gauge | none | the requests of the connection that wait for an answer now: those the process has not read yet and those it read and has not answered |
+| `tierstore_fuse_kernel_max_background` | gauge | none | the most requests the kernel keeps in the background (reads ahead, writes back, the releases of files): what the process's answer to `INIT` asked, at most the kernel's `max_user_bgreq` |
+| `tierstore_fuse_kernel_congestion_threshold` | gauge | none | the number of requests in the background at which the kernel counts the connection as congested; a newer kernel may not act on it |
+
+`tierstore_fuse_kernel_waiting` counts the requests being answered too. A count in the hundreds
+while `tierstore_fs_request_seconds` stays under a millisecond is a wait in front of the process
+(too few readers, or a full background queue), not in it. During a hand-over both instances serve
+the same connection and show the same figures, so a sum over instances counts them twice.
+
+```promql ignore (queries need a live Prometheus)
+# Requests wait on the mount's connection now.
+tierstore_fuse_kernel_waiting > 100
 ```
 
 ### Cache node: the attaches and detaches of runs

@@ -47,21 +47,15 @@ fn opened(
             retry_max: Duration::from_millis(1),
             max_records: NonZeroUsize::new(max_records).unwrap(),
         },
+        open: vec![OpenPrefix {
+            prefix: "wb/".to_owned(),
+            order: None,
+        }],
+        ..OutboxSettings::at("/unused".into())
     };
     let upstream: Arc<dyn Backend> = upstream.clone();
-    let open = vec![OpenPrefix {
-        prefix: "wb/".to_owned(),
-        order: None,
-    }];
     let clock = Arc::new(TestClock::new());
-    Outbox::open(
-        files,
-        &settings,
-        open,
-        upstream,
-        clock,
-        Arc::new(TokioSleeper),
-    )
+    Outbox::open(files, &settings, upstream, clock, Arc::new(TokioSleeper))
 }
 
 fn behind() -> Behind {
@@ -84,6 +78,7 @@ fn slot(outbox: &Outbox, key: &str) -> Slot {
         Reserve::Behind(slot) => slot,
         Reserve::Through => panic!("{key} goes through"),
         Reserve::Held => panic!("{key} is held"),
+        Reserve::NotOwner => panic!("{key} is another process's"),
     }
 }
 

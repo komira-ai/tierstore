@@ -3,6 +3,7 @@
 //! are lowered through the space, as the constants are too large to reach.
 
 use rustix::io::Errno;
+use tierstore_limits::Resource;
 
 use super::super::bounds::{Gauge, Listings};
 use super::super::testing::{MOUNT, SpaceRig};
@@ -185,16 +186,15 @@ fn directories_told_of_stay_at_the_limit_and_a_forgotten_one_makes_room() {
 }
 
 /// Asserts that the node is told what the store holds: the staged files and the committed names
-/// with their limits, the creates refused past the staged bound (`EDQUOT`, nothing made) and the
-/// names evicted past the committed bound (a commit is never refused, and the oldest name is then
-/// not there), and that a sweep brings the gauges to what the store holds.
+/// with their budgets, the creates refused past the staged budget (`EDQUOT`, nothing made) and the
+/// names evicted past the committed budget (a commit is never refused, and the oldest name is then
+/// not there), and that a sweep brings the gauges to what the store holds, the committed names
+/// from above 90% of their budget down to 80%.
 #[test]
 fn the_node_is_told_the_staged_files_and_committed_names_the_store_holds() {
     let rig = SpaceRig::new("put-store-gauges");
-    {
-        let mut table = locked(&rig.space.store.table);
-        table.most_staged = 2;
-        table.most_committed = 2;
+    for resource in [Resource::StagedFiles, Resource::CommittedNames] {
+        rig.space.store.limits.set_budget(resource, 2);
     }
     let space = &rig.space;
     let dir = walk(space, "cas/b/build/nonce");
@@ -227,6 +227,8 @@ fn the_node_is_told_the_staged_files_and_committed_names_the_store_holds() {
     assert!(space.lookup(dir, "d").unwrap().is_some());
     assert!(space.lookup(dir, "e").unwrap().is_some());
     space.sweep();
-    assert_eq!(shown(&rig, "put_committed"), (2, 2, 1));
+    assert_eq!(shown(&rig, "put_committed"), (1, 2, 2));
+    assert_eq!(space.lookup(dir, "d"), Ok(None));
+    assert!(space.lookup(dir, "e").unwrap().is_some());
     assert_eq!(shown(&rig, "put_dirs"), (4, 65_536, 0));
 }

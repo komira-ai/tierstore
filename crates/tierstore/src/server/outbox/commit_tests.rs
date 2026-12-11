@@ -170,3 +170,59 @@ fn write_err<F: super::files::LaneFiles>(lanes: &Arc<Lanes<F>>, key: &str) -> St
     w.write(key.as_bytes()).unwrap();
     w.commit().unwrap_err().to_string()
 }
+
+/// 6.5: what a hand-over syncs. `sync_written` makes every lane file written so far durable,
+/// `page` records included, in one round that syncs each file once, so a power loss after it keeps
+/// them; with nothing written since, it starts no round. Catches a hand-over that leaves `page`
+/// records only in the page cache.
+#[test]
+fn sync_written_makes_every_page_record_durable_in_one_round() {
+    let fs = MemFs::<LaneName>::default();
+    let (lanes, _) = Lanes::open(fs.clone(), config(2, 1 << 30)).unwrap();
+    lanes.sync_written().unwrap();
+    assert_eq!(lanes.commit().finished(), 0, "nothing was written");
+    let mut a = lanes.begin(&put("a", Level::Page)).unwrap();
+    let mut b = lanes.begin(&put("b", Level::Page)).unwrap();
+    a.write(b"a").unwrap();
+    b.write(b"b").unwrap();
+    let (a, b) = (a.commit().unwrap(), b.commit().unwrap());
+    assert_ne!(a.at.file, b.at.file, "two lanes");
+    assert!(!fs.is_durable(a.at.file, a.at.offset, a.at.len));
+
+    lanes.sync_written().unwrap();
+    assert_eq!(lanes.commit().finished(), 1);
+    assert_eq!(fs.count(Op::SyncData, Some(a.at.file)), 1);
+    assert_eq!(fs.count(Op::SyncData, Some(b.at.file)), 1);
+    lanes.sync_written().unwrap();
+    assert_eq!(lanes.commit().finished(), 1, "nothing written since");
+    let (_, found) = reopen(&fs.crash(Crash::Power(Keep::Nothing)));
+    assert_eq!(keys(&found), ["a", "b"]);
+}
+
+/// 6.5: a `sync_written` that finds a round running which covers every write waits for that round
+/// and starts none of its own; and once a sync has failed, it fails as every later record does.
+#[test]
+fn sync_written_waits_for_the_round_running_and_fails_after_a_failed_sync() {
+    let held = HeldSyncs::new(MemFs::default());
+    held.hold();
+    let (lanes, _) = Lanes::open(held, config(1, 1 << 30)).unwrap();
+    std::thread::scope(|scope| {
+        let disk = scope.spawn(|| write(&lanes, &put("disk", Level::Disk), b"d"));
+        let _ = lanes.files().wait_started(1);
+        let syncing = scope.spawn(|| lanes.sync_written());
+        while lanes.commit().waiting() == 0 {
+            std::thread::yield_now();
+        }
+        assert_eq!(lanes.commit().finished(), 0, "the round is held");
+        lanes.files().release(1);
+        let _ = disk.join().unwrap();
+        syncing.join().unwrap().unwrap();
+    });
+    assert_eq!(lanes.commit().finished(), 1, "one round, the writer's");
+    assert_eq!(lanes.files().wait_started(1).len(), 1, "one sync");
+
+    lanes.files().panic_syncs();
+    lanes.files().release(10);
+    let failed = write_err(&lanes, "panics");
+    assert_eq!(lanes.sync_written().unwrap_err().to_string(), failed);
+}

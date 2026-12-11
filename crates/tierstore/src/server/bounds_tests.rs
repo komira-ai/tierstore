@@ -446,3 +446,90 @@ async fn front_accept_wait_is_counted_in_waits_total_and_never_refused() {
     room.await;
     assert_eq!((row().waits, row().refusals), (1, 0));
 }
+
+/// Asserts that the bytes of the reads export their bound: the server's `max_concurrent_reads`
+/// times two 8 MiB chunks of a fill, as a budget row on `/metricz`, with nothing held before a
+/// read. Catches a budget of the 512 of the release rather than the server's setting, and one of a
+/// chunk where a read holds two.
+#[tokio::test]
+async fn concurrent_read_bytes_export_the_bound() {
+    let manager = tierstore_limits::Manager::unlimited();
+    let limits = manager.clone();
+    let rig = Rig::with(1 << 20, move |config| {
+        config.max_concurrent_reads = 3;
+        config.limits = Some(limits);
+    })
+    .await;
+    assert_eq!(super::READ_BYTES, 16 << 20);
+    let text = rig.server.metrics_probe();
+    for line in [
+        "tierstore_resource_budget{resource=\"concurrent_read_bytes\"} 50331648\n",
+        "tierstore_resource_held{resource=\"concurrent_read_bytes\"} 0\n",
+    ] {
+        assert!(text.contains(line), "{line}\n{text}");
+    }
+}
+
+/// Asserts that what the bytes of the reads hold is the permits taken times a read's bytes, all in
+/// use, read at each scrape: a GET in flight holds them until its body is dropped, a GET refused
+/// for want of a permit is counted as a refusal of the manager beside the front's own counter, and
+/// a server dropped reads as holding none. Catches a count read once, a refusal not told to the
+/// manager, and a manager that keeps a dropped server's permits alive.
+#[tokio::test]
+async fn concurrent_read_bytes_rows_report_budget_held_in_use() {
+    let manager = tierstore_limits::Manager::unlimited();
+    let limits = manager.clone();
+    let rig = Rig::with(1 << 20, move |config| {
+        config.max_concurrent_reads = 1;
+        config.limits = Some(limits);
+    })
+    .await;
+    let row = || manager.row(tierstore_limits::Resource::ConcurrentReadBytes);
+    assert_eq!(rig.put("obj", b"abcd").await.status, StatusCode::OK);
+    let uri = format!("/{BUCKET}/obj");
+    let first = rig
+        .server
+        .handle(sign(&rig.config, "GET", &uri, &[], b""))
+        .await;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(
+        (row().budget, row().held, row().in_use),
+        (16 << 20, 16 << 20, 16 << 20)
+    );
+    let over = rig.get("obj", None).await;
+    assert_eq!(over.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(shows(&rig, "tierstore_s3_reads_refused_total", 1));
+    assert_eq!((row().held, row().refusals), (16 << 20, 1));
+    drop(first);
+    assert_eq!(row().held, 0);
+    drop(rig);
+    assert_eq!(row().held, 0);
+}
+
+/// Asserts that the detached slots' account is the slots taken, all in use, read at each scrape,
+/// that a call refused for want of a slot is counted as a refusal of the manager beside the
+/// front's own counter, that slots dropped read as none taken, and that the S3 front's slots
+/// report to the server's manager. Catches a count read once, a refusal not told to the manager,
+/// and a front whose slots never reach it.
+#[tokio::test]
+async fn detached_slots_rows_report_budget_held_in_use() {
+    use super::super::detached::DetachedSlots;
+    let manager = tierstore_limits::Manager::unlimited();
+    let row = || manager.row(tierstore_limits::Resource::DetachedSlots);
+    let slots = DetachedSlots::with_limit(2);
+    slots.report_to(&manager);
+    let taken = [slots.take(), slots.take()];
+    assert!(taken.iter().all(Option::is_some));
+    assert_eq!((row().held, row().in_use, row().refusals), (2, 2, 0));
+    assert!(slots.take().is_none());
+    assert_eq!((slots.refused(), row().refusals), (1, 1));
+    drop(taken);
+    assert_eq!(row().held, 0);
+    drop(slots);
+    assert_eq!(row().held, 0);
+    let limits = manager.clone();
+    let rig = Rig::with(1 << 20, move |config| config.limits = Some(limits)).await;
+    let slot = rig.server.detached_slot().expect("a free slot");
+    assert_eq!((row().held, row().in_use), (1, 1));
+    drop(slot);
+}

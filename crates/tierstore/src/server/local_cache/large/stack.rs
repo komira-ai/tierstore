@@ -47,7 +47,10 @@
 //!   closed entries first, oldest first ([`InProcStore::remove_closed`]), so `packs-v2/` stays
 //!   within its budget however many packs the node serves, and a pass short of the free floor
 //!   takes the room from entries nothing uses before it touches a cell a read may want.
-//!   `tierstore_closed_bytes` shows what they take after each pass;
+//!   `tierstore_closed_bytes` shows what they take after each pass. A removal keeps the entries of
+//!   the packs the live placements of the node's tree store name (`trees/named.rs`), and on a cache
+//!   node every closed entry until that store, opened after the read path, has read them
+//!   ([`StackParts::keep_until_named`]);
 //! - the budget of section 4.3 over one device (the store,
 //!   [`STORE`](super::upstream::STORE)) that takes
 //!   [`QUEUE_DEPTH`] parts at once, the hash pool (one thread: an S3 object has no cell
@@ -97,16 +100,18 @@ use tierstore_evict::{Admission, EvictConfig, EvictReport, Evictor, EvictorLock,
 use tierstore_fetch::timer::TokioTimer;
 use tierstore_fetch::{EngineConfig, EngineParts, FetchEngine, GetKind, Stats};
 use tierstore_fetch_api::clock::{Clock, MonotonicClock};
-use tierstore_fetch_api::entry::EntryStore;
+use tierstore_fetch_api::entry::{EntryInfo, EntryStore};
 use tierstore_fetch_api::ids::HolderId;
 use tierstore_fetch_api::upstream::Upstream;
 use tierstore_hashpool::HashPool;
 use tierstore_journal::{BootId, CommitPolicy, Committer};
+use tierstore_limits::Manager;
 use tierstore_metrics::labels::GetKind as GetLabel;
 use tierstore_metrics::{Cache, CopyGeneration, Fetch, FetchEngineConfig, Metrics};
 
 use super::committed::{Committed, Wake};
 use super::leftovers::Leftovers;
+pub(crate) use super::limits::overlap_budget;
 use super::upstream::S3Upstream;
 use super::{LargeObjects, LargeParts, TagOf};
 use crate::ContentAddressed;
@@ -206,6 +211,11 @@ pub(crate) struct StackParts {
     pub free_floor: u8,
     /// The buffers of the pool the S3 front reads present cells into (`local_cache.read_buffers`).
     pub read_buffers: usize,
+    /// The resource manager the store's entries are charged on: the process's in the daemon.
+    pub limits: Manager,
+    /// Whether the store keeps every closed entry until the tree store says which it keeps (a
+    /// cache node's, whose tree store is opened after the read path: `trees/named.rs`).
+    pub keep_until_named: bool,
 }
 
 /// The read path, running (see the module).
@@ -289,6 +299,8 @@ pub(in crate::server) fn for_cache_node(
         disk: disk.clone(),
         free_floor: settings.cache.free_floor,
         read_buffers: settings.cache.read_buffers,
+        limits: super::limits::process(),
+        keep_until_named: true,
     })?;
     let shared = device(nearest(&read.root)) == device(nearest(&settings.cache.path));
     attach(cache, &stack, shared);
@@ -452,9 +464,10 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
     } else {
         overlap_budget(parts.budget, &parts.legacy)
     };
-    let store = InProcStore::new(&parts.root, parts.boot);
-    let store = store.map_err(|error| format!("the new cache: {error}"))?;
-    let store = Arc::new(store.with_open_most(OPEN_MOST));
+    let store = Arc::new(super::limits::store(&parts.root, parts.boot, parts.limits)?);
+    if parts.keep_until_named {
+        store.keep_packs(Arc::new(|| None));
+    }
     let leftovers = Arc::new(Leftovers::new(
         store.clone(),
         parts.disk.clone(),
@@ -463,11 +476,12 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
     ));
     let committer = Arc::new(Committer::new(CommitPolicy::default()));
     let commits = Arc::new(Wake::default());
-    let entries: Arc<dyn EntryStore> = Arc::new(Committed::new(
+    let committed = Arc::new(Committed::new(
         store.clone() as Arc<dyn EntryStore>,
         committer.clone(),
         commits.clone(),
     ));
+    let entries: Arc<dyn EntryStore> = committed.clone();
     let timer = Arc::new(TokioTimer::new());
     let topology = Topology {
         cold_drives: 0,
@@ -495,6 +509,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         engine_config(),
         &tokio::runtime::Handle::current(),
     ));
+    super::fetch_limits::report_engine(crate::server::runtime::limits::manager(), &engine);
     let fetch = registry.fetch_engine(&FetchEngineConfig { drives: Vec::new() });
     let served_parts = ServedParts {
         entries: entries.clone(),
@@ -545,7 +560,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
     large.export(Arc::new(exported));
     let evicting = Arc::new(Evicting {
         root: parts.root,
-        store: entries,
+        store: committed,
         packs: store.clone(),
         clock: parts.clock.clone(),
         budget,
@@ -572,7 +587,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
     cache
         .cache_free_floor_ratio
         .set((), f64::from(floor) / 100.0);
-    let is_evictor = evicting.take_lock();
+    let is_evictor = evicting.take_lock(&mut None);
     tracing::info!(
         "tierstore: new cache at {}: budget {budget} bytes, free floor {floor} percent of the \
          file system, evictor: {is_evictor}",
@@ -714,6 +729,12 @@ impl Stack {
     pub(crate) fn store(&self) -> &Arc<InProcStore> {
         &self.store
     }
+
+    /// The listings of the store's entries the evictor has taken.
+    #[cfg(test)]
+    pub(crate) fn scans(&self) -> u64 {
+        self.evicting.store.scans()
+    }
 }
 
 impl Drop for Stack {
@@ -731,7 +752,7 @@ impl Drop for Stack {
 /// The evictor, once this process holds the lock.
 struct Evicting {
     root: PathBuf,
-    store: Arc<dyn EntryStore>,
+    store: Arc<Committed<dyn EntryStore>>,
     /// The same store unwrapped: its closed entries, which `store` does not list.
     packs: Arc<InProcStore>,
     clock: Arc<dyn Clock>,
@@ -752,15 +773,10 @@ struct Evicting {
 }
 
 impl Evicting {
-    /// The bytes the entries of this process's store take: the cells of the open ones, each a
-    /// whole cell, and the files of the closed ones.
-    fn used(&self) -> u64 {
-        let cells: u64 = self
-            .store
-            .entries()
-            .iter()
-            .map(|info| info.counts.used())
-            .sum();
+    /// The bytes the entries of this process's store take: the cells of the open ones `infos`
+    /// lists, each a whole cell, and the files of the closed ones.
+    fn used_of(&self, infos: &[EntryInfo]) -> u64 {
+        let cells: u64 = infos.iter().map(|info| info.counts.used()).sum();
         cells
             .saturating_mul(tierstore_evict::CELL_BYTES)
             .saturating_add(self.packs.closed_bytes())
@@ -770,7 +786,7 @@ impl Evicting {
     /// what the store takes now.
     #[cfg(test)]
     fn target(&self) -> u64 {
-        self.target_of(self.used(), self.lacking(0))
+        self.target_of(self.used_of(&self.store.entries()), self.lacking(0))
     }
 
     /// What a pass brings a store that takes `used` bytes down to, on a file system that lacks
@@ -800,7 +816,8 @@ impl Evicting {
 
     /// Takes the evictor lock if this process does not hold it yet, removing what the entries
     /// left by an earlier process take past the target when it does: whether it holds it now.
-    fn take_lock(&self) -> bool {
+    /// The listing of the store's entries it takes to count the use is left in `infos`.
+    fn take_lock(&self, infos: &mut Option<Vec<EntryInfo>>) -> bool {
         let mut evictor = locked(&self.evictor);
         if evictor.is_some() {
             return true;
@@ -809,7 +826,7 @@ impl Evicting {
             return false;
         };
         let left = self.packs.count_left();
-        let used = self.used();
+        let used = self.used_of(infos.get_or_insert_with(|| self.store.entries()));
         let target = self.target_of(used, self.lacking(0));
         let removed = self.packs.remove_closed(used.saturating_sub(target));
         tracing::info!(
@@ -863,13 +880,15 @@ impl Evicting {
     /// The eviction of a pass, with `free` the bytes the file system is to have free (0: the floor
     /// alone): the lock if it is not held yet (without it, only the entries no process has open are
     /// removed, for what the file system lacks: [`Leftovers::bytes`]), then the cells published so
-    /// far committed, then the
-    /// closed entries removed, oldest first, for what the store takes past the target (and at
-    /// least what the file system lacks of the free space kept), then the open entries evicted
-    /// down to what the closed ones left leave of the target. One at a time: the pass of the loop
-    /// and the room a writer asks for each hold the evictor for the whole of it.
+    /// far committed, then the closed entries removed, oldest first, those of the packs a live
+    /// placement names kept ([`InProcStore::remove_closed`]), for what the store takes past the
+    /// target (and at least what the file system lacks of the free space kept), then the open
+    /// entries evicted down to what the closed ones left leave of the target. One at a time: the
+    /// pass of the loop and the room a writer asks for each hold the evictor for the whole of it.
+    /// The store's entries are listed once, for the count of the use and the eviction both.
     fn evict_for(&self, free: u64) -> Option<EvictReport> {
-        if !self.take_lock() {
+        let mut infos = None;
+        if !self.take_lock(&mut infos) {
             // Not the evictor (the other side of a hand-over holds the lock): the entries no
             // process has open still give way for the free space kept.
             let _ = self.leftovers.bytes(self.lacking(free));
@@ -877,7 +896,8 @@ impl Evicting {
         }
         say_round(Some(self.committer.commit_now()));
         let evictor = locked(&self.evictor);
-        let (used, lacking) = (self.used(), self.lacking(free));
+        let infos = infos.unwrap_or_else(|| self.store.entries());
+        let (used, lacking) = (self.used_of(&infos), self.lacking(free));
         let target = self.target_of(used, lacking);
         let removed = self
             .packs
@@ -893,32 +913,8 @@ impl Evicting {
         // The closed entries left could not be removed (another process has them open), and
         // their files take the volume still: the open entries get what they leave of the target.
         let open = target.saturating_sub(self.packs.closed_bytes());
-        evictor.as_ref()?.evict(open).ok()
+        evictor.as_ref()?.evict_from(open, infos).ok()
     }
-}
-
-/// `budget`, or half of it while the layout of the release before under `legacy` holds a file.
-#[must_use]
-pub(crate) fn overlap_budget(budget: u64, legacy: &Path) -> u64 {
-    let overlap = LEGACY_DIRS
-        .iter()
-        .any(|dir| holds_a_file(&legacy.join(dir)));
-    if overlap { budget / 2 } else { budget }
-}
-
-/// Whether `dir`, or a directory under it, holds anything that is not a directory. Links are
-/// not followed.
-fn holds_a_file(dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            holds_a_file(&entry.path())
-        } else {
-            true
-        }
-    })
 }
 
 /// The families of the read path's registry, with the engine's and the budget's counts copied

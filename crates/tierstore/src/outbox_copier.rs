@@ -9,6 +9,12 @@
 //! - **Watermarks** (5.2). Each record belongs to an order [`Group`]. The watermark of a group is
 //!   the highest sequence number up to which every record of the group has passed; copies finish
 //!   out of order, and the watermark moves only over a run with no gap.
+//! - **Barriers** (5.2, 5.3). A barrier takes the number of the last record committed when it
+//!   arrives ([`Copier::last`]) and waits for the records of its [`Scope`] (a group, or every
+//!   record) and of its own key numbered up to it: [`Copier::hold`] says whether one of them is
+//!   kept or has not passed, looking at no more than the first record of the group and of the key
+//!   and at the kept records, and [`Copier::waits`] counts them for the answer of a barrier that
+//!   gives up.
 //! - **Retries** (7.2). A copy that fails for a reason that can pass (the upstream is unavailable
 //!   or busy, a 409, a full store) is tried again after [`CopierConfig::retry_min`], doubling to
 //!   [`CopierConfig::retry_max`], with no limit on attempts: the copier never gives up an
@@ -31,12 +37,20 @@
 //!   with an error before it completes, so nothing of it is stored, and the record is kept
 //!   ([`Kept::ReadBack`]), as is one whose body cannot be read.
 //!
+//! - **Stopping** (6.5). At a hand-over of the cache lock, or when the cache loses it, the copier
+//!   is told to stop ([`Copier::stop`]): it starts no copy from then on, a record waiting for a
+//!   retry included, and its loop ends once the copies in flight have answered.
+//!   [`Copier::stopped`] returns then, or once the loop was dropped (its copies cut), or at once
+//!   for a copier whose loop is not running; the records not passed stay for the process that
+//!   replays the outbox next.
+//!
 //! The records not yet passed are held in memory, at most [`CopierConfig::max_records`] of them:
 //! a commit past that is refused ([`CommitError::Full`]), so the copier's maps are bounded by
 //! construction. The time of a retry is read from an injected [`Clock`] and waited for through an
 //! injected [`Sleeper`], so a test moves time by hand.
 
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -149,6 +163,45 @@ pub(crate) enum Kept {
     ReadBack(Error),
 }
 
+/// The records a barrier waits for, besides those of its own key: those of one order group (a
+/// put or a delete at `hot` or `cold`, or a flush of a group), or every record (a flush of `{}`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Scope {
+    /// The records of this group.
+    Group(Group),
+    /// Every record.
+    All,
+}
+
+impl Scope {
+    /// Whether a barrier of this scope and of the key `key` waits for a record of `group` and of
+    /// the key `record_key`.
+    fn holds(&self, group: &Group, key: Option<&str>, record_key: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Group(ours) => ours == group || key == Some(record_key),
+        }
+    }
+}
+
+/// What holds a barrier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Hold {
+    /// A record it waits for is kept for the operator: it will not pass until it is dropped.
+    Kept,
+    /// A record it waits for has not passed yet.
+    Waiting,
+}
+
+/// The records a barrier still waits for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Waits {
+    /// How many have not passed, the kept ones included.
+    pub(crate) unpassed: usize,
+    /// The kept ones, in sequence order.
+    pub(crate) kept: Vec<KeptRecord>,
+}
+
 /// A record kept for the operator.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct KeptRecord {
@@ -239,6 +292,21 @@ pub(crate) struct Copier {
     wake: Notify,
     /// Moved on each time a record is committed or an attempt ends, for a caller to wait on.
     progress: watch::Sender<u64>,
+    /// Set by [`Copier::stop`]: no copy starts from then on.
+    stopping: AtomicBool,
+    /// Whether [`Copier::run`] is being polled.
+    running: AtomicBool,
+}
+
+/// Says that [`Copier::run`] runs, until it is dropped: when the loop ends, or when its future is
+/// dropped with copies in flight.
+struct Running<'a>(&'a Copier);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.running.store(false, Ordering::SeqCst);
+        self.0.moved();
+    }
 }
 
 impl Copier {
@@ -260,6 +328,8 @@ impl Copier {
             queue: Mutex::new(Queue::new(config.max_records)),
             wake: Notify::new(),
             progress: watch::Sender::new(0),
+            stopping: AtomicBool::new(false),
+            running: AtomicBool::new(false),
         }
     }
 
@@ -277,12 +347,31 @@ impl Copier {
         Ok(())
     }
 
+    /// The number of the last record committed ([`Seq::ZERO`] before the first): a barrier that
+    /// arrives now waits for the records numbered up to it, and for none committed after.
+    pub(crate) fn last(&self) -> Seq {
+        self.queue().last()
+    }
+
+    /// What holds a barrier that waits for the records of `scope`, and of `key` if it names one,
+    /// numbered up to `upto`: one of them kept for the operator, or else one not passed yet;
+    /// `None` once each has passed.
+    pub(crate) fn hold(&self, scope: &Scope, key: Option<&str>, upto: Seq) -> Option<Hold> {
+        self.queue().hold(scope, key, upto)
+    }
+
+    /// The records a barrier holds for, as [`Copier::hold`] judges them, counted, with the kept
+    /// ones among them.
+    pub(crate) fn waits(&self, scope: &Scope, key: Option<&str>, upto: Seq) -> Waits {
+        self.queue().waits(scope, key, upto)
+    }
+
     /// The highest number up to which every record of `group` has passed.
     #[cfg_attr(
         not(test),
         expect(
             dead_code,
-            reason = "the barriers of slice 9 of docs/design/ack-levels.md read it; only its tests do before then"
+            reason = "only the tests read a watermark: a barrier asks `hold`, which looks at the first record of its group instead"
         )
     )]
     pub(crate) fn watermark(&self, group: &Group) -> Seq {
@@ -338,14 +427,42 @@ impl Copier {
         self.progress.subscribe()
     }
 
-    /// Copies the records, for as long as the future is polled. A copier is run once: dropping
-    /// the future stops the loop and cuts the copies in flight, whose records stay unpassed here
-    /// and are copied again by the process that replays the outbox next.
+    /// Tells the copier to stop: from now on it starts no copy, and [`Copier::run`] returns once
+    /// the copies in flight have answered. The records not passed stay unpassed here.
+    pub(crate) fn stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.wake.notify_one();
+        self.moved();
+    }
+
+    /// Returns once [`Copier::run`] is not running: after [`Copier::stop`], once the copies in
+    /// flight have answered, or once the loop's future was dropped and its copies cut; at once
+    /// when no loop runs. Call it after [`Copier::stop`]: a copier not told to stop runs on.
+    pub(crate) async fn stopped(&self) {
+        let mut progress = self.subscribe();
+        while self.running.load(Ordering::SeqCst) {
+            // The sender is this copier's own, so the wait ends only with a change.
+            let _ = progress.changed().await;
+        }
+    }
+
+    /// Copies the records, for as long as the future is polled, until [`Copier::stop`] is called
+    /// and the copies in flight have answered. A copier is run once: dropping the future stops the
+    /// loop and cuts the copies in flight, whose records stay unpassed here and are copied again
+    /// by the process that replays the outbox next.
     pub(crate) async fn run(&self) {
+        self.running.store(true, Ordering::SeqCst);
+        let _running = Running(self);
         let mut copies = FuturesUnordered::new();
         loop {
+            let stopping = self.stopping.load(Ordering::SeqCst);
+            if stopping && copies.is_empty() {
+                return;
+            }
             let now = self.clock.now();
-            let (jobs, due) = {
+            let (jobs, due) = if stopping {
+                (Vec::new(), None)
+            } else {
                 let mut queue = self.queue();
                 (
                     queue.start(now, self.config.copy_parallel.get()),

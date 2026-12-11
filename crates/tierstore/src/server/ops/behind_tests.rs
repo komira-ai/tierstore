@@ -1,6 +1,7 @@
 //! The S3 front's writes behind and its reads of the outbox (`docs/design/ack-levels.md`, 6.4, 7.5
 //! and 8.1): a node whose cache has an outbox, the keys under `wb/` open to it, over an upstream
-//! that holds the copies on the test's word.
+//! that holds the copies on the test's word. The node and its calls serve the barrier tests too
+//! (`barrier_tests`).
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -19,22 +20,56 @@ use crate::server::local_cache::testing::{Rig, wait_until};
 use crate::server::local_cache::{AckLevel, LocalCache};
 use crate::server::outbox::files::{DirLaneFiles, LaneFiles};
 use crate::server::outbox::lanes::LaneConfig;
-use crate::server::outbox::node::{OpenPrefix, Outbox, OutboxSettings};
+use crate::server::outbox::node::{OpenPrefix, Ordered, Outbox, OutboxSettings};
 use crate::server::testing::{BUCKET, KEY_ID, NOW, Reply, SECRET, checksum, texts};
 use crate::server::{Server, ServerConfig};
-use crate::{Backend, Op, TokioSleeper};
+use crate::{Backend, Op, Sleeper, TokioSleeper};
 
-const DISK: (&str, &str) = ("x-tierstore-ack", "disk");
-const PAGE: (&str, &str) = ("x-tierstore-ack", "page");
-const CREATE: (&str, &str) = ("if-none-match", "*");
+pub(super) const DISK: (&str, &str) = ("x-tierstore-ack", "disk");
+pub(super) const PAGE: (&str, &str) = ("x-tierstore-ack", "page");
+pub(super) const CREATE: (&str, &str) = ("if-none-match", "*");
 
 /// The front of a node and its outbox, whose copier runs until the node is stopped or killed.
-struct Node {
+pub(super) struct Node {
     server: Arc<Server>,
     config: ServerConfig,
-    outbox: Arc<Outbox>,
+    pub(super) outbox: Arc<Outbox>,
     halt: Arc<Notify>,
     running: JoinHandle<()>,
+}
+
+/// What a node's outbox is opened with.
+pub(super) struct Spec {
+    /// The most records not yet passed.
+    pub(super) max_records: usize,
+    /// The prefixes open to write-behind.
+    pub(super) open: Vec<OpenPrefix>,
+    /// Every policy's prefix and order group.
+    pub(super) ordered: Vec<Ordered>,
+    /// The most a barrier waits.
+    pub(super) barrier_wait: Duration,
+    /// What the copier's retries and the barriers wait through.
+    pub(super) sleeper: Arc<dyn Sleeper>,
+}
+
+impl Spec {
+    /// `wb/` open, in its own group, 100 records, barriers of 30 s, on the runtime's timer.
+    pub(super) fn new() -> Self {
+        let wb = "wb/".to_owned();
+        Self {
+            max_records: 100,
+            open: vec![OpenPrefix {
+                prefix: wb.clone(),
+                order: None,
+            }],
+            ordered: vec![Ordered {
+                prefix: wb,
+                order: None,
+            }],
+            barrier_wait: OutboxSettings::BARRIER_WAIT,
+            sleeper: Arc::new(TokioSleeper),
+        }
+    }
 }
 
 /// The node over `cache`, its outbox in the rig's directory, opened as a start opens it.
@@ -44,6 +79,22 @@ fn node(rig: &Rig, cache: &LocalCache) -> Node {
 
 /// The same, with at most `max_records` records not yet passed.
 fn node_with(rig: &Rig, cache: &LocalCache, max_records: usize) -> Node {
+    let spec = Spec {
+        max_records,
+        ..Spec::new()
+    };
+    node_on(rig, cache, spec)
+}
+
+/// The node over `cache`, its outbox opened as `spec` says.
+pub(super) fn node_on(rig: &Rig, cache: &LocalCache, spec: Spec) -> Node {
+    let Spec {
+        max_records,
+        open,
+        ordered,
+        barrier_wait,
+        sleeper,
+    } = spec;
     let settings = OutboxSettings {
         path: rig.dir.path().join("outbox"),
         lanes: LaneConfig {
@@ -56,22 +107,14 @@ fn node_with(rig: &Rig, cache: &LocalCache, max_records: usize) -> Node {
             retry_max: Duration::from_millis(1),
             max_records: NonZeroUsize::new(max_records).unwrap(),
         },
+        open,
+        barrier_wait,
+        ordered,
     };
     let files: Arc<dyn LaneFiles> = Arc::new(DirLaneFiles::new(settings.path.clone()));
-    let open = vec![OpenPrefix {
-        prefix: "wb/".to_owned(),
-        order: None,
-    }];
     let upstream: Arc<dyn Backend> = Arc::new(cache.clone());
     let clock = rig.clock.clone();
-    let opened = Outbox::open(
-        files,
-        &settings,
-        open,
-        upstream,
-        clock,
-        Arc::new(TokioSleeper),
-    );
+    let opened = Outbox::open(files, &settings, upstream, clock, sleeper);
     let outbox = Arc::new(opened.unwrap());
     assert!(cache.attach_outbox(Arc::clone(&outbox)));
     let mut config = ServerConfig::new(BUCKET, KEY_ID, SECRET, rig.clock.clone());
@@ -94,36 +137,61 @@ fn node_with(rig: &Rig, cache: &LocalCache, max_records: usize) -> Node {
 }
 
 /// A rig whose cache writes through, at the test's time.
-fn rig(name: &str) -> Rig {
+pub(super) fn rig(name: &str) -> Rig {
     let rig = Rig::writing(name);
     rig.clock.set(NOW);
     rig
 }
 
+/// What `server` answers to `request`.
+async fn answer_of(server: &Server, request: Request<Full<Bytes>>) -> Reply {
+    let response = server.handle(request).await;
+    let (parts, body) = response.into_parts();
+    let bytes = body.collect().await.unwrap().to_bytes();
+    Reply {
+        status: parts.status,
+        headers: parts.headers,
+        body: String::from_utf8_lossy(&bytes).into_owned(),
+    }
+}
+
 impl Node {
     async fn answer(&self, request: Request<Full<Bytes>>) -> Reply {
-        let response = self.server.handle(request).await;
-        let (parts, body) = response.into_parts();
-        let bytes = body.collect().await.unwrap().to_bytes();
-        Reply {
-            status: parts.status,
-            headers: parts.headers,
-            body: String::from_utf8_lossy(&bytes).into_owned(),
-        }
+        answer_of(&self.server, request).await
     }
 
     /// A call on `uri` (the path after the bucket), signed with the full key.
-    async fn call(&self, method: &str, uri: &str, extra: &[(&str, &str)], body: &[u8]) -> Reply {
+    pub(super) async fn call(
+        &self,
+        method: &str,
+        uri: &str,
+        extra: &[(&str, &str)],
+        body: &[u8],
+    ) -> Reply {
         let uri = format!("/{BUCKET}{uri}");
         self.answer(sign(&self.config, method, &uri, extra, body))
             .await
     }
 
-    async fn put(&self, key: &str, extra: &[(&str, &str)], body: &[u8]) -> Reply {
+    /// A call on the whole path `path`, signed with the full key, sent on a task of its own: the
+    /// test reads its answer from the handle.
+    pub(super) fn later(
+        &self,
+        method: &str,
+        path: &str,
+        extra: &[(&str, &str)],
+        body: &[u8],
+    ) -> JoinHandle<Reply> {
+        let request = sign(&self.config, method, path, extra, body);
+        let server = Arc::clone(&self.server);
+        tokio::spawn(async move { answer_of(&server, request).await })
+    }
+
+    pub(super) async fn put(&self, key: &str, extra: &[(&str, &str)], body: &[u8]) -> Reply {
         self.call("PUT", &format!("/{key}"), extra, body).await
     }
 
-    async fn get(&self, key: &str, extra: &[(&str, &str)]) -> Reply {
+    pub(super) async fn get(&self, key: &str, extra: &[(&str, &str)]) -> Reply {
         self.call("GET", &format!("/{key}"), extra, b"").await
     }
 
@@ -137,29 +205,29 @@ impl Node {
     }
 
     /// Waits until every record has passed, and its passing is settled.
-    async fn copied(&self) {
+    pub(super) async fn copied(&self) {
         wait_until("every record passed", || self.outbox.unpassed() == 0).await;
     }
 
-    fn counts(&self) -> Counts {
+    pub(super) fn counts(&self) -> Counts {
         self.outbox.copier().counts()
     }
 
     /// Stops the copier as a kill does, its copies in flight cut, and drops the node.
-    async fn kill(self) {
+    pub(super) async fn kill(self) {
         self.running.abort();
         let _ = self.running.await;
     }
 
     /// Stops the copier as a stop does.
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         self.halt.notify_one();
         self.running.await.unwrap();
     }
 }
 
 /// `n` bytes of text that differ from one place to the next.
-fn text(seed: usize, n: usize) -> Vec<u8> {
+pub(super) fn text(seed: usize, n: usize) -> Vec<u8> {
     (0..n).map(|i| b'a' + ((i + seed) % 26) as u8).collect()
 }
 
@@ -359,24 +427,22 @@ async fn a_record_is_read_from_its_lane_whole_by_range_and_under_conditions() {
 }
 
 /// A write through of a key with a record not yet passed would go around it upstream: a plain
-/// put, a delete and a copy from the key are 503 until the record passes.
+/// put and a delete at no level are barriers, which wait until the records of their group before
+/// them pass and then land; a copy from the key and the completion of an upload of it are 503
+/// until the record passes.
 #[tokio::test]
-async fn a_write_through_of_a_key_with_a_record_not_yet_passed_is_503() {
+async fn a_write_through_of_a_key_with_a_record_not_yet_passed_waits_or_is_503() {
     let rig = rig("tsbehind-overtake");
     let gate = rig.tamper.hold_puts();
     let node = node(&rig, &rig.cache);
-    let reply = node.put("wb/o", &[DISK, CREATE], b"behind").await;
-    assert_eq!(reply.status, StatusCode::OK);
-    let plain = node.put("wb/o", &[], b"through").await;
-    assert_eq!(
-        plain.status,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "{}",
-        plain.body
-    );
-    assert_eq!(plain.code(), "SlowDown");
-    let delete = node.call("DELETE", "/wb/o", &[], b"").await;
-    assert_eq!(delete.status, StatusCode::SERVICE_UNAVAILABLE);
+    for key in ["wb/o", "wb/d"] {
+        let reply = node.put(key, &[DISK, CREATE], b"behind").await;
+        assert_eq!(reply.status, StatusCode::OK);
+    }
+    let plain = node.later("PUT", &format!("/{BUCKET}/wb/o"), &[], b"through");
+    let delete = node.later("DELETE", &format!("/{BUCKET}/wb/d"), &[], b"");
+    wait_until("two barriers wait", || node.outbox.barriers() == 2).await;
+    assert!(rig.tamper.memory.head("wb/o").await.is_err());
     let source = format!("/{BUCKET}/wb/o");
     let copy = node
         .put("other/copy", &[("x-amz-copy-source", &source)], b"")
@@ -394,20 +460,36 @@ async fn a_write_through_of_a_key_with_a_record_not_yet_passed_is_503() {
         .put("other/bad", &[("x-amz-copy-source", "no-bucket-here")], b"")
         .await;
     assert!(bad.status.is_client_error(), "{} {}", bad.status, bad.body);
-    gate.add_permits(1);
+    gate.add_permits(2);
+    let plain = plain.await.unwrap();
+    assert_eq!(plain.status, StatusCode::OK, "{}", plain.body);
+    assert_eq!(plain.header("x-tierstore-ack"), "");
+    let delete = delete.await.unwrap();
+    assert_eq!(delete.status, StatusCode::NO_CONTENT, "{}", delete.body);
     node.copied().await;
-    let later = node.put("wb/o", &[], b"through").await;
+    assert_eq!(
+        rig.tamper.memory.get("wb/o", None).await.unwrap(),
+        "through"
+    );
+    assert!(rig.tamper.memory.head("wb/d").await.is_err());
+    assert_eq!(node.counts().created, 2);
+    let later = node.put("wb/o", &[], b"again").await;
     assert_eq!(later.status, StatusCode::OK, "{}", later.body);
     assert_eq!(later.header("x-tierstore-ack"), "");
     node.stop().await;
 }
 
 /// Past `max_records`, a write behind of a key with a record not yet passed is 503, one of another
-/// key goes through and is answered at the upstream's level; and DeleteObjects, under no policy
-/// level, deletes through a key with no record and answers SlowDown for one with a record.
+/// key goes through and is answered at the upstream's level; and DeleteObjects deletes through a
+/// key under no policy level, which has no record, and answers SlowDown for a key whose policy
+/// sets `disk` and that has a record the outbox cannot take another behind.
 #[tokio::test]
 async fn past_the_bound_a_write_goes_through_or_is_503_by_its_key() {
-    let rig = rig("tsbehind-bound");
+    let rig = Rig::with("tsbehind-bound", |config| {
+        config.write_through = true;
+        config.acks = vec![("wb/".to_owned(), Some(AckLevel::Disk))];
+    });
+    rig.clock.set(NOW);
     rig.put("other/x", b"up").await;
     let _gate = rig.tamper.hold_puts();
     let node = node_with(&rig, &rig.cache, 1);

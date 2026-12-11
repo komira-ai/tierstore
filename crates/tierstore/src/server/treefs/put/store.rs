@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rustix::fs::{AtFlags, Mode, OFlags};
+use tierstore_limits::{Lease, Manager};
 
 use super::error::PutError;
 use super::hasher::InlineHash;
@@ -97,6 +98,9 @@ pub(super) struct Body {
     pub file: File,
     /// The hash of what was written in order.
     pub hash: InlineHash,
+    /// The charge of the file, one staged file on the store's manager (`store_limits.rs`),
+    /// released when the file is taken out of the table.
+    pub _staged: Lease,
 }
 
 /// A name of the put directory.
@@ -154,15 +158,14 @@ pub(super) struct Table {
     /// While the journal is being rewritten outside the lock: the records appended since the
     /// snapshot the rewrite began from, which the new journal ends with.
     pub captured: Option<Vec<Record>>,
-    /// The most staged files (`bounds::MOST_STAGED`; a test lowers it).
-    pub most_staged: usize,
-    /// The creates refused for it since the start.
-    pub staged_refused: u64,
-    /// The most committed names (`bounds::MOST_COMMITTED`; a test lowers it).
-    pub most_committed: usize,
+    /// The store's manager of its staged files and committed names (`store_limits.rs`).
+    pub limits: Manager,
     /// The committed names, by the time of the commit and the number, oldest first.
     pub committed_order: BTreeSet<(u64, u64)>,
-    /// The committed names evicted for the bound since the start.
+    /// The charge of the committed names: the one item of the manager's list that stands for
+    /// them all, kept with `committed_order`.
+    pub committed_lease: Lease,
+    /// The committed names evicted for the budget since the start.
     pub committed_evicted: u64,
 }
 
@@ -175,6 +178,7 @@ impl Table {
             use_.bytes += entry.size;
         } else {
             let _ = self.committed_order.insert((entry.ms, id));
+            self.charge_names();
         }
         let _ = self
             .names
@@ -202,6 +206,9 @@ impl Table {
         if use_.files == 0 {
             let _ = self.dirs.remove(&entry.dir);
             self.dirs_emptied += 1;
+        }
+        if entry.committed.is_some() {
+            self.charge_names();
         }
         Some(entry)
     }
@@ -284,14 +291,21 @@ pub(in crate::server) struct StagedStore {
     /// write.
     #[cfg(test)]
     pub(super) failing_writes: Mutex<Vec<rustix::io::Errno>>,
-    /// The names, the handles and the journal.
-    pub(super) table: Mutex<Table>,
+    /// The manager of the staged files and the committed names (`store_limits.rs`).
+    pub(super) limits: Manager,
+    /// The names, the handles and the journal; the manager's list holds it weakly, as the item of
+    /// the committed names.
+    pub(super) table: Arc<Mutex<Table>>,
     /// Held for the whole of a rewrite of the journal, so that one runs at a time; no request
     /// takes it.
     pub(super) rewriting: Mutex<()>,
     /// Called in a compaction while the journal's new file is written, outside the table's lock.
     #[cfg(test)]
     pub(super) while_rewriting: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Called in a commit's finish once room was made for its name at the bound, before the
+    /// table's lock is taken again.
+    #[cfg(test)]
+    pub(super) while_making_room: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl std::fmt::Debug for StagedStore {
@@ -368,8 +382,8 @@ impl StagedStore {
     /// - [`PutError::InvalidName`], [`PutError::NameTooLong`]: not a name.
     /// - [`PutError::NotPermitted`]: the name does not end in `.part`.
     /// - [`PutError::Exists`]: the name is taken in `dir`.
-    /// - [`PutError::Quota`]: `dir` holds `max_dir_files` names, or the store holds
-    ///   `MOST_STAGED` (`bounds.rs`) staged files.
+    /// - [`PutError::Quota`]: `dir` holds `max_dir_files` names.
+    /// - [`PutError::Budget`]: the store holds its budget of staged files (`store_limits.rs`).
     /// - [`PutError::NoSpace`]: the stage's volume has less than `min_free_bytes` free, and still
     ///   has after the cache on it was asked to make room (the store's `room`).
     /// - [`PutError::Io`]: the free space, the staged file or the journal could not be had.
@@ -381,16 +395,13 @@ impl StagedStore {
         }
         let mut asked = false;
         let mut table = loop {
-            let mut table = locked(&self.table);
+            let table = locked(&self.table);
             if table.id_of(dir, name).is_some() {
                 return Err(PutError::Exists);
             }
             let files = table.dirs.get(dir.as_str()).map_or(0, |use_| use_.files);
             if self.settings.max_dir_files.is_some_and(|max| files >= max) {
                 return Err(PutError::Quota("files"));
-            }
-            if table.staged_full() {
-                return Err(PutError::Quota("staged files in all"));
             }
             let Some(min) = self.settings.min_free_bytes else {
                 break table;
@@ -408,6 +419,7 @@ impl StagedStore {
             (self.room)(min);
             asked = true;
         };
+        let staged = self.charge_staged()?;
         let id = table.next_id;
         let file = self.make_stage_file(id)?;
         let ms = self.clock.now();
@@ -429,6 +441,7 @@ impl StagedStore {
         let body = Body {
             file,
             hash: InlineHash::new(),
+            _staged: staged,
         };
         let _ = table.bodies.insert(id, Arc::new(Mutex::new(body)));
         table.insert(

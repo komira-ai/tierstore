@@ -4,6 +4,7 @@ use std::io;
 use std::path::PathBuf;
 
 use rustix::io::Errno;
+use tierstore_limits::Refusal;
 
 use super::names::Sha256Digest;
 
@@ -42,6 +43,10 @@ pub(in crate::server) enum PutError {
     /// The directory holds as many names, or bytes, as it may.
     #[error("the put directory is at its limit of {0}")]
     Quota(&'static str),
+    /// The store holds its budget of staged files (`store_limits.rs`): the refusal names the
+    /// budget, what is held and what was needed.
+    #[error("the put directory is at its budget of {0}")]
+    Budget(Refusal),
     /// The object would be over `max_object_bytes`, or the upstream refused it as too large.
     #[error("the object is over the largest one the put directory takes")]
     TooLarge,
@@ -81,7 +86,7 @@ impl PutError {
             Self::Exists | Self::ExistsDifferent => Errno::EXIST,
             Self::BadHandle => Errno::BADF,
             Self::NoSpace { .. } => Errno::NOSPC,
-            Self::Quota(_) => Errno::DQUOT,
+            Self::Quota(_) | Self::Budget(_) => Errno::DQUOT,
             Self::TooLarge => Errno::FBIG,
             Self::Busy(_) => Errno::BUSY,
             Self::DigestMismatch { .. } | Self::Checksum => Errno::BADMSG,

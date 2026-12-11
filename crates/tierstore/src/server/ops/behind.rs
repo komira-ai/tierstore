@@ -8,30 +8,44 @@
 //! live record is `412`, answered from the index. A write the outbox does not take goes through,
 //! as without one.
 //!
+//! Only the process whose cache holds its lock orders the outbox (6.5): in a process that waits
+//! read-only, that handed the lock over or lost it, every write of a key under an open prefix
+//! (a put, a delete, a copy to it, or the completion of a multipart upload of it) is
+//! `503 SlowDown` and stores nothing, as a write behind is: the owner may hold a record of the key
+//! that a write through would go around.
+//!
 //! A write through the upstream may not go around a record of its key that has not passed:
-//! landing first, it would be overwritten by the older record's copy. A put, delete, copy (of the
-//! key or from it) or completion of a multipart upload of such a key is `503 SlowDown`, as is a
-//! write behind the outbox cannot take while the key has a record. (The barriers of slice 9 make
-//! such a write wait instead.)
+//! landing first, it would be overwritten by the older record's copy. A `PUT` of an object that
+//! is not a part or a copy, and a `DELETE` of an object, at `hot`, `cold` or no level, is a
+//! barrier (`docs/design/ack-levels.md` 5.2): it waits until the records of its order group, and
+//! of its key, committed before it arrived have passed, and then goes through; past
+//! `barrier_wait`, or at once while one of those records is kept for the operator, it is
+//! `503 SlowDown`, naming how many have not passed and the keys of the kept ones, and nothing of it
+//! is stored. A copy (of the key or from it) or a completion of a multipart upload of a key with a
+//! record not yet passed is `503 SlowDown`, as is a write behind the outbox cannot take while the
+//! key has a record, and a write at `page` or `disk` that goes through.
 //!
 //! A `GET` or `HEAD` asks the outbox first: a live record is served from its lane, whole or by
 //! range, with its SHA-256 as the `ETag`, its conditions judged against it, and its level in
 //! `x-tierstore-ack`; a delete not yet passed is `404`, whatever the upstream holds.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use hyper::body::Body;
 use hyper::http::request::Parts;
 use hyper::{Method, StatusCode};
 
-use super::ack::{HEADER, WriteBehind, level_name};
+use super::ack::{Barrier, HEADER, WriteBehind, level_name};
 use super::copy::copy_source;
 use super::{
     MULTIPART, Writes, asked, conditional, object_headers, overridden, overrides, read_answer,
     refuse_reserved, refuse_unstorable,
 };
+use crate::outbox_copier::Scope;
 use crate::server::Server;
+use crate::server::outbox::node::barrier::GaveUp;
 use crate::server::outbox::node::{Found, Outbox, Reserve, Slot};
 use crate::server::reply::{Answer, S3Error, answer};
 use crate::server::request::{BoxError, Check, Query, Reader, Refused, Target, header, pieces};
@@ -43,10 +57,24 @@ pub(super) struct Taken {
     slot: Slot,
 }
 
+/// The refusal of the write of `key`, a barrier that gave up after waiting at most `wait`.
+pub(in crate::server) fn gave_up(key: &str, gave: &GaveUp, wait: Duration) -> S3Error {
+    let text = gave.text(&format!("the write of {key}"), wait);
+    S3Error::new(StatusCode::SERVICE_UNAVAILABLE, "SlowDown", text).with("retry-after", "1")
+}
+
 /// The refusal of a write through of `key`, which has a record not yet passed.
 fn held(key: &str) -> S3Error {
     let why = format!("{key} has a write behind that has not reached the upstream yet");
     S3Error::from(Error::SlowDown(why))
+}
+
+/// The refusal of a write of `key`, under the open prefix `prefix`, by a process that does not
+/// own the outbox.
+pub(in crate::server) fn not_owner(key: &str, prefix: &str) -> Error {
+    Error::SlowDown(format!(
+        "{key} is under {prefix}, which only the process that holds the cache lock writes; this one does not hold it"
+    ))
 }
 
 impl Server {
@@ -55,13 +83,47 @@ impl Server {
         self.config.cache.as_ref()?.outbox()
     }
 
+    /// Waits, if the request `parts` of `target` is a barrier (`barrier` says of which group, if
+    /// it may be one: a `PUT` of an object that is not a part or a copy, or a `DELETE` of an
+    /// object), until the records of its group and of its key committed before it have passed.
+    /// Whether it waited: such a write then goes around no record of its key.
+    ///
+    /// # Errors
+    /// `503 SlowDown` when the barrier gives up: past `barrier_wait`, or at once while a record
+    /// it waits for is kept for the operator.
+    pub(super) async fn ordered(
+        &self,
+        parts: &Parts,
+        target: &Target,
+        query: &Query,
+        barrier: Option<Barrier>,
+    ) -> Result<bool, S3Error> {
+        let (Some(barrier), Target::Object(key)) = (barrier, target) else {
+            return Ok(false);
+        };
+        let copies = parts.headers.contains_key("x-amz-copy-source");
+        let orders = parts.method == Method::DELETE || !copies;
+        if !orders || query.has_any(&MULTIPART) {
+            return Ok(false);
+        }
+        let outbox = &barrier.outbox;
+        let wait = outbox.barrier_wait();
+        let scope = Scope::Group(barrier.group);
+        let upto = outbox.arrived();
+        let waited = outbox.barrier(&scope, Some(key), upto, wait).await;
+        waited.map_err(|gave| gave_up(key, &gave, wait))?;
+        Ok(true)
+    }
+
     /// Whether the request `parts` of `target` goes behind (`behind` says where, if it may), and
     /// if it does, its place in the outbox: only a put that streams its body as a plain or
     /// create-only put (`writes`, as `conditional::streamed` made it), or a delete of an object.
+    /// A write that waited at its barrier (`ordered`) goes through.
     ///
     /// # Errors
-    /// `503 SlowDown` for a write of a key with a record not yet passed that does not go behind,
-    /// or a copy from such a key.
+    /// `503 SlowDown` for a write of a key with a record not yet passed that does not go behind
+    /// and did not wait at a barrier, a copy from such a key, and a write of a key under an open
+    /// prefix in a process that does not own the outbox.
     pub(super) fn taken_behind(
         &self,
         parts: &Parts,
@@ -69,11 +131,24 @@ impl Server {
         query: &Query,
         writes: Option<Writes<'_>>,
         behind: Option<WriteBehind>,
+        ordered: bool,
     ) -> Result<Option<Taken>, S3Error> {
-        let (Some(outbox), Target::Object(key)) = (self.outbox(), target) else {
+        let Target::Object(key) = target else {
             return Ok(None);
         };
         let multipart = query.has_any(&MULTIPART);
+        let writes_key = match parts.method {
+            Method::PUT | Method::DELETE => !multipart,
+            Method::POST => query.has("uploadId"),
+            _ => false,
+        };
+        let cache = self.config.cache.as_ref();
+        if writes_key && let Some(open) = cache.and_then(|cache| cache.unowned_open(key)) {
+            return Err(S3Error::from(not_owner(key, &open.prefix)));
+        }
+        let Some(outbox) = self.outbox() else {
+            return Ok(None);
+        };
         let source = header(&parts.headers, "x-amz-copy-source");
         let method = &parts.method;
         let goes = matches!(
@@ -90,14 +165,10 @@ impl Server {
                 Reserve::Behind(slot) => Ok(Some(Taken { write, slot })),
                 Reserve::Held => Err(held(key)),
                 Reserve::Through => Ok(None),
+                Reserve::NotOwner => Err(S3Error::from(not_owner(key, &write.behind.open.prefix))),
             };
         }
-        let writes_key = match *method {
-            Method::PUT | Method::DELETE => !multipart,
-            Method::POST => query.has("uploadId"),
-            _ => false,
-        };
-        if writes_key && outbox.has_record(key) {
+        if writes_key && !ordered && outbox.has_record(key) {
             return Err(held(key));
         }
         if let Some(source) = source

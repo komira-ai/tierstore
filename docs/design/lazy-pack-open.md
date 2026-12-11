@@ -140,8 +140,10 @@ listed.
   already) is one lookup under that lock. The `flock` does not wait: a lock held by another
   process fails at once as an `Io` error.
 - The store knows a closed entry (one let go of, or one an earlier process left) only by the stem
-  of its path (`crates/tierstore-entry/src/inproc/closed.rs`), not by its `PackId`, and the
-  `Evictor` punches cell groups only of open entries.
+  of its path (`crates/tierstore-entry/src/inproc/closed.rs`), not by its `PackId`; a removal of
+  closed entries reads the key of an entry's pack from its snapshot, to keep the entries of the
+  packs the tree store's live placements name. The `Evictor` punches cell groups only of open
+  entries.
 - Prepare's "hold on every pack" (6, step 7 of [fetch-cache-serve](fetch-cache-serve.md)) is, in
   the code, the session's holds: `serve` in `crates/tierstore/src/server/provider/serving.rs`
   opens the session (all packs) and then asks the fetch engine for every run of the list

@@ -6,11 +6,16 @@
 //! `waited_out` (no connection came free in the upstream's request timeout). The client keeps as
 //! many idle connections of an endpoint as the limit at most besides, each closed once idle for
 //! `server.s3_pool_idle_timeout`. An upstream that is not an S3 store shows each family with its
-//! limits and counts at 0 and no endpoint.
+//! limits and counts at 0 and no endpoint. The times of the same requests are in
+//! `upstream_times.rs`.
 
 use std::fmt::Write as _;
 
 use objstore_s3::s3::ConnectionCounts;
+
+#[path = "upstream_times.rs"]
+mod times;
+pub(super) use times::render as render_times;
 
 /// The families, each with a `# TYPE` line, written out for `docs/metrics.md`.
 const IN_USE: &str = "tierstore_upstream_connections_in_use";

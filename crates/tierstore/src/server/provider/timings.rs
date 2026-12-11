@@ -1,11 +1,13 @@
 //! How long one preparation took, step by step, on the cache's clock: each step sampled on
 //! `/metricz` as it ends (`local_cache/prepare_times.rs`), and the steps of a tree placed kept for
-//! the answer to `Mount` (`MountResponse.prepare_ms` and `prepare_steps`).
+//! the answer to `Mount` (`MountResponse.prepare_ms` and `prepare_steps`). The same handle holds
+//! what the preparation does meanwhile, for the log of a `Mount` that waits (module `waits`).
 
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tierstore_trees_api::provider::v1::{MountResponse, PrepareStep};
 
+use super::waits::Progress;
 use crate::server::local_cache::{LocalCache, PrepareStep as Step};
 
 /// The steps of a preparation that placed its tree, and the whole of it, in milliseconds.
@@ -32,18 +34,29 @@ impl Timings {
     }
 }
 
-/// Where a preparation leaves its times for the `Mount`s of its source: none until it placed its
-/// tree, and none again once it begins again.
-pub(super) type Kept = Arc<Mutex<Option<Timings>>>;
+/// Where a preparation leaves what it tells the `Mount`s of its source ([`Report`]).
+pub(super) type Kept = Arc<Report>;
+
+/// What a preparation tells the `Mount`s of its source: its times, none until it placed its tree,
+/// and none again once it begins again; and what it does meanwhile (module `waits`).
+#[derive(Debug, Default)]
+pub(super) struct Report {
+    timings: Mutex<Option<Timings>>,
+    /// What the preparation does, and since when.
+    pub progress: Progress,
+}
 
 /// Puts `timings` in `kept`.
 pub(super) fn keep(kept: &Kept, timings: Option<Timings>) {
-    *kept.lock().unwrap_or_else(PoisonError::into_inner) = timings;
+    *kept.timings.lock().unwrap_or_else(PoisonError::into_inner) = timings;
 }
 
-/// What `kept` holds.
+/// The times `kept` holds.
 pub(super) fn kept(kept: &Kept) -> Option<Timings> {
-    kept.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    kept.timings
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
 }
 
 /// The clock of one preparation: when it began, when its last step ended, and the steps so far.

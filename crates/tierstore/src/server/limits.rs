@@ -29,15 +29,28 @@
 //!   `oci_front`). Their holders count themselves (a semaphore per endpoint, a count of open
 //!   connections) and are read when `/metricz` is rendered; a take or an accept makes no call to
 //!   the manager.
+//! - **The detached calls.** The budget is [`MAX_DETACHED`] for the S3 front and as many again
+//!   for an OCI front; each front's slots are read when `/metricz` is rendered.
+//! - **What the fs core holds open.** The files of the cache the fs core holds open are one more
+//!   carve-out of the descriptors (user `fs_core`), set to what it holds at each of its looks
+//!   around (`treefs/core/limits.rs`): no constant bounds them, so no number is carved out at start.
+//!
+//! The other bounded tables and memory users report to the same manager where they are made,
+//! each with its own bound as the budget: the spans, pins, known directories, reads and idle tree
+//! bytes of the fs core (`treefs/core/limits.rs`), the record of the put directory's directories
+//! let go of (`treefs/put/let_go.rs`), the bytes of the S3 front's reads (`bounds.rs`), the trees
+//! of records (`local_cache/trees/budget.rs`) and the fetch engine's buffers
+//! (`local_cache/large/fetch_limits.rs`).
 //!
 //! A value that cannot be read is not guessed at silently: the budget falls back to a small
 //! constant (1,024 descriptors, 1 GiB of RAM) and its source says `fallback (unread: <why>)`. Each
 //! budget is logged once at start with its unit and its source (`rlimit`, `rlimit (not raised:
 //! <why>)`, `maxfilesperproc`, `file-max`, `table-share`, `cgroup`, `ram` or the fallback), each
 //! carve-out with its user, and `/metricz` shows the budgets and the carve-outs ([`render`]).
-//! Nothing is charged against the descriptors and the memory yet, so no `held` is shown for them;
-//! the accounts of the connections, the placements, the sources and the attachments are shown
-//! whole.
+//! The accounts of the resources charged or reported other than the descriptors and the memory are
+//! shown whole; on a node with a read path so are those two and the cache's bytes, which its pack
+//! entries are charged (`server/local_cache/large/limits.rs`). No bound is enforced by the charges
+//! of the pack entries yet.
 //!
 //! What the real descriptors obey is the soft limit: the count of open descriptors
 //! (`process_open_fds`) stays under it. What an account holds may be above or below that
@@ -51,6 +64,7 @@ use std::sync::OnceLock;
 use tierstore_limits::{Manager, Resource, Row, Snapshot};
 
 use crate::server::config::Settings;
+use crate::server::detached::MAX_DETACHED;
 
 /// The descriptors a process is taken to have when its soft limit cannot be read.
 pub(in crate::server) const FALLBACK_DESCRIPTORS: u64 = 1024;
@@ -672,6 +686,12 @@ impl Machine {
                     .saturating_add(self.carved_for("oci_front")),
                 "settings",
             )
+            // The detached calls: the S3 front's slots and, with an OCI front, its own as many.
+            .budget(
+                Resource::DetachedSlots,
+                count(MAX_DETACHED) * (1 + u64::from(self.carved_for("oci_front") > 0)),
+                "constant",
+            )
             .build();
         for (user, n) in &self.carves {
             manager.carve(Resource::Descriptors, user, *n);
@@ -705,9 +725,9 @@ static MANAGER: OnceLock<Manager> = OnceLock::new();
 /// what is held (`tierstore_resource_held`), in use (`tierstore_resource_in_use`) and unused
 /// (`tierstore_resource_unused`), the peak of in use (`tierstore_resource_in_use_peak`), the waits
 /// (`tierstore_resource_waits_total`), the refusals (`tierstore_resource_refusals_total`) and
-/// whether its sweep backs off (`tierstore_resource_sweep_stuck`). Nothing is charged against the
-/// descriptors and the memory yet (a carve-out marks their accounts), so only their budgets are
-/// shown.
+/// whether its sweep backs off (`tierstore_resource_sweep_stuck`). The descriptors and the memory
+/// are shown whole only once an adopter charges them (the read path's pack entries): a carve-out
+/// alone marks their accounts, and they hold nothing then.
 pub(in crate::server) fn render(manager: &Manager) -> String {
     let snapshot = manager.snapshot();
     let mut text = format!(
@@ -721,9 +741,9 @@ pub(in crate::server) fn render(manager: &Manager) -> String {
     let charged: Vec<Row> = snapshot
         .rows
         .into_iter()
-        .filter(|row| !SHOWN.contains(&row.resource))
+        .filter(|row| !SHOWN.contains(&row.resource) || manager.is_adopted(row.resource))
         .collect();
-    for row in &charged {
+    for row in charged.iter().filter(|row| !SHOWN.contains(&row.resource)) {
         let (resource, budget) = (row.resource, row.budget);
         text.push_str(&format!("{BUDGET}{{resource=\"{resource}\"}} {budget}\n"));
     }

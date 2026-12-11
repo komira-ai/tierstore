@@ -449,6 +449,10 @@ impl Mac for RealMac {
         self.held.clear();
     }
 
+    fn descriptors(&self) -> Option<u64> {
+        getrlimit(Resource::Nofile).current
+    }
+
     fn now(&self) -> Duration {
         self.began.elapsed()
     }

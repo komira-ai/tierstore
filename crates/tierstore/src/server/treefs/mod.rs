@@ -30,6 +30,8 @@
 //! - `interface` (Linux): the mount of the `fs` interface of a cache node's file, served by the
 //!   node's own process: its start (as `launch`'s, before the sockets of the fronts) and its stop
 //!   (after the fronts drain).
+//! - `kernel_queue` (Linux): the figures the kernel keeps of the queue of the mount's connection,
+//!   which `/metricz` shows.
 //! - `launch`, `serving`, `sd`, `init_record`, `handle`, `recover` and `handover` (Linux): crash
 //!   recovery and the hand-over of the mount. The mount's `/dev/fuse` descriptor is kept by the
 //!   service manager (`sd`), so the mount outlives the process; a process that takes the
@@ -106,6 +108,8 @@ mod health;
 mod init_record;
 #[cfg(target_os = "linux")]
 mod interface;
+#[cfg(target_os = "linux")]
+mod kernel_queue;
 #[cfg(target_os = "linux")]
 mod launch;
 #[cfg(target_os = "linux")]
