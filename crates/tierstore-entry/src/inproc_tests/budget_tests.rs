@@ -111,7 +111,8 @@ fn refusal_names_descriptors_budget_held_needed() {
 /// unbounded and a memory budget of two entries (each the memory of its cells, reserved before
 /// the open, and its place on the manager's list), two entries in use fill it, and the open of a
 /// third is refused with the memory budget's refusal, by its exact text and numbers (budget,
-/// held, all of it in use, and the memory of the third's cells needed), counted once on memory
+/// held, in use the memory of the two entries' cells, their places on the list being held but
+/// not in use, and the memory of the third's cells needed), counted once on memory
 /// and never on descriptors. Once one entry is let go of by its holder, the same open lets go of
 /// it and opens. Catches an open that reserves only its descriptors, so that memory is charged
 /// past its budget, and a memory refusal told as one of descriptors.
@@ -126,11 +127,11 @@ fn an_open_whose_memory_does_not_fit_is_refused_with_the_memory_budget() {
     let second = opened(&s, "m1");
     assert_eq!(m.row(Memory).held, 2 * entry, "two entries fill the budget");
     let refused = s.open(&spec("m2", MIB)).map(drop);
-    let all = 2 * entry;
+    let (all, in_use) = (2 * entry, 2 * cells);
     assert_eq!(
         refused.as_ref().err().map(ToString::to_string),
         Some(format!(
-            "{:?}: not opened: memory: budget {all}, held {all} ({all} in use), needed {cells}: \
+            "{:?}: not opened: memory: budget {all}, held {all} ({in_use} in use), needed {cells}: \
              every item that holds it is in use",
             pack("m2")
         ))
@@ -140,7 +141,7 @@ fn an_open_whose_memory_does_not_fit_is_refused_with_the_memory_budget() {
         budget: all,
         held: all,
         needed: cells,
-        in_use: all,
+        in_use,
         why: Why::Full,
     };
     assert!(is_refused(&refused, "m2", want), "{refused:?}");
