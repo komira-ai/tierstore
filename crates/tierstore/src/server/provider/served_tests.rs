@@ -45,16 +45,14 @@ fn pack_size(rig: &Rig) -> u64 {
     rig.bench.pack.bytes().len() as u64
 }
 
-/// Takes every turn of the rig's preparations, so that none of them places its tree until the
-/// turns are given back: a node whose preparations are slow, as a test sees it.
-#[expect(
-    clippy::expect_used,
-    reason = "a test helper: the module is cfg(all(test, linux)), which allow-expect-in-tests does not see"
-)]
-fn every_turn(rig: &Rig) -> tokio::sync::SemaphorePermit<'_> {
-    let turns = &rig.provider.shared.turns;
-    let every = u32::try_from(turns.available_permits()).expect("a few turns");
-    turns.try_acquire_many(every).expect("every turn is free")
+/// Sets the budget of the rig's tree lists to nothing, so that no preparation is admitted and none
+/// places its tree until the budget it gives is set again: a node whose preparations are slow, as a
+/// test sees it.
+fn no_lists(rig: &Rig) -> u64 {
+    let limits = rig.bench.store.limits();
+    let budget = limits.row(Resource::TreeLists).budget;
+    limits.set_budget(Resource::TreeLists, 0);
+    budget
 }
 
 /// The refusal a `Mount` of a tree the admission refused is answered with.
@@ -114,14 +112,17 @@ async fn with_none_prepare_issues_no_ensure_and_takes_no_hold() {
         ..TreesConfig::default()
     };
     let (rig, served) = served_rig("prov-served-none", config, 1 << 30, 1 << 40).await;
-    let turns = every_turn(&rig);
+    let budget = no_lists(&rig);
     rig.prepared("js.1", 0);
     let path = Rig::place_of("js.1", 0);
     assert!(
         !served.trees.holds(&path),
-        "nothing is placed without a turn"
+        "nothing is placed without the admission of its list"
     );
-    drop(turns);
+    rig.bench
+        .store
+        .limits()
+        .set_budget(Resource::TreeLists, budget);
     rig.placed("js.1", 0).await;
     assert!(served.trees.holds(&path), "the read path holds the tree");
     assert!(served.trees.at(&path).is_none(), "no session");

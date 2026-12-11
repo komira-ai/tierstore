@@ -2,8 +2,9 @@
 //! `tierstore_prepare_seconds`, from the `Prepare` that began a preparation to its tree placed,
 //! and `tierstore_prepare_step_seconds{step}`, each step of it ([`Step`]).
 //!
-//! A preparation waits for a turn of the node's (`turn`), reads the tree's L2 sidecar
-//! (`sidecar`), reads the tree's list when the sidecar is not there (`list`), checks what it read
+//! A preparation is admitted by its list's bytes (`turn`: the store's answer that gives the size,
+//! and the wait in the queue of the tree lists, until admitted; for a tree with no sidecar, after
+//! the read that found none), reads the tree's L2 sidecar (`sidecar`), reads the tree's list when the sidecar is not there (`list`), checks what it read
 //! and walks the tree it names (`parse`), and places the tree at the source's path (`place`). Each
 //! step is sampled when it ends: a read whatever it found (the object, none, a failure), the parse
 //! once the list is checked and walked, the place once the tree is placed; a step a release cut
@@ -37,7 +38,9 @@ pub(in crate::server::local_cache) const BOUNDS_MS: [u64; 15] = [
 /// A step of a preparation, in the order a preparation takes them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::server) enum Step {
-    /// The wait for a turn of the node's to read and make a tree.
+    /// The admission of the tree's list by its bytes: the answer that gives its size, and the wait
+    /// in the queue of the tree lists (the label is the one releases before gave the wait for a
+    /// turn of a count of preparations, kept for the dashboards that read it).
     Turn,
     /// The read of the tree's L2 sidecar.
     Sidecar,

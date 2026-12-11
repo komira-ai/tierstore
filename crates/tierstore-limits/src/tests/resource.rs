@@ -44,6 +44,7 @@ fn every_resource_has_its_label_unit_and_overlap() {
             PerProcess,
         ),
         (FetchBufferBytes, "fetch_buffer_bytes", "bytes", PerProcess),
+        (TreeLists, "tree_lists", "bytes", PerProcess),
     ];
     assert_eq!(table.len(), Resource::COUNT);
     for (resource, label, unit, overlap) in table {

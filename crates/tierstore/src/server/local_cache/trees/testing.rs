@@ -35,6 +35,18 @@ impl Bench {
         Self::with_cache(name, config, |_| {}).await
     }
 
+    /// The same, with the tree store's resources charged to `limits`.
+    pub(in crate::server) async fn with_limits(
+        name: &str,
+        config: TreesConfig,
+        limits: tierstore_limits::Manager,
+    ) -> Self {
+        let rig = Rig::with(name, |_| {});
+        let pack = Pack::put(&rig, "cas/pack/one", &[1000, 2000, 3000]).await;
+        let store = TreeStore::open_with(rig.cache.clone(), config, limits).expect("a store");
+        Self { rig, pack, store }
+    }
+
     /// The same, over a cache whose settings `change` makes from the bench's.
     pub(in crate::server) async fn with_cache(
         name: &str,

@@ -43,8 +43,8 @@ use super::documented;
 pub(crate) const MOUNTPOINT: &str = "/n/fs";
 
 /// The limits the model shows beside the gauges of `crate::metrics::BOUNDED`, in that order:
-/// 256 MiB of queued reads, 8 preparations, 16,384 sources, 64 blocking threads.
-pub(crate) const LIMITS: [u64; 4] = [256 << 20, 8, 16_384, 64];
+/// 256 MiB of queued reads, 16,384 sources, 64 blocking threads.
+pub(crate) const LIMITS: [u64; 3] = [256 << 20, 16_384, 64];
 
 /// The blocking threads the model shows.
 const THREADS: u64 = 4;
@@ -471,11 +471,10 @@ impl Rig for Model {
         let busy = u64::from(self.queues_stuck);
         let values = [
             self.heap,
-            0,
             (self.sources.len() + self.lingering) as u64,
             THREADS,
         ];
-        let mut bounded = [Bounded::default(); 4];
+        let mut bounded = [Bounded::default(); 3];
         if !self.gauges_unshown {
             for (at, value) in values.into_iter().enumerate() {
                 bounded[at] = Bounded {

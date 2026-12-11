@@ -40,14 +40,16 @@
 //! `params.fetch_timeout` bounds the read of a file's bytes.
 //!
 //! Each step is timed on the cache's clock as it ends (module `timings`), from the `Prepare` that
-//! began the preparation: the wait for a turn, the read of the sidecar, the read of the list, the
+//! began the preparation: the admission of its list (`turn`: from the step before until the list
+//! is admitted, its size learned and its wait in the queue), the read of the sidecar, the read of
+//! the list, the
 //! parse (the check of what was read, the walk of it, and the wait for the blocking thread that
 //! does them), and the place (the tree store's create, and the check that the source is still
 //! this preparation's). Each is sampled in `tierstore_prepare_step_seconds{step}`, the whole of a
 //! tree placed in `tierstore_prepare_seconds`, and the times of a tree placed are the answer's to
 //! the `Mount`s of its source. Meanwhile it says what it does, and since when, for the log of
-//! those `Mount`s (module `waits`): it waits for its turn, then reads, then makes and places the
-//! tree, then writes its root and opens its session.
+//! those `Mount`s (module `waits`): it asks for its list's size, waits for its admission if it must,
+//! then reads, then makes and places the tree, then writes its root and opens its session.
 //!
 //! The reads are made unless `trees.prepare_prefetch` is `none` ([`PreparePrefetch::None`]): no
 //! read is then queued or made, and the tree, once placed, is neither pinned nor marked ready;
@@ -66,12 +68,14 @@
 //! not answer).
 //!
 //! A preparation holds its tree's list whole (at most 256 MiB) while it reads it, and the list and
-//! the walk of it while it makes the tree, and the spans of the walk until they are grouped and
-//! queued. So the reading, the making and the grouping take a turn of the node's
-//! (`trees.prepare_concurrency` at once, `local_cache/preparations.rs`) and give it back once the
-//! tree is refused, or placed and its reads queued, before the files are read. A preparation waits for its turn
-//! holding nothing of its list; a release of its source ends the wait, or the read of the list,
-//! at once, and a stop of the process fails a preparation still waiting.
+//! the walk of it while it makes the tree. So it learns the list's size from the store's answer
+//! before it reads any of it, and reads and makes the tree only once admitted by that size in the
+//! account of the tree lists (module `lists`): at once with the answer it holds, or, if the room is
+//! not there, after a wait in the account's queue holding nothing of the list (the answer let go,
+//! and asked for again once admitted), or not at all, refused with the account's numbers when the
+//! queue is at its bound. It gives the room back once the tree is made or refused, before it writes
+//! the tree's root and opens its session. A release of its source ends the wait, or the read of
+//! the list, at once, and a stop of the process fails a preparation still waiting.
 //!
 //! The reads queued hold about a hundred bytes of heap for each file until each is read or
 //! dropped, and the queue drains only as fast as the node's reads go. So the reads of a source
@@ -98,24 +102,26 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use futures::{Stream, StreamExt as _, stream};
+use tierstore_limits::Reservation;
 use tierstore_list::{OpenError, TreeListL2};
-use tokio::sync::{SemaphorePermit, watch};
+use tokio::sync::watch;
 
 use super::groups::{Group, alone, groups};
+use super::lists::{self, Admitted};
 use super::names::SourceId;
 use super::queued::{Queued, admit};
 use super::roots::{self, Lifetime};
 use super::serving::{released as forget_served, serve};
 use super::sources::{Owner, Shared, Stage};
 use super::timings::{Kept, Laps, Timings, keep};
-use super::waits::Doing;
+use super::waits::{Doing, Queued as Place};
 use crate::server::local_cache::trees::{
     CreateError, CreateRequest, Created, FetchError, FileSpan, ImageRequest, PreparePrefetch,
     StagedImage, TreeStore,
 };
-use crate::server::local_cache::{LocalCache, PrepareStep as Step, Preparing};
+use crate::server::local_cache::{LocalCache, PrepareStep as Step};
 use crate::{
-    Backend as _, BuiltFile, BuiltTree, Error, ListRange, ListSpan, TreeDigest, TreeImage,
+    Backend as _, BuiltFile, BuiltTree, Error, ListRange, ListSpan, Opened, TreeDigest, TreeImage,
     TreeLimits, TreeListError, build_tree, is_tree_list_v2, parse_tree_list,
 };
 
@@ -135,14 +141,11 @@ pub(super) struct Job {
     pub rooted: Arc<AtomicU64>,
 }
 
-/// The tree a preparation placed, what to read of it, how long it took, and the node's turn it
-/// still holds: given back once the reads are queued, so that the spans of no more than
-/// `trees.prepare_concurrency` trees are held at once.
-struct Made<'a> {
+/// The tree a preparation placed, what to read of it, and how long it took.
+struct Made {
     tree: TreeDigest,
     reads: Reads,
     timings: Timings,
-    turn: (SemaphorePermit<'a>, Preparing),
     /// The L2 list of a tree the read path serves (`serving.rs`): nothing of it is read here.
     list: Option<Arc<TreeListL2<Vec<u8>>>>,
 }
@@ -221,7 +224,6 @@ pub(super) async fn run(shared: Arc<Shared>, job: Job) {
             .ok()
             .and_then(|groups| admit(&shared.queued, groups, room))
     };
-    drop(made.turn);
     let Some(queued) = queued else {
         let why = if lazy {
             ""
@@ -267,15 +269,14 @@ pub(super) async fn run(shared: Arc<Shared>, job: Job) {
 /// when the tree is placed, the placement is left to the preparation that holds the source now,
 /// or, if none does, removed here, since the release may have looked for it before it was made.
 /// Each step is timed as it ends (module `timings`), and a tree placed with the times of all.
-async fn place<'a>(shared: &'a Shared, job: &Job) -> Result<Made<'a>, Stage> {
+async fn place(shared: &Shared, job: &Job) -> Result<Made, Stage> {
     let mut stage = job.stage.subscribe();
     let mut laps = Laps::new(&shared.cache, job.began_ms);
-    // Held until the tree is refused, or placed and its reads queued (`run`): the list is dropped
-    // by then, and the spans of its walk grouped.
-    let turn = turn(shared, &mut stage, &mut laps).await?;
-    job.timings.progress.set(Doing::Read, shared.cache.now_ms());
-    // A release ends the read of the list, and the listing of the tree's roots beside it, at
-    // once, and gives the turn back.
+    if *shared.stop.borrow() {
+        return Err(stopping());
+    }
+    // A release ends the read of the list, or the wait for its admission, and the listing of the
+    // tree's roots beside it, at once, and gives the room back.
     let (read, lifetime) = tokio::select! {
         biased;
         () = gone(&mut stage) => return Err(Stage::Released),
@@ -283,7 +284,8 @@ async fn place<'a>(shared: &'a Shared, job: &Job) -> Result<Made<'a>, Stage> {
             tokio::join!(read_tree(shared, job, &mut laps), roots::look(shared, &job.digest))
         } => both,
     };
-    let read = read?;
+    // Held until the tree is made or refused: the list and its walk are dropped by then.
+    let (read, admitted) = read?;
     let lifetime = lifetime.map_err(Stage::Failed)?;
     job.timings.progress.set(Doing::Make, shared.cache.now_ms());
     let from_list = matches!(read, Read::List(_));
@@ -341,6 +343,7 @@ async fn place<'a>(shared: &'a Shared, job: &Job) -> Result<Made<'a>, Stage> {
     let (created, reads, parsed, list) = made
         .await
         .map_err(|why| Stage::Unmade(format!("the tree was not made: {why}")))??;
+    drop(admitted);
     laps.lap_at(Step::Parse, parsed);
     match shared.owner(&job.id, &job.released) {
         Owner::Ours => {
@@ -386,7 +389,6 @@ async fn place<'a>(shared: &'a Shared, job: &Job) -> Result<Made<'a>, Stage> {
                 tree: created.tree,
                 reads,
                 timings: laps.placed(),
-                turn,
                 list,
             })
         }
@@ -398,22 +400,29 @@ async fn place<'a>(shared: &'a Shared, job: &Job) -> Result<Made<'a>, Stage> {
     }
 }
 
-/// A turn of the node's to read and make a tree (module docs), counted while it is held, and the
-/// wait for it timed in `laps` before it is counted. A release of the source, whose `stage` this
-/// is, while it waits ends the wait, as released; a stop of the process fails it.
-async fn turn<'a>(
-    shared: &'a Shared,
-    stage: &mut watch::Receiver<Stage>,
-    laps: &mut Laps,
-) -> Result<(SemaphorePermit<'a>, Preparing), Stage> {
-    let turn = tokio::select! {
-        biased;
-        () = gone(stage) => return Err(Stage::Released),
-        turn = shared.turns.acquire() => turn,
+/// What a preparation begun, or waiting for admission, when the process stops fails with.
+fn stopping() -> Stage {
+    Stage::Failed("the provider is stopping".to_owned())
+}
+
+/// Waits for the admission of a list of `size` bytes in the queue of the tree lists (module
+/// `lists`), its place there said in `job`'s progress. A stop of the process ends the wait,
+/// failed; a refusal leaves the tree unmade, with the account's numbers, and the next `Mount`
+/// begins the preparation again.
+async fn admission(shared: &Shared, job: &Job, size: u64) -> Result<Reservation, Stage> {
+    let place = Place {
+        place: shared.places.fetch_add(1, Ordering::SeqCst),
+        bytes: size,
     };
-    let turn = turn.map_err(|_| Stage::Failed("the provider is stopping".to_owned()))?;
-    laps.lap(Step::Turn);
-    Ok((turn, shared.counts.enter()))
+    job.timings.progress.queue(place, shared.cache.now_ms());
+    let mut stop = shared.stop.subscribe();
+    tokio::select! {
+        biased;
+        _ = stop.wait_for(|stopped| *stopped) => Err(stopping()),
+        admitted = lists::wait(&shared.store, size) => {
+            admitted.map_err(|refusal| Stage::Unmade(lists::refused(&refusal)))
+        }
+    }
 }
 
 /// The version 2 list of tree `digest` that its L2 sidecar `fetched` (none if the store has
@@ -448,21 +457,92 @@ enum Read {
 }
 
 /// The tree's L2 sidecar, or, if the store has none (counted in the cache), its list `job.key`,
-/// each read timed in `laps` as it ends, before what it found is counted. A tree whose sidecar
-/// the store did not have when this process last asked (module `missing`) is read from its list at
-/// once, and counted as a missing sidecar as before (it is remembered once placed, by `place`).
-async fn read_tree(shared: &Shared, job: &Job, laps: &mut Laps) -> Result<Read, Stage> {
+/// with the admission of what was read (module `lists`), each read timed in `laps` as it ends,
+/// before what it found is counted. A tree whose sidecar the store did not have when this process
+/// last asked (module `missing`) is read from its list at once, and counted as a missing sidecar as
+/// before (it is remembered once placed, by `place`). A sidecar the store does not have is no
+/// admission: only what is read is.
+async fn read_tree(shared: &Shared, job: &Job, laps: &mut Laps) -> Result<(Read, Admitted), Stage> {
     if !shared.missing.knows(&job.digest) {
-        let sidecar = read_sidecar(shared, &job.digest).await;
+        let key = sidecar_key(shared, &job.digest);
+        let what = format!("the L2 sidecar {key}");
+        let sidecar = read_admitted(shared, job, laps, &key, &what).await;
         laps.lap(Step::Sidecar);
-        if let Some(sidecar) = sidecar? {
-            return Ok(Read::Sidecar(sidecar));
+        if let Some((sidecar, admitted)) = sidecar? {
+            return Ok((Read::Sidecar(sidecar), admitted));
         }
     }
     shared.cache.sidecar_missing();
-    let list = read_list(shared, &job.key).await;
+    let list = read_admitted(shared, job, laps, &job.key, "the tree list").await;
     laps.lap(Step::List);
-    list.map(Read::List)
+    match list? {
+        Some((list, admitted)) => Ok((Read::List(list), admitted)),
+        None => Err(Stage::Refused(format!("no tree list at {}", job.key))),
+    }
+}
+
+/// The object `key`, which a refusal or a failure calls `what`, read through the cache, and its
+/// admission; none if the store has no such object. Its size is learned from the answer the cache
+/// gives before any of its bytes are read: an object over the largest tree list is refused and
+/// none of it is read. It is then admitted whole by that size (module `lists`): at once, and the
+/// answer held is read; or, if the room is not there, the answer is let go, the preparation waits
+/// for its admission in the queue, and once admitted asks again and reads that answer, which must
+/// be of the size admitted. The end of the wait is timed in `laps` as the step `turn`.
+async fn read_admitted(
+    shared: &Shared,
+    job: &Job,
+    laps: &mut Laps,
+    key: &str,
+    what: &str,
+) -> Result<Option<(Vec<u8>, Admitted)>, Stage> {
+    let Some(opened) = open(shared, key, what).await? else {
+        return Ok(None);
+    };
+    let most = shared.settings.max_list_bytes;
+    let size = opened.served();
+    let Some(len) = usize::try_from(size).ok().filter(|len| *len <= most) else {
+        return Err(Stage::Refused(format!("{what} is over {most} bytes")));
+    };
+    let (opened, room) = match lists::now(&shared.store, size) {
+        Some(room) => {
+            job.timings.progress.set(Doing::Read, shared.cache.now_ms());
+            (opened, room)
+        }
+        None => {
+            drop(opened);
+            let room = admission(shared, job, size).await?;
+            // Admitted: the list is read from here, the second answer's wait included.
+            job.timings.progress.set(Doing::Read, shared.cache.now_ms());
+            match open(shared, key, what).await? {
+                Some(again) if again.served() == size => (again, room),
+                again => {
+                    let now = again.as_ref().map_or(0, Opened::served);
+                    return Err(Stage::Failed(format!(
+                        "{what} was {size} bytes and is {now} bytes once admitted"
+                    )));
+                }
+            }
+        }
+    };
+    laps.lap(Step::Turn);
+    let admitted = Admitted::new(room, shared.counts.enter());
+    let mut body = opened.body;
+    let mut bytes = Vec::with_capacity(len);
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|why| Stage::Failed(format!("{what} was not read: {why}")))?;
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(Some((bytes, admitted)))
+}
+
+/// The answer of the cache to a read of the whole object `key`, which a failure calls `what`, or
+/// none if the store has no such object: its size and its body, none of which is read yet.
+async fn open(shared: &Shared, key: &str, what: &str) -> Result<Option<Opened>, Stage> {
+    match shared.cache.open_read(key, None).await {
+        Ok(opened) => Ok(Some(opened)),
+        Err(Error::NotFound(_)) => Ok(None),
+        Err(why) => Err(Stage::Failed(format!("{what} was not read: {why}"))),
+    }
 }
 
 /// The tree of the version 1 list in `bytes`, which must hash to `digest`.
@@ -527,25 +607,24 @@ fn stage_of(why: CreateError) -> Stage {
     }
 }
 
+/// The key of the L2 sidecar of tree `digest`.
+fn sidecar_key(shared: &Shared, digest: &TreeDigest) -> String {
+    shared
+        .cache
+        .config()
+        .content_addressed
+        .cell_index_key(digest)
+}
+
 /// The bytes of the L2 sidecar of tree `digest`, read through the cache, or none if the store has
-/// no such object.
+/// no such object: for the read path's resumption of a tree placed before (`serving.rs`), which is
+/// no preparation and is not admitted.
 pub(super) async fn read_sidecar(
     shared: &Shared,
     digest: &TreeDigest,
 ) -> Result<Option<Vec<u8>>, Stage> {
-    let key = shared
-        .cache
-        .config()
-        .content_addressed
-        .cell_index_key(digest);
+    let key = sidecar_key(shared, digest);
     read_object(shared, &key, &format!("the L2 sidecar {key}")).await
-}
-
-/// The bytes of the tree list `key`, read through the cache.
-async fn read_list(shared: &Shared, key: &str) -> Result<Vec<u8>, Stage> {
-    read_object(shared, key, "the tree list")
-        .await?
-        .ok_or_else(|| Stage::Refused(format!("no tree list at {key}")))
 }
 
 /// The bytes of the object `key`, which a refusal or a failure calls `what`, read through the
