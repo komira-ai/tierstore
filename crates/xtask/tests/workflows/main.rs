@@ -65,6 +65,8 @@ mod red;
 mod red_tests;
 mod rpm;
 mod rpm_tests;
+mod ruleset;
+mod ruleset_tests;
 mod yaml;
 mod yaml_tests;
 

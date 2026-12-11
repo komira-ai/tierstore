@@ -429,6 +429,13 @@ impl Manager {
         self.shared.account(resource).adopted()
     }
 
+    /// What the account of `resource` holds now: its reservations, leases and items, not what the
+    /// external gauges of [`Manager::watch`] add when exported. Takes no lock, so a holder may
+    /// read it under its own locks and on each release.
+    pub fn held(&self, resource: Resource) -> u64 {
+        self.shared.account(resource).held()
+    }
+
     /// Sets the part of what is in use of `resource` that a census measured (items held only
     /// through a reference count); the exact part, from reservations and fixed leases, is not
     /// changed.

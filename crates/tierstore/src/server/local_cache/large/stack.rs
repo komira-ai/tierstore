@@ -464,9 +464,9 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
     } else {
         overlap_budget(parts.budget, &parts.legacy)
     };
-    // Read before the store takes the manager.
     let client = Arc::new(super::fetch_budget::of(&parts.limits));
-    let store = Arc::new(super::limits::store(&parts.root, parts.boot, parts.limits)?);
+    let store = super::limits::store(&parts.root, parts.boot, &parts.limits)?;
+    let store = Arc::new(store);
     if parts.keep_until_named {
         store.await_holds();
     }
@@ -516,6 +516,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
             Arc::new(SpaceOf::new(parts.disk.clone(), &parts.root)),
             EvictConfig::new(budget),
             cache.clone(),
+            parts.limits.clone(),
         ),
         fetch: fetch.fetch.clone(),
         #[cfg(target_os = "linux")]
@@ -557,7 +558,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         store: committed,
         packs: store.clone(),
         clock: parts.clock.clone(),
-        budget,
+        budget: super::limits::DiskBudget::new(parts.limits, budget),
         beside: parts.beside,
         disk: parts.disk,
         free_floor: parts.free_floor,
@@ -576,17 +577,10 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
             }
         })
     };
-    cache.cache_budget_bytes.set((), budget as f64);
-    let floor = parts.free_floor;
-    cache
-        .cache_free_floor_ratio
-        .set((), f64::from(floor) / 100.0);
     let is_evictor = evicting.take_lock(&mut None);
-    tracing::info!(
-        "tierstore: new cache at {}: budget {budget} bytes, free floor {floor} percent of the \
-         file system, evictor: {is_evictor}",
-        store.dir().display()
-    );
+    let space = evicting.disk.space(&evicting.root);
+    let at_start = (budget, parts.free_floor);
+    super::limits::said_at_start(&cache, store.dir(), at_start, space, is_evictor);
     let passes = Arc::new(Wake::default());
     let committing = {
         let (committer, wake, clock) = (committer.clone(), commits.clone(), parts.clock);
@@ -701,7 +695,7 @@ impl Stack {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn budget(&self) -> u64 {
-        self.evicting.budget
+        self.evicting.budget.full()
     }
 
     /// Whether this process holds the evictor lock.
@@ -750,7 +744,8 @@ struct Evicting {
     /// The same store unwrapped: its closed entries, which `store` does not list.
     packs: Arc<InProcStore>,
     clock: Arc<dyn Clock>,
-    budget: u64,
+    /// The budget of `packs-v2/`, and of the cache's bytes on the manager, which each pass moves.
+    budget: super::limits::DiskBudget,
     /// What the local cache holds, when `budget` is its own too.
     beside: Option<Held>,
     disk: Arc<dyn Disk>,
@@ -789,10 +784,11 @@ impl Evicting {
     /// the store takes less that. A file system whose space cannot be read lacks nothing, and is
     /// judged by the budget alone.
     fn target_of(&self, used: u64, lacking: u64) -> u64 {
+        let full = self.budget.full();
         let budget = self
             .beside
             .as_ref()
-            .map_or(self.budget, |held| self.budget.saturating_sub(held()));
+            .map_or(full, |held| full.saturating_sub(held()));
         if lacking == 0 {
             return budget;
         }
@@ -839,7 +835,7 @@ impl Evicting {
             // No grace window (see the module).
             EvictConfig {
                 grace_ms: 0,
-                ..EvictConfig::new(self.budget)
+                ..EvictConfig::new(self.budget.full())
             },
             self.cache.clone(),
         ));
@@ -892,7 +888,7 @@ impl Evicting {
         let evictor = locked(&self.evictor);
         let infos = infos.unwrap_or_else(|| self.store.entries());
         let (used, lacking) = (self.used_of(&infos), self.lacking(free));
-        let target = self.target_of(used, lacking);
+        let target = self.budget.follow(self.target_of(used, lacking));
         let removed = self
             .packs
             .remove_closed(used.saturating_sub(target).max(lacking));
