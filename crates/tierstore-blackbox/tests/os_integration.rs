@@ -243,13 +243,14 @@ fn a_program_that_ends_while_another_holds_its_output_is_seen_to_end() {
 }
 
 /// Asserts that a program that closes its standard output and runs on has not ended: it is killed
-/// when its time is up, and named, whatever that time (it reads the input the test gives it, which
-/// stays open, so it never ends by itself).
+/// when its time is up, and named, whatever that time (the shell's own `read` waits on the input
+/// the test gives it, which stays open, so it never ends by itself; no program it runs looks at the
+/// closed output, as a `cat` that checks its output at start would).
 #[test]
 fn a_program_that_closes_its_output_and_runs_on_is_killed_at_its_time() {
     let (dir, _) = scratch("os-closed");
     let mut closed = Command::new("/bin/sh");
-    closed.arg("-c").arg("exec >&-; exec cat");
+    closed.arg("-c").arg("exec >&-; read line");
     let (input, holding) = std::io::pipe().unwrap();
     let waited = Duration::from_millis(200);
     let refused =
