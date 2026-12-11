@@ -129,11 +129,14 @@ async fn serve_metrics(bodies: Vec<&'static str>) -> String {
 }
 
 /// Serves `/metricz` once, with `body` (200), and then no more: the listener is gone before the
-/// answer is sent, so a second request is refused. The address.
-async fn serve_metrics_once(body: &'static str) -> String {
+/// answer is sent, so a second request is refused. The address, and the lent port it is on, which
+/// the caller keeps until it has made its second request so that no other test can take the
+/// number meanwhile.
+async fn serve_metrics_once(body: &'static str) -> (String, tierstore_testkit::port::Lent) {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap().to_string();
+    let lent = tierstore_testkit::port::Lent::new();
+    let listener = tokio::net::TcpListener::bind(lent.addr()).await.unwrap();
+    let address = lent.addr().to_string();
     tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         drop(listener);
@@ -151,7 +154,7 @@ async fn serve_metrics_once(body: &'static str) -> String {
         stream.write_all(answer.as_bytes()).await.unwrap();
         stream.shutdown().await.unwrap();
     });
-    address
+    (address, lent)
 }
 
 /// A report whose flush fails when the line just written has `word` in it (the report writes and
@@ -536,9 +539,7 @@ async fn a_cache_that_does_not_warm_fails_the_run_naming_what_it_waited_for() {
     assert_eq!(clock.pauses(), vec![WARM_PAUSE; WARM_TRIES as usize]);
     assert!(out.is_empty());
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let closed = listener.local_addr().unwrap().to_string();
-    drop(listener);
+    let closed = tierstore_testkit::port::dead_addr().to_string();
     let refused = run_heap(
         &targets(&fake),
         &probes(closed.clone(), None),
@@ -680,7 +681,7 @@ async fn a_node_that_cannot_answer_a_read_of_the_warm_up_fails_the_run_naming_th
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_metricz_that_goes_away_during_the_warm_up_fails_the_run_naming_the_request() {
     let fake = FakeS3::start().await;
-    let metrics = serve_metrics_once(HITS_0).await;
+    let (metrics, _lent) = serve_metrics_once(HITS_0).await;
     let heap = Heap {
         minutes: 0,
         idle: Duration::from_secs(1),

@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use tierstore_testkit::dir::TestDir;
+use tierstore_testkit::port::Lent;
 use tokio::net::{UnixListener, UnixStream};
 
 use super::wire::{self, Frame};
@@ -50,6 +51,13 @@ pub(crate) fn listening() -> (TcpListener, SocketAddr) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("a socket");
     let addr = listener.local_addr().expect("an address");
     (listener, addr)
+}
+
+/// A listening socket on the address of `lent`, which holds the port against every other bind of
+/// port 0 while the caller keeps it: a test that closes the socket and then connects to the
+/// address reaches no listener of another test.
+pub(crate) fn listening_on(lent: &Lent) -> TcpListener {
+    TcpListener::bind(lent.addr()).expect("a socket on the lent port")
 }
 
 /// The socket of `front` that is a copy of `listener`.
