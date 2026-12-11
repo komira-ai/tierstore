@@ -106,8 +106,6 @@ mod location_tests;
 #[cfg(test)]
 mod mapped_image_tests;
 #[cfg(test)]
-mod named_tests;
-#[cfg(test)]
 mod placements_tests;
 #[cfg(test)]
 mod read_tests;
@@ -190,6 +188,7 @@ impl TreeStore {
             reading: Mutex::new(()),
             lists: Arc::default(),
             limits,
+            pack_holds: Mutex::default(),
         });
         let store = Self { shared };
         if enabled {
@@ -206,8 +205,9 @@ impl TreeStore {
             store.load()?;
             store.give_spans();
         }
-        // After the read: until then the read path's store keeps every closed entry (`named.rs`).
-        store.keep_named_packs();
+        // After the read, which took the placements' holds: until then the read path's store keeps
+        // every closed entry (`named.rs`).
+        store.know_holds();
         Ok(store)
     }
 

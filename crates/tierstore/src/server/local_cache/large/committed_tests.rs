@@ -5,13 +5,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tierstore_entry::inproc::{InProcStore, OpenCounts};
+use tierstore_entry::inproc::{FDS_PER_ENTRY, InProcStore, OpenCounts};
 use tierstore_fetch_api::entry::{EntryError, EntrySpec, EntryStore, EvictStep, Settle};
 use tierstore_fetch_api::fake::{MemCounters, MemEntryStore};
 use tierstore_fetch_api::ids::{CellRun, HolderId, PackId, PackKey, PackRoot};
 use tierstore_fetch_api::page::CounterRegion;
 use tierstore_format::ids::Generation;
 use tierstore_journal::{CommitPolicy, Committer};
+use tierstore_limits::{Refusal, Resource, Why};
 use tierstore_testkit::dir::TestDir;
 
 use super::committed::{Committed, Wake, Woken};
@@ -98,6 +99,18 @@ fn drive(store: &dyn EntryStore) -> Vec<String> {
     // entry (a wrapper that does not pass the call on) releases it here.
     seen.push(format!("{}", store.drop_holder_on(HolderId(4), &[])));
     seen.push(format!("{}", store.drop_holder(HolderId(4))));
+    seen.push(format!(
+        "{:?} {} {}",
+        store.hold_groups(HolderId(5), &spec, &[0]),
+        entry.group_held(0),
+        entry.holders()
+    ));
+    seen.push(format!("{:?}", store.remove(&pack)));
+    seen.push(format!(
+        "{} {}",
+        store.drop_holder(HolderId(5)),
+        entry.group_held(0)
+    ));
     seen.push(format!("{:?}", store.remove(&pack)));
     seen.push(format!("{:?}", store.get(&pack).is_some()));
     seen
@@ -107,14 +120,15 @@ fn drive(store: &dyn EntryStore) -> Vec<String> {
 /// one by one: open, get, packs, claim, publish, abandon, the state, a read, a read into a
 /// buffer, mark bad, settle,
 /// the evictor's steps and its punch, the readers, touch, the descriptors, holds, a commit,
-/// the entries, the holders' calls and a removal.
+/// the entries, the holders' calls, a hold of a group (which a removal then refuses) and a
+/// removal.
 #[test]
 fn every_call_is_passed_to_what_it_wraps_and_gives_what_it_gives() {
     let bare = MemEntryStore::new();
     let (store, _, _) = committed();
     let wrapped = drive(&store);
     assert_eq!(wrapped, drive(&bare));
-    assert_eq!(wrapped.len(), 25);
+    assert_eq!(wrapped.len(), 28);
 }
 
 /// Asserts that a publish is told to the committer, and that one that fails (bytes of another
@@ -173,9 +187,9 @@ fn a_stop_stays_told_and_a_round_is_taken_once() {
     assert_eq!(wake.wait(Duration::ZERO), stopped);
 }
 
-/// Asserts that an open the store refuses at its bound of open entries (one, held) is given as
-/// the store gives it, each time (the first is logged, then those whose count is a power of two),
-/// and that the entry held opens as ever.
+/// Asserts that an open the store refuses at its budget of open entries (one entry's descriptors,
+/// held) is given as the store gives it, with the budget's numbers, each time (the first is
+/// logged, then those whose count is a power of two), and that the entry held opens as ever.
 #[test]
 fn an_open_the_store_refuses_at_its_bound_is_given_as_the_store_gives_it() {
     let dir = TestDir::under(std::env::temp_dir(), "tscommitted-bound");
@@ -189,10 +203,18 @@ fn an_open_the_store_refuses_at_its_bound_is_given_as_the_store_gives_it() {
     let held = store.open(&spec(2)).unwrap();
     let mut other = spec(1);
     other.pack.key = PackKey("cas/other".to_owned());
+    let full = Refusal {
+        resource: Resource::Descriptors,
+        budget: FDS_PER_ENTRY,
+        held: FDS_PER_ENTRY,
+        needed: FDS_PER_ENTRY,
+        in_use: FDS_PER_ENTRY,
+        why: Why::Full,
+    };
     for _ in 0..3 {
         let refused = store.open(&other).err().unwrap();
         assert!(
-            matches!(&refused, EntryError::TooManyOpen { pack, open: 1 } if *pack == other.pack),
+            matches!(&refused, EntryError::Budget { pack, refusal } if *pack == other.pack && **refusal == full),
             "{refused:?}"
         );
     }

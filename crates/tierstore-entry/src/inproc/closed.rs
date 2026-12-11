@@ -21,7 +21,7 @@ use std::ops::Bound;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
-use tierstore_fetch_api::ids::PackKey;
+use tierstore_fetch_api::ids::PackId;
 use tierstore_journal::FileKind;
 use tierstore_journal::format::Snapshot;
 use tierstore_limits::{Charge, Lease, Manager, Resource};
@@ -57,6 +57,10 @@ pub(super) struct Closed {
     bytes: u64,
     /// The charge of each entry's bytes, by its stem.
     leases: BTreeMap<PathBuf, Lease>,
+    /// The pack of each entry whose snapshot was read ([`pack_of`]), by its stem: read once for as
+    /// long as the entry is counted (a stem is the hash of its pack's key and root, so it names
+    /// that one pack whatever is written to it).
+    packs: BTreeMap<PathBuf, PackId>,
     /// What the charges are made on.
     manager: On,
 }
@@ -70,6 +74,7 @@ impl Closed {
             next: 0,
             bytes: 0,
             leases: BTreeMap::new(),
+            packs: BTreeMap::new(),
             manager: On(manager),
         }
     }
@@ -116,9 +121,9 @@ impl Closed {
     }
 
     /// Counts the entry of `stem` at `rank`, once, and charges its bytes: a count of it before
-    /// is forgotten first, its charge released.
+    /// is taken back first, its charge released (the pack read of it is kept).
     fn insert(&mut self, stem: PathBuf, rank: Rank, bytes: u64) {
-        self.forget(&stem);
+        self.uncount(&stem);
         self.order.insert((rank, stem.clone()), bytes);
         let lease = self.manager.0.fixed(Charge::of(Resource::CacheDisk, bytes));
         self.leases.insert(stem.clone(), lease);
@@ -127,8 +132,29 @@ impl Closed {
     }
 
     /// Stops counting the entry of `stem`, and releases its charge, if it is counted: it was
-    /// opened again or removed.
+    /// opened again or removed. Its pack is forgotten too.
     pub(super) fn forget(&mut self, stem: &Path) {
+        self.uncount(stem);
+        self.packs.remove(stem);
+    }
+
+    /// Whether the entry of `stem` is counted.
+    pub(super) fn counts(&self, stem: &Path) -> bool {
+        self.stems.contains_key(stem)
+    }
+
+    /// The pack of the entry of `stem`, if it is counted and its snapshot was read.
+    pub(super) fn pack(&self, stem: &Path) -> Option<&PackId> {
+        self.packs.get(stem)
+    }
+
+    /// Records `pack`, read from the snapshot of the entry of `stem`, which is counted.
+    pub(super) fn remember(&mut self, stem: &Path, pack: PackId) {
+        self.packs.insert(stem.to_owned(), pack);
+    }
+
+    /// Stops counting the entry of `stem`, and releases its charge, if it is counted.
+    fn uncount(&mut self, stem: &Path) {
         if let Some(rank) = self.stems.remove(stem) {
             let bytes = self.order.remove(&(rank, stem.to_owned())).unwrap_or(0);
             self.leases.remove(stem);
@@ -167,14 +193,12 @@ pub(super) fn files_bytes(stem: &Path) -> u64 {
         .sum()
 }
 
-/// The key of the pack of the entry `stem`, as its snapshot names it: none when the snapshot is
-/// not there or cannot be read as one (an open of such an entry starts it empty, its data file
-/// punched whole, so nothing of it is kept by keeping its files).
-pub(super) fn key_of(stem: &Path) -> Option<PackKey> {
+/// The pack of the entry `stem`, as its snapshot names it: none when the snapshot is not there or
+/// cannot be read as one (an open of such an entry starts it empty, its data file punched whole,
+/// so nothing of it is kept by keeping its files).
+pub(super) fn pack_of(stem: &Path) -> Option<PackId> {
     let bytes = std::fs::read(file_of(stem, FileKind::Snapshot)).ok()?;
-    Snapshot::decode(&bytes)
-        .ok()
-        .map(|snapshot| snapshot.pack.key)
+    Snapshot::decode(&bytes).ok().map(|snapshot| snapshot.pack)
 }
 
 /// What an open of an entry's data file, to remove it or count it, found.

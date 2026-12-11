@@ -8,7 +8,7 @@
 //! and the admission find nothing to free; an entry counted twice, or still counted once open
 //! again; a
 //! removal that takes the newest first, removes an entry another process opened, or stops at an
-//! entry it cannot remove.
+//! entry it cannot remove; a removal or a let-go of an entry a holder holds groups of.
 
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
@@ -16,6 +16,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use tierstore_fetch_api::cell::CellState;
 use tierstore_fetch_api::entry::{Entry as _, EntryStore};
+use tierstore_fetch_api::ids::HolderId;
 use tierstore_journal::FileKind;
 
 use super::{BOOT, MIB, open, publish, scratch, spec, state, store};
@@ -358,4 +359,85 @@ fn a_count_again_looks_again_at_the_entries_left_it_counted() {
     );
     assert!(reopened.exists(), "the entry open in the other store stays");
     drop(in_use);
+}
+
+/// Asserts that a closed entry whose pack a holder holds by name ([`EntryStore::hold_groups`] of a
+/// pack that is not open) is passed over by a removal of closed entries, kept and still counted,
+/// while the removal goes on to the next; that the hold opens nothing; and that once the holder
+/// ends, the next removal takes it. `remove_closed` is what each of its callers runs (the pass of
+/// the evictor, the take of the evictor lock and the room of the entries no process has open), so
+/// none of them removes a held entry. Catches a removal that deletes the files of a pack a running
+/// job will read because no process has it open (after a restart or a hand-over).
+#[test]
+fn a_closed_entry_held_by_name_is_kept_until_its_holder_ends() {
+    let dir = scratch("inproc-closed-held");
+    let s = store(&dir, Some(BOOT));
+    let a = closed_one(&s, "a");
+    let b = closed_one(&s, "b");
+    let (ba, bb) = (on_disk(&a), on_disk(&b));
+    assert_eq!(
+        s.hold_groups(HolderId(1), &spec("a", 2 * MIB), &[0])
+            .unwrap(),
+        1
+    );
+    assert!(
+        s.get(&spec("a", 2 * MIB).pack).is_none(),
+        "the hold opens nothing"
+    );
+    assert_eq!(
+        s.remove_closed(u64::MAX),
+        ClosedEntries {
+            entries: 1,
+            bytes: bb
+        }
+    );
+    assert!(a.exists(), "the held entry is kept");
+    assert!(gone(&b));
+    assert_eq!(s.closed_bytes(), ba, "and counted");
+    assert_eq!(s.drop_holder(HolderId(1)), 1);
+    assert_eq!(
+        s.remove_closed(1),
+        ClosedEntries {
+            entries: 1,
+            bytes: ba
+        }
+    );
+    assert!(gone(&a));
+}
+
+/// Asserts that an entry whose groups a holder holds is in use: neither a let-go nor a drop of the
+/// unused entries closes it, until its holder ends; and that a hold of the pack once it is closed
+/// is kept by name and given back to its entry when the pack is opened again, with the cells the
+/// entry kept. Catches a let-go that closes a held entry, whose hold would then be lost.
+#[test]
+fn an_entry_whose_groups_are_held_is_not_closed_and_its_hold_comes_back_with_it() {
+    let dir = scratch("inproc-closed-hold-open");
+    let s = store(&dir, Some(BOOT));
+    let e = open(&s, "a", 2 * MIB);
+    publish(&e, 0, 7);
+    e.commit_batch().unwrap();
+    drop(e);
+    let a = spec("a", 2 * MIB);
+    assert_eq!(s.hold_groups(HolderId(1), &a, &[0]).unwrap(), 1);
+    assert_eq!(s.let_go_unused().unwrap(), 0, "a held entry is in use");
+    assert_eq!(s.drop_unused(), 0, "nor is it dropped");
+    assert_eq!(s.drop_holder(HolderId(1)), 1);
+    assert_eq!(
+        s.let_go_unused().unwrap(),
+        1,
+        "let go once its holder ended"
+    );
+    assert_eq!(s.hold_groups(HolderId(2), &a, &[0]).unwrap(), 1);
+    let again = open(&s, "a", 2 * MIB);
+    assert!(again.group_held(0), "the hold by name is the entry's");
+    assert_eq!(again.holders(), 1);
+    assert_eq!(
+        state(&again, 0),
+        CellState::Present,
+        "with the cells it kept"
+    );
+    drop(again);
+    assert_eq!(s.let_go_unused().unwrap(), 0, "still held");
+    assert_eq!(s.drop_holder(HolderId(2)), 1);
+    assert_eq!(s.let_go_unused().unwrap(), 1);
 }

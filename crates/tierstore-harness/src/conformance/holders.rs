@@ -1,6 +1,7 @@
 //! The cases of holders: registration, `open-pack`'s attach, the reader counters the evictor
-//! sums, the lifeline's drop (of every entry, or of the packs the caller names) and the flapping
-//! connection (sections 5.1 and 7).
+//! sums, the lifeline's drop (of every entry, or of the packs the caller names), the flapping
+//! connection (sections 5.1 and 7), and the holds of groups (section 5a.2 of
+//! `docs/design/resource-budgets.md`).
 //!
 //! # Panics
 //!
@@ -10,12 +11,12 @@
 use std::sync::Arc;
 
 use tierstore_fetch_api::cell::CellState;
-use tierstore_fetch_api::entry::{Entry, EntryError, EntryStore, EvictStep};
+use tierstore_fetch_api::entry::{Entry, EntryError, EntrySpec, EntryStore, EvictStep};
 use tierstore_fetch_api::ids::HolderId;
 use tierstore_fetch_api::page::CounterRegion;
 
 use super::check::{ensure, ensure_eq, expect_err, expect_ok};
-use super::support::{MIB, open, pack, publish, punch_as_able, run, same, state_of};
+use super::support::{MIB, bytes, open, pack, publish, punch_as_able, run, same, state_of};
 use super::{EntryStoreFixture, MountCounters};
 
 /// The cells of the pack `p` the cases attach to: 40 cells, 3 groups.
@@ -378,8 +379,10 @@ pub fn drop_holder_forgets_counters_and_releases_holds_so_eviction_proceeds(
 /// `drop_holder_on` releases the holder's regions and holds on each named pack and forgets its
 /// counters: the named entries are released once each (a pack named twice, or one with no entry,
 /// adds nothing), their group sums drop the holder's counter, the holder is unknown afterwards,
-/// and a second drop releases nothing. Whether a hold on an entry not named stays is the store's
-/// choice (the default drops every entry), so no case looks at one.
+/// and a second drop releases nothing. The holder's hold by name of a named pack that is not open
+/// ends too, counted once (so no closing mount keeps such a pack's closed entry). Whether a hold on
+/// an entry not named stays is the store's choice (the default drops every entry), so no case
+/// looks at one.
 pub fn drop_holder_on_releases_the_named_packs_and_forgets_the_counters(f: &dyn EntryStoreFixture) {
     let rig = Rig::new(f, 64);
     let p2 = open(&*rig.store, "p2", 17 * MIB);
@@ -419,6 +422,26 @@ pub fn drop_holder_on_releases_the_named_packs_and_forgets_the_counters(f: &dyn 
         rig.store.drop_holder_on(HolderId(9), &[]),
         0,
         "a holder that never registered, with no pack, releases nothing",
+    );
+    let q = spec_of("q", MIB);
+    ensure_eq(
+        expect_ok(
+            rig.store.hold_groups(HolderId(1), &q, &[0]),
+            "hold q by name",
+        ),
+        1,
+        "q, not open, is held by name",
+    );
+    ensure_eq(
+        rig.store
+            .drop_holder_on(HolderId(1), &[pack("q"), pack("q")]),
+        1,
+        "the hold by name of a named pack is released once",
+    );
+    ensure_eq(
+        expect_ok(rig.store.hold_groups(HolderId(2), &q, &[0]), "hold q again"),
+        1,
+        "no holder of q is left",
     );
 }
 
@@ -518,5 +541,306 @@ pub fn two_hundred_holders_on_one_pack_are_all_served(f: &dyn EntryStoreFixture)
         p.group_readers(1),
         HOLDERS / 2,
         "the dropped holders are not summed",
+    );
+}
+
+/// The spec of the pack `name` of `size` bytes.
+fn spec_of(name: &str, size: u64) -> EntrySpec {
+    EntrySpec {
+        pack: pack(name),
+        size,
+    }
+}
+
+/// Holds of groups (section 5a.2 of `docs/design/resource-budgets.md`): a group is counted once
+/// however many holders hold it (a hold says how many of its groups no holder held before), a
+/// holder that holds a group already adds nothing, and a holder of a group is a holder of the
+/// entry, counted once with a hold of the entry: so the entry is not removed. `drop_holder` ends
+/// every hold of its holder and nothing of another's: a group another holder holds stays held, and
+/// the entry is removable once no holder is left.
+pub fn a_group_is_held_once_however_many_hold_it_until_its_last_holder_ends(
+    f: &dyn EntryStoreFixture,
+) {
+    let store = f.store();
+    let p = open(&*store, "p", P_CELLS * MIB);
+    let spec = spec_of("p", P_CELLS * MIB);
+    ensure_eq(
+        expect_ok(store.hold_groups(HolderId(1), &spec, &[0, 1]), "hold 0, 1"),
+        2,
+        "two groups no holder held",
+    );
+    ensure_eq(
+        (p.group_held(0), p.group_held(1), p.group_held(2)),
+        (true, true, false),
+        "groups 0 and 1 are held, 2 is not",
+    );
+    ensure(!p.group_held(P_GROUPS), "a group past the pack is not held");
+    p.hold(HolderId(1));
+    ensure_eq(
+        p.holders(),
+        1,
+        "a holder of the entry and of its groups, once",
+    );
+    ensure_eq(
+        expect_ok(store.hold_groups(HolderId(2), &spec, &[1, 2]), "hold 1, 2"),
+        1,
+        "group 1 is held already: only group 2 is new",
+    );
+    ensure_eq(
+        expect_ok(store.hold_groups(HolderId(1), &spec, &[0]), "hold 0 again"),
+        0,
+        "a holder holds a group once",
+    );
+    ensure_eq(
+        expect_ok(store.hold_groups(HolderId(3), &spec, &[]), "hold nothing"),
+        0,
+        "a hold of no group",
+    );
+    ensure_eq(
+        p.holders(),
+        2,
+        "holders 1 and 2; a hold of no group is none",
+    );
+    ensure_eq(
+        store.entries().first().map(|i| i.holders),
+        Some(2),
+        "the evictor reads both holders",
+    );
+    ensure_eq(
+        store.remove(&pack("p")).ok(),
+        Some(false),
+        "an entry whose groups are held is not removed",
+    );
+    ensure(p.release(HolderId(1)), "the hold of the entry ends");
+    ensure_eq(p.holders(), 2, "the holds of groups stay");
+
+    ensure_eq(store.drop_holder(HolderId(1)), 1, "holder 1 ends on p");
+    ensure_eq(
+        (p.group_held(0), p.group_held(1), p.group_held(2)),
+        (false, true, true),
+        "group 0 is free; holder 2 still holds groups 1 and 2",
+    );
+    ensure_eq(p.holders(), 1, "holder 2 is left");
+    ensure_eq(store.remove(&pack("p")).ok(), Some(false), "still held");
+    ensure_eq(store.drop_holder(HolderId(2)), 1, "holder 2 ends on p");
+    ensure_eq(
+        (p.group_held(0), p.group_held(1), p.group_held(2)),
+        (false, false, false),
+        "no group is held",
+    );
+    ensure_eq(p.holders(), 0, "no holder is left");
+    ensure_eq(
+        store.drop_holder(HolderId(2)),
+        0,
+        "a second drop ends nothing",
+    );
+    ensure_eq(
+        store.remove(&pack("p")).ok(),
+        Some(true),
+        "an entry nobody holds is removable",
+    );
+}
+
+/// A hold of groups is all or none: a group past the pack's last ([`EntryError::CellOutOfRange`],
+/// naming the group's first cell), a size other than the open entry's or than an earlier hold's
+/// by name ([`EntryError::SizeMismatch`]), and a pack of more than `u32::MAX` cells
+/// ([`EntryError::TooLarge`]) are refused, and nothing of the call is held. An open of a pack at a
+/// size other than the one its holds by name were taken at is refused too, and opens nothing.
+pub fn a_hold_of_groups_is_refused_whole_past_the_pack_or_at_another_size(
+    f: &dyn EntryStoreFixture,
+) {
+    let store = f.store();
+    let p = open(&*store, "p", P_CELLS * MIB);
+    let spec = spec_of("p", P_CELLS * MIB);
+    let past = EntryError::CellOutOfRange {
+        pack: pack("p"),
+        cell: 48,
+        cells: 40,
+    };
+    expect_err(
+        store.hold_groups(HolderId(1), &spec, &[0, P_GROUPS]),
+        |e| same(e, &past),
+        "a group past the pack",
+    );
+    ensure(!p.group_held(0), "nothing of a refused hold is held");
+    ensure_eq(p.holders(), 0, "nor is the holder a holder");
+    expect_err(
+        store.hold_groups(HolderId(1), &spec_of("p", 41 * MIB), &[0]),
+        |e| {
+            same(
+                e,
+                &EntryError::SizeMismatch {
+                    pack: pack("p"),
+                    size: 41 * MIB,
+                    existing: 40 * MIB,
+                },
+            )
+        },
+        "another size than the open entry's",
+    );
+    ensure(!p.group_held(0), "nothing held");
+
+    let q = spec_of("q", 17 * MIB);
+    expect_err(
+        store.hold_groups(HolderId(1), &q, &[2]),
+        |e| {
+            same(
+                e,
+                &EntryError::CellOutOfRange {
+                    pack: pack("q"),
+                    cell: 32,
+                    cells: 17,
+                },
+            )
+        },
+        "a group past a pack held by name",
+    );
+    ensure_eq(
+        expect_ok(store.hold_groups(HolderId(1), &q, &[1]), "hold q by name"),
+        1,
+        "one group of q",
+    );
+    let other = EntryError::SizeMismatch {
+        pack: pack("q"),
+        size: 18 * MIB,
+        existing: 17 * MIB,
+    };
+    expect_err(
+        store.hold_groups(HolderId(2), &spec_of("q", 18 * MIB), &[0]),
+        |e| same(e, &other),
+        "another size than an earlier hold's by name",
+    );
+    expect_err(
+        store.open(&spec_of("q", 18 * MIB)),
+        |e| same(e, &other),
+        "an open at another size than the holds by name",
+    );
+    ensure(
+        store.get(&pack("q")).is_none(),
+        "the refused open opened nothing",
+    );
+    let huge = (u64::from(u32::MAX) + 1) * MIB;
+    expect_err(
+        store.hold_groups(HolderId(1), &spec_of("huge", huge), &[0]),
+        |e| {
+            same(
+                e,
+                &EntryError::TooLarge {
+                    pack: pack("huge"),
+                    size: huge,
+                },
+            )
+        },
+        "a pack of more than u32::MAX cells",
+    );
+    ensure_eq(
+        store.drop_holder(HolderId(2)),
+        0,
+        "the refused holder holds nothing",
+    );
+}
+
+/// A hold of a pack that is not open is kept by name: the hold opens no entry, the group is
+/// counted once by name too, and the entry the pack is opened into holds what the holders held,
+/// each holder then a holder of the entry, until each ends. A holder that ends before the pack is
+/// opened leaves nothing held in the entry.
+pub fn a_pack_held_by_name_gives_its_holds_to_its_entry_when_it_is_opened(
+    f: &dyn EntryStoreFixture,
+) {
+    let store = f.store();
+    let q = spec_of("q", 17 * MIB);
+    ensure_eq(
+        expect_ok(store.hold_groups(HolderId(3), &q, &[]), "a hold of nothing"),
+        0,
+        "no group",
+    );
+    ensure_eq(
+        expect_ok(
+            store.hold_groups(HolderId(1), &q, &[1]),
+            "holder 1 holds group 1",
+        ),
+        1,
+        "a group no holder held",
+    );
+    ensure_eq(
+        expect_ok(
+            store.hold_groups(HolderId(2), &q, &[1, 0]),
+            "holder 2 holds 0, 1",
+        ),
+        1,
+        "group 1 is held by name already: only group 0 is new",
+    );
+    ensure(store.get(&pack("q")).is_none(), "a hold opens no entry");
+    ensure_eq(store.packs(), Vec::new(), "nor lists one");
+    let entry = expect_ok(store.open(&q), "open q");
+    ensure_eq(
+        (entry.group_held(0), entry.group_held(1)),
+        (true, true),
+        "the entry holds what was held by name",
+    );
+    ensure_eq(entry.holders(), 2, "holders 1 and 2 hold the entry");
+    ensure_eq(
+        store.remove(&pack("q")).ok(),
+        Some(false),
+        "a held entry is not removed",
+    );
+    ensure_eq(store.drop_holder(HolderId(1)), 1, "holder 1 ends");
+    ensure(entry.group_held(1), "holder 2 still holds group 1");
+    ensure_eq(store.drop_holder(HolderId(2)), 1, "holder 2 ends");
+    ensure_eq(
+        (entry.group_held(0), entry.group_held(1)),
+        (false, false),
+        "nothing is held",
+    );
+    drop(entry);
+    ensure_eq(
+        store.remove(&pack("q")).ok(),
+        Some(true),
+        "the entry is removable",
+    );
+
+    let r = spec_of("r", MIB);
+    ensure_eq(
+        expect_ok(store.hold_groups(HolderId(4), &r, &[0]), "hold r by name"),
+        1,
+        "one group of r",
+    );
+    ensure_eq(
+        store.drop_holder(HolderId(4)),
+        1,
+        "a hold by name is released by its holder's end",
+    );
+    let entry = expect_ok(store.open(&r), "open r");
+    ensure(!entry.group_held(0), "nothing is left to give the entry");
+    ensure_eq(entry.holders(), 0, "no holder");
+}
+
+/// The order of a hold and the evictor's win (5a.2): the evictor wins a cell of an unheld group
+/// (`present -> evicting`), a holder then holds the group, and the evictor's read of the group
+/// after its win sees the hold, so it puts the cell back `present`; the cell's bytes are as they
+/// were.
+pub fn a_hold_taken_after_the_evictor_won_a_cell_is_seen_after_the_win(f: &dyn EntryStoreFixture) {
+    let store = f.store();
+    let p = open(&*store, "p", P_CELLS * MIB);
+    publish(&*p, 17, 9);
+    ensure(!p.group_held(1), "group 1 is not held");
+    ensure(
+        p.evict_cell_cas(17, EvictStep::Begin),
+        "the evictor wins cell 17",
+    );
+    expect_ok(
+        store.hold_groups(HolderId(1), &spec_of("p", P_CELLS * MIB), &[1]),
+        "a holder holds group 1",
+    );
+    ensure(p.group_held(1), "the evictor sees the hold after its win");
+    ensure(
+        p.evict_cell_cas(17, EvictStep::Abort),
+        "and puts the cell back",
+    );
+    ensure_eq(state_of(&*p, 17), Some(CellState::Present), "present");
+    ensure_eq(
+        expect_ok(p.read_cell(17), "read cell 17"),
+        bytes(&*p, 17, 9),
+        "the bytes are as they were",
     );
 }

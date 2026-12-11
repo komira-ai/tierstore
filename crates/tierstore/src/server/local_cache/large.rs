@@ -54,6 +54,7 @@
 //! put, a delete, a completed upload) forgets what the book knew of it too.
 
 mod book;
+mod budget_shown;
 mod cells;
 mod committed;
 mod entries_open;
@@ -72,6 +73,8 @@ mod answer_tests;
 #[cfg(test)]
 mod book_tests;
 #[cfg(test)]
+mod budget_shown_tests;
+#[cfg(test)]
 mod cells_tests;
 #[cfg(test)]
 mod check_tests;
@@ -84,6 +87,8 @@ mod front_tests;
 #[cfg(test)]
 mod hand_over_tests;
 #[cfg(test)]
+mod held_closed_tests;
+#[cfg(test)]
 mod leftovers_tests;
 #[cfg(test)]
 mod limits_tests;
@@ -91,6 +96,8 @@ mod limits_tests;
 mod named_tests;
 #[cfg(test)]
 mod open_bound_tests;
+#[cfg(test)]
+mod placement_holds_tests;
 #[cfg(test)]
 mod pooled_tests;
 #[cfg(test)]

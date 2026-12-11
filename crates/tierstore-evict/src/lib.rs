@@ -8,8 +8,10 @@
 //! - [`Evictor::evict`]`(target)`: brings the cache's use (`present + claimed + recheck` cells x
 //!   the cell size, section 7) down to `target` bytes. First whole **unheld** entries, least
 //!   recently used first, by [`EntryStore::remove`](tierstore_fetch_api::entry::EntryStore::remove).
-//!   Then, if only held entries remain, **cell-group eviction**: the 16-cell groups untouched
-//!   longest by their touch epoch, each `present` cell won by its own CAS `present -> evicting`,
+//!   Then, if only held entries remain, **cell-group eviction**: the 16-cell groups no holder
+//!   holds ([`EntryStore::hold_groups`](tierstore_fetch_api::entry::EntryStore::hold_groups)),
+//!   untouched longest by their touch epoch, each `present` cell won by its own CAS `present -> evicting`,
+//!   a cell put back `present` at once when its group is held by then,
 //!   the groups' reader counters waited on until they read 0 or `evict_wait` (2 s on the injected
 //!   clock) passes, the cells of a group that stayed busy put back `present`, and the rest
 //!   released by **one** [`Entry::punch`](tierstore_fetch_api::entry::Entry::punch) per entry

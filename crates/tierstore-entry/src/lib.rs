@@ -21,7 +21,9 @@
 //!   [`MOUNT_SEALS`](tierstore_fetch_api::page::MOUNT_SEALS), so a mount it is passed to can map
 //!   it read-only and nothing else (5.1). Every transition is a `SeqCst` CAS on that mapping from
 //!   a named predecessor (section 2): claim, abandon, publish, bad, the evictor's three steps and
-//!   the settling of `recheck` and `bad`. Holds are refcounts per holder (7).
+//!   the settling of `recheck` and `bad`. Holds are refcounts per holder (7); holds of 16-cell
+//!   groups are kept per holder beside them, and by name for a pack that is not open
+//!   (`tierstore_fetch_api::holds`).
 //! - [`MemfdCounters`]: the server's read-only mapping of one holder's counter memfd (5.1),
 //!   remapped at a larger size when an `open-pack` names a region past it, before the
 //!   `open-pack` is acknowledged. The memfd must be sealed against shrinking, so the mapping can

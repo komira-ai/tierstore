@@ -37,6 +37,10 @@ macro_rules! conformance_cases {
             holders::a_dropped_holder_can_register_again_with_fresh_counters,
             holders::a_flapping_connection_keeps_counters_regions_and_holds,
             holders::two_hundred_holders_on_one_pack_are_all_served,
+            holders::a_group_is_held_once_however_many_hold_it_until_its_last_holder_ends,
+            holders::a_hold_of_groups_is_refused_whole_past_the_pack_or_at_another_size,
+            holders::a_pack_held_by_name_gives_its_holds_to_its_entry_when_it_is_opened,
+            holders::a_hold_taken_after_the_evictor_won_a_cell_is_seen_after_the_win,
         );
     };
     (@cases $fixture:expr; $($module:ident::$name:ident),* $(,)?) => {

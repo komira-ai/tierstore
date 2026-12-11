@@ -510,7 +510,10 @@ impl TreeStore {
         if let Some(placement) = state.placements.get_mut(&id).filter(|p| !p.released) {
             // The same tree at the same places: a refresh.
             placement.expires_ms = expires_ms;
-            shared.write_placement(placement)?;
+            let written = shared.write_placement(placement);
+            // The lease is the one in memory, written or not: the hold follows it.
+            shared.hold_placement(state, &id);
+            written?;
             state
                 .trees
                 .get(&root)
@@ -581,7 +584,8 @@ impl TreeStore {
         if let Some(old) = state.placements.get_mut(&id) {
             std::mem::swap(&mut old.lease, &mut placement.lease);
         }
-        state.placements.insert(id, placement);
+        state.placements.insert(id.clone(), placement);
+        shared.hold_placement(state, &id);
         Ok(Created {
             new_tree,
             pins,

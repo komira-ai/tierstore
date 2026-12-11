@@ -11,6 +11,7 @@
 pub mod gated;
 
 use std::collections::{BTreeMap, VecDeque};
+use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bytes::Bytes;
@@ -27,7 +28,7 @@ use tierstore_fetch_api::fake::MemEntryStore;
 use tierstore_fetch_api::ids::{ByteRange, PackId, PackKey, PackRoot};
 use tierstore_fetch_api::list::{CellDigest, ListL2, NodeIndex, PackRecord};
 use tierstore_fetch_api::upstream::{
-    DeviceRef, DriveSignals, GetRequest, Located, Location, PartResponse, Report, Source,
+    DeviceRef, DriveSignals, GetRequest, Located, Location, PartResponse, Report, Sent, Source,
     SourceKind, Upstream, UpstreamError,
 };
 use tierstore_fetch_api::verify::{CellJob, Verdict, Verifier};
@@ -252,6 +253,19 @@ pub enum Script {
     Gated(Arc<Semaphore>),
 }
 
+/// What the upstream says on a part's [`Sent`] before the part goes on to its device's script, as
+/// an upstream with a pool of connections of its own does.
+#[derive(Debug, Clone)]
+pub enum SendStep {
+    /// The request waits in this process (`Sent::waiting`).
+    Waiting,
+    /// The request leaves now (`Sent::now`).
+    Out,
+    /// The upstream holds the request until the test adds a permit (one for each hold); counted
+    /// in [`TestUpstream::holds`] when it begins.
+    Hold(Arc<Semaphore>),
+}
+
 struct Object {
     location: Location,
     /// The bytes of each generation the copies hold.
@@ -265,6 +279,10 @@ struct UpState {
     objects: BTreeMap<PackKey, Object>,
     located: BTreeMap<PackKey, VecDeque<Result<Located, UpstreamError>>>,
     scripts: BTreeMap<DeviceRef, VecDeque<Script>>,
+    /// The steps of the next parts sent to each device, before their scripts.
+    sends: BTreeMap<DeviceRef, VecDeque<Vec<SendStep>>>,
+    /// The holds of [`SendStep::Hold`] begun so far.
+    holds: u32,
     gets: Vec<GetRequest>,
     locates: Vec<PackKey>,
     reports: Vec<(PackKey, Source, ByteRange, Report)>,
@@ -321,6 +339,33 @@ impl TestUpstream {
             .entry(device)
             .or_default()
             .push_back(script);
+    }
+
+    /// The next part sent to `device` takes `steps` on its [`Sent`] first, then its script.
+    pub fn script_sends(&self, device: DeviceRef, steps: Vec<SendStep>) {
+        lock(&self.state)
+            .sends
+            .entry(device)
+            .or_default()
+            .push_back(steps);
+    }
+
+    /// The holds of [`SendStep::Hold`] begun so far.
+    #[must_use]
+    pub fn holds(&self) -> u32 {
+        lock(&self.state).holds
+    }
+
+    /// Waits until `n` holds of [`SendStep::Hold`] have begun.
+    pub async fn until_holds(&self, n: u32) {
+        loop {
+            let mut changed = pin!(self.changed.notified());
+            changed.as_mut().enable();
+            if self.holds() >= n {
+                return;
+            }
+            changed.await;
+        }
     }
 
     pub fn script_locate(&self, key: &PackKey, answer: Result<Located, UpstreamError>) {
@@ -470,6 +515,26 @@ impl Upstream for TestUpstream {
             signals,
             body,
         })
+    }
+
+    async fn get_sent(&self, req: GetRequest, sent: &Sent) -> Result<PartResponse, UpstreamError> {
+        let steps = lock(&self.state)
+            .sends
+            .get_mut(&req.source.device)
+            .and_then(VecDeque::pop_front)
+            .unwrap_or_default();
+        for step in steps {
+            match step {
+                SendStep::Waiting => sent.waiting(),
+                SendStep::Out => sent.now(),
+                SendStep::Hold(gate) => {
+                    lock(&self.state).holds += 1;
+                    self.changed.notify_waiters();
+                    gate.acquire().await.expect("gate open").forget();
+                }
+            }
+        }
+        self.get(req).await
     }
 
     async fn report(&self, key: &PackKey, source: &Source, range: ByteRange, report: Report) {

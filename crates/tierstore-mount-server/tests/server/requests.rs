@@ -7,7 +7,8 @@
 //! engine with its class, client and rank and its runs clipped to the pack, and not at all when none
 //! is inside; every refusal of `open-pack` has its exact code (unknown tree, a list that is not L2,
 //! no such pack, another cell size, a bad or changed region, an entry that cannot be opened or has
-//! no descriptors, a full open-entry budget with its numbers, another holder) and takes no hold;
+//! no descriptors, a full budget with its numbers in entries, an entry another process holds,
+//! another holder) and takes no hold, and the refusals of the store are logged with their numbers;
 //! another holder's handle is refused; two concurrent `open-pack`s of one pack get one handle and
 //! one hold; a listening socket serves connections.
 
@@ -15,12 +16,15 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use crate::common::{Conn, FakeList, Fixture, MountProc, PACKS, pack_id, region, tree, until};
+use crate::common::{
+    Conn, FakeList, Fixture, Logged, MountProc, PACKS, pack_id, region, tree, until,
+};
 use tierstore_fetch_api::engine::WaitOutcome;
 use tierstore_fetch_api::ids::{ByteRange, CellRun, Class, ClientId, Rank, TreeRef};
 use tierstore_fetch_api::list::{ListVersionUnsupported, Refusal};
 use tierstore_fetch_api::page::CounterRegion;
 use tierstore_fetch_api::wire::{Message, PackHandle, RefusalCode};
+use tierstore_limits::{Refusal as BudgetRefusal, Resource, Why};
 use tierstore_mount_server::{Config, TreeError};
 use tokio::net::{UnixListener, UnixStream};
 
@@ -307,7 +311,7 @@ async fn an_entry_that_cannot_be_opened_or_has_no_descriptors_is_refused() {
 async fn an_open_at_a_full_open_entry_budget_is_refused_with_the_budget_and_opens_later() {
     let fx = Fixture::new();
     let (mount, mut conn) = mounted(&fx, 1).await;
-    fx.store.full_at.store(4, Ordering::SeqCst);
+    *fx.store.full.lock().unwrap() = Some(full_budget());
     let (reply, fds) = conn.call(mount.open(0, 0), &[]).await;
     let full = RefusalCode::OpenEntriesFull {
         budget: 4,
@@ -317,9 +321,76 @@ async fn an_open_at_a_full_open_entry_budget_is_refused_with_the_budget_and_open
     assert_eq!(reply.message, refused(full));
     assert!(fds.is_empty());
     assert_eq!(fx.store.holders_of(0), 0);
-    fx.store.full_at.store(0, Ordering::SeqCst);
+    *fx.store.full.lock().unwrap() = None;
     open(&mut conn, &mount, 0).await;
     assert_eq!(fx.store.holders_of(0), 1);
+}
+
+/// A full budget of the descriptors of 4 entries of 3 each, 11 of the 12 held in use (the
+/// refusal a store whose entries are charged on the resource manager gives).
+fn full_budget() -> BudgetRefusal {
+    BudgetRefusal {
+        resource: Resource::Descriptors,
+        budget: 12,
+        held: 12,
+        needed: 3,
+        in_use: 11,
+        why: Why::Full,
+    }
+}
+
+/// Asserts that an `open-pack` the store refuses for a full budget and one it refuses because
+/// another process holds the pack's entry (a hand-over in flight) are answered with codes of
+/// their own, neither `UnknownPack` nor `EntryFailed`: the full budget as `OpenEntriesFull` in
+/// entries (the descriptors of 4 entries of 3 each, all held, the open needing one more entry),
+/// the held entry as `HeldByOtherProcess`, which the mount may ask again; neither takes a hold;
+/// and that the server logs each as a warning, the full budget with the refusal's own numbers as
+/// fields (resource, budget, held, in use, needed), by exact equality. Catches the two answered
+/// alike, or as a pack that does not exist or cannot be cached, a full budget told to the mount in
+/// descriptors, and a refusal logged without the numbers that decided it.
+#[tokio::test]
+async fn mount_server_maps_budget_and_held_by_other_process_to_distinct_codes_and_logs_the_numbers()
+{
+    let log = Logged::default();
+    let _logging = log.install();
+    let fx = Fixture::new();
+    let (mount, mut conn) = mounted(&fx, 1).await;
+    *fx.store.full.lock().unwrap() = Some(full_budget());
+    let (reply, fds) = conn.call(mount.open(0, 0), &[]).await;
+    let full = RefusalCode::OpenEntriesFull {
+        budget: 4,
+        held: 4,
+        needed: 1,
+    };
+    assert_eq!(reply.message, refused(full));
+    assert!(fds.is_empty());
+    *fx.store.full.lock().unwrap() = None;
+    fx.store.held_elsewhere.store(true, Ordering::SeqCst);
+    let (reply, fds) = conn.call(mount.open(1, 0), &[]).await;
+    assert_eq!(reply.message, refused(RefusalCode::HeldByOtherProcess));
+    assert!(fds.is_empty());
+    assert_eq!((fx.store.holders_of(0), fx.store.holders_of(1)), (0, 0));
+    let refusals: Vec<String> = log
+        .lines()
+        .into_iter()
+        .filter(|line| line.contains("open-pack refused"))
+        .collect();
+    let (p0, p1) = (pack_id(0), pack_id(1));
+    assert_eq!(
+        refusals,
+        [
+            format!(
+                "WARN open-pack refused: the store's budget is full pack={p0:?} \
+                 resource=descriptors budget=12 held=12 in_use=11 needed=3 error={p0:?}: not \
+                 opened: descriptors: budget 12, held 12 (11 in use), needed 3: every item that \
+                 holds it is in use"
+            ),
+            format!(
+                "WARN open-pack refused pack={p1:?} error={p1:?}: not opened: another process \
+                 holds its entry (its data file is locked); ask again once it lets go"
+            ),
+        ]
+    );
 }
 
 #[tokio::test]

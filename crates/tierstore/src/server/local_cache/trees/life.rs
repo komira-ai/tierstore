@@ -81,6 +81,7 @@ impl Drop for ReadHold {
             placement.reads = placement.reads.saturating_sub(1);
         }
         let now = self.shared.now();
+        self.shared.hold_placement(state, &self.id);
         self.shared.purge(state, now);
     }
 }
@@ -88,7 +89,7 @@ impl Drop for ReadHold {
 impl Shared {
     /// Takes out of `state` the placements that nothing holds any longer, and then the trees that
     /// nothing reaches; gives how many of each. A store that may not change the directory takes
-    /// nothing away.
+    /// nothing away. The holds of the placements taken away on their packs end (`named.rs`).
     pub(super) fn purge(&self, state: &mut State, now: u64) -> SweepReport {
         if !self.writable(state) {
             return SweepReport::default();
@@ -105,6 +106,7 @@ impl Shared {
             .collect();
         for placement in &removed {
             self.forget_placement(state, placement);
+            self.hold_placement(state, &placement.id);
         }
         let before = state.trees.len();
         self.drop_unreached(state);
@@ -180,6 +182,7 @@ impl TreeStore {
             state.table.remove(&location.key());
         }
         let _ = std::fs::remove_file(placement_file(&shared.root, id));
+        shared.hold_placement(state, id);
         shared.purge(state, now);
         Ok(())
     }
@@ -210,7 +213,9 @@ impl TreeStore {
         if let Err(why) = shared.write_placement(placement) {
             tracing::warn!("tierstore: trees: the renewed lease of {id} was not written: {why}");
         }
-        Ok(placement.expires_ms)
+        let expires_ms = placement.expires_ms;
+        shared.hold_placement(&state, id);
+        Ok(expires_ms)
     }
 
     /// The placement `id`, held by the run `run` of the mount until [`detach`](Self::detach). A run
@@ -224,6 +229,7 @@ impl TreeStore {
         let found = state.placements.get_mut(id).filter(|p| p.locatable(now));
         let placement = found.ok_or(LifeError::UnknownPlacement)?;
         placement.attachments.insert(run.to_owned());
+        self.shared.hold_placement(&state, id);
         Ok(())
     }
 
@@ -236,6 +242,7 @@ impl TreeStore {
             .get_mut(id)
             .is_some_and(|placement| placement.attachments.remove(run));
         let now = self.shared.now();
+        self.shared.hold_placement(state, id);
         self.shared.purge(state, now);
         was
     }
@@ -250,6 +257,7 @@ impl TreeStore {
         let found = state.placements.get_mut(id).filter(|p| p.locatable(now));
         let placement = found.ok_or(LifeError::UnknownPlacement)?;
         placement.reads += 1;
+        self.shared.hold_placement(&state, id);
         Ok(ReadHold {
             shared: Arc::clone(&self.shared),
             id: id.clone(),

@@ -65,6 +65,7 @@
 use std::io;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tsfuse::abi::{
@@ -224,6 +225,9 @@ pub(super) struct NodeFs {
     /// The READs of the files of the trees served from the read path (`core/served.rs`), once
     /// the session's terms are known ([`NodeFs::reading_trees`]).
     reads: Option<TreeReads>,
+    /// The longest a request parked on the fetches waited in their queue for a thread, in
+    /// milliseconds on the core's clock, since it was last taken ([`NodeFs::take_queued`]).
+    queued: Arc<AtomicU64>,
 }
 
 /// The kind of the request `op`, for `tierstore_fs_request_seconds` (`core/requests.rs`).
@@ -363,6 +367,7 @@ impl NodeFs {
             put: core.put().cloned().map(PutFs::new),
             fetches: Fetches::start(fetchers)?,
             reads: None,
+            queued: Arc::default(),
             core,
         })
     }
@@ -371,8 +376,8 @@ impl NodeFs {
     /// path of `config` (`ReplyConfig::for_session` of the connection), and parked on the runtime
     /// of the core's calls, each until the fetch engine answers its wait, within the bounds of
     /// `Core::parker`: past the time the engine keeps asking a store that does not answer, and
-    /// `fs.fetch_timeout` once a drain began. A READ answered `EIO` is said on stderr with why
-    /// (`Core::unreadable`).
+    /// `fs.fetch_timeout` once a drain began, only where the kernel cannot send requests again. A
+    /// READ answered `EIO` is said on stderr with why (`Core::unreadable`).
     ///
     /// # Errors
     /// What the system said when the reply path's first pipe could not be made.
@@ -384,7 +389,9 @@ impl NodeFs {
             core.unreadable(ino, offset, why);
         });
         let bounds = (Some(bound), Some(drain));
-        self.reads = Some(TreeReads::new(Arc::new(path), parker, bounds, Some(say)));
+        let holds = self.core.pages().holds();
+        let reads = TreeReads::new(Arc::new(path), parker, bounds, Some(say)).holding(holds);
+        self.reads = Some(reads);
         Ok(self)
     }
 
@@ -396,14 +403,24 @@ impl NodeFs {
     }
 
     /// Settles the requests parked, while the readers still serve: waits until none is parked, at
-    /// most `fs.fetch_timeout` from the start of the hand-over's settle, the waits of the opens and
-    /// of the READs of served trees cut so that they are answered by then (`core/handing.rs`).
-    /// Whether none was left parked; one that was is said on stderr.
-    pub(super) fn settle(&self) -> bool {
+    /// most `fs.fetch_timeout` from the start of the hand-over's settle, the waits of the opens cut
+    /// so that they are answered by then (`core/handing.rs`). The READs of served trees are cut and
+    /// waited for alike only where the kernel cannot send requests again; where it can (`resends`),
+    /// a READ keeps its own bound (`Core::parker`: the engine's wait for a store that does not
+    /// answer, and `fs.fetch_timeout`), is not waited for, and is left to the successor at the stop
+    /// (`TreeReads::leave`), which parks it again: a hand-over then answers no READ `EIO` while its
+    /// bytes may still come. Whether none was left parked; one that was is said on stderr. The
+    /// longest a request waited in the queue of the fetches during the settle is said too.
+    pub(super) fn settle(&self, resends: bool) -> bool {
+        let _ = self.take_queued();
         let end = self.core.settle_begins();
         let rest = || Duration::from_millis(end.saturating_sub(self.core.now()));
-        // The READs' waits are cut from now, while the fetches are waited for.
-        let reads = self.reads.as_ref().map(TreeReads::settle_begins);
+        // Without a resend, the READs' waits are cut from now, while the fetches are waited for.
+        let reads = self
+            .reads
+            .as_ref()
+            .filter(|_| !resends)
+            .map(TreeReads::settle_begins);
         let fetched = self.fetches.settle(&rest);
         let read = reads.is_none_or(|settling| settling.settle(&rest));
         let settled = fetched && read;
@@ -413,7 +430,18 @@ impl NodeFs {
                  parked"
             );
         }
+        tracing::info!(
+            "tierstore fs: a request that a thread of the fetches took up in the hand-over's settle \
+             had waited at most {} ms for it",
+            self.take_queued()
+        );
         settled
+    }
+
+    /// The longest a request parked on the fetches waited in their queue for a thread since this
+    /// was last taken, in milliseconds on the core's clock; from now, none.
+    pub(super) fn take_queued(&self) -> u64 {
+        self.queued.swap(0, Ordering::SeqCst)
     }
 
     /// With `parked`, waits until every request parked on the fetches is answered
@@ -446,10 +474,16 @@ impl NodeFs {
         self.fetches.busy()
     }
 
-    /// Answers `job` on a thread of the fetches (`fetches.rs`).
+    /// Answers `job` on a thread of the fetches (`fetches.rs`), and keeps how long it waited in
+    /// their queue for that thread ([`NodeFs::take_queued`]).
     fn park(&self, job: impl FnOnce(&Core) + Send + 'static) -> Handled {
         let core = Arc::clone(&self.core);
-        self.fetches.park(Box::new(move || job(&core)));
+        let queued = Arc::clone(&self.queued);
+        let parked = core.now();
+        self.fetches.park(Box::new(move || {
+            let _ = queued.fetch_max(core.now().saturating_sub(parked), Ordering::SeqCst);
+            job(&core);
+        }));
         Handled::Parked
     }
 }
@@ -539,6 +573,9 @@ impl Fs for NodeFs {
                 if self.core.read_reopens(arg.fh) {
                     let reads = self.reads.clone();
                     return self.park(move |core| {
+                        // The notifications of the file's pages its adopt asks for wait until this
+                        // READ is answered (`pages.rs`): they would wait on its page.
+                        let _held = core.pages().hold(node);
                         // The handle of the process before is made again first: one made as an
                         // open of a served tree's session is read through it (`core/adopt.rs`).
                         let (replier, read) = match core.adopt_open(node, arg.fh, arg.offset) {

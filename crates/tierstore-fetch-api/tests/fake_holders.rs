@@ -16,7 +16,9 @@
 //! - a `drop_holder` that leaves a hold or a region, miscounts the entries it released, or that a
 //!   re-registration after a flap defeats;
 //! - a `drop_holder_on` that releases an entry it was not given, counts a pack twice or one with
-//!   no entry, or keeps the holder's counters; a default that does not drop the holder everywhere;
+//!   no entry, or keeps the holder's counters; one that keeps the holder's hold by name of a named
+//!   pack that is not open, or ends one of a pack not named or of another holder; a default that
+//!   does not drop the holder everywhere;
 //! - fake counters that read past their mapping, remap without growing, or ignore their limit.
 #![allow(
     clippy::unwrap_used,
@@ -214,6 +216,26 @@ fn drop_holder_on_releases_the_named_packs_alone_and_forgets_the_counters() {
         .attach(&pack("p2"), HolderId(2), region(0, 2))
         .unwrap_err();
     assert!(matches!(&err, EntryError::UnknownHolder { holder } if *holder == HolderId(2)));
+}
+
+#[test]
+fn drop_holder_on_ends_the_holds_by_name_of_the_named_packs_alone() {
+    let s = store();
+    let hold = |id, name| {
+        let spec = EntrySpec {
+            pack: pack(name),
+            size: MIB,
+        };
+        s.hold_groups(HolderId(id), &spec, &[0]).unwrap()
+    };
+    assert_eq!((hold(1, "y"), hold(1, "z"), hold(2, "z")), (1, 1, 0));
+    // `z` named twice counts once; `y`, not named, keeps its hold.
+    assert_eq!(s.drop_holder_on(HolderId(1), &[pack("z"), pack("z")]), 1);
+    assert_eq!(hold(3, "z"), 0, "holder 2 still holds z");
+    assert_eq!(hold(3, "y"), 0, "holder 1 still holds y");
+    assert_eq!(s.drop_holder_on(HolderId(2), &[pack("z")]), 1);
+    assert_eq!(s.drop_holder_on(HolderId(3), &[pack("z")]), 1);
+    assert_eq!(hold(4, "z"), 1, "no holder of z is left");
 }
 
 /// A store that implements only the required methods: `drop_holder_on` is the trait's default.

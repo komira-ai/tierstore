@@ -3,12 +3,21 @@
 //! are received into. Publishes are held on a gate of the test's entry store, as a slow `pwrite`
 //! would hold them; nothing waits on time.
 //!
+//! The other local wait of a part, the upstream's for a connection of its own pool before the
+//! part's request leaves (4.3: local time is excluded), as the upstream says on the part's `Sent`
+//! (`Upstream::get_sent`): it is neither a stall nor first-byte time, the pre-first-byte timeout
+//! runs from the send, and a request sent again, or waiting again, is timed from its last send.
+//! Each step of the upstream is held on a gate the test opens; the clock moves only by hand.
+//!
 //! Catches: a cell handed to its publish past the cap, or a cap that stops at fewer cells than it
 //! holds; a gauge that does not follow the cells in flight or does not come back to zero; a wait
 //! that records no stall; a cap that is not `min(256 MiB, 2 x ceiling)`; a failed publish that
 //! keeps its share; a hedge's loser counted as dirty; more cell buffers in use than the pool has;
 //! a demand cell admitted after prepare cells that waited before it; a cap below one cell that
-//! admits nothing.
+//! admits nothing; a first-byte time told to the budget that counts the upstream's own wait for a
+//! connection (a store device decreased by its client's pool); a pre-first-byte timeout that runs
+//! while the request has not left, or that does not run once it has; a timeout judged against the
+//! first send of a request sent again.
 
 #![allow(
     clippy::unwrap_used,
@@ -21,12 +30,12 @@ mod support;
 use std::sync::Arc;
 
 use support::gated::{GatedStore, PublishGate};
-use support::{MIB, Pack, Rig, Script, generation, hot, location};
+use support::{MIB, Pack, Rig, Script, SendStep, generation, hot, location};
 use tierstore_fetch::config::{
     DEFAULT_CEILING_BYTES, DIRTY_CAP_MAX_BYTES, buffer_bytes_for, dirty_cap_for,
 };
 use tierstore_fetch::{EngineConfig, GetKind, TimerKind};
-use tierstore_fetch_api::budget::Observation;
+use tierstore_fetch_api::budget::{Observation, Outcome};
 use tierstore_fetch_api::cell::CellState;
 use tierstore_fetch_api::engine::{Engine, WaitOutcome};
 use tierstore_fetch_api::fake::MemEntryStore;
@@ -398,4 +407,170 @@ async fn a_wait_for_a_cell_buffer_is_neither_a_stall_nor_a_time_told_to_the_cont
         })
         .collect();
     assert_eq!(network, vec![0]);
+}
+
+/// The floor of the pre-first-byte timeout (4.6), the timeout of a part with no first-byte
+/// baseline yet.
+const FIRST_BYTE_FLOOR: u64 = 2_000;
+
+/// The device of `pack_on`: the hot device of node 1.
+const DEVICE: DeviceRef = DeviceRef::Hot(NodeId(1));
+
+/// The answers of [`DEVICE`] the budget was told of: each one's outcome and first-byte time.
+fn responses(rig: &Rig) -> Vec<(Outcome, Option<u32>)> {
+    rig.budget
+        .observations()
+        .iter()
+        .filter_map(|o| match o {
+            Observation::Response {
+                device,
+                first_byte_ms,
+                outcome,
+                ..
+            } if *device == DEVICE => Some((*outcome, *first_byte_ms)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn closed_gate() -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(0))
+}
+
+/// A part whose upstream waits 10 s for a connection of its own (five pre-first-byte timeouts)
+/// and is then answered at once: no pre-first-byte timer runs during the wait, the part is not
+/// taken for stalled, and the first-byte time the budget is told is 0, not 10 s.
+#[tokio::test]
+async fn a_wait_for_a_connection_before_the_send_is_neither_a_stall_nor_first_byte_time() {
+    let rig = Rig::default_rig();
+    let place = closed_gate();
+    rig.upstream.script_sends(
+        DEVICE,
+        vec![
+            SendStep::Waiting,
+            SendStep::Hold(place.clone()),
+            SendStep::Out,
+        ],
+    );
+    let pack = pack_on(&rig, "sent/waits-for-a-connection", MIB, 5);
+    prepare(&rig, &pack);
+    rig.upstream.until_holds(1).await;
+    assert_eq!(rig.engine.stats().armed(TimerKind::FirstByte), 0);
+
+    rig.clock.advance(5 * FIRST_BYTE_FLOOR);
+    place.add_permits(1);
+    let stats = rig.until(|s| s.cells_published == 1).await;
+
+    assert_eq!((stats.stall_retries, stats.gets(GetKind::Retry)), (0, 0));
+    assert_eq!(responses(&rig), vec![(Outcome::Served, Some(0))]);
+    assert_eq!(rig.entry_bytes(&pack, 0, MIB), pack.bytes.to_vec());
+}
+
+/// The pre-first-byte timeout still runs once the request is out, from its send: a part sent
+/// after a 10 s wait, whose answer never comes, has its timer due exactly the timeout after its
+/// send (no sleep is due 1 ms before), is stalled then (told to the budget as a failure with no first-byte time), and its
+/// retry is served.
+#[tokio::test]
+async fn the_pre_first_byte_timeout_runs_from_the_send() {
+    let rig = Rig::default_rig();
+    let place = closed_gate();
+    rig.upstream.script_sends(
+        DEVICE,
+        vec![
+            SendStep::Waiting,
+            SendStep::Hold(place.clone()),
+            SendStep::Out,
+        ],
+    );
+    rig.upstream.script(DEVICE, Script::NoAnswer);
+    let pack = pack_on(&rig, "sent/no-answer-after-the-send", MIB, 5);
+    prepare(&rig, &pack);
+    rig.upstream.until_holds(1).await;
+    rig.clock.advance(5 * FIRST_BYTE_FLOOR);
+    place.add_permits(1);
+    rig.until(|s| s.armed(TimerKind::FirstByte) == 1).await;
+
+    // The timer's deadline is the send plus the timeout: a millisecond before it no sleep is
+    // due, and at it one is.
+    let sleeping = rig.clock.sleepers();
+    rig.clock.advance(FIRST_BYTE_FLOOR - 1);
+    assert_eq!(rig.clock.sleepers(), sleeping);
+    rig.clock.advance(1);
+    assert_eq!(rig.clock.sleepers(), sleeping - 1);
+    let stats = rig.until(|s| s.cells_published == 1).await;
+
+    assert_eq!((stats.stall_retries, stats.gets(GetKind::Retry)), (1, 1));
+    assert_eq!(
+        responses(&rig),
+        vec![(Outcome::Transport, None), (Outcome::Served, Some(0))]
+    );
+    assert_eq!(rig.entry_bytes(&pack, 0, MIB), pack.bytes.to_vec());
+}
+
+/// A request sent again (as to the next endpoint after a failed connect) is timed from its last
+/// send: sent at 0 and again at 1.5 s, it is not stalled when the timeout of its first send ends
+/// at 2 s, and answered at 3 s its first-byte time is 1.5 s.
+#[tokio::test]
+async fn a_request_sent_again_is_timed_from_its_last_send() {
+    let rig = Rig::default_rig();
+    let (first, second) = (closed_gate(), closed_gate());
+    rig.upstream.script_sends(
+        DEVICE,
+        vec![
+            SendStep::Hold(first.clone()),
+            SendStep::Out,
+            SendStep::Hold(second.clone()),
+        ],
+    );
+    let pack = pack_on(&rig, "sent/sent-again", MIB, 5);
+    prepare(&rig, &pack);
+    rig.upstream.until_holds(1).await;
+    rig.until(|s| s.armed(TimerKind::FirstByte) == 1).await;
+    rig.clock.advance(1_500);
+    first.add_permits(1);
+    rig.upstream.until_holds(2).await;
+
+    rig.clock.advance(FIRST_BYTE_FLOOR - 1_500);
+    rig.clock.advance(1_000);
+    second.add_permits(1);
+    let stats = rig.until(|s| s.cells_published == 1).await;
+
+    assert_eq!(stats.stall_retries, 0);
+    assert_eq!(responses(&rig), vec![(Outcome::Served, Some(1_500))]);
+    assert_eq!(rig.entry_bytes(&pack, 0, MIB), pack.bytes.to_vec());
+}
+
+/// A request out and then waiting again in this process (its connection failed, and it waits for
+/// another) runs no timeout while it waits: its first timer ends with no stall, none is armed
+/// during a 10 s wait, and once it is out again and answered at once its first-byte time is 0.
+#[tokio::test]
+async fn a_request_waiting_again_runs_no_timeout_until_it_is_out_again() {
+    let rig = Rig::default_rig();
+    let (first, second) = (closed_gate(), closed_gate());
+    rig.upstream.script_sends(
+        DEVICE,
+        vec![
+            SendStep::Hold(first.clone()),
+            SendStep::Waiting,
+            SendStep::Hold(second.clone()),
+            SendStep::Out,
+        ],
+    );
+    let pack = pack_on(&rig, "sent/waiting-again", MIB, 5);
+    prepare(&rig, &pack);
+    rig.upstream.until_holds(1).await;
+    rig.until(|s| s.armed(TimerKind::FirstByte) == 1).await;
+    first.add_permits(1);
+    rig.upstream.until_holds(2).await;
+
+    rig.clock.advance(FIRST_BYTE_FLOOR);
+    rig.until(|s| s.armed(TimerKind::FirstByte) == 0).await;
+    rig.clock.advance(5 * FIRST_BYTE_FLOOR);
+    assert_eq!(rig.engine.stats().armed(TimerKind::FirstByte), 0);
+    second.add_permits(1);
+    let stats = rig.until(|s| s.cells_published == 1).await;
+
+    assert_eq!((stats.stall_retries, stats.gets(GetKind::Retry)), (0, 0));
+    assert_eq!(responses(&rig), vec![(Outcome::Served, Some(0))]);
+    assert_eq!(rig.entry_bytes(&pack, 0, MIB), pack.bytes.to_vec());
 }

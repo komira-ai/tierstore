@@ -361,7 +361,10 @@ line. The engine's GET counts, the bytes it fetched, the copies it found at
 another generation, and the budget's ceiling, parts in flight and reason are copied in each time
 the page is read; the evictor counts into its families as it runs. Over an S3 store the budget's
 ceiling is the process's `s3_connections` budget and does not move, and its reason is always
-`steady`: it has no pacing and no ladder (`local_cache/large/fetch_budget.rs`). A family no
+`steady`: it has no pacing and no ladder (`local_cache/large/fetch_budget.rs`), so
+`budget_ladder_step` is 0. A part's wait for its permit counts into
+`part_permit_wait_seconds{class}`, and its pre-first-byte timeout runs from when its GET takes a
+connection of the store's pool, not from when it asked for one. A family no
 part of this release counts into yet stays at 0.
 
 The node cache's `cache_budget_bytes` is the budget the evictor keeps `packs-v2/` within:
@@ -407,25 +410,24 @@ job first opens it. A read's own want is never declined.
 | `tierstore_fetch_wants_declined_total` | counter | none | the wants of a cell, other than a read's, that were declined because `tierstore_fetch_wants` was at its limit |
 | `tierstore_fetch_wants_limit` | gauge | none | the bound of the wants, 4194304 |
 
-The path's entry store has no bound on the entries it holds open at once, on Linux and on macOS:
-each open entry holds its pack's data file under `cache/packs-v2` open, and a mount holds the entry
-of every pack of its tree for as long as it is mounted, so the process's limit of open files is
-the ceiling (on Linux the unit's `LimitNOFILE`, 1048576; on macOS the launchd file's
-`NumberOfFiles`, which the kernel caps at `kern.maxfilesperproc`). The limit shows
-18446744073709551615 (`usize::MAX`), and no open is refused at it; a cache with no read path shows
-the families at 0, with the limit. The evictor's pass keeps 1024 entries open when nothing uses
-them, and lets go of the least recently used past those, at most 64 a pass. The store's bound is a
-setting of the store (`InProcStore::with_open_most`), which the read path leaves at none: a store
-given one refuses an open at it when every open entry is in use, and logs the refusal as a
-warning, the first and each after it whose count is a power of two (`a pack's entry was not
-opened: <pack>: not opened: <bound> entries are open, the most the store holds, and every one is
-in use`, with the count, `refused`, as a field).
+The path's entry store has no bound of its own on the count of entries it holds open at once, on
+Linux and on macOS: each open entry holds its pack's data file under `cache/packs-v2` open, and a
+mount holds the entry of every pack of its tree for as long as it is mounted. The entries are
+charged on the process's budgets of descriptors and memory instead ([the budgets of the
+resources](metrics.md#the-budgets-of-the-resources)): an open whose entry does not fit lets go of the least
+recently used entries nothing uses and waits for a close in flight, and is refused only when every
+entry holding the budget is in use. The limit shows 18446744073709551615 (`usize::MAX`); a cache
+with no read path shows the families at 0, with the limit. The evictor's pass keeps 1024 entries
+open when nothing uses them, and lets go of the least recently used past those, at most 64 a pass.
+A refused open is logged as a warning, the first and each after it whose count is a power of two
+(`a pack's entry was not opened: <pack>: not opened: descriptors: budget <n>, held <n> (<n> in
+use), needed <n>: every item that holds it is in use`, with the count, `refused`, as a field).
 
 | name | type | labels | value |
 |---|---|---|---|
 | `tierstore_cache_entries_open` | gauge | none | the entries whose data file is open now, those a let-go is still closing included |
 | `tierstore_cache_entries_open_limit` | gauge | none | the bound of those, 18446744073709551615 (none) |
-| `tierstore_cache_entries_open_refused_total` | counter | none | the opens refused at the bound because every open entry was in use |
+| `tierstore_cache_entries_open_refused_total` | counter | none | the opens refused at the budget because every open entry holding it was in use |
 
 ```promql ignore (queries need a live Prometheus)
 # Opens refused for want of room: reads hold every entry open at once.
@@ -562,25 +564,27 @@ increase(tierstore_provider_prefetch_skipped_total[10m]) > 0
 The mount provider holds a source from its `Prepare` to its `Release` or a `Sweep`, at most
 `trees.max_sources` of them: a `Prepare` of a new source past that is answered `UNAVAILABLE`. A
 preparation holds its tree's list whole (at most 256 MiB) and the walk of it while it reads the list
-and makes the tree, so at most `trees.prepare_concurrency` do that at once; the others wait for a
-turn, and a `Mount` of their source waits for them as for any preparation.
+and makes the tree, so it does that only once admitted by the list's bytes in the account of the
+tree lists (`resource="tree_lists"` of the resource families below: its budget, the bytes held, the
+waits and the refusals); the others wait for admission, and a `Mount` of their source waits for
+them as for any preparation.
 
 | name | type | labels | value |
 |---|---|---|---|
 | `tierstore_provider_sources` | gauge | none | the sources the provider holds now |
 | `tierstore_provider_sources_limit` | gauge | none | the most it holds, `trees.max_sources` as the node started with it |
-| `tierstore_provider_preparing` | gauge | none | the preparations that read their list or make their tree now |
-| `tierstore_provider_preparing_limit` | gauge | none | the most that do at once, `trees.prepare_concurrency` as the node started with it |
+| `tierstore_provider_preparing` | gauge | none | the preparations admitted that read their list or make their tree now |
 | `tierstore_provider_prepare_refused_total` | counter | none | the `Prepare` calls of a new source refused because the provider held `trees.max_sources` |
 
-The two limits are shown once the node's mount provider has started, as is the limit of the queued
-reads above; a node with no `[trees]` table has none of the three.
+The limit is shown once the node's mount provider has started, as is the limit of the queued reads
+above; a node with no `[trees]` table has neither. The preparations have no limit of their number,
+so no gauge of one is shown: what bounds them is the budget of `tree_lists` above.
 
 ```promql ignore (queries need a live Prometheus)
 # Sources that jobs prepare and never release or sweep: the table fills toward its bound.
 tierstore_provider_sources > 0.8 * tierstore_provider_sources_limit
-# Preparations at their bound: Mounts wait for a turn.
-tierstore_provider_preparing >= tierstore_provider_preparing_limit
+# Preparations waiting for the admission of their list: Mounts wait for them.
+increase(tierstore_resource_waits_total{resource="tree_lists"}[10m]) > 0
 ```
 
 ### Cache node: the connections to the upstream
@@ -744,6 +748,16 @@ the budget, so `held` may be above `budget` after a start, and a new one is refu
 end. A refusal names the resource, its budget, what is held and what was needed, and is counted
 in `tierstore_resource_refusals_total`.
 
+The tree lists the mount provider's preparations hold are charged by their bytes, and the account is
+shown whole from the provider's start: `resource="tree_lists"`, its budget an eighth of the memory
+budget, or the largest list a preparation reads (256 MiB) if that is more, logged at start with its
+source (`memory` or `the largest tree list`); a file that sets `trees.tree_lists_bytes` sets the
+budget in bytes instead, logged at the provider's start with that key as its source. A preparation is charged its list whole, by the size
+the store's answer gives before any of it is read, from its admission until its tree is made or
+refused, and is in use all that time. One that does not fit waits first in, first out
+(`tierstore_resource_waits_total`), holding nothing of its list, and past the bound of the queue is
+refused (`tierstore_resource_refusals_total`).
+
 The S3 and the front connections are two more resources, whose budgets are the bounds their
 carve-outs are made of: the S3 connection slots of every store (`s3_connections`, in requests) and
 the S3 front's and the OCI front's most connections (`front_connections`). What they hold is read
@@ -792,7 +806,7 @@ shown whole under the same families as the accounts below; nothing sets a budget
 
 | name | type | labels | value |
 |---|---|---|---|
-| `tierstore_resource_budget` | gauge | `resource` (`descriptors`, `memory`, and the charged or reported `cache_disk`, `s3_connections`, `front_connections`, `placements`, `sources`, `attachments`, `tree_spans`, `tree_pins`, `known_dirs`, `let_go_record`, `tree_reads`, `detached_slots`, `record_bytes`, `idle_tree_bytes`, `concurrent_read_bytes`, `fetch_buffer_bytes`) | the budget of the resource: what is left of the limit read at start after the carve-outs and the headroom (descriptors), half the lower of RAM and the cgroup's limit (memory, bytes); unlimited (`cache_disk`, bytes, which nothing bounds yet); the bound the settings give (connections); `trees.max_placements`, `trees.max_sources` and 65,536 for the placements, the sources and the attachments; the holder's own bound for the rest (above) |
+| `tierstore_resource_budget` | gauge | `resource` (`descriptors`, `memory`, and the charged or reported `cache_disk`, `s3_connections`, `front_connections`, `placements`, `sources`, `attachments`, `tree_lists`, `tree_spans`, `tree_pins`, `known_dirs`, `let_go_record`, `tree_reads`, `detached_slots`, `record_bytes`, `idle_tree_bytes`, `concurrent_read_bytes`, `fetch_buffer_bytes`) | the budget of the resource: what is left of the limit read at start after the carve-outs and the headroom (descriptors), half the lower of RAM and the cgroup's limit (memory, bytes); unlimited (`cache_disk`, bytes, which nothing bounds yet); the bound the settings give (connections); `trees.max_placements`, `trees.max_sources` and 65,536 for the placements, the sources and the attachments; an eighth of the memory budget, and never under 256 MiB, or `trees.tree_lists_bytes` when set, for the tree lists; the holder's own bound for the rest (above) |
 | `tierstore_resource_carved` | gauge | `resource` (`descriptors`), `user` (`s3`, `front`, `oci_front`, `handoff`, `staged_files`, `fs_core`) | what is taken out of the budget for the user; a user the process does not have has no series; `fs_core` is what the fs core holds open at its last look around |
 | `tierstore_resource_held` | gauge | `resource` (every resource but `descriptors` and `memory`, and those two on a node with a read path) | what is charged against the budget, or read from its holders at this scrape: the read path's pack entries (descriptors, memory and `cache_disk` in bytes, on a node with a read path), the places of the S3 pools taken, the fronts' open connections, the placements the tree store holds, the sources of the provider's table, the attachments of runs, and the rest as above |
 | `tierstore_resource_in_use` | gauge | `resource` | what of `held` cannot be let go: for the pack entries, exact for the closed ones and those a mount holds, sampled at the last census for those held through a reference; all of it for the connections, these three and the rest, but the spans of closed pack files and the idle tree bytes |
@@ -800,7 +814,7 @@ shown whole under the same families as the accounts below; nothing sets a budget
 | `tierstore_resource_refusals_total` | counter | `resource` | the requests refused for want of the resource: an S3 request not sent for want of a connection (`queue_full` and `waited_out` together), a create of a placement, a `Prepare` of a new source, an attach of a run, a detached call, a GET for want of a read permit, a span or a pin not kept, a create of a tree of records; the fronts refuse none, and nothing refuses a pack entry yet |
 | `tierstore_resource_sweep_stuck` | gauge | `resource` | 1 while the sweep of the resource backs off, having let go of nothing; always 0 for the resources read from their holders and these three, which have no sweep, and for the pack entries' resources, whose sweep nothing runs yet |
 | `tierstore_resource_unused` | gauge | `resource` | `held` less `in_use` |
-| `tierstore_resource_waits_total` | counter | `resource` | the requests that waited for room: an S3 request that waited for a place of its endpoint, a front's accept loop that waited for room, a read of a tree of manifests that waited for a permit; none waits for the three charged tables, which are refused at once, nor for a pack entry, which nothing bounds yet |
+| `tierstore_resource_waits_total` | counter | `resource` | the requests that waited for room: an S3 request that waited for a place of its endpoint, a front's accept loop that waited for room, a read of a tree of manifests that waited for a permit, a preparation that waited for the admission of its tree's list; none waits for the three charged tables, which are refused at once, nor for a pack entry, which nothing bounds yet |
 
 The descriptors the process really has open, `process_open_fds`, stay under the soft
 limit; what the budget's account holds may be above or below that count, since a reservation is
@@ -992,8 +1006,9 @@ histogram_quantile(0.99, sum by (le) (rate(tierstore_request_to_start_seconds_bu
 ### Cache node: the steps of a preparation
 
 The mount provider times each preparation of a source on the node's clock, to the millisecond,
-from the `Prepare` that began it: the wait for one of the node's `trees.prepare_concurrency` turns,
-the read of the tree's L2 sidecar, the read of its list when the sidecar is not there, the parse
+from the `Prepare` that began it: the admission of its list (`turn`: from the step before, the
+store's answer that gives the list's size and the wait in the queue of the tree lists), the read of
+the tree's L2 sidecar, the read of its list when the sidecar is not there, the parse
 (the check of what was read and the walk of it, with the wait for the thread that does them) and
 the place (the tree store's create). The two families are in the cache's block, with a `# TYPE`
 line, on every process with a cache, and stay at zero on one that serves no provider. The same

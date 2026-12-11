@@ -58,7 +58,8 @@ impl Paths {
 pub struct Tuning {
     /// `fs.threads`: the node's threads that serve the mount's parked requests.
     pub fs_threads: Option<u32>,
-    /// `fs.fetch_timeout`: how long a parked request waits for its fill.
+    /// `fs.fetch_timeout`: how long a parked request waits for its fill; a READ of a served tree
+    /// waits the fetch engine's wait for a store that does not answer, and then this.
     pub fetch_timeout: Option<Duration>,
     /// The `fs` interface's put directory (`[interface.params.put]`), under the prefix `cas/b/`,
     /// its stage in the case's directory.

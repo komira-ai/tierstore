@@ -27,6 +27,7 @@ use tierstore_fetch_api::ids::{CellRun, HolderId, PackId, PackKey, PackRoot, Tre
 use tierstore_fetch_api::list::{CellDigest, ListL2, NodeIndex, PackRecord};
 use tierstore_fetch_api::page::{CounterRegion, MOUNT_SEALS, StatePageLayout};
 use tierstore_fetch_api::wire::{Epoch, FRAME_HEADER_LEN, Frame, Message};
+use tierstore_limits::Refusal;
 use tierstore_mount_server::{
     COUNTER_MEMFD_SEALS, Config, CounterMapper, MountServer, Parts, TreeError, Trees,
 };
@@ -371,9 +372,11 @@ pub struct FdStore {
     entries: Mutex<BTreeMap<PackId, Arc<FdEntry>>>,
     /// `open` fails with an I/O error.
     pub fail_open: AtomicBool,
-    /// When not 0, `open` is refused as by a store that holds this many entries open, every one
-    /// in use.
-    pub full_at: AtomicUsize,
+    /// When set, `open` is refused as by a store whose budget has no room for the entry: this
+    /// refusal.
+    pub full: Mutex<Option<Refusal>>,
+    /// `open` is refused as by a store whose entry of the pack another process holds.
+    pub held_elsewhere: AtomicBool,
     /// Entries are made without descriptors (as the in-process store's are).
     pub no_fds: AtomicBool,
     /// `register_holder` fails.
@@ -415,11 +418,15 @@ impl EntryStore for FdStore {
                 source: io::Error::from(io::ErrorKind::PermissionDenied),
             });
         }
-        let full_at = self.full_at.load(Ordering::SeqCst);
-        if full_at != 0 {
-            return Err(EntryError::TooManyOpen {
+        if let Some(refusal) = *self.full.lock().unwrap() {
+            return Err(EntryError::Budget {
                 pack: spec.pack.clone(),
-                open: full_at,
+                refusal: Box::new(refusal),
+            });
+        }
+        if self.held_elsewhere.load(Ordering::SeqCst) {
+            return Err(EntryError::HeldByOtherProcess {
+                pack: spec.pack.clone(),
             });
         }
         let inner = self.inner.open(spec)?;
@@ -812,4 +819,102 @@ pub async fn until(mut done: impl FnMut() -> bool) {
 pub fn inode(fd: BorrowedFd<'_>) -> (u64, u64) {
     let st = rustix::fs::fstat(fd).unwrap();
     (st.st_dev, st.st_ino)
+}
+
+/// The events of this crate logged on the thread that installed it ([`Logged::install`]), one
+/// line each: the level, the message, then each field as ` name=value`, in the order logged. A
+/// `#[tokio::test]` runs the server's tasks on its own thread, so it sees what they log.
+///
+/// The subscriber is the process's global one, installed once, and keeps only the events of a
+/// thread that asked for them. A scoped subscriber would not do: the interest of a callsite is
+/// cached for the whole process, so a callsite that another test's thread meets first, with no
+/// subscriber, would never reach this test's when the tests share one process.
+#[derive(Clone, Default)]
+pub struct Logged(Arc<Mutex<Vec<String>>>);
+
+thread_local! {
+    /// Where this thread's events go, while a [`Logged`] keeps them.
+    static KEPT: std::cell::RefCell<Option<Logged>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Keeps this thread's events in a [`Logged`] until it drops.
+pub struct Keeping(());
+
+impl Drop for Keeping {
+    fn drop(&mut self) {
+        KEPT.with(|kept| kept.borrow_mut().take());
+    }
+}
+
+impl Logged {
+    /// Logs to this from now on, on this thread, until the guard drops.
+    pub fn install(&self) -> Keeping {
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| tracing::subscriber::set_global_default(Global).unwrap());
+        KEPT.with(|kept| *kept.borrow_mut() = Some(self.clone()));
+        Keeping(())
+    }
+
+    /// The lines logged so far.
+    pub fn lines(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// One event's message and fields, as they are recorded.
+#[derive(Default)]
+struct Line {
+    message: String,
+    fields: String,
+}
+
+impl tracing::field::Visit for Line {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.message = format!("{value:?}");
+        } else {
+            self.fields += &format!(" {}={value:?}", field.name());
+        }
+    }
+}
+
+/// The global subscriber: it gives the events of this crate on a thread that keeps them to that
+/// thread's [`Logged`].
+struct Global;
+
+impl tracing::Subscriber for Global {
+    fn register_callsite(
+        &self,
+        _: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Some(tracing::level_filters::LevelFilter::TRACE)
+    }
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target().starts_with("tierstore_mount_server")
+            && KEPT.with(|kept| kept.borrow().is_some())
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut line = Line::default();
+        event.record(&mut line);
+        let level = event.metadata().level();
+        KEPT.with(|kept| {
+            if let Some(logged) = kept.borrow().as_ref() {
+                logged
+                    .0
+                    .lock()
+                    .unwrap()
+                    .push(format!("{level} {}{}", line.message, line.fields));
+            }
+        });
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
 }

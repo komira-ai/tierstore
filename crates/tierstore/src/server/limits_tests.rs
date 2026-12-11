@@ -347,6 +347,28 @@ fn memory_is_half_of_the_lower_of_ram_and_cgroup() {
     assert_eq!(odd.memory.budget, u64::MAX / 2);
 }
 
+/// Asserts that the budget of the tree lists the mount provider's preparations hold is an eighth
+/// of the memory budget, named by its source, and never under the largest list a preparation
+/// reads, so that any list it may read can be admitted. Catches a budget left unbounded, and one
+/// under the largest list, which would hold such a list back forever.
+#[test]
+fn tree_lists_are_an_eighth_of_the_memory_budget_and_never_under_the_largest_list() {
+    let none = Fixed::default();
+    let row = read(&Fake::linux(1024), &none)
+        .manager()
+        .row(Resource::TreeLists);
+    assert_eq!((row.budget, row.source.as_str()), (GIB, "memory"));
+    let small = Fake {
+        cgroup: Some(2 * GIB),
+        ..Fake::linux(1024)
+    };
+    let row = read(&small, &none).manager().row(Resource::TreeLists);
+    assert_eq!(
+        (row.budget, row.source.as_str()),
+        (crate::MAX_TREE_LIST_BYTES as u64, "the largest tree list")
+    );
+}
+
 /// Asserts that a soft limit and a RAM that cannot be read fall back to 1,024 descriptors and
 /// 1 GiB, and that the log lines say so with the error, word for word. Catches a fallback that
 /// is silent, and one that drops the cause.
@@ -373,7 +395,9 @@ fn unreadable_value_falls_back_and_logs_unread() {
          unit=\"descriptors\" source=fallback (unread: getrlimit: denied) total=1024 \
          headroom=256\n\
          tierstore: the budget of a resource resource=\"memory\" budget=536870912 \
-         unit=\"bytes\" source=fallback (unread: RAM: no sysinfo) total=1073741824\n"
+         unit=\"bytes\" source=fallback (unread: RAM: no sysinfo) total=1073741824\n\
+         tierstore: the budget of a resource resource=\"tree_lists\" budget=268435456 \
+         unit=\"bytes\" source=the largest tree list\n"
     );
     let capped = Fake {
         cap: Some(512),
@@ -385,7 +409,7 @@ fn unreadable_value_falls_back_and_logs_unread() {
     );
 }
 
-/// Asserts that a start logs one line for each of the two budgets and one for each carve-out, in
+/// Asserts that a start logs one line for each of the three budgets and one for each carve-out, in
 /// that order and word for word, and no warning when the carve-outs are under half. Catches a
 /// budget logged without its source or unit, and a carve-out not logged.
 #[test]
@@ -408,6 +432,7 @@ fn start_logs_one_line_per_resource_and_per_carveout() {
             "resource=\"memory\" budget=8589934592 unit=\"bytes\" source=ram \
              total=17179869184",
         ),
+        budget("resource=\"tree_lists\" budget=1073741824 unit=\"bytes\" source=memory"),
         carve("s3", 128),
         carve("front", 8192),
         carve("oci_front", 64),

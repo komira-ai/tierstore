@@ -48,9 +48,9 @@
 //!   within its budget however many packs the node serves, and a pass short of the free floor
 //!   takes the room from entries nothing uses before it touches a cell a read may want.
 //!   `tierstore_closed_bytes` shows what they take after each pass. A removal keeps the entries of
-//!   the packs the live placements of the node's tree store name (`trees/named.rs`), and on a cache
-//!   node every closed entry until that store, opened after the read path, has read them
-//!   ([`StackParts::keep_until_named`]);
+//!   the packs a hold names: those the live placements of the node's tree store hold
+//!   (`trees/named.rs`), and on a cache node every closed entry until that store, opened after the
+//!   read path, has read them and taken their holds ([`StackParts::keep_until_named`]);
 //! - the engine's budget ([`FetchBudget`](super::fetch_budget::FetchBudget)): as many parts at
 //!   once as the process's `s3_connections` budget, with no pacing and no ladder, the hash pool
 //!   (one thread: an S3 object has no cell digests), and the fetch engine with the design's
@@ -105,9 +105,10 @@ use tierstore_fetch_api::upstream::Upstream;
 use tierstore_hashpool::HashPool;
 use tierstore_journal::{BootId, CommitPolicy, Committer};
 use tierstore_limits::Manager;
-use tierstore_metrics::labels::{BudgetReason, GetKind as GetLabel};
+use tierstore_metrics::labels::GetKind as GetLabel;
 use tierstore_metrics::{Cache, CopyGeneration, Fetch, FetchEngineConfig, Metrics};
 
+use super::budget_shown::Timed;
 use super::committed::{Committed, Wake};
 use super::fetch_budget::FetchBudget;
 use super::leftovers::Leftovers;
@@ -159,7 +160,8 @@ pub(crate) const LET_GO_PER_PASS: usize = 64;
 /// There is none (`usize::MAX`), on every system: a mount opens every pack of its tree at once
 /// and holds each entry for its life, so two mounts of trees of 1,000 packs or more passed a
 /// bound of 1,536 (on Linux until komira-ai/tierstore#821, on macOS after it), and every open
-/// after was refused. The ceiling is the process's limit of open files. The 10,240 descriptors that
+/// after was refused. The ceiling is the process's budgets of descriptors and memory, on which
+/// each entry is charged (`limits.rs`). The 10,240 descriptors that
 /// macOS's bound stayed under were not a limit of files but of the programs a process starts
 /// through `posix_spawn`, and the server starts none once its cache opens entries: the mount
 /// commands run in the command helper (`treefs/nfs/helper.rs`), which the server forks and
@@ -210,8 +212,9 @@ pub(crate) struct StackParts {
     pub read_buffers: usize,
     /// The resource manager the store's entries are charged on: the process's in the daemon.
     pub limits: Manager,
-    /// Whether the store keeps every closed entry until the tree store says which it keeps (a
-    /// cache node's, whose tree store is opened after the read path: `trees/named.rs`).
+    /// Whether the store keeps every closed entry until the tree store has taken the holds of its
+    /// placements on their packs (a cache node's, whose tree store is opened after the read path:
+    /// `trees/named.rs`).
     pub keep_until_named: bool,
 }
 
@@ -465,7 +468,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
     let client = Arc::new(super::fetch_budget::of(&parts.limits));
     let store = Arc::new(super::limits::store(&parts.root, parts.boot, parts.limits)?);
     if parts.keep_until_named {
-        store.keep_packs(Arc::new(|| None));
+        store.await_holds();
     }
     let leftovers = Arc::new(Leftovers::new(
         store.clone(),
@@ -486,11 +489,13 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
     let pool = pool.map_err(|error| format!("the hash pool of the new cache: {error}"))?;
     let registry = Metrics::new(VERSION);
     let cache = registry.node_cache().cache;
+    let fetch = registry.fetch_engine(&FetchEngineConfig { drives: Vec::new() });
+    let timed = Timed::new(client.clone(), timer.clone(), fetch.fetch.clone());
     let engine = Arc::new(FetchEngine::new(
         EngineParts {
             store: entries.clone(),
             upstream: parts.upstream.clone(),
-            budget: client.clone(),
+            budget: Arc::new(timed),
             verifier: Arc::new(pool),
             timer,
             // The engine's dirty bytes and writeback stalls count into the node cache's families.
@@ -500,7 +505,6 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         &tokio::runtime::Handle::current(),
     ));
     super::fetch_limits::report_engine(crate::server::runtime::limits::manager(), &engine);
-    let fetch = registry.fetch_engine(&FetchEngineConfig { drives: Vec::new() });
     let served_parts = ServedParts {
         entries: entries.clone(),
         store: store.clone(),
@@ -870,8 +874,8 @@ impl Evicting {
     /// The eviction of a pass, with `free` the bytes the file system is to have free (0: the floor
     /// alone): the lock if it is not held yet (without it, only the entries no process has open are
     /// removed, for what the file system lacks: [`Leftovers::bytes`]), then the cells published so
-    /// far committed, then the closed entries removed, oldest first, those of the packs a live
-    /// placement names kept ([`InProcStore::remove_closed`]), for what the store takes past the
+    /// far committed, then the closed entries removed, oldest first, those of the packs a hold
+    /// names kept ([`InProcStore::remove_closed`]), for what the store takes past the
     /// target (and at least what the file system lacks of the free space kept), then the open
     /// entries evicted down to what the closed ones left leave of the target. One at a time: the
     /// pass of the loop and the room a writer asks for each hold the evictor for the whole of it.
@@ -970,14 +974,6 @@ impl Exported {
             .store_copy_generation_mismatch_total
             .add((), mismatched);
         *seen = now;
-        // The budget has no ladder: its ceiling is the connections, and it never moves.
-        let budget = &self.budget;
-        self.fetch
-            .budget_ceiling_parts
-            .set((), f64::from(budget.ceiling()));
-        self.fetch
-            .parts_in_flight
-            .set((), f64::from(budget.in_flight()));
-        self.fetch.budget_reason.set((), BudgetReason::Steady);
+        super::budget_shown::show(&self.fetch, &self.budget);
     }
 }

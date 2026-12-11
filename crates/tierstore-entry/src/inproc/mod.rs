@@ -41,6 +41,7 @@ mod closed;
 mod entry;
 #[cfg(test)]
 pub(crate) mod fold_hooks;
+mod held;
 mod holes;
 pub(crate) mod kind;
 mod read;
@@ -51,7 +52,7 @@ pub use entry::InProcEntry;
 pub use read::{MAX_ROUNDS, ReadError, ReadOutcome, read};
 #[cfg(test)]
 pub(crate) use store::PROBE_STEM;
-pub use store::{ClosedEntries, InProcStore, KeepPacks, OpenCounts, punches_inside_a_file};
+pub use store::{ClosedEntries, InProcStore, OpenCounts, punches_inside_a_file};
 
 /// `SeqCst`, the one ordering of every access to a cell byte or counter (5.1: the reader and the
 /// evictor each store to one location and then load the other's).

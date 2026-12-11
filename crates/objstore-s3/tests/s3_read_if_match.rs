@@ -1,6 +1,7 @@
 //! The S3 store's ranged read that carries `If-Match` ([`S3Store::get_stream_if_match`]) against
 //! the loopback S3 service of `s3::fake`, which refuses a read of an object with another entity
-//! tag as S3 does and keeps every read it took ([`FakeS3::reads`]).
+//! tag as S3 does and keeps every read it took ([`FakeS3::reads`]); and the same read with a hook
+//! called when the GET is handed to a connection ([`S3Store::get_stream_if_match_sent`]).
 
 #![allow(
     clippy::unwrap_used,
@@ -8,10 +9,13 @@
     reason = "an integration test: a failed unwrap or expect is the failure it reports"
 )]
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use bytes::Bytes;
 use futures::StreamExt;
 use objstore_s3::s3::fake::{FakeRead, FakeS3};
-use objstore_s3::s3::{ObjectBody, S3Store};
+use objstore_s3::s3::{ObjectBody, S3Store, S3Tuning};
 use objstore_s3::{ByteRange, Capabilities, ObjectKey, ObjectStore, ObjectStoreError};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -153,4 +157,47 @@ async fn a_whole_read_with_another_tag_is_refused_by_the_service() {
     assert_eq!(refused, "HTTP/1.1 412 Precondition Failed");
     let served = whole_read_status(&s3, &etag).await;
     assert_eq!(served, "HTTP/1.1 200 OK");
+}
+
+/// Asserts that the hook of a conditional ranged read is called once the GET is handed to a
+/// connection, and not while it waits for one: with one place, held by an answer whose body is
+/// unread, the read waits in the store's queue with its hook not called; once the held answer is
+/// dropped it takes the place, its hook is called once, and it gives the bytes of its range.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_hook_of_a_read_is_called_when_it_takes_a_connection_not_while_it_waits_for_one() {
+    let s3 = FakeS3::start().await;
+    let tuning = S3Tuning {
+        connections_per_endpoint: 1,
+        ..S3Tuning::default()
+    };
+    let store = Arc::new(S3Store::new_tuned(s3.config(CONDITIONAL), tuning).unwrap());
+    let k = key("k");
+    store
+        .put_new(&k, Bytes::from("abcdefgh"), None)
+        .await
+        .unwrap();
+    let etag = store.head(&k).await.unwrap().etag;
+    let held = store.get_stream(&k, None).await.unwrap();
+
+    let sends = Arc::new(AtomicUsize::new(0));
+    let read = tokio::spawn({
+        let (store, sends) = (Arc::clone(&store), Arc::clone(&sends));
+        async move {
+            let hook = move || {
+                sends.fetch_add(1, Ordering::SeqCst);
+            };
+            store
+                .get_stream_if_match_sent(&key("k"), range(2, 3), &etag, &hook)
+                .await
+        }
+    });
+    while store.connection_counts().waiting == 0 && !read.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(sends.load(Ordering::SeqCst), 0);
+
+    drop(held);
+    let read = read.await.unwrap().unwrap();
+    assert_eq!(sends.load(Ordering::SeqCst), 1);
+    assert_eq!(whole(read.body).await, b"cde");
 }
