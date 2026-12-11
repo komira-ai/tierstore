@@ -112,9 +112,13 @@ async fn after_a_restart_the_closed_entries_of_a_placed_tree_are_kept_and_the_ot
     let before = stack::start(parts(&root, 64 * MIB, &legacy, &upstream)).unwrap();
     let named = written(&before, PACK, 2);
     let other = written(&before, OTHER, 2);
+    // The earlier store outlives its stack until the runtime drops the engine's aborted loops:
+    // held here, its entries' data files stay locked while the restarted node takes the lock.
+    let earlier = before.store().clone();
     drop(before);
     let (rig, _placement) = placed("tsnamed-restart-cache", None).await;
     let after = stack::start(node_parts(&root, MIB, &legacy, &upstream)).unwrap();
+    drop(earlier);
     assert!(
         whole(&named) && whole(&other),
         "the start removes no closed entry before the placements are read"
