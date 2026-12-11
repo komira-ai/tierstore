@@ -32,6 +32,8 @@
 //! - **Prepare** ([`ServedTrees::prepare`]): the planner ([`tierstore_plan::plan`]) over the list's
 //!   ranges, and one [`Engine::ensure`] at class `prepare` per run it gives, shared packs first.
 //!   It does not wait: a read that waits on a cell raises it to `demand`, which outranks Prepare.
+//!   A pack whose planned cells the store holds ready is not ensured: no `LOCATE` (a `HEAD` of the
+//!   cold store) is sent for a pack a job before this one left whole in the cache.
 //!   With `trees.prepare_prefetch = "none"` the provider does not call it, and a session is
 //!   opened only by the first `Mount` of the tree.
 //! - **Lost** (4.6): a session watches its tree; once a wait of it is answered `lost`, every
@@ -810,8 +812,11 @@ impl ServedTrees {
 
     /// Prepare of the tree `digest` through `session` (6): the planner over the list's ranges,
     /// then one ensure at class `prepare` per run it gives, in its order (shared packs first);
-    /// how many ensures. It does not wait for the cells. A session Prepare already asked of (a
-    /// second source of the tree) asks nothing again.
+    /// how many ensures. It does not wait for the cells. A pack whose planned cells the store
+    /// holds ready already is not ensured ([`ServedTrees::ready_here`]): its ensure would only
+    /// `LOCATE` it in the cold store. A session Prepare already asked of (a second source of the
+    /// tree) asks nothing again; one that found every planned cell ready asked nothing, and its
+    /// session counts as prepared ([`Session::prepare_done`]).
     pub(in crate::server) fn prepare(&self, digest: &TreeDigest, session: &Session) -> usize {
         if session.prepared.load(Ordering::SeqCst) || !lock(&session.planned).is_empty() {
             return 0;
@@ -847,6 +852,7 @@ impl ServedTrees {
             .ensures
             .iter()
             .filter_map(|ensure| Some((spec_of(&list, ensure.pack)?, ensure)))
+            .filter(|(spec, ensure)| !self.ready_here(spec, &ensure.runs))
             .collect();
         // What is asked is known before it is asked: a read that parks meanwhile counts.
         let mut asked: BTreeMap<u32, (PackId, Vec<CellRun>)> = BTreeMap::new();
@@ -868,6 +874,18 @@ impl ServedTrees {
             );
         }
         specs.len()
+    }
+
+    /// Whether the store's entry of the pack `spec` holds every cell of `runs` servable now. Such a
+    /// pack needs nothing of the cold store for the job: its bytes are here and were verified
+    /// against the list's cell digests when published, and the session holds its entry. A cell
+    /// that is absent, `recheck`, being evicted or fetched makes the pack not ready, so its
+    /// ensure fetches or settles it as before. A cell the evictor takes later is read on demand.
+    fn ready_here(&self, spec: &PackSpec, runs: &[CellRun]) -> bool {
+        self.entries.get(&spec.id).is_some_and(|entry| {
+            let state = entry.state();
+            runs.iter().all(|run| state.ready(*run))
+        })
     }
 
     /// The session that serves the source at `path`, if its tree's is open.

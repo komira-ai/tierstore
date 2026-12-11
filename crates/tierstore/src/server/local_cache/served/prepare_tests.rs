@@ -21,7 +21,7 @@ use tierstore_fetch_api::upstream::Location;
 use tierstore_hashpool::HashPool;
 use tierstore_journal::{CommitPolicy, Committer};
 use tierstore_list::{PackCells, PackInfo, TreeListL2, sidecar_from_v2};
-use tierstore_metrics::{FetchEngineConfig, Metrics};
+use tierstore_metrics::{Fetch, FetchEngineConfig, Metrics};
 use tierstore_testkit::dir::TestDir;
 
 use super::testing::Free;
@@ -52,6 +52,7 @@ struct Rig {
     store: Arc<InProcStore>,
     engine: Arc<FetchEngine>,
     upstream: Arc<FakeUpstream>,
+    fetch: Arc<Fetch>,
     _dir: TestDir,
 }
 
@@ -106,7 +107,7 @@ impl Rig {
             engine: engine.clone(),
             upstream: upstream.clone(),
             admission: Admission::new(store.clone(), free, EvictConfig::new(1 << 30), cache),
-            fetch,
+            fetch: fetch.clone(),
             #[cfg(target_os = "linux")]
             touches: registry.first_touch(),
             runtime: tokio::runtime::Handle::current(),
@@ -117,6 +118,7 @@ impl Rig {
             store,
             engine,
             upstream,
+            fetch,
             _dir: dir,
         }
     }
@@ -270,7 +272,8 @@ async fn a_session_whose_prepare_found_every_pack_ready_is_prepared() {
     rig.trees.known(digest, "jobs/b", list.clone());
     let session = rig.trees.open(&digest).await.expect("the tree's session");
     assert_eq!(rig.trees.prepare(&digest, &session), 0);
-    assert!(session.prepare_done());
+    session.parked();
+    assert_eq!(rig.fetch.launch_before_ready_total.with(()).get(), 0);
     assert_eq!(rig.trees.prepare(&digest, &session), 0);
     assert_eq!(rig.upstream.locates().len(), PACKS);
     assert!(rig.trees.release("jobs/b"));
