@@ -314,10 +314,12 @@ Only the process that holds the cache lock orders the outbox. A process that hol
 
 At a hand-over (see [live update](operations.md#live-update-by-hand-off-of-the-sockets)), from its `ready` the old process takes no write behind and starts no copy. Before it says `written`, its writes on their way end, it syncs every lane file (so a record answered at `page` is on the disk too, as one answered at `disk` is), it waits for the copies in flight to answer, or to be cut at the end of its drain, and it writes the floor of what passed; stderr says how many records it left. The new process then replays the outbox and copies what was not copied. A copy the upstream took whose answer never came may still land after the new process has sent a later record of the same key, as for any client that retries after a timeout. A process that loses the lock (its lock file was replaced) stops its outbox until it is started again: it starts no copy, writes no floor and removes no lane file from then on (a write that was on its way still appends its record, which the next process replays).
 
+A restart without the update hook (a crash, or a forced restart) keeps the outbox, and the next process replays it; but a power loss after such a crash can lose the records answered at `page` that were not synced yet, since only the hand-over syncs them.
+
 A release before the outbox warns about `[local_cache.outbox]` and the policy keys it does not know (`ack`, `writers`, `order`) and starts without them: it writes through, and leaves the outbox directory alone, so the records in it are neither copied nor served until a release with the outbox starts again. To go back to such a release:
 
 1. remove `ack` from the policies and restart or hand over on the current release: writes behind stop;
-2. wait until every record has passed: stderr says `tierstore: outbox: every record has passed` when the last record passes, a hand-over of the current release says it left 0 records, and a start of it that finds records to copy says `tierstore: outbox: replayed` (one that says nothing of the outbox found none);
+2. wait until every record has passed, and check it once the old process has ended, since the new process is the one that prints it: stderr says `tierstore: outbox: every record has passed` when the last record passes, a hand-over of the current release says it left 0 records, and a start of it that finds records to copy says `tierstore: outbox: replayed` (one that says nothing of the outbox found none);
 3. only then start the older release.
 
 ### Removing the old layout: gc legacy

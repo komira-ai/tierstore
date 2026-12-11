@@ -12,6 +12,7 @@ use bytes::Bytes;
 use objstore_s3::s3::{Addressing, Credentials, S3Config, S3Store};
 use objstore_s3::{ByteRange, Capabilities, ObjectKey, ObjectStore};
 use tierstore_testkit::dir::TestDir;
+use tierstore_testkit::port::Lent;
 use tokio::sync::oneshot;
 
 use super::Drained;
@@ -754,17 +755,15 @@ async fn a_cache_node_with_a_bad_oci_certificate_is_refused_before_the_cache_ope
 
 /// Asserts that an OCI address that is taken stops the start of a cache node with an error that
 /// a restart may mend (exit status 1), and that the S3 listener, which was bound first, is
-/// closed again: its address can be bound by someone else as soon as the start has returned.
+/// closed again: its address can be bound by someone else as soon as the start has returned. The
+/// S3 port is lent to the node ([`Lent`]), so no other test binds it before the start or after it.
 #[tokio::test]
 async fn a_taken_oci_address_stops_the_start_and_closes_the_s3_listener() {
     let node = Node::new("tscache-cli-oci-taken");
-    // The taken listener is bound before the free address is chosen, so the system cannot hand the
-    // same port to both.
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let busy = taken.local_addr().unwrap();
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let s3 = free.local_addr().unwrap();
-    drop(free);
+    let lent = Lent::new();
+    let s3 = lent.addr();
     let text = node.text("", "").replace("127.0.0.1:0", &s3.to_string());
     let text = format!(
         "{text}{}",
@@ -787,13 +786,13 @@ async fn a_taken_oci_address_stops_the_start_and_closes_the_s3_listener() {
 }
 
 /// Asserts that a cache node serves its S3 port on 127.0.0.1 as well as on the configured
-/// address, and answers `/readyz` on both, with the configured address first in `ready`.
+/// address, and answers `/readyz` on both, with the configured address first in `ready`. The
+/// port is lent to the node ([`Lent`]): no other test can bind it on either address first.
 #[tokio::test]
 async fn a_cache_node_also_serves_the_s3_port_on_loopback() {
     let node = Node::new("tscache-cli-loopback");
-    let free = std::net::TcpListener::bind((beside_loopback(), 0)).unwrap();
-    let configured = free.local_addr().unwrap();
-    drop(free);
+    let lent = Lent::new();
+    let configured = SocketAddr::from((beside_loopback(), lent.port()));
     let text = node
         .text("", "")
         .replace("127.0.0.1:0", &configured.to_string());
@@ -813,12 +812,15 @@ async fn a_cache_node_also_serves_the_s3_port_on_loopback() {
 }
 
 /// Asserts that a loopback port in use stops the start with an error that says loopback and the
-/// port, and that the configured address, bound first, is released again.
+/// port, and that the configured address, bound first, is released again. The port is lent
+/// ([`Lent`]) and taken on 127.0.0.1 by the test, so no other test can bind it on the configured
+/// address.
 #[tokio::test]
 async fn a_taken_loopback_port_stops_the_start_of_a_cache_node() {
     let node = Node::new("tscache-cli-loopback-taken");
-    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = taken.local_addr().unwrap().port();
+    let lent = Lent::new();
+    let port = lent.port();
+    let _taken = std::net::TcpListener::bind(lent.addr()).unwrap();
     let configured = SocketAddr::from((beside_loopback(), port));
     let text = node
         .text("", "")

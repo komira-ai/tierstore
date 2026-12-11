@@ -14,6 +14,8 @@ fn every_resource_has_its_label_unit_and_overlap() {
         (Memory, "memory", "bytes", Split(500)),
         (CacheDisk, "cache_disk", "bytes", Volume),
         (CacheReserved, "cache_reserved", "bytes", Volume),
+        (OutboxBytes, "outbox_bytes", "bytes", Volume),
+        (OutboxRecords, "outbox_records", "records", PerProcess),
         (PutDirs, "put_dirs", "directories", PerProcess),
         (StagedFiles, "staged_files", "files", PerProcess),
         (CommittedNames, "committed_names", "names", PerProcess),

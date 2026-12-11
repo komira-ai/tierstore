@@ -498,4 +498,17 @@ impl EntryStore for MemEntryStore {
         // The store holds one entry per pack, and a test does not open 2^32 of them.
         released as u32
     }
+
+    /// As the in-process store does: the entries of `packs` alone, looked up under the map.
+    fn drop_holder_on(&self, holder: HolderId, packs: &[PackId]) -> u32 {
+        lock(&self.holders).remove(&holder);
+        let entries = lock(&self.entries);
+        let released = packs
+            .iter()
+            .filter_map(|pack| entries.get(pack))
+            .filter(|e| e.forget_holder(holder))
+            .count();
+        // At most one per pack named, and a test does not name 2^32 of them.
+        released as u32
+    }
 }

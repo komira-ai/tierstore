@@ -543,7 +543,7 @@ fn the_system_unmount_reports_what_the_system_said_or_that_it_did_not_answer() {
 }
 
 /// A runner whose listing of the mounts is `listing`, or that cannot run it.
-struct Lister(Option<String>);
+pub(super) struct Lister(pub(super) Option<String>);
 
 impl Runner for Lister {
     fn run_within(&self, argv: &[String], _limit: Duration) -> std::io::Result<Ran> {

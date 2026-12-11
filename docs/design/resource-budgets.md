@@ -68,8 +68,12 @@ tierstore crate, no clock, no I/O, no unsafe. The reads of the operating system 
 
 One process-wide `Manager` (a cheap `Clone` over an `Arc`). Its parts:
 
-- **`Resource`**: a closed enum that names every resource; new ones are added at its end:
-  `Descriptors`, `Memory`, `CacheDisk`, `CacheReserved`, `PutDirs`,
+- **`Resource`**: a closed enum that names every resource (the two accounts of the outbox of
+  write-behind are those of `docs/design/ack-levels.md` 7.3): `Descriptors`, `Memory`, `CacheDisk`,
+  `CacheReserved`,
+  `OutboxBytes`,
+  `OutboxRecords`,
+  `PutDirs`,
   `StagedFiles`, `CommittedNames`, `S3Connections`, `FrontConnections`, `Placements`, `Sources`,
   `Attachments`, `TreeSpans`, `TreePins`, `KnownDirs`, `LetGoRecord`, `TreeReads`,
   `DetachedSlots`, `RecordBytes`, `IdleTreeBytes`, `ConcurrentReadBytes`, `FetchBufferBytes`, and
@@ -85,8 +89,11 @@ One process-wide `Manager` (a cheap `Clone` over an `Arc`). Its parts:
 - **`Overlap`**: how a resource is shared in a hand-over: `PerProcess`, `Split(permille)` or
   `Volume` (section 8).
 - **Marks**: high 900 permille, low 800 permille. An admit limit for each resource:
-  `CacheReserved` 900 permille, all others 1000; with holds (section 5a) `CacheDisk` is admitted
-  up to its held limit and `CacheReserved` is no longer charged.
+  `CacheReserved` 900 permille, `OutboxBytes` the outbox's `high_water` (800 permille unless
+  configured), all others 1000; with holds (section 5a) `CacheDisk` is admitted up to its held
+  limit and `CacheReserved` is no longer charged. `Manager::set_bound` sets a budget, its admit
+  limit and the source it names after the manager is built, for an account whose owner opens
+  after the start (the outbox).
 - **`Kind`**: one for each kind of item that can be let go. It answers `in_use(item, resource)`,
   `let_go(items, resource)` (a batch: one hold of the store's lock for the batch; each item comes
   back `Gone`, `Kept` or `Busy`), `census(resource)` (what its items in use hold, run only inside
@@ -218,8 +225,9 @@ must confirm first (step H0).
 | Cells Prepare fetched | no | Prepare asks one `Engine::ensure` at class `prepare` for each run of its plan and does not wait (`crates/tierstore/src/server/local_cache/served.rs`); its cells arrive `present`, with no reader, and are candidates of `punch_groups` at once |
 | A pack being filled | partly | a cell with a fetch in flight (`claimed`) or waiting for its hash (`recheck`) is never won, since only `present` cells are; the other cells of the pack can be punched. A fill of the engine takes no hold of its own: outside tests only `attach_region` calls `Entry::hold` (`crates/tierstore-entry/src/entry.rs`, `crates/tierstore-entry/src/inproc/entry.rs`), so a pack filled with no session holding it can be removed whole under the fill. The range fills of the local cache are another store and already hold their entry while they run (`Holding` in `crates/tierstore/src/server/local_cache/extents/fill.rs`) |
 | Closed entries (packs on disk that no process has open) | no | `InProcStore::remove_closed` removes them oldest first, before any open entry is looked at, with no look at a holder: in each pass of the evictor (`evict_for`), when the process takes the evictor lock (`take_lock`, in `crates/tierstore/src/server/local_cache/large/stack.rs`), and, in a process without the lock, for the free floor (`Leftovers::bytes`, `large/leftovers.rs`). After a restart or a hand-over the packs of a running job that are not open again yet are closed entries |
-| Recency on the Linux read path | no (inferred) | `Entry::touch` writes a group's epoch and an entry's last use; its one caller outside tests is the in-process reader `inproc::read` (`crates/tierstore-entry/src/inproc/read.rs`), which macOS uses for every tree and Linux only for the object sessions of `served/objects.rs`. The FUSE read (`Tree::read`, `crates/tierstore-tree/src/tree.rs`) counts first touches only, and the mount client maps the state page read-only. If no other writer exists, every group sorts as epoch 0 and both orders of the evictor fall back to the order of pack ids |
+| Recency on the Linux read path | yes (step H0) | A served read of a tree mount stamps every group it covered and its pack's entry (`Entry::touch`: the group's epoch, the entry's last use) on the trees' clock, through the read path's entry store, which holds the state page's writable mapping (`Tree::stamp`, `crates/tierstore-tree/src/tree.rs`); a group already stamped in the clock's second is not stamped again. Before H0 the one caller of `Entry::touch` outside tests was the in-process reader `inproc::read`, which macOS uses for every tree and Linux only for the object sessions of `served/objects.rs`: every group sorted as epoch 0 and both orders of the evictor fell back to the order of pack ids, as the tests of H0 showed on main |
 | Put folders in use | yes | `dir_in_use` (a staged or committed name below it) is asked for each item before `let_go`, and a folder taken into use after the question answers `Busy` (`crates/tierstore/src/server/treefs/put/limits.rs`) |
+| Committed names of the put directory (`CommittedNames`) | no, and none is needed | a committed name holds no bytes: `Commit::finish` records the name with its digest and size and removes the staged file (`crates/tierstore/src/server/treefs/put/commit.rs`); `PutSpace::open` answers a committed name `EACCES`, and a read is `EACCES` (`put/space.rs`). Nor is it a record of dedup: no upload looks at one (`check_commit` asks only for the staged file, the uploads and the keys running; the put upstream is create-only and answers a put made again `AlreadyStored`), and `Commit::finish` replaces an earlier name of the same name if there is one and does the same without it. What sees a committed name until its TTL is the namespace only: a lookup, `getattr` and a listing show it, a `RENAME_NOREPLACE` onto it is `EEXIST` (`PutSpace::plan`, `put/space_rename.rs`), it counts toward `fs.put.max_dir_files`, and it keeps its folder in use (the row above). Let go of early, each answers as after the TTL: the lookup says not there (or a folder when its folder holds no other name: `PutSpace::lookup`), `getattr` of its number `ENOENT`, a no-replace rename onto it commits (and the put answers `AlreadyStored`), and its folder may go. The job's object is upstream and is read from there, so no data a job reads and no upload is lost |
 | Open pack entries (descriptors, memory) | yes | an entry with holders (`holders: Mutex<BTreeMap<HolderId, u32>>`) or another strong reference is never closed; closing an entry keeps its cells |
 | S3 and front connections, staged files | yes | by policy and by count, with no holder identity (section 6) |
 | Whole-tree reservations (`CacheReserved`) | partly | a byte count against 0.9 of the budget (`Admission::reserve`), the sum of the tree's pack sizes, held as long as the session; the evictor never reads it, so it admits jobs but keeps no cell |
@@ -246,8 +254,8 @@ not an index, and nothing new is written to disk for it.
   pack id and group, in the store's map of entries, the map that `remove_closed` takes. A holder's
   own record of what it holds is its tree's list, which its session keeps already. The memory is
   bounded by construction: a hold exists only for a group of an admitted tree, so the counts are at
-  most one for each group of the cache (a cache of 200 GB has about 12,000 groups of 16 MiB:
-  estimate), and the names at most the groups of the admitted trees whose packs are not open.
+  most one for each group of the cache (a cache of 200 GB has about 11,900 groups of 16 MiB:
+  200 x 10^9 bytes / 16,777,216 bytes = 11,921), and the names at most the groups of the admitted trees whose packs are not open.
 - **Counted once.** A group is charged to `CacheDisk` when its count of holders goes from 0 to 1
   and released when it goes back to 0, however many holders share it. The two are one step: an
   admission takes the store's lock of hold counts, works out which of its groups no holder has yet,
@@ -275,9 +283,11 @@ every source of a job that arrives while the job's charge is not granted yet int
 (a queued charge grows in place and keeps its place in the queue: its need, the atomic of section
 5, is set again and the head is tried again); a source of a job that holds a granted charge already
 is admitted at once or refused at once with the numbers, and never queued. So no job that holds a
-charge waits in the FIFO, and holds cannot deadlock. All or none therefore covers the sources that
-arrive before the grant: a later source (a further layer, or the first `Mount` with
-`prepare_prefetch = "none"`) can be refused while the job holds its earlier trees. That is
+charge waits in the FIFO, and holds cannot deadlock. But one `Charge` for every tree of a job, all
+or none, is met only for the sources that arrive before the grant, not for every tree the job will
+name; whether to close that is the open question for step H2 at the end of this paragraph. A later
+source (a further layer, or the first `Mount` with `prepare_prefetch = "none"`) can be refused
+while the job holds its earlier trees. That is
 `UNAVAILABLE`, which the agent asks again, and the job's earlier holds stay until its `Release`
 or `Sweep`; nothing in tierstore waits on it. An additive, optional field of `PrepareRequest` that
 names the count of the job's sources would let the charge be whole; it changes the agent's
@@ -332,7 +342,8 @@ charges nothing more.
   holds.
 - **At the limit** a job waits in the bounded FIFO of `CacheDisk` holding nothing, and a job that
   cannot fit is refused with the manager's text, for example
-  `cache_disk: budget <n>, held <n> (<n> in use), needed <n>: every item that holds it is in use`.
+  `cache_disk: budget N, held N (N in use), needed N`, and the reason after it (`Refusal` in
+  `crates/tierstore-limits/src/refusal.rs`).
   A job that waited out its `give_up` is refused with the same numbers (`WaitedOut`). Nothing held
   is let go of to make room.
 - **The capacity this costs.** Today's reservation charges the sum of a tree's pack sizes against
@@ -351,6 +362,12 @@ charges nothing more.
 - The inline room-making of step 13 and the free floor take only what is unheld. A volume short
   of its free floor with only held bytes left refuses new fills and admissions with the numbers,
   and lets go of nothing held.
+- The committed names of the put directory (`CommittedNames`) are let go of oldest first, at the
+  budget in `Commit::finish` and from 90% to 80% in the sweep, with no look at a hold, and need
+  none: a committed name holds no bytes, and no read of data and no upload depends on it (5a.1).
+  Letting one go early costs a job no data and no upload; what the job can see is what it sees
+  after the name's TTL (a lookup or `stat` of the name that finds nothing, a no-replace rename onto
+  it that commits, its folder free to go). No step of holds changes it.
 - When only held groups are left above the target, the sweep lets go of nothing more, and
   `CacheDisk` is exported as stuck (`tierstore_resource_sweep_stuck`).
 - The evictor keeps its algorithm; what changes is that its candidates are the unheld groups
@@ -418,9 +435,11 @@ stores.
 | `Memory` | bytes | 500 permille of the lowest of RAM and a cgroup memory limit, when set; the other half is left for the page cache, the buffers of the HTTP stack and the rest of the process (a guess, to revise after a measurement) | an entry's state memfd pages and readers from its layout; 64 bytes for each item of the manager; a stated estimate for each item of the put tables (a committed name 300 bytes, a put folder 200, a staged file 400: guesses) | as its item | as a second dimension of the entries: dropping an entry frees it | as its item | split 500/500 |
 | `CacheDisk` | bytes of `packs-v2/` | the cache budget (halved while old files exist, or the remainder beside the object cache), lowered by the free floor; logged at start and when it moves by more than 1% | cells x 1 MiB for each open entry, kept by an incremental tally at publish, punch and remove; closed entries keep their block bytes on a fixed lease; entries an earlier process left are registered at start | its held groups (section 5a): a group a holder will read, at its whole size, until the holder ends; a held entry cannot go whole, and only its unheld groups can be punched | the `Evictor`, driven to 80% when held passes 90%, and inline from a fill or put that would pass the budget; only the holder of `packs-v2/.lock` sweeps | as today | the volume's (see section 8) |
 | `CacheReserved` | bytes promised to whole-tree reservations; replaced by holds (section 5a, step H2), after which nothing charges it | the same budget, admit limit 900 permille | a reservation, until its job releases it | always | never | `Admission` refuses with the numbers; `Oversize` and `Enospc` stay its own checks | the volume's |
+| `OutboxBytes` | bytes of the lane files of the outbox of a node that writes behind | `local_cache.outbox.budget`, admit limit `high_water` percent; set when the outbox opens (`outbox.budget`) | a write behind reserves its framing (header, end of body, trailer) before it is written, not its body, whose length a stream does not give ahead (bodies in flight may pass the budget); once committed, the bytes of its lane file to the record's end, and of a file the lanes moved off, its length, on a fixed lease of each file, released when the file is removed | always | never: a record is never unused until it is copied | past the admit limit a write goes through (`bytes`); at the budget a write of a key with a record not yet copied, and any write while the upstream refuses the copies, is `503 SlowDown` naming the budget, held and needed | the volume's |
+| `OutboxRecords` | records of the outbox not yet copied | `local_cache.outbox.max_records` (1,000,000); set when the outbox opens (`outbox.max_records`) | 1 reserved by a write behind before it is written; once committed, the records held on one fixed lease, resized as they are held and pass | always | never: a record is never unused until it is copied | at the budget a write goes through (`records`), or a write of a key with a record not yet copied, and any write while the upstream refuses the copies, is `503 SlowDown` naming the budget, held and needed | per process |
 | `PutDirs` | put folders told to the kernel | 65,536 | 1 at `tell_dir`, released at `forget` or a let-go; folders a hand-over brings and a recall charge without a refusal and are trimmed after | `may_let_go` is false; the count comes from an incremental count of files for each folder, and the exact test runs only inside a sweep | least recently named unused folders first (their stamp is the old tick), kept in the record of folders let go of; from 90% to 80% in the sweep thread; inline after the state lock is dropped | with only folders in use: a lookup of a new folder `ENOENT` and a `mkdir` `EDQUOT`, as today, with the numbers from the manager | per process |
 | `StagedFiles` | open staged files | the lower of 131,072 and one eighth of the soft rlimit; that many descriptors are carved out at start | 1 at create and at replay (every reopened file, never refused, logged when over); released by `Table::take`; a fixed lease | always | never: only a commit, an unlink or the 12 h stage TTL ends one | a create is refused at once, before a file is made, `EDQUOT`, with the numbers | per process (a handle a hand-over brings is not a second charge) |
-| `CommittedNames` | committed names kept for dedup | 262,144 | 1 and the memory estimate at `Commit::finish`; a bulk kind over `committed_order` (no lease for each name) | never | the oldest names; from 90% to 80% in the sweep; the 600 s TTL stays | a commit is never refused: `finish` tries under the table lock, and when it does not fit it drops the lock, makes room, locks again and tries again | per process |
+| `CommittedNames` | committed names shown in the put directory's namespace until their TTL (no bytes, and no record of dedup) | 262,144 | 1 and the memory estimate at `Commit::finish`; a bulk kind over `committed_order` (no lease for each name) | never: a committed name holds no bytes, no read of data and no upload depends on it, and letting one go early answers as after its TTL (section 5a.1), so it costs no data | the oldest names; from 90% to 80% in the sweep; the 600 s TTL stays | a commit is never refused: `finish` tries under the table lock, and when it does not fit it drops the lock, makes room, locks again and tries again | per process |
 | `S3Connections` | requests in flight to one endpoint | 64 for each endpoint (the tuning value stays) | the tokio semaphore stays the only object on the hot path; the manager reads it at scrape time; its descriptors are a carve-out | a request in flight; idle pooled connections are unused and close after the idle timeout | none | the bounded FIFO and the request timeout stay; the refusal names the budget, held and needed | per process (upstream concurrency may double during the overlap) |
 | `FrontConnections` | accepted client connections | 8,192 (the OCI front reports into the same resource with its own bound) | an atomic through the drain's connection guard; read at scrape time; descriptors carved out | while the connection is open | none | the accept waits in the kernel backlog, as today; `waits_total` counts the waits | per process (the old process stops accepting) |
 | `Placements` | placement slots | `trees.max_placements` (1024) | 1 for each placement at insert, released at purge only when it is not retained; the placements read at start charge without a refusal | held, or its lease is live | an early purge of expired unheld placements above 90% (their order is the end of the lease) | `CreateError::TooMany` carries the refusal | per process; for the overlap both processes may count the same placements |
@@ -500,6 +519,8 @@ During a live hand-over two processes share one volume, one machine and one kern
 | `Descriptors` | the rlimit part is per process; tierstore takes half of the machine's table of open files and splits it 500/500, so each process budgets from the lower of the rlimit part and a quarter of the table (`table-share`), and the jobs and the system keep the other half |
 | `S3Connections`, `FrontConnections`, the put tables, `Placements`, `Sources`, `Attachments`, `TreeLists` | per process |
 | `CacheDisk`, `CacheReserved` | the volume's |
+| `OutboxBytes` | the volume's |
+| `OutboxRecords` | per process |
 
 `Manager::begin_overlap` applies the splits, and the process sweeps its unused items down to them.
 The successor ends the overlap when the predecessor exits (the same event that gives it the write
@@ -564,7 +585,7 @@ the table it names: it lands with that step or after it, never before what it de
 
 | Step | Title | Depends on | With step |
 |---|---|---|---|
-| H0 | Recency on the Linux read path is real: a read stamps its group's epoch and its entry's last use | none | before 13, which orders by recency |
+| H0 | Recency on the Linux read path made real, if the finding of 5a.1 is confirmed: a read stamps its group's epoch and its entry's last use | none | before 13, which orders by recency |
 | H1 | Holds of groups in both entry stores, by `HolderId`, counted once for each group, ended by `drop_holder`; `remove_unheld` and `punch_groups` skip held groups, checked again at the win step; `remove_closed` keeps an entry held by name, in its three callers | none (the entry trait gets default methods) | 8 |
 | H2 | The in use of `CacheDisk` is the held groups; a job's holds join its one charge; the held limit is the low mark less what cannot go; `CacheReserved` is no longer charged; the FIFO and the refusal with the numbers | H1, 8, 9 | 8, 9 |
 | H3 | A tree's session takes its holds at its admission, from Prepare (or the first `Mount` with `prepare_prefetch = "none"`); a fill with no hold holds its entry while its parts are in flight; the macOS `InProcTree` and object sessions hold the same way | H1, H2 | 9, 11 |
@@ -587,7 +608,7 @@ explicit event, never a sleep):
   by name survives `remove_closed` in each of its callers.
 - H2: two jobs that share a group are charged it once, and after the first ends the group stays
   charged until the second ends. With held groups at the held limit, a job that needs more is refused with
-  `cache_disk: budget <n>, held <n> (<n> in use), needed <n>`; a queued job is admitted when a
+  `cache_disk: budget N, held N (N in use), needed N`; a queued job is admitted when a
   holder ends; a job's second source is never queued behind its first; at the limit, a sweep from
   90% reaches 80%.
 - H3: Prepare a tree, `evict` to a target of 0: every cell Prepare asked for is still present

@@ -132,9 +132,7 @@ async fn a_metricz_answered_other_than_200_is_refused_naming_the_status() {
     );
     served.await.unwrap();
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let closed = listener.local_addr().unwrap().to_string();
-    drop(listener);
+    let closed = tierstore_testkit::port::dead_addr().to_string();
     let refused = fetch(&closed).await.unwrap_err();
     assert!(
         refused.starts_with(&format!("GET http://{closed}/metricz: ")),
