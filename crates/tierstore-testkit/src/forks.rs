@@ -22,34 +22,52 @@ static FORKS: Mutex<()> = Mutex::new(());
 /// Runs `f` while no other caller of this function in this process runs, and returns what it
 /// returns. A caller that panicked inside it does not block the next one.
 pub fn one_at_a_time<T>(f: impl FnOnce() -> T) -> T {
-    let _one = FORKS.lock().unwrap_or_else(PoisonError::into_inner);
+    one_at_a_time_on(&FORKS, f)
+}
+
+/// [`one_at_a_time`] on the lock `forks`.
+fn one_at_a_time_on<T>(forks: &Mutex<()>, f: impl FnOnce() -> T) -> T {
+    let _one = forks.lock().unwrap_or_else(PoisonError::into_inner);
     f()
+}
+
+/// Whether a caller of [`one_at_a_time`] runs now.
+#[cfg(test)]
+pub(crate) fn held() -> bool {
+    held_on(&FORKS)
+}
+
+#[cfg(test)]
+fn held_on(forks: &Mutex<()>) -> bool {
+    matches!(forks.try_lock(), Err(std::sync::TryLockError::WouldBlock))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::TryLockError;
 
-    fn held() -> bool {
-        matches!(FORKS.try_lock(), Err(TryLockError::WouldBlock))
-    }
+    /// A lock of this test alone: the tests of this crate that start children hold the
+    /// process's own while they fork.
+    static MINE: Mutex<()> = Mutex::new(());
 
-    /// One test, so no other test of this crate takes the lock between its checks.
+    /// Catches a lock that is not held while its caller runs, that stays held after it, or that
+    /// a caller which panicked leaves unusable.
     #[test]
     fn the_lock_is_held_while_a_caller_runs_and_a_panicked_caller_leaves_it_free() {
+        let held = || held_on(&MINE);
         assert!(!held());
-        assert!(one_at_a_time(held));
+        assert!(one_at_a_time_on(&MINE, held));
         assert!(!held());
-        let panicked = std::thread::spawn(|| one_at_a_time(|| panic!("a caller that panics")))
-            .join()
-            .unwrap_err();
+        let panicked =
+            std::thread::spawn(|| one_at_a_time_on(&MINE, || panic!("a caller that panics")))
+                .join()
+                .unwrap_err();
         assert_eq!(
             panicked.downcast_ref::<&str>(),
             Some(&"a caller that panics")
         );
-        assert!(FORKS.is_poisoned());
+        assert!(MINE.is_poisoned());
         assert!(!held());
-        assert_eq!(one_at_a_time(|| (held(), 7)), (true, 7));
+        assert_eq!(one_at_a_time_on(&MINE, || (held(), 7)), (true, 7));
     }
 }

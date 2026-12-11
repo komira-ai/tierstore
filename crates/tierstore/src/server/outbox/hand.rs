@@ -86,6 +86,12 @@ impl Outbox {
         }
     }
 
+    /// Whether this outbox took the loss of its cache's lock ([`Outbox::lose`]).
+    #[cfg(test)]
+    pub(crate) fn is_lost(&self) -> bool {
+        self.shared.state().lost
+    }
+
     /// Whether this outbox takes writes: it was not stopped.
     #[cfg(test)]
     pub(crate) fn takes_writes(&self) -> bool {

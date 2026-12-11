@@ -350,7 +350,10 @@ pub fn dead_addr() -> SocketAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reaped::spawn_after;
+    use std::io::{self, Read as _, Write as _};
     use std::net::TcpStream;
+    use std::process::Command;
 
     /// Catches a held port that can be taken (the old probe-and-drop helper: the
     /// thief binds `127.0.0.1:port` and the "dead" port answers), and a held port
@@ -455,6 +458,38 @@ mod tests {
                 "the port was let go with the listener"
             );
         }
+    }
+
+    /// The cause of a listener that is dropped and still bound: a child another thread is
+    /// starting, held between `fork` and `exec` (its first step writes to one pipe and waits
+    /// on another), holds a copy of every descriptor of the process, the listener's too, so
+    /// the listener still listens after the test dropped it and a listener on its address is
+    /// refused with "address in use", on Linux as on macOS. Hence the fork lock that a test
+    /// which binds an address again holds while it lets its listener go.
+    #[test]
+    fn a_listener_a_child_holds_between_fork_and_exec_is_still_bound() {
+        let lent = Lent::new();
+        let listener = TcpListener::bind(lent.addr()).expect("a listener on the lent port");
+        let (mut forked, forked_in_child) = io::pipe().expect("a pipe");
+        let (go_in_child, mut go) = io::pipe().expect("a pipe");
+        let first = move || {
+            (&forked_in_child).write_all(b"f")?;
+            (&go_in_child).read_exact(&mut [0])
+        };
+        // The thread that forks waits for the child too: on Linux the child dies with it.
+        let starting = std::thread::spawn(move || {
+            spawn_after(&mut Command::new("true"), 3, first).and_then(|mut child| child.wait())
+        });
+        forked
+            .read_exact(&mut [0])
+            .expect("the child is between fork and exec");
+        drop(listener);
+        let again = TcpListener::bind(lent.addr());
+        go.write_all(b"g").expect("let the child go");
+        let exited = starting.join().expect("the spawning thread");
+        assert!(exited.expect("spawn and wait").success());
+        let err = again.expect_err("the child's copy keeps the listener");
+        assert_eq!(err.kind(), io::ErrorKind::AddrInUse, "{err}");
     }
 
     /// Catches a lent port held on `127.0.0.1` alone (Linux, where all of
