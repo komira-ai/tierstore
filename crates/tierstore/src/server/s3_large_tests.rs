@@ -99,7 +99,8 @@ fn files_under(dir: &Path) -> Vec<std::path::PathBuf> {
 /// every other a ranged one with `If-Match` of the object's tag, no file
 /// of the object in `obj/`, its pack under `packs-v2/`, and the families of the read path on
 /// `/metricz`, with the bounds of its open entries and of the upstream's connections, of the one
-/// endpoint, none in use once the GET is answered.
+/// endpoint, none in use once the GET is answered, and the budget of the read path (see
+/// [`budget_shown`]).
 #[tokio::test]
 async fn s3_get_of_a_large_object_goes_through_the_engine_in_a_started_server() {
     let dir = TestDir::under(std::env::temp_dir(), "tss3large");
@@ -144,6 +145,7 @@ async fn s3_get_of_a_large_object_goes_through_the_engine_in_a_started_server() 
         .filter(|read| read.key == "cas/big/object")
         .collect();
     only_the_engine_matches(&reads, &etag);
+    budget_shown(&page, reads.iter().filter(|r| r.if_match.is_some()).count());
     assert_eq!(
         files_under(&root.join("obj")),
         Vec::<std::path::PathBuf>::new()
@@ -183,6 +185,29 @@ async fn s3_get_of_a_large_object_goes_through_the_engine_in_a_started_server() 
         1,
         "{page}"
     );
+}
+
+/// Asserts that the page shows the budget of the read path: its one device, the store
+/// (`hot-0`), at its 8 permits and out of a decrease after a read too short for a controller
+/// window, the ceiling's ladder at none, and each part's wait for its permits counted, at least
+/// the one part that served the read and at most one for each part's GET the store saw
+/// (`engine_gets`, counted after the page was read).
+fn budget_shown(page: &str, engine_gets: usize) {
+    assert_eq!(
+        sample(page, "tierstore_drive_permits{drive=\"hot-0\"}"),
+        8,
+        "{page}"
+    );
+    let decrease = "tierstore_drive_decrease_state{drive=\"hot-0\"}";
+    assert_eq!(sample(page, decrease), 0, "{page}");
+    assert_eq!(sample(page, "tierstore_budget_ladder_step"), 0, "{page}");
+    let waits: u64 = page
+        .lines()
+        .filter(|line| line.starts_with("tierstore_part_permit_wait_seconds_count{"))
+        .map(|line| line.rsplit(' ').next().unwrap().parse::<u64>().unwrap())
+        .sum();
+    let most = u64::try_from(engine_gets).unwrap();
+    assert!((1..=most).contains(&waits), "{waits} of {most}: {page}");
 }
 
 /// The value of the sample `series` (its name and labels) on the page `page`.
