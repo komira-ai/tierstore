@@ -16,15 +16,16 @@ use std::thread;
 use tierstore_fetch_api::cell::CellState;
 use tierstore_fetch_api::entry::{Entry, EntryError, EntryStore};
 use tierstore_fetch_api::ids::HolderId;
+use tierstore_fetch_api::page::StatePageLayout;
 use tierstore_journal::FileKind;
-use tierstore_limits::Resource::Descriptors;
-use tierstore_limits::{INLINE_BATCH, Manager, Refusal, Why};
+use tierstore_limits::Resource::{Descriptors, Memory};
+use tierstore_limits::{INLINE_BATCH, MANAGER_ITEM_BYTES, Manager, Refusal, Why};
 use tierstore_testkit::dir::TestDir;
 
 use super::charge_tests::charged;
 use super::{BOOT, MIB, journal_len, open, pack, publish, scratch, spec, state, store};
 use crate::inproc::fold_hooks::Step;
-use crate::inproc::{FDS_PER_ENTRY, InProcStore, OpenCounts};
+use crate::inproc::{FDS_PER_ENTRY, InProcStore, OpenCounts, memory_of};
 use crate::layout::entry_dir;
 
 /// The entries of the budget of most of these tests.
@@ -104,6 +105,58 @@ fn refusal_names_descriptors_budget_held_needed() {
     assert_eq!(s.limits().row(Descriptors).refusals, 1);
     assert!(s.entry(&pack("p4")).is_none(), "no entry was made");
     drop(entries);
+}
+
+/// Asserts that the memory budget admits opens as the descriptor budget does: with descriptors
+/// unbounded and a memory budget of two entries (each the memory of its cells, reserved before
+/// the open, and its place on the manager's list), two entries in use fill it, and the open of a
+/// third is refused with the memory budget's refusal, by its exact text and numbers (budget,
+/// held, all of it in use, and the memory of the third's cells needed), counted once on memory
+/// and never on descriptors. Once one entry is let go of by its holder, the same open lets go of
+/// it and opens. Catches an open that reserves only its descriptors, so that memory is charged
+/// past its budget, and a memory refusal told as one of descriptors.
+#[test]
+fn an_open_whose_memory_does_not_fit_is_refused_with_the_memory_budget() {
+    let dir = scratch("inproc-budget-memory");
+    let cells = memory_of(&StatePageLayout::for_pack(MIB).unwrap());
+    let entry = cells + MANAGER_ITEM_BYTES;
+    let m = Manager::builder().budget(Memory, 2 * entry, "test").build();
+    let s = charged(&dir, &m);
+    let first = opened(&s, "m0");
+    let second = opened(&s, "m1");
+    assert_eq!(m.row(Memory).held, 2 * entry, "two entries fill the budget");
+    let refused = s.open(&spec("m2", MIB)).map(drop);
+    let all = 2 * entry;
+    assert_eq!(
+        refused.as_ref().err().map(ToString::to_string),
+        Some(format!(
+            "{:?}: not opened: memory: budget {all}, held {all} ({all} in use), needed {cells}: \
+             every item that holds it is in use",
+            pack("m2")
+        ))
+    );
+    let want = Refusal {
+        resource: Memory,
+        budget: all,
+        held: all,
+        needed: cells,
+        in_use: all,
+        why: Why::Full,
+    };
+    assert!(is_refused(&refused, "m2", want), "{refused:?}");
+    assert_eq!(s.open_counts().refused, 1);
+    assert_eq!(
+        (m.row(Memory).refusals, m.row(Descriptors).refusals),
+        (1, 0)
+    );
+    assert!(s.entry(&pack("m2")).is_none(), "no entry was made");
+    assert_eq!(m.row(Memory).held, all, "the refused open holds nothing");
+    drop(first);
+    let third = opened(&s, "m2");
+    assert_eq!(s.packs(), vec![pack("m1"), pack("m2")]);
+    assert_eq!(m.row(Memory).held, all);
+    assert_eq!(s.open_counts().refused, 1);
+    drop((second, third));
 }
 
 /// Asserts that an open at a full budget lets go of the least recently used entries nothing uses,

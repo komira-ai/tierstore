@@ -803,16 +803,38 @@ pub fn inode(fd: BorrowedFd<'_>) -> (u64, u64) {
     (st.st_dev, st.st_ino)
 }
 
-/// The events logged on the thread that installed it ([`Logged::install`]), one line each: the
-/// level, the message, then each field as ` name=value`, in the order logged. A
+/// The events of this crate logged on the thread that installed it ([`Logged::install`]), one
+/// line each: the level, the message, then each field as ` name=value`, in the order logged. A
 /// `#[tokio::test]` runs the server's tasks on its own thread, so it sees what they log.
+///
+/// The subscriber is the process's global one, installed once, and keeps only the events of a
+/// thread that asked for them. A scoped subscriber would not do: the interest of a callsite is
+/// cached for the whole process, so a callsite that another test's thread meets first, with no
+/// subscriber, would never reach this test's when the tests share one process.
 #[derive(Clone, Default)]
 pub struct Logged(Arc<Mutex<Vec<String>>>);
 
+thread_local! {
+    /// Where this thread's events go, while a [`Logged`] keeps them.
+    static KEPT: std::cell::RefCell<Option<Logged>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Keeps this thread's events in a [`Logged`] until it drops.
+pub struct Keeping(());
+
+impl Drop for Keeping {
+    fn drop(&mut self) {
+        KEPT.with(|kept| kept.borrow_mut().take());
+    }
+}
+
 impl Logged {
     /// Logs to this from now on, on this thread, until the guard drops.
-    pub fn install(&self) -> tracing::subscriber::DefaultGuard {
-        tracing::subscriber::set_default(self.clone())
+    pub fn install(&self) -> Keeping {
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| tracing::subscriber::set_global_default(Global).unwrap());
+        KEPT.with(|kept| *kept.borrow_mut() = Some(self.clone()));
+        Keeping(())
     }
 
     /// The lines logged so far.
@@ -838,9 +860,23 @@ impl tracing::field::Visit for Line {
     }
 }
 
-impl tracing::Subscriber for Logged {
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        true
+/// The global subscriber: it gives the events of this crate on a thread that keeps them to that
+/// thread's [`Logged`].
+struct Global;
+
+impl tracing::Subscriber for Global {
+    fn register_callsite(
+        &self,
+        _: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Some(tracing::level_filters::LevelFilter::TRACE)
+    }
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target().starts_with("tierstore_mount_server")
+            && KEPT.with(|kept| kept.borrow().is_some())
     }
     fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
         tracing::span::Id::from_u64(1)
@@ -851,10 +887,15 @@ impl tracing::Subscriber for Logged {
         let mut line = Line::default();
         event.record(&mut line);
         let level = event.metadata().level();
-        self.0
-            .lock()
-            .unwrap()
-            .push(format!("{level} {}{}", line.message, line.fields));
+        KEPT.with(|kept| {
+            if let Some(logged) = kept.borrow().as_ref() {
+                logged
+                    .0
+                    .lock()
+                    .unwrap()
+                    .push(format!("{level} {}{}", line.message, line.fields));
+            }
+        });
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}

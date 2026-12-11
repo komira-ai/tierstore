@@ -409,7 +409,7 @@ The path's entry store has no bound of its own on the count of entries it holds 
 Linux and on macOS: each open entry holds its pack's data file under `cache/packs-v2` open, and a
 mount holds the entry of every pack of its tree for as long as it is mounted. The entries are
 charged on the process's budgets of descriptors and memory instead ([the budgets of the
-resources](#the-budgets-of-the-resources)): an open whose entry does not fit lets go of the least
+resources](metrics.md#the-budgets-of-the-resources)): an open whose entry does not fit lets go of the least
 recently used entries nothing uses and waits for a close in flight, and is refused only when every
 entry holding the budget is in use. The limit shows 18446744073709551615 (`usize::MAX`); a cache
 with no read path shows the families at 0, with the limit. The evictor's pass keeps 1024 entries
