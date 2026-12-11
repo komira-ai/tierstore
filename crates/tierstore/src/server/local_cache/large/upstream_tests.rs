@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::StreamExt as _;
-use objstore_s3::s3::fake::{Failure, FakeRead, FakeS3};
-use objstore_s3::s3::{Addressing, Credentials, S3Config, S3Store};
+use objstore_s3::s3::fake::{Failure, FakeRead, FakeS3, Serving};
+use objstore_s3::s3::{Addressing, Credentials, S3Config, S3Store, S3Tuning};
 use objstore_s3::{Capabilities, ObjectKey, ObjectStore as _};
 use tierstore_fetch_api::ids::{ByteRange as PackRange, Class, ClientId, PackKey, Rank};
 use tierstore_fetch_api::upstream::{
@@ -36,7 +36,13 @@ fn backend_as(s3: &FakeS3, key_id: &str, secret: &str) -> Arc<S3Backend> {
 
 /// A backend over the bucket of the service at `endpoint`, signing with `key_id` and `secret`.
 fn backend_at(endpoint: &str, key_id: &str, secret: &str) -> Arc<S3Backend> {
-    let config = S3Config {
+    Arc::new(S3Backend::new(config_at(endpoint, key_id, secret)).unwrap())
+}
+
+/// The settings of a backend over the bucket of the service at `endpoint`, signing with `key_id`
+/// and `secret`.
+fn config_at(endpoint: &str, key_id: &str, secret: &str) -> S3Config {
+    S3Config {
         endpoint: endpoint.to_owned(),
         region: "us-east-1".to_owned(),
         bucket: "tier-test".to_owned(),
@@ -47,8 +53,19 @@ fn backend_at(endpoint: &str, key_id: &str, secret: &str) -> Arc<S3Backend> {
         connect_timeout: Duration::from_secs(5),
         request_timeout: Duration::from_secs(60),
         min_body_rate: None,
+    }
+}
+
+/// A backend over the bucket of `s3` whose one endpoint has one connection and a queue of eight
+/// requests of each class waiting for it.
+fn backend_of_one_connection(s3: &FakeS3) -> Arc<S3Backend> {
+    let tuning = S3Tuning {
+        connections_per_endpoint: 1,
+        requests_waiting: 8,
+        ..S3Tuning::default()
     };
-    Arc::new(S3Backend::new(config).unwrap())
+    let config = config_at(s3.endpoint(), "test-key", "test-secret");
+    Arc::new(S3Backend::new_tuned(config, tuning).unwrap())
 }
 
 /// The upstream over the bucket of `s3`.
@@ -514,4 +531,57 @@ async fn the_read_path_of_a_node_with_a_mount_provider_finds_the_check_objects_i
         assert_eq!(located, Located::DefinitiveMiss, "{key}");
     }
     assert_eq!(heads(&s3), heads_before + 3);
+}
+
+/// Asserts that `LOCATE` asks the store as of the engine's class: with the one connection of the
+/// store held by a `LOCATE` the service stalls, and a background, a prepare and a demand `LOCATE`
+/// queued in that order, the service takes their HEADs demand first, then prepare, then
+/// background, each answered, none refused. Catches an upstream that sends every request of the
+/// engine as of one class, so that the store's queue serves them in the order they came.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn locate_asks_the_store_as_of_the_engines_class() {
+    let s3 = FakeS3::start().await;
+    let backend = backend_of_one_connection(&s3);
+    let up = Arc::new(S3Upstream::new(Arc::clone(&backend)));
+    s3.serve_as(Serving::Stalled {
+        prefix: "held/".to_owned(),
+    });
+    let ask = |name: &'static str, class: Class| {
+        let up = Arc::clone(&up);
+        tokio::spawn(async move { up.locate_as(&pack(name), class).await })
+    };
+    let mut asked = vec![ask("held/k", Class::Demand)];
+    while s3.stalled_requests() != 1 {
+        tokio::task::yield_now().await;
+    }
+    let counts = || backend.store.connection_counts();
+    for (n, (name, class)) in [
+        ("wait/background", Class::Background),
+        ("wait/prepare", Class::Prepare),
+        ("wait/demand", Class::Demand),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        asked.push(ask(name, class));
+        while counts().waiting != n + 1 {
+            tokio::task::yield_now().await;
+        }
+    }
+    s3.serve_as(Serving::All);
+    for located in asked {
+        assert_eq!(located.await.unwrap().unwrap(), Located::DefinitiveMiss);
+    }
+    let sent: Vec<String> = s3
+        .requests()
+        .into_iter()
+        .filter(|line| line.contains("/wait/"))
+        .collect();
+    // `HEAD /<bucket>/wait/<name>`: the name.
+    let order: Vec<&str> = sent
+        .iter()
+        .filter_map(|line| line.rsplit('/').next()?.split('?').next())
+        .collect();
+    assert_eq!(order, ["demand", "prepare", "background"], "{sent:?}");
+    assert_eq!(counts().queue_full, 0);
 }

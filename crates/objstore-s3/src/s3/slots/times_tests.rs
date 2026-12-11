@@ -19,7 +19,10 @@ fn bucket(bound: Duration) -> usize {
 #[tokio::test(start_paused = true)]
 async fn a_free_place_waits_nothing_and_a_queued_request_counts_its_wait() {
     let pools = pools(1, 4);
-    let held = pools.take(0, only(0), Duration::ZERO).await.unwrap();
+    let held = pools
+        .take(0, RequestClass::Demand, only(0), Duration::ZERO)
+        .await
+        .unwrap();
     let free = pools.wait_times();
     assert_eq!(
         (free.count, free.sum, free.at_most[0]),
@@ -27,7 +30,11 @@ async fn a_free_place_waits_nothing_and_a_queued_request_counts_its_wait() {
     );
     let waiter = {
         let pools = pools.clone();
-        tokio::spawn(async move { pools.take(0, only(0), Duration::from_secs(3600)).await })
+        tokio::spawn(async move {
+            pools
+                .take(0, RequestClass::Demand, only(0), Duration::from_secs(3600))
+                .await
+        })
     };
     while pools.counts().waiting == 0 {
         tokio::task::yield_now().await;
@@ -47,13 +54,28 @@ async fn a_free_place_waits_nothing_and_a_queued_request_counts_its_wait() {
 #[tokio::test(start_paused = true)]
 async fn a_refused_request_counts_no_wait() {
     let full = pools(1, 0);
-    let _held = full.take(0, only(0), Duration::ZERO).await.unwrap();
-    let refused = full.take(0, only(0), Duration::from_secs(3600)).await;
+    let _held = full
+        .take(0, RequestClass::Demand, only(0), Duration::ZERO)
+        .await
+        .unwrap();
+    let refused = full
+        .take(0, RequestClass::Demand, only(0), Duration::from_secs(3600))
+        .await;
     assert!(refused.is_err());
     assert_eq!(full.wait_times().count, 1);
     let short = pools(1, 4);
-    let _held = short.take(0, only(0), Duration::ZERO).await.unwrap();
-    let waited_out = short.take(0, only(0), Duration::from_millis(1500)).await;
+    let _held = short
+        .take(0, RequestClass::Demand, only(0), Duration::ZERO)
+        .await
+        .unwrap();
+    let waited_out = short
+        .take(
+            0,
+            RequestClass::Demand,
+            only(0),
+            Duration::from_millis(1500),
+        )
+        .await;
     assert!(waited_out.is_err());
     assert_eq!(short.wait_times().count, 1);
 }
@@ -65,7 +87,10 @@ async fn a_refused_request_counts_no_wait() {
 #[tokio::test(start_paused = true)]
 async fn a_place_counts_its_held_time_under_its_operation_once_let_go() {
     let pools = pools(2, 0);
-    let (_, place) = pools.take(0, only(0), Duration::ZERO).await.unwrap();
+    let (_, place) = pools
+        .take(0, RequestClass::Demand, only(0), Duration::ZERO)
+        .await
+        .unwrap();
     place.serves(RequestOp::Get);
     place.serves(RequestOp::Head);
     let clone = place.clone();
@@ -75,7 +100,10 @@ async fn a_place_counts_its_held_time_under_its_operation_once_let_go() {
     drop(clone);
     let get = pools.held_times(RequestOp::Get);
     assert_eq!((get.count, get.sum), (1, Duration::from_secs(30)));
-    let (_, untold) = pools.take(1, only(1), Duration::ZERO).await.unwrap();
+    let (_, untold) = pools
+        .take(1, RequestClass::Demand, only(1), Duration::ZERO)
+        .await
+        .unwrap();
     drop(untold);
     for op in RequestOp::ALL
         .into_iter()

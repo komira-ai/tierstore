@@ -13,7 +13,7 @@ use super::credentials::Keys;
 use super::endpoint::Target;
 use super::express::Scheme;
 use super::timed::{Outcome, RequestOp};
-use super::{Conn, Failed};
+use super::{Conn, Failed, RequestClass};
 use crate::ObjectStoreError;
 
 impl Conn {
@@ -94,9 +94,11 @@ impl Conn {
             // A place of the endpoint's connections, or of the next endpoint in turn with one
             // free, held in the answer until it is dropped (`slots.rs`); a request the queue has
             // no room for is not sent, here or elsewhere.
+            // The class of the caller's scope orders the queue (`class.rs`).
             let wait = self.request_timeout;
             let aside = || self.health.aside();
-            let taken = self.connections.take(picked, aside, wait).await;
+            let class = RequestClass::current();
+            let taken = self.connections.take(picked, class, aside, wait).await;
             let (index, place) = taken.map_err(|error| Failed {
                 error,
                 unsent: true,

@@ -39,6 +39,13 @@
 //! ready", and the tree is placed once the store has answered, from the one read. Only
 //! `params.fetch_timeout` bounds the read of a file's bytes.
 //!
+//! The requests of the store that the tree is placed from (the sidecar, the list, the listing of
+//! the roots and the write of the root) are of the class `metadata`, the best of the store's queue
+//! of requests waiting for a connection (`objstore_s3::s3::RequestClass`): a place let go goes to
+//! them before any read of a pack, and a full queue refuses a waiting read of a pack for them
+//! rather than refusing them. The reads of the files that follow (a version 1 list's) are of the
+//! class `prepare`, behind every read a job waits for.
+//!
 //! Each step is timed on the cache's clock as it ends (module `timings`), from the `Prepare` that
 //! began the preparation: the wait for a turn, the read of the sidecar, the read of the list, the
 //! parse (the check of what was read, the walk of it, and the wait for the blocking thread that
@@ -98,6 +105,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use futures::{Stream, StreamExt as _, stream};
+use objstore_s3::s3::RequestClass;
 use tierstore_list::{OpenError, TreeListL2};
 use tokio::sync::{SemaphorePermit, watch};
 
@@ -188,7 +196,7 @@ pub(super) fn report(stage: &watch::Sender<Stage>, now: Stage) {
 /// of its files, queued and made only once it is (module docs).
 pub(super) async fn run(shared: Arc<Shared>, job: Job) {
     let lazy = shared.store.config().prepare_prefetch == PreparePrefetch::None;
-    let made = match place(&shared, &job).await {
+    let made = match RequestClass::Metadata.scope(place(&shared, &job)).await {
         Ok(made) => made,
         Err(stage) => {
             if let Stage::Refused(why) | Stage::Failed(why) | Stage::Unmade(why) = &stage {
@@ -237,7 +245,8 @@ pub(super) async fn run(shared: Arc<Shared>, job: Job) {
         return;
     };
     let ends = (&*job.released, job.stage.subscribe());
-    let (fetched, failed) = fill(&shared, stream::iter(queued), ends).await;
+    let filled = fill(&shared, stream::iter(queued), ends);
+    let (fetched, failed) = RequestClass::Prepare.scope(filled).await;
     // A released source's reads were dropped, not counted: its tree is neither marked nor pinned.
     if job.released.load(Ordering::SeqCst) {
         return;

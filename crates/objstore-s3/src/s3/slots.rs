@@ -60,6 +60,7 @@ use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
+use super::RequestClass;
 use super::timed::{OpTimes, Outcome, RequestOp, Series, Times};
 use crate::ObjectStoreError;
 
@@ -87,11 +88,13 @@ pub const REQUESTS_WAITING: usize = 4096;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum NoConnection {
-    /// Every connection of its endpoint was in use, and the queue of the requests waiting for one
-    /// already held its bound,
+    /// Every connection of its endpoint was in use, and the queue of the requests of its class
+    /// waiting for one already held its bound,
     /// [`S3Tuning::requests_waiting`](super::S3Tuning::requests_waiting).
     QueueFull {
-        /// The bound of the queue.
+        /// Its class, whose queue was full.
+        class: RequestClass,
+        /// The bound of the queue of each class.
         waiting: usize,
         /// The places of its endpoint: [`S3Tuning::connections_per_endpoint`](super::S3Tuning::connections_per_endpoint).
         budget: usize,
@@ -103,6 +106,8 @@ pub enum NoConnection {
     /// It waited the store's `request_timeout` for a connection of its endpoint, and none came
     /// free.
     WaitedOut {
+        /// Its class.
+        class: RequestClass,
         /// How long it waited.
         waited: Duration,
         /// The places of its endpoint, as for [`NoConnection::QueueFull`].
@@ -118,6 +123,7 @@ impl fmt::Display for NoConnection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::QueueFull {
+                class,
                 waiting,
                 budget,
                 held,
@@ -125,9 +131,10 @@ impl fmt::Display for NoConnection {
             } => write!(
                 f,
                 "not sent: s3_connections of its endpoint: budget {budget}, held {held}, needed \
-                 {needed}: {waiting} requests already wait for a connection to the store"
+                 {needed}: {waiting} {class} requests already wait for a connection to the store"
             ),
             Self::WaitedOut {
+                class,
                 waited,
                 budget,
                 held,
@@ -135,7 +142,8 @@ impl fmt::Display for NoConnection {
             } => write!(
                 f,
                 "not sent: s3_connections of its endpoint: budget {budget}, held {held}, needed \
-                 {needed}: no connection to the store came free in {waited:?}"
+                 {needed}: no connection to the store came free for this {class} request in \
+                 {waited:?}"
             ),
         }
     }
@@ -297,9 +305,11 @@ impl Connections {
     pub(super) async fn take(
         &self,
         index: usize,
+        class: RequestClass,
         aside: impl FnOnce() -> Vec<bool>,
         wait: Duration,
     ) -> Result<(usize, Place), ObjectStoreError> {
+        let _ = class.rank();
         let shared = &*self.shared;
         let asked = Instant::now();
         let free = |at: usize| {
@@ -325,6 +335,7 @@ impl Connections {
         if before >= shared.most_waiting {
             drop(waiting);
             let full = NoConnection::QueueFull {
+                class,
                 waiting: shared.most_waiting,
                 budget: shared.per_endpoint,
                 held: self.held(index),
@@ -344,6 +355,7 @@ impl Connections {
             }
             Err(_) => {
                 let out = NoConnection::WaitedOut {
+                    class,
                     waited: wait,
                     budget: shared.per_endpoint,
                     held: self.held(index),

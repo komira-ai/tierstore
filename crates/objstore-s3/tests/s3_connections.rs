@@ -5,7 +5,8 @@
 //! the queue is refused at once, and one that waits its limit fails, neither sent; an answer whose
 //! body is held holds its connection, and lets it go when dropped; the pools count each read's
 //! wait, its answer by outcome and the time it held its place; a request whose endpoint has no
-//! place free is sent to another endpoint that has one.
+//! place free is sent to another endpoint that has one; a metadata read queued behind reads of a
+//! worse class is sent before them.
 //!
 //! No test reads a clock to pass or fail: each waits for the services' counts and the store's
 //! own, which change at events (a request read, a place taken, a connection closed).
@@ -21,7 +22,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use objstore_s3::s3::fake::{FakeS3, Serving};
-use objstore_s3::s3::{NoConnection, Outcome, RequestOp, S3Store, S3Tuning};
+use objstore_s3::s3::{NoConnection, Outcome, RequestClass, RequestOp, S3Store, S3Tuning};
 use objstore_s3::{ByteRange, Capabilities, ObjectKey, ObjectStore, ObjectStoreError};
 
 /// How many reads a burst sends at once.
@@ -182,11 +183,12 @@ async fn a_read_past_the_queue_is_refused_at_once_unsent_and_counted() {
             Err(error) if no_connection(&error).is_some() => {
                 assert_eq!(
                     error.to_string(),
-                    "request to the store failed: not sent: s3_connections of its endpoint: budget 1, held 1, needed 1: 2 requests already wait for a connection to the store"
+                    "request to the store failed: not sent: s3_connections of its endpoint: budget 1, held 1, needed 1: 2 demand requests already wait for a connection to the store"
                 );
                 assert_eq!(
                     no_connection(&error),
                     Some(NoConnection::QueueFull {
+                        class: RequestClass::Demand,
                         waiting: 2,
                         budget: 1,
                         held: 1,
@@ -232,11 +234,12 @@ async fn a_held_answer_holds_its_connection_until_it_is_dropped() {
     let error = store.get_range(&object, range()).await.unwrap_err();
     assert_eq!(
         error.to_string(),
-        "request to the store failed: not sent: s3_connections of its endpoint: budget 1, held 1, needed 1: no connection to the store came free in 300ms"
+        "request to the store failed: not sent: s3_connections of its endpoint: budget 1, held 1, needed 1: no connection to the store came free for this demand request in 300ms"
     );
     assert_eq!(
         no_connection(&error),
         Some(NoConnection::WaitedOut {
+            class: RequestClass::Demand,
             waited: Duration::from_millis(300),
             budget: 1,
             held: 1,
@@ -314,6 +317,7 @@ async fn stores_that_share_their_connections_take_them_from_one_pool() {
     assert_eq!(
         no_connection(&error),
         Some(NoConnection::WaitedOut {
+            class: RequestClass::Demand,
             waited: Duration::from_millis(300),
             budget: 1,
             held: 1,
@@ -382,4 +386,66 @@ async fn a_read_whose_endpoint_is_full_is_sent_to_an_endpoint_with_a_place_free(
     assert_eq!(first.most_requests_at_once(), 1);
     assert_eq!(second.most_requests_at_once(), 1);
     drop(held);
+}
+
+/// A read of `key` of `store` on a task of its own, its requests of `class`.
+fn read_as(
+    store: &Arc<S3Store>,
+    key: &str,
+    class: RequestClass,
+) -> tokio::task::JoinHandle<Result<Bytes, ObjectStoreError>> {
+    let (store, key) = (Arc::clone(store), ObjectKey::new(key).unwrap());
+    tokio::spawn(class.scope(async move { store.get_range(&key, range()).await }))
+}
+
+/// Asserts that the class of the scope a read runs in reaches the store's queue: with the one
+/// place of the endpoint held by a prepare read the service holds, two prepare reads queued and
+/// then a metadata read, the service sees the metadata read first once the place is let go, then
+/// the prepare reads in the order they were queued, each answered. Catches a store that sends
+/// the requests of a scope as of another class, or a queue that is not ordered by class.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_metadata_read_queued_behind_prepare_reads_is_sent_first() {
+    let fake = FakeS3::start().await;
+    let tuning = S3Tuning {
+        connections_per_endpoint: 1,
+        requests_waiting: 8,
+        ..S3Tuning::default()
+    };
+    let store = Arc::new(S3Store::new_tuned(fake.config(caps()), tuning).unwrap());
+    fake.serve_as(Serving::Stalled {
+        prefix: "held/".to_owned(),
+    });
+    let mut reads = vec![read_as(&store, "held/k0", RequestClass::Prepare)];
+    until(|| fake.stalled_requests() == 1).await;
+    for (n, (key, class)) in [
+        ("wait/p1", RequestClass::Prepare),
+        ("wait/p2", RequestClass::Prepare),
+        ("wait/metadata", RequestClass::Metadata),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        reads.push(read_as(&store, key, class));
+        until(|| store.connection_counts().waiting == n + 1).await;
+    }
+    fake.serve_as(Serving::All);
+    for read in reads {
+        let answer = read.await.unwrap();
+        assert!(
+            matches!(answer, Err(ObjectStoreError::NotFound(_))),
+            "{answer:?}"
+        );
+    }
+    let sent: Vec<String> = fake
+        .requests()
+        .into_iter()
+        .filter(|line| line.contains("/wait/"))
+        .collect();
+    // `GET /<bucket>/wait/<name>?<query>`: the name.
+    let order: Vec<&str> = sent
+        .iter()
+        .filter_map(|line| line.rsplit('/').next()?.split('?').next())
+        .collect();
+    assert_eq!(order, ["metadata", "p1", "p2"], "{sent:?}");
+    assert_eq!(store.connection_counts().queue_full, 0);
 }
