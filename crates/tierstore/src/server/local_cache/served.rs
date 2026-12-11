@@ -957,11 +957,11 @@ impl ServedTrees {
 #[cfg(all(test, target_os = "linux"))]
 #[path = "served/image_tests.rs"]
 mod image_tests;
-#[cfg(all(test, target_os = "linux"))]
-#[path = "served/recency_tests.rs"]
-mod recency_tests;
 #[cfg(test)]
 #[path = "served/prepare_tests.rs"]
 mod prepare_tests;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "served/recency_tests.rs"]
+mod recency_tests;
 #[cfg(test)]
 pub(in crate::server) mod testing;
