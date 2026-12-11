@@ -16,6 +16,12 @@
 //!   port 0 for as long as the value lives, and still bound by a listener that sets
 //!   `SO_REUSEADDR`, as `std`, tokio, tierstore's own listeners and Go's do.
 //!
+//! A listener that is dropped is closed only once no child holds a copy of it: a child
+//! another thread is starting holds every descriptor of the process from its `fork` to its
+//! `exec`. So a test that binds an address again after it dropped the listener on it lets
+//! the listener live under [`crate::forks::one_at_a_time`], under which
+//! [`crate::reaped::spawn`] forks.
+//!
 //! # What holds a port and refuses
 //!
 //! - Linux: a TCP socket that is bound and not listening owns its port (a second
@@ -436,7 +442,9 @@ mod tests {
     /// than, fails while it is lent), one that answers while nothing listens, and one
     /// that a listener with `SO_REUSEADDR` cannot bind, or cannot bind again after the
     /// last one was closed: twice a listener binds it and is connected to, a second
-    /// listener on it is refused, and once it is closed the port is still held.
+    /// listener on it is refused, and once it is closed the port is still held. Each
+    /// listener lives under the fork lock, so no child another test of this binary starts
+    /// holds a copy of it once it is dropped (see the test below).
     #[test]
     fn a_lent_port_is_held_and_bound_again_by_each_listener() {
         let lent = Lent::new();
@@ -446,13 +454,15 @@ mod tests {
         let err = TcpStream::connect(addr).expect_err("refused");
         assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused, "{err}");
         for _ in 0..2 {
-            let listener = TcpListener::bind(addr).expect("a listener on the lent port");
-            TcpStream::connect(addr).expect("queued for the listener");
-            assert!(
-                TcpListener::bind(addr).is_err(),
-                "two listeners on one port"
-            );
-            drop(listener);
+            crate::forks::one_at_a_time(|| {
+                let listener = TcpListener::bind(addr).expect("a listener on the lent port");
+                TcpStream::connect(addr).expect("queued for the listener");
+                assert!(
+                    TcpListener::bind(addr).is_err(),
+                    "two listeners on one port"
+                );
+                drop(listener);
+            });
             assert!(
                 held_from_others(addr),
                 "the port was let go with the listener"

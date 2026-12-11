@@ -1,12 +1,15 @@
 //! The forks of a test process, run one at a time together with the unmounts that need their
-//! mount to be idle.
+//! mount to be idle and the listeners whose address is bound again once they are dropped.
 //!
 //! From its fork until its exec, a child holds a copy of every descriptor of the process. Only
 //! the exec closes the close-on-exec ones. So a file that one test of a binary has open in its
 //! FUSE mount at that moment is also open in a child that another test of the same binary is
 //! starting. If the first test then closes the file and unmounts (not lazily) before that child
 //! has exec'd, it finds its mount busy: `umount2(2)` fails with `EBUSY`, and `fusermount3 -u`
-//! exits 1.
+//! exits 1. A listener is the same: dropped while such a child holds a copy, it still listens,
+//! and a bind of its address fails with "address in use" until the child has exec'd.
+//! [`crate::reaped::spawn`] forks under [`one_at_a_time`], and a test that binds an address
+//! again lets the listener on it live under it too (`port`'s tests of a lent port).
 //!
 //! [`std::process::Command::spawn`] and [`std::process::Command::output`] return only once the
 //! child has exec'd (or failed to). So a test binary that runs every fork through

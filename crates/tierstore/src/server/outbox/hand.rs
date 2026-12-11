@@ -8,7 +8,9 @@
 //!   copies in flight go on. Called at the `ready` of a hand-over (`LocalCache::hand_writes`).
 //! - [`Outbox::lose`]: the cache lost its lock (its file was replaced). As [`Outbox::stop`], and
 //!   from then on the outbox writes no floor, removes no lane file and syncs nothing: the process
-//!   that takes the lock may be replaying the directory already. A write that was on its way still
+//!   that takes the lock may be replaying the directory already. A settling that began before
+//!   ends before the loss is taken (`node/disk.rs`), and the outbox stops only then, so an outbox
+//!   that says it is stopped has its last floor on the disk. A write that was on its way still
 //!   appends its record, which a replay reads as any other. What passed is found again by the
 //!   next process (a create-only copy that landed is found the same).
 //! - [`Outbox::hand_over`]: stops the outbox if it was not, waits until no write holds a slot
@@ -34,9 +36,10 @@ impl Outbox {
     }
 
     /// [`Outbox::stop`], and from now on no floor is written, no lane file removed and nothing
-    /// synced: the cache lost its lock.
+    /// synced: the cache lost its lock. A settling in flight ends first, so this waits for it:
+    /// call it off the runtime's threads.
     pub(crate) fn lose(&self) {
-        self.shared.state().lost = true;
+        self.shared.take_loss();
         self.stop();
     }
 
