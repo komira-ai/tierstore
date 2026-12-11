@@ -533,6 +533,18 @@ async fn race<T>(
 }
 
 impl Manager {
+    /// Charges the whole of `charge` if it fits now beside what the requests that wait in the
+    /// queues of [`Manager::admit`] claim, or nothing: it makes no room, does not wait and counts
+    /// no refusal. So a caller that holds something while it would wait (an open answer of a
+    /// store) learns whether it is admitted at once, and if not lets go of it and calls
+    /// [`Manager::admit`], which keeps its place behind the requests already waiting.
+    pub fn try_admit(&self, charge: &Charge) -> Option<Reservation> {
+        self.shared
+            .take(charge)
+            .ok()
+            .map(|()| self.reservation(*charge))
+    }
+
     /// Admits a request for the whole of `charge`: at once if it fits; else after letting go of
     /// unused items to make room ([`Manager::reserve`], run on the [`Blocking`] runner); else it
     /// waits whole, holding nothing, in the queue of the first resource it lacks, until it is

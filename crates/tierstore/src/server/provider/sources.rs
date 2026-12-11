@@ -3,9 +3,9 @@
 //! A source this process prepared is held in a table, with the stage of its preparation, which a
 //! `Mount` waits on. The table holds at most `trees.max_sources` sources, each charged one slot of
 //! the sources' account (module `slots`): a `Prepare` of a new source past that is refused
-//! `UNAVAILABLE` with the numbers of the account, and a `Release` or a `Sweep` makes room. At most
-//! `trees.prepare_concurrency` preparations read and make their tree at once; the others wait for a
-//! turn (`local_cache/preparations.rs`). What a release, a sweep or a mount needs beyond the table
+//! `UNAVAILABLE` with the numbers of the account, and a `Release` or a `Sweep` makes room. A
+//! preparation reads and makes its tree once its list is admitted by its bytes, in the account of
+//! the tree lists (module `lists`); the others wait in that account's queue. What a release, a sweep or a mount needs beyond the table
 //! it finds in the tree store by the source's path (module `names`), so that after a restart of
 //! this process, which empties the table, a source the agent prepared before is still mounted and
 //! released.
@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use tierstore_limits::Lease;
+use tierstore_limits::{Lease, Resource};
 use tierstore_trees_api::provider::v1::{KeptAttempt, MountMode, Source};
 use tokio::sync::{Semaphore, watch};
 
@@ -28,13 +28,13 @@ use super::names::{SourceId, check_name, source_of};
 use super::prepare::{Job, run};
 use super::roots::renewed;
 use super::serving::{Mounted, mounted, released as forget_served, resume, resume_one};
-use super::slots;
 use super::timings::{Kept, Timings, keep, kept};
 use super::waits::{self, Condition, Doing, HELD_PAST, Lines, Progress, Queue, Waited};
 use super::{
     HANDED_OVER, MOUNT_WAIT, NO_WRITER, NOT_PREPARED_HERE, ProviderError, ProviderFlags,
     WRITER_WAIT,
 };
+use super::{lists, slots};
 use crate::server::local_cache::trees::{LifeError, PlacementId, PreparePrefetch, TreeStore};
 use crate::server::local_cache::{LocalCache, Mode, Preparations, QueuedReads, Unavailable};
 use crate::{MAX_TREE_LIST_BYTES, Sleeper, TokioSleeper, TreeDigest};
@@ -151,9 +151,11 @@ pub(super) struct Shared {
     pub fills: Semaphore,
     /// The room of the reads queued, the node's (`local_cache/queued_reads.rs`).
     pub queued: Arc<QueuedReads>,
-    /// The turns of the preparations that read and make their tree: `trees.prepare_concurrency`
-    /// at once. Closed when the process stops, and a preparation waiting for one then fails.
-    pub turns: Semaphore,
+    /// Set when the process stops: a preparation waiting for the admission of its list then
+    /// fails.
+    pub stop: watch::Sender<bool>,
+    /// The places of the preparations in the queue of the tree lists, in the order they join it.
+    pub places: AtomicU64,
     /// The counts of the sources and the preparations (`local_cache/preparations.rs`).
     pub counts: Arc<Preparations>,
     /// The trees whose L2 sidecar the store did not have (module `missing`).
@@ -236,10 +238,10 @@ impl Provider {
         sleeper: Arc<dyn Sleeper>,
     ) -> Self {
         let fills = Semaphore::new(store.config().fill_concurrency);
-        let turns = Semaphore::new(store.config().prepare_concurrency);
         let (queued, counts) = (cache.queued_reads(), cache.preparations());
         counts.set_sources(0);
         counts.set_limits(slots::budget(&store));
+        lists::adopt(&store);
         queued.set_limit(settings.max_queued_bytes);
         let missing = Missing::new(settings.most_missing);
         let provider = Self {
@@ -249,7 +251,8 @@ impl Provider {
                 settings,
                 fills,
                 queued,
-                turns,
+                stop: watch::channel(false).0,
+                places: AtomicU64::new(0),
                 counts,
                 missing,
                 resuming: tokio::sync::Mutex::new(()),
@@ -335,7 +338,7 @@ impl Provider {
     /// stopping.
     pub(in crate::server) fn halt(&self) {
         self.shared.fills.close();
-        self.shared.turns.close();
+        self.shared.stop.send_replace(true);
     }
 
     /// `Prepare`: checks the source, the ref and the mode, and begins the preparation in the
@@ -453,7 +456,7 @@ impl Provider {
     fn job(&self, id: &SourceId, held: &Held) -> Job {
         keep(&held.timings, None);
         let began_ms = self.shared.cache.now_ms();
-        held.timings.progress.set(Doing::Turn, began_ms);
+        held.timings.progress.set(Doing::Size, began_ms);
         Job {
             id: id.clone(),
             key: held.key.clone(),
@@ -579,7 +582,7 @@ impl Provider {
     }
 
     /// Says in the log that a `Mount` of the source `id` waited as `waited` says for its
-    /// preparation, which does what `progress` says, with the numbers of the table of turns, unless
+    /// preparation, which does what `progress` says, with the numbers of the tree lists, unless
     /// the log said the same condition within the last 30 s.
     fn say_waiting(&self, id: &SourceId, waited: Waited, progress: &Progress) {
         let doing = progress.get();
@@ -589,7 +592,7 @@ impl Provider {
         };
         let now = self.shared.cache.now_ms();
         if let Some(more) = self.shared.lines.due(condition, now) {
-            let line = waits::waiting(&id.path(), waited, doing, &self.queue(), (now, more));
+            let line = waits::waiting(&id.path(), waited, progress, &self.queue(), (now, more));
             tracing::warn!("{line}");
         }
     }
@@ -603,12 +606,14 @@ impl Provider {
         ProviderError::Refused(why)
     }
 
-    /// The preparations of the node that have not placed their tree, by what each does.
+    /// The preparations of the node that have not placed their tree, by what each does, and the
+    /// account of the tree lists.
     fn queue(&self) -> Queue {
-        let mut queue = Queue::new(self.shared.store.config().prepare_concurrency);
+        let row = self.shared.store.limits().row(Resource::TreeLists);
+        let mut queue = Queue::new(row.held, row.budget);
         for held in self.lock().values() {
             if *held.stage.borrow() == Stage::Preparing {
-                queue.add(held.timings.progress.get());
+                queue.add(&held.timings.progress);
             }
         }
         queue

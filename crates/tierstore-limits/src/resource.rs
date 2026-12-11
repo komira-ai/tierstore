@@ -55,6 +55,8 @@ pub enum Resource {
     ConcurrentReadBytes,
     /// Bytes of the fetch engine's buffers.
     FetchBufferBytes,
+    /// Bytes of the tree lists that the mount provider's preparations hold in memory.
+    TreeLists,
 }
 
 /// How a resource's budget is shared while a successor and its predecessor run at once.
@@ -96,6 +98,7 @@ const LISTED: &[Resource] = &[
     Resource::IdleTreeBytes,
     Resource::ConcurrentReadBytes,
     Resource::FetchBufferBytes,
+    Resource::TreeLists,
 ];
 
 impl Resource {
@@ -145,6 +148,7 @@ impl Resource {
             Resource::IdleTreeBytes => "idle_tree_bytes",
             Resource::ConcurrentReadBytes => "concurrent_read_bytes",
             Resource::FetchBufferBytes => "fetch_buffer_bytes",
+            Resource::TreeLists => "tree_lists",
         }
     }
 
@@ -159,7 +163,8 @@ impl Resource {
             | Resource::RecordBytes
             | Resource::IdleTreeBytes
             | Resource::ConcurrentReadBytes
-            | Resource::FetchBufferBytes => "bytes",
+            | Resource::FetchBufferBytes
+            | Resource::TreeLists => "bytes",
             Resource::PutDirs | Resource::KnownDirs => "directories",
             Resource::StagedFiles => "files",
             Resource::CommittedNames => "names",
@@ -202,7 +207,8 @@ impl Resource {
             | Resource::RecordBytes
             | Resource::IdleTreeBytes
             | Resource::ConcurrentReadBytes
-            | Resource::FetchBufferBytes => Overlap::PerProcess,
+            | Resource::FetchBufferBytes
+            | Resource::TreeLists => Overlap::PerProcess,
         }
     }
 }

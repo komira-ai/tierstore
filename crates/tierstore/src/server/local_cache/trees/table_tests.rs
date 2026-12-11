@@ -69,8 +69,8 @@ fn a_cache_node_has_the_default_trees_with_no_table_and_with_an_empty_one() {
     );
     assert_eq!(default.max_placements, 1024);
     assert_eq!(default.fill_concurrency, 8);
-    assert_eq!(default.prepare_concurrency, 8);
     assert_eq!(default.max_sources, 16_384);
+    assert_eq!(default.tree_lists_bytes, None);
     assert_eq!(default.prefetch_default, Prefetch::Wait);
     assert_eq!(default.prepare_prefetch, PreparePrefetch::Background);
     assert_eq!(default.create_timeout, Duration::from_secs(120));
@@ -93,8 +93,8 @@ max_request_bytes = "1MiB"
 max_bytes = "2GiB"
 max_placements = 7
 fill_concurrency = 3
-prepare_concurrency = 2
 max_sources = 9
+tree_lists_bytes = "512MiB"
 prefetch_default = "background"
 prepare_prefetch = "none"
 create_timeout = "30s"
@@ -114,8 +114,8 @@ max_failures = 5
             max_bytes: 2 << 30,
             max_placements: 7,
             fill_concurrency: 3,
-            prepare_concurrency: 2,
             max_sources: 9,
+            tree_lists_bytes: Some(512 << 20),
             prefetch_default: Prefetch::Background,
             prepare_prefetch: PreparePrefetch::None,
             create_timeout: Duration::from_secs(30),
@@ -172,10 +172,10 @@ fn a_key_out_of_its_range_is_refused_by_name() {
         ("max_placements = 1000001", "trees.max_placements:"),
         ("fill_concurrency = 0", "trees.fill_concurrency:"),
         ("fill_concurrency = 1025", "trees.fill_concurrency:"),
-        ("prepare_concurrency = 0", "trees.prepare_concurrency:"),
-        ("prepare_concurrency = 1025", "trees.prepare_concurrency:"),
         ("max_sources = 0", "trees.max_sources:"),
         ("max_sources = 1000001", "trees.max_sources:"),
+        ("tree_lists_bytes = \"255MiB\"", "trees.tree_lists_bytes:"),
+        ("tree_lists_bytes = \"2TiB\"", "trees.tree_lists_bytes:"),
         ("create_timeout = \"0s\"", "trees.create_timeout:"),
         ("create_timeout = \"2h\"", "trees.create_timeout:"),
         ("max_failures = 0", "trees.max_failures:"),
@@ -188,6 +188,8 @@ fn a_key_out_of_its_range_is_refused_by_name() {
     let edges =
         "ttl = \"1s\"\nttl_max = \"168h\"\nmax_entries = 1\nmax_depth = 4096\nmax_failures = 1000";
     assert_eq!(trees(edges).ttl, Duration::from_secs(1));
+    let least = trees("tree_lists_bytes = \"256MiB\"");
+    assert_eq!(least.tree_lists_bytes, Some(256 << 20));
 }
 
 /// Asserts that a value of the wrong kind is refused without showing it, for a duration, a size
@@ -250,6 +252,23 @@ fn a_file_with_the_removed_fill_keys_loads_with_a_warning_for_each() {
             "tierstore: config key trees.fill_queue is not known to this release and is ignored",
             "tierstore: config key trees.fill_rate is not known to this release and is ignored",
             "tierstore: config key trees.whole_pack_percent is not known to this release and is ignored",
+        ]
+    );
+}
+
+/// Asserts that a file that sets `prepare_concurrency`, the count of preparations at once that the
+/// releases before this one read, still loads: the key is warned about by name and ignored (the
+/// preparations are admitted by the bytes of their lists), the settings are the defaults, and a
+/// value those releases refused as out of range is no longer refused.
+#[test]
+fn a_file_with_prepare_concurrency_loads_with_a_warning() {
+    assert_eq!(trees("prepare_concurrency = 8"), TreesConfig::default());
+    assert_eq!(trees("prepare_concurrency = 0"), TreesConfig::default());
+    let table: toml::Table = toml::from_str("[trees]\nprepare_concurrency = 8\n").unwrap();
+    assert_eq!(
+        unknown_key_warnings(&table),
+        [
+            "tierstore: config key trees.prepare_concurrency is not known to this release and is ignored"
         ]
     );
 }

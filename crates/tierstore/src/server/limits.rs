@@ -22,6 +22,13 @@
 //! - **Memory.** Half of the lower of the machine's RAM and the memory limit of the process's
 //!   cgroup (Linux; v2 `memory.max` or v1 `memory.limit_in_bytes`, the lowest on the way to the
 //!   root); the other half is left to the page cache and to what is not charged.
+//! - **Tree lists.** The bytes of the tree lists the mount provider's preparations hold while they
+//!   read them and make their trees: an eighth of the memory budget, and never less than the
+//!   largest list a preparation reads ([`crate::MAX_TREE_LIST_BYTES`]), so that any list it may
+//!   read can be admitted (source `memory`, or `the largest tree list`); `trees.tree_lists_bytes`
+//!   replaces it at the provider's start when the file sets it. A preparation is admitted
+//!   whole by its list's size, waits in the manager's bounded queue, or is refused with the
+//!   numbers (`provider/lists.rs`).
 //!
 //! - **S3 and front connections.** Their budgets are the bounds the settings give, the same
 //!   numbers their carve-outs are made of: the S3 connection slots of every pool (half the `s3`
@@ -83,6 +90,10 @@ pub(in crate::server) const BUDGET: &str = "tierstore_resource_budget";
 pub(in crate::server) const CARVED: &str = "tierstore_resource_carved";
 /// The tierstore processes that can run at once on a machine: the two of a hand-over.
 pub(in crate::server) const PROCESSES_AT_ONCE: u64 = 2;
+
+/// The part of the memory budget that the tree lists of the mount provider's preparations may
+/// hold: an eighth.
+const TREE_LISTS_PART: u64 = 8;
 /// The part of the machine's table of open files tierstore's processes take together: half. The
 /// other half is left to the jobs and the system.
 pub(in crate::server) const TABLE_PART: u64 = 2;
@@ -609,7 +620,8 @@ impl Machine {
         of_user.fold(0, |total, (_, n)| total.saturating_add(*n))
     }
 
-    /// Logs one line for each budget and each carve-out, and a warning when the carve-outs take
+    /// Logs one line for each budget read at start (the descriptors, the memory and the tree lists)
+    /// and each carve-out, and a warning when the carve-outs take
     /// more than half of the descriptors. The line of the descriptors also says the raise of the
     /// soft limit (before, after, and what stopped it there) and the machine's table of open files
     /// with this process's share of it.
@@ -639,6 +651,14 @@ impl Machine {
             total = m.total,
             "tierstore: the budget of a resource"
         );
+        let (lists, source) = self.tree_lists();
+        tracing::info!(
+            resource = Resource::TreeLists.label(),
+            budget = lists,
+            unit = Resource::TreeLists.unit(),
+            source = %source,
+            "tierstore: the budget of a resource"
+        );
         for (user, n) in &self.carves {
             tracing::info!(
                 resource = Resource::Descriptors.label(),
@@ -653,6 +673,18 @@ impl Machine {
                 total = d.total,
                 "tierstore: the carve-outs take more than half of the descriptors"
             );
+        }
+    }
+
+    /// The budget of the tree lists the mount provider's preparations hold, and its source: an
+    /// eighth of the memory budget, or the largest list a preparation reads if that is more.
+    fn tree_lists(&self) -> (u64, &'static str) {
+        let share = self.memory.budget / TREE_LISTS_PART;
+        let largest = crate::MAX_TREE_LIST_BYTES as u64;
+        if share >= largest {
+            (share, "memory")
+        } else {
+            (largest, "the largest tree list")
         }
     }
 
@@ -671,6 +703,11 @@ impl Machine {
                 Resource::Memory,
                 self.memory.budget,
                 self.memory.source.to_string(),
+            )
+            .budget(
+                Resource::TreeLists,
+                self.tree_lists().0,
+                self.tree_lists().1,
             )
             // The connections' budgets are the bounds their carve-outs are made of (two
             // descriptors for each S3 slot, one for each front connection), so the two never

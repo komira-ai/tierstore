@@ -164,6 +164,28 @@ impl Rig {
         }
     }
 
+    /// The same, over a tree store of the default settings whose resources, and the provider's,
+    /// are charged to `limits`.
+    pub(super) async fn limited(name: &str, limits: tierstore_limits::Manager) -> Self {
+        Self::limited_with(name, TreesConfig::default(), limits).await
+    }
+
+    /// The same, over a tree store of `config`.
+    pub(super) async fn limited_with(
+        name: &str,
+        config: TreesConfig,
+        limits: tierstore_limits::Manager,
+    ) -> Self {
+        let bench = Bench::with_limits(name, config, limits).await;
+        let provider = Provider::with(bench.store.clone(), bench.rig.cache.clone(), settings());
+        let key = put_pack_list(&bench).await;
+        Self {
+            bench,
+            key,
+            provider,
+        }
+    }
+
     /// The same, over a tree store of `config`, with a `Mount` that waits at most `mount_wait` for
     /// its tree and the reads of every preparation queued up to `max_queued_bytes`.
     pub(in crate::server) async fn bounded(
