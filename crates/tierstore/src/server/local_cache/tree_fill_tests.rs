@@ -14,6 +14,8 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use objstore_s3::s3::RequestClass;
+
 use super::{Limits, MOST_TREE_FILLS, TreeFillError, TreeFilled};
 use crate::server::local_cache::FillError;
 use crate::server::local_cache::manifest_path;
@@ -162,6 +164,22 @@ async fn a_chain_of_new_manifests_is_filled_in_one_round_of_the_upstream_for_eac
             "tierstore_cache_manifest_fill_seconds_count{via=\"tree\"} 6",
         ]
     );
+}
+
+/// Asserts that every request of the upstream for a manifest is of the class `metadata`, whatever
+/// the class of the fill that asked for it (here `prepare`): a manifest is what a tree is, read
+/// ahead of every read of a pack that waits for a connection to the store.
+#[tokio::test]
+async fn a_manifest_is_asked_of_the_upstream_as_metadata() {
+    let rig = Rig::new("ttree-fill-class");
+    let mut upstream = Upstream::of(&rig);
+    let root = upstream.chain(3, "m").await;
+    let filling = RequestClass::Prepare.scope(rig.cache.fill_tree(&root, LONG));
+    assert_eq!(filling.await.unwrap().levels, [1; 3]);
+    for (digest, _) in &upstream.texts {
+        let key = object_key(&digest.to_string());
+        assert_eq!(rig.tamper.classes.of(&key, 0), [RequestClass::Metadata]);
+    }
 }
 
 /// Asserts that the manifests of a level are all in flight at once, and the level below waits for

@@ -10,8 +10,10 @@
 //! the best class, demand, then prepare, then background, the oldest of that class first, and a
 //! part finds one free only when none waits. A part of several connections (a degraded read's
 //! `k`) that does not fit the connections let go so far keeps them for itself until it does, so
-//! no worse class passes it. No part is paced, and no connection is set aside for a class. The
-//! budget is read once, at the start.
+//! no worse class passes it. No part is paced, and no connection is set aside for a class. A part
+//! waits here with no bound of time: a worse class waits while better ones keep every connection,
+//! and the engine has at most `acquire_slots` parts of each class waiting at once. The budget is
+//! read once, at the start.
 //!
 //! The budget learns nothing from the store's answers, and keeps nothing of a slow spell: a node
 //! idle since has the whole budget at its next request. The store says it is overloaded itself,
@@ -56,7 +58,7 @@ struct Granting {
     /// The connections granted to no part.
     free: u32,
     /// The parts waiting, a queue for each class in the order of [`rank`].
-    queues: [VecDeque<Waiter>; 3],
+    queues: [VecDeque<Waiter>; CLASSES],
     /// The number of the next part to wait.
     next: u64,
 }
@@ -78,6 +80,9 @@ struct Granted {
     done: Mutex<bool>,
     wake: Notify,
 }
+
+/// The classes of the engine, a queue of waiting parts for each.
+const CLASSES: usize = 3;
 
 /// The place of `class` in the order of the queues: demand, prepare, background.
 fn rank(class: Class) -> usize {
@@ -108,7 +113,7 @@ impl Granting {
     /// Grants the connections free to the first waiting part of the best class, as long as it
     /// fits.
     fn grant(&mut self) {
-        let first = |queues: &[VecDeque<Waiter>; 3]| {
+        let first = |queues: &[VecDeque<Waiter>; CLASSES]| {
             let mut firsts = queues.iter().enumerate();
             firsts.find_map(|(class, queue)| Some((class, queue.front()?.parts)))
         };
