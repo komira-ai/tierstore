@@ -24,15 +24,15 @@ use super::testing::{MIB, generation, pack_id};
 use crate::{NewEntry, NewKind};
 
 /// The pack the placed tree's files are members of.
-const PACK: &str = "cas/pack/one";
+pub(super) const PACK: &str = "cas/pack/one";
 
 /// A pack no placement names.
-const OTHER: &str = "cas/other";
+pub(super) const OTHER: &str = "cas/other";
 
 /// The parts of the read path of a cache node at `root`, whose target is `budget`: as the node's
 /// start gives them, so that its store removes no closed entry until the tree store, opened after
 /// the read path, has read its placements.
-fn node_parts(
+pub(super) fn node_parts(
     root: &Path,
     budget: u64,
     legacy: &Path,
@@ -45,7 +45,7 @@ fn node_parts(
 
 /// Opens the pack `key` of `cells` cells in the store of `stack` and publishes every cell, as a
 /// fill does: the path of its data file. Nothing holds the entry once this returns.
-fn written(stack: &Stack, key: &str, cells: u32) -> PathBuf {
+pub(super) fn written(stack: &Stack, key: &str, cells: u32) -> PathBuf {
     let spec = EntrySpec {
         pack: pack_id(key, generation(1)),
         size: u64::from(cells) * MIB,
@@ -67,19 +67,19 @@ fn files(data: &Path) -> [PathBuf; 3] {
 }
 
 /// Whether the data, journal and snapshot of the entry whose data file is `data` are all there.
-fn whole(data: &Path) -> bool {
+pub(super) fn whole(data: &Path) -> bool {
     files(data).iter().all(|file| file.exists())
 }
 
 /// Whether none of the data, journal and snapshot of the entry whose data file is `data` is there.
-fn removed(data: &Path) -> bool {
+pub(super) fn removed(data: &Path) -> bool {
     files(data).iter().all(|file| !file.exists())
 }
 
 /// A cache named `name` with [`PACK`] in its upstream, and the placement of the small tree of the
 /// tree-store bench, whose files are members of it, at `jobs/1` with a lease of `ttl` (none:
 /// `trees.ttl`): the placement record of a node, on disk. The tree store that made it is dropped.
-async fn placed(name: &str, ttl: Option<Duration>) -> (Rig, PlacementId) {
+pub(super) async fn placed(name: &str, ttl: Option<Duration>) -> (Rig, PlacementId) {
     let bench = Bench::new(name).await;
     assert_eq!(bench.pack.key, PACK);
     let mut request = bench.request(vec![fs_at("jobs/1")]);
@@ -91,7 +91,7 @@ async fn placed(name: &str, ttl: Option<Duration>) -> (Rig, PlacementId) {
 
 /// The tree store of the node of `rig` opened over its cache, as the node's start opens it once
 /// the read path `stack` is attached: it reads the placement record.
-fn trees_of(rig: &Rig, stack: &Stack) -> TreeStore {
+pub(super) fn trees_of(rig: &Rig, stack: &Stack) -> TreeStore {
     assert!(rig.cache.serve_trees(stack.served()));
     Bench::reopen(rig.cache.clone())
 }

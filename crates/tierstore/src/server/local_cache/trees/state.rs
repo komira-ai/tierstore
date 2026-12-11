@@ -15,6 +15,7 @@ use super::config::TreesConfig;
 use super::files::{Place, Sources};
 use super::location::{Location, PlacementId, Table};
 use super::mapped::MappedLists;
+use super::named::PackHold;
 use crate::TreeDigest;
 use crate::tree_image_list::ListImage;
 
@@ -155,6 +156,9 @@ pub(super) struct Shared {
     /// The process's resource manager, which holds the account of the placements
     /// (`placements.rs`) and, for the mount provider, of its sources.
     pub limits: Manager,
+    /// The hold of each placement on its packs in the read path's store (`named.rs`). Locked
+    /// under `state`.
+    pub pack_holds: Mutex<HashMap<PlacementId, PackHold>>,
 }
 
 impl Shared {

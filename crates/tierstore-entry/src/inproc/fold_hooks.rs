@@ -19,6 +19,9 @@ pub(crate) enum Step {
     /// The store's close, a let-go of every unused entry or a drop of them waits for the closes
     /// of a let-go in flight.
     AwaitsCloses,
+    /// A removal of closed entries reads the pack of the entry `stem` from its snapshot, out of
+    /// the map of entries.
+    ReadsPack(std::path::PathBuf),
 }
 
 /// The watcher of the steps.

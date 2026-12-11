@@ -91,6 +91,8 @@ mod named_tests;
 #[cfg(test)]
 mod open_bound_tests;
 #[cfg(test)]
+mod placement_holds_tests;
+#[cfg(test)]
 mod pooled_tests;
 #[cfg(test)]
 mod routing_tests;

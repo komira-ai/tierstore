@@ -179,9 +179,16 @@ impl NamedHolds {
         Ok(u32::try_from(new.len()).unwrap_or(u32::MAX))
     }
 
-    /// The packs held.
-    pub fn packs(&self) -> impl Iterator<Item = &PackId> {
-        self.packs.keys()
+    /// Whether a holder holds a group of `pack`.
+    #[must_use]
+    pub fn is_held(&self, pack: &PackId) -> bool {
+        self.packs.contains_key(pack)
+    }
+
+    /// Whether a holder holds a group of any pack.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.packs.is_empty()
     }
 
     /// Checks that `pack` is not held at a size other than `size`, as a store does before it opens
