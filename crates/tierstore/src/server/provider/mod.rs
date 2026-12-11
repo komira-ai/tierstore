@@ -87,9 +87,11 @@
 //! `tierstore_provider_unavailable_total{reason}` (`local_cache/provider_unavailable.rs`).
 //!
 //! The log says what a `Mount` waits on (module `waits`): a `Mount` still waiting after 5 s, and
-//! one answered "not ready", with what its source's preparation does (waits for a turn, reads the
-//! tree's list, checks and places the tree, opens its session) and for how long, and the numbers
-//! of the node's turns (held, by what, and waited for, each with the age of the oldest); a `Mount`
+//! one answered "not ready", with what its source's preparation does (asks for its list's size,
+//! waits for its list's admission at a place in the queue, reads the tree's list, checks and places
+//! the tree, opens its session) and for how long, and the numbers of the tree lists (the bytes held
+//! of the budget, the preparations by what they do and those waiting for admission, each with the
+//! age of the oldest; module `lists`); a `Mount`
 //! refused, and a call answered `UNAVAILABLE` for any other reason, with the reason. Each
 //! condition has one line at most every 30 s on the cache's clock, which says how many of it were
 //! not said since the line before.
@@ -108,6 +110,7 @@ pub(in crate::server) mod check;
 pub(super) mod config;
 mod groups;
 mod listener;
+mod lists;
 mod missing;
 mod names;
 mod prepare;

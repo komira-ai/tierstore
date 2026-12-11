@@ -3,9 +3,11 @@
 //! Every key has a default and none is required. The keys that the tree store itself holds a
 //! request to are `enabled`, `ttl`, `ttl_max`, `max_placements` and `max_bytes`; `max_entries`,
 //! `max_depth` and `max_dir_entries` are the limits [`TreesConfig::limits`] hands the builder of a
-//! tree. `fill_concurrency`, `prepare_concurrency` and `prepare_prefetch` are read by the mount
-//! provider's `Prepare` (`server/provider`), which also holds its table of sources to
-//! `max_sources`. The others (`max_request_bytes`, `prefetch_default`, `create_timeout`,
+//! tree. `fill_concurrency` and `prepare_prefetch` are read by the mount provider's `Prepare`
+//! (`server/provider`), which also holds its table of sources to `max_sources`; its preparations
+//! are admitted by the bytes of their lists, from a budget read at start, not by a key of this
+//! table (`prepare_concurrency`, the count the releases before read, is now a key this release
+//! does not know: a file that sets it loads, and the key is warned about and ignored). The others (`max_request_bytes`, `prefetch_default`, `create_timeout`,
 //! `max_failures`) are read and checked at start so that a file that sets them still loads;
 //! nothing in this module uses them, since the create call that read them was removed.
 
@@ -81,9 +83,6 @@ pub struct TreesConfig {
     pub max_placements: usize,
     /// The most ranged reads of creates that run at once, node-wide.
     pub fill_concurrency: usize,
-    /// The most preparations of the mount provider that read and make their tree at once,
-    /// node-wide: each holds its tree's list (at most 256 MiB) and the walk of it meanwhile.
-    pub prepare_concurrency: usize,
     /// The most sources the mount provider holds, from their `Prepare` to their `Release` or a
     /// `Sweep`: the budget of the sources' account in the process's resource manager, past which
     /// a `Prepare` of a new source is refused `UNAVAILABLE`.
@@ -112,7 +111,6 @@ impl Default for TreesConfig {
             max_bytes: 32 << 30,
             max_placements: 1024,
             fill_concurrency: 8,
-            prepare_concurrency: 8,
             max_sources: 16_384,
             prefetch_default: Prefetch::Wait,
             prepare_prefetch: PreparePrefetch::Background,

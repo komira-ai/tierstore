@@ -142,7 +142,10 @@ async fn past_a_budget_of_two_lists_the_others_wait_and_are_admitted_in_their_or
         tokio::task::yield_now().await;
     }
     let row = lists(&rig);
-    assert_eq!((row.held, row.in_use, row.refusals), (2 * size, 2 * size, 0));
+    assert_eq!(
+        (row.held, row.in_use, row.refusals),
+        (2 * size, 2 * size, 0)
+    );
     assert_eq!((at_gate(&rig), preparing(&rig)), (2, 2));
     assert_eq!((first.doing(), second.doing()), (Doing::Read, Doing::Read));
     assert_ne!(third.doing(), Doing::Read);
@@ -274,6 +277,19 @@ async fn a_preparation_that_waits_for_admission_fails_when_the_process_stops() {
     drop(full);
 }
 
+/// Asserts that a preparation begun once the process stopped fails with the reason though the
+/// room is there, and reads and holds nothing. Catches a stop that only a wait in the queue sees.
+#[tokio::test]
+async fn a_preparation_begun_after_the_process_stops_fails() {
+    let rig = Rig::new("prov-lists-stopped").await;
+    rig.provider.halt();
+    let begun = begin_tree(&rig, 1).await;
+    ends(begun, &Stage::Failed("the provider is stopping".to_owned())).await;
+    let row = lists(&rig);
+    assert_eq!((row.held, row.waits), (0, 0));
+    assert_eq!(preparing(&rig), 0);
+}
+
 /// Asserts that a tree with no sidecar is admitted by the size of its list: the read of the
 /// sidecar that finds none holds nothing, and the list is held, while it is read, for its own
 /// bytes. Catches a list read for want of a sidecar that is not counted.
@@ -306,7 +322,10 @@ async fn a_list_of_another_size_once_admitted_fails_and_holds_nothing() {
     let sidecar = sidecar_key_of(&key);
     let waiting = begin(&rig, 1, &key);
     until("the preparation waits", || lists(&rig).waits == 1).await;
-    rig.bench.rig.replace(&sidecar, &vec![7u8; 2 * size as usize]).await;
+    rig.bench
+        .rig
+        .replace(&sidecar, &vec![7u8; 2 * size as usize])
+        .await;
     drop(full);
     let why = format!(
         "the L2 sidecar {sidecar} was {size} bytes and is {} bytes once admitted",

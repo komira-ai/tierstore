@@ -91,6 +91,34 @@ fn waiters_are_served_in_arrival_order() {
     assert_eq!(m.row(Descriptors).waits, 3);
 }
 
+/// `try_admit` charges a request whole when it fits beside what the waiting requests claim, and
+/// otherwise charges nothing, counts no refusal and does not wait: the room a waiting head needs
+/// is left to it, and room past every claim is taken. Catches a request that does not wait let
+/// past the queue with the room of its head, and one counted as a refusal.
+#[test]
+fn try_admit_takes_only_the_room_no_waiting_request_claims() {
+    let m = manager(100);
+    let mut hold = m.try_reserve(&d(80)).unwrap();
+    let thirty = d(30);
+    let mut waiting = Task::new(m.admit(&thirty, never()));
+    waiting.pending();
+    assert!(m.try_admit(&d(10)).is_none());
+    assert_eq!(
+        (held(&m, Descriptors), m.row(Descriptors).refusals),
+        (80, 0)
+    );
+    hold.refund(&d(50));
+    let granted = waiting.ready().unwrap();
+    assert_eq!(held(&m, Descriptors), 60);
+    let taken = m.try_admit(&d(40)).unwrap();
+    assert_eq!(taken.charge(), d(40));
+    assert!(m.try_admit(&d(1)).is_none());
+    let row = m.row(Descriptors);
+    assert_eq!((row.held, row.waits, row.refusals), (100, 1, 0));
+    drop((hold, granted, taken));
+    assert_eq!(held(&m, Descriptors), 0);
+}
+
 /// A request that finds its queue at its limit is refused at once, once, naming the resource,
 /// its budget, what is held and what it needed, and how full the queue is; a limit of 0 refuses
 /// every request that would wait. Catches an unbounded queue and a refusal without its numbers.

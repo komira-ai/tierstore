@@ -96,13 +96,7 @@ async fn in_use_equals_held_for_sources() {
 async fn preparations_limit_and_manager_budget_are_one_number() {
     let rig = bounded("prov-slots-one-number", 7).await;
     let limits = rig.provider.shared.counts.limits();
-    assert_eq!(
-        limits,
-        Some(ProviderLimits {
-            sources: 7,
-            preparing: TreesConfig::default().prepare_concurrency as u64,
-        })
-    );
+    assert_eq!(limits, Some(ProviderLimits { sources: 7 }));
     assert_eq!(sources(&rig).budget, 7);
     let exported = rig.bench.store.limits().snapshot();
     assert!(

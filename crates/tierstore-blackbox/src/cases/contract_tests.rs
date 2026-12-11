@@ -433,11 +433,9 @@ async fn t3_fails_a_node_that_does_not_show_its_bounds() {
         [
             "under the stall: tierstore_blocking_threads not shown",
             "under the stall: tierstore_provider_prefetch_queued_bytes not shown",
-            "under the stall: tierstore_provider_preparing not shown",
             "under the stall: tierstore_provider_sources not shown",
             "tierstore_provider_sources not shown",
             "after the Releases: tierstore_provider_prefetch_queued_bytes not shown",
-            "after the Releases: tierstore_provider_preparing not shown",
             "after the Releases: tierstore_provider_sources not shown",
             "after the Releases: tierstore_blocking_threads not shown",
         ]

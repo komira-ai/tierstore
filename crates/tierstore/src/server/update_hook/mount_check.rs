@@ -26,8 +26,8 @@
 //! way, and the check's objects are read from memory, so an error is no slow fill. What defers it
 //! (hostkeeper asks again and ends the deferrals itself at `verify_deadline_secs`) is what load or
 //! a start explains: [`Reason::ProviderBusy`], of the environment, for a provider that answers
-//! `UNAVAILABLE` (it has no room or no turn now: `trees.max_sources`, `trees.max_placements` or
-//! `trees.prepare_concurrency` at its bound, a tree not placed within the `Mount`'s wait, or a
+//! `UNAVAILABLE` (it has no room now: `trees.max_sources`, `trees.max_placements` or the budget of
+//! the tree lists at its bound, a tree not placed within the `Mount`'s wait, or a
 //! hand-over whose new instance has not taken the cache's write role yet), and
 //! [`Reason::NotReady`] for a provider that does not answer (no socket at the path) or a read
 //! that does not end within its bound
