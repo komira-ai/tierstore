@@ -36,14 +36,13 @@ fn started_core(name: &str, lens: &[usize]) -> (Rig, Arc<Core>, PathBuf, LocalCa
     started_core_with(name, lens, |_| {})
 }
 
-/// Settings of a cache that holds the sample tree's 3,010 bytes past its high water mark (2,000 of
-/// a budget of 4,000 bytes), so that a pass is due, and with room below its critical mark for the
-/// tree's manifests, which a fill past it would be refused.
+/// Settings of a cache past its high water mark whatever it holds (the mark at 0 percent), whose
+/// passes are due to take every object they may (down to 0 percent), and with room for every fill
+/// below its critical mark (a budget of 1 GiB), so that the tree's manifests are filled while the
+/// eviction is deferred.
 fn past_its_high_water(config: &mut CacheConfig) {
-    config.budget = 4000;
-    config.high_water = 50;
-    config.low_water = 40;
-    config.critical = 100;
+    config.high_water = 0;
+    config.low_water = 0;
     config.pin_limit = 1 << 30;
 }
 
