@@ -629,7 +629,10 @@ async fn a_part_asks_the_store_as_of_its_class() {
             ..part(name, g, 0, 4)
         };
         let up = Arc::clone(&up);
-        asked.push(tokio::spawn(async move { up.get(request).await }));
+        // Each body is read in its own task: a part holds its connection until its body ends.
+        asked.push(tokio::spawn(async move {
+            bytes_of(up.get(request).await?).await
+        }));
         while counts().waiting != n + 1 {
             tokio::task::yield_now().await;
         }
@@ -637,8 +640,7 @@ async fn a_part_asks_the_store_as_of_its_class() {
     s3.serve_as(Serving::All);
     assert_eq!(held.await.unwrap().unwrap(), Located::DefinitiveMiss);
     for (served, (_, _, bytes)) in asked.into_iter().zip(parts) {
-        let served = served.await.unwrap().unwrap();
-        assert_eq!(bytes_of(served).await.unwrap(), bytes[..4]);
+        assert_eq!(served.await.unwrap().unwrap(), bytes[..4]);
     }
     let order: Vec<String> = s3
         .reads()
