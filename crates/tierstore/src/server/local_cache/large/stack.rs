@@ -51,10 +51,10 @@
 //!   the packs the live placements of the node's tree store name (`trees/named.rs`), and on a cache
 //!   node every closed entry until that store, opened after the read path, has read them
 //!   ([`StackParts::keep_until_named`]);
-//! - the budget of section 4.3 over one device (the store,
-//!   [`STORE`](super::upstream::STORE)) that takes
-//!   [`QUEUE_DEPTH`] parts at once, the hash pool (one thread: an S3 object has no cell
-//!   digests), and the fetch engine with the design's constants;
+//! - the engine's budget ([`FetchBudget`](super::fetch_budget::FetchBudget)): as many parts at
+//!   once as the process's `s3_connections` budget, with no pacing and no ladder, the hash pool
+//!   (one thread: an S3 object has no cell digests), and the fetch engine with the design's
+//!   constants;
 //! - the registry of the section 12 families of the engine, its budget and the node cache, which
 //!   `/metricz` shows after the local cache's own counters.
 //!
@@ -93,7 +93,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use tierstore_budget::{BudgetConfig, ClientBudget, Topology};
 use tierstore_entry::PACKS_DIR;
 use tierstore_entry::inproc::InProcStore;
 use tierstore_evict::{Admission, EvictConfig, EvictReport, Evictor, EvictorLock, SleepPause};
@@ -111,6 +110,7 @@ use tierstore_metrics::{Cache, CopyGeneration, Fetch, FetchEngineConfig, Metrics
 
 use super::budget_shown::Timed;
 use super::committed::{Committed, Wake};
+use super::fetch_budget::FetchBudget;
 use super::leftovers::Leftovers;
 pub(crate) use super::limits::overlap_budget;
 use super::upstream::S3Upstream;
@@ -172,9 +172,6 @@ pub(crate) const OPEN_MOST: usize = usize::MAX;
 
 /// How often the evictor's loop runs a pass.
 pub(crate) const EVICT_EVERY: Duration = Duration::from_secs(1);
-
-/// The parts the store is sent at once (the queue depth of its one device, 4.3).
-pub(crate) const QUEUE_DEPTH: u32 = 8;
 
 /// The directories of the layout of the release before under `local_cache.path`.
 pub(crate) const LEGACY_DIRS: [&str; 2] = ["obj", "extents-v1"];
@@ -465,6 +462,8 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
     } else {
         overlap_budget(parts.budget, &parts.legacy)
     };
+    // Read before the store takes the manager.
+    let client = Arc::new(super::fetch_budget::of(&parts.limits));
     let store = Arc::new(super::limits::store(&parts.root, parts.boot, parts.limits)?);
     if parts.keep_until_named {
         store.keep_packs(Arc::new(|| None));
@@ -484,15 +483,6 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
     ));
     let entries: Arc<dyn EntryStore> = committed.clone();
     let timer = Arc::new(TokioTimer::new());
-    let topology = Topology {
-        cold_drives: 0,
-        hot_devices: 1,
-        clients: 1,
-        drive_streams: 1,
-        hot_queue_depth: QUEUE_DEPTH,
-    };
-    let client = ClientBudget::new(BudgetConfig::new(topology), timer.clone());
-    let client = client.map_err(|error| format!("the budget of the new cache: {error}"))?;
     let pool = HashPool::start(NonZeroUsize::MIN, timer.clone());
     let pool = pool.map_err(|error| format!("the hash pool of the new cache: {error}"))?;
     let registry = Metrics::new(VERSION);
@@ -926,7 +916,7 @@ pub(crate) struct Exported {
     fetch: Arc<Fetch>,
     copy: Arc<CopyGeneration>,
     engine: Arc<FetchEngine>,
-    budget: ClientBudget,
+    budget: Arc<FetchBudget>,
     /// The entry store, for its open entries against their bound.
     store: Arc<InProcStore>,
     /// The engine's counts at the last time they were copied.
@@ -982,6 +972,6 @@ impl Exported {
             .store_copy_generation_mismatch_total
             .add((), mismatched);
         *seen = now;
-        super::budget_shown::show(&self.fetch, &self.budget.snapshot());
+        super::budget_shown::show(&self.fetch, &self.budget);
     }
 }

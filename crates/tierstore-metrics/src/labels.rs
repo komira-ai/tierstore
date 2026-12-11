@@ -860,43 +860,6 @@ impl LabelValue for DriveId {
     }
 }
 
-/// A device of the client's budget (4.3), the `{drive}` of its per-device gauges: a hard drive,
-/// by its id as `drive` labels it elsewhere, or a storage node's hot device, `hot-<node>`; a cache
-/// node's S3 store is the budget's one hot device, `hot-0`. Seeded with the group's drives.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Device {
-    /// A storage node's hot device.
-    Hot(NodeId),
-    /// A hard drive, by its id.
-    Drive(DriveId),
-}
-
-impl From<upstream::DeviceRef> for Device {
-    fn from(device: upstream::DeviceRef) -> Self {
-        match device {
-            upstream::DeviceRef::Hot(node) => Self::Hot(node),
-            upstream::DeviceRef::Drive(_, drive) => Self::Drive(drive),
-        }
-    }
-}
-
-impl Value for Device {
-    fn seed(seed: &Seed<'_>) -> Vec<Self> {
-        seed.drives.iter().copied().map(Self::Drive).collect()
-    }
-}
-
-impl LabelValue for Device {
-    const NAME: &'static str = "drive";
-
-    fn text(&self) -> Cow<'static, str> {
-        match self {
-            Self::Hot(node) => Cow::Owned(format!("hot-{node}")),
-            Self::Drive(drive) => Cow::Owned(drive.to_string()),
-        }
-    }
-}
-
 impl Value for NodeId {
     fn seed(seed: &Seed<'_>) -> Vec<Self> {
         seed.nodes.to_vec()

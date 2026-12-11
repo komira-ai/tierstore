@@ -30,8 +30,9 @@
 //! pool of connections (`objstore-s3`'s `slots.rs`, shared with the cache's own reads and the
 //! mount provider's). That is not the store's time: [`Upstream::get_sent`] marks the part's
 //! `Sent` waiting from when its GET asks for a place until it is handed to a connection, so the
-//! engine's pre-first-byte timeout and the first-byte time the budget is told run from there
-//! (4.3: local time is excluded), and a busy pool is not taken for a slow store. The HEAD that
+//! engine's pre-first-byte timeout and the first-byte time it records (its baselines, and what
+//! the budget is told) run from there (4.3: local time is excluded): a busy pool neither cancels
+//! a part as a stall nor stretches the baseline its timeout is made of. The HEAD that
 //! finds the tag of a generation not remembered is a round trip to the store, before the mark: it
 //! is the part's time. A GET sent again after a failure is timed from its new send; the wait
 //! before it (the retry's pause and the pool) is not marked, and counts as before.

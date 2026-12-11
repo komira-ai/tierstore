@@ -357,14 +357,15 @@ fetch engine and its budget (`gets_total`, `bytes_fetched_total`, `budget_ceilin
 `parts_in_flight`, `budget_reason` and the rest of the group, with
 `store_copy_generation_mismatch_total`) and for the node cache (`holds`, `evictions_total`,
 `punched_bytes_total` and the rest), each named with the prefix `tierstore_` and with a `# TYPE`
-line. The engine's GET counts, the bytes it fetched, the copies it found at another generation,
-and the budget's state are copied in each time the page is read: the ceiling, parts in flight,
-reason and ladder step (`budget_ladder_step`), and per device the permits and ladder step
-(`drive_permits`, `drive_decrease_state`; the read path's one device, the store, is
-`drive="hot-0"`, with no series before its first part). A part's wait for its permits counts into
-`part_permit_wait_seconds{class}`; the first-byte time the budget is told runs from when the GET
-takes a connection of the store's pool, not from when it asked for one. The evictor counts into
-its families as it runs. A family no part of this release counts into yet stays at 0.
+line. The engine's GET counts, the bytes it fetched, the copies it found at
+another generation, and the budget's ceiling, parts in flight and reason are copied in each time
+the page is read; the evictor counts into its families as it runs. Over an S3 store the budget's
+ceiling is the process's `s3_connections` budget and does not move, and its reason is always
+`steady`: it has no pacing and no ladder (`local_cache/large/fetch_budget.rs`), so
+`budget_ladder_step` is 0. A part's wait for its permit counts into
+`part_permit_wait_seconds{class}`, and its pre-first-byte timeout runs from when its GET takes a
+connection of the store's pool, not from when it asked for one. A family no
+part of this release counts into yet stays at 0.
 
 The node cache's `cache_budget_bytes` is the budget the evictor keeps `packs-v2/` within:
 `cache.budget`, halved while a file of the release before's layout is under `local_cache.path`;

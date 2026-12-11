@@ -5,8 +5,7 @@
 //! in the bucket above, or whose count differs from its `+Inf` bucket; a gauge value written in a
 //! form the text format does not read (`inf`, `NaN` spelled otherwise); a state set with more
 //! than one state at 1; a label value written unescaped; a series lost or double counted under
-//! concurrent updates; a budget device labelled by its storage node rather than its drive, or a
-//! hot device labelled as a drive.
+//! concurrent updates.
 
 use std::thread;
 
@@ -14,9 +13,8 @@ use std::ops::Deref;
 use std::sync::Arc;
 use tierstore_fetch_api::clock::{Clock, ManualClock};
 use tierstore_fetch_api::ids::Class;
-use tierstore_fetch_api::upstream::DeviceRef;
-use tierstore_format::ids::{DriveId, NodeId};
-use tierstore_metrics::labels::{BudgetReason, Device, DriveState, FuseOp, SizeClass};
+use tierstore_format::ids::DriveId;
+use tierstore_metrics::labels::{BudgetReason, DriveState, FuseOp, SizeClass};
 
 use tierstore_metrics::{
     Cache, ColdStoreConfig, Drives, Fetch, FetchEngineConfig, Fuse, Kind, Metrics,
@@ -341,28 +339,5 @@ fn a_nan_observation_is_not_counted_and_an_infinite_one_lands_in_inf() {
     assert!(
         block(&m.render(), "tierstore_journal_records")
             .contains(&"tierstore_journal_records_sum +Inf".to_owned())
-    );
-}
-
-/// Asserts that a device of the budget is labelled `drive` by its drive's id whatever node holds
-/// it, so it is the series seeded for the drive, and a hot device by its node as `hot-<node>`.
-#[test]
-fn a_budget_device_is_labelled_by_its_drive_or_as_its_nodes_hot_device() {
-    let m = metrics("v");
-    let id = drive(1).to_string();
-    let seeded = [format!("tierstore_drive_permits{{drive=\"{id}\"}} 0")];
-    assert_eq!(block(&m.render(), "tierstore_drive_permits")[2..], seeded);
-    m.fetch
-        .drive_permits
-        .set(Device::from(DeviceRef::Drive(NodeId(4), drive(1))), 3.0);
-    m.fetch
-        .drive_permits
-        .set(Device::from(DeviceRef::Hot(NodeId(4))), 8.0);
-    assert_eq!(
-        block(&m.render(), "tierstore_drive_permits")[2..],
-        [
-            "tierstore_drive_permits{drive=\"hot-4\"} 8".to_owned(),
-            format!("tierstore_drive_permits{{drive=\"{id}\"}} 3"),
-        ]
     );
 }

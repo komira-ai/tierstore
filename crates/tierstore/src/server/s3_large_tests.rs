@@ -187,19 +187,13 @@ async fn s3_get_of_a_large_object_goes_through_the_engine_in_a_started_server() 
     );
 }
 
-/// Asserts that the page shows the budget of the read path: its one device, the store
-/// (`hot-0`), at its 8 permits and out of a decrease after a read too short for a controller
-/// window, the ceiling's ladder at none, and each part's wait for its permits counted, at least
-/// the one part that served the read and at most one for each part's GET the store saw
+/// Asserts that the page shows the budget of the read path: its ladder step at none and its
+/// reason `steady` (it has no ladder), and each part's wait for its permit counted, at least the
+/// one part that served the read and at most one for each part's GET the store saw
 /// (`engine_gets`, counted after the page was read).
 fn budget_shown(page: &str, engine_gets: usize) {
-    assert_eq!(
-        sample(page, "tierstore_drive_permits{drive=\"hot-0\"}"),
-        8,
-        "{page}"
-    );
-    let decrease = "tierstore_drive_decrease_state{drive=\"hot-0\"}";
-    assert_eq!(sample(page, decrease), 0, "{page}");
+    let steady = "tierstore_budget_reason{reason=\"steady\"}";
+    assert_eq!(sample(page, steady), 1, "{page}");
     assert_eq!(sample(page, "tierstore_budget_ladder_step"), 0, "{page}");
     let waits: u64 = page
         .lines()

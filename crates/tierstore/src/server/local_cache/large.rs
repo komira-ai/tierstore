@@ -58,6 +58,7 @@ mod budget_shown;
 mod cells;
 mod committed;
 mod entries_open;
+mod fetch_budget;
 mod fetch_limits;
 pub(in crate::server) mod leftovers;
 mod limits;
@@ -79,6 +80,8 @@ mod cells_tests;
 mod check_tests;
 #[cfg(test)]
 mod committed_tests;
+#[cfg(test)]
+mod fetch_budget_tests;
 #[cfg(test)]
 mod front_tests;
 #[cfg(test)]
