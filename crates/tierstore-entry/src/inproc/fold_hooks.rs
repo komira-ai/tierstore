@@ -2,6 +2,9 @@
 //! fold of a let-go start, and each call that waits for a let-go's close, and it can hold every
 //! fold until it lets the folds go on. So a test checks what the store does while a fold runs
 //! from explicit progress events, never by racing the fold.
+//!
+//! The hooks also see each entry a drop of a holder visits ([`Step::Forgets`]), so a test counts
+//! the entries a drop touches and looks at the others while it runs.
 
 use std::sync::{Mutex, mpsc};
 
@@ -22,6 +25,9 @@ pub(crate) enum Step {
     /// A removal of closed entries reads the pack of the entry `stem` from its snapshot, out of
     /// the map of entries.
     ReadsPack(std::path::PathBuf),
+    /// A drop of a holder ([`super::InProcStore`]'s `drop_holder` or `drop_holder_on`) forgets
+    /// the holder on the entry of `pack`.
+    Forgets(PackId),
 }
 
 /// The watcher of the steps.

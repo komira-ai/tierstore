@@ -2,7 +2,8 @@
 //!
 //! Proves that `attach` checks the region and remaps the holder's counters before it returns,
 //! that `group_readers` sums the in-process counters and every attached holder's counter, that
-//! `drop_holder` (the lifeline's `POLLHUP`) releases holds and removes counts, that a holder whose
+//! `drop_holder` (the lifeline's `POLLHUP`) releases holds and removes counts, that `drop_holder_on`
+//! releases the named packs alone (and the trait's default every entry), that a holder whose
 //! connection flaps keeps its counts, and the behaviour of the fake counters.
 //!
 //! Catches:
@@ -14,6 +15,10 @@
 //!   dropped holder;
 //! - a `drop_holder` that leaves a hold or a region, miscounts the entries it released, or that a
 //!   re-registration after a flap defeats;
+//! - a `drop_holder_on` that releases an entry it was not given, counts a pack twice or one with
+//!   no entry, or keeps the holder's counters; one that keeps the holder's hold by name of a named
+//!   pack that is not open, or ends one of a pack not named or of another holder; a default that
+//!   does not drop the holder everywhere;
 //! - fake counters that read past their mapping, remap without growing, or ignore their limit.
 #![allow(
     clippy::unwrap_used,
@@ -25,7 +30,7 @@ use std::os::fd::AsFd;
 use std::sync::Arc;
 
 use tierstore_fetch_api::entry::{
-    Entry, EntryError, EntryFds, EntrySpec, EntryStore, HolderCounters, ReaderCounters,
+    Entry, EntryError, EntryFds, EntryInfo, EntrySpec, EntryStore, HolderCounters, ReaderCounters,
 };
 use tierstore_fetch_api::fake::{DEFAULT_LIMIT, MemCounters, MemEntryStore};
 use tierstore_fetch_api::ids::{HolderId, PackId, PackKey, PackRoot};
@@ -178,6 +183,113 @@ fn drop_holder_counts_the_entries_that_held_it_and_leaves_the_others_alone() {
     assert_eq!(s.drop_holder(HolderId(1)), 2);
     assert_eq!(s.get(&pack("p2")).unwrap().holders(), 1);
     assert_eq!(s.drop_holder(HolderId(2)), 1);
+}
+
+#[test]
+fn drop_holder_on_releases_the_named_packs_alone_and_forgets_the_counters() {
+    let s = store();
+    s.open(&EntrySpec {
+        pack: pack("p3"),
+        size: MIB,
+    })
+    .unwrap();
+    let c = Arc::new(MemCounters::new(64));
+    register(&s, 1, &c);
+    register(&s, 2, &c);
+    s.attach(&pack("p"), HolderId(1), region(0, 3)).unwrap();
+    s.attach(&pack("p"), HolderId(2), region(8, 3)).unwrap();
+    s.attach(&pack("p2"), HolderId(1), region(16, 2)).unwrap();
+    s.get(&pack("p3")).unwrap().hold(HolderId(1));
+    // `p` twice and a pack with no entry release nothing more; `p3` is not named and keeps its
+    // hold.
+    let named = [pack("p"), pack("nope"), pack("p2"), pack("p")];
+    assert_eq!(s.drop_holder_on(HolderId(1), &named), 2);
+    let holders = |name| s.get(&pack(name)).unwrap().holders();
+    assert_eq!((holders("p"), holders("p2"), holders("p3")), (1, 0, 1));
+    // The counters are forgotten: the holder cannot attach again.
+    let err = s.attach(&pack("p"), HolderId(1), region(0, 3)).unwrap_err();
+    assert!(matches!(&err, EntryError::UnknownHolder { holder } if *holder == HolderId(1)));
+    // An empty list forgets the counters and releases nothing.
+    assert_eq!(s.drop_holder_on(HolderId(2), &[]), 0);
+    assert_eq!(holders("p"), 1);
+    let err = s
+        .attach(&pack("p2"), HolderId(2), region(0, 2))
+        .unwrap_err();
+    assert!(matches!(&err, EntryError::UnknownHolder { holder } if *holder == HolderId(2)));
+}
+
+#[test]
+fn drop_holder_on_ends_the_holds_by_name_of_the_named_packs_alone() {
+    let s = store();
+    let hold = |id, name| {
+        let spec = EntrySpec {
+            pack: pack(name),
+            size: MIB,
+        };
+        s.hold_groups(HolderId(id), &spec, &[0]).unwrap()
+    };
+    assert_eq!((hold(1, "y"), hold(1, "z"), hold(2, "z")), (1, 1, 0));
+    // `z` named twice counts once; `y`, not named, keeps its hold.
+    assert_eq!(s.drop_holder_on(HolderId(1), &[pack("z"), pack("z")]), 1);
+    assert_eq!(hold(3, "z"), 0, "holder 2 still holds z");
+    assert_eq!(hold(3, "y"), 0, "holder 1 still holds y");
+    assert_eq!(s.drop_holder_on(HolderId(2), &[pack("z")]), 1);
+    assert_eq!(s.drop_holder_on(HolderId(3), &[pack("z")]), 1);
+    assert_eq!(hold(4, "z"), 1, "no holder of z is left");
+}
+
+/// A store that implements only the required methods: `drop_holder_on` is the trait's default.
+struct Unscoped(MemEntryStore);
+
+impl EntryStore for Unscoped {
+    fn open(&self, spec: &EntrySpec) -> Result<Arc<dyn Entry>, EntryError> {
+        self.0.open(spec)
+    }
+    fn get(&self, pack: &PackId) -> Option<Arc<dyn Entry>> {
+        self.0.get(pack)
+    }
+    fn remove(&self, pack: &PackId) -> Result<bool, EntryError> {
+        self.0.remove(pack)
+    }
+    fn packs(&self) -> Vec<PackId> {
+        self.0.packs()
+    }
+    fn entries(&self) -> Vec<EntryInfo> {
+        self.0.entries()
+    }
+    fn register_holder(
+        &self,
+        holder: HolderId,
+        counters: Arc<dyn HolderCounters>,
+    ) -> Result<(), EntryError> {
+        self.0.register_holder(holder, counters)
+    }
+    fn attach(
+        &self,
+        pack: &PackId,
+        holder: HolderId,
+        region: CounterRegion,
+    ) -> Result<(), EntryError> {
+        self.0.attach(pack, holder, region)
+    }
+    fn drop_holder(&self, holder: HolderId) -> u32 {
+        self.0.drop_holder(holder)
+    }
+}
+
+#[test]
+fn default_method_calls_drop_holder() {
+    let s = Unscoped(store());
+    let c = Arc::new(MemCounters::new(64));
+    register(&s.0, 1, &c);
+    s.0.attach(&pack("p"), HolderId(1), region(0, 3)).unwrap();
+    s.0.attach(&pack("p2"), HolderId(1), region(16, 2)).unwrap();
+    // Only `p` is named, and the default releases every entry, as `drop_holder` does.
+    assert_eq!(s.drop_holder_on(HolderId(1), &[pack("p")]), 2);
+    assert_eq!(s.get(&pack("p2")).unwrap().holders(), 0);
+    let err = s.attach(&pack("p"), HolderId(1), region(0, 3)).unwrap_err();
+    assert!(matches!(&err, EntryError::UnknownHolder { holder } if *holder == HolderId(1)));
+    assert_eq!(s.drop_holder_on(HolderId(1), &[]), 0);
 }
 
 #[test]

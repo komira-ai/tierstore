@@ -1,6 +1,7 @@
 //! The cases of holders: registration, `open-pack`'s attach, the reader counters the evictor
-//! sums, the lifeline's drop and the flapping connection (sections 5.1 and 7), and the holds of
-//! groups (section 5a.2 of `docs/design/resource-budgets.md`).
+//! sums, the lifeline's drop (of every entry, or of the packs the caller names), the flapping
+//! connection (sections 5.1 and 7), and the holds of groups (section 5a.2 of
+//! `docs/design/resource-budgets.md`).
 //!
 //! # Panics
 //!
@@ -372,6 +373,53 @@ pub fn drop_holder_forgets_counters_and_releases_holds_so_eviction_proceeds(
         rig.store.drop_holder(HolderId(9)),
         0,
         "a holder that never registered releases nothing",
+    );
+}
+
+/// `drop_holder_on` releases the holder's regions and holds on each named pack and forgets its
+/// counters: the named entries are released once each (a pack named twice, or one with no entry,
+/// adds nothing), their group sums drop the holder's counter, the holder is unknown afterwards,
+/// and a second drop releases nothing. Whether a hold on an entry not named stays is the store's
+/// choice (the default drops every entry), so no case looks at one.
+pub fn drop_holder_on_releases_the_named_packs_and_forgets_the_counters(f: &dyn EntryStoreFixture) {
+    let rig = Rig::new(f, 64);
+    let p2 = open(&*rig.store, "p2", 17 * MIB);
+    let r = region(0, P_GROUPS);
+    expect_ok(rig.attach(r), "attach to p");
+    expect_ok(
+        rig.store.attach(&pack("p2"), HolderId(1), region(8, 2)),
+        "attach to p2",
+    );
+    rig.mount.add(counter(r, 0), 1);
+    ensure_eq(rig.p.group_readers(0), 1, "a mount is reading the group");
+
+    let named = [pack("p"), pack("absent"), pack("p2"), pack("p")];
+    ensure_eq(
+        rig.store.drop_holder_on(HolderId(1), &named),
+        2,
+        "two named entries released the holder",
+    );
+    ensure_eq(rig.p.holders(), 0, "p has no holder");
+    ensure_eq(p2.holders(), 0, "p2 has no holder");
+    ensure_eq(
+        rig.p.group_readers(0),
+        0,
+        "a dropped holder's counters are not summed",
+    );
+    expect_err(
+        rig.attach(r),
+        |e| matches!(e, EntryError::UnknownHolder { .. }),
+        "attach by a holder dropped on its packs",
+    );
+    ensure_eq(
+        rig.store.drop_holder_on(HolderId(1), &named),
+        0,
+        "a second drop releases nothing",
+    );
+    ensure_eq(
+        rig.store.drop_holder_on(HolderId(9), &[]),
+        0,
+        "a holder that never registered, with no pack, releases nothing",
     );
 }
 

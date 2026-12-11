@@ -14,7 +14,7 @@
 use std::fs::File;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use rustix::fs::fcntl_get_seals;
 use tierstore_fetch_api::cell::CellByte;
@@ -137,6 +137,19 @@ impl PackView {
         self.layout
     }
 
+    /// The touch epoch of 16-cell group `group` as the server last stamped it (`SeqCst`): the
+    /// seconds of its clock when the group was last read, 0 if never; `None` past the pack's
+    /// groups. The mount only reads it.
+    #[must_use]
+    pub fn epoch(&self, group: u32) -> Option<u32> {
+        if group >= self.layout.group_count() {
+            return None;
+        }
+        let at = usize::try_from(self.layout.epochs_offset() + 4 * u64::from(group)).ok()?;
+        let epoch = self.map.get_atomic_ref::<AtomicU32>(at).ok()?;
+        Some(epoch.load(Ordering::SeqCst))
+    }
+
     fn cell(&self, cell: u32) -> Option<&AtomicU8> {
         if cell >= self.layout.cell_count {
             return None;
@@ -224,6 +237,19 @@ mod tests {
         );
         assert!(writable.is_err());
         assert_eq!(rustix::fs::fstat(view.data()).unwrap().st_size as u64, SIZE);
+    }
+
+    #[test]
+    fn a_groups_epoch_is_the_one_the_server_wrote_and_none_past_the_packs_groups() {
+        let layout = StatePageLayout::for_pack(SIZE).unwrap();
+        let fd = memfd(layout.len());
+        rustix::io::pwrite(&fd, &layout.header(), 0).unwrap();
+        rustix::io::pwrite(&fd, &7u32.to_le_bytes(), layout.epochs_offset()).unwrap();
+        fcntl_add_seals(&fd, SealFlags::from_bits_retain(MOUNT_SEALS)).unwrap();
+        let view = PackView::from_fds(SIZE, vec![memfd(SIZE), fd]).unwrap();
+        assert_eq!(layout.group_count(), 1);
+        assert_eq!(view.epoch(0), Some(7));
+        assert_eq!(view.epoch(1), None);
     }
 
     #[test]

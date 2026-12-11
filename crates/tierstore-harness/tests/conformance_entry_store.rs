@@ -137,6 +137,8 @@ cases! {
         "A second registration of a live holder keeps the first counters."),
     (holders, drop_holder_forgets_counters_and_releases_holds_so_eviction_proceeds,
         "drop_holder forgets counters and regions, releases holds, and eviction proceeds."),
+    (holders, drop_holder_on_releases_the_named_packs_and_forgets_the_counters,
+        "drop_holder_on releases each named pack once and forgets the counters."),
     (holders, a_dropped_holder_can_register_again_with_fresh_counters,
         "A dropped holder registers again with fresh counters."),
     (holders, a_flapping_connection_keeps_counters_regions_and_holds,
@@ -259,6 +261,8 @@ enum Fault {
     NoRemap,
     /// `drop_holder` forgets nothing and reports nothing.
     DropForgetsNothing,
+    /// `drop_holder_on` forgets nothing and reports nothing.
+    DropOnForgetsNothing,
     /// `packs` and `entries` list in reverse pack order.
     ReversedOrder,
     /// `hold_groups` refuses every hold, as a store that keeps no hold of a group.
@@ -350,6 +354,13 @@ impl EntryStore for Faulty {
             _ => self.inner.hold_groups(holder, spec, groups),
         }
     }
+
+    fn drop_holder_on(&self, holder: HolderId, packs: &[PackId]) -> u32 {
+        if matches!(self.fault, Fault::DropOnForgetsNothing) {
+            return 0;
+        }
+        self.inner.drop_holder_on(holder, packs)
+    }
 }
 
 /// The fixture of the in-memory store with a fault.
@@ -429,6 +440,20 @@ fn a_store_that_counts_a_held_group_again_is_caught() {
         )
         .as_deref(),
         Some("conformance: group 1 is held already: only group 2 is new: got 2, want 1")
+    );
+}
+
+/// A store whose `drop_holder_on` forgets nothing is caught by its case: it reports no released
+/// entry.
+#[test]
+fn a_store_whose_drop_holder_on_forgets_nothing_is_caught() {
+    assert_eq!(
+        caught(
+            Fault::DropOnForgetsNothing,
+            holders::drop_holder_on_releases_the_named_packs_and_forgets_the_counters,
+        )
+        .as_deref(),
+        Some("conformance: two named entries released the holder: got 0, want 2")
     );
 }
 

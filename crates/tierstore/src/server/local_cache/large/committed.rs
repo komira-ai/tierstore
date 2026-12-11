@@ -174,6 +174,10 @@ impl<T: EntryStore + ?Sized> EntryStore for Committed<T> {
     ) -> Result<u32, EntryError> {
         self.inner.hold_groups(holder, spec, groups)
     }
+
+    fn drop_holder_on(&self, holder: HolderId, packs: &[PackId]) -> u32 {
+        self.inner.drop_holder_on(holder, packs)
+    }
 }
 
 impl Entry for Committed<dyn Entry> {

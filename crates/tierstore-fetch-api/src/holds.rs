@@ -221,6 +221,24 @@ impl NamedHolds {
             .collect()
     }
 
+    /// Ends the holds of `holder` by name of `packs` alone. The number of those packs it held; a
+    /// pack named a second time releases nothing.
+    pub fn forget_on(&mut self, holder: HolderId, packs: &[PackId]) -> u32 {
+        let mut released = 0;
+        for pack in packs {
+            let Some(named) = self.packs.get_mut(pack) else {
+                continue;
+            };
+            if named.by_holder.remove(&holder).is_some() {
+                released += 1;
+            }
+            if named.by_holder.is_empty() {
+                self.packs.remove(pack);
+            }
+        }
+        released
+    }
+
     /// Ends every hold of `holder` by name. The number of packs it held.
     pub fn forget(&mut self, holder: HolderId) -> u32 {
         let mut released = 0;
