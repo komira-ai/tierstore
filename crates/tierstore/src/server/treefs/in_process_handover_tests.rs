@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use tierstore_fetch_api::entry::{EntrySpec, EntryStore as _};
 use tierstore_fetch_api::ids::PackId;
+use tierstore_fetch_api::list::ListL2 as _;
 use tierstore_list::TreeListL2;
 use tokio::runtime::Handle;
 use tokio::time::Instant;
@@ -194,8 +195,15 @@ async fn the_open_of_a_served_session_tries_again_while_the_process_before_holds
         },
         size: list.pack_record(0).expect("a pack").pack_size,
     };
-    assert!(served.trees.inherited((TreeDigest::of(&v2), "jobs"), list, || true));
-    let held = before.store.open(&spec).expect("the entry the process before holds");
+    assert!(
+        served
+            .trees
+            .inherited((TreeDigest::of(&v2), "jobs"), list, || true)
+    );
+    let held = before
+        .store
+        .open(&spec)
+        .expect("the entry the process before holds");
     let over = Arc::new(in_process(&cache, None, HELD));
 
     let began = Instant::now();
@@ -203,7 +211,9 @@ async fn the_open_of_a_served_session_tries_again_while_the_process_before_holds
     let refused = off_runtime(move || open.open_served("jobs").err()).await;
     let why = refused.expect("refused while the pack is held");
     assert!(
-        why.starts_with("the session of the tree at jobs was not opened: the tree could not be opened: "),
+        why.starts_with(
+            "the session of the tree at jobs was not opened: the tree could not be opened: "
+        ),
         "{why}"
     );
     let tried = Instant::now() - began;
