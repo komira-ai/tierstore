@@ -90,8 +90,14 @@ listed.
   (`crates/tierstore/src/server/treefs/in_process.rs`): the time the fetch engine keeps asking a
   store that does not answer (`unavailable_wait_ms` of `crates/tierstore-fetch/src/config.rs`,
   600 s) and one `fs.fetch_timeout` past it. This is
-  the **parked-read bound** of this document. A `TreeFs` built alone, as tests build it, has no
-  bound.
+  the **parked-read bound** of this document. A live hand-over keeps it where the kernel can send
+  requests again (`FUSE_HAS_RESEND`, Linux 6.9 and later): the settle neither cuts nor waits for
+  the parked reads, the old process leaves each unanswered, and the new one, which asks the kernel
+  to send them again, parks each with its own whole bound, counted from when it parked there, so no
+  hand-over answers such a read `EIO` while its bytes may still come. Before Linux 6.9 the settle
+  cuts each parked read to `fs.fetch_timeout` from when it parked and the stop waits for it, so it
+  is answered `EIO` then, a limit of those kernels (the alternative would hold every request of the
+  mount for the whole bound). A `TreeFs` built alone, as tests build it, has no bound.
 - The mount client runs in the tierstore process. Its one production constructor is
   `ServedTrees::mounted` (`crates/tierstore/src/server/local_cache/served.rs`), which starts one
   `PackClient` per tree session, over a socket pair whose other end the mount server serves in

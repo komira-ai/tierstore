@@ -59,7 +59,7 @@ use crate::server::local_cache::{Blob, FillError, LocalCache, Mode, PinError};
 
 #[cfg(any(target_os = "linux", test))]
 use crate::server::local_cache::large::stack::engine_config;
-use crate::server::local_cache::served::{ObjectError, ObjectFile, ObjectSession};
+use crate::server::local_cache::served::{ObjectError, ObjectFile, ObjectSession, ServeError};
 
 use super::fills::{AskError, FillFailure, PAUSE, Place, PlacedTree, Report, TreeAnswer, Until};
 use checks::{Refusal, check_blob};
@@ -217,11 +217,16 @@ impl InProcess {
     /// one open or a new one ([`ServedTrees::open`]): opened on the runtime of the cache once the
     /// cache is read-write, as every request is (`call`, [`write_role`]), so an open during a
     /// hand-over to this process waits for it rather than asking for packs the process before
-    /// still holds. The source stays known whatever the open answers: the next open of one of its
-    /// files, or the next `Mount`, opens it again.
+    /// still holds. A pack the process before still holds after that (a fill of its engine under
+    /// way keeps its entry locked until that process exits, `served/hand.rs`) is refused: an open
+    /// that fails so is tried again every [`PAUSE`] until `fs.fetch_timeout` from the first try
+    /// would pass, so that a READ resent to this process is not answered `EIO` in the moment
+    /// before the process before ends. The source stays known whatever the open answers: the next
+    /// open of one of its files, or the next `Mount`, opens it again.
     ///
     /// # Errors
-    /// Why the session could not be opened now, or that the tree is not served from the read path.
+    /// Why the session could not be opened now (the last refusal of a pack where each try was
+    /// refused one), or that the tree is not served from the read path.
     ///
     /// [`ServedTrees::open`]: crate::server::local_cache::served::ServedTrees::open
     pub(super) fn open_served(
@@ -231,8 +236,17 @@ impl InProcess {
         let unknown = || format!("the tree at {location} is not served from the read path");
         let served = Arc::clone(self.cache.served().ok_or_else(unknown)?);
         let digest = served.tree_at(location).ok_or_else(unknown)?;
-        let opened = self.call(self.fetch_timeout, async move {
-            served.open(&digest).await.map_err(|why| why.to_string())
+        let fetch_timeout = self.fetch_timeout;
+        let opened = self.call(fetch_timeout, async move {
+            let last = Instant::now() + fetch_timeout.saturating_sub(PAUSE);
+            loop {
+                match served.open(&digest).await {
+                    Err(ServeError::Open(_)) if Instant::now() + PAUSE <= last => {
+                        tokio::time::sleep(PAUSE).await;
+                    }
+                    opened => return opened.map_err(|why| why.to_string()),
+                }
+            }
         });
         match opened {
             Ok(opened) => opened,
@@ -244,8 +258,9 @@ impl InProcess {
 
     /// The runtime the cache's work runs on, which the reads of a served tree park on, how long
     /// one of them waits ([`served_read_bound`]), and how long once a drain of the reads began
-    /// (`fs.fetch_timeout`: a hand-over waits for every READ parked, and does not wait for the
-    /// engine).
+    /// (`fs.fetch_timeout`: a hand-over on a connection that cannot send requests again waits for
+    /// every READ parked, and does not wait for the engine; where the kernel can, no drain of the
+    /// reads begins).
     #[cfg(target_os = "linux")]
     pub(super) fn parker(&self) -> (Handle, (Duration, Duration)) {
         let bounds = (served_read_bound(self.fetch_timeout), self.fetch_timeout);
@@ -785,7 +800,9 @@ fn unread(why: &FlatError) -> &'static str {
 /// `fetch_timeout` past it for the engine's answer. So a READ is answered by the engine, with its
 /// bytes once the store answers or `EIO` once the engine gives up, and not by its own bound while
 /// the engine still asks: a store that answers nothing for a minute delays a job's read, and does
-/// not fail it.
+/// not fail it. A hand-over where the kernel can send requests again does not shorten it: the READ
+/// is left parked and the successor parks it again with its own whole bound. Where the kernel
+/// cannot, the hand-over cuts it to `fs.fetch_timeout` (`TreeReads::settle`).
 #[cfg(target_os = "linux")]
 pub(super) fn served_read_bound(fetch_timeout: Duration) -> Duration {
     object_read_bound(fetch_timeout)

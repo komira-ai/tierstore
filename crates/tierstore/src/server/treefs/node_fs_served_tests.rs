@@ -14,7 +14,7 @@ use tierstore_fetch_api::entry::Entry as _;
 use tierstore_fetch_api::ids::CellRun;
 use tierstore_list::TreeListL2;
 use tsfuse::abi::{InHeader, OpenIn, ReadIn};
-use tsfuse::{Fs as _, Handled, ReplyConfig, ReplyDevice, Request, Tokens};
+use tsfuse::{Fs as _, Handled, ReplyConfig, ReplyDevice, ReplyPath, Request, Tokens};
 
 use super::NodeFs;
 use crate::Op;
@@ -27,6 +27,7 @@ use crate::server::treefs::core::{Core, Opened};
 use crate::server::treefs::handle;
 use crate::server::treefs::live_testing::{Live, walk};
 use crate::server::treefs::testing::{Logged, logged, until};
+use crate::server::treefs::tree_fs::TreeReads;
 
 /// `OPEN` and `READ` of the uapi `fuse.h`.
 const OPEN: u32 = 14;
@@ -225,6 +226,66 @@ async fn a_served_read_that_waits_counts_before_prepare_and_is_eio_once_the_tree
     assert_eq!(replies[0].0, EIO);
 }
 
+/// Asserts a hand-over's settle over a READ of a served tree parked on a fill that does not come,
+/// with the drain's bound made nothing, so that a READ cut by the settle is answered `EIO` at once.
+/// Where the kernel sends requests again, the settle returns with the READ still parked and not
+/// answered, and the stop leaves it to the successor (counted, still not answered by its wait): it
+/// keeps its own bound, and no `EIO` is written while its bytes may come. Where the kernel cannot,
+/// the settle answers it `EIO` by the drain's bound before it returns, as every READ must be
+/// answered before the readers stop. Catches a hand-over that answers a READ `EIO` at
+/// `fs.fetch_timeout` where the successor would have been sent it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settle_leaves_a_parked_read_its_own_bound_where_the_kernel_resends() {
+    for resends in [true, false] {
+        let (live, served, session) = served(&format!("nodefs-served-settle-{resends}")).await;
+        let pack = session.tree().unwrap().image().packs()[0].id.clone();
+        served.engine.park(pack.clone());
+        let core = Arc::clone(&live.core);
+        let front = live
+            .on_core(move |_| {
+                let mut front = Front::over(&core);
+                let config = ReplyConfig {
+                    splice_min: None,
+                    max_data: 128 << 10,
+                    pool: 2,
+                    move_pages: false,
+                };
+                let path = Arc::new(ReplyPath::new(config).unwrap());
+                let (parker, _) = core.parker();
+                let bounds = (Some(Duration::from_secs(3600)), Some(Duration::ZERO));
+                front.fs.reads = Some(TreeReads::new(path, parker, bounds, None));
+                front
+            })
+            .await;
+        let front = Arc::new(front);
+        let core = Arc::clone(&live.core);
+        let reading = Arc::clone(&front);
+        live.on_core(move |_| {
+            let tool = walk(&core, &["jobs", "bin", "tool"]);
+            let fh = reading.open(tool);
+            assert_eq!(reading.read(2, tool, fh, 4096), Handled::Parked);
+        })
+        .await;
+        until(|| served.engine.parked(&pack) == 1);
+        let settling = Arc::clone(&front);
+        let settled = tokio::task::spawn_blocking(move || settling.fs.settle(resends))
+            .await
+            .unwrap();
+        live.core.leave_errors(false);
+        assert!(settled, "resends {resends}");
+        if resends {
+            assert!(front.device.take().is_empty());
+            assert_eq!(front.fs.reads.as_ref().unwrap().answered(), 0);
+            assert_eq!(front.fs.leave_parked(), 1);
+            assert_eq!(front.fs.reads.as_ref().unwrap().answered(), 0);
+        } else {
+            assert_eq!(front.device.take(), [(EIO, Vec::new())]);
+            assert_eq!(front.fs.reads.as_ref().unwrap().answered(), 1);
+            assert_eq!(front.fs.leave_parked(), 0);
+        }
+    }
+}
+
 /// The inode and the offset of a `FUSE_NOTIFY_INVAL_INODE` a [`Recorder`] took: its code (2,
 /// where a reply has its error) and its body.
 fn dropped((code, body): &(i32, Vec<u8>)) -> (i32, u64, i64) {
@@ -267,6 +328,64 @@ async fn a_served_read_of_a_bad_cell_is_eio_and_has_the_kernel_drop_the_file() {
     live.core.pages().settled();
     let told: Vec<_> = notified.take().iter().map(dropped).collect();
     assert_eq!(told, [(2, tool, -1), (2, tool, 0)]);
+}
+
+/// Asserts that a notification of a file's pages asked for while a READ of the file is parked (here
+/// a doubt: the open vouched for the pages, so a distrust asks for none) is not written while the
+/// READ waits: answered (here `EIO`, a bad cell), the READ lets it be written, once, the doubt its
+/// `EIO` asks for being the same; left to a hand-over's successor, it stays unwritten, as is every one asked for after,
+/// and the ones kept are written if the process serves on. Catches the hand-over whose old process
+/// could not end: its notification waited on the page of a READ it left to the successor, which
+/// could not open the pack the old process held until it ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_notification_of_pages_waits_for_the_parked_reads_of_its_file_and_none_is_written_once_left()
+ {
+    for left in [false, true] {
+        let (live, served, session) = served(&format!("nodefs-served-held-{left}")).await;
+        let notified = Arc::new(Recorder::default());
+        let device: Arc<dyn ReplyDevice> = notified.clone();
+        live.core.pages().notify_through(device).unwrap();
+        let pack = session.tree().unwrap().image().packs()[0].id.clone();
+        served.engine.park(pack.clone());
+        let core = Arc::clone(&live.core);
+        let front = Arc::new(live.on_core(move |_| Front::over(&core)).await);
+        let core = Arc::clone(&live.core);
+        let reading = Arc::clone(&front);
+        let tool = live
+            .on_core(move |_| {
+                let tool = walk(&core, &["jobs", "bin", "tool"]);
+                let fh = reading.open(tool);
+                assert_eq!(reading.read(2, tool, fh, 4096), Handled::Parked);
+                tool
+            })
+            .await;
+        until(|| served.engine.parked(&pack) == 1);
+        let pages = live.core.pages();
+        assert!(pages.doubt(tool));
+        pages.settled();
+        let told = || notified.take().iter().map(dropped).collect::<Vec<_>>();
+        assert_eq!(told(), [(2, tool, -1)], "left {left}");
+        if left {
+            pages.leave(true);
+            assert_eq!(front.fs.leave_parked(), 1);
+            pages.distrust(tool + 1);
+            pages.settled();
+            assert_eq!(told(), []);
+            pages.leave(false);
+            pages.settled();
+            assert_eq!(told(), [(2, tool, 0), (2, tool + 1, 0)]);
+        } else {
+            served.engine.complete(&pack, WaitOutcome::Eio { cell: 0 });
+            let mut written = Vec::new();
+            until(|| {
+                pages.settled();
+                written.extend(told());
+                !written.is_empty()
+            });
+            assert_eq!(written, [(2, tool, 0)]);
+            assert_eq!(front.device.take(), [(EIO, vec![])]);
+        }
+    }
 }
 
 /// Asserts that the node's mount does not read a file of a tree whose session reads in this

@@ -305,8 +305,9 @@ impl Serving {
     /// (a commit of the put directory still running, a request parked) is answered when it ends,
     /// and is never answered `EIO` for being left behind. Where the kernel cannot send requests
     /// again ([`Serving::resends`]), it also waits until every request the readers parked is
-    /// answered (by `fs.fetch_timeout` after it was parked, for an open); where it can, it waits
-    /// for none of them: the next process asks for those still unanswered.
+    /// answered (by `fs.fetch_timeout` after it was parked, for an open or a READ of a served
+    /// tree); where it can, it waits for none of them: the next process asks for those still
+    /// unanswered.
     pub(super) fn stop_reading(&mut self) {
         let Some(readers) = self.readers.take() else {
             return;
@@ -314,9 +315,9 @@ impl Serving {
         // A reader that failed has stopped too; the error is said.
         let ended = readers.hand_over();
         let _ = ended.inspect_err(|why| tracing::warn!("tierstore fs: a reader failed: {why}"));
-        // The requests the readers parked (`fetches.rs`), each by its time, and the READs of the
-        // trees served from the read path, each by `fs.fetch_timeout` from the drain's start at
-        // the latest (`TreeReads::drain`).
+        // The requests the readers parked (`fetches.rs`), each by its time, and, only where the
+        // kernel cannot send requests again, the READs of the trees served from the read path,
+        // each by `fs.fetch_timeout` from the drain's start at the latest (`TreeReads::drain`).
         self.fs.drain(!self.resends());
     }
 
