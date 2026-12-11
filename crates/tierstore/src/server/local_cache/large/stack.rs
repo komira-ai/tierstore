@@ -47,7 +47,10 @@
 //!   closed entries first, oldest first ([`InProcStore::remove_closed`]), so `packs-v2/` stays
 //!   within its budget however many packs the node serves, and a pass short of the free floor
 //!   takes the room from entries nothing uses before it touches a cell a read may want.
-//!   `tierstore_closed_bytes` shows what they take after each pass;
+//!   `tierstore_closed_bytes` shows what they take after each pass. A removal keeps the entries of
+//!   the packs the live placements of the node's tree store name (`trees/named.rs`), and on a cache
+//!   node every closed entry until that store, opened after the read path, has read them
+//!   ([`StackParts::keep_until_named`]);
 //! - the budget of section 4.3 over one device (the store,
 //!   [`STORE`](super::upstream::STORE)) that takes
 //!   [`QUEUE_DEPTH`] parts at once, the hash pool (one thread: an S3 object has no cell
@@ -211,6 +214,9 @@ pub(crate) struct StackParts {
     pub read_buffers: usize,
     /// The resource manager the store's entries are charged on: the process's in the daemon.
     pub limits: Manager,
+    /// Whether the store keeps every closed entry until the tree store says which it keeps (a
+    /// cache node's, whose tree store is opened after the read path: `trees/named.rs`).
+    pub keep_until_named: bool,
 }
 
 /// The read path, running (see the module).
@@ -295,6 +301,7 @@ pub(in crate::server) fn for_cache_node(
         free_floor: settings.cache.free_floor,
         read_buffers: settings.cache.read_buffers,
         limits: super::limits::process(),
+        keep_until_named: true,
     })?;
     let shared = device(nearest(&read.root)) == device(nearest(&settings.cache.path));
     attach(cache, &stack, shared);
@@ -459,6 +466,9 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         overlap_budget(parts.budget, &parts.legacy)
     };
     let store = Arc::new(super::limits::store(&parts.root, parts.boot, parts.limits)?);
+    if parts.keep_until_named {
+        store.keep_packs(Arc::new(|| None));
+    }
     let leftovers = Arc::new(Leftovers::new(
         store.clone(),
         parts.disk.clone(),
@@ -871,12 +881,12 @@ impl Evicting {
     /// The eviction of a pass, with `free` the bytes the file system is to have free (0: the floor
     /// alone): the lock if it is not held yet (without it, only the entries no process has open are
     /// removed, for what the file system lacks: [`Leftovers::bytes`]), then the cells published so
-    /// far committed, then the
-    /// closed entries removed, oldest first, for what the store takes past the target (and at
-    /// least what the file system lacks of the free space kept), then the open entries evicted
-    /// down to what the closed ones left leave of the target. One at a time: the pass of the loop
-    /// and the room a writer asks for each hold the evictor for the whole of it. The store's
-    /// entries are listed once, for the count of the use and the eviction both.
+    /// far committed, then the closed entries removed, oldest first, those of the packs a live
+    /// placement names kept ([`InProcStore::remove_closed`]), for what the store takes past the
+    /// target (and at least what the file system lacks of the free space kept), then the open
+    /// entries evicted down to what the closed ones left leave of the target. One at a time: the
+    /// pass of the loop and the room a writer asks for each hold the evictor for the whole of it.
+    /// The store's entries are listed once, for the count of the use and the eviction both.
     fn evict_for(&self, free: u64) -> Option<EvictReport> {
         let mut infos = None;
         if !self.take_lock(&mut infos) {

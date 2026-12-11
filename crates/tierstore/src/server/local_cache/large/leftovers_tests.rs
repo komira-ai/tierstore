@@ -132,6 +132,7 @@ fn parts(root: &Path, legacy: &Path, disk: Arc<dyn Disk>) -> StackParts {
         free_floor: 10,
         read_buffers: super::READ_BUFFERS,
         limits: tierstore_limits::Manager::unlimited(),
+        keep_until_named: false,
     }
 }
 

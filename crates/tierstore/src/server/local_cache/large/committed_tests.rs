@@ -95,6 +95,9 @@ fn drive(store: &dyn EntryStore) -> Vec<String> {
         groups: 1,
     };
     seen.push(format!("{:?}", store.attach(&pack, HolderId(4), region)));
+    // Named no pack, the drop forgets the counters and keeps the hold; one that drops every
+    // entry (a wrapper that does not pass the call on) releases it here.
+    seen.push(format!("{}", store.drop_holder_on(HolderId(4), &[])));
     seen.push(format!("{}", store.drop_holder(HolderId(4))));
     seen.push(format!("{:?}", store.remove(&pack)));
     seen.push(format!("{:?}", store.get(&pack).is_some()));
@@ -112,7 +115,7 @@ fn every_call_is_passed_to_what_it_wraps_and_gives_what_it_gives() {
     let (store, _, _) = committed();
     let wrapped = drive(&store);
     assert_eq!(wrapped, drive(&bare));
-    assert_eq!(wrapped.len(), 24);
+    assert_eq!(wrapped.len(), 25);
 }
 
 /// Asserts that a publish is told to the committer, and that one that fails (bytes of another

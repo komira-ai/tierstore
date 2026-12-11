@@ -2,7 +2,9 @@
 //! so that the FUSE frontend (`run.rs`, Linux) and an NFS frontend call the same code. It compiles
 //! on Linux, and on every target in the tests.
 //!
-//! A start, in order: the runtime directory and the mount point are made; the runtime directory
+//! A start, in order: the runtime directory is made, and the mount point for a new mount (the
+//! mount of this boot, which may be up and served by no one until the start serves, is not
+//! touched); the runtime directory
 //! gets a table of tree numbers (afresh, or, for an NFS mount that outlives the server, the one the
 //! mount of this boot left, see [`Identity`]); the backing table an earlier release kept for a mount that is gone is removed; the
 //! core is made, calling the node's cache and tree store it is given (`fills.rs`: `Calls`); the
@@ -250,15 +252,17 @@ pub(super) struct Setup {
 impl Setup {
     /// Does what [`Setup::start`] needs to be able to do, without changing what a running
     /// instance holds, so that a start that would fail fails before it has taken that instance's
-    /// listening socket (the instance ends once it has handed the socket over): the directories
-    /// are made, the runtime directory and the directory of the control socket may be written, and
-    /// the table of tree numbers and the attachments file, if they are there, can be opened.
+    /// listening socket (the instance ends once it has handed the socket over): the runtime
+    /// directory is made, it and the directory of the control socket may be written, and the table
+    /// of tree numbers and the attachments file, if they are there, can be opened. Nothing at the
+    /// mount point is touched: it may be the live mount of the instance that hands over, which
+    /// serves no more, so a `stat` of it would wait for this process to serve
+    /// ([`create_mount_point`]).
     ///
     /// # Errors
     /// [`StartError`]: what `start` would fail with.
     pub(super) fn preflight(settings: &FsSettings) -> Result<(), StartError> {
         create_runtime_dir(settings)?;
-        create_mount_point(settings)?;
         let may = rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK;
         let control = &settings.control_socket;
         let places = [
@@ -293,14 +297,19 @@ impl Setup {
         control: Option<std::os::unix::net::UnixListener>,
     ) -> Result<Self, StartError> {
         create_runtime_dir(settings)?;
-        create_mount_point(settings)?;
         let (table, reopened, mount_id) = match identity {
+            // A new mount: its mount point is made. The mount of this boot is not touched here: it
+            // may be up, served by no one until this start serves (NFS makes its mount point only
+            // where it mounts, `nfs/run.rs`).
             #[cfg(any(target_os = "linux", test))]
-            Identity::Fresh => (
-                TreeTable::create(&settings.runtime_dir)?,
-                false,
-                new_mount_id()?,
-            ),
+            Identity::Fresh => {
+                create_mount_point(settings)?;
+                (
+                    TreeTable::create(&settings.runtime_dir)?,
+                    false,
+                    new_mount_id()?,
+                )
+            }
             Identity::Boot(epoch) => {
                 let (table, reopened) = TreeTable::open_or_create(&settings.runtime_dir, epoch)?;
                 (table, reopened, format!("nfs-{epoch:08x}"))

@@ -580,4 +580,15 @@ pub trait EntryStore: Send + Sync {
     /// never calls it): forgets its counters and its regions, and drops its holds on every entry.
     /// The number of entries that were released.
     fn drop_holder(&self, holder: HolderId) -> u32;
+
+    /// [`EntryStore::drop_holder`] for a caller that knows every pack `holder` holds (the mount
+    /// server, which records each pack a holder opened): forgets the holder's counters, then its
+    /// region and its holds on the entry of each of `packs`. A pack with no entry, or named a
+    /// second time, releases nothing. A store may look at the named entries alone, so a hold the
+    /// holder has on an entry not named may stay; the default is [`EntryStore::drop_holder`],
+    /// which releases every entry. The number of entries that were released.
+    fn drop_holder_on(&self, holder: HolderId, packs: &[PackId]) -> u32 {
+        let _ = packs;
+        self.drop_holder(holder)
+    }
 }

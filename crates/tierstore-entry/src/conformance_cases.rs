@@ -33,6 +33,7 @@ macro_rules! conformance_cases {
             holders::a_second_different_region_is_refused_and_changes_nothing,
             holders::register_holder_keeps_the_first_registration_of_a_live_holder,
             holders::drop_holder_forgets_counters_and_releases_holds_so_eviction_proceeds,
+            holders::drop_holder_on_releases_the_named_packs_and_forgets_the_counters,
             holders::a_dropped_holder_can_register_again_with_fresh_counters,
             holders::a_flapping_connection_keeps_counters_regions_and_holds,
             holders::two_hundred_holders_on_one_pack_are_all_served,

@@ -77,8 +77,9 @@ struct Shared {
     epoch: Epoch,
     registry: Registry,
     /// Held while a holder is registered or ended, so a handshake and the end of the same holder
-    /// id never interleave (the end's `drop_holder` must not drop a registration that came after
-    /// it). Held across the mapping of a counter memfd and `drop_holder`, which touch no disk.
+    /// id never interleave (the end's `drop_holder_on` must not drop a registration that came
+    /// after it). Held across the mapping of a counter memfd and `drop_holder_on`, which touch no
+    /// disk.
     holders: AsyncMutex<()>,
     stats: watch::Sender<Stats>,
 }
@@ -468,16 +469,17 @@ impl Shared {
         }
     }
 
-    /// Ends `holder`, once: forgets its handles and drops its counters, regions and holds in the
-    /// entry store; whether this call ended it. A released holder's lifeline stays watched until
-    /// it hangs up, which then finds it ended and does nothing.
+    /// Ends `holder`, once: forgets its handles and drops its counters, and its regions and holds
+    /// on the packs it opened or was attaching, in the entry store (no other entry is visited);
+    /// whether this call ended it. A released holder's lifeline stays watched until it hangs up,
+    /// which then finds it ended and does nothing.
     async fn end(&self, holder: &Arc<Holder>, how: End) -> bool {
         let _ending = self.holders.lock().await;
-        if !self.registry.end(holder) {
+        let Some(packs) = self.registry.end(holder) else {
             return false;
-        }
+        };
         let (store, id) = (self.parts.store.clone(), holder.id);
-        let released = blocking(move || store.drop_holder(id)).await;
+        let released = blocking(move || store.drop_holder_on(id, &packs)).await;
         tracing::info!(holder = ?id, ?how, entries = released, "holder ended");
         self.bump(|s| match how {
             End::HungUp => s.holders_hung_up += 1,
@@ -546,6 +548,7 @@ impl Shared {
                 size: spec.size,
             },
         );
+        self.registry.attaching(&holder, &spec.id);
         let attached = blocking(move || {
             let entry = store.open(&entry_spec)?;
             // An entry with no descriptors (the in-process store of macOS, a fake) cannot be
@@ -585,6 +588,7 @@ impl Shared {
                 return (refused(attach_refusal(&e)), Vec::new());
             }
         };
+        let pack = spec.id.clone();
         let open = OpenPack {
             holder: id,
             spec,
@@ -600,8 +604,29 @@ impl Shared {
                 },
                 fds,
             ),
-            None => (refused(RefusalCode::NotHandshaken), Vec::new()),
+            None => {
+                self.attached_after_end(id, pack).await;
+                (refused(RefusalCode::NotHandshaken), Vec::new())
+            }
         }
+    }
+
+    /// The attach of `pack` for `id` succeeded, but the holder that asked for it had ended by the
+    /// time its handle was to be recorded. An end that came after the pack was recorded
+    /// ([`Registry::attaching`]) named it; an end that came before, or an attach that ran after
+    /// the end, may leave the store holding the pack for `id` with no live holder naming it. A
+    /// holder of `id` registered since takes the pack among those its end drops (an attach after
+    /// the end held it under that registration's counters); with none, `id` is dropped on the
+    /// pack here, which releases nothing when the end did. Under the holder lock, so no
+    /// registration or end of `id` comes between the look and the drop.
+    async fn attached_after_end(&self, id: HolderId, pack: PackId) {
+        let _ending = self.holders.lock().await;
+        if self.registry.adopt(id, &pack) {
+            return;
+        }
+        let store = self.parts.store.clone();
+        let released = blocking(move || store.drop_holder_on(id, &[pack])).await;
+        tracing::info!(holder = ?id, entries = released, "an attach after its holder ended is dropped");
     }
 
     /// The open pack a `wait` or `ensure` names, if it is this connection's holder's under this
