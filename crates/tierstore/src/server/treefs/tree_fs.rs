@@ -51,6 +51,7 @@ use tsfuse::{
 };
 
 use super::core::{FIXED_MTIME, TREE_TTL};
+use super::pages::{Hold, Holds};
 
 /// `ENOENT`.
 const ENOENT: Errno = Errno(2);
@@ -111,6 +112,9 @@ pub(in crate::server) struct TreeReads {
     draining: Arc<tokio::sync::watch::Sender<Option<tokio::time::Instant>>>,
     /// Whether the READs parked are left to a hand-over's successor ([`TreeReads::leave`]).
     leaving: Arc<tokio::sync::watch::Sender<bool>>,
+    /// What holds the notifications of a file's pages while a READ of it is parked, if any
+    /// ([`TreeReads::holding`]).
+    holds: Option<Holds>,
 }
 
 /// The bounds of a parked READ's wait: the longest from when it parked, and the longest once a
@@ -177,7 +181,15 @@ impl TreeReads {
             parked: Arc::new(Parked::default()),
             draining: Arc::new(tokio::sync::watch::Sender::new(None)),
             leaving: Arc::new(tokio::sync::watch::Sender::new(false)),
+            holds: None,
         }
+    }
+
+    /// These READs, each parked one holding the notifications of its file's pages through `holds`
+    /// (`pages.rs`): the node's mount's, whose core has the kernel drop pages.
+    pub(super) fn holding(mut self, holds: Holds) -> Self {
+        self.holds = Some(holds);
+        self
     }
 
     /// READ of `arg` of the file `node` of `tree` (inode `ino`), answered now or parked.
@@ -208,6 +220,7 @@ impl TreeReads {
                     draining: self.draining.subscribe(),
                     leaving: self.leaving.subscribe(),
                     say: self.say.clone(),
+                    _held: self.holds.as_ref().map(|holds| holds.hold(ino)),
                     _parked: self.parked.enter(),
                 };
                 self.parker.spawn(parked(read, replier, wait));
@@ -477,6 +490,9 @@ struct ParkedRead {
     /// Whether the READs parked are left to a hand-over's successor.
     leaving: tokio::sync::watch::Receiver<bool>,
     say: Option<SayEio>,
+    /// Kept until the READ was answered or left, after its answer: the notifications of its file's
+    /// pages wait for it.
+    _held: Option<Hold>,
     _parked: ParkedGuard,
 }
 
@@ -497,6 +513,9 @@ async fn parked(read: ParkedRead, mut replier: Replier, mut wait: Wait) {
         mut leaving,
         say: said,
         _parked,
+        // Bound after the guard of the count, so dropped before it: a notification its file's
+        // READ held is asked for by the time a drain or a leave sees none parked.
+        _held,
     } = read;
     let at = (ino, arg.offset);
     let mut end = End::of(bounds.0);

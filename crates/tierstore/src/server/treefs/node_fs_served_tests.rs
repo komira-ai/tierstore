@@ -330,6 +330,64 @@ async fn a_served_read_of_a_bad_cell_is_eio_and_has_the_kernel_drop_the_file() {
     assert_eq!(told, [(2, tool, -1), (2, tool, 0)]);
 }
 
+/// Asserts that a notification of a file's pages asked for while a READ of the file is parked (as
+/// the read of a handle of the process before asks for one) is not written while the READ waits:
+/// answered (here `EIO`, a bad cell), the READ lets it be written, once with the doubt its `EIO`
+/// asks for; left to a hand-over's successor, it stays unwritten, as is every one asked for after,
+/// and the ones kept are written if the process serves on. Catches the hand-over whose old process
+/// could not end: its notification waited on the page of a READ it left to the successor, which
+/// could not open the pack the old process held until it ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_notification_of_pages_waits_for_the_parked_reads_of_its_file_and_none_is_written_once_left()
+ {
+    for left in [false, true] {
+        let (live, served, session) = served(&format!("nodefs-served-held-{left}")).await;
+        let notified = Arc::new(Recorder::default());
+        let device: Arc<dyn ReplyDevice> = notified.clone();
+        live.core.pages().notify_through(device).unwrap();
+        let pack = session.tree().unwrap().image().packs()[0].id.clone();
+        served.engine.park(pack.clone());
+        let core = Arc::clone(&live.core);
+        let front = Arc::new(live.on_core(move |_| Front::over(&core)).await);
+        let core = Arc::clone(&live.core);
+        let reading = Arc::clone(&front);
+        let tool = live
+            .on_core(move |_| {
+                let tool = walk(&core, &["jobs", "bin", "tool"]);
+                let fh = reading.open(tool);
+                assert_eq!(reading.read(2, tool, fh, 4096), Handled::Parked);
+                tool
+            })
+            .await;
+        until(|| served.engine.parked(&pack) == 1);
+        let pages = live.core.pages();
+        pages.distrust(tool);
+        pages.settled();
+        let told = || notified.take().iter().map(dropped).collect::<Vec<_>>();
+        assert_eq!(told(), [(2, tool, -1)], "left {left}");
+        if left {
+            pages.leave(true);
+            assert_eq!(front.fs.leave_parked(), 1);
+            pages.distrust(tool + 1);
+            pages.settled();
+            assert_eq!(told(), []);
+            pages.leave(false);
+            pages.settled();
+            assert_eq!(told(), [(2, tool, 0), (2, tool + 1, 0)]);
+        } else {
+            served.engine.complete(&pack, WaitOutcome::Eio { cell: 0 });
+            let mut written = Vec::new();
+            until(|| {
+                pages.settled();
+                written.extend(told());
+                !written.is_empty()
+            });
+            assert_eq!(written, [(2, tool, 0)]);
+            assert_eq!(front.device.take(), [(EIO, vec![])]);
+        }
+    }
+}
+
 /// Asserts that the node's mount does not read a file of a tree whose session reads in this
 /// process (the NFS front's): the open names the session, and the READ is answered `EIO` by the
 /// core, as any READ of a served file that does not go through a session of the mount protocol.

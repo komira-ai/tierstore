@@ -389,7 +389,9 @@ impl NodeFs {
             core.unreadable(ino, offset, why);
         });
         let bounds = (Some(bound), Some(drain));
-        self.reads = Some(TreeReads::new(Arc::new(path), parker, bounds, Some(say)));
+        let holds = self.core.pages().holds();
+        let reads = TreeReads::new(Arc::new(path), parker, bounds, Some(say)).holding(holds);
+        self.reads = Some(reads);
         Ok(self)
     }
 
@@ -571,6 +573,9 @@ impl Fs for NodeFs {
                 if self.core.read_reopens(arg.fh) {
                     let reads = self.reads.clone();
                     return self.park(move |core| {
+                        // The notifications of the file's pages its adopt asks for wait until this
+                        // READ is answered (`pages.rs`): they would wait on its page.
+                        let _held = core.pages().hold(node);
                         // The handle of the process before is made again first: one made as an
                         // open of a served tree's session is read through it (`core/adopt.rs`).
                         let (replier, read) = match core.adopt_open(node, arg.fh, arg.offset) {

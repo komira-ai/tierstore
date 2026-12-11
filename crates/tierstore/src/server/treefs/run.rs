@@ -486,6 +486,10 @@ impl Running {
         // trees now) is not written. Set after the readers' hand-over, before which a replier
         // dropped unanswered would write `EIO`: an error found between the two is written.
         self.core.leave_errors(parts.serving.resends());
+        // And no notification of pages is written from here: it could wait on the page of a READ
+        // the successor answers, which keeps this process, and the packs it holds, from ending
+        // (`pages.rs`).
+        self.core.pages().leave(parts.serving.resends());
         // The READs still parked are the successor's too: ended here unanswered, so that none
         // holds the hand-off of the trees and of the cache's write role for its own bound.
         self.core.count_left(parts.serving.leave_parked());
@@ -513,6 +517,7 @@ impl Running {
         // The requests still parked are this process's again, and answered as they end; those
         // whose error was left to the successor are asked for again (`core/handing.rs`).
         self.core.leave_errors(false);
+        self.core.pages().leave(false);
         let left = self.core.left() > 0;
         parts.serving.restart(&self.core, &self.settings, left)?;
         parts.control.resume()
