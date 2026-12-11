@@ -73,6 +73,25 @@ fn entries_used_at_the_same_time_are_removed_in_pack_order() {
     assert_eq!(r.used_after, 2 * MIB);
 }
 
+/// Asserts that `evict_from` evicts by the listing it is given, the one its caller counted the use
+/// from, and lists the store no second time: an entry added after the listing is neither counted
+/// nor removed. Catches a pass that lists the store's entries once for its count and again to
+/// evict.
+#[test]
+fn evict_from_evicts_by_the_listing_it_is_given() {
+    let store = TestStore::new();
+    three_unheld(&store);
+    let infos = store.entries();
+    let late = mem(9, 4, 0..4);
+    late.touch(1, 0);
+    store.insert(late);
+    let rig = Rig::plain(store.clone());
+    let r = rig.evictor.evict_from(8 * MIB, infos).unwrap();
+    assert_eq!(*store.removals.lock().unwrap(), [pack(2)]);
+    assert!(store.has(9));
+    assert_eq!((r.used_before, r.used_after), (12 * MIB, 8 * MIB));
+}
+
 #[test]
 fn nothing_is_evicted_when_use_is_at_the_target() {
     let store = TestStore::new();

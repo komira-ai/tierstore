@@ -50,6 +50,11 @@ impl Cell {
         self.stamp.fetch_max(now, Ordering::AcqRel);
     }
 
+    /// The stamp now.
+    pub(crate) fn stamp(&self) -> u64 {
+        self.stamp.load(Ordering::Acquire)
+    }
+
     /// Publishes the item's charge for the scan.
     pub(crate) fn publish(&self, charge: &Charge) {
         self.charge.publish(charge);

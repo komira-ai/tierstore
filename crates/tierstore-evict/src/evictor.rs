@@ -155,6 +155,25 @@ impl Evictor {
     ///
     /// Before the grace window has passed it does nothing and returns [`EvictError::Grace`].
     pub fn evict(&self, target: u64) -> Result<EvictReport, EvictError> {
+        self.evict_by(target, || self.store.entries())
+    }
+
+    /// [`Evictor::evict`] from `infos`, the entries of the store a caller has just listed for its
+    /// own count of the use, so that one pass lists the store's entries once.
+    pub fn evict_from(
+        &self,
+        target: u64,
+        infos: Vec<EntryInfo>,
+    ) -> Result<EvictReport, EvictError> {
+        self.evict_by(target, || infos)
+    }
+
+    /// [`Evictor::evict`] from the entries `infos` lists, once the grace window has passed.
+    fn evict_by(
+        &self,
+        target: u64,
+        infos: impl FnOnce() -> Vec<EntryInfo>,
+    ) -> Result<EvictReport, EvictError> {
         let now_ms = self.clock.now_ms();
         if now_ms < self.grace_until_ms {
             return Err(EvictError::Grace {
@@ -162,7 +181,7 @@ impl Evictor {
                 until_ms: self.grace_until_ms,
             });
         }
-        let infos = self.store.entries();
+        let infos = infos();
         let holds: u64 = infos.iter().map(|i| u64::from(i.holders)).sum();
         self.metrics.holds.set((), holds as f64);
 

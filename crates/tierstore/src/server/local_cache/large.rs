@@ -59,6 +59,7 @@ mod committed;
 mod entries_open;
 mod fetch_limits;
 pub(in crate::server) mod leftovers;
+mod limits;
 pub(crate) mod stack;
 pub(crate) mod upstream;
 mod wants_text;
@@ -83,6 +84,10 @@ mod hand_over_tests;
 mod held_closed_tests;
 #[cfg(test)]
 mod leftovers_tests;
+#[cfg(test)]
+mod limits_tests;
+#[cfg(test)]
+mod named_tests;
 #[cfg(test)]
 mod open_bound_tests;
 #[cfg(test)]

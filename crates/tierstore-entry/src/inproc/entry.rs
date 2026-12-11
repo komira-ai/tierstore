@@ -6,8 +6,8 @@ use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt as _;
 use std::path::Path;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU8, AtomicU32};
+use std::sync::{Arc, Mutex, Weak};
 
 use rustix::fs::FlockOperation;
 use tierstore_fetch_api::cell::{CellByte, CellState, STATE_MASK, Transition};
@@ -20,11 +20,11 @@ use tierstore_fetch_api::ids::{CellRun, HolderId, PackId};
 use tierstore_fetch_api::page::{
     CELL_SHIFT, CounterRegion, GROUP_CELLS, StatePageLayout, epoch_of,
 };
-use tierstore_journal::{
-    BootId, CellStates, DirFiles, EntryFiles, EntryJournal, FileKind, Recovery,
-};
+use tierstore_journal::{BootId, CellStates, DirFiles, EntryFiles, EntryJournal, FileKind};
+use tierstore_limits::{Charge, Lease};
 
 use super::cells::Cells;
+use super::charge::{Charged, charge_of, counts_as_use, use_delta};
 use super::holes::{cells_in, holes};
 use super::{SEQ, lock};
 
@@ -59,6 +59,11 @@ pub(crate) type Files = Arc<DirFiles>;
 /// The process that opened the entry holds the lock for the entry's life (the lock is released
 /// when the last reference drops); another process cannot open the entry, so it reads and evicts
 /// nothing of it (7).
+///
+/// The entry is charged on its store's resource manager for what it holds (`charge.rs`): its
+/// descriptors, the memory of its cells, and the cache's bytes of its cells that count as use,
+/// which each transition of a cell keeps up to date. Its last use is the stamp of that charge. The
+/// charge is released when the last reference drops, after the entry's files have closed.
 #[derive(Debug)]
 pub struct InProcEntry {
     pack: PackId,
@@ -74,7 +79,6 @@ pub struct InProcEntry {
     data_ro: std::fs::File,
     /// The readers of this process (the NFS server's reads, a re-hash), per 16-cell group.
     readers: Box<[AtomicU32]>,
-    last_use: AtomicU64,
     holders: Mutex<BTreeMap<HolderId, u32>>,
     /// The holds of groups ([`tierstore_fetch_api::entry::EntryStore::hold_groups`]).
     groups: GroupHolds,
@@ -82,6 +86,9 @@ pub struct InProcEntry {
     /// Whether the volume releases a punched run inside the file; when it does not,
     /// [`Entry::punch`] refuses and eviction takes whole entries only (5.6 (b)).
     punch: bool,
+    /// The entry's charge and the stamp of its last use. The last field, so it is released after
+    /// every other is dropped: the files, the state memfd and the read-only descriptor first.
+    charged: Charged,
 }
 
 /// The error of `op` on `pack`'s files.
@@ -151,13 +158,17 @@ impl InProcEntry {
     /// store in this one: `flock` is per open file) has locked is [`EntryError::Io`] with the op
     /// `"flock"`. A pack of more than `u32::MAX` cells is [`EntryError::TooLarge`], before any
     /// file is made.
+    ///
+    /// Once every step has succeeded, `register` is called once with the entry, the charge of what
+    /// it holds and its last use, and gives the lease the entry keeps.
     pub(crate) fn open(
         spec: &EntrySpec,
         dir: &Path,
         stem: &str,
         boot: Option<BootId>,
         punch: bool,
-    ) -> Result<(Self, Recovery), EntryError> {
+        register: impl FnOnce(&Weak<Self>, Charge, u64) -> Lease,
+    ) -> Result<Arc<Self>, EntryError> {
         let pack = &spec.pack;
         let layout = StatePageLayout::for_pack(spec.size).ok_or_else(|| EntryError::TooLarge {
             pack: pack.clone(),
@@ -214,7 +225,13 @@ impl InProcEntry {
         #[cfg(target_os = "linux")]
         let data_ro = std::fs::File::open(files.path(FileKind::Data))
             .map_err(io_err(pack, "open data file read-only"))?;
-        let entry = Self {
+        let used = recovery
+            .cells
+            .iter()
+            .filter(|b| counts_as_use(b.state()))
+            .count() as u64;
+        let charge = charge_of(&layout, used);
+        Ok(Arc::new_cyclic(|me| Self {
             pack: pack.clone(),
             size: spec.size,
             layout,
@@ -224,13 +241,30 @@ impl InProcEntry {
             #[cfg(target_os = "linux")]
             data_ro,
             readers: (0..groups).map(|_| AtomicU32::new(0)).collect(),
-            last_use: AtomicU64::new(recovery.last_use),
             holders: Mutex::new(BTreeMap::new()),
             groups: GroupHolds::new(groups),
             attached: Mutex::new(BTreeMap::new()),
             punch,
-        };
-        Ok((entry, recovery))
+            charged: Charged::new(register(me, charge, recovery.last_use), used),
+        }))
+    }
+
+    /// The cells that count as use (`present + claimed + recheck`), as the tally each transition
+    /// keeps.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn used_cells(&self) -> u64 {
+        self.charged.used_cells()
+    }
+
+    /// What the entry is charged now.
+    pub(crate) fn charge(&self) -> Charge {
+        self.charged.charge()
+    }
+
+    /// Releases the entry's charge of the cache's bytes, before it is counted closed.
+    pub(super) fn release_cache_bytes(&self) {
+        self.charged.release_cache_bytes();
     }
 
     /// The path of the entry's `file`.
@@ -283,14 +317,26 @@ impl InProcEntry {
     /// included. Whether it had any.
     pub(crate) fn forget_holder(&self, holder: HolderId) -> bool {
         let region = lock(&self.attached).remove(&holder).is_some();
-        let held = lock(&self.holders).remove(&holder).is_some();
+        let mut holders = lock(&self.holders);
+        let held = holders.remove(&holder).is_some();
         let groups = self.groups.forget(holder);
+        self.mark_held(&holders);
         region || held || groups
     }
 
     /// Holds `groups` (checked by the store) for `holder`: how many no holder held before.
     pub(crate) fn hold_groups(&self, holder: HolderId, groups: &[u32]) -> u32 {
-        self.groups.hold(holder, groups)
+        let holders = lock(&self.holders);
+        let new = self.groups.hold(holder, groups);
+        self.mark_held(&holders);
+        new
+    }
+
+    /// Marks the entry's charge in use while a holder holds it or a group of it (`holders`, the
+    /// entry's holders, locked by the caller so that two changes mark in their order).
+    fn mark_held(&self, holders: &BTreeMap<HolderId, u32>) {
+        self.charged
+            .held(!holders.is_empty() || self.groups.holders_besides(|_| false) > 0);
     }
 
     /// The data file, for reads.
@@ -309,12 +355,18 @@ impl InProcEntry {
     }
 
     /// The CAS of `t` on `cell`, from the byte loaded (the `durable` bit included); whether it
-    /// won. A cell outside the pack never wins.
+    /// won. A cell outside the pack never wins. A won transition into or out of the cells that
+    /// count as use changes the tally of the entry's charge.
     fn cas(&self, cell: u32, t: Transition) -> bool {
-        self.cells.cell(cell).is_some_and(|slot| {
+        let won = self.cells.cell(cell).is_some_and(|slot| {
             slot.fetch_update(SEQ, SEQ, |b| t.apply(CellByte(b)).map(|n| n.0))
                 .is_ok()
-        })
+        });
+        let delta = use_delta(t);
+        if won && delta != 0 {
+            self.charged.shift(delta);
+        }
+        won
     }
 
     /// The state of `cell`, `None` outside the pack.
@@ -333,7 +385,21 @@ impl InProcEntry {
     /// makes in place (`recheck`, which a restart in another boot makes).
     #[cfg(test)]
     pub(crate) fn force(&self, cell: u32, byte: CellByte) {
-        self.slot(cell).unwrap().store(byte.0, SEQ);
+        let was = CellByte(self.slot(cell).unwrap().swap(byte.0, SEQ));
+        self.charged
+            .shift(i64::from(counts_as_use(byte.state())) - i64::from(counts_as_use(was.state())));
+    }
+
+    /// The entry's charge, for the test hook of its release.
+    #[cfg(test)]
+    pub(crate) fn charged(&self) -> &Charged {
+        &self.charged
+    }
+
+    /// The entry's files, held weakly: dropped once the entry and its journal are.
+    #[cfg(test)]
+    pub(crate) fn files_weak(&self) -> std::sync::Weak<DirFiles> {
+        Arc::downgrade(&self.files)
     }
 }
 
@@ -347,7 +413,7 @@ impl CellStates for InProcEntry {
     }
 
     fn last_use(&self) -> u64 {
-        self.last_use.load(SEQ)
+        self.charged.last_use()
     }
 }
 
@@ -518,11 +584,14 @@ impl Entry for InProcEntry {
     }
 
     fn last_use(&self) -> u64 {
-        self.last_use.load(SEQ)
+        self.charged.last_use()
     }
 
+    /// One `fetch_max` on the stamp of the entry's charge, as the touch of any item of the
+    /// manager's list, then the group's epoch from it.
     fn touch(&self, now_ms: u64, group: u32) {
-        let last = self.last_use.fetch_max(now_ms, SEQ).max(now_ms);
+        self.charged.touch(now_ms);
+        let last = self.charged.last_use();
         if let Some(epoch) = self.cells.epoch(group) {
             epoch.store(epoch_of(last), SEQ);
         }
@@ -569,8 +638,11 @@ impl Entry for InProcEntry {
         None
     }
 
+    /// A hold marks the entry's charge in use exactly, until no holder holds it.
     fn hold(&self, holder: HolderId) {
-        *lock(&self.holders).entry(holder).or_default() += 1;
+        let mut holders = lock(&self.holders);
+        *holders.entry(holder).or_default() += 1;
+        self.mark_held(&holders);
     }
 
     fn release(&self, holder: HolderId) -> bool {
@@ -582,6 +654,7 @@ impl Entry for InProcEntry {
         if *count == 0 {
             holders.remove(&holder);
         }
+        self.mark_held(&holders);
         true
     }
 
