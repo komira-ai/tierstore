@@ -9,15 +9,16 @@ use tierstore_format::ids::DriveId;
 
 use crate::groups::group;
 use crate::labels::{
-    AdmissionReason, BudgetReason, FuseOp, GetKind, ListRefusal, PackLostPhase, ReadWaitCause,
-    Ready, SizeClass, TransportMode,
+    AdmissionReason, BudgetReason, Device, FuseOp, GetKind, ListRefusal, PackLostPhase,
+    ReadWaitCause, Ready, SizeClass, TransportMode,
 };
 use crate::{CounterVec, GaugeVec, HistogramVec, StateSetVec};
 
 group! {
     /// The fetch engine and its budget (section 4): waits, load, controller state, tail control,
     /// GET counts, efficiency, read waits and lost fills. `{drive}` is any drive
-    /// of the cluster the engine reads from.
+    /// of the cluster the engine reads from; on `drive_permits` and `drive_decrease_state` it is a
+    /// device of the budget, a hot device too (`hot-<node>`).
     Fetch {
         part_permit_wait_seconds: HistogramVec<Class> = "part_permit_wait_seconds",
             "Time a part waited for its budget permits (drive, storage node and client ceiling).",
@@ -46,10 +47,10 @@ group! {
             "Why the controller last moved a permit count or the ceiling: 1 for the reason, 0 for the others.";
         budget_ladder_step: GaugeVec<()> = "budget_ladder_step",
             "The step of the client ceiling's decrease ladder: 0 none, 1 fewer parts, 2 a smaller part size.";
-        drive_permits: GaugeVec<DriveId> = "drive_permits",
-            "The permits of a drive (per_drive_max).";
-        drive_decrease_state: GaugeVec<DriveId> = "drive_decrease_state",
-            "The step of a drive's decrease ladder: 0 none, 1 permits lowered, 2 pacing.";
+        drive_permits: GaugeVec<Device> = "drive_permits",
+            "The permits of a device of the budget (at most per_drive_max).";
+        drive_decrease_state: GaugeVec<Device> = "drive_decrease_state",
+            "The step of a device's decrease ladder: 0 none, 1 permits lowered, 2 pacing.";
         win_goodput: GaugeVec<()> = "win_goodput",
             "Goodput of the last controller window, in bytes per second.";
         win_p95: GaugeVec<()> = "win_p95",

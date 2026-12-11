@@ -105,6 +105,7 @@ use tierstore_journal::{BootId, CommitPolicy, Committer};
 use tierstore_metrics::labels::GetKind as GetLabel;
 use tierstore_metrics::{Cache, CopyGeneration, Fetch, FetchEngineConfig, Metrics};
 
+use super::budget_shown::Timed;
 use super::committed::{Committed, Wake};
 use super::leftovers::Leftovers;
 use super::upstream::S3Upstream;
@@ -482,11 +483,13 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
     let pool = pool.map_err(|error| format!("the hash pool of the new cache: {error}"))?;
     let registry = Metrics::new(VERSION);
     let cache = registry.node_cache().cache;
+    let fetch = registry.fetch_engine(&FetchEngineConfig { drives: Vec::new() });
+    let timed = Timed::new(client.clone(), timer.clone(), fetch.fetch.clone());
     let engine = Arc::new(FetchEngine::new(
         EngineParts {
             store: entries.clone(),
             upstream: parts.upstream.clone(),
-            budget: Arc::new(client.clone()),
+            budget: Arc::new(timed),
             verifier: Arc::new(pool),
             timer,
             // The engine's dirty bytes and writeback stalls count into the node cache's families.
@@ -495,7 +498,6 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         engine_config(),
         &tokio::runtime::Handle::current(),
     ));
-    let fetch = registry.fetch_engine(&FetchEngineConfig { drives: Vec::new() });
     let served_parts = ServedParts {
         entries: entries.clone(),
         store: store.clone(),
@@ -984,13 +986,6 @@ impl Exported {
             .store_copy_generation_mismatch_total
             .add((), mismatched);
         *seen = now;
-        let snapshot = self.budget.snapshot();
-        self.fetch
-            .budget_ceiling_parts
-            .set((), f64::from(snapshot.ceiling));
-        self.fetch
-            .parts_in_flight
-            .set((), f64::from(snapshot.parts_in_flight));
-        self.fetch.budget_reason.set((), snapshot.reason);
+        super::budget_shown::show(&self.fetch, &self.budget.snapshot());
     }
 }
