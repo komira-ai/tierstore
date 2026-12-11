@@ -330,10 +330,10 @@ async fn a_served_read_of_a_bad_cell_is_eio_and_has_the_kernel_drop_the_file() {
     assert_eq!(told, [(2, tool, -1), (2, tool, 0)]);
 }
 
-/// Asserts that a notification of a file's pages asked for while a READ of the file is parked (as
-/// the read of a handle of the process before asks for one) is not written while the READ waits:
-/// answered (here `EIO`, a bad cell), the READ lets it be written, once with the doubt its `EIO`
-/// asks for; left to a hand-over's successor, it stays unwritten, as is every one asked for after,
+/// Asserts that a notification of a file's pages asked for while a READ of the file is parked (here
+/// a doubt: the open vouched for the pages, so a distrust asks for none) is not written while the
+/// READ waits: answered (here `EIO`, a bad cell), the READ lets it be written, once, the doubt its
+/// `EIO` asks for being the same; left to a hand-over's successor, it stays unwritten, as is every one asked for after,
 /// and the ones kept are written if the process serves on. Catches the hand-over whose old process
 /// could not end: its notification waited on the page of a READ it left to the successor, which
 /// could not open the pack the old process held until it ended.
@@ -361,7 +361,7 @@ async fn a_notification_of_pages_waits_for_the_parked_reads_of_its_file_and_none
             .await;
         until(|| served.engine.parked(&pack) == 1);
         let pages = live.core.pages();
-        pages.distrust(tool);
+        assert!(pages.doubt(tool));
         pages.settled();
         let told = || notified.take().iter().map(dropped).collect::<Vec<_>>();
         assert_eq!(told(), [(2, tool, -1)], "left {left}");
