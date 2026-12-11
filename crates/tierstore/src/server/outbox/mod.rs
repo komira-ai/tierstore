@@ -40,6 +40,8 @@ mod floor_tests;
 pub(crate) mod format;
 #[cfg(test)]
 mod format_tests;
+#[cfg(test)]
+mod hand_tests;
 pub(crate) mod lanes;
 #[cfg(test)]
 mod lanes_tests;

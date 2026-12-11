@@ -14,8 +14,11 @@
 //!   keeps the descriptor, disarmed, so that nothing of this process unlocks it. The trees served
 //!   from the read path are handed over too (`served/hand.rs`): their sessions end and the read
 //!   path's store lets go of the entries nothing uses, so that the successor can open their packs.
+//!   The outbox, if the cache has one, takes no write and starts no copy from `ready` on either
+//!   (`outbox_slot.rs`).
 //!   Then [`LocalCache::writes_ended`] returns once no write it started is running and that let-go
-//!   is done, and the conversation says `written`.
+//!   is done, and the outbox is handed over: its lane files synced, no copy in flight
+//!   (`docs/design/ack-levels.md` 6.5); and the conversation says `written`.
 //! - **A successor that dies after `ready`** leaves this process the lock's only holder; it
 //!   unlocks ([`LocalCache::unlock_handed`]) so that the successor started again takes the lock at
 //!   its next tick.
@@ -32,6 +35,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::server::lock::Received;
+use crate::server::outbox::node::Outbox;
 
 use super::super::evict::joined;
 use super::super::{Inner, LocalCache, locked};
@@ -96,12 +100,17 @@ impl LocalCache {
     /// the lock since the offer does not take it back); a lock it held is kept, disarmed, so that
     /// the end of this process closes it and does not unlock it. A write already under way stops
     /// at its next look, as on a lost lock. The trees served from the read path, if any, are
-    /// handed over (`ServedTrees::hand_over`), which lets go of the entries nothing uses.
+    /// handed over (`ServedTrees::hand_over`), which lets go of the entries nothing uses. The
+    /// outbox, if one is attached, takes no write and starts no copy from here (`Outbox::stop`).
     pub(in crate::server) fn hand_writes(&self) {
         let inner = &self.inner;
         inner.save_pins(true);
         let hold = &inner.hold;
         let mut standing = locked(&hold.standing);
+        // Under the standing: an outbox is attached before this and stopped here, or refused.
+        if let Some(outbox) = inner.outbox.get() {
+            outbox.stop();
+        }
         let before = std::mem::replace(&mut *standing, Standing::Waiting);
         *standing = Standing::Handed(match before {
             Standing::Holding(mut file) => {
@@ -130,12 +139,19 @@ impl LocalCache {
     /// of file times, the pins file, a scrub's removal of a damaged object) look at the mode before
     /// each file they write, as on a lost lock, so what is left of them is the step under way.
     ///
+    /// Then the outbox, if one is attached, is handed over (`Outbox::hand_over`): its writes on
+    /// their way have ended, its lane files are synced, and its copies in flight have answered,
+    /// or were cut at the end of the drain.
+    ///
     /// Stderr says how long the writes took to end and the saved index to be written: the part of
     /// the successor's read-only window that is this process's.
     pub(in crate::server) async fn writes_ended(&self) {
         let started = self.inner.clock.now();
         while self.inner.writing() {
             tokio::time::sleep(WRITES_LOOK).await;
+        }
+        if let Some(outbox) = self.outbox() {
+            outbox.hand_over().await;
         }
         let ended = self.inner.clock.now();
         // Nothing changes the directory from here: the index the successor loads at its take of
@@ -150,6 +166,26 @@ impl LocalCache {
             ended.saturating_sub(started),
             saved.saturating_sub(ended),
         );
+    }
+
+    /// Makes `outbox` the one the S3 front writes behind into, if the cache holds its lock: whether
+    /// this call attached it. It is refused, and said on stderr, when one is attached already, or
+    /// when the cache does not hold the lock (it handed it over or lost it while the outbox was
+    /// opened); the outbox is then dropped unrun, its directory left to the process that holds
+    /// the lock. The check is made under the cache's standing, which a hand-over's `ready` and the
+    /// loss of the lock change, so an outbox is attached before either and stopped by it, or not
+    /// at all.
+    pub(in crate::server) fn attach_outbox(&self, outbox: Arc<Outbox>) -> bool {
+        let inner = &self.inner;
+        let standing = locked(&inner.hold.standing);
+        let attached = inner.read_write() && inner.outbox.set(outbox).is_ok();
+        drop(standing);
+        if !attached {
+            tracing::warn!(
+                "tierstore: outbox: not attached: the cache does not hold its lock any more, or has an outbox already"
+            );
+        }
+        attached
     }
 
     /// Unlocks the lock this cache handed over, for every descriptor of it: its successor is gone,
