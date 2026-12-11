@@ -504,10 +504,15 @@ async fn read_admitted(
         return Err(Stage::Refused(format!("{what} is over {most} bytes")));
     };
     let (opened, room) = match lists::now(&shared.store, size) {
-        Some(room) => (opened, room),
+        Some(room) => {
+            job.timings.progress.set(Doing::Read, shared.cache.now_ms());
+            (opened, room)
+        }
         None => {
             drop(opened);
             let room = admission(shared, job, size).await?;
+            // Admitted: the list is read from here, the second answer's wait included.
+            job.timings.progress.set(Doing::Read, shared.cache.now_ms());
             match open(shared, key, what).await? {
                 Some(again) if again.served() == size => (again, room),
                 again => {
@@ -520,7 +525,6 @@ async fn read_admitted(
         }
     };
     laps.lap(Step::Turn);
-    job.timings.progress.set(Doing::Read, shared.cache.now_ms());
     let admitted = Admitted::new(room, shared.counts.enter());
     let mut body = opened.body;
     let mut bytes = Vec::with_capacity(len);

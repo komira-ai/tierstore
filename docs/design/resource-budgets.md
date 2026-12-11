@@ -67,8 +67,8 @@ tierstore crate, no clock, no I/O, no unsafe. The reads of the operating system 
 
 One process-wide `Manager` (a cheap `Clone` over an `Arc`). Its parts:
 
-- **`Resource`**: a closed enum that names every resource from the first pull request, so the
-  list does not change later: `Descriptors`, `Memory`, `CacheDisk`, `CacheReserved`, `PutDirs`,
+- **`Resource`**: a closed enum that names every resource; new ones are added at its end:
+  `Descriptors`, `Memory`, `CacheDisk`, `CacheReserved`, `PutDirs`,
   `StagedFiles`, `CommittedNames`, `S3Connections`, `FrontConnections`, `Placements`, `Sources`,
   `Attachments`, `TreeSpans`, `TreePins`, `KnownDirs`, `LetGoRecord`, `TreeReads`,
   `DetachedSlots`, `RecordBytes`, `IdleTreeBytes`, `ConcurrentReadBytes`, `FetchBufferBytes`, and
