@@ -294,6 +294,25 @@ fn set_in_use_adds_a_sampled_part() {
     assert_eq!((row.in_use, row.in_use_peak), (2, 7));
 }
 
+/// `held` says what the account holds as reservations and fixed leases come and go, and reads it
+/// without the manager's lock. Catches a holder (the cache's admission) whose gauge of the bytes
+/// reserved disagrees with the account, and a read that takes the lock on every release.
+#[test]
+fn held_follows_the_account_and_takes_no_lock() {
+    let m = manager(&[(CacheReserved, 1000)]);
+    let locks = m.inner_locks();
+    let reserved = m.try_reserve(&Charge::of(CacheReserved, 300)).unwrap();
+    assert_eq!(m.held(CacheReserved), 300);
+    let lease = m.fixed(Charge::of(CacheReserved, 50));
+    assert_eq!(m.held(CacheReserved), 350);
+    assert_eq!(m.held(CacheDisk), 0, "another account");
+    drop(reserved);
+    assert_eq!(m.held(CacheReserved), 50);
+    drop(lease);
+    assert_eq!(m.held(CacheReserved), 0);
+    assert_eq!(m.inner_locks(), locks, "no read or release took the lock");
+}
+
 /// A bound set after the manager is made takes the place of the builder's: the budget, the
 /// thousandths of it a reservation may fill, and the source the export names, for a resource
 /// nothing had charged. A fixed lease is charged past the admission limit, and a lower bound set

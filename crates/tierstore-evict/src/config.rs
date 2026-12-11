@@ -14,11 +14,11 @@ pub const CELL_BYTES: u64 = 1 << CELL_SHIFT;
 /// both profiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EvictConfig {
-    /// The cache's byte budget.
+    /// The cache's byte budget. Admitted jobs may hold 900 thousandths of it (section 7's
+    /// `0.9 x budget`): the admission limit of the resource manager's account of the bytes
+    /// reserved (`tierstore_limits::Resource::CacheReserved`), which [`Admission`](crate::Admission)
+    /// charges.
     pub budget_bytes: u64,
-    /// The share of the budget, in thousandths, that admitted jobs may hold (900: section 7's
-    /// `0.9 x budget`).
-    pub admit_permille: u64,
     /// How long the evictor waits for a group's readers to leave before it puts the group's
     /// cells back `present` (`evict_wait`, 2 s; 5.1 step 3), in milliseconds of the injected
     /// clock.
@@ -29,8 +29,6 @@ pub struct EvictConfig {
 }
 
 impl EvictConfig {
-    /// The share of the budget admitted jobs may hold (section 7).
-    pub const ADMIT_PERMILLE: u64 = 900;
     /// `evict_wait` (5.1).
     pub const EVICT_WAIT_MS: u64 = 2_000;
     /// The grace window (section 7).
@@ -41,16 +39,8 @@ impl EvictConfig {
     pub const fn new(budget_bytes: u64) -> Self {
         Self {
             budget_bytes,
-            admit_permille: Self::ADMIT_PERMILLE,
             evict_wait_ms: Self::EVICT_WAIT_MS,
             grace_ms: Self::GRACE_MS,
         }
-    }
-
-    /// The bytes admitted jobs may hold: `budget x admit_permille / 1000`, rounded down.
-    #[must_use]
-    pub fn admit_limit(&self) -> u64 {
-        let limit = u128::from(self.budget_bytes) * u128::from(self.admit_permille) / 1000;
-        u64::try_from(limit).unwrap_or(u64::MAX)
     }
 }

@@ -3651,6 +3651,7 @@ dependencies = [
  "tierstore-entry",
  "tierstore-fetch-api 0.1.0",
  "tierstore-journal",
+ "tierstore-limits",
  "tierstore-metrics",
  "tierstore-testkit",
 ]
