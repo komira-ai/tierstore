@@ -39,6 +39,11 @@ target when the generated table no longer matches them, and prints `buildrules s
 lock, either run `buildrules sync` and commit what it wrote, or take the patch the farm lane
 offers (below).
 
+The same comparison runs without Buck2 in CI's required `lint` job
+(`cargo test -p xtask --test buildrules_table`), so a pull request whose table is stale is red
+in a required check and does not merge, though the farm lane is advisory. It names each file whose
+SHA-256 is not the one the table records.
+
 ### A stale table in a pull request
 
 When the build of `farm.yml` fails, four more steps of the same job, as buildrules' docs/how.md

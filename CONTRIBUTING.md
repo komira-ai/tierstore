@@ -28,7 +28,8 @@ check: they are reported separately and never block a pull request. See [docs/ci
 The same workspace also builds with Buck2 through buildrules on the build farm (`farm.yml`, advisory; [docs/farm.md](docs/farm.md)).
 Cargo stays the build of record and ignores what buildrules adds. After a change to a `Cargo.toml` or `Cargo.lock`, the
 generated files (`buildrules.lock.bzl`, `buildrules.bzl`, `third_party/buildrules/`) must be regenerated: the farm lane's
-`//:check` fails while they no longer match the manifests. You need not run `buildrules sync` yourself: push the change
+`//:check` fails while they no longer match the manifests, and so does CI's required `lint` job, which makes the same
+comparison without Buck2 (`cargo test -p xtask --test buildrules_table`). You need not run `buildrules sync` yourself: push the change
 with the `Cargo.lock` cargo writes for it, and when the farm lane fails it regenerates the files on the farm and offers
 them as the artifact `sync-patch`. Its summary prints the two commands that take it, run at the root of a checkout of
 the pull request's branch, merged with `main` (the run builds that merge); commit what they change and push. Running `buildrules sync` and committing what it writes
