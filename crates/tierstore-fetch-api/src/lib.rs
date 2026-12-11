@@ -13,6 +13,9 @@
 //! - [`entry`]: `StateView`, `ReaderCounters`, `HolderCounters` (the server's view of a holder's
 //!   counter memfd), `Entry` (cells, journaled `punch`, `counts`, `touch`, `read_cell`, `fds`) and
 //!   `EntryStore` (`attach`, `register_holder`, `drop_holder`, `entries`) (5.1, 5.6, 7, 8).
+//! - [`holds`]: the holds of 16-cell groups by holder that every entry store keeps
+//!   (`GroupHolds` for an open entry, `NamedHolds` for packs not open), so no let-go takes what a
+//!   holder will read.
 //! - [`list`]: `ListL2` and `ListVersionUnsupported` (section 3).
 //! - [`verify`]: `Verifier`, the hash pool's interface (3.3, 4.7).
 //! - [`upstream`]: `Upstream` and what a location, a part request and a part response carry
@@ -35,6 +38,7 @@ pub mod clock;
 pub mod engine;
 pub mod entry;
 pub mod fake;
+pub mod holds;
 pub mod ids;
 pub mod list;
 pub mod page;

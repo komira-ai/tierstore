@@ -99,6 +99,18 @@ fn drive(store: &dyn EntryStore) -> Vec<String> {
     // entry (a wrapper that does not pass the call on) releases it here.
     seen.push(format!("{}", store.drop_holder_on(HolderId(4), &[])));
     seen.push(format!("{}", store.drop_holder(HolderId(4))));
+    seen.push(format!(
+        "{:?} {} {}",
+        store.hold_groups(HolderId(5), &spec, &[0]),
+        entry.group_held(0),
+        entry.holders()
+    ));
+    seen.push(format!("{:?}", store.remove(&pack)));
+    seen.push(format!(
+        "{} {}",
+        store.drop_holder(HolderId(5)),
+        entry.group_held(0)
+    ));
     seen.push(format!("{:?}", store.remove(&pack)));
     seen.push(format!("{:?}", store.get(&pack).is_some()));
     seen
@@ -108,14 +120,15 @@ fn drive(store: &dyn EntryStore) -> Vec<String> {
 /// one by one: open, get, packs, claim, publish, abandon, the state, a read, a read into a
 /// buffer, mark bad, settle,
 /// the evictor's steps and its punch, the readers, touch, the descriptors, holds, a commit,
-/// the entries, the holders' calls and a removal.
+/// the entries, the holders' calls, a hold of a group (which a removal then refuses) and a
+/// removal.
 #[test]
 fn every_call_is_passed_to_what_it_wraps_and_gives_what_it_gives() {
     let bare = MemEntryStore::new();
     let (store, _, _) = committed();
     let wrapped = drive(&store);
     assert_eq!(wrapped, drive(&bare));
-    assert_eq!(wrapped.len(), 25);
+    assert_eq!(wrapped.len(), 28);
 }
 
 /// Asserts that a publish is told to the committer, and that one that fails (bytes of another

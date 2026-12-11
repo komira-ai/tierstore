@@ -87,6 +87,8 @@ mod front_tests;
 #[cfg(test)]
 mod hand_over_tests;
 #[cfg(test)]
+mod held_closed_tests;
+#[cfg(test)]
 mod leftovers_tests;
 #[cfg(test)]
 mod limits_tests;
@@ -94,6 +96,8 @@ mod limits_tests;
 mod named_tests;
 #[cfg(test)]
 mod open_bound_tests;
+#[cfg(test)]
+mod placement_holds_tests;
 #[cfg(test)]
 mod pooled_tests;
 #[cfg(test)]

@@ -402,8 +402,12 @@ impl TreeStore {
                 let _ = shared.pin(info);
             }
         }
-        // The state read replaces the one before, whose placements' slots are released with it.
-        *shared.lock() = state;
+        // The state read replaces the one before, whose placements' slots are released with it;
+        // the holds of the placements on their packs follow (`named.rs`).
+        let mut guard = shared.lock();
+        *guard = state;
+        shared.hold_placements(&guard);
+        drop(guard);
         shared.warn_if_over();
         Ok(())
     }

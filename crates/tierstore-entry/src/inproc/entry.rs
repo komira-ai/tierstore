@@ -15,6 +15,7 @@ use tierstore_fetch_api::entry::{
     CellCounts, ClaimedCell, CommitReport, Entry, EntryError, EntryFds, EntrySpec, EvictStep,
     HolderCounters, PunchReport, ReaderCounters, Settle, StateView,
 };
+use tierstore_fetch_api::holds::GroupHolds;
 use tierstore_fetch_api::ids::{CellRun, HolderId, PackId};
 use tierstore_fetch_api::page::{
     CELL_SHIFT, CounterRegion, GROUP_CELLS, StatePageLayout, epoch_of,
@@ -80,6 +81,8 @@ pub struct InProcEntry {
     /// The readers of this process (the NFS server's reads, a re-hash), per 16-cell group.
     readers: Box<[AtomicU32]>,
     holders: Mutex<BTreeMap<HolderId, u32>>,
+    /// The holds of groups ([`tierstore_fetch_api::entry::EntryStore::hold_groups`]).
+    groups: GroupHolds,
     attached: Mutex<BTreeMap<HolderId, Attached>>,
     /// Whether the volume releases a punched run inside the file; when it does not,
     /// [`Entry::punch`] refuses and eviction takes whole entries only (5.6 (b)).
@@ -236,6 +239,7 @@ impl InProcEntry {
             data_ro,
             readers: (0..groups).map(|_| AtomicU32::new(0)).collect(),
             holders: Mutex::new(BTreeMap::new()),
+            groups: GroupHolds::new(groups),
             attached: Mutex::new(BTreeMap::new()),
             punch,
             charged: Charged::new(register(me, charge, recovery.last_use), used),
@@ -306,14 +310,30 @@ impl InProcEntry {
         self.hold(holder);
     }
 
-    /// The lifeline of `holder` hung up: forgets its region and every hold of it. Whether it had
-    /// either.
+    /// The lifeline of `holder` hung up: forgets its region and every hold of it, those of groups
+    /// included. Whether it had any.
     pub(crate) fn forget_holder(&self, holder: HolderId) -> bool {
         let region = lock(&self.attached).remove(&holder).is_some();
         let mut holders = lock(&self.holders);
         let held = holders.remove(&holder).is_some();
-        self.charged.held(!holders.is_empty());
-        region || held
+        let groups = self.groups.forget(holder);
+        self.mark_held(&holders);
+        region || held || groups
+    }
+
+    /// Holds `groups` (checked by the store) for `holder`: how many no holder held before.
+    pub(crate) fn hold_groups(&self, holder: HolderId, groups: &[u32]) -> u32 {
+        let holders = lock(&self.holders);
+        let new = self.groups.hold(holder, groups);
+        self.mark_held(&holders);
+        new
+    }
+
+    /// Marks the entry's charge in use while a holder holds it or a group of it (`holders`, the
+    /// entry's holders, locked by the caller so that two changes mark in their order).
+    fn mark_held(&self, holders: &BTreeMap<HolderId, u32>) {
+        self.charged
+            .held(!holders.is_empty() || self.groups.holders_besides(|_| false) > 0);
     }
 
     /// The data file, for reads.
@@ -619,7 +639,7 @@ impl Entry for InProcEntry {
     fn hold(&self, holder: HolderId) {
         let mut holders = lock(&self.holders);
         *holders.entry(holder).or_default() += 1;
-        self.charged.held(true);
+        self.mark_held(&holders);
     }
 
     fn release(&self, holder: HolderId) -> bool {
@@ -631,13 +651,18 @@ impl Entry for InProcEntry {
         if *count == 0 {
             holders.remove(&holder);
         }
-        self.charged.held(!holders.is_empty());
+        self.mark_held(&holders);
         true
     }
 
     fn holders(&self) -> u32 {
+        let holders = lock(&self.holders);
         // One map entry per distinct holder; holder ids are per mount session and Prepare.
-        lock(&self.holders).len() as u32
+        holders.len() as u32 + self.groups.holders_besides(|h| holders.contains_key(h))
+    }
+
+    fn group_held(&self, group: u32) -> bool {
+        self.groups.is_held(group)
     }
 
     /// The journal's commit ([`EntryJournal::commit_batch`]): one `F_FULLFSYNC` (macOS) or

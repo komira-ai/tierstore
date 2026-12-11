@@ -28,6 +28,9 @@ pub(crate) enum Step {
     /// of a let-go in flight; or an open whose entry's charge does not fit the store's budget,
     /// once room was made, waits for one of them to end.
     AwaitsCloses,
+    /// A removal of closed entries reads the pack of the entry `stem` from its snapshot, out of
+    /// the map of entries.
+    ReadsPack(std::path::PathBuf),
     /// A drop of a holder ([`super::InProcStore`]'s `drop_holder` or `drop_holder_on`) forgets
     /// the holder on the entry of `pack`.
     Forgets(PackId),

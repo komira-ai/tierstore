@@ -2,7 +2,8 @@
 //! store): it visits the entry of each named pack alone, under the map of entries, and takes no
 //! reference to any other entry, so an idle entry of another mount still looks unused (one
 //! reference, the map's) while a mount closes. It forgets the holder's counters, its region and
-//! its holds on each named entry; a pack with no entry, or an empty list, releases nothing.
+//! its holds on each named entry, and its holds by name of each named pack that is not open
+//! ([`EntryStore::hold_groups`]); a pack with neither, or an empty list, releases nothing.
 //!
 //! Each visit is seen as an explicit step of the store's test hooks ([`Step::Forgets`]): no test
 //! races the drop.
@@ -10,7 +11,9 @@
 //! Catches: a drop that walks (and clones) every open entry for each mount that closes, which
 //! makes the idle entries of other mounts look in use while it runs; one that releases an entry
 //! it was not given, or misses one it was; one that keeps the holder's counters, or counts a pack
-//! named twice or one with no entry.
+//! named twice or one with no entry; one that leaves a closing mount's hold by name of a pack it
+//! named, which would keep that pack's closed entry for good, or ends one of a pack it did not name
+//! or of another holder.
 
 use std::sync::{Arc, Mutex};
 
@@ -20,7 +23,7 @@ use tierstore_fetch_api::ids::{HolderId, PackId};
 use tierstore_fetch_api::page::CounterRegion;
 use tierstore_testkit::dir::TestDir;
 
-use super::{BOOT, MIB, open, pack, scratch, store};
+use super::{BOOT, MIB, open, pack, scratch, spec, store};
 use crate::inproc::fold_hooks::Step;
 use crate::inproc::{InProcEntry, InProcStore};
 
@@ -178,4 +181,37 @@ fn holder_is_forgotten_on_each_named_pack() {
     assert_eq!(rig.entry("a").group_readers(0), 2);
     assert!(unknown_holder(rig.attach("d", 1, 0), 1));
     assert_eq!(rig.store.drop_holder_on(HolderId(1), &named), 0);
+}
+
+/// Asserts that a drop of a holder on named packs ends its group holds on the named open entries
+/// and its holds by name of the named packs that are not open, each counted once, and keeps its
+/// hold by name of a pack not named and another holder's hold by name of a named pack.
+#[test]
+fn drop_holder_on_ends_the_holds_by_name_of_the_named_packs_alone() {
+    let rig = Rig::new("drop-on-by-name");
+    let hold = |id, name| rig.store.hold_groups(HolderId(id), &spec(name, MIB), &[0]);
+    assert_eq!(hold(1, "a").unwrap(), 1);
+    for name in ["y", "z"] {
+        assert_eq!(
+            hold(1, name).unwrap(),
+            1,
+            "{name}, not open, is held by name"
+        );
+    }
+    assert_eq!(hold(2, "z").unwrap(), 0, "a group held already");
+
+    let named = packs(&["a", "z", "z"]);
+    assert_eq!(rig.store.drop_holder_on(HolderId(1), &named), 2);
+    assert_eq!(rig.visited(), packs(&["a"]), "no entry for a pack not open");
+    assert_eq!(rig.entry("a").holders(), 0);
+    assert_eq!(hold(3, "z").unwrap(), 0, "holder 2 still holds z");
+    assert_eq!(
+        hold(3, "y").unwrap(),
+        0,
+        "y was not named: holder 1 still holds it"
+    );
+    assert_eq!(rig.store.drop_holder_on(HolderId(2), &packs(&["z"])), 1);
+    assert_eq!(rig.store.drop_holder_on(HolderId(3), &packs(&["z"])), 1);
+    assert_eq!(hold(4, "z").unwrap(), 1, "no holder of z is left");
+    assert_eq!(rig.store.drop_holder(HolderId(1)), 1, "its hold of y");
 }

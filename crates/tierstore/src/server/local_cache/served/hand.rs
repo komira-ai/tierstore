@@ -47,7 +47,7 @@
 //! takes the evictor lock: through the overlap, its admission refused jobs as more than the device
 //! could give while the cache held what would make the room. This instance stays the evictor until
 //! it exits: its passes remove what it let go of as any closed entries, but keep those of the packs
-//! its tree store's live placements name (`trees/named.rs`), so a job whose mount the hand-over
+//! its tree store's live placements hold (`trees/named.rs`), so a job whose mount the hand-over
 //! ended finds its packs on the volume when the successor opens them again.
 //!
 //! [`InProcStore::drop_unused`]: tierstore_entry::inproc::InProcStore::drop_unused
@@ -56,9 +56,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tierstore_entry::inproc::KeepPacks;
+use tierstore_entry::inproc::InProcStore;
+use tierstore_fetch_api::ids::HolderId;
 
-use super::{Reads, ServeError, ServedTrees, lock};
+use super::{FIRST_HOLDER, Reads, ServeError, ServedTrees, lock};
 use crate::server::local_cache::large::stack::say_round;
 
 /// A flag cleared when this is dropped.
@@ -110,11 +111,16 @@ impl ServedTrees {
         }));
     }
 
-    /// Has each removal of the store's closed entries ask `keep` which packs' entries it keeps
-    /// ([`InProcStore::keep_packs`](tierstore_entry::inproc::InProcStore::keep_packs)): the tree
-    /// store's, once it has read its placements (`trees/named.rs`).
-    pub(in crate::server) fn keep_packs(&self, keep: KeepPacks) {
-        self.store.keep_packs(keep);
+    /// The read path's store, in which the tree store's placements hold their packs
+    /// (`trees/named.rs`).
+    pub(in crate::server) fn store(&self) -> &Arc<InProcStore> {
+        &self.store
+    }
+
+    /// A holder of packs that no session of the trees is: a placement of the tree store
+    /// (`trees/named.rs`). Counted up with the sessions' holders, so it is none of theirs.
+    pub(in crate::server) fn new_holder(&self) -> HolderId {
+        HolderId(FIRST_HOLDER + self.next.fetch_add(1, Ordering::Relaxed))
     }
 
     /// Whether the trees are handed over ([`Self::hand_over`]).
