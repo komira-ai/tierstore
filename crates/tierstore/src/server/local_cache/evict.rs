@@ -29,6 +29,23 @@ pub struct Pass {
     pub pin_skips: usize,
 }
 
+/// A start of a mount that has not yet pinned again what the cache holds of its trees: while one
+/// lives, no pass of the eviction evicts ([`LocalCache::defer_eviction`]). Dropping it ends it.
+#[must_use = "the eviction is deferred only while it lives"]
+pub(in crate::server) struct Repinning(Arc<Inner>);
+
+impl Drop for Repinning {
+    fn drop(&mut self) {
+        self.0.repinning.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl std::fmt::Debug for Repinning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Repinning")
+    }
+}
+
 /// Clears the flag of a running pass when the pass ends, however it ends.
 struct Running<'a>(&'a AtomicBool);
 
@@ -209,6 +226,15 @@ pub(super) fn joined<T>(done: Result<T, JoinError>, what: &str) -> Option<T> {
 }
 
 impl LocalCache {
+    /// Defers every pass of the eviction, of the loop, of a fill and for room, until the
+    /// [`Repinning`] given is dropped: a start of a mount takes it before it makes its
+    /// attachments again, and drops it once it has pinned again what the cache holds of them, or
+    /// given that up (`treefs/core/live.rs`).
+    pub(in crate::server) fn defer_eviction(&self) -> Repinning {
+        self.inner.repinning.fetch_add(1, Ordering::SeqCst);
+        Repinning(Arc::clone(&self.inner))
+    }
+
     /// One pass of the eviction now (see the module docs).
     #[must_use]
     pub fn evict(&self) -> Pass {

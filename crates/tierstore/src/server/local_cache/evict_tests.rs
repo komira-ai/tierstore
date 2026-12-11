@@ -403,3 +403,23 @@ async fn a_pass_that_panicked_leaves_the_passes_after_it_running() {
     assert_eq!(rig.cache.make_room(130).evicted, 2);
     assert_eq!(rig.cache.held(), (80, 2));
 }
+
+/// Asserts that no pass evicts while a start of a mount defers the eviction: with the free space
+/// down to nothing under a floor of 10 percent, neither the loop's pass nor a pass for room takes
+/// an object while two deferrals live, nor while one of them still does; once both are dropped
+/// the pass frees the floor. Catches a pass that runs before a start has pinned its trees again.
+#[tokio::test]
+async fn no_pass_evicts_while_a_start_defers_the_eviction() {
+    let rig = filled("evict-deferred", 10, 8, 100).await;
+    assert_eq!(rig.cache.held(), (800, 8));
+    rig.disk.set_space(1000, 0);
+    let (first, second) = (rig.cache.defer_eviction(), rig.cache.defer_eviction());
+    assert_eq!(format!("{first:?}"), "Repinning");
+    assert_eq!(rig.cache.evict(), Pass::default());
+    assert_eq!(rig.cache.make_room(500), Pass::default());
+    drop(first);
+    assert_eq!(rig.cache.evict(), Pass::default());
+    assert_eq!(rig.cache.held(), (800, 8));
+    drop(second);
+    assert!(rig.cache.evict().evicted > 0);
+}

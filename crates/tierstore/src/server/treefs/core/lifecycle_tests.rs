@@ -10,8 +10,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::Notify;
-
 use super::pins::PinLocks;
 use super::placed::key_of;
 use super::{AttachError, Core, Errno, Looked};
@@ -65,7 +63,7 @@ fn open_locked(rig: &Rig) -> LocalCache {
 }
 
 /// The cache of a core whose requests wait for the write role: read-only until the test gives it
-/// the role, with the pins the holder before it left.
+/// the role back, with the pins it held before it lost it.
 struct Gate {
     cache: LocalCache,
 }
@@ -174,8 +172,8 @@ fn trees(name: &str) -> Trees {
 /// [`trees`], over a core whose cache is read-only, so that every request that waits for the write
 /// role is held in flight until [`Gate::give`]. The cache holds what the trees' files are: the
 /// manifests of the three trees and the blobs of `big.bin` of the busy tree and of the file of
-/// the other one, filled by the rig's own core first, and pinned for their trees (the pins of an
-/// earlier holder of the cache, which this one has when it takes the role).
+/// the other one, filled by the rig's own core first, and pinned for their trees: the cache pinned
+/// them while it held the lock, then lost it, and keeps them in memory to the take of the role.
 fn gated(name: &str) -> Trees {
     let (rig, digests) = rig_of_three(name);
     let [busy, other, _] = &digests;
@@ -187,19 +185,15 @@ fn gated(name: &str) -> Trees {
         rig.core.release(open_cached(&rig.core, at, false).unwrap());
     }
     assert!(rig.core.detach("prep").is_some());
-    let holder = open_locked(&rig);
     let waiting = open_locked(&rig);
-    assert_eq!(waiting.mode(), Mode::ReadOnly);
+    assert_eq!(waiting.mode(), Mode::ReadWrite);
     for (digest, blob) in [(busy, sha(&big())), (other, sha(b"the other tree"))] {
-        let _ = holder.pin(MOUNT, digest, &[blob]).unwrap();
+        assert_eq!(waiting.pin(MOUNT, digest, &[blob]).unwrap().pinned, 1);
     }
-    // The holder writes its pins as it gives the lock up, and the cache that takes it reads them.
-    let halt = Arc::new(Notify::new());
-    halt.notify_one();
-    rig.work
-        .handle()
-        .block_on(holder.hold(Duration::from_secs(1), halt));
-    drop(holder);
+    // The lock is lost: the cache is read-only, and keeps its pins in memory for its next take.
+    std::fs::remove_file(rig.cache.join(".lock")).unwrap();
+    assert_eq!(waiting.tick().unwrap(), Tick::Lost);
+    assert_eq!(waiting.mode(), Mode::ReadOnly);
     let runtime = rig.dir.path().join("run-gated");
     std::fs::create_dir_all(&runtime).unwrap();
     let asks = Arc::new(InProcess::new(

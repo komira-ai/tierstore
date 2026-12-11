@@ -11,31 +11,33 @@
 //!   a tree kept and the object `<prefix>l/<sha256>` are one entry, named by the digest. A blob the
 //!   cache does not hold is not pinned (it is counted as absent: the caller
 //!   pins it again once it has been read). A pin that would take the pinned bytes over
-//!   [`CacheConfig::pin_limit`], or that would add a pair of an owner and a blob past
-//!   `pin_set::MOST_PIN_EDGES`, is refused, and the blob is counted as used, so that it is kept
-//!   by recency only: pins buy speed, and running out of them must not stop a job.
+//!   [`CacheConfig::pin_limit`](super::CacheConfig::pin_limit), or that would add a pair of an
+//!   owner and a blob past `pin_set::MOST_PIN_EDGES`, is refused, and the blob is counted as
+//!   used, so that it is kept by recency only: pins buy speed, and running out of them must not
+//!   stop a job.
 //! - [`LocalCache::unpin`] takes away every pin of a tree.
 //! - [`LocalCache::pins_live`] takes away every pin of another mount and of a tree not in the
 //!   list: the pins never outlive their mount or their attachment. The pins of a created tree
-//!   (module `trees`) are the exception: they have an owner of their own, are not in the file
-//!   below, and end with their tree.
+//!   (module `trees`) are the exception: they have an owner of their own, and end with their tree.
 //!
 //! A pinned object is skipped by the eviction pass and counted in `pin_skips`; it stays charged
 //! to the budget. Removals that are not eviction (the scrub finding bad bytes, a revalidation, a
 //! write-through delete) remove a pinned object and its pins: correctness wins over a pin.
 //!
-//! # The file
+//! # In memory only
 //!
-//! The pins are in the file `<path>/pins`, JSON, which the holder of the lock rewrites by
-//! rename, at most once a second (at a [`LocalCache::tick`], which [`LocalCache::hold`] calls
-//! every `lock_interval`), and once more when [`LocalCache::hold`] ends, which is the cache
-//! giving up the lock. A cache that takes the lock reads it, after its scan, and keeps the pins
-//! whose blobs it holds, up to the limit. A file that cannot be read or parsed is ignored and
-//! said on stderr: the pins are a speed-up, and the caller sends them again. The scan of the
-//! directory reads `obj/` and `.stage/` only, so a release that has no pins starts over a
-//! directory that has this file, and leaves it where it is.
+//! The pins are holds in memory, as the holds of the pack cache are: no file holds them, and they
+//! end with their holder, or with the process. A cache that loses the lock and takes it back in
+//! the same process keeps the pins it held, of the objects it still has ([`carry`]). A new process
+//! starts with none, and its clients pin again what they need: the mount pins, once its start has
+//! told the cache what it has attached, the blobs the cache holds of every tree it attached again
+//! from its attachments file (`treefs/core/pins.rs`), and the tree store pins what it keeps when it
+//! starts. The previous releases wrote the pins to the file `<path>/pins` (renamed from
+//! `pins.new`); a cache that takes the lock removes those two, unread ([`remove_earlier_file`]),
+//! so that a previous release started again over the directory does not read pins of trees long
+//! gone. The scan of the directory reads `obj/` and `.stage/` only, so a release with or without
+//! pins starts over a directory that has the file.
 
-use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 
@@ -43,14 +45,12 @@ use thiserror::Error;
 
 use super::index::Index;
 use super::layout::is_digest;
-use super::pin_set::{HOLD_MOUNT, Owner, Pinned, PinsFile, TREE_MOUNT};
-use super::{CacheConfig, Inner, LocalCache, locked};
+use super::pin_set::{HOLD_MOUNT, Owner, Pinned, TREE_MOUNT};
+use super::{Inner, LocalCache, locked};
 
-/// The name of the pins file in the cache directory.
-const PINS: &str = "pins";
-
-/// The name the file is written under before it is renamed to [`PINS`].
-const PINS_NEW: &str = "pins.new";
+/// The names an earlier release wrote its pins under in the cache directory: the file, and the
+/// name it was written under before it was renamed to the file.
+const EARLIER_FILES: [&str; 2] = ["pins", "pins.new"];
 
 /// Why a pin operation was not done.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -133,71 +133,46 @@ impl Inner {
         }
         Ok(answer)
     }
+}
 
-    /// Writes the pins file if it is due (see `PinSet::due`), or now if `force`. A cache that is
-    /// read-only writes nothing. A write that fails is said on stderr and tried again at the next
-    /// call.
-    pub(super) fn save_pins(&self, force: bool) {
-        if !self.read_write() {
-            return;
-        }
-        let due = locked(&self.index).pins.due(self.clock.now(), force);
-        let Some(file) = due else {
-            return;
-        };
-        if let Err(why) = write_pins(&self.config.path, &file) {
-            tracing::warn!("tierstore: local cache: the pins file was not written: {why}");
-            locked(&self.index).pins.unsaved();
-        }
+/// Puts `index`, read again at a take of the lock, in `current`'s place, with the pins `current`
+/// held: those of the objects `index` has, at their size there; the pins of objects gone meanwhile
+/// are dropped. No pin is read from anywhere but memory.
+pub(super) fn carry(current: &mut Index, mut index: Index) {
+    let mut pins = std::mem::take(&mut current.pins);
+    let dropped = pins.keep_held(|hex| index.held_size(hex));
+    if dropped > 0 {
+        tracing::info!(
+            "tierstore: local cache: the take dropped the pins of {dropped} objects gone"
+        );
     }
+    index.pins = pins;
+    *current = index;
 }
 
-/// Writes `file` as `<root>/pins`, by a rename of a file written beside it.
-fn write_pins(root: &Path, file: &PinsFile) -> io::Result<()> {
-    let text = serde_json::to_vec(file).map_err(io::Error::other)?;
-    let new = root.join(PINS_NEW);
-    std::fs::write(&new, text)?;
-    std::fs::rename(&new, root.join(PINS))
-}
-
-/// The pins file of `root`: none if there is none, and none, said on stderr, if it cannot be read
-/// or parsed.
-fn read_pins(root: &Path) -> PinsFile {
-    let text = match std::fs::read(root.join(PINS)) {
-        Ok(text) => text,
-        Err(why) if why.kind() == io::ErrorKind::NotFound => return PinsFile::default(),
-        Err(why) => {
-            tracing::warn!("tierstore: local cache: the pins file was not read: {why}");
-            return PinsFile::default();
-        }
-    };
-    serde_json::from_slice(&text).unwrap_or_else(|why| {
-        tracing::warn!("tierstore: local cache: the pins file was ignored: {why}");
-        PinsFile::default()
-    })
-}
-
-/// Pins in `index` what the file of the cache directory holds, for the blobs `index` has and
-/// as far as the limit of `config` goes.
-/// An entry that the previous release kept under another name (see `layout::Scanned::renamed`)
-/// is pinned under its digest.
-pub(super) fn restore(config: &CacheConfig, index: &mut Index, renamed: &HashMap<String, String>) {
-    for tree in read_pins(&config.path).trees {
-        let owner = Owner {
-            mount: tree.mount,
-            tree: tree.tree,
-        };
-        for hex in tree.blobs {
-            let hex = renamed.get(&hex).cloned().unwrap_or(hex);
-            let size = index.held_size(&hex);
-            let _ = index.pins.pin(&owner, &hex, size, config.pin_limit);
+/// Removes the pins file an earlier release left in `root`, and the name it wrote it under first,
+/// unread. One that cannot be removed (a directory, or a removal the system refused) is said on
+/// stderr and left: nothing reads it.
+pub(super) fn remove_earlier_file(root: &Path) {
+    for name in EARLIER_FILES {
+        match std::fs::remove_file(root.join(name)) {
+            Ok(()) => {
+                tracing::info!("tierstore: local cache: removed an earlier release's file {name}");
+            }
+            Err(why) if why.kind() == io::ErrorKind::NotFound => {}
+            Err(why) => {
+                tracing::warn!(
+                    "tierstore: local cache: an earlier release's pins file {name} was left: {why}"
+                );
+            }
         }
     }
 }
 
 impl LocalCache {
     /// Pins the blobs `sha256` (lower-case hex, the names of `cas/l/` keys) for `tree` of the
-    /// mount `mount`, as far as [`CacheConfig::pin_limit`] allows, and says what became of them.
+    /// mount `mount`, as far as [`CacheConfig::pin_limit`](super::CacheConfig::pin_limit) allows,
+    /// and says what became of them.
     /// Pinning again what the tree pins is the same answer.
     ///
     /// # Errors
