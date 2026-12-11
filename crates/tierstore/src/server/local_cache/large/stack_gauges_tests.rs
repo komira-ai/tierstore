@@ -4,6 +4,7 @@
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
+use tierstore_limits::{Manager, Resource};
 use tierstore_testkit::dir::TestDir;
 use tracing::Level;
 use tracing::subscriber::with_default;
@@ -82,5 +83,41 @@ async fn the_budget_and_the_free_floor_are_on_the_metrics_page_and_said_at_the_s
         ] {
             assert!(page.contains(&line), "{line} in {page}");
         }
+    }
+}
+
+/// Asserts the budget's gauges on `/metricz` of a node whose process has 64 connections to the
+/// store: `tierstore_budget_ceiling_parts 64`, `tierstore_parts_in_flight 0`, and the reason
+/// `steady` at 1 with every other reason at 0, on each read of the page. Catches a page that still
+/// shows the reason or ceiling of a drive ladder over S3, which has none.
+#[tokio::test]
+async fn the_budget_gauges_show_the_connections_and_the_reason_steady() {
+    let dir = TestDir::under(std::env::temp_dir(), "tsstack-gauges-steady");
+    let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
+    let mut stack_parts = parts(&root, 64 * MIB, &legacy, &holding(&[]));
+    stack_parts.limits = Manager::builder()
+        .budget(Resource::S3Connections, 64, "test")
+        .build();
+    let stack = stack::start(stack_parts).unwrap();
+    let front = Front::over("tsstack-gauges-steady-front", &stack);
+    for _ in 0..2 {
+        let page = front.page();
+        for line in [
+            "\ntierstore_budget_ceiling_parts 64\n",
+            "\ntierstore_parts_in_flight 0\n",
+            "\ntierstore_budget_reason{reason=\"steady\"} 1\n",
+        ] {
+            assert!(page.contains(line), "{line} in {page}");
+        }
+        let reasons: Vec<&str> = page
+            .lines()
+            .filter(|line| line.starts_with("tierstore_budget_reason{"))
+            .collect();
+        let others: Vec<&&str> = reasons
+            .iter()
+            .filter(|line| !line.contains("reason=\"steady\""))
+            .collect();
+        assert!(!others.is_empty(), "{page}");
+        assert!(others.iter().all(|line| line.ends_with(" 0")), "{others:?}");
     }
 }

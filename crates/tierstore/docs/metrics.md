@@ -359,8 +359,10 @@ fetch engine and its budget (`gets_total`, `bytes_fetched_total`, `budget_ceilin
 `punched_bytes_total` and the rest), each named with the prefix `tierstore_` and with a `# TYPE`
 line. The engine's GET counts, the bytes it fetched, the copies it found at
 another generation, and the budget's ceiling, parts in flight and reason are copied in each time
-the page is read; the evictor counts into its families as it runs. A family no part of this
-release counts into yet stays at 0.
+the page is read; the evictor counts into its families as it runs. Over an S3 store the budget's
+ceiling is the process's `s3_connections` budget and does not move, and its reason is always
+`steady`: it has no pacing and no ladder (`local_cache/large/fetch_budget.rs`). A family no
+part of this release counts into yet stays at 0.
 
 The node cache's `cache_budget_bytes` is the budget the evictor keeps `packs-v2/` within:
 `cache.budget`, halved while a file of the release before's layout is under `local_cache.path`;

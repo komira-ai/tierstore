@@ -3449,7 +3449,6 @@ dependencies = [
  "sysctl",
  "thiserror",
  "tierstore 0.3.0",
- "tierstore-budget",
  "tierstore-entry",
  "tierstore-evict",
  "tierstore-examples",
