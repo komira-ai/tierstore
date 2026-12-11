@@ -8,24 +8,37 @@
 //! It counts as started once it has printed its start line, the first line of its standard
 //! output with a word `listen=<address>`: tierstore's `tierstore <version> listen=<address> ...`
 //! and `fake-s3 listen=<address> ...`. A program that ends first is an error naming its exit.
+//! Its end is its exit, which the kernel reports on a pidfd of the program, not the end of its
+//! standard output: a process the program left behind may hold that open long after. What the
+//! program wrote before it ended is in the pipe when its pidfd reports the end, so the rig reads
+//! that much more and then knows whether it printed its start line. A program that closes its
+//! standard output and runs on has not ended: it is killed when its time is up.
 
 use std::fs::File;
 use std::io::{self, Write};
+use std::os::fd::OwnedFd;
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use rustix::process::{Pid, Resource, Rlimit, Signal, getrlimit, kill_process, setrlimit};
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::io::{ioctl_fionread, read, retry_on_intr};
+use rustix::process::{
+    Pid, PidfdFlags, Resource, Rlimit, Signal, getrlimit, kill_process, pidfd_open, setrlimit,
+};
 
 use crate::clock::Stopwatch;
-use crate::start_line::copy;
+use crate::start_line::listen_of;
 
 /// The bytes a [`fill`] writes at a time.
 const FILL_CHUNK: usize = 1 << 20;
 
 /// How often a stop looks whether the program has ended.
 const STOP_LOOK: Duration = Duration::from_millis(20);
+
+/// The bytes of a program's standard output read at a time.
+const READ_CHUNK: usize = 1 << 16;
 
 /// Why a step of the operating system failed.
 #[derive(Debug, thiserror::Error)]
@@ -146,20 +159,33 @@ impl Process {
             name: name.to_owned(),
             source,
         })?;
-        let (sent, lines) = mpsc::channel();
-        let stdout = child.stdout.take();
-        std::thread::spawn(move || copy(stdout, out, &sent));
-        let (line, listen) = match lines.recv_timeout(wait) {
-            Ok(started) => started,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
+        // The pidfd is opened before the child is waited for, so it is the child's even when it
+        // has ended already.
+        let ended = match pidfd_open(Pid::from_child(&child), PidfdFlags::empty()) {
+            Ok(ended) => ended,
+            Err(why) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(OsError::NoStartLine {
-                    name: name.to_owned(),
-                    waited: wait,
+                return Err(OsError::Io {
+                    what: format!("a pidfd of {name}"),
+                    source: why.into(),
                 });
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
+        };
+        let (sent, heard) = mpsc::channel();
+        let stdout = child.stdout.take();
+        let lines = Lines {
+            log: out,
+            pending: Vec::new(),
+            sent: Some(sent),
+        };
+        std::thread::spawn(move || watch(stdout, &ended, lines));
+        let (line, listen) = match heard.recv_timeout(wait) {
+            Ok(Heard::Start(line, listen)) => (line, listen),
+            Ok(Heard::Ended) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                // It ended: the kill changes nothing of how. Only a watch that failed tells this
+                // of one that runs on, and the kill bounds the wait for that one too.
+                let _ = child.kill();
                 let status = child
                     .wait()
                     .map_or_else(|why| why.to_string(), |s| s.to_string());
@@ -167,6 +193,14 @@ impl Process {
                     name: name.to_owned(),
                     status,
                     said: first_line(&logs.join(format!("{name}.err")), err_from),
+                });
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(OsError::NoStartLine {
+                    name: name.to_owned(),
+                    waited: wait,
                 });
             }
         };
@@ -266,6 +300,126 @@ impl Drop for Process {
             let _ = self.child.wait();
         }
     }
+}
+
+/// What the watch of a started program tells its starter, once: the first of the two.
+#[derive(Debug, PartialEq, Eq)]
+enum Heard {
+    /// Its start line, and the address it names.
+    Start(String, String),
+    /// It ended before it printed one.
+    Ended,
+}
+
+/// The lines of a program's standard output as they come: each copied to its log, and the first
+/// with a `listen=` word told as its start line.
+struct Lines {
+    log: File,
+    /// The bytes of a line whose end has not come yet.
+    pending: Vec<u8>,
+    /// Where the start line or the end is told; taken when it is.
+    sent: Option<mpsc::Sender<Heard>>,
+}
+
+impl Lines {
+    /// Takes `bytes`, and every line they end.
+    fn feed(&mut self, bytes: &[u8]) {
+        self.pending.extend_from_slice(bytes);
+        while let Some(at) = self.pending.iter().position(|&byte| byte == b'\n') {
+            let line: Vec<u8> = self.pending.drain(..=at).collect();
+            self.line(&line[..at]);
+        }
+    }
+
+    /// The end of the output: a last line with no newline is a line too.
+    fn flush(&mut self) {
+        if !self.pending.is_empty() {
+            let line = std::mem::take(&mut self.pending);
+            self.line(&line);
+        }
+    }
+
+    /// The program ended: its last line is taken, and the end told unless its start line was.
+    fn ended(&mut self) {
+        self.flush();
+        if let Some(sent) = self.sent.take() {
+            let _ = sent.send(Heard::Ended);
+        }
+    }
+
+    fn line(&mut self, bytes: &[u8]) {
+        let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+        let line = String::from_utf8_lossy(bytes);
+        let _ = writeln!(self.log, "{line}");
+        let listen = listen_of(&line).map(str::to_owned);
+        if let Some(listen) = listen
+            && let Some(sent) = self.sent.take()
+        {
+            let _ = sent.send(Heard::Start(line.into_owned(), listen));
+        }
+    }
+}
+
+/// Reads up to `most` bytes of `stdout` into `lines`: how many; none at its end, or at a read
+/// that failed.
+fn take(stdout: &ChildStdout, chunk: &mut [u8], most: usize, lines: &mut Lines) -> Option<usize> {
+    let most = most.min(chunk.len());
+    match retry_on_intr(|| read(stdout, &mut chunk[..most])) {
+        Ok(0) | Err(_) => {
+            lines.flush();
+            None
+        }
+        Ok(n) => {
+            lines.feed(&chunk[..n]);
+            Some(n)
+        }
+    }
+}
+
+/// Copies the program's standard output to its log line by line until the output ends, and tells
+/// the starter its start line or its end, whichever comes first: its end is `ended`, its pidfd,
+/// turning readable (module docs).
+fn watch(stdout: Option<ChildStdout>, ended: &OwnedFd, mut lines: Lines) {
+    let mut chunk = vec![0u8; READ_CHUNK];
+    let mut open = stdout.is_some();
+    let mut running = true;
+    loop {
+        let waiting = running && lines.sent.is_some();
+        let out = stdout.as_ref().filter(|_| open);
+        if out.is_none() && !waiting {
+            break;
+        }
+        let mut fds = Vec::with_capacity(2);
+        fds.extend(out.map(|out| PollFd::new(out, PollFlags::IN)));
+        if waiting {
+            fds.push(PollFd::new(ended, PollFlags::IN));
+        }
+        if retry_on_intr(|| poll(&mut fds, None)).is_err() {
+            break;
+        }
+        let ready = |at: usize| fds.get(at).is_some_and(|fd| !fd.revents().is_empty());
+        let end_ready = waiting && ready(usize::from(out.is_some()));
+        let out_ready = out.is_some() && ready(0);
+        if end_ready {
+            // All it wrote before it ended is in the pipe now: that much more is read, no more,
+            // as a process it left may write on.
+            if let Some(out) = out {
+                let mut left = ioctl_fionread(out).unwrap_or(0);
+                while open && left > 0 {
+                    let most = usize::try_from(left).unwrap_or(usize::MAX);
+                    match take(out, &mut chunk, most, &mut lines) {
+                        Some(n) => left = left.saturating_sub(n as u64),
+                        None => open = false,
+                    }
+                }
+            }
+            running = false;
+            lines.ended();
+        } else if let Some(out) = out.filter(|_| out_ready) {
+            open = take(out, &mut chunk, usize::MAX, &mut lines).is_some();
+        }
+    }
+    lines.ended();
 }
 
 /// The resident memory a `/proc/<pid>/status` text names, in bytes.

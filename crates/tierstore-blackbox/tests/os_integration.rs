@@ -242,6 +242,25 @@ fn a_program_that_ends_while_another_holds_its_output_is_seen_to_end() {
     drop(holding);
 }
 
+/// Asserts that a program that closes its standard output and runs on has not ended: it is killed
+/// when its time is up, and named, whatever that time (it reads the input the test gives it, which
+/// stays open, so it never ends by itself).
+#[test]
+fn a_program_that_closes_its_output_and_runs_on_is_killed_at_its_time() {
+    let (dir, _) = scratch("os-closed");
+    let mut closed = Command::new("/bin/sh");
+    closed.arg("-c").arg("exec >&-; exec cat");
+    let (input, holding) = std::io::pipe().unwrap();
+    let waited = Duration::from_millis(200);
+    let refused =
+        Process::start_with_stdin(closed, "closed", dir.path(), waited, input.into()).unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "closed printed no start line within 200ms, and was killed; see closed.err"
+    );
+    drop(holding);
+}
+
 /// Asserts that a program given no time for its start line, or none to end after SIGTERM, is
 /// dealt with all the same: started, or killed and named; and ended, by the SIGTERM or by the
 /// SIGKILL that follows it. Which of the two comes first is the machine's, not the test's.
