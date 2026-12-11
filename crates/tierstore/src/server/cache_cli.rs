@@ -495,7 +495,9 @@ pub(super) async fn serve_front(
     beside: impl Future<Output = ()>,
 ) -> Result<Drained, Error> {
     config.cache = Some(cache.clone());
-    // The outbox replays and its copier runs from here; the fronts write behind into it.
+    // The outbox of a cache that holds its lock replays here, and its copier runs from the loops
+    // below; the fronts write behind into it. A cache that waits read-only opens it when it takes
+    // the lock (`LocalCache::run_outbox`).
     cache.open_outbox().await?;
     // Polled by a start that waits for the lock of its mount, and by the fronts once they serve.
     #[cfg(target_os = "linux")]
@@ -799,12 +801,12 @@ pub(super) async fn serve_front(
             tracing::debug!("tierstore: put ingest ended");
         }
     };
-    // The copier runs until the fronts have drained: then no write goes behind any more.
+    // The copier runs while the cache holds its lock, until the fronts have drained: then no
+    // write goes behind any more. A cache that waits read-only opens the outbox when it takes the
+    // lock; one that hands the lock over stops its copier before it says `written`.
     let outboxing = async {
-        if let Some(outbox) = cache.outbox() {
-            outbox.run(&outbox_halt).await;
-            tracing::debug!("tierstore: outbox ended");
-        }
+        cache.run_outbox(&outbox_halt).await;
+        tracing::debug!("tierstore: outbox ended");
     };
     // The mount is served while the fronts drain, and left once they have (`fs_halt`); on macOS a
     // stop that hands over to the next image hands the NFS front over instead.

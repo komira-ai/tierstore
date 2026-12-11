@@ -26,10 +26,13 @@ async fn pending(settings: &OutboxSettings, key: &str, body: Vec<u8>) {
         order: None,
     };
     let nowhere: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let settings = OutboxSettings {
+        open: vec![open.clone()],
+        ..settings.clone()
+    };
     let outbox = Outbox::open(
         files,
-        settings,
-        vec![open.clone()],
+        &settings,
         nowhere,
         Arc::new(SystemClock),
         Arc::new(TokioSleeper),
