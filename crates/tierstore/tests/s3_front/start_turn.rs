@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use rustix::process::{Pid, Signal, kill_process};
 use tierstore::server::build_info::VERSION;
-use tierstore_testkit::port::own_loopback_port;
+use tierstore_testkit::port::Lent;
 use tierstore_testkit::reaped::{Reaped, first_line, spawn};
 
 use crate::files::{Files, Tables, socket_dir};
@@ -89,7 +89,9 @@ async fn readyz(addr: &str) -> Option<u16> {
 async fn two_starts_at_once_over_one_hand_off_socket_end_with_one_serving() {
     let files = Files::new("bin-turn-two");
     let (dir, socket) = socket_dir("ts-turn", "control.sock");
-    let addr = own_loopback_port().to_string();
+    // Lent until the test ends, after the processes it started have been stopped.
+    let lent = Lent::new();
+    let addr = lent.addr().to_string();
     let flags = flags_of(&files, &addr, &socket);
     let mut one = Started::new(&flags, dir.path().join("one.err"));
     let mut two = Started::new(&flags, dir.path().join("two.err"));
@@ -147,7 +149,9 @@ async fn two_starts_at_once_over_one_hand_off_socket_end_with_one_serving() {
 async fn a_start_waits_while_another_start_holds_the_turn_and_serves_after() {
     let files = Files::new("bin-turn-wait");
     let (dir, socket) = socket_dir("ts-turn", "control.sock");
-    let addr = own_loopback_port().to_string();
+    // Lent until the test ends, after the process it started has been stopped.
+    let lent = Lent::new();
+    let addr = lent.addr().to_string();
     let flags = flags_of(&files, &addr, &socket);
 
     let turn = format!("{}.start", socket.display());

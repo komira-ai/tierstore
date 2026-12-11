@@ -35,7 +35,7 @@ use objstore_s3::{KeyPrefix, ObjectKey, ObjectStoreError, PageSize};
 use tierstore::s3::{Addressing, Capabilities, Credentials, S3Config, S3Tuning};
 use tierstore::{Backend, Error, PartBody, PutOutcome, S3Backend, TreeDigest};
 use tierstore_testkit::dir::TestDir;
-use tierstore_testkit::port::own_loopback_port;
+use tierstore_testkit::port::Lent;
 use tierstore_testkit::reaped::{Reaped, spawn};
 
 /// The reason the tests are not run by default.
@@ -48,18 +48,22 @@ const SECRET: &str = "tierstore-test-secret";
 /// How long the server is given to answer once started.
 const START: Duration = Duration::from_secs(60);
 
-/// A MinIO server the test started, its scratch directory, and a bucket on it.
+/// A MinIO server the test started, its scratch directory, the two loopback ports lent to it
+/// (kept until the server is gone: the process is dropped first), and a bucket on it.
 struct Minio {
     _process: Reaped,
+    _ports: (Lent, Lent),
     _dir: TestDir,
     endpoint: String,
 }
 
 impl Minio {
-    /// Starts a server on a loopback address of this test's own and makes the bucket `tierstore`.
+    /// Starts a server on two lent loopback ports, which it binds itself (its API and its console),
+    /// and makes the bucket `tierstore`.
     async fn start(name: &str) -> Self {
         let dir = TestDir::under(std::env::temp_dir(), name);
-        let (address, console) = (own_loopback_port(), own_loopback_port());
+        let ports = (Lent::new(), Lent::new());
+        let (address, console) = (ports.0.addr(), ports.1.addr());
         let mut command = Command::new("minio");
         command
             .args(["server", "--quiet", "--address", &address.to_string()])
@@ -72,6 +76,7 @@ impl Minio {
         let process = spawn(&mut command, 3).expect(NEEDS_MINIO);
         let minio = Self {
             _process: process,
+            _ports: ports,
             _dir: dir,
             endpoint: format!("http://{address}"),
         };

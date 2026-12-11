@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tierstore_testkit::port::Lent;
 use tokio::net::{TcpListener, UnixListener};
 
 use super::{
@@ -107,10 +108,12 @@ async fn a_start_whose_file_names_other_addresses_fails_before_it_gets_a_mount()
 /// An old `tierstore` that offers one S3 socket at `control` and goes away at the `ack`, as one that
 /// dies there would: the new process's `done` never comes. It is asked for the mount first, which
 /// it refuses as an instance that holds none does, and then for the `ready` step, which the start
-/// of a node with an `fs` interface asks for with the cache lock. Returns the address it offers.
-async fn dies_at_ack(control: PathBuf) -> std::net::SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+/// of a node with an `fs` interface asks for with the cache lock. It offers the address of `lent`,
+/// which holds the port for the caller from every other bind of port 0 after this one has gone.
+/// Returns the address it offers.
+async fn dies_at_ack(control: PathBuf, lent: &Lent) -> std::net::SocketAddr {
+    let addr = lent.addr();
+    let listener = TcpListener::bind(addr).await.unwrap();
     let socket = UnixListener::bind(&control).unwrap();
     drop(tokio::spawn(async move {
         let (stream, _) = socket.accept().await.unwrap();
@@ -142,14 +145,16 @@ async fn dies_at_ack(control: PathBuf) -> std::net::SocketAddr {
 /// manager kept, is left to the store, which keeps it (nothing reads the connection, and the manager
 /// is told nothing); the start fails. Started again (systemd's restart, with that store), the new
 /// process adopts the kept descriptor, answers the request that waited, and binds the S3 address
-/// itself, as no instance answers there any more. Catches a start that, once past the `ack`, goes
-/// on without the sockets, or leaves a mount that no process serves.
+/// itself, as no instance answers there any more (the port is lent to the test, so no other test
+/// takes it in between). Catches a start that, once past the `ack`, goes on without the sockets,
+/// or leaves a mount that no process serves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_start_that_loses_the_sockets_after_ack_leaves_the_mount_to_the_store() {
     let node = FsNode::new("tsfs-switch-dies");
     let control = node.dir.path().join("control.sock");
     let server = server_lines(&control);
-    let addr = dies_at_ack(control.clone()).await;
+    let lent = Lent::new();
+    let addr = dies_at_ack(control.clone(), &lent).await;
     let settings = || node.settings(&server, "", &addr.to_string());
     let fs = settings().fs.unwrap();
     left_state(&fs);
