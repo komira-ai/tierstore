@@ -207,3 +207,34 @@ fn a_start_pins_again_the_held_blobs_of_its_restored_trees_with_no_file_and_no_o
     until(|| cache.pinned_bytes() == 3010);
     assert!(!rig.cache.join("pins").exists());
 }
+
+/// Asserts what a start's pins of its attached trees ask, called directly: with nothing attached
+/// they ask for no tree; while a successor takes over (the core is held) they ask nothing; once the
+/// tree is attached they ask for it and the cache pins the 3,010 bytes it holds of it, in one batch
+/// beside the blob an open of this process pinned already; after the run detaches, the tree is
+/// unpinned and they ask for no tree and pin nothing. Catches pins of a tree no longer attached,
+/// which nothing would take away, and pins asked of a process whose successor is taking over.
+#[test]
+fn a_start_pins_only_the_trees_attached_and_not_what_an_open_pinned() {
+    let (rig, core, _, cache) = started_core("tfs-core-pins-attached", &[3000, 10]);
+    assert_eq!(core.pin_attached(), 0);
+    let root = rig.upstream.built.lock().unwrap().root.clone();
+    let _ = core.attach(&root, "run-1").unwrap();
+    core.hold(true);
+    assert_eq!(core.pin_attached(), 0);
+    assert_eq!(cache.pinned_bytes(), 0);
+    core.hold(false);
+    let opened = open_cached(&core, ino::of(1, 3), false).unwrap();
+    assert_eq!(cache.pinned_bytes(), 3000);
+    let asked = core.pins.pins_asked();
+    assert_eq!(core.pin_attached(), 1);
+    assert_eq!(cache.pinned_bytes(), 3010);
+    // One batch: the lock of the tree's pins was asked once more.
+    assert_eq!(core.pins.pins_asked(), asked + 1);
+    core.release(opened);
+
+    assert!(core.detach("run-1").is_some());
+    assert_eq!(cache.pinned_bytes(), 0);
+    assert_eq!(core.pin_attached(), 0);
+    assert_eq!(cache.pinned_bytes(), 0);
+}
