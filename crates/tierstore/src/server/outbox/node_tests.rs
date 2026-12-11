@@ -1,6 +1,6 @@
 //! A node's outbox on the crash-modelling file system: its bounds, the freeing of its lane files
-//! as their records pass, a record it cannot read or finds twice, a body that fails, and a lane
-//! file it cannot make ahead.
+//! as their records pass, a record it cannot read or finds twice, a body that fails, a lane file
+//! it cannot make ahead, and a settling under way when the cache loses its lock.
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -12,7 +12,6 @@ use tierstore_journal::fake::{MemFs, Op};
 use tierstore_limits::Manager;
 use tokio::sync::Notify;
 
-use super::LaneError;
 use super::files::{LaneFiles, LaneName};
 use super::format::FRAME_BYTES;
 use super::format::{Level, Outcome};
@@ -20,6 +19,7 @@ use super::lanes::LaneConfig;
 use super::node::{Behind, Found, OpenPrefix, Outbox, OutboxSettings, Reserve, Slot, Through};
 use super::replay_tests::{raw_fields, raw_record};
 use super::testing::{self, HeldSyncs, Unmade};
+use super::{LaneError, floor};
 use crate::outbox_copier::CopierConfig;
 use crate::server::local_cache::testing::wait_until;
 use crate::server::treefs::testing::{Logged, logged};
@@ -175,6 +175,112 @@ async fn a_lane_file_is_removed_once_its_records_pass_unless_a_read_holds_it() {
     }
     halt.notify_one();
     running.await.unwrap();
+}
+
+/// Runs the copier alone until every record has passed, then stops it: what passed waits for the
+/// next settling.
+async fn copy_all(outbox: &Arc<Outbox>) {
+    let copying = tokio::spawn({
+        let outbox = Arc::clone(outbox);
+        async move { outbox.copier().run().await }
+    });
+    wait_until("every copy answered", || outbox.copier().unpassed() == 0).await;
+    outbox.copier().stop();
+    copying.await.unwrap();
+}
+
+/// A settling of what passed, run on its own task.
+fn settle_on_task(outbox: &Arc<Outbox>) -> tokio::task::JoinHandle<()> {
+    let outbox = Arc::clone(outbox);
+    tokio::spawn(async move { outbox.settle().await })
+}
+
+/// A settling that took what passed out of the index before the cache lost its lock, and had not
+/// begun to write into the directory, writes nothing there after the loss: no floor, no lane file
+/// removed, none made ahead; and the loss does not wait for it. The settling is held between the
+/// two by a write on its way, whose record's one write into its lane is held while it holds the
+/// lanes' sequence lock, which the settling takes to find the floor. Catches a settling that writes
+/// the floor and removes lane files after the loss, while the process that took the lock may be
+/// replaying the directory.
+#[tokio::test]
+async fn a_settling_past_its_check_when_the_lock_is_lost_writes_nothing_into_the_directory() {
+    let fs = MemFs::<LaneName>::default();
+    let held = Arc::new(HeldSyncs::new(fs.clone()));
+    let upstream = Arc::new(MemoryBackend::new());
+    let outbox = Arc::new(outbox(held.clone(), &upstream, 10));
+    put(&outbox, "wb/a", b"a").await;
+    put(&outbox, "wb/b", b"b").await;
+    copy_all(&outbox).await;
+    held.hold_writes();
+    let writing = tokio::spawn({
+        let outbox = Arc::clone(&outbox);
+        async move { put(&outbox, "wb/c", b"c").await }
+    });
+    wait_until("wb/c's record is being written", || {
+        held.held_calls() == (1, 0)
+    })
+    .await;
+    let settling = settle_on_task(&outbox);
+    wait_until("the settling took wb/a and wb/b out", || {
+        outbox.unpassed() == 0
+    })
+    .await;
+    outbox.lose().await;
+    assert!(!outbox.takes_writes());
+    held.let_go();
+    writing.await.unwrap();
+    settling.await.unwrap();
+    assert_eq!(outbox.unpassed(), 1, "wb/c is held");
+    assert_eq!(outbox.floor(), 0, "no floor is written");
+    assert_eq!(LaneFiles::read_floor(&fs).unwrap(), None, "no floor file");
+    assert_eq!(files_with_bytes(&fs), 3, "no lane file is removed");
+    assert_eq!(
+        LaneFiles::list(&fs).unwrap(),
+        [LaneName(1), LaneName(2), LaneName(3)],
+        "no lane file is made ahead"
+    );
+}
+
+/// A settling that is writing into the directory when the cache loses its lock ends its writes
+/// before the loss returns: the loss waits for it (held in its sync of the directory, once it made
+/// the next lane file), and the outbox takes writes until then. Catches a loss that returns while
+/// a settling may still write the floor or remove lane files.
+#[tokio::test]
+async fn the_loss_of_the_lock_waits_for_a_settling_writing_into_the_directory() {
+    let fs = MemFs::<LaneName>::default();
+    let held = Arc::new(HeldSyncs::new(fs.clone()));
+    let upstream = Arc::new(MemoryBackend::new());
+    let outbox = Arc::new(outbox(held.clone(), &upstream, 10));
+    put(&outbox, "wb/a", b"a").await;
+    put(&outbox, "wb/b", b"b").await;
+    copy_all(&outbox).await;
+    held.hold_dir_syncs();
+    let settling = settle_on_task(&outbox);
+    wait_until("the settling made the next lane file", || {
+        held.held_calls() == (0, 1)
+    })
+    .await;
+    let losing = outbox.lose();
+    tokio::pin!(losing);
+    assert!(
+        futures::poll!(losing.as_mut()).is_pending(),
+        "the loss waits for the settling"
+    );
+    assert!(outbox.takes_writes(), "not stopped while it waits");
+    held.let_go();
+    losing.await;
+    assert!(!outbox.takes_writes());
+    assert_eq!(
+        outbox.floor(),
+        3,
+        "the floor was written before the loss returned"
+    );
+    assert_eq!(
+        LaneFiles::read_floor(&fs).unwrap().as_deref(),
+        Some(floor::encode(3).as_slice())
+    );
+    assert_eq!(files_with_bytes(&fs), 1, "wb/a's lane file was removed");
+    settling.await.unwrap();
 }
 
 /// Past `max_records` (the records held and the writes on their way), a write of a key with no

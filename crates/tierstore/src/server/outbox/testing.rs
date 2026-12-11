@@ -1,6 +1,6 @@
 //! What the outbox's tests share: the lane files on the crash-modelling file system of
-//! `tierstore-journal` ([`MemFs`]), lane files whose syncs a test holds and releases
-//! ([`HeldSyncs`]), lane files whose directory is not there until it is made ([`Unmade`]), and
+//! `tierstore-journal` ([`MemFs`]), lane files whose syncs (or writes, or syncs of the directory) a
+//! test holds and releases ([`HeldSyncs`]), lane files whose directory is not there until it is made ([`Unmade`]), and
 //! records to write.
 
 use std::io;
@@ -80,7 +80,10 @@ impl LaneFiles for MemFs<LaneName> {
 }
 
 /// The files of a [`MemFs`] whose syncs, while held, wait until the test releases them one at a
-/// time: so a test sees a group commit round in progress, with no clock.
+/// time: so a test sees a group commit round in progress, with no clock. Its writes into a lane
+/// file and its syncs of the directory may be held too ([`HeldSyncs::hold_writes`],
+/// [`HeldSyncs::hold_dir_syncs`]): so a test holds a record's commit, or a settling of the
+/// outbox that makes a lane file, where it is.
 pub(super) struct HeldSyncs {
     pub(super) fs: MemFs<LaneName>,
     state: Mutex<Held>,
@@ -99,6 +102,57 @@ struct Held {
     /// Whether the next sync fails, and if so whether the device dropped the file's pages that
     /// were not synced (the file is then as it was at its last good sync).
     failing: Option<bool>,
+    /// The writes into a lane file, held until [`HeldSyncs::let_go`].
+    writes: Gate,
+    /// The syncs of the directory, held until [`HeldSyncs::let_go`].
+    dir_syncs: Gate,
+}
+
+/// Calls of one kind that, while held, wait until the test lets them go.
+#[derive(Default)]
+struct Gate {
+    holding: bool,
+    /// The calls that came while it held, counted as they came.
+    came: usize,
+}
+
+impl HeldSyncs {
+    /// From now on, a write into a lane file waits for [`HeldSyncs::let_go`].
+    pub(super) fn hold_writes(&self) {
+        lock(&self.state).writes.holding = true;
+    }
+
+    /// From now on, a sync of the directory waits for [`HeldSyncs::let_go`].
+    pub(super) fn hold_dir_syncs(&self) {
+        lock(&self.state).dir_syncs.holding = true;
+    }
+
+    /// The writes into a lane file, and the syncs of the directory, that came while held.
+    pub(super) fn held_calls(&self) -> (usize, usize) {
+        let s = lock(&self.state);
+        (s.writes.came, s.dir_syncs.came)
+    }
+
+    /// Lets every held write and sync of the directory go, and holds none from now on.
+    pub(super) fn let_go(&self) {
+        let mut s = lock(&self.state);
+        s.writes.holding = false;
+        s.dir_syncs.holding = false;
+        self.changed.notify_all();
+    }
+
+    /// Waits while the gate `of` holds, counting the call.
+    fn pass(&self, of: fn(&mut Held) -> &mut Gate) {
+        let mut s = lock(&self.state);
+        if !of(&mut s).holding {
+            return;
+        }
+        of(&mut s).came += 1;
+        self.changed.notify_all();
+        while of(&mut s).holding {
+            s = wait(&self.changed, s);
+        }
+    }
 }
 
 impl HeldSyncs {
@@ -165,6 +219,7 @@ impl LaneFiles for HeldSyncs {
     }
 
     fn write_at(&self, name: LaneName, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.pass(|held| &mut held.writes);
         LaneFiles::write_at(&self.fs, name, offset, bytes)
     }
 
@@ -191,6 +246,7 @@ impl LaneFiles for HeldSyncs {
     }
 
     fn sync_dir(&self) -> io::Result<()> {
+        self.pass(|held| &mut held.dir_syncs);
         LaneFiles::sync_dir(&self.fs)
     }
 

@@ -7,8 +7,10 @@
 //!   answers it `503 SlowDown`), and the copier starts no copy; the writes on their way and the
 //!   copies in flight go on. Called at the `ready` of a hand-over (`LocalCache::hand_writes`).
 //! - [`Outbox::lose`]: the cache lost its lock (its file was replaced). As [`Outbox::stop`], and
-//!   from then on the outbox writes no floor, removes no lane file and syncs nothing: the process
-//!   that takes the lock may be replaying the directory already. A write that was on its way still
+//!   from then on the outbox makes no lane file ahead, writes no floor, removes no lane file and
+//!   syncs nothing: the process that takes the lock may be replaying the directory already. A
+//!   settling that was writing into the directory when the lock was lost ends its writes before
+//!   [`Outbox::lose`] returns; one that had not begun them makes none. A write that was on its way still
 //!   appends its record, which a replay reads as any other. What passed is found again by the
 //!   next process (a create-only copy that landed is found the same).
 //! - [`Outbox::hand_over`]: stops the outbox if it was not, waits until no write holds a slot
@@ -22,7 +24,9 @@
 //! took whose answer never came (cut by its request's timeout or by the drain) may still apply
 //! after the next process has sent a later record of the key.
 
-use super::{Outbox, joined};
+use std::sync::Arc;
+
+use super::{Outbox, joined, lock};
 use crate::blocking;
 
 impl Outbox {
@@ -33,10 +37,16 @@ impl Outbox {
         self.copier.stop();
     }
 
-    /// [`Outbox::stop`], and from now on no floor is written, no lane file removed and nothing
-    /// synced: the cache lost its lock.
-    pub(crate) fn lose(&self) {
+    /// [`Outbox::stop`], and from now on no lane file is made ahead, no floor written, no lane
+    /// file removed and nothing synced: the cache lost its lock. Returns once a settling that was
+    /// writing into the directory has ended its writes; it waits for them on a thread of its own,
+    /// as a call made once in the life of the process (`blocking::own_thread`).
+    pub(crate) async fn lose(&self) {
         self.shared.state().lost = true;
+        let shared = Arc::clone(&self.shared);
+        // A thread that could not start or run leaves a settling in progress, if any, to end its
+        // writes; one not yet at them sees `lost` and makes none.
+        let _ = blocking::own_thread("ts-outbox-lose", move || drop(lock(&shared.disk))).await;
         self.stop();
     }
 

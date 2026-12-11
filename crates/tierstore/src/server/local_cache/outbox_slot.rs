@@ -158,7 +158,7 @@ impl LocalCache {
                         tracing::warn!(
                             "tierstore: outbox: the cache lost its lock: the outbox takes no write and starts no copy until the process starts again"
                         );
-                        outbox.lose();
+                        outbox.lose().await;
                     }
                     break;
                 }

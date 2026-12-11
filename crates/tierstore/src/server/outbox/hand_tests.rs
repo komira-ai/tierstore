@@ -178,7 +178,7 @@ async fn a_hand_over_after_the_lock_is_lost_syncs_nothing() {
     let fs = MemFs::<LaneName>::default();
     let outbox = outbox(&fs);
     put(&outbox, "wb/a", b"page").await;
-    outbox.lose();
+    outbox.lose().await;
     assert!(matches!(outbox.reserve(&page(), "wb/b"), Reserve::NotOwner));
     outbox.hand_over().await;
     let after = fs.crash(Crash::Power(Keep::Nothing));

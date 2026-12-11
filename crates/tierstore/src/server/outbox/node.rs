@@ -329,8 +329,8 @@ struct State {
     stopped: bool,
     /// Whether [`Outbox::hand_over`] has handed the outbox over.
     handed: bool,
-    /// Set by [`Outbox::lose`]: the cache lost its lock; no floor is written and no lane file
-    /// removed from then on.
+    /// Set by [`Outbox::lose`]: the cache lost its lock; no lane file is made, no floor written
+    /// and no lane file removed from then on (a settling checks it again under `disk`).
     lost: bool,
 }
 
@@ -350,6 +350,9 @@ struct Shared {
     /// The lanes, once the directory is there.
     lanes: Mutex<Option<Arc<OutboxLanes>>>,
     state: Mutex<State>,
+    /// Held by a settling while it writes into the directory, and by [`Outbox::lose`] once it set
+    /// `lost`, so none writes there once that returned. Taken before `state`.
+    disk: Mutex<()>,
     /// Notified each time a slot is given back or used: a hand-over waits on it for the writes on
     /// their way.
     freed: Notify,
@@ -423,8 +426,9 @@ impl Shared {
             });
     }
 
-    /// Takes the records `passed` out of the index, notes the files `left`, writes the floor
-    /// when it moved, and removes the files whose records are all below it.
+    /// Takes the records `passed` out of the index, notes the files `left`, and under `disk`, if
+    /// the cache has not lost its lock, makes the next lane files, writes the floor when it moved,
+    /// and removes the files whose records are all below it.
     fn settle(&self, passed: Vec<(Seq, Passed)>, left: Vec<(LaneName, u64)>) -> io::Result<()> {
         let Some(lanes) = self.lanes_now() else {
             return Ok(());
@@ -432,11 +436,7 @@ impl Shared {
         if self.state().lost {
             return Ok(());
         }
-        if !left.is_empty()
-            && let Err(error) = lanes.prepare()
-        {
-            tracing::warn!("tierstore: outbox: making the next lane files: {error}");
-        }
+        let moved_off = !left.is_empty();
         {
             let mut state = self.state();
             for (name, len) in left {
@@ -459,6 +459,14 @@ impl Shared {
             let kept = state.kept.first().copied();
             [held, kept].into_iter().flatten().min().unwrap_or(next)
         });
+        // [`Outbox::lose`] sets `lost`, then waits for `disk`: this sees it, or the loss waits.
+        let _disk = lock(&self.disk);
+        if self.state().lost {
+            return Ok(());
+        }
+        if moved_off && let Err(error) = lanes.prepare() {
+            tracing::warn!("tierstore: outbox: making the next lane files: {error}");
+        }
         if floor > self.state().floor {
             self.files.write_floor(&floor::encode(floor))?;
             self.state().floor = floor;
@@ -668,6 +676,7 @@ impl Outbox {
             clock: Arc::clone(&clock),
             lanes: Mutex::new(lanes),
             state: Mutex::new(state),
+            disk: Mutex::new(()),
             freed: Notify::new(),
         });
         let bodies = Arc::new(bodies::LaneBodies(Arc::clone(&shared)));
