@@ -20,9 +20,7 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use support::*;
-use tierstore_evict::{
-    Admission, CacheDevice, EvictConfig, ReserveError, Room, Statvfs,
-};
+use tierstore_evict::{Admission, CacheDevice, EvictConfig, ReserveError, Room, Statvfs};
 use tierstore_fetch_api::cell::CellState::{Absent, Present};
 use tierstore_fetch_api::entry::{Entry, EntryStore};
 use tierstore_fetch_api::ids::HolderId;
