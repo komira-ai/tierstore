@@ -30,7 +30,7 @@ use tierstore_testkit::dir::TestDir;
 use tokio::net::UnixStream;
 use tokio::runtime::Runtime;
 
-use crate::{Image, ImageOptions, Tree, TreeConfig};
+use crate::{Image, ImageOptions, Recency, Tree, TreeConfig};
 
 /// The client of every tree a rig opens.
 pub const CLIENT: ClientId = ClientId(7);
@@ -116,6 +116,7 @@ pub struct Rig {
     ids: Vec<PackId>,
     packs: Vec<Vec<u8>>,
     client: PackClient,
+    clock: ManualClock,
     image: Mutex<Option<std::path::PathBuf>>,
 }
 
@@ -204,6 +205,7 @@ impl Rig {
             ids,
             packs,
             client,
+            clock: ManualClock::new(),
             image: Mutex::new(None),
         }
     }
@@ -218,6 +220,13 @@ impl Rig {
     #[must_use]
     pub const fn client(&self) -> &PackClient {
         &self.client
+    }
+
+    /// The clock the reads of the rig's trees are stamped on (their recency, 7). It reads 0 until
+    /// the test moves it; it is not the client's timer.
+    #[must_use]
+    pub const fn clock(&self) -> &ManualClock {
+        &self.clock
     }
 
     /// A runtime the test may run tasks on (the server's).
@@ -262,12 +271,25 @@ impl Rig {
         )
     }
 
-    /// The tree, opened for [`CLIENT`] with every pack open.
+    /// The tree, opened for [`CLIENT`] with every pack open, stamping the recency of its reads
+    /// through the rig's store on [`Rig::clock`].
     ///
     /// # Panics
     /// If it does not open.
     #[must_use]
     pub fn tree(&self, options: ImageOptions) -> Tree {
+        self.bare_tree(options).with_recency(Recency {
+            entries: self.store.clone(),
+            clock: Arc::new(self.clock.clone()),
+        })
+    }
+
+    /// The tree as [`Rig::tree`] opens it, with no recency: its reads stamp nothing.
+    ///
+    /// # Panics
+    /// If it does not open.
+    #[must_use]
+    pub fn bare_tree(&self, options: ImageOptions) -> Tree {
         let image = self.image(options);
         let config = TreeConfig {
             tree: tree_ref(),

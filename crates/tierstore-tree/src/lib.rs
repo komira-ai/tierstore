@@ -30,8 +30,15 @@
 //!   ([`Tree::with_touch_metrics`]) counts them in `first_touch_total{ready}` too, and samples
 //!   `first_read_seconds` once, at its first served read, on the injected clock it was given.
 //!
-//! No timer: that one sample is the only time read here, and a parked read waits for the
-//! protocol's answer or the tree's loss. Linux only, as the mount protocol is.
+//! - Recency (7): a tree given a [`Recency`] ([`Tree::with_recency`]) stamps every 16-cell group a
+//!   served read covered, and its pack's entry, with the injected clock's time, through the entry
+//!   store that serves the pack (the mount's mapping of the state page is read-only): the touch
+//!   epochs and last use the evictor orders by. A group whose epoch is already the clock's second
+//!   is not stamped again, so a read costs at most one stamp per group per second
+//!   ([`TreeStats::stamped`]).
+//!
+//! No timer: that one sample and the stamps of recency are the only times read here, and a parked
+//! read waits for the protocol's answer or the tree's loss. Linux only, as the mount protocol is.
 
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
@@ -47,4 +54,4 @@ mod tree;
 pub use error::TreeError;
 pub use image::{Advice, Image, ImageOptions, ImagePack, NAME_MAX, Node, NodeKind};
 pub use read::{ReadFailure, ReadStep, Stage, Staged, Wait, Waited};
-pub use tree::{TouchMetrics, Tree, TreeConfig, TreeStats};
+pub use tree::{Recency, TouchMetrics, Tree, TreeConfig, TreeStats};
