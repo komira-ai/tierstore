@@ -186,10 +186,11 @@ impl Core {
     /// answered absent and pinned at its first open, as ever, and one past `pin_limit` is refused
     /// as one at an open is. A tree that cannot be read now is passed over: its opens pin its
     /// blobs.
-    /// The first batch the cache does not take (it lost the write role, or a successor is taking
-    /// over) ends it, so that no later batch waits `fs.fetch_timeout` for the role with the lock of
-    /// its tree's pins held. Gives the trees whose blobs were all asked for.
-    pub(super) fn pin_attached(&self) -> usize {
+    /// The first batch the cache does not take (it lost the write role) ends it, so that no later
+    /// batch waits `fs.fetch_timeout` for the role with the lock of its tree's pins held. Gives the
+    /// trees whose blobs were all asked for; none while a successor is taking over, which asks
+    /// nothing more: the pins are to be asked again if the hold is let go.
+    pub(super) fn pin_attached(&self) -> Option<usize> {
         let mut asked = 0;
         let trees = self.state().attachments.numbered();
         for (number, digest) in trees {
@@ -200,9 +201,10 @@ impl Core {
                 Pinning::Asked => asked += 1,
                 Pinning::Unread => {}
                 Pinning::Stopped => break,
+                Pinning::Held => return None,
             }
         }
-        asked
+        Some(asked)
     }
 
     /// Asks the cache to keep the blobs of the tree `number` that it holds, in batches of
@@ -222,14 +224,15 @@ impl Core {
                 continue;
             }
             batch.push(digest.to_string());
-            if batch.len() >= BATCH && !self.pin_named((loaded, number), &mut batch) {
-                return Pinning::Stopped;
+            if batch.len() >= BATCH {
+                if let Err(stop) = self.pin_named((loaded, number), &mut batch) {
+                    return stop;
+                }
             }
         }
-        if self.pin_named((loaded, number), &mut batch) {
-            Pinning::Asked
-        } else {
-            Pinning::Stopped
+        match self.pin_named((loaded, number), &mut batch) {
+            Ok(()) => Pinning::Asked,
+            Err(stop) => stop,
         }
     }
 
@@ -237,14 +240,18 @@ impl Core {
     /// pins and only while the tree is attached, so that no pin follows the unpin of a detach. The
     /// blobs are not recorded as pinned by the tree, since the answer does not say which were
     /// absent: an open of one asks again, which is idempotent. Whether the cache took it (an empty
-    /// batch, or a tree no longer attached, asks nothing and is taken); `false` once a successor is
-    /// taking over, with nothing asked.
-    fn pin_named(&self, (loaded, number): (&Loaded, u64), batch: &mut Vec<String>) -> bool {
+    /// batch, or a tree no longer attached, asks nothing and is taken): [`Pinning::Stopped`] if it
+    /// did not, [`Pinning::Held`] once a successor is taking over, with nothing asked.
+    fn pin_named(
+        &self,
+        (loaded, number): (&Loaded, u64),
+        batch: &mut Vec<String>,
+    ) -> Result<(), Pinning> {
         let _pinning = self.pins.pin(&loaded.digest);
         let taken = if self.is_held() {
-            false
+            Err(Pinning::Held)
         } else if batch.is_empty() || !self.attached(number) {
-            true
+            Ok(())
         } else {
             let named: Vec<&str> = batch.iter().map(String::as_str).collect();
             self.settled()
@@ -253,6 +260,8 @@ impl Core {
                         .pin(&self.settings.mount_id, &loaded.digest.to_string(), &named)
                 })
                 .is_ok_and(|answer| answer.starts_with("ok"))
+                .then_some(())
+                .ok_or(Pinning::Stopped)
         };
         batch.clear();
         taken
@@ -268,6 +277,8 @@ enum Pinning {
     Unread,
     /// A batch was not taken: no more are asked, of this tree or another.
     Stopped,
+    /// A successor is taking over: no more are asked, until the hold is let go.
+    Held,
 }
 
 #[cfg(test)]

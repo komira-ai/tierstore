@@ -675,8 +675,9 @@ one writer and one budget:
   process: after a restart or a hand-over of the cache process, a start of `tierstore fs` pins again, once its `pins-live`
   is answered, the blobs the cache holds of every tree it attached again from its attachments file (`core/pins.rs`),
   and a cache that loses the lock and takes it back in one process keeps its pins. The start defers every pass of the
-  cache's eviction until those pins are made or given up (the cache lost the write role, or a successor is taking
-  over), so no pass takes a blob a running job reads before it is pinned again (`core/live.rs`).
+  cache's eviction until those pins are asked for, or the cache does not take a batch of them (it lost the write role),
+  and keeps it while a successor is taking over, so no pass takes a blob a running job reads before it is pinned
+  again; a pass that runs when the start defers stops before its next object (`core/live.rs`).
 - **Pins never outlive their mount or their attachment.** At every start of either process, and after a hand-over of
   either, `tierstore fs` sends `pins-live <mount id> <trees>`, the trees attached now (by runs and by lookups), and the cache drops every pin of
   another mount id or of a tree not in the list. A reboot makes a new mount id, so the old mount's pins go at the first

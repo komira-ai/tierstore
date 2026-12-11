@@ -12,10 +12,13 @@
 //! restart.
 //!
 //! So a start defers the cache's eviction before it makes its attachments again
-//! ([`Core::defer_eviction`]), and the thread ends that once the attached trees are pinned again,
-//! or that is given up (the cache lost the write role, or a successor is taking over): a pass in
-//! that window would take a blob a running job reads that nothing has pinned yet. A pass the
-//! loop or a fill would make then is not made; the first one after it is.
+//! ([`Core::defer_eviction`]), and the thread ends that once it has asked the cache to pin the
+//! attached trees again, or once the cache did not take a batch of them (it lost the write role,
+//! and a cache that is not the holder evicts nothing): a pass in that window would take a blob a
+//! running job reads that nothing has pinned yet. A pass the loop or a fill would make then is not
+//! made, and one that runs stops before its next object; the first one after it runs. While a
+//! successor is taking over the pins are not asked and the deferral stays: the hold may be let go
+//! (a hand-over that does not complete), and the pins are asked then.
 //!
 //! Until then every request that changes what the node holds for this mount (`pin`, `unpin`,
 //! `place`, `unplace`) waits for the announcement first ([`Core::settled`]): a pin or a hold made
@@ -191,14 +194,20 @@ impl Core {
 
 /// Sends the announcement of `core` until it is told (see [`Core::tell_live_later`]), and then,
 /// once a restore behind the serving has ended, pins again the blobs the cache holds of the trees
-/// the start attached ([`Core::pin_attached`]): the cache's pins ended with its process. Then, or
-/// once a successor is taking over, the eviction the start deferred runs again.
-fn announce(core: &Weak<Core>) {
+/// the start attached ([`Core::pin_attached`]): the cache's pins ended with its process. Then the
+/// eviction the start deferred runs again; while a successor is taking over it stays deferred,
+/// and the pins are asked again once the hold is let go.
+pub(super) fn announce(core: &Weak<Core>) {
     while let Some(core) = core.upgrade() {
         match core.settled() {
             Ok(()) => {
                 core.wait_restored();
-                let trees = core.pin_attached();
+                // A successor taking over stops the pins with the deferral kept: a hold let go
+                // (a hand-over that did not complete) has them asked again.
+                let Some(trees) = core.pin_attached() else {
+                    core.fills.rest();
+                    continue;
+                };
                 core.end_repinning();
                 tracing::info!(
                     "tierstore fs: the cache took the pins of what it holds for {trees} of the \
@@ -206,10 +215,7 @@ fn announce(core: &Weak<Core>) {
                 );
                 return;
             }
-            Err(_) if core.is_held() => {
-                core.end_repinning();
-                core.fills.rest();
-            }
+            Err(_) if core.is_held() => core.fills.rest(),
             Err(why) => {
                 tracing::warn!(
                     "tierstore fs: the cache does not have the mount's pins yet ({why}); \

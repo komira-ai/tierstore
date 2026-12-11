@@ -423,3 +423,29 @@ async fn no_pass_evicts_while_a_start_defers_the_eviction() {
     drop(second);
     assert!(rig.cache.evict().evicted > 0);
 }
+
+/// Asserts that a start that defers the eviction while a pass runs stops that pass before the next
+/// object it would take: the loop's pass is held inside its look at the free space, past its first
+/// look at the deferrals, with the free space down to nothing under a floor of 10 percent; the
+/// start defers; once the pass is let go it evicts nothing. Catches a pass that began before the
+/// start and goes on taking objects nothing has pinned yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pass_that_runs_when_a_start_defers_stops_before_its_next_object() {
+    let rig = filled("evict-deferred-running", 10, 5, 40).await;
+    rig.disk.set_space(1000, 0);
+    let gate = rig.disk.hold_space();
+    let looping = {
+        let cache = rig.cache.clone();
+        std::thread::spawn(move || cache.evict())
+    };
+    until("the loop's pass looks at the free space", || {
+        rig.disk.space_waiting() >= 1
+    })
+    .await;
+    let deferred = rig.cache.defer_eviction();
+    gate.open();
+    assert_eq!(looping.join().unwrap(), Pass::default());
+    assert_eq!(rig.cache.held(), (200, 5));
+    drop(deferred);
+    assert!(rig.cache.evict().evicted > 0);
+}

@@ -420,7 +420,8 @@ hold is in memory, keyed by a holder that is alive, ends with that holder, is re
 placement record that exists already, is charged to the budget, and is refused with the numbers.
 The object cache (`obj/`) keeps its pins in memory only, as these holds are (step H8): no file,
 ended with their holder, and made again by a start of the mount from the trees it attached; no
-pass of the eviction runs until that start has pinned them again or given that up. The
+pass of the eviction runs until that start has asked for them again, or the cache did not take
+a batch of them (it lost the write role). The
 object cache stays off the manager (section 2).
 
 What stays out: no hold of a tree that no source names, and no prefetch of whole trees beyond what

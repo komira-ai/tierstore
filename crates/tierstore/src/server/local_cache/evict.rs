@@ -158,6 +158,11 @@ impl Inner {
                 if pass.freed >= need && gone >= objects_need {
                     break;
                 }
+                // A start that defers the eviction while this pass runs stops it before its next
+                // object (`defer_eviction`).
+                if self.repinning.load(Ordering::SeqCst) > 0 {
+                    return pass;
+                }
                 let needs = (budget_need, need);
                 gone +=
                     usize::from(self.evict_victim(&mut pass, (hex.as_str(), size, partial), needs));
@@ -236,7 +241,8 @@ impl LocalCache {
     /// Defers every pass of the eviction, of the loop, of a fill and for room, until the
     /// [`Repinning`] given is dropped: a start of a mount takes it before it makes its
     /// attachments again, and drops it once it has pinned again what the cache holds of them, or
-    /// given that up (`treefs/core/live.rs`).
+    /// given that up (`treefs/core/live.rs`). A pass that runs when it is taken stops before the
+    /// next object it would take.
     pub(in crate::server) fn defer_eviction(&self) -> Repinning {
         self.inner.repinning.fetch_add(1, Ordering::SeqCst);
         Repinning(Arc::clone(&self.inner))

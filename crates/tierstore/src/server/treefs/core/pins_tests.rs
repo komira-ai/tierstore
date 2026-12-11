@@ -66,7 +66,7 @@ fn a_start_passes_over_a_placed_tree_and_one_it_cannot_read() {
             .attachments
             .add_implicit(78, TreeDigest::from_bytes([7; 32]));
     }
-    assert_eq!(core.pin_attached(), 0);
+    assert_eq!(core.pin_attached(), Some(0));
     assert_eq!(core.pins.pins_asked(), 0);
     assert_eq!(rig.node.pinned_bytes(), 0);
 }
@@ -89,10 +89,10 @@ fn a_tree_past_one_batch_is_asked_in_two_and_a_held_core_stops_at_the_first() {
     let _ = core.attach(&root, "run-1").unwrap();
     core.hold(true);
     let asked = core.pins.pins_asked();
-    assert_eq!(core.pin_attached(), 0);
+    assert_eq!(core.pin_attached(), None);
     assert_eq!(core.pins.pins_asked(), asked + 1);
     core.hold(false);
-    assert_eq!(core.pin_attached(), 1);
+    assert_eq!(core.pin_attached(), Some(1));
     assert_eq!(core.pins.pins_asked(), asked + 3);
 }
 

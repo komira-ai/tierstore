@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use super::super::live::announce;
 use super::{blob_of, fill_blob};
 use crate::server::local_cache::testing::{FakeDisk, never_expires};
 use crate::server::local_cache::{CacheConfig, LocalCache, Mode, Tick};
@@ -249,6 +250,42 @@ fn a_start_defers_the_eviction_until_its_restored_trees_are_pinned_again() {
     assert!(cache.held().0 >= 3010);
 }
 
+/// Asserts that a successor taking over keeps the eviction deferred, and that the pins are asked
+/// again once its hold is let go. The thread of the announcement runs with the core held: its pins
+/// of the tree ask nothing, and a pass over the high water mark (a budget of 1,000 bytes) evicts
+/// nothing of the tree's 3,010 bytes. Once the hold is let go (a hand-over that did not complete),
+/// the thread pins the tree's blobs and ends, and the passes run again and skip both as pinned.
+/// Catches a deferral ended by a hold that is then let go, which leaves the blobs a running job
+/// reads unpinned with the passes running.
+#[test]
+fn a_hold_let_go_keeps_the_eviction_deferred_until_the_pins_are_asked_again() {
+    let (rig, core, _, cache) = started_core_with("tfs-core-pins-held", &[3000, 10], |config| {
+        config.budget = 1000;
+        config.pin_limit = 1 << 30;
+    });
+    core.defer_eviction();
+    let root = rig.upstream.built.lock().unwrap().root.clone();
+    let _ = core.attach(&root, "run-1").unwrap();
+    core.hold(true);
+    let asked = core.pins.pins_asked();
+    let thread = {
+        let core = Arc::downgrade(&core);
+        std::thread::spawn(move || announce(&core))
+    };
+    until(|| core.pins.pins_asked() > asked);
+    let held = cache.held();
+    assert!(held.0 >= 3010, "the cache holds the tree's blobs: {held:?}");
+    let pass = cache.evict();
+    assert_eq!((pass.evicted, pass.freed), (0, 0));
+    assert_eq!(cache.pinned_bytes(), 0);
+
+    core.hold(false);
+    thread.join().unwrap();
+    assert_eq!(cache.pinned_bytes(), 3010);
+    until(|| cache.evict().pin_skips == 2);
+    assert!(cache.held().0 >= 3010);
+}
+
 /// Asserts what a start's pins of its attached trees ask, called directly: with nothing attached
 /// they ask for no tree; while a successor takes over (the core is held) they ask nothing; once the
 /// tree is attached they ask for it and the cache pins the 3,010 bytes it holds of it, in one batch
@@ -258,17 +295,17 @@ fn a_start_defers_the_eviction_until_its_restored_trees_are_pinned_again() {
 #[test]
 fn a_start_pins_only_the_trees_attached_and_not_what_an_open_pinned() {
     let (rig, core, _, cache) = started_core("tfs-core-pins-attached", &[3000, 10]);
-    assert_eq!(core.pin_attached(), 0);
+    assert_eq!(core.pin_attached(), Some(0));
     let root = rig.upstream.built.lock().unwrap().root.clone();
     let _ = core.attach(&root, "run-1").unwrap();
     core.hold(true);
-    assert_eq!(core.pin_attached(), 0);
+    assert_eq!(core.pin_attached(), None);
     assert_eq!(cache.pinned_bytes(), 0);
     core.hold(false);
     let opened = open_cached(&core, ino::of(1, 3), false).unwrap();
     assert_eq!(cache.pinned_bytes(), 3000);
     let asked = core.pins.pins_asked();
-    assert_eq!(core.pin_attached(), 1);
+    assert_eq!(core.pin_attached(), Some(1));
     assert_eq!(cache.pinned_bytes(), 3010);
     // One batch: the lock of the tree's pins was asked once more.
     assert_eq!(core.pins.pins_asked(), asked + 1);
@@ -276,6 +313,6 @@ fn a_start_pins_only_the_trees_attached_and_not_what_an_open_pinned() {
 
     assert!(core.detach("run-1").is_some());
     assert_eq!(cache.pinned_bytes(), 0);
-    assert_eq!(core.pin_attached(), 0);
+    assert_eq!(core.pin_attached(), Some(0));
     assert_eq!(cache.pinned_bytes(), 0);
 }
