@@ -11,7 +11,8 @@
 //!
 //! See also [`crate::forks`]: a child between `fork` and `exec` holds every descriptor of the
 //! test process, and running the forks one at a time keeps such a child from making another
-//! test's mount busy.
+//! test's mount busy, or from keeping a listener another test closed open. [`spawn`] forks
+//! through [`crate::forks::one_at_a_time`].
 
 #![expect(
     unsafe_code,
@@ -177,6 +178,11 @@ fn death_signal_outcome(set: i32, now: i32, parent: i32) -> io::Result<()> {
 /// ends). Hooks the caller put on `command` with `pre_exec` run first, so one
 /// that moves a descriptor into place keeps it by putting it below `keep_below`.
 ///
+/// The fork runs inside [`crate::forks::one_at_a_time`], which `Command::spawn` leaves only
+/// once the child has exec'd: a test that closes a descriptor inside it knows that no child
+/// started here still holds a copy. So do not call it from inside `one_at_a_time` (the lock is
+/// not reentrant).
+///
 /// # Errors
 /// The `spawn` error.
 pub fn spawn(command: &mut Command, keep_below: i32) -> io::Result<Reaped> {
@@ -188,7 +194,7 @@ pub fn spawn(command: &mut Command, keep_below: i32) -> io::Result<Reaped> {
         let parent = unsafe { libc::getpid() };
         unsafe { command.pre_exec(death_hook(parent)) };
     }
-    command.spawn().map(Reaped)
+    crate::forks::one_at_a_time(|| command.spawn()).map(Reaped)
 }
 
 /// The `pre_exec` hook [`spawn`] installs for the death signal. Its own function so a test can

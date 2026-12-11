@@ -150,6 +150,10 @@ impl Default for Reserved {
 /// `127.0.0.1`, on another address of `127.0.0.0/8` or on the wildcard; the IPv6 side is
 /// held too when the number is free there (best effort, as for [`Reserved`]). On macOS
 /// it is held on `127.0.0.1` and, best effort, `::1`.
+///
+/// A test that closes a listener on the port in its own process and binds the port again
+/// closes it inside [`crate::forks::one_at_a_time`]: a child that another test forked while
+/// the listener was open keeps it listening until that child execs.
 #[derive(Debug)]
 pub struct Lent {
     // Held for its lifetime only.
@@ -434,6 +438,8 @@ mod tests {
     /// that a listener with `SO_REUSEADDR` cannot bind, or cannot bind again after the
     /// last one was closed: twice a listener binds it and is connected to, a second
     /// listener on it is refused, and once it is closed the port is still held.
+    /// The listener is closed inside `forks::one_at_a_time`, as a test that binds a port again
+    /// must (see [`crate::forks`]).
     #[test]
     fn a_lent_port_is_held_and_bound_again_by_each_listener() {
         let lent = Lent::new();
@@ -449,7 +455,9 @@ mod tests {
                 TcpListener::bind(addr).is_err(),
                 "two listeners on one port"
             );
-            drop(listener);
+            // Closed with no fork under way: a child of another test forked while the
+            // listener was open would keep it listening until its exec (crate::forks).
+            crate::forks::one_at_a_time(|| drop(listener));
             assert!(
                 held_from_others(addr),
                 "the port was let go with the listener"
