@@ -353,9 +353,8 @@ impl Manager {
         admit_permille: u32,
         source: impl Into<String>,
     ) {
-        if let Some(named) = self.shared.inner().sources.get_mut(resource.index()) {
-            *named = source.into();
-        }
+        // One source for each resource, as the builder made them.
+        self.shared.inner().sources[resource.index()] = source.into();
         let account = self.shared.account(resource);
         account.set_admit(admit_permille);
         account.set_budget(n);
