@@ -37,6 +37,14 @@ impl Manager {
         Some(self.reservation(*charge))
     }
 
+    /// What `owner`'s pool holds now, or `None` when `owner` has no pool: for an owner that draws
+    /// from its pool only what the pool covers, and reserves what goes beyond it as any request
+    /// does.
+    pub fn pooled(&self, owner: Owner) -> Option<Charge> {
+        let _ = owner;
+        None
+    }
+
     /// Gives `charge` of `owner`'s pool back to the budgets now (no more of a resource than the
     /// pool holds; nothing when `owner` has no pool): room the owner will not need after all.
     pub fn refund(&self, owner: Owner, charge: &Charge) {

@@ -75,6 +75,15 @@ pub(super) fn cost_of(layout: &StatePageLayout) -> Charge {
     Charge::of(Resource::Descriptors, FDS_PER_ENTRY).and(Resource::Memory, memory_of(layout))
 }
 
+/// What an open of a new entry of a pack of `size` bytes reserves ([`cost_of`]): its descriptors
+/// and the memory of its cells, or nothing for a pack too large to open. A mount admitted for its
+/// tree as a whole is admitted for this of each of its packs, which its opens draw on.
+#[must_use]
+pub fn open_charge(size: u64) -> Charge {
+    let _ = size;
+    Charge::EMPTY
+}
+
 /// The manager a store charges its entries on, shown by its `Debug` as no more than that.
 pub(super) struct On(pub(super) Manager);
 

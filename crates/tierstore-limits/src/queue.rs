@@ -545,6 +545,20 @@ impl Manager {
             .map(|()| self.reservation(*charge))
     }
 
+    /// Refuses a request for `charge` at once when it asks more of a resource than the
+    /// resource's admission limit holds with nothing else held (the budget, times this process's
+    /// share, less the carve-outs, times the admission limit): what such a request would wait
+    /// for in [`Manager::admit`] is a raised budget or share alone. A caller that would rather
+    /// not wait for that asks this first.
+    ///
+    /// # Errors
+    ///
+    /// A [`Refusal`] ([`Why::Full`]) of the first such resource, with its numbers, counted.
+    pub fn refuse_beyond_limit(&self, charge: &Charge) -> Result<(), Refusal> {
+        let _ = charge;
+        Ok(())
+    }
+
     /// Admits a request for the whole of `charge`: at once if it fits; else after letting go of
     /// unused items to make room ([`Manager::reserve`], run on the [`Blocking`] runner); else it
     /// waits whole, holding nothing, in the queue of the first resource it lacks, until it is

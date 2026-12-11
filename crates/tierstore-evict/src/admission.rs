@@ -243,6 +243,29 @@ impl Admission {
         r
     }
 
+    /// The charge of a job of `estimate` bytes on the manager's account of
+    /// [`Resource::CacheReserved`] (stub).
+    pub fn charge(&self, estimate: u64) -> Result<Charge, ReserveError> {
+        let _ = estimate;
+        Ok(Charge::EMPTY)
+    }
+
+    /// Admits the job whose bytes `reserved` holds (stub: refused).
+    pub fn adopt(
+        &self,
+        reserved: tierstore_limits::Reservation,
+    ) -> Result<Reservation, ReserveError> {
+        Err(ReserveError::Oversize {
+            estimate: reserved.charge().get(Resource::CacheReserved),
+            budget: 0,
+        })
+    }
+
+    /// Counts `refusal` (stub: counts nothing).
+    pub fn count_refusal(&self, refusal: &Refusal) {
+        let _ = refusal;
+    }
+
     fn check(&self, estimate: u64) -> Result<Reservation, ReserveError> {
         let budget = self.inner.config.budget_bytes;
         if estimate > budget {

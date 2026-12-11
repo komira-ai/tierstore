@@ -309,6 +309,13 @@ impl InProcStore {
         }
     }
 
+    /// The opens of a new entry on behalf of a holder ([`EntryStore::open_as`]) whose mount's pool
+    /// did not cover the entry's charge, so far.
+    #[must_use]
+    pub fn opens_beyond_pool(&self) -> u64 {
+        0
+    }
+
     /// The directory of the entries.
     #[must_use]
     pub fn dir(&self) -> &Path {

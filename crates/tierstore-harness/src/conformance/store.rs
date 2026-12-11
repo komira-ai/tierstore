@@ -9,7 +9,7 @@ use tierstore_fetch_api::entry::{CellCounts, EntryError, EntryInfo, EntrySpec};
 use tierstore_fetch_api::ids::HolderId;
 
 use super::EntryStoreFixture;
-use super::check::{ensure, ensure_eq, expect_err};
+use super::check::{ensure, ensure_eq, expect_err, expect_ok};
 use super::support::{MIB, open, pack, publish, run, same};
 
 /// Opening a pack twice gives the same entry (a claim through one is seen through the other),
@@ -74,6 +74,68 @@ pub fn open_returns_the_one_entry_of_a_pack(f: &dyn EntryStoreFixture) {
     ensure(
         store.get(&pack("big")).is_none(),
         "a refused open creates no entry",
+    );
+    ensure_eq(
+        store.packs(),
+        vec![pack("p")],
+        "only the opened pack is listed",
+    );
+}
+
+/// `open_as` on behalf of a holder gives the entry `open` gives: a new pack's entry (absent
+/// cells), which a later `open` and an `open_as` of another holder find (a claim through one is
+/// seen through the others); another size is `SizeMismatch` and changes nothing; a pack of more
+/// than `u32::MAX` cells is `TooLarge` and opens nothing.
+pub fn open_as_gives_the_entry_open_gives(f: &dyn EntryStoreFixture) {
+    let store = f.store();
+    let spec = EntrySpec {
+        pack: pack("p"),
+        size: 2 * MIB,
+    };
+    let first = expect_ok(store.open_as(&spec, HolderId(1)), "an open as holder 1");
+    ensure_eq(first.counts().absent, 2, "a new entry is all absent");
+    ensure_eq(
+        first.claim(run(0, 1)).len(),
+        1,
+        "a claim through the first handle",
+    );
+    let second = open(&*store, "p", 2 * MIB);
+    let third = expect_ok(store.open_as(&spec, HolderId(2)), "an open as holder 2");
+    ensure_eq(
+        (second.counts().claimed, third.counts().claimed),
+        (1, 1),
+        "the later opens see the claim",
+    );
+    expect_err(
+        store.open_as(
+            &EntrySpec {
+                pack: pack("p"),
+                size: 4 * MIB,
+            },
+            HolderId(1),
+        ),
+        |e| {
+            same(
+                e,
+                &EntryError::SizeMismatch {
+                    pack: pack("p"),
+                    size: 4 * MIB,
+                    existing: 2 * MIB,
+                },
+            )
+        },
+        "an open as a holder with another size",
+    );
+    expect_err(
+        store.open_as(
+            &EntrySpec {
+                pack: pack("big"),
+                size: (u64::from(u32::MAX) + 1) << 20,
+            },
+            HolderId(1),
+        ),
+        |e| matches!(e, EntryError::TooLarge { .. }),
+        "an open as a holder of a pack of 2^32 cells",
     );
     ensure_eq(
         store.packs(),

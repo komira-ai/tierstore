@@ -1,7 +1,8 @@
 //! The trees served from a read path for the tests: the real mount protocol server (Linux), or
 //! the reads in this process (the NFS front), over the in-process entry store, with the fake
-//! engine of `tierstore-fetch-api` for fills, an admission over a device of a given free space,
-//! the fetch and first-touch families of a registry of their own, and a clock the test moves.
+//! engine of `tierstore-fetch-api` for fills, an admission over a device of a given free space on
+//! the store's resource manager, the fetch and first-touch families of a registry of their own, a
+//! clock the test moves, and a timer it moves for the deadlines of mounts.
 
 use std::io;
 #[cfg(target_os = "linux")]
@@ -11,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tierstore_entry::inproc::InProcStore;
 use tierstore_evict::{Admission, CacheDevice, EvictConfig};
+use tierstore_fetch::timer::ManualTimer;
 use tierstore_fetch_api::clock::ManualClock;
 #[cfg(target_os = "linux")]
 use tierstore_fetch_api::entry::Entry as _;
@@ -21,6 +23,8 @@ use tierstore_fetch_api::ids::CellRun;
 use tierstore_fetch_api::list::NodeIndex;
 use tierstore_journal::{CommitPolicy, Committer};
 #[cfg(target_os = "linux")]
+use tierstore_limits::Manager;
+#[cfg(target_os = "linux")]
 use tierstore_metrics::FirstTouch;
 #[cfg(target_os = "linux")]
 use tierstore_metrics::labels::Ready;
@@ -30,6 +34,18 @@ use tierstore_testkit::dir::TestDir;
 use tierstore_tree::{ReadStep, Stage, Staged, Tree};
 
 use super::{ServedParts, ServedTrees};
+
+/// What the store of [`Served`] charges its entries on.
+enum Limits {
+    /// A manager of its own that bounds nothing.
+    Own,
+    /// A manager of its own whose budget of descriptors holds this many entries.
+    #[cfg(target_os = "linux")]
+    Most(usize),
+    /// This manager.
+    #[cfg(target_os = "linux")]
+    On(Manager),
+}
 
 /// A cache device whose free bytes a test sets.
 #[derive(Default)]
@@ -57,6 +73,10 @@ pub(in crate::server) struct Served {
     pub touches: Arc<FirstTouch>,
     /// The clock of the trees: their Prepares are stamped on it.
     pub clock: ManualClock,
+    /// The timer of the trees' mounts: a mount waits for its turn until it passes its deadline.
+    pub waits: ManualTimer,
+    /// The cache device of the admission, whose free bytes the test sets.
+    pub free: Arc<Free>,
     /// The directory of the read path, shared with every [`Served::beside`] of these trees.
     dir: Arc<TestDir>,
 }
@@ -75,7 +95,18 @@ impl Served {
     #[cfg(target_os = "linux")]
     pub(in crate::server) fn open_most(name: &str, budget: u64, free: u64, most: usize) -> Self {
         let dir = Arc::new(TestDir::under(std::env::temp_dir(), name));
-        Self::with(dir, budget, free, most, |parts| {
+        Self::with(dir, (budget, free), Limits::Most(most), |parts| {
+            ServedTrees::new(parts).expect("served trees")
+        })
+    }
+
+    /// Trees served through the mount protocol as [`Served::new`] makes them, over a store that
+    /// charges its entries on `manager`, which the admission charges the trees' bytes on too, as
+    /// the process's one manager is shared.
+    #[cfg(target_os = "linux")]
+    pub(in crate::server) fn on(name: &str, budget: u64, free: u64, manager: &Manager) -> Self {
+        let dir = Arc::new(TestDir::under(std::env::temp_dir(), name));
+        Self::with(dir, (budget, free), Limits::On(manager.clone()), |parts| {
             ServedTrees::new(parts).expect("served trees")
         })
     }
@@ -85,7 +116,7 @@ impl Served {
     /// `packs-v2/`, as the instance that an update starts has beside the one it takes over from.
     #[cfg(target_os = "linux")]
     pub(in crate::server) fn beside(&self, budget: u64, free: u64) -> Self {
-        Self::with(self.dir.clone(), budget, free, usize::MAX, |parts| {
+        Self::with(self.dir.clone(), (budget, free), Limits::Own, |parts| {
             ServedTrees::new(parts).expect("served trees")
         })
     }
@@ -93,7 +124,7 @@ impl Served {
     /// Trees served in this process (the NFS front, 5.6), as [`Served::new`] makes them.
     pub(in crate::server) fn in_process(name: &str, budget: u64, free: u64) -> Self {
         let dir = Arc::new(TestDir::under(std::env::temp_dir(), name));
-        Self::with(dir, budget, free, usize::MAX, ServedTrees::in_process)
+        Self::with(dir, (budget, free), Limits::Own, ServedTrees::in_process)
     }
 
     /// Trees served in this process as [`Served::in_process`] makes them, by a second instance
@@ -101,27 +132,29 @@ impl Served {
     pub(in crate::server) fn beside_in_process(&self, budget: u64, free: u64) -> Self {
         Self::with(
             self.dir.clone(),
-            budget,
-            free,
-            usize::MAX,
+            (budget, free),
+            Limits::Own,
             ServedTrees::in_process,
         )
     }
 
-    /// Trees made by `make` over a read path in `dir` as [`Served::new`] says, whose store keeps
-    /// at most `most` entries open at once.
+    /// Trees made by `make` over a read path in `dir` as [`Served::new`] says, with a budget of
+    /// `budget` bytes on a device with `free` bytes free, whose store charges its entries as
+    /// `limits` says.
     fn with(
         dir: Arc<TestDir>,
-        budget: u64,
-        free: u64,
-        most: usize,
+        (budget, free): (u64, u64),
+        limits: Limits,
         make: impl FnOnce(ServedParts) -> ServedTrees,
     ) -> Self {
-        let store = Arc::new(
-            InProcStore::new(dir.path(), None)
-                .expect("an entry store")
-                .with_open_most(most),
-        );
+        let store = InProcStore::new(dir.path(), None).expect("an entry store");
+        let store = Arc::new(match limits {
+            Limits::Own => store,
+            #[cfg(target_os = "linux")]
+            Limits::Most(most) => store.with_open_most(most),
+            #[cfg(target_os = "linux")]
+            Limits::On(manager) => store.with_limits(manager),
+        });
         let engine = Arc::new(FakeEngine::new());
         let committer = Arc::new(Committer::new(CommitPolicy::default()));
         let registry = Metrics::new("test");
@@ -141,10 +174,10 @@ impl Served {
             upstream: Arc::new(FakeUpstream::new()),
             admission: Admission::new(
                 store.clone(),
-                free,
+                free.clone(),
                 EvictConfig::new(budget),
                 cache.clone(),
-                tierstore_limits::Manager::unlimited(),
+                store.limits().clone(),
             ),
             fetch: fetch.clone(),
             #[cfg(target_os = "linux")]
@@ -152,8 +185,9 @@ impl Served {
             runtime: tokio::runtime::Handle::current(),
             clock: Arc::new(clock.clone()),
         });
+        let waits = ManualTimer::new(ManualClock::new());
         Self {
-            trees: Arc::new(trees),
+            trees: Arc::new(trees.with_timer(Arc::new(waits.clone()))),
             engine,
             store,
             committer,
@@ -163,6 +197,8 @@ impl Served {
             #[cfg(target_os = "linux")]
             touches,
             clock,
+            waits,
+            free,
             dir,
         }
     }

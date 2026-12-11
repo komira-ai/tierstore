@@ -47,7 +47,7 @@ pub(crate) mod kind;
 mod read;
 mod store;
 
-pub use charge::{FDS_PER_ENTRY, memory_of};
+pub use charge::{FDS_PER_ENTRY, memory_of, open_charge};
 pub use entry::InProcEntry;
 pub use read::{MAX_ROUNDS, ReadError, ReadOutcome, read};
 #[cfg(test)]

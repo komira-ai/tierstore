@@ -70,7 +70,7 @@
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use tierstore_limits::{Manager, Resource, Row, Snapshot};
 
@@ -733,6 +733,8 @@ impl Machine {
                 count(MAX_DETACHED) * (1 + u64::from(self.carved_for("oci_front") > 0)),
                 "constant",
             )
+            // A mount that waits for room makes it on the blocking pool, never on the runtime.
+            .blocking(Arc::new(crate::blocking::WorkLane))
             .build();
         for (user, n) in &self.carves {
             manager.carve(Resource::Descriptors, user, *n);

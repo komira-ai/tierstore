@@ -544,6 +544,17 @@ pub trait EntryStore: Send + Sync {
     /// entry with another size is an error of the caller: a `PackId` names one size.
     fn open(&self, spec: &EntrySpec) -> Result<Arc<dyn Entry>, EntryError>;
 
+    /// [`EntryStore::open`] on behalf of `holder`, the mount that will attach to the entry (the
+    /// mount protocol server's `open-pack`): the same entry, and the same errors. A store that
+    /// charges its entries on a resource manager may charge a new entry to what `holder`'s mount
+    /// was admitted for as a whole, so that the opens of an admitted mount are never refused;
+    /// what it does not need of that (a pack already open) it gives back. This default is
+    /// [`EntryStore::open`], for a store that charges no mount.
+    fn open_as(&self, spec: &EntrySpec, holder: HolderId) -> Result<Arc<dyn Entry>, EntryError> {
+        let _ = holder;
+        self.open(spec)
+    }
+
     /// The entry of `pack`, if there is one.
     fn get(&self, pack: &PackId) -> Option<Arc<dyn Entry>>;
 

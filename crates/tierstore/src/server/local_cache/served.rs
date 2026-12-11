@@ -24,11 +24,12 @@
 //!
 //! - **A tree's session.** The first source of a tree that is mounted opens a [`Session`]: the
 //!   tree's packs held, as above, and a reservation of the tree's bytes from the evictor's
-//!   admission ([`Admission::reserve`], 7). Every other source of the tree shares the session, its
-//!   holds and its reservation. The session goes with the last source of the tree that is
-//!   released, unless a file of it is still being read, which holds it until it is done: then the
-//!   holds go (the client's lifeline hangs up and the server drops them, or the in-process tree
-//!   releases them).
+//!   admission ([`Admission::reserve`], 7), admitted with all the mount holds as one request of the
+//!   resource manager, waited for or refused with its numbers (`reserve.rs`, the FUSE front).
+//!   Every other source of the tree shares the session, its holds and its reservation. The
+//!   session goes with the last source of the tree that is released, unless a file of it is still
+//!   being read, which holds it until it is done: then the holds go (the client's lifeline hangs
+//!   up and the server drops them, or the in-process tree releases them).
 //! - **Prepare** ([`ServedTrees::prepare`]): the planner ([`tierstore_plan::plan`]) over the list's
 //!   ranges, and one [`Engine::ensure`] at class `prepare` per run it gives, shared packs first.
 //!   It does not wait: a read that waits on a cell raises it to `demand`, which outranks Prepare.
@@ -67,6 +68,7 @@ mod in_process;
 #[cfg(target_os = "linux")]
 mod lists;
 mod objects;
+mod reserve;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[cfg(target_os = "linux")]
@@ -77,7 +79,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 #[cfg(target_os = "linux")]
 use rustix::fs::{MemfdFlags, SealFlags};
 use tierstore_entry::inproc::InProcStore;
-use tierstore_evict::{Admission, Reservation, ReserveError, Room};
+use tierstore_evict::{Admission, ReserveError, Room};
+use tierstore_fetch::timer::{Timer, TokioTimer as Waits};
 use tierstore_fetch_api::TREE_LOST_CAUSE;
 use tierstore_fetch_api::cell::CellState;
 use tierstore_fetch_api::clock::Clock;
@@ -174,6 +177,12 @@ pub(in crate::server) enum ServeError {
     /// The tree could not be opened: a pack could not be opened and held.
     #[error("the tree could not be opened: {0}")]
     Open(String),
+    /// The resource manager did not admit the mount of the tree as a whole for want of a
+    /// resource other than the tree's bytes (`reserve.rs`).
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(not(test), expect(dead_code, reason = "the stub of the tests' commit"))]
+    #[error("the mount of the tree was not admitted: {0}")]
+    Admit(tierstore_limits::Refusal),
     /// This instance handed its trees over to the one an update started
     /// ([`ServedTrees::hand_over`]): it opens none any more.
     #[error("the trees are handed over to the instance that took over this one")]
@@ -216,6 +225,8 @@ pub(in crate::server) struct ServedTrees {
     #[cfg(target_os = "linux")]
     touches: Arc<FirstTouch>,
     clock: Arc<dyn Clock>,
+    /// What a mount waits on for its turn (`reserve.rs`).
+    timer: Arc<dyn Timer>,
     runtime: tokio::runtime::Handle,
     #[cfg(target_os = "linux")]
     lists: Arc<lists::Lists>,
@@ -350,7 +361,7 @@ pub(in crate::server) struct Session {
     planned: Mutex<Vec<(PackId, Vec<CellRun>)>>,
     /// Set once every cell Prepare ensured was found present.
     prepared: AtomicBool,
-    _reserved: Reservation,
+    _reserved: reserve::Held,
     watch: tokio::task::AbortHandle,
 }
 
@@ -500,6 +511,7 @@ impl ServedTrees {
             #[cfg(target_os = "linux")]
             touches: parts.touches,
             clock: parts.clock,
+            timer: Arc::new(Waits::new()),
             runtime: parts.runtime,
             #[cfg(target_os = "linux")]
             lists: Arc::default(),
@@ -614,12 +626,16 @@ impl ServedTrees {
     }
 
     /// The session of the tree `digest`: the one open, unless its tree is lost, or a new one,
-    /// with every pack of the tree opened (held) and its bytes reserved.
+    /// with every pack of the tree opened (held) and its bytes reserved; through the mount
+    /// protocol, once its mount is admitted as a whole (`reserve.rs`). A mount waits for another
+    /// mount of the tree, and for its admission, until its deadline at most.
     ///
     /// # Errors
     /// [`ServeError::Unknown`] for a tree no source holds; [`ServeError::Refused`] when the
-    /// admission refuses the tree's bytes; [`ServeError::Handed`] once the trees are handed over,
-    /// with a session of this instance kept by none of them; what opening the tree gives.
+    /// admission refuses the tree's bytes; `ServeError::Admit` when the resource manager refuses
+    /// the mount; [`ServeError::Open`] when another mount of the tree was still opening it at the
+    /// deadline; [`ServeError::Handed`] once the trees are handed over, with a session of this
+    /// instance kept by none of them; what opening the tree gives.
     pub(in crate::server) async fn open(
         &self,
         digest: &TreeDigest,
@@ -636,8 +652,10 @@ impl ServedTrees {
             }
             known.opening.clone()
         };
-        // One opening of the tree at a time: one that waited finds the session made.
-        let _opening = opening.lock().await;
+        // One opening of the tree at a time: one that waited finds the session made. A mount
+        // waits for that and for room until its deadline at most (`reserve.rs`).
+        let deadline = self.deadline();
+        let _opening = self.opening(&opening, deadline).await?;
         let (list, prepared_ms) = {
             let state = lock(&self.state);
             let known = state
@@ -649,7 +667,7 @@ impl ServedTrees {
             }
             (known.list.clone(), known.prepared_ms)
         };
-        let session = Arc::new(self.session(digest, &list, prepared_ms).await?);
+        let session = Arc::new(self.session(digest, &list, (prepared_ms, deadline)).await?);
         let mut state = lock(&self.state);
         // A hand-over while the session was opened found no session to end (it is set under this
         // lock): the session ends with this drop (its client hangs up), and the entries it opened
@@ -693,25 +711,28 @@ impl ServedTrees {
     }
 
     /// A new session of `digest`, whose list is `list` and whose Prepare was taken at
-    /// `prepared_ms` (the FUSE front's trees time their first served read from it).
+    /// `prepared_ms` (the FUSE front's trees time their first served read from it), whose mount
+    /// waits for its turn until `deadline` at most.
     async fn session(
         &self,
         digest: &TreeDigest,
         list: &Arc<TreeListL2<Vec<u8>>>,
-        prepared_ms: u64,
+        (prepared_ms, deadline): (u64, u64),
     ) -> Result<Session, ServeError> {
         let n = self.next.fetch_add(1, Ordering::Relaxed);
         let (holder, client) = (HolderId(FIRST_HOLDER + n), ClientId(TREE_CLIENT | n));
         let (reader, reserved) = match &self.reads {
             #[cfg(target_os = "linux")]
             Reads::Mount(server) => {
-                self.mounted(server, digest, list, (holder, client), prepared_ms)
+                let times = (prepared_ms, deadline);
+                self.mounted(server, digest, list, (holder, client), times)
                     .await?
             }
             #[cfg(any(target_os = "macos", test))]
             Reads::InProcess { store, clock } => {
-                // The reads in this process count no first touches: nothing is timed from it.
-                let _ = prepared_ms;
+                // The reads in this process count no first touches: nothing is timed from it, and
+                // their mounts are not admitted as a whole.
+                let _ = (prepared_ms, deadline);
                 self.in_process_tree(list, (store, clock), (holder, client))
                     .await?
             }
@@ -741,8 +762,8 @@ impl ServedTrees {
     }
 
     /// The tree `digest`, whose list is `list`, opened through the mount protocol by a client of
-    /// `holder` for `client`, counting its first touches from the Prepare at `prepared_ms`, and its
-    /// bytes reserved.
+    /// `holder` for `client`, counting its first touches from the Prepare at `prepared_ms`, once
+    /// its mount is admitted as a whole, waiting until `deadline` at most (`reserve.rs`).
     #[cfg(target_os = "linux")]
     async fn mounted(
         &self,
@@ -750,13 +771,14 @@ impl ServedTrees {
         digest: &TreeDigest,
         list: &Arc<TreeListL2<Vec<u8>>>,
         (holder, client): (HolderId, ClientId),
-        prepared_ms: u64,
-    ) -> Result<(Reader, Reservation), ServeError> {
+        (prepared_ms, deadline): (u64, u64),
+    ) -> Result<(Reader, reserve::Held), ServeError> {
         let file = image_file(list).map_err(|error| ServeError::Image(error.to_string()))?;
         let image =
             Image::open(file, list.tree_id(), ImageOptions::default()).map_err(image_error)?;
         let held: u64 = image.packs().iter().map(|pack| pack.size).sum();
-        let reserved = self.reserve(held).await?;
+        let _ = deadline;
+        let reserved = reserve::Held::bytes(self.reserve(held).await?);
         let pack_client = PackClient::start(
             holder,
             Arc::new(connect::InProcess {
@@ -799,7 +821,7 @@ impl ServedTrees {
         list: &Arc<TreeListL2<Vec<u8>>>,
         (store, clock): (&Arc<InProcStore>, &Arc<dyn Clock>),
         (holder, client): (HolderId, ClientId),
-    ) -> Result<(Reader, Reservation), ServeError> {
+    ) -> Result<(Reader, reserve::Held), ServeError> {
         let held: u64 = (0..list.pack_count())
             .filter_map(|pack| list.pack_record(pack))
             .map(|record| record.pack_size)
@@ -817,7 +839,8 @@ impl ServedTrees {
             .await
             .map_err(|error| ServeError::Open(error.to_string()))?
             .map_err(ServeError::Open)?;
-        Ok((Reader::InProcess(Arc::new(tree)), reserved))
+        let held = reserve::Held::bytes(reserved);
+        Ok((Reader::InProcess(Arc::new(tree)), held))
     }
 
     /// Prepare of the tree `digest` through `session` (6): the planner over the list's ranges,
@@ -928,30 +951,6 @@ impl ServedTrees {
     pub(in crate::server) fn share_room(&self, room: Room) -> bool {
         self.admission.share_room(room)
     }
-
-    /// `bytes` reserved from the admission, on a thread of the wait lane: a reservation the device
-    /// is short of asks the room beside it, a pass of the local cache's eviction that removes files
-    /// and waits for the pass that runs, which is no work for a runtime worker. A thread that
-    /// gives no answer is an error of the open.
-    async fn reserve(&self, bytes: u64) -> Result<Reservation, ServeError> {
-        let admission = self.admission.clone();
-        crate::blocking::wait(move || admission.reserve(bytes))
-            .await
-            .map_err(|error| ServeError::Open(error.to_string()))?
-            .map_err(ServeError::Refused)
-    }
-
-    /// The bytes the sessions reserve from the admission now.
-    #[cfg(test)]
-    pub(in crate::server) fn reserved(&self) -> u64 {
-        self.admission.held_bytes()
-    }
-
-    /// The admission the sessions reserve their bytes from.
-    #[cfg(test)]
-    pub(in crate::server) fn admission(&self) -> Admission {
-        self.admission.clone()
-    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -963,5 +962,8 @@ mod prepare_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "served/recency_tests.rs"]
 mod recency_tests;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "served/reserve_tests.rs"]
+mod reserve_tests;
 #[cfg(test)]
 pub(in crate::server) mod testing;
