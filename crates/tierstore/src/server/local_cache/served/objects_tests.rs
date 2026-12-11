@@ -60,6 +60,7 @@ impl Rig {
             free_floor: 10,
             read_buffers: super::super::super::large::READ_BUFFERS,
             limits: tierstore_limits::Manager::unlimited(),
+            keep_until_named: false,
         })
         .unwrap();
         let session = stack.served().objects().unwrap();

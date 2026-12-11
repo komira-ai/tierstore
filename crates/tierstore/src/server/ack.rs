@@ -195,8 +195,8 @@ pub(in crate::server) struct Barrier {
 }
 
 /// The barrier of a write of `key` that asked for `asked` (or none) on a server with the
-/// settings `config`: on a node whose cache has an outbox, a write whose level, asked or set by
-/// the key's policy, is `hot`, `cold` or none. A write that asked for `page` or `disk` names
+/// settings `config`: on a node whose cache holds its lock and has an outbox, a write whose
+/// level, asked or set by the key's policy, is `hot`, `cold` or none. A write that asked for `page` or `disk` names
 /// nothing, and is no barrier wherever it goes.
 pub(in crate::server) fn barrier_of(
     config: &ServerConfig,
@@ -208,7 +208,9 @@ pub(in crate::server) fn barrier_of(
     if level.is_some_and(|level| level < AckLevel::Hot) {
         return None;
     }
-    let outbox = cache.outbox()?;
+    // Only the process that holds the cache lock orders the outbox's records: one that handed the
+    // lock over keeps its stopped outbox, whose records it no longer copies.
+    let outbox = cache.owned_outbox()?;
     Some(Barrier {
         outbox: Arc::clone(outbox),
         group: outbox.group_of(key),
@@ -224,8 +226,10 @@ pub(in crate::server) struct WriteBehind {
 }
 
 /// Where a write of `key` that asked for `asked` (or none) goes behind on a server with the
-/// settings `config`: on a node whose cache has an outbox, under a prefix open to write-behind,
-/// at `page` or `disk`, asked or set by the key's policy. `None` for a write that goes through.
+/// settings `config`: on a node whose cache owns an outbox that takes writes (it holds the cache
+/// lock), under a prefix open to write-behind, at `page` or `disk`, asked or set by the key's
+/// policy. `None` for a write that goes through, or that the front refuses because another
+/// process owns the outbox (`LocalCache::unowned_open`).
 pub(in crate::server) fn behind_of(
     config: &ServerConfig,
     key: &str,
@@ -237,7 +241,7 @@ pub(in crate::server) fn behind_of(
         AckLevel::Disk => Level::Disk,
         AckLevel::Hot | AckLevel::Cold => return None,
     };
-    let outbox = cache.outbox()?;
+    let outbox = cache.owned_outbox()?;
     let open = outbox.open_for(key)?.clone();
     Some(WriteBehind {
         outbox: Arc::clone(outbox),

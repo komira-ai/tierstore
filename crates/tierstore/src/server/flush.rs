@@ -146,7 +146,8 @@ impl Server {
             );
             return Err(S3Error::unsupported(why));
         }
-        let Some(outbox) = self.outbox() else {
+        // An outbox this process handed over with the cache lock is not open to a flush either.
+        let Some(outbox) = cache.and_then(|cache| cache.owned_outbox()) else {
             if cache.is_some_and(|cache| cache.config().outbox.is_some()) {
                 let text = "This tierstore does not hold the lock of its cache directory now, so \
                             its outbox is not open; retry after a moment.";

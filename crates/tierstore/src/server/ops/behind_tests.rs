@@ -107,13 +107,14 @@ pub(super) fn node_on(rig: &Rig, cache: &LocalCache, spec: Spec) -> Node {
             retry_max: Duration::from_millis(1),
             max_records: NonZeroUsize::new(max_records).unwrap(),
         },
+        open,
         barrier_wait,
         ordered,
     };
     let files: Arc<dyn LaneFiles> = Arc::new(DirLaneFiles::new(settings.path.clone()));
     let upstream: Arc<dyn Backend> = Arc::new(cache.clone());
     let clock = rig.clock.clone();
-    let opened = Outbox::open(files, &settings, open, upstream, clock, sleeper);
+    let opened = Outbox::open(files, &settings, upstream, clock, sleeper);
     let outbox = Arc::new(opened.unwrap());
     assert!(cache.attach_outbox(Arc::clone(&outbox)));
     let mut config = ServerConfig::new(BUCKET, KEY_ID, SECRET, rig.clock.clone());

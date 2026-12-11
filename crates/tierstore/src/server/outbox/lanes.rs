@@ -175,6 +175,15 @@ impl<F: LaneFiles> Lanes<F> {
         with(*next)
     }
 
+    /// Syncs every lane file written so far, through the group commit (a record of `page`
+    /// included): what a hand-over of the cache lock does before it passes the lock (6.5).
+    ///
+    /// # Errors
+    /// [`LaneError::SyncFailed`] when a sync failed, now or before.
+    pub(crate) fn sync_written(&self) -> Result<(), LaneError> {
+        self.commit.sync_written(&self.files)
+    }
+
     /// Makes spare lane files until there are as many as lanes, and syncs the directory once;
     /// the owner calls it off the path of a put, after a lane moved to a spare. Returns how many
     /// it made.
