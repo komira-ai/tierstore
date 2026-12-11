@@ -4,7 +4,7 @@
 //! | key | meaning | default |
 //! |---|---|---|
 //! | `fs.nfs.listen` | the loopback address and port the NFS and MOUNT protocols are served on | `127.0.0.1:12049` |
-//! | `fs.nfs.mount` | make the mount at `fs.mountpoint` (`false`: serve only, for a mount made by hand or by an earlier instance; the mount point is not made either) | `true` |
+//! | `fs.nfs.mount` | make the mount at `fs.mountpoint` (`false`: serve only, for a mount made by hand or by an earlier instance) | `true` |
 //! | `fs.nfs.mount_user` | the user the mount is made as, who must own `fs.mountpoint` | the user of the process |
 //! | `fs.nfs.mount_wait` | how long a mount that fails is tried again, at the start and at each look of the watch of the mount (a start whose mount still fails serves without it, not ready) | `30s` |
 //! | `fs.nfs.mount_retry` | the pause between two tries | `500ms` |
@@ -102,7 +102,7 @@ pub(in crate::server) struct NfsTable {
 pub(in crate::server) struct NfsSettings {
     /// Where the protocols are served; a loopback address.
     pub listen: SocketAddr,
-    /// Whether the process makes the mount, and the mount point where it is not there.
+    /// Whether the process makes the mount.
     pub mount: bool,
     /// The user the mount is made as; none is the user of the process.
     pub mount_user: Option<String>,

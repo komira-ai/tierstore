@@ -4,18 +4,16 @@
 //! the tests also run it alone, through `serve_with`, with the wait for SIGTERM or SIGINT.
 //!
 //! A start, in order: the mount user's number is found; what can fail is checked
-//! (`Setup::preflight`, which touches nothing at the mount point: a mount there that goes on is
-//! served by no one until this start serves, so a `stat` of it would wait for this start's own
-//! serving, up to the mount's dead timeout); the neutral start is done (the table of tree numbers
-//! of this boot reopened if there is one, the attachments begun to be made again behind the serving, the
+//! (`Setup::preflight`); the neutral start is done (the table of tree numbers of this boot
+//! reopened if there is one, the attachments begun to be made again behind the serving, the
 //! control socket bound or taken from the image before), with a core that counts no lookups, since NFS never forgets; the socket is
 //! the one the image before handed over or is bound; the protocols are served; and the export is
-//! mounted at `fs.mountpoint` (made first if it is not there), as the mount user, unless something
-//! is mounted there already (a mount outlives the server: a restart, or the image this one replaces, left it, and its clients
+//! mounted at `fs.mountpoint`, as the mount user, unless something is mounted there already (a
+//! mount outlives the server: a restart, or the image this one replaces, left it, and its clients
 //! wait); a mount there that was made from another address than this instance serves on reaches no
 //! one, and is unmounted first. A mount that cannot be made (it fails for `fs.nfs.mount_wait`, the
-//! mount point cannot be made or is not the mount user's, the listing cannot be read, or a mount
-//! of another address will not go) does not fail the start: the process says why in one line, serves without it, and
+//! mount point is not the mount user's, the listing cannot be read, or a mount of another address
+//! will not go) does not fail the start: the process says why in one line, serves without it, and
 //! the watch of the mount (`watch.rs`) has `/readyz` answer 503 `not mounted: <mount point>
 //! (<why>)` and makes the mount once it can. launchd needs no notification of readiness.
 //!
@@ -65,7 +63,7 @@ use crate::server::treefs::config::FsSettings;
 use crate::server::treefs::fills::Calls;
 #[cfg(test)]
 use crate::server::treefs::start::Signals;
-use crate::server::treefs::start::{Identity, Restore, Setup, create_mount_point, io};
+use crate::server::treefs::start::{Identity, Restore, Setup, io};
 
 /// A patience that is a timer of `after`.
 fn timer(after: Duration) -> Patience {
@@ -294,7 +292,6 @@ impl Running {
         if nfs.mount {
             let task = mounter.clone();
             let runtime_dir = settings.runtime_dir.clone();
-            let making = settings.clone();
             let joined = crate::blocking::work(move || -> Result<bool, NfsError> {
                 if task.is_mounted()? {
                     match Mounter::made_from(&runtime_dir) {
@@ -311,9 +308,6 @@ impl Running {
                         _ => return Ok(false),
                     }
                 }
-                // Only here, with nothing mounted at the mount point, is it made: a mount that
-                // is up is not touched before it is served.
-                create_mount_point(&making)?;
                 task.mount(address.ip(), address.port())?;
                 Ok(true)
             })
