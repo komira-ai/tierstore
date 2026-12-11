@@ -291,12 +291,13 @@ async fn wait_ends_when_the_first_session_drops() {
 /// Asserts that a mount that fits only once the entries of a session that ended are let go of
 /// (the client's view's descriptors it gave back are not enough) is admitted, with no sweep of the
 /// manager: the holder's end turns the entries unused, which wakes the waiting mount to make room;
-/// the ended tree's entries are let go of and what is held is the new mount's alone. Catches a
-/// store that turns entries unused without telling the manager, so that the mount waits for a
-/// sweep or its deadline.
+/// the ended tree's entries are let go of and what is held is the new mount's alone. The budget is
+/// one tree's charge, so the mount fits only once every entry of the ended tree is let go of.
+/// Catches a store that turns entries unused without telling the manager, so that the mount waits
+/// for a sweep or its deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mount_that_fits_only_after_another_ends_is_admitted_without_a_sweep() {
-    let manager = manager(4 * PER_PACK, 1024);
+    let manager = manager(3 * PER_PACK, 1024);
     let served = served("served-reserve-no-sweep", &manager);
     let (a, b) = (tree("a", 3, "s", None), tree("b", 3, "s", None));
     let first = mounted(&served, &a).await;
