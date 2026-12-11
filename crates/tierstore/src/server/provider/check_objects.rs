@@ -33,7 +33,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures::StreamExt as _;
 use sha2::{Digest as _, Sha256};
-use tierstore_fetch_api::ids::{ByteRange, PackKey};
+use tierstore_fetch_api::ids::{ByteRange, Class, PackKey};
 use tierstore_fetch_api::upstream::{
     DriveSignals, GetRequest, Located, Location, PartResponse, Report, Source, Upstream,
     UpstreamError,
@@ -143,11 +143,16 @@ impl CheckObjects {
 #[async_trait::async_trait]
 impl Upstream for CheckObjects {
     async fn locate(&self, key: &PackKey) -> Result<Located, UpstreamError> {
+        self.locate_as(key, Class::Demand).await
+    }
+
+    /// The check's own objects are located here; any other as of `class` by the upstream it wraps.
+    async fn locate_as(&self, key: &PackKey, class: Class) -> Result<Located, UpstreamError> {
         if self.absent.contains(key) {
             return Ok(Located::DefinitiveMiss);
         }
         let Some(object) = self.objects.get(key) else {
-            return self.inner.locate(key).await;
+            return self.inner.locate_as(key, class).await;
         };
         let size = object.bytes.len() as u64;
         Ok(Located::Found(Location {

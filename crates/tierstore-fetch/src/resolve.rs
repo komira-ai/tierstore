@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 use tierstore_fetch_api::entry::EntrySpec;
-use tierstore_fetch_api::ids::PackRoot;
+use tierstore_fetch_api::ids::{Class, PackRoot};
 use tierstore_fetch_api::upstream::{Located, Location};
 
 use crate::engine::{Armed, Inner, State};
@@ -37,7 +37,11 @@ pub(crate) fn start(inner: &Arc<Inner>, st: &mut State, seq: u64) {
 pub(crate) fn resolving(inner: &Arc<Inner>, fs: &mut FillSched) -> Resolving {
     fs.resolving
         .get_or_insert_with(|| {
-            let task = inner.rt.spawn(run(inner.clone(), fs.fill.clone()));
+            // `LOCATE` is asked as of the best class the fill is wanted at now, `background` if
+            // nothing is wanted of it.
+            let class = fs.wants.values().map(|w| w.class).min();
+            let class = class.unwrap_or(Class::Background);
+            let task = inner.rt.spawn(run(inner.clone(), fs.fill.clone(), class));
             async move { task.await.unwrap_or(Resolved::Failed) }
                 .boxed()
                 .shared()
@@ -52,8 +56,8 @@ enum Found {
     Failed,
 }
 
-async fn run(inner: Arc<Inner>, fill: Arc<Fill>) -> Resolved {
-    let found = locate(&inner, &fill).await;
+async fn run(inner: Arc<Inner>, fill: Arc<Fill>, class: Class) -> Resolved {
+    let found = locate(&inner, &fill, class).await;
     let part_size = inner.parts.budget.part_size(fill.spec.size);
     let mut guard = inner.lock();
     let st = &mut *guard;
@@ -97,7 +101,7 @@ async fn run(inner: Arc<Inner>, fill: Arc<Fill>) -> Resolved {
     resolved
 }
 
-async fn locate(inner: &Arc<Inner>, fill: &Arc<Fill>) -> Found {
+async fn locate(inner: &Arc<Inner>, fill: &Arc<Fill>, class: Class) -> Found {
     if fill.entry.get().is_none() {
         let store = inner.parts.store.clone();
         let spec = EntrySpec {
@@ -117,7 +121,8 @@ async fn locate(inner: &Arc<Inner>, fill: &Arc<Fill>) -> Found {
     let mut backoff = config.locate_backoff_ms;
     loop {
         inner.with_stats(|s| s.locates += 1);
-        let answer = inner.parts.upstream.locate(&fill.spec.id.key).await;
+        let answer = inner.parts.upstream.locate_as(&fill.spec.id.key, class);
+        let answer = answer.await;
         match answer {
             Ok(Located::Found(location)) => return Found::At(location),
             Ok(Located::DefinitiveMiss) => return Found::Lost,

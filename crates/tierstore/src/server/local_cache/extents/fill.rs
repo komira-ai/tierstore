@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt as _;
 use futures::StreamExt as _;
 use futures::future::{BoxFuture, OptionFuture, Shared};
+use objstore_s3::s3::RequestClass;
 use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -409,10 +410,12 @@ impl Inner {
             key,
         };
         let (inner, name, wanted) = (Arc::clone(self), name.clone(), wanted.clone());
-        let task = tokio::spawn(async move {
+        // Its requests of the store are of the class of the read that started it.
+        let class = RequestClass::current();
+        let task = tokio::spawn(class.scope(async move {
             let _place = place;
             inner.range_fill(&name, &wanted).await
-        });
+        }));
         // The receiver is in the flight that is in the table, and in the caller: it is there.
         let _ = sender.send(task);
         Entered::Started(done)
@@ -527,9 +530,10 @@ impl Inner {
             .map(|at| {
                 let want = step.min(end - at);
                 let (inner, key) = (Arc::clone(self), wanted.key.clone());
-                let mut read = Aborting(tokio::spawn(async move {
+                let class = RequestClass::current();
+                let mut read = Aborting(tokio::spawn(class.scope(async move {
                     inner.upstream_get(&key, ByteRange::new(at, want)).await
-                }));
+                })));
                 async move {
                     // A read that panicked is the fill's panic, as it was when the fill read
                     // itself; nothing but this future aborts the task, and only by its drop.

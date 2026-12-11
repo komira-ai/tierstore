@@ -59,6 +59,7 @@ mod answer;
 mod answer_tests;
 mod bound;
 mod checksum;
+mod class;
 mod cleanup;
 mod copy;
 mod credentials;
@@ -88,6 +89,7 @@ pub use answer::{
     RefusedAnswers, SMALL_ANSWER_MAX, UPLOADS_ANSWER_MAX,
 };
 pub use checksum::StoredSha256;
+pub use class::RequestClass;
 pub use cleanup::Cleanups;
 pub use copy::{CopyAnswer, CopyConditions, CopySource};
 pub use credentials::{AwsEnv, CredentialSource, Credentials, CredentialsError};

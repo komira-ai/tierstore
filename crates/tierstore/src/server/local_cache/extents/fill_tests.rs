@@ -3,6 +3,8 @@
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::sync::atomic::Ordering;
 
+use objstore_s3::s3::RequestClass;
+
 use super::super::layout::{Sidecar, meta_path, name_of};
 use super::super::metrics::read;
 use super::super::pack_testing::Pack;
@@ -76,6 +78,19 @@ async fn a_range_is_kept_in_a_sparse_file_of_the_packs_size() {
         (read(&counters.fills), read(&counters.fill_bytes)),
         (1, 2000)
     );
+}
+
+/// Asserts that the fill of a range asks the upstream (its HEAD and its GET, made in tasks of
+/// their own) as of the class of the ask, here `prepare`: a fill that lost the class at a spawn
+/// would ask the store as `demand`, ahead of the waiting reads of jobs.
+#[tokio::test]
+async fn a_range_is_asked_of_the_upstream_as_of_the_class_of_its_ask() {
+    let rig = Rig::new("tsext-class");
+    let pack = pack_in(&rig).await;
+    let filling = RequestClass::Prepare.scope(fill(&rig, &pack, 1000, 3000));
+    filling.await.unwrap();
+    assert_eq!((rig.calls(Op::Head), rig.calls(Op::Get)), (1, 1));
+    assert_eq!(rig.tamper.classes.of(&pack.key, 0), [RequestClass::Prepare]);
 }
 
 /// Asserts that a caller that knows the pack's HEAD (the create call has it from its

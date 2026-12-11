@@ -26,7 +26,7 @@ use crate::{
 use super::disk::ROOMY;
 use super::layout::{data_path, name_of};
 use super::testing_gate::Waiting;
-pub(in crate::server) use super::testing_gate::{BlockingGate, MidBody, StageCreates};
+pub(in crate::server) use super::testing_gate::{BlockingGate, Classes, MidBody, StageCreates};
 use super::{CacheConfig, Disk, LocalCache, Space, SystemDisk};
 
 /// What a listing of a directory tree says of one entry.
@@ -157,6 +157,8 @@ pub(in crate::server) fn digest(bytes: &[u8]) -> String {
 /// read until the test lets it go, and to fail or panic in the next read it lets go.
 pub(in crate::server) struct Tamper {
     pub(in crate::server) memory: MemoryBackend,
+    /// The class of each read and HEAD, by key, as the request carried it.
+    pub(in crate::server) classes: Classes,
     pub(in crate::server) short: AtomicBool,
     /// Every read gives one byte more than it was asked for.
     pub(in crate::server) long: AtomicBool,
@@ -215,6 +217,7 @@ impl Tamper {
     fn new() -> Self {
         Self {
             memory: MemoryBackend::new(),
+            classes: Classes::default(),
             short: AtomicBool::new(false),
             long: AtomicBool::new(false),
             flood: AtomicBool::new(false),
@@ -409,6 +412,7 @@ impl Backend for Tamper {
     }
 
     async fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Bytes, Error> {
+        self.classes.note(key);
         let gate = self
             .gate
             .lock()
@@ -466,6 +470,7 @@ impl Backend for Tamper {
     }
 
     async fn head(&self, key: &str) -> Result<Meta, Error> {
+        self.classes.note(key);
         let mut meta = self.memory.head(key).await?;
         if self.blank_tags.load(Ordering::SeqCst) {
             meta.tag.clear();

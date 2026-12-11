@@ -9,7 +9,7 @@ use futures::StreamExt as _;
 use tierstore_fetch_api::fake::{FakeObject, FakeUpstream};
 use tierstore_fetch_api::ids::{ByteRange, Class, ClientId, PackKey, Rank};
 use tierstore_fetch_api::upstream::{
-    GetRequest, Located, Location, PartResponse, Report, Upstream as _, UpstreamError,
+    GetRequest, Located, Location, PartResponse, Report, Source, Upstream, UpstreamError,
 };
 use tierstore_format::ids::Generation;
 
@@ -203,4 +203,73 @@ async fn every_other_key_goes_to_the_upstream() {
     }
     up.report(&job, &source, range, Report::Bitrot).await;
     assert_eq!(inner.reports(), [(job, source, range, Report::Bitrot)]);
+}
+
+/// An upstream that keeps the class each key was located as of, and has no object: every
+/// location is a definitive miss, every part not found, every report dropped.
+#[derive(Default)]
+struct Classes {
+    located: std::sync::Mutex<Vec<(PackKey, Class)>>,
+}
+
+#[async_trait::async_trait]
+impl Upstream for Classes {
+    async fn locate(&self, key: &PackKey) -> Result<Located, UpstreamError> {
+        self.locate_as(key, Class::Background).await
+    }
+
+    async fn locate_as(&self, key: &PackKey, class: Class) -> Result<Located, UpstreamError> {
+        let mut located = self.located.lock().unwrap();
+        located.push((key.clone(), class));
+        Ok(Located::DefinitiveMiss)
+    }
+
+    async fn get(&self, req: GetRequest) -> Result<PartResponse, UpstreamError> {
+        Err(UpstreamError::NotFound {
+            key: req.key,
+            device: STORE,
+        })
+    }
+
+    async fn report(&self, _: &PackKey, _: &Source, _: ByteRange, _: Report) {}
+}
+
+/// Asserts that a key not the check's is located by the upstream as of the class it was asked
+/// as of (`locate_as`), and as of `demand` by a plain `locate`; that the check's own objects are
+/// located here whatever the class, the upstream not asked. Catches a front that drops the class
+/// of a fill's `LOCATE`, so that the store's queue takes a read ahead of the job as one the job
+/// waits for. Its part and report go to the upstream, which has nothing.
+#[tokio::test]
+async fn a_key_not_the_checks_is_located_as_of_the_class_asked() {
+    let inner = Arc::new(Classes::default());
+    let up = CheckObjects::new(inner.clone(), &ContentAddressed::default());
+    let job = PackKey("cas/pack/two".to_owned());
+    for class in [Class::Prepare, Class::Background] {
+        assert_eq!(
+            up.locate_as(&job, class).await.unwrap(),
+            Located::DefinitiveMiss
+        );
+        let own = up.locate_as(&PackKey(pack_key()), class).await.unwrap();
+        assert!(matches!(own, Located::Found(_)), "{own:?}");
+    }
+    up.locate(&job).await.unwrap();
+    assert_eq!(
+        *inner.located.lock().unwrap(),
+        [
+            (job.clone(), Class::Prepare),
+            (job.clone(), Class::Background),
+            (job.clone(), Class::Demand),
+        ]
+    );
+    let missing = up.get(part(&job.0, Generation([1; 16]), 0, 1)).await;
+    assert!(matches!(missing, Err(UpstreamError::NotFound { .. })));
+    inner
+        .report(
+            &job,
+            &whole(1),
+            ByteRange { offset: 0, len: 1 },
+            Report::Bitrot,
+        )
+        .await;
+    assert_eq!(inner.locate(&job).await.unwrap(), Located::DefinitiveMiss);
 }
