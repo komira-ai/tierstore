@@ -53,7 +53,7 @@
 //!   ([`StackParts::keep_until_named`]);
 //! - the budget of section 4.3 over one device (the store,
 //!   [`STORE`](super::upstream::STORE)) that takes
-//!   [`QUEUE_DEPTH`] parts at once, the hash pool (one thread: an S3 object has no cell
+//!   [`QUEUE_DEPTH`](super::fetch_budget::QUEUE_DEPTH) parts at once, the hash pool (one thread: an S3 object has no cell
 //!   digests), and the fetch engine with the design's constants;
 //! - the registry of the section 12 families of the engine, its budget and the node cache, which
 //!   `/metricz` shows after the local cache's own counters.
@@ -93,7 +93,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use tierstore_budget::{BudgetConfig, ClientBudget, Topology};
+use tierstore_budget::ClientBudget;
 use tierstore_entry::PACKS_DIR;
 use tierstore_entry::inproc::InProcStore;
 use tierstore_evict::{Admission, EvictConfig, EvictReport, Evictor, EvictorLock, SleepPause};
@@ -171,9 +171,6 @@ pub(crate) const OPEN_MOST: usize = usize::MAX;
 
 /// How often the evictor's loop runs a pass.
 pub(crate) const EVICT_EVERY: Duration = Duration::from_secs(1);
-
-/// The parts the store is sent at once (the queue depth of its one device, 4.3).
-pub(crate) const QUEUE_DEPTH: u32 = 8;
 
 /// The directories of the layout of the release before under `local_cache.path`.
 pub(crate) const LEGACY_DIRS: [&str; 2] = ["obj", "extents-v1"];
@@ -483,15 +480,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
     ));
     let entries: Arc<dyn EntryStore> = committed.clone();
     let timer = Arc::new(TokioTimer::new());
-    let topology = Topology {
-        cold_drives: 0,
-        hot_devices: 1,
-        clients: 1,
-        drive_streams: 1,
-        hot_queue_depth: QUEUE_DEPTH,
-    };
-    let client = ClientBudget::new(BudgetConfig::new(topology), timer.clone());
-    let client = client.map_err(|error| format!("the budget of the new cache: {error}"))?;
+    let client = super::fetch_budget::of(&parts.limits, timer.clone())?;
     let pool = HashPool::start(NonZeroUsize::MIN, timer.clone());
     let pool = pool.map_err(|error| format!("the hash pool of the new cache: {error}"))?;
     let registry = Metrics::new(VERSION);
