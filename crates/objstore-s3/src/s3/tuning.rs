@@ -77,8 +77,9 @@ pub struct S3Tuning {
     /// ones are kept at most besides (`slots.rs`); 0 is taken as 1. A request that finds them all
     /// in use waits for one. See [`CONNECTIONS_PER_ENDPOINT`](super::CONNECTIONS_PER_ENDPOINT).
     pub connections_per_endpoint: usize,
-    /// How many requests of the store wait for a connection at most, all endpoints together; one
-    /// more fails at once, not sent ([`NoConnection`](super::NoConnection)). See
+    /// How many requests of one class of the store ([`RequestClass`](super::RequestClass)) wait
+    /// for a connection at most, all endpoints together; one more of that class fails at once,
+    /// not sent ([`NoConnection`](super::NoConnection)). See
     /// [`REQUESTS_WAITING`](super::REQUESTS_WAITING).
     pub requests_waiting: usize,
 }

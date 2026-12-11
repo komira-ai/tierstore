@@ -340,6 +340,14 @@ pub trait Upstream: Send + Sync {
     /// negative cache, before a fill is declared lost (4.6).
     async fn locate(&self, key: &PackKey) -> Result<Located, UpstreamError>;
 
+    /// [`Upstream::locate`] for a fill wanted at `class`: an upstream that orders its requests by
+    /// class (the S3 store's queue of requests waiting for a connection) asks as of `class`, as
+    /// [`Upstream::get`] does with the class of its request. By default, [`Upstream::locate`].
+    async fn locate_as(&self, key: &PackKey, class: Class) -> Result<Located, UpstreamError> {
+        let _ = class;
+        self.locate(key).await
+    }
+
     /// One part: `range` of the object from `source`, with `If-Match`, class, client and rank.
     async fn get(&self, req: GetRequest) -> Result<PartResponse, UpstreamError>;
 

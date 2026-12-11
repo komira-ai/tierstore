@@ -5,11 +5,12 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use futures::{StreamExt as _, stream};
+use objstore_s3::s3::RequestClass;
 
 use super::fill::{Class, Plan};
 use super::layout::{Origin, Sidecar, data_path, meta_path, name_of};
 use super::metrics::{FailedFill, SkippedKeep, read};
-use super::testing::{Quirk, Rig, digest, pattern, until};
+use super::testing::{Quirk, Rig, digest, pattern, settled, until};
 use crate::{Backend, Error, Op};
 
 /// The number of entries in the stage directory of the rig.
@@ -49,6 +50,24 @@ async fn the_misses_of_one_key_fill_it_once() {
     assert_eq!(read(&counters.misses), 8);
     assert_eq!(read(&counters.bytes_served_upstream), 8 * 5000);
     assert_eq!(rig.cache.held(), (5000, 1));
+}
+
+/// Asserts that a fill asks the upstream as of the class of the read that started it, though it
+/// runs in a task of its own: every request of an object read in the scope of `background` is of
+/// that class, and of one read in no scope `demand`. A fill that lost the class at its spawn would
+/// ask the store for a pack as `demand`, ahead of the waiting reads of jobs.
+#[tokio::test]
+async fn a_fill_asks_the_upstream_as_of_the_class_of_the_read_that_started_it() {
+    let rig = Rig::new("tscache-class");
+    rig.put("cas/b/back", &pattern(5000)).await;
+    rig.put("cas/b/plain", &pattern(3000)).await;
+    let read = RequestClass::Background.scope(rig.get("cas/b/back"));
+    assert_eq!(read.await.unwrap(), pattern(5000));
+    assert_eq!(rig.get("cas/b/plain").await.unwrap(), pattern(3000));
+    settled(&rig.cache).await;
+    let classes = &rig.tamper.classes;
+    assert_eq!(classes.of("cas/b/back", 0), [RequestClass::Background]);
+    assert_eq!(classes.of("cas/b/plain", 0), [RequestClass::Demand]);
 }
 
 /// Asserts the on-disk form of a kept object: the raw bytes, mode 0444, under the first two

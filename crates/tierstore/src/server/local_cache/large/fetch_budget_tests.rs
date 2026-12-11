@@ -161,3 +161,154 @@ fn the_part_size_is_the_designs_for_the_packs_size_class() {
     slowed(&*budget);
     assert_eq!(budget.part_size(4096 * MIB), 64 * MIB);
 }
+
+/// A part's acquire, polled once so that it waits in the budget's queue if it is not granted at
+/// once.
+type Asked = futures::future::BoxFuture<'static, Permit>;
+
+/// Asks `budget` for `parts` parts of `class`, and polls the ask once: `Err` with the ask still
+/// waiting, or `Ok` with the permit granted at once.
+fn ask(budget: &Arc<FetchBudget>, class: Class, parts: u32) -> Result<Permit, Asked> {
+    let budget = Arc::clone(budget);
+    let charge = Charge {
+        parts,
+        ..part(class)
+    };
+    let mut asked: Asked = async move { budget.acquire(charge).await }.boxed();
+    (&mut asked).now_or_never().ok_or(asked)
+}
+
+/// Asks for one part of `class`, which must wait.
+fn waiting(budget: &Arc<FetchBudget>, class: Class) -> Asked {
+    match ask(budget, class, 1) {
+        Ok(_) => panic!("a {} part was granted at once", class.header()),
+        Err(asked) => asked,
+    }
+}
+
+/// The labels of the asks in `asks` granted now, each polled once; those granted are taken out,
+/// with their permits.
+fn granted(asks: &mut Vec<(&'static str, Asked)>) -> Vec<(&'static str, Permit)> {
+    let mut granted = Vec::new();
+    let mut left = Vec::new();
+    for (label, mut asked) in asks.drain(..) {
+        match (&mut asked).now_or_never() {
+            Some(permit) => granted.push((label, permit)),
+            None => left.push((label, asked)),
+        }
+    }
+    *asks = left;
+    granted
+}
+
+/// Lets `held` go, and gives the label and the permit of the one ask of `asks` granted for it.
+fn pass(asks: &mut Vec<(&'static str, Asked)>, held: Permit) -> (&'static str, Permit) {
+    drop(held);
+    let mut now = granted(asks);
+    assert_eq!(now.len(), 1, "one ask granted for one permit let go");
+    now.remove(0)
+}
+
+/// Asserts that with every connection taken by pack parts and prepare and background parts
+/// waiting, a job's demand part takes the next connection let go, ahead of every part queued
+/// before it; and that the waiting parts then take theirs, prepare before background, each in the
+/// order it asked. Catches a budget that grants its connections in the order the parts asked.
+#[test]
+fn a_demand_part_takes_the_next_connection_ahead_of_waiting_pack_parts() {
+    let budget = budget(2);
+    let first = now(&*budget, Class::Prepare).unwrap();
+    let _second = now(&*budget, Class::Background).unwrap();
+    let mut asks: Vec<(&'static str, Asked)> = [
+        ("b1", Class::Background),
+        ("p1", Class::Prepare),
+        ("b2", Class::Background),
+        ("p2", Class::Prepare),
+        ("d1", Class::Demand),
+    ]
+    .into_iter()
+    .map(|(label, class)| (label, waiting(&budget, class)))
+    .collect();
+    let mut held = first;
+    let mut order = Vec::new();
+    for _ in 0..5 {
+        let (label, permit) = pass(&mut asks, held);
+        order.push(label);
+        held = permit;
+    }
+    assert_eq!(order, ["d1", "p1", "p2", "b1", "b2"]);
+    assert_eq!(budget.in_flight(), 2);
+}
+
+/// Asserts that prepare and background parts are not starved while demand parts keep coming at a
+/// bounded rate, one for every two connections let go: every waiting pack part takes a
+/// connection, prepare first, between the demand parts.
+#[test]
+fn pack_parts_all_take_a_connection_while_demand_parts_keep_coming() {
+    let budget = budget(1);
+    let mut held = now(&*budget, Class::Prepare).unwrap();
+    let mut asks: Vec<(&'static str, Asked)> = [
+        ("p1", Class::Prepare),
+        ("p2", Class::Prepare),
+        ("b1", Class::Background),
+        ("b2", Class::Background),
+    ]
+    .into_iter()
+    .map(|(label, class)| (label, waiting(&budget, class)))
+    .collect();
+    let coming = ["d0", "d2", "d4", "d6"];
+    let mut order = Vec::new();
+    for round in 0..8 {
+        if round % 2 == 0 {
+            asks.push((coming[round / 2], waiting(&budget, Class::Demand)));
+        }
+        let (label, permit) = pass(&mut asks, held);
+        order.push(label);
+        held = permit;
+    }
+    assert_eq!(order, ["d0", "p1", "d2", "p2", "d4", "b1", "d6", "b2"]);
+    assert!(asks.is_empty());
+}
+
+/// Asserts that an ask dropped while it waits leaves the queue, and that one dropped after a
+/// connection was granted to it, before it was polled again, gives the connection on to the next
+/// waiting ask: nothing is lost, and once every permit is dropped none is in flight.
+#[test]
+fn an_ask_dropped_while_waiting_or_once_granted_passes_nothing_by() {
+    let budget = budget(1);
+    let held = now(&*budget, Class::Prepare).unwrap();
+    let gone = waiting(&budget, Class::Demand);
+    let handed = waiting(&budget, Class::Demand);
+    let mut asks = vec![("p1", waiting(&budget, Class::Prepare))];
+    drop(gone);
+    // The connection goes to `handed`, which is dropped before it is polled again.
+    drop(held);
+    drop(handed);
+    let mut now = granted(&mut asks);
+    assert_eq!(now.len(), 1);
+    let (label, permit) = now.remove(0);
+    assert_eq!((label, budget.in_flight()), ("p1", 1));
+    drop(permit);
+    assert_eq!(budget.in_flight(), 0);
+}
+
+/// Asserts that a waiting charge of several parts that does not fit the connections let go so far
+/// holds the ones let go for itself, so that a later part of a worse class does not pass it, and
+/// takes them once enough are let go; a demand part asked before still goes first.
+#[test]
+fn a_waiting_charge_of_several_parts_is_not_passed_by_a_worse_class() {
+    let budget = budget(3);
+    let mut held: Vec<Permit> = (0..3)
+        .filter_map(|_| now(&*budget, Class::Prepare))
+        .collect();
+    let mut asks = vec![("two", ask(&budget, Class::Prepare, 2).unwrap_err())];
+    asks.push(("d1", waiting(&budget, Class::Demand)));
+    let (label, _d1) = pass(&mut asks, held.pop().unwrap());
+    assert_eq!(label, "d1");
+    drop(held.pop());
+    asks.push(("b1", waiting(&budget, Class::Background)));
+    assert!(granted(&mut asks).is_empty(), "one free, two needed");
+    let (label, _two) = pass(&mut asks, held.pop().unwrap());
+    assert_eq!(label, "two");
+    assert_eq!(budget.in_flight(), 3);
+    assert_eq!(asks.len(), 1, "b1 waits");
+}

@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use objstore_s3::s3::RequestClass;
 use tierstore_fetch_api::TREE_LOST_CAUSE;
 use tierstore_fetch_api::engine::WaitOutcome;
 use tierstore_fetch_api::entry::EntryStore as _;
@@ -230,6 +231,9 @@ async fn the_read_path_is_not_told_of_a_tree_it_cannot_serve() {
     rig.bench.rig.put(&key, b"not a tree list").await;
     assert!(!resume_path(shared, trees, &refused).await);
     assert!(!trees.holds(&refused));
+    // Its sidecar was asked for as `metadata`, ahead of every read of a pack waiting at the store.
+    let classes = &rig.bench.rig.tamper.classes;
+    assert_eq!(classes.of(&key, 0), [RequestClass::Metadata]);
 
     // Another tree, whose sidecar is over the provider's bound of a list.
     let mut list = super::testing::list_of(&rig.bench.pack);

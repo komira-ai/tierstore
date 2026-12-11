@@ -39,6 +39,7 @@
 
 use std::sync::Arc;
 
+use objstore_s3::s3::RequestClass;
 use tierstore_list::TreeListL2;
 
 use super::names::SourceId;
@@ -198,7 +199,10 @@ pub(super) async fn resume_path(shared: &Shared, served: &ServedTrees, path: &st
     if served.holds(path) || shared.missing.knows(&digest) {
         return false;
     }
-    let bytes = match read_sidecar(shared, &digest).await {
+    // The sidecar is what the tree is: its read is of the class `metadata`, ahead of every read
+    // of a pack waiting for a connection to the store (`prepare.rs`).
+    let read = RequestClass::Metadata.scope(read_sidecar(shared, &digest));
+    let bytes = match read.await {
         Ok(Some(bytes)) => bytes,
         Ok(None) => {
             shared.missing.remember(&digest);

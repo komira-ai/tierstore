@@ -25,7 +25,7 @@ use tierstore_fetch_api::clock::ManualClock;
 use tierstore_fetch_api::engine::{PackDigests, PackSpec};
 use tierstore_fetch_api::entry::EntryStore;
 use tierstore_fetch_api::fake::MemEntryStore;
-use tierstore_fetch_api::ids::{ByteRange, PackId, PackKey, PackRoot};
+use tierstore_fetch_api::ids::{ByteRange, Class, PackId, PackKey, PackRoot};
 use tierstore_fetch_api::list::{CellDigest, ListL2, NodeIndex, PackRecord};
 use tierstore_fetch_api::upstream::{
     DeviceRef, DriveSignals, GetRequest, Located, Location, PartResponse, Report, Sent, Source,
@@ -285,6 +285,7 @@ struct UpState {
     holds: u32,
     gets: Vec<GetRequest>,
     locates: Vec<PackKey>,
+    located_as: Vec<(PackKey, Class)>,
     reports: Vec<(PackKey, Source, ByteRange, Report)>,
 }
 
@@ -386,6 +387,12 @@ impl TestUpstream {
         lock(&self.state).locates.clone()
     }
 
+    /// Every key located so far with the class it was asked as of, in order.
+    #[must_use]
+    pub fn locate_classes(&self) -> Vec<(PackKey, Class)> {
+        lock(&self.state).located_as.clone()
+    }
+
     #[must_use]
     pub fn reports(&self) -> Vec<(PackKey, Source, ByteRange, Report)> {
         lock(&self.state).reports.clone()
@@ -416,6 +423,11 @@ impl Upstream for TestUpstream {
         };
         self.changed.notify_waiters();
         answer
+    }
+
+    async fn locate_as(&self, key: &PackKey, class: Class) -> Result<Located, UpstreamError> {
+        lock(&self.state).located_as.push((key.clone(), class));
+        self.locate(key).await
     }
 
     async fn get(&self, req: GetRequest) -> Result<PartResponse, UpstreamError> {
