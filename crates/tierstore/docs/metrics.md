@@ -573,9 +573,8 @@ them as for any preparation.
 | `tierstore_provider_prepare_refused_total` | counter | none | the `Prepare` calls of a new source refused because the provider held `trees.max_sources` |
 
 The limit is shown once the node's mount provider has started, as is the limit of the queued reads
-above; a node with no `[trees]` table has neither. The preparations have no limit of their number:
-releases before this one showed `tierstore_provider_preparing_limit`, `trees.prepare_concurrency`,
-which is no longer shown.
+above; a node with no `[trees]` table has neither. The preparations have no limit of their number,
+so no gauge of one is shown: what bounds them is the budget of `tree_lists` above.
 
 ```promql ignore (queries need a live Prometheus)
 # Sources that jobs prepare and never release or sweep: the table fills toward its bound.
