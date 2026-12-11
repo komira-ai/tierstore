@@ -214,6 +214,21 @@ fn death_hook(parent: i32) -> impl FnMut() -> io::Result<()> + Send + Sync + 'st
     move || die_with_parent(parent)
 }
 
+/// A first step for [`spawn_after`] that holds the child between `fork` and `exec`: it writes a
+/// byte to `forked` and waits for one on `go`. A test uses it to do something while a child is
+/// there, and lets it go by writing to the other end of `go`.
+#[cfg(test)]
+pub(crate) fn held_step(
+    forked: io::PipeWriter,
+    go: io::PipeReader,
+) -> impl FnMut() -> io::Result<()> + Send + Sync + 'static {
+    use std::io::{Read as _, Write as _};
+    move || {
+        (&forked).write_all(b"f")?;
+        (&go).read_exact(&mut [0])
+    }
+}
+
 /// The `pre_exec` hook [`spawn_after`] installs: `first`, then the marking. Its own function so
 /// a test can run it in the test process: inside the forked child no coverage is recorded.
 fn cloexec_hook(
@@ -472,6 +487,33 @@ mod tests {
         assert_eq!(next, "two\n");
     }
 
+    /// Catches a held step that does not say it was reached, that returns before it is let go,
+    /// or that hides a failure: run here (a forked child records no coverage), it writes its
+    /// byte and returns once a byte is there to read; with nobody to read its byte it fails with
+    /// the broken pipe, and with its other end closed before a byte it fails at the end of file.
+    #[test]
+    fn the_held_step_says_it_was_reached_and_returns_once_let_go() {
+        let (mut forked, forked_in_step) = io::pipe().expect("a pipe");
+        let (go_in_step, mut go) = io::pipe().expect("a pipe");
+        go.write_all(b"g").expect("let it go");
+        held_step(forked_in_step, go_in_step)().expect("held and let go");
+        let mut said = [0];
+        forked.read_exact(&mut said).expect("its byte");
+        assert_eq!(&said, b"f");
+
+        let (unread, forked_in_step) = io::pipe().expect("a pipe");
+        drop(unread);
+        let (go_in_step, _go) = io::pipe().expect("a pipe");
+        let err = held_step(forked_in_step, go_in_step)().expect_err("nobody reads");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+
+        let (_forked, forked_in_step) = io::pipe().expect("a pipe");
+        let (go_in_step, go) = io::pipe().expect("a pipe");
+        drop(go);
+        let err = held_step(forked_in_step, go_in_step)().expect_err("never let go");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
     /// Catches a `spawn` that forks outside [`crate::forks::one_at_a_time`], so that its child,
     /// between `fork` and `exec`, holds a copy of a descriptor another test closed under the
     /// lock (the listener a test binds again on its port, the file of a mount it unmounts):
@@ -481,10 +523,7 @@ mod tests {
     fn a_child_is_started_under_the_fork_lock() {
         let (mut forked, forked_in_child) = io::pipe().expect("a pipe");
         let (go_in_child, mut go) = io::pipe().expect("a pipe");
-        let first = move || {
-            (&forked_in_child).write_all(b"f")?;
-            (&go_in_child).read_exact(&mut [0])
-        };
+        let first = held_step(forked_in_child, go_in_child);
         // The thread that forks waits for the child too: on Linux the child dies with it.
         let starting = std::thread::spawn(move || {
             spawn_after(&mut Command::new("true"), 3, first).and_then(|mut child| child.wait())

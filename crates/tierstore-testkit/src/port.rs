@@ -482,10 +482,7 @@ mod tests {
         let listener = TcpListener::bind(lent.addr()).expect("a listener on the lent port");
         let (mut forked, forked_in_child) = io::pipe().expect("a pipe");
         let (go_in_child, mut go) = io::pipe().expect("a pipe");
-        let first = move || {
-            (&forked_in_child).write_all(b"f")?;
-            (&go_in_child).read_exact(&mut [0])
-        };
+        let first = crate::reaped::held_step(forked_in_child, go_in_child);
         // The thread that forks waits for the child too: on Linux the child dies with it.
         let starting = std::thread::spawn(move || {
             spawn_after(&mut Command::new("true"), 3, first).and_then(|mut child| child.wait())
