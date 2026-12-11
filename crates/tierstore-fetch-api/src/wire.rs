@@ -91,10 +91,13 @@ pub enum RefusalCode {
     /// The server's store already holds the most entries it keeps open, every one in use, so the
     /// pack's entry was not opened: nothing was held. It may pass once other holders let go, so
     /// the caller may ask again later.
+    ///
+    /// The server counts in entries of the refused entry's need: the budget of the resource that
+    /// did not fit and what is held of it, each divided by what the refused entry needed of it.
     OpenEntriesFull {
-        /// The most entries the store keeps open.
+        /// The most entries the store keeps open, of the refused entry's need.
         budget: u64,
-        /// The entries open, every one in use.
+        /// The entries open, every one in use, of the refused entry's need.
         held: u64,
         /// The entries the refused request needed open beside them.
         needed: u64,

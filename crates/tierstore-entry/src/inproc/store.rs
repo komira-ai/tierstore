@@ -260,8 +260,9 @@ impl InProcStore {
     /// This store holding at most `most` entries open at once (0 is taken as 1), those a let-go
     /// is closing included: its entries charged on a manager of their own whose descriptor
     /// budget is `most` entries' ([`FDS_PER_ENTRY`] each), as [`InProcStore::with_limits`]
-    /// charges them (module docs). `usize::MAX` bounds nothing: the store keeps its manager. A
-    /// later [`InProcStore::with_limits`] replaces the manager, and with it the bound.
+    /// charges them (module docs). `usize::MAX` bounds nothing: the store keeps its manager. Any
+    /// other bound replaces a manager given before it, as [`InProcStore::with_limits`] does, and a
+    /// later [`InProcStore::with_limits`] replaces the bound's manager.
     #[must_use]
     pub fn with_open_most(mut self, most: usize) -> Self {
         self.open_most = most.max(1);

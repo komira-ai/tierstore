@@ -373,7 +373,8 @@ fn an_open_of_a_pack_already_open_is_not_refused_at_the_budget() {
 }
 
 /// Asserts that a bound of 0 is taken as 1, as a budget of one entry's descriptors, and that a
-/// bound of `usize::MAX` is none: its limit reads `usize::MAX` and its budget is unlimited.
+/// bound of `usize::MAX` is none, as for a store given no bound: its limit reads `usize::MAX` and
+/// its budget is unlimited.
 /// Catches a bound that is shown but not made the budget.
 #[test]
 fn a_bound_of_zero_is_one_and_a_bound_of_usize_max_is_none() {
@@ -385,6 +386,10 @@ fn a_bound_of_zero_is_one_and_a_bound_of_usize_max_is_none() {
     let none = store(&other, Some(BOOT)).with_open_most(usize::MAX);
     assert_eq!(none.open_counts().limit, usize::MAX);
     assert_eq!(none.limits().row(Descriptors).budget, u64::MAX);
+    let unbounded = scratch("inproc-budget-default");
+    let default = store(&unbounded, Some(BOOT));
+    assert_eq!(default.open_counts().limit, usize::MAX);
+    assert_eq!(default.limits().row(Descriptors).budget, u64::MAX);
 }
 
 /// Asserts that 8 threads, each opening 50 packs of its own one after another and dropping each
@@ -422,8 +427,9 @@ fn opens_from_many_threads_never_hold_more_than_the_budget() {
 /// Asserts that an open is not refused while an entry another pass is letting go of (a sweep,
 /// stopped at the start of its let-go) is still in the map and unused, though the open's own
 /// room-making passes over it and finds nothing left: the open makes room again until the sweep
-/// has let it go, then opens. The steps are explicit progress events. Catches a refusal while an
-/// unused entry holds the room, which concurrent opens of one store would see.
+/// has let it go, then opens. The opened entry is kept in use until the sweep has ended, so the
+/// sweep can let go of nothing but `a`. The steps are explicit progress events. Catches a refusal
+/// while an unused entry holds the room, which concurrent opens of one store would see.
 #[test]
 fn an_open_makes_room_again_while_another_pass_lets_go_of_an_unused_entry() {
     let dir = scratch("inproc-budget-leaving");
@@ -451,7 +457,21 @@ fn an_open_makes_room_again_while_another_pass_lets_go_of_an_unused_entry() {
         thread::spawn(move || m.sweep())
     };
     at_let_go.recv().unwrap();
-    let opening = open_on_thread(&s, "c", tell);
+    let (keep, kept) = mpsc::channel::<()>();
+    let opening = {
+        let s = Arc::clone(&s);
+        let spec = spec("c", MIB);
+        thread::spawn(move || match s.open(&spec) {
+            Ok(entry) => {
+                let _ = tell.send(Seen::Opened(Ok(())));
+                let _ = kept.recv();
+                drop(entry);
+            }
+            Err(e) => {
+                let _ = tell.send(Seen::Opened(Err(e)));
+            }
+        })
+    };
     for _ in 0..2 {
         let step = seen.recv().unwrap();
         assert!(
@@ -469,7 +489,8 @@ fn an_open_makes_room_again_while_another_pass_lets_go_of_an_unused_entry() {
     };
     assert!(matches!(ended, Seen::Opened(Ok(()))), "{ended:?}");
     assert_eq!(sweeping.join().unwrap().let_go, 1);
-    opening.join().unwrap();
     assert_eq!(s.packs(), vec![pack("b"), pack("c")]);
+    keep.send(()).unwrap();
+    opening.join().unwrap();
     assert_eq!(s.open_counts().refused, 0);
 }

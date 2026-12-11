@@ -696,6 +696,9 @@ fn attach_refusal(e: &EntryError) -> RefusalCode {
         // The store's budget has no room for the entry, and every entry holding it is in use.
         // The code's numbers are entries, as they were when the store bounded a count of them:
         // the refusal's own (descriptors, say) over what this entry needed, which is one entry.
+        // In entries of this pack's need of the refused resource: the budget and what is held,
+        // divided by what the entry needed, so the fields keep counting entries (exact for
+        // descriptors, which every entry needs alike; an estimate for memory).
         EntryError::Budget { refusal, .. } => {
             let entries = |n: u64| n / refusal.needed.max(1);
             RefusalCode::OpenEntriesFull {
