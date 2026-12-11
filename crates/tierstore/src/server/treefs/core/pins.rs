@@ -224,10 +224,10 @@ impl Core {
                 continue;
             }
             batch.push(digest.to_string());
-            if batch.len() >= BATCH {
-                if let Err(stop) = self.pin_named((loaded, number), &mut batch) {
-                    return stop;
-                }
+            if batch.len() >= BATCH
+                && let Err(stop) = self.pin_named((loaded, number), &mut batch)
+            {
+                return stop;
             }
         }
         match self.pin_named((loaded, number), &mut batch) {
@@ -254,14 +254,14 @@ impl Core {
             Ok(())
         } else {
             let named: Vec<&str> = batch.iter().map(String::as_str).collect();
-            self.settled()
+            let took = self
+                .settled()
                 .and_then(|()| {
                     self.fills
                         .pin(&self.settings.mount_id, &loaded.digest.to_string(), &named)
                 })
-                .is_ok_and(|answer| answer.starts_with("ok"))
-                .then_some(())
-                .ok_or(Pinning::Stopped)
+                .is_ok_and(|answer| answer.starts_with("ok"));
+            if took { Ok(()) } else { Err(Pinning::Stopped) }
         };
         batch.clear();
         taken

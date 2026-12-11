@@ -251,6 +251,29 @@ async fn a_pin_made_while_the_pass_removes_the_object_holds() {
     assert_eq!(rig.cache.held(), (750, 3));
 }
 
+/// Asserts that a start of a mount that defers the eviction after the pass chose an object, but
+/// before the pass removed it, keeps it: the object stays, counted as skipped, and the pass takes
+/// nothing after it. Catches a pass already running that takes one more object once the start
+/// has deferred.
+#[tokio::test]
+async fn a_deferral_taken_while_the_pass_removes_the_object_keeps_it() {
+    let rig = small("tscache-defer-race", 1000);
+    let blobs = filled(&rig, 3, 250).await;
+    let (cache, deferred) = (rig.cache.clone(), Arc::new(std::sync::Mutex::new(None)));
+    let taken = Arc::clone(&deferred);
+    rig.cache.inner.set_trace(Trace {
+        between_delete_steps: Some(Arc::new(move || {
+            let _ = locked(&taken).get_or_insert_with(|| cache.defer_eviction());
+        })),
+        ..Trace::default()
+    });
+    let _ = filled_from(&rig, 3..4, 250).await;
+    assert!(locked(&deferred).is_some());
+    assert!(has(&rig, &blobs[0]) && has(&rig, &blobs[1]));
+    assert_eq!(read(&rig.cache.counters().pin_skips), 1);
+    assert_eq!(rig.cache.held(), (1000, 4));
+}
+
 /// Asserts that trees share a blob and that `unpin` and `pins_live` take away exactly what they
 /// name: a second tree's pin stays when the first is unpinned, and `pins_live` drops the trees
 /// that are not listed and the pins of another mount.

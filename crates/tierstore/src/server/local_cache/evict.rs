@@ -159,8 +159,9 @@ impl Inner {
                     break;
                 }
                 // A start that defers the eviction while this pass runs stops it before its next
-                // object (`defer_eviction`).
+                // object (`defer_eviction`); the room a fill asked for is left to the pass after.
                 if self.repinning.load(Ordering::SeqCst) > 0 {
+                    self.floor_wanted.fetch_max(wanted, Ordering::SeqCst);
                     return pass;
                 }
                 let needs = (budget_need, need);
@@ -241,10 +242,14 @@ impl LocalCache {
     /// Defers every pass of the eviction, of the loop, of a fill and for room, until the
     /// [`Repinning`] given is dropped: a start of a mount takes it before it makes its
     /// attachments again, and drops it once it has pinned again what the cache holds of them, or
-    /// given that up (`treefs/core/live.rs`). A pass that runs when it is taken stops before the
-    /// next object it would take.
+    /// given that up (`treefs/core/live.rs`). A pass that runs when it is taken removes no object
+    /// after it, and stops before the next one it would take.
     pub(in crate::server) fn defer_eviction(&self) -> Repinning {
+        // Under the lock of the index, at which a pass's removal looks again: none removes an
+        // object once this has returned.
+        let index = locked(&self.inner.index);
         self.inner.repinning.fetch_add(1, Ordering::SeqCst);
+        drop(index);
         Repinning(Arc::clone(&self.inner))
     }
 
@@ -354,7 +359,11 @@ impl Inner {
         self.trace_between_delete_steps();
         {
             let mut index = locked(&self.index);
-            if keep_pinned && index.pins.is_pinned(hex) {
+            // A start that deferred the eviction since the pass chose the object keeps it too:
+            // the deferral is taken under this lock (`defer_eviction`).
+            if keep_pinned
+                && (index.pins.is_pinned(hex) || self.repinning.load(Ordering::SeqCst) > 0)
+            {
                 return false;
             }
             drop(index.remove(hex));
