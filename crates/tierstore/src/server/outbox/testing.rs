@@ -1,7 +1,7 @@
 //! What the outbox's tests share: the lane files on the crash-modelling file system of
-//! `tierstore-journal` ([`MemFs`]), lane files whose syncs (or writes, or syncs of the directory) a
-//! test holds and releases ([`HeldSyncs`]), lane files whose directory is not there until it is made ([`Unmade`]), and
-//! records to write.
+//! `tierstore-journal` ([`MemFs`]), lane files whose syncs (or writes, or syncs of the
+//! directory) a test holds and releases ([`HeldSyncs`]), lane files whose directory is not there
+//! until it is made ([`Unmade`]), and records to write.
 
 use std::io;
 use std::num::NonZeroUsize;
@@ -81,9 +81,9 @@ impl LaneFiles for MemFs<LaneName> {
 
 /// The files of a [`MemFs`] whose syncs, while held, wait until the test releases them one at a
 /// time: so a test sees a group commit round in progress, with no clock. Its writes into a lane
-/// file and its syncs of the directory may be held too ([`HeldSyncs::hold_writes`],
-/// [`HeldSyncs::hold_dir_syncs`]): so a test holds a record's commit, or a settling of the
-/// outbox that makes a lane file, where it is.
+/// file and its syncs of the directory may be held too, while a [`Holding`] lives
+/// ([`HeldSyncs::hold_writes`], [`HeldSyncs::hold_dir_syncs`]): so a test holds a record's
+/// commit, or a settling of the outbox that makes a lane file, where it is.
 pub(super) struct HeldSyncs {
     pub(super) fs: MemFs<LaneName>,
     state: Mutex<Held>,
@@ -102,9 +102,9 @@ struct Held {
     /// Whether the next sync fails, and if so whether the device dropped the file's pages that
     /// were not synced (the file is then as it was at its last good sync).
     failing: Option<bool>,
-    /// The writes into a lane file, held until [`HeldSyncs::let_go`].
+    /// The writes into a lane file, held while a [`Holding`] of them lives.
     writes: Gate,
-    /// The syncs of the directory, held until [`HeldSyncs::let_go`].
+    /// The syncs of the directory, held while a [`Holding`] of them lives.
     dir_syncs: Gate,
 }
 
@@ -116,29 +116,42 @@ struct Gate {
     came: usize,
 }
 
+/// A hold of the calls of one kind of a [`HeldSyncs`]: dropped, also by a test that fails while
+/// it holds, it lets them go, so no thread is left waiting for it.
+#[must_use = "the calls are let go when it is dropped"]
+pub(super) struct Holding<'a> {
+    files: &'a HeldSyncs,
+    of: fn(&mut Held) -> &mut Gate,
+}
+
+impl Drop for Holding<'_> {
+    fn drop(&mut self) {
+        let mut s = lock(&self.files.state);
+        (self.of)(&mut s).holding = false;
+        self.files.changed.notify_all();
+    }
+}
+
 impl HeldSyncs {
-    /// From now on, a write into a lane file waits for [`HeldSyncs::let_go`].
-    pub(super) fn hold_writes(&self) {
-        lock(&self.state).writes.holding = true;
+    /// From now on, while the answer lives, a write into a lane file waits.
+    pub(super) fn hold_writes(&self) -> Holding<'_> {
+        self.hold_gate(|held| &mut held.writes)
     }
 
-    /// From now on, a sync of the directory waits for [`HeldSyncs::let_go`].
-    pub(super) fn hold_dir_syncs(&self) {
-        lock(&self.state).dir_syncs.holding = true;
+    /// From now on, while the answer lives, a sync of the directory waits.
+    pub(super) fn hold_dir_syncs(&self) -> Holding<'_> {
+        self.hold_gate(|held| &mut held.dir_syncs)
+    }
+
+    fn hold_gate(&self, of: fn(&mut Held) -> &mut Gate) -> Holding<'_> {
+        of(&mut lock(&self.state)).holding = true;
+        Holding { files: self, of }
     }
 
     /// The writes into a lane file, and the syncs of the directory, that came while held.
     pub(super) fn held_calls(&self) -> (usize, usize) {
         let s = lock(&self.state);
         (s.writes.came, s.dir_syncs.came)
-    }
-
-    /// Lets every held write and sync of the directory go, and holds none from now on.
-    pub(super) fn let_go(&self) {
-        let mut s = lock(&self.state);
-        s.writes.holding = false;
-        s.dir_syncs.holding = false;
-        self.changed.notify_all();
     }
 
     /// Waits while the gate `of` holds, counting the call.

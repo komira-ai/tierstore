@@ -10,9 +10,9 @@
 //!   from then on the outbox makes no lane file ahead, writes no floor, removes no lane file and
 //!   syncs nothing: the process that takes the lock may be replaying the directory already. A
 //!   settling that was writing into the directory when the lock was lost ends its writes before
-//!   [`Outbox::lose`] returns; one that had not begun them makes none. A write that was on its way still
-//!   appends its record, which a replay reads as any other. What passed is found again by the
-//!   next process (a create-only copy that landed is found the same).
+//!   [`Outbox::lose`] returns; one that had not begun them makes none. A write that was on its
+//!   way still appends its record, which a replay reads as any other. What passed is found again
+//!   by the next process (a create-only copy that landed is found the same).
 //! - [`Outbox::hand_over`]: stops the outbox if it was not, waits until no write holds a slot
 //!   (each has written its record or given it up), syncs every lane file written (a `page` record
 //!   is durable from here, as a `disk` one is), waits until the copier's copies in flight have

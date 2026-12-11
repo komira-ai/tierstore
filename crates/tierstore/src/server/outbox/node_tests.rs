@@ -211,7 +211,7 @@ async fn a_settling_past_its_check_when_the_lock_is_lost_writes_nothing_into_the
     put(&outbox, "wb/a", b"a").await;
     put(&outbox, "wb/b", b"b").await;
     copy_all(&outbox).await;
-    held.hold_writes();
+    let holding = held.hold_writes();
     let writing = tokio::spawn({
         let outbox = Arc::clone(&outbox);
         async move { put(&outbox, "wb/c", b"c").await }
@@ -227,7 +227,7 @@ async fn a_settling_past_its_check_when_the_lock_is_lost_writes_nothing_into_the
     .await;
     outbox.lose().await;
     assert!(!outbox.takes_writes());
-    held.let_go();
+    drop(holding);
     writing.await.unwrap();
     settling.await.unwrap();
     assert_eq!(outbox.unpassed(), 1, "wb/c is held");
@@ -254,7 +254,7 @@ async fn the_loss_of_the_lock_waits_for_a_settling_writing_into_the_directory() 
     put(&outbox, "wb/a", b"a").await;
     put(&outbox, "wb/b", b"b").await;
     copy_all(&outbox).await;
-    held.hold_dir_syncs();
+    let holding = held.hold_dir_syncs();
     let settling = settle_on_task(&outbox);
     wait_until("the settling made the next lane file", || {
         held.held_calls() == (0, 1)
@@ -267,7 +267,7 @@ async fn the_loss_of_the_lock_waits_for_a_settling_writing_into_the_directory() 
         "the loss waits for the settling"
     );
     assert!(outbox.takes_writes(), "not stopped while it waits");
-    held.let_go();
+    drop(holding);
     losing.await;
     assert!(!outbox.takes_writes());
     assert_eq!(
