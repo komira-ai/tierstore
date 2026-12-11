@@ -48,6 +48,8 @@ struct Rounds {
     started: u64,
     finished: u64,
     failed: Option<Failure>,
+    /// The callers waiting for the round running to end.
+    waiting: usize,
 }
 
 /// The group commit of one outbox's lanes.
@@ -97,6 +99,30 @@ impl GroupCommit {
         lock(&self.rounds).dirty.len()
     }
 
+    /// The callers waiting for the round running to end.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        lock(&self.rounds).waiting
+    }
+
+    /// Returns once every file written before the call is durable: the round that covers the
+    /// last of them has finished, run here if none runs. With nothing written since the last
+    /// round started, that is the round running, if one is, and no round at all otherwise. `Err`
+    /// when a sync failed, now or before.
+    pub(crate) fn sync_written<F: LaneFiles>(&self, files: &F) -> Result<(), LaneError> {
+        let round = {
+            let r = lock(&self.rounds);
+            if !r.dirty.is_empty() {
+                Round(r.started + 1)
+            } else if r.running {
+                Round(r.started)
+            } else {
+                return r.failed.as_ref().map_or(Ok(()), |f| Err(f.error()));
+            }
+        };
+        self.wait(files, round)
+    }
+
     /// Returns once `round` has made its files durable, running rounds while none runs; `Err`
     /// when `round`, or one before it, failed.
     pub(crate) fn wait<F: LaneFiles>(&self, files: &F, round: Round) -> Result<(), LaneError> {
@@ -109,7 +135,9 @@ impl GroupCommit {
                 return Ok(());
             }
             if r.running {
+                r.waiting += 1;
                 r = wait(&self.ended, r);
+                r.waiting -= 1;
                 continue;
             }
             r.running = true;

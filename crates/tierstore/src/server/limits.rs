@@ -53,8 +53,10 @@
 //! budget is logged once at start with its unit and its source (`rlimit`, `rlimit (not raised:
 //! <why>)`, `maxfilesperproc`, `file-max`, `table-share`, `cgroup`, `ram` or the fallback), each
 //! carve-out with its user, and `/metricz` shows the budgets and the carve-outs ([`render`]).
-//! Nothing is charged against the descriptors and the memory yet, so no `held` is shown for them;
-//! the accounts of every other resource charged or reported are shown whole.
+//! The accounts of the resources charged or reported other than the descriptors and the memory are
+//! shown whole; on a node with a read path so are those two and the cache's bytes, which its pack
+//! entries are charged (`server/local_cache/large/limits.rs`). No bound is enforced by the charges
+//! of the pack entries yet.
 //!
 //! What the real descriptors obey is the soft limit: the count of open descriptors
 //! (`process_open_fds`) stays under it. What an account holds may be above or below that
@@ -759,9 +761,9 @@ static MANAGER: OnceLock<Manager> = OnceLock::new();
 /// what is held (`tierstore_resource_held`), in use (`tierstore_resource_in_use`) and unused
 /// (`tierstore_resource_unused`), the peak of in use (`tierstore_resource_in_use_peak`), the waits
 /// (`tierstore_resource_waits_total`), the refusals (`tierstore_resource_refusals_total`) and
-/// whether its sweep backs off (`tierstore_resource_sweep_stuck`). Nothing is charged against the
-/// descriptors and the memory yet (a carve-out marks their accounts), so only their budgets are
-/// shown.
+/// whether its sweep backs off (`tierstore_resource_sweep_stuck`). The descriptors and the memory
+/// are shown whole only once an adopter charges them (the read path's pack entries): a carve-out
+/// alone marks their accounts, and they hold nothing then.
 pub(in crate::server) fn render(manager: &Manager) -> String {
     let snapshot = manager.snapshot();
     let mut text = format!(
@@ -775,9 +777,9 @@ pub(in crate::server) fn render(manager: &Manager) -> String {
     let charged: Vec<Row> = snapshot
         .rows
         .into_iter()
-        .filter(|row| !SHOWN.contains(&row.resource))
+        .filter(|row| !SHOWN.contains(&row.resource) || manager.is_adopted(row.resource))
         .collect();
-    for row in &charged {
+    for row in charged.iter().filter(|row| !SHOWN.contains(&row.resource)) {
         let (resource, budget) = (row.resource, row.budget);
         text.push_str(&format!("{BUDGET}{{resource=\"{resource}\"}} {budget}\n"));
     }

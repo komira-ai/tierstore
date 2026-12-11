@@ -77,6 +77,7 @@ mod keys;
 mod life;
 mod location;
 mod mapped;
+mod named;
 mod placements;
 mod read;
 mod spans;
@@ -104,6 +105,8 @@ mod life_tests;
 mod location_tests;
 #[cfg(test)]
 mod mapped_image_tests;
+#[cfg(test)]
+mod named_tests;
 #[cfg(test)]
 mod placements_tests;
 #[cfg(test)]
@@ -203,6 +206,8 @@ impl TreeStore {
             store.load()?;
             store.give_spans();
         }
+        // After the read: until then the read path's store keeps every closed entry (`named.rs`).
+        store.keep_named_packs();
         Ok(store)
     }
 
