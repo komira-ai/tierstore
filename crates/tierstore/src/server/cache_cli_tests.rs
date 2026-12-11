@@ -794,6 +794,9 @@ async fn a_cache_node_also_serves_the_s3_port_on_loopback() {
     let free = std::net::TcpListener::bind((beside_loopback(), 0)).unwrap();
     let configured = free.local_addr().unwrap();
     drop(free);
+    // The race made certain: another test holds 127.0.0.1 on the chosen port before the node
+    // starts.
+    let _thief = std::net::TcpListener::bind(("127.0.0.1", configured.port())).unwrap();
     let text = node
         .text("", "")
         .replace("127.0.0.1:0", &configured.to_string());
