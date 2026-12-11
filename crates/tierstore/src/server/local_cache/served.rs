@@ -930,4 +930,7 @@ impl ServedTrees {
 #[path = "served/image_tests.rs"]
 mod image_tests;
 #[cfg(test)]
+#[path = "served/prepare_tests.rs"]
+mod prepare_tests;
+#[cfg(test)]
 pub(in crate::server) mod testing;
