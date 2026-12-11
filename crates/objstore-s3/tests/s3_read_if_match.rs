@@ -191,7 +191,7 @@ async fn the_hook_of_a_read_is_called_when_it_takes_a_connection_not_while_it_wa
                 .await
         }
     });
-    while store.connection_counts().waiting == 0 {
+    while store.connection_counts().waiting == 0 && !read.is_finished() {
         tokio::task::yield_now().await;
     }
     assert_eq!(sends.load(Ordering::SeqCst), 0);

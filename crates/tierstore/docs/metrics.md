@@ -357,20 +357,14 @@ fetch engine and its budget (`gets_total`, `bytes_fetched_total`, `budget_ceilin
 `parts_in_flight`, `budget_reason` and the rest of the group, with
 `store_copy_generation_mismatch_total`) and for the node cache (`holds`, `evictions_total`,
 `punched_bytes_total` and the rest), each named with the prefix `tierstore_` and with a `# TYPE`
-line. The engine's GET counts, the bytes it fetched, the copies it found at
-another generation, and the budget's state are copied in each time the page is read: its ceiling,
-parts in flight and reason, the ceiling's ladder step (`budget_ladder_step`: 0 none, 1 fewer
-parts, 2 a smaller part size), and for each device the budget has state for, its permits
-(`drive_permits{drive}`) and its ladder step (`drive_decrease_state{drive}`: 0 none, 1 permits
-lowered, 2 pacing). The read path's budget has one device, the store, labelled `drive="hot-0"`,
-whose permits are at most the store's queue depth of 8; it has no series until the first part is
-sent. Each part's wait for its permits counts into `part_permit_wait_seconds{class}` when they
-are granted. The evictor counts into its families as it runs. A family no part of this release
-counts into yet stays at 0.
-
-The first-byte time of a part that the budget is told runs from when its GET leaves the process: the wait for a place of the store's pool of connections (see
-`tierstore_resource_held{resource="s3_connections"}`) is not in it, and the GET's pre-first-byte
-timeout does not run during that wait.
+line. The engine's GET counts, the bytes it fetched, the copies it found at another generation,
+and the budget's state are copied in each time the page is read: the ceiling, parts in flight,
+reason and ladder step (`budget_ladder_step`), and per device the permits and ladder step
+(`drive_permits`, `drive_decrease_state`; the read path's one device, the store, is
+`drive="hot-0"`, with no series before its first part). A part's wait for its permits counts into
+`part_permit_wait_seconds{class}`; the first-byte time the budget is told runs from when the GET
+takes a connection of the store's pool, not from when it asked for one. The evictor counts into
+its families as it runs. A family no part of this release counts into yet stays at 0.
 
 The node cache's `cache_budget_bytes` is the budget the evictor keeps `packs-v2/` within:
 `cache.budget`, halved while a file of the release before's layout is under `local_cache.path`;

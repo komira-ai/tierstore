@@ -551,7 +551,7 @@ async fn a_part_is_out_only_once_its_get_takes_a_connection_of_the_store() {
         let part = part("cas/pooled", located.generation, 2, 3);
         async move { upstream.get_sent(part, &sent).await }
     });
-    while backend.store.connection_counts().waiting == 0 {
+    while backend.store.connection_counts().waiting == 0 && !get.is_finished() {
         tokio::task::yield_now().await;
     }
     assert_eq!(sent.at(), None);
