@@ -5,11 +5,12 @@
 //! `max_depth` and `max_dir_entries` are the limits [`TreesConfig::limits`] hands the builder of a
 //! tree. `fill_concurrency` and `prepare_prefetch` are read by the mount provider's `Prepare`
 //! (`server/provider`), which also holds its table of sources to `max_sources`; its preparations
-//! are admitted by the bytes of their lists, from a budget read at start, not by a key of this
-//! table (`prepare_concurrency`, the count the releases before read, is now a key this release
-//! does not know: a file that sets it loads, and the key is warned about and ignored). The others (`max_request_bytes`, `prefetch_default`, `create_timeout`,
-//! `max_failures`) are read and checked at start so that a file that sets them still loads;
-//! nothing in this module uses them, since the create call that read them was removed.
+//! are admitted by the bytes of their lists, from a budget read at start that `tree_lists_bytes`
+//! replaces when it is set, not by a count (`prepare_concurrency`, the count the releases before
+//! read, is now a key this release does not know: a file that sets it loads, and the key is warned
+//! about and ignored). The others (`max_request_bytes`, `prefetch_default`, `create_timeout`,
+//! `max_failures`) are read and checked at start so that a file that sets them still loads; nothing
+//! in this module uses them, since the create call that read them was removed.
 
 use std::time::Duration;
 
@@ -87,6 +88,10 @@ pub struct TreesConfig {
     /// `Sweep`: the budget of the sources' account in the process's resource manager, past which
     /// a `Prepare` of a new source is refused `UNAVAILABLE`.
     pub max_sources: usize,
+    /// The budget of the tree lists the mount provider's preparations hold in memory, in bytes
+    /// (the account `tree_lists`); `None` keeps the budget read at start, an eighth of the memory
+    /// budget and never under the largest tree list (`server/limits.rs`).
+    pub tree_lists_bytes: Option<u64>,
     /// What a create with no `prefetch` did; checked, and used by no call.
     pub prefetch_default: Prefetch,
     /// What the mount provider's `Prepare` does about the bytes of the tree's files.
@@ -112,6 +117,7 @@ impl Default for TreesConfig {
             max_placements: 1024,
             fill_concurrency: 8,
             max_sources: 16_384,
+            tree_lists_bytes: None,
             prefetch_default: Prefetch::Wait,
             prepare_prefetch: PreparePrefetch::Background,
             create_timeout: Duration::from_secs(120),

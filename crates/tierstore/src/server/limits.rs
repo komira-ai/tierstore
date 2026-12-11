@@ -25,7 +25,8 @@
 //! - **Tree lists.** The bytes of the tree lists the mount provider's preparations hold while they
 //!   read them and make their trees: an eighth of the memory budget, and never less than the
 //!   largest list a preparation reads ([`crate::MAX_TREE_LIST_BYTES`]), so that any list it may
-//!   read can be admitted (source `memory`, or `the largest tree list`). A preparation is admitted
+//!   read can be admitted (source `memory`, or `the largest tree list`); `trees.tree_lists_bytes`
+//!   replaces it at the provider's start when the file sets it. A preparation is admitted
 //!   whole by its list's size, waits in the manager's bounded queue, or is refused with the
 //!   numbers (`provider/lists.rs`).
 //!

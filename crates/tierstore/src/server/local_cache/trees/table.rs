@@ -62,6 +62,10 @@ pub(in crate::server) struct TreesTable {
     /// The sources the mount provider holds (1 to 1000000, default 16384).
     #[serde(default)]
     pub max_sources: Option<u32>,
+    /// The budget of the tree lists the mount provider's preparations hold (256MiB to 1TiB,
+    /// default an eighth of the memory budget and never under 256MiB).
+    #[serde(default)]
+    pub tree_lists_bytes: Option<Size>,
     /// What a create with no `prefetch` did: `none`, `background` or `wait` (default `wait`);
     /// checked, and used by no call.
     #[serde(default)]
@@ -195,6 +199,13 @@ fn trees_config(table: &TreesTable) -> Result<TreesConfig, ConfigError> {
             base.max_sources,
             (1, 1_000_000),
         )?,
+        tree_lists_bytes: table
+            .tree_lists_bytes
+            .map(|size| {
+                let largest = crate::MAX_TREE_LIST_BYTES as u64;
+                bytes("tree_lists_bytes", Some(size), largest, (largest, TIB))
+            })
+            .transpose()?,
         prefetch_default: table.prefetch_default.unwrap_or(base.prefetch_default),
         prepare_prefetch: prepare_prefetch(
             table.prepare_prefetch.as_deref(),

@@ -11,6 +11,7 @@ use tierstore_limits::{Charge, Manager, Resource, Row};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use super::lists::CONFIGURED;
 use super::names::SourceId;
 use super::prepare::run;
 use super::sources::Stage;
@@ -18,6 +19,7 @@ use super::testing::{AGENT, Rig, sidecar_key_of, sidecar_of, source};
 use super::timings::Kept;
 use super::waits::Doing;
 use crate::server::local_cache::testing::until;
+use crate::server::local_cache::trees::TreesConfig;
 use crate::{ListEntry, ListKind, Mode, TreeList};
 
 /// The keys of the L2 sidecars, whose reads the tests hold.
@@ -334,4 +336,24 @@ async fn a_list_of_another_size_once_admitted_fails_and_holds_nothing() {
     ends(waiting, &Stage::Failed(why)).await;
     assert_eq!(lists(&rig).held, 0);
     drop(gate);
+}
+
+/// Asserts that `trees.tree_lists_bytes`, when the file sets it, is the budget the preparations
+/// are admitted by, its source the key, in place of the budget read at start; and that a file
+/// that leaves it out keeps the budget read at start. Catches a configured budget that is read
+/// and not applied.
+#[tokio::test]
+async fn a_configured_budget_of_tree_lists_is_the_budget() {
+    let configured = TreesConfig {
+        tree_lists_bytes: Some(300 << 20),
+        ..TreesConfig::default()
+    };
+    let limits = manager(1 << 30, 1024);
+    let rig = Rig::limited_with("prov-lists-configured", configured, limits).await;
+    let row = lists(&rig);
+    assert_eq!((row.budget, row.source.as_str()), (300 << 20, CONFIGURED));
+
+    let rig = Rig::limited("prov-lists-unset", manager(1 << 30, 1024)).await;
+    let row = lists(&rig);
+    assert_eq!((row.budget, row.source.as_str()), (1 << 30, "test"));
 }

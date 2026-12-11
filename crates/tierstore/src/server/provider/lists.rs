@@ -1,6 +1,6 @@
 //! The tree lists the preparations hold in memory, as the resource `tree_lists` of the process's
 //! resource manager (`tierstore-limits`), its budget an eighth of the memory budget read at start
-//! (`server/limits.rs`).
+//! (`server/limits.rs`), or `trees.tree_lists_bytes` when the file sets it ([`adopt`]).
 //!
 //! A preparation holds its tree's list whole (the L2 sidecar, or the list for want of one, at most
 //! [`MAX_TREE_LIST_BYTES`]) while it reads it, and the list and its walk while it makes the tree.
@@ -49,9 +49,25 @@ fn charge(bytes: u64) -> Charge {
     Charge::of(Resource::TreeLists, bytes)
 }
 
-/// Shows the account of the tree lists of `store`'s resource manager on `/metricz`.
+/// The source of the budget of the tree lists when `trees.tree_lists_bytes` sets it.
+pub(super) const CONFIGURED: &str = "trees.tree_lists_bytes";
+
+/// Shows the account of the tree lists of `store`'s resource manager on `/metricz`, its budget
+/// `trees.tree_lists_bytes` when the file sets it (logged once here, as the budgets read at start
+/// are), the budget read at start if not.
 pub(super) fn adopt(store: &TreeStore) {
-    store.limits().adopt(Resource::TreeLists);
+    let limits = store.limits();
+    limits.adopt(Resource::TreeLists);
+    if let Some(budget) = store.config().tree_lists_bytes {
+        limits.set_bound(Resource::TreeLists, budget, 1000, CONFIGURED);
+        tracing::info!(
+            resource = Resource::TreeLists.label(),
+            budget,
+            unit = Resource::TreeLists.unit(),
+            source = CONFIGURED,
+            "tierstore: the budget of a resource"
+        );
+    }
 }
 
 /// The admission of a list of `bytes` if it fits now beside what the waiting preparations claim;
