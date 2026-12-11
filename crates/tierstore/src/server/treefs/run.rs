@@ -443,12 +443,13 @@ impl Running {
     /// then.
     ///
     /// The requests parked are settled first, while the readers still serve (`NodeFs::settle`): the
-    /// waits of the opens and the READs are cut so that each is answered by `fs.fetch_timeout`
-    /// from the settle's start, and the wait ends once none is parked, or then. Where the kernel
-    /// can send requests again, the stop then waits for none still parked: the successor asks for
-    /// them before it reads, and this process writes no error of the node's requests for them from
-    /// the hold on. Where it cannot, the stop waits for each, by its own time, as before
-    /// (`core/handing.rs`).
+    /// waits of the opens and lookups are cut so that each is answered by `fs.fetch_timeout` from
+    /// the settle's start, and the wait ends once none is parked, or then; the READs of served
+    /// trees are cut so only where the kernel cannot send requests again. Where it can, the settle
+    /// neither cuts nor waits for those READs, and the stop then waits for none still parked: the
+    /// successor asks for them before it reads and parks each with its own whole parked-read bound,
+    /// and this process writes no error of the node's requests for them from the hold on. Where it
+    /// cannot, the stop waits for each, by its own time, as before (`core/handing.rs`).
     ///
     /// What asks the node's cache is waited for next, while the readers still serve: the uploads
     /// of the commits that run now, the unpins of the detaches decided now, and the announcement
@@ -462,9 +463,13 @@ impl Running {
     pub(super) fn quiesce(&self) {
         let mut steps = Steps::new(Arc::new(MonotonicClock::new()));
         // The requests parked are settled first, while the readers still serve: at most
-        // `fs.fetch_timeout`, the waits cut to its end (`core/handing.rs`).
-        let frontend = locked(&self.parts).serving.frontend();
-        let _ = frontend.settle();
+        // `fs.fetch_timeout`, the waits cut to its end (`core/handing.rs`); the READs of served
+        // trees only where the kernel cannot send them again (`NodeFs::settle`).
+        let (frontend, resends) = {
+            let parts = locked(&self.parts);
+            (parts.serving.frontend(), parts.serving.resends())
+        };
+        let _ = frontend.settle(resends);
         drop(frontend);
         steps.done("the hand-over's settle of the requests parked");
         if let Some(put) = self.core.put() {
@@ -481,6 +486,10 @@ impl Running {
         // trees now) is not written. Set after the readers' hand-over, before which a replier
         // dropped unanswered would write `EIO`: an error found between the two is written.
         self.core.leave_errors(parts.serving.resends());
+        // And no notification of pages is written from here: it could wait on the page of a READ
+        // the successor answers, which keeps this process, and the packs it holds, from ending
+        // (`pages.rs`).
+        self.core.pages().leave(parts.serving.resends());
         // The READs still parked are the successor's too: ended here unanswered, so that none
         // holds the hand-off of the trees and of the cache's write role for its own bound.
         self.core.count_left(parts.serving.leave_parked());
@@ -508,6 +517,7 @@ impl Running {
         // The requests still parked are this process's again, and answered as they end; those
         // whose error was left to the successor are asked for again (`core/handing.rs`).
         self.core.leave_errors(false);
+        self.core.pages().leave(false);
         let left = self.core.left() > 0;
         parts.serving.restart(&self.core, &self.settings, left)?;
         parts.control.resume()

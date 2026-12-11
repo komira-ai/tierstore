@@ -10,6 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
+use tierstore_fetch_api::entry::EntryError;
 use tierstore_fetch_api::ids::{PackId, PackRoot};
 use tierstore_fetch_api::page::CounterRegion;
 
@@ -90,4 +91,23 @@ pub(crate) fn region_end(region: CounterRegion, groups: u32) -> Option<u64> {
     region
         .end()
         .filter(|_| region.is_valid() && region.groups == groups)
+}
+
+/// The error of a failed `flock` of `pack`'s data file: a lock another open file holds
+/// (`EWOULDBLOCK`: the other process of a hand-over has the entry open, or another store in this
+/// process does, `flock` being per open file) is [`EntryError::HeldByOtherProcess`], which may
+/// pass and is never waited for; any other failure is [`EntryError::Io`] with the op `"flock"`.
+pub(crate) fn flock_err(pack: &PackId) -> impl FnOnce(rustix::io::Errno) -> EntryError {
+    let pack = pack.clone();
+    move |errno| {
+        if errno == rustix::io::Errno::WOULDBLOCK {
+            EntryError::HeldByOtherProcess { pack }
+        } else {
+            EntryError::Io {
+                pack,
+                op: "flock",
+                source: errno.into(),
+            }
+        }
+    }
 }

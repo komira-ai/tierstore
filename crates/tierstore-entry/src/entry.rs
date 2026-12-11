@@ -22,6 +22,7 @@ use tierstore_fetch_api::page::{
 };
 
 use crate::journal::{Journal, Op};
+use crate::layout::flock_err;
 use crate::map::SEQ;
 use crate::state::StatePage;
 
@@ -87,7 +88,8 @@ impl FileEntry {
     /// and sizes it sparse, empties the journal, and makes the state memfd with every cell
     /// `absent`. Nothing is changed on disk unless the lock is won. A pack of more than
     /// `u32::MAX` cells is [`EntryError::TooLarge`]; a data file another process (or another open
-    /// of it) has locked is [`EntryError::Io`] with the op `"flock"`.
+    /// of it) has locked is [`EntryError::HeldByOtherProcess`], and any other failure of the lock
+    /// [`EntryError::Io`] with the op `"flock"`.
     pub(crate) fn open(pack: &PackId, size: u64, paths: EntryPaths) -> Result<Self, EntryError> {
         let layout = StatePageLayout::for_pack(size).ok_or_else(|| EntryError::TooLarge {
             pack: pack.clone(),
@@ -101,8 +103,7 @@ impl FileEntry {
             .open(&paths.data)
             .map_err(io_err(pack, "open data file"))?;
         rustix::fs::flock(&data, FlockOperation::NonBlockingLockExclusive)
-            .map_err(io::Error::from)
-            .map_err(io_err(pack, "flock"))?;
+            .map_err(flock_err(pack))?;
         // Locked: the file is this process's. Nothing on it is trusted (T1b restores from the
         // journal), so its blocks are released and it is the pack's size again, sparse.
         data.set_len(0)

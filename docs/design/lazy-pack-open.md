@@ -57,8 +57,8 @@ moment. It never promised that a pack's bytes exist upstream. Section 4 says wha
 |---|---|---|
 | The list names a pack this node cannot serve (cell size, size, missing record) | `Mount` answers `UNAVAILABLE` with the reason, found by the open of that pack | the same answer at `Mount`, found by a new check of the list with no open (1.1 step 2) |
 | Every copy of the pack is gone upstream | not found at `Mount`; found mid-job by a fill (4.6 of [fetch-cache-serve](fetch-cache-serve.md)) | unchanged: the tree is lost, reads answer `EIO`, the job is failed with the retriable cause `tree-lost` |
-| The descriptor budget is full and every item is in use | macOS: `Mount` fails (`TooManyOpen` from the in-process store, answered `UNAVAILABLE` with `store_failed`); Linux: no bound | the read waits in the budget's queue, within the parked-read bound (2); past it the read answers `EIO`, the log names the budget, what is held and what is needed, and the refusal is counted |
-| The other process of a hand-over holds the entry's lock | `Mount` fails: the non-blocking `flock` fails, an `Io` error refused as `EntryFailed`, not told apart from any I/O error | the server answers the refusal of a pack the other process holds, which resource-budgets step 7 adds; the read waits for the lock within the parked-read bound, as above |
+| The descriptor budget is full and every item is in use | an open at the budget lets go of the least recently used unused entries and waits for a close in flight; when every entry is in use, `Mount` fails (`Budget` from the in-process store, naming the resource, budget, held and needed, answered `OpenEntriesFull` and `UNAVAILABLE` with `store_failed`) | the read waits in the budget's queue, within the parked-read bound (2); past it the read answers `EIO`, the log names the budget, what is held and what is needed, and the refusal is counted |
+| The other process of a hand-over holds the entry's lock | `Mount` fails: the non-blocking `flock` fails, `HeldByOtherProcess` from the store, refused as `HeldByOtherProcess` (code 9), which may pass, told apart from an I/O error | the server answers the refusal of a pack the other process holds, which resource-budgets step 7 adds; the read waits for the lock within the parked-read bound, as above |
 | A local error opening the entry (I/O, a full disk, a bad journal), or in the client (its counter memfd cannot grow, the descriptors fail their checks) | `Mount` answers `UNAVAILABLE` with `store_failed`; the agent asks again | the tree is lost with the cause `tree-lost`: reads answer `EIO`, and the job is failed as retriable and requeued, as it is for a lost pack |
 | The tree was released while a read of it was parked | cannot happen: every pack is open | the server answers `UnknownPack` for a tree it no longer lists; the read answers `EIO` as a read of a released tree, and nothing is counted as a failure |
 
@@ -90,8 +90,14 @@ listed.
   (`crates/tierstore/src/server/treefs/in_process.rs`): the time the fetch engine keeps asking a
   store that does not answer (`unavailable_wait_ms` of `crates/tierstore-fetch/src/config.rs`,
   600 s) and one `fs.fetch_timeout` past it. This is
-  the **parked-read bound** of this document. A `TreeFs` built alone, as tests build it, has no
-  bound.
+  the **parked-read bound** of this document. A live hand-over keeps it where the kernel can send
+  requests again (`FUSE_HAS_RESEND`, Linux 6.9 and later): the settle neither cuts nor waits for
+  the parked reads, the old process leaves each unanswered, and the new one, which asks the kernel
+  to send them again, parks each with its own whole bound, counted from when it parked there, so no
+  hand-over answers such a read `EIO` while its bytes may still come. Before Linux 6.9 the settle
+  cuts each parked read to `fs.fetch_timeout` from when it parked and the stop waits for it, so it
+  is answered `EIO` then, a limit of those kernels (the alternative would hold every request of the
+  mount for the whole bound). A `TreeFs` built alone, as tests build it, has no bound.
 - The mount client runs in the tierstore process. Its one production constructor is
   `ServedTrees::mounted` (`crates/tierstore/src/server/local_cache/served.rs`), which starts one
   `PackClient` per tree session, over a socket pair whose other end the mount server serves in

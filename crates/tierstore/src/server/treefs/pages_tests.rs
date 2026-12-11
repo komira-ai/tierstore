@@ -1,23 +1,27 @@
 //! The marks [`Pages`] keeps of the files of the mount, and the notifications it writes.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use tsfuse::ReplyDevice;
 
 use super::{MOST_PER_SHARD, Pages, SHARDS};
+use crate::server::treefs::testing::until;
 
 /// A descriptor of the connection that records the notifications written to it, each as the inode
 /// and the offset it drops from (negative: the attributes alone), and that holds every write while
-/// it is shut.
+/// it is shut, counting the writes begun.
 #[derive(Default)]
 struct Told {
     told: Mutex<Vec<(u64, i64)>>,
     shut: Mutex<bool>,
     opened: Condvar,
+    begun: AtomicU64,
 }
 
 impl ReplyDevice for Told {
     fn send(&self, parts: &[&[u8]]) -> std::io::Result<()> {
+        let _ = self.begun.fetch_add(1, Ordering::SeqCst);
         let mut shut = self.shut.lock().unwrap();
         while *shut {
             shut = self.opened.wait(shut).unwrap();
@@ -174,4 +178,73 @@ fn with_no_connection_the_marks_are_kept_and_nothing_is_told() {
     pages.settled();
     assert!(!pages.keeps(1));
     assert_eq!(format!("{pages:?}"), "Pages { .. }");
+}
+
+/// Asserts that a notification of a file whose READs are parked waits for the last of them: with
+/// two held, a distrust and a doubt of it write nothing (one of a file not held is written), the
+/// first answered writes nothing, the second writes one notification for both; and that one
+/// already queued when a READ of its file parks waits too, the thread looking again before it
+/// writes. Catches a notification of pages written while a READ of the file waits, which waits on
+/// that READ's page for as long as the READ waits, with every notification queued behind it.
+#[test]
+fn a_notification_of_a_file_waits_for_the_last_of_its_parked_reads() {
+    let (pages, told) = telling();
+    let (first, second) = (pages.hold(3), pages.holds().hold(3));
+    pages.distrust(3);
+    assert!(pages.doubt(3));
+    pages.distrust(4);
+    pages.settled();
+    assert_eq!(told.take(), [(4, 0)]);
+    drop(first);
+    pages.settled();
+    assert_eq!(told.take(), []);
+    drop(second);
+    pages.settled();
+    assert_eq!(told.take(), [(3, 0)]);
+    let unheld = pages.hold(3);
+    drop(unheld);
+    pages.settled();
+    assert_eq!(told.take(), []);
+
+    // The thread writes 8 and holds; 9 is queued behind it when a READ of 9 parks.
+    told.shut(true);
+    pages.distrust(8);
+    pages.distrust(9);
+    let parked = pages.hold(9);
+    told.shut(false);
+    pages.settled();
+    assert_eq!(told.take(), [(8, 0)]);
+    drop(parked);
+    pages.settled();
+    assert_eq!(told.take(), [(9, 0)]);
+}
+
+/// Asserts that once the requests are left to a hand-over's successor no notification of pages is
+/// written: not one asked for after, nor one a READ ended since held, nor one queued before and
+/// not written yet; and that serving on writes each kept once, by inode, but not one of a file
+/// whose READ is still parked, which waits for it. Catches the hand-over whose old process could
+/// not end, its notification waiting on the page of a READ the successor answers.
+#[test]
+fn once_the_requests_are_left_no_notification_is_written_until_the_process_serves_on() {
+    let (pages, told) = telling();
+    let (ended, still) = (pages.hold(5), pages.hold(6));
+    assert!(pages.doubt(5));
+    pages.distrust(6);
+    told.shut(true);
+    pages.distrust(1);
+    until(|| told.begun.load(Ordering::SeqCst) == 1);
+    pages.distrust(2);
+    pages.leave(true);
+    told.shut(false);
+    drop(ended);
+    pages.distrust(7);
+    assert!(pages.doubt(7));
+    pages.settled();
+    assert_eq!(told.take(), [(1, 0)]);
+    pages.leave(false);
+    pages.settled();
+    assert_eq!(told.take(), [(2, 0), (5, 0), (7, 0)]);
+    drop(still);
+    pages.settled();
+    assert_eq!(told.take(), [(6, 0)]);
 }

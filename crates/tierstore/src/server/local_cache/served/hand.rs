@@ -31,7 +31,10 @@
 //! (`large/stack.rs`). Such a use is the read of a GET of the S3 front that drains, or a fill of
 //! the engine under way, which the hand-over does not cancel (the engine has no way to): a
 //! Prepare's fill keeps its pack until the fill ends. Until then the successor's `open-pack` of
-//! that pack is refused, and the provider's next `Mount` of the tree opens it again. A let-go that
+//! that pack is refused, and the provider's next `Mount` of the tree opens it again; an open or a
+//! READ of one of its files in the node's mount (a READ the kernel sent again after the hand-over,
+//! whose fill this instance's engine still runs) tries the open again until `fs.fetch_timeout`
+//! would pass (`treefs/in_process.rs`), by when this instance has ended and its locks with it. A let-go that
 //! folded each entry, one after the other (a snapshot written and synced each), kept every entry
 //! it had not reached yet locked, so the successor's opens of a tree's packs were refused one pack
 //! further on at each try until its last fold.

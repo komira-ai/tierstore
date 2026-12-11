@@ -29,6 +29,8 @@ rustix = { workspace = true, features = ["event", "fs", "net", "pipe", "rand"] }
 [dev-dependencies]
 # The fake tree lists of the tests implement `Trees`.
 async-trait.workspace = true
+# The refusal of a full budget a test's store gives (`EntryError::Budget`).
+tierstore-limits.workspace = true
 # The scratch directory of the listening socket's test.
 tierstore-testkit.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync"] }
