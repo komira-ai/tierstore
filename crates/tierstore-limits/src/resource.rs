@@ -15,6 +15,10 @@ pub enum Resource {
     CacheDisk,
     /// Bytes promised to whole-tree reservations and not yet fetched.
     CacheReserved,
+    /// Bytes of the lane files of the outbox of a node that writes behind.
+    OutboxBytes,
+    /// Records of the outbox that have not passed.
+    OutboxRecords,
     /// Put folders told to the kernel.
     PutDirs,
     /// Open staged files of puts.
@@ -65,35 +69,49 @@ pub enum Overlap {
     Volume,
 }
 
+/// Every resource, in the order of the declaration: what [`Resource::ALL`] is made of, and what
+/// [`Resource::COUNT`] counts.
+const LISTED: &[Resource] = &[
+    Resource::Descriptors,
+    Resource::Memory,
+    Resource::CacheDisk,
+    Resource::CacheReserved,
+    Resource::OutboxBytes,
+    Resource::OutboxRecords,
+    Resource::PutDirs,
+    Resource::StagedFiles,
+    Resource::CommittedNames,
+    Resource::S3Connections,
+    Resource::FrontConnections,
+    Resource::Placements,
+    Resource::Sources,
+    Resource::Attachments,
+    Resource::TreeSpans,
+    Resource::TreePins,
+    Resource::KnownDirs,
+    Resource::LetGoRecord,
+    Resource::TreeReads,
+    Resource::DetachedSlots,
+    Resource::RecordBytes,
+    Resource::IdleTreeBytes,
+    Resource::ConcurrentReadBytes,
+    Resource::FetchBufferBytes,
+];
+
 impl Resource {
     /// The number of resources.
-    pub const COUNT: usize = 22;
+    pub const COUNT: usize = LISTED.len();
 
     /// Every resource, in the order of the declaration (the order of rendering and of charging).
-    pub const ALL: [Resource; Resource::COUNT] = [
-        Resource::Descriptors,
-        Resource::Memory,
-        Resource::CacheDisk,
-        Resource::CacheReserved,
-        Resource::PutDirs,
-        Resource::StagedFiles,
-        Resource::CommittedNames,
-        Resource::S3Connections,
-        Resource::FrontConnections,
-        Resource::Placements,
-        Resource::Sources,
-        Resource::Attachments,
-        Resource::TreeSpans,
-        Resource::TreePins,
-        Resource::KnownDirs,
-        Resource::LetGoRecord,
-        Resource::TreeReads,
-        Resource::DetachedSlots,
-        Resource::RecordBytes,
-        Resource::IdleTreeBytes,
-        Resource::ConcurrentReadBytes,
-        Resource::FetchBufferBytes,
-    ];
+    pub const ALL: [Resource; Resource::COUNT] = {
+        let mut all = [Resource::Descriptors; Resource::COUNT];
+        let mut i = 0;
+        while i < Resource::COUNT {
+            all[i] = LISTED[i];
+            i += 1;
+        }
+        all
+    };
 
     /// The resource's position in [`Resource::ALL`].
     pub fn index(self) -> usize {
@@ -107,6 +125,8 @@ impl Resource {
             Resource::Memory => "memory",
             Resource::CacheDisk => "cache_disk",
             Resource::CacheReserved => "cache_reserved",
+            Resource::OutboxBytes => "outbox_bytes",
+            Resource::OutboxRecords => "outbox_records",
             Resource::PutDirs => "put_dirs",
             Resource::StagedFiles => "staged_files",
             Resource::CommittedNames => "committed_names",
@@ -135,6 +155,7 @@ impl Resource {
             Resource::Memory
             | Resource::CacheDisk
             | Resource::CacheReserved
+            | Resource::OutboxBytes
             | Resource::RecordBytes
             | Resource::IdleTreeBytes
             | Resource::ConcurrentReadBytes
@@ -147,6 +168,7 @@ impl Resource {
             Resource::Placements => "placements",
             Resource::Sources => "sources",
             Resource::Attachments => "attachments",
+            Resource::OutboxRecords => "records",
             Resource::TreeSpans => "spans",
             Resource::TreePins => "pins",
             Resource::LetGoRecord => "records",
@@ -159,8 +181,11 @@ impl Resource {
     pub fn overlap(self) -> Overlap {
         match self {
             Resource::Descriptors | Resource::Memory => Overlap::Split(500),
-            Resource::CacheDisk | Resource::CacheReserved => Overlap::Volume,
-            Resource::PutDirs
+            Resource::CacheDisk | Resource::CacheReserved | Resource::OutboxBytes => {
+                Overlap::Volume
+            }
+            Resource::OutboxRecords
+            | Resource::PutDirs
             | Resource::StagedFiles
             | Resource::CommittedNames
             | Resource::S3Connections

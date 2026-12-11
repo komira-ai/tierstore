@@ -322,6 +322,46 @@ fn a_key_of_the_outbox_this_release_does_not_know_is_named_by_its_table() {
     );
 }
 
+/// The bounds of an outbox: left out, a high water of 80 percent of the budget, 1,000,000 records
+/// and 60 seconds; given, the values written; and a high water outside 1 to 100, no records, or
+/// an age of zero refused naming the key.
+#[test]
+fn the_bounds_of_an_outbox_are_read_with_their_defaults_and_refused_out_of_range() {
+    let bounds = |keys: &str| {
+        let text = with_outbox(BUILD, &format!("path = \"/o\"\nbudget = 1000\n{keys}"));
+        let settings = settings_from_text(&text, DEFAULTS).unwrap();
+        let outbox = settings.into_cache().unwrap().cache.outbox.unwrap();
+        let records = outbox.copier.max_records.get();
+        (outbox.budget, outbox.high_water, records, outbox.max_age)
+    };
+    let default = (1000, 80, 1_000_000, Duration::from_secs(60));
+    assert_eq!(bounds(""), default);
+    let given = "high_water = 50\nmax_records = 7\nmax_age = \"2m\"";
+    assert_eq!(bounds(given), (1000, 50, 7, Duration::from_secs(120)));
+    assert_eq!(bounds("high_water = 100\nmax_records = 1").1, 100);
+    for (keys, wanted) in [
+        (
+            "high_water = 0",
+            "local_cache.outbox.high_water: 0 is not between 1 and 100",
+        ),
+        (
+            "high_water = 101",
+            "local_cache.outbox.high_water: 101 is not between 1 and 100",
+        ),
+        (
+            "max_records = 0",
+            "local_cache.outbox.max_records: 0 is not between 1 and 18446744073709551615",
+        ),
+        (
+            "max_age = \"0s\"",
+            "local_cache.outbox.max_age: must be above zero: a record not yet copied is never too old at once",
+        ),
+    ] {
+        let text = with_outbox(BUILD, &format!("path = \"/o\"\nbudget = 1000\n{keys}"));
+        assert_eq!(refusal(&text), wanted, "{keys}");
+    }
+}
+
 /// The outbox settings of a cache node's file.
 fn outbox_settings(text: &str) -> OutboxSettings {
     let settings = settings_from_text(text, DEFAULTS).unwrap();

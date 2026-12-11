@@ -67,9 +67,10 @@ hyper-util = { workspace = true, features = ["tokio"] }
 objstore-s3 = { workspace = true, features = ["testkit"] }
 prost.workspace = true
 # SIGTERM to a process the rig started, the size of a file system (`statvfs`), a file's pages out of
-# the page cache (`fadvise`), the clock ticks of /proc's CPU times (`param`), and the datagrams with
-# descriptors (`SCM_RIGHTS`) of the notify socket the rig serves a unit.
-rustix = { workspace = true, features = ["fs", "net", "param", "process"] }
+# the page cache (`fadvise`), the clock ticks of /proc's CPU times (`param`), the datagrams with
+# descriptors (`SCM_RIGHTS`) of the notify socket the rig serves a unit, and the poll of a started
+# program's standard output and of the pidfd that reports its end (`event`, `process`).
+rustix = { workspace = true, features = ["event", "fs", "net", "param", "process"] }
 # The frames of a Debian package's `data.tar.zst` (`deb-unzstd`).
 ruzstd.workspace = true
 thiserror.workspace = true

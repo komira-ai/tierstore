@@ -5,6 +5,8 @@
 
 use std::net::SocketAddr;
 
+use tierstore_testkit::port::Lent;
+
 use super::super::config::NfsSettings;
 use super::super::fixtures::{EPOCH, attached, loopback, settings};
 use super::super::watch::Looked;
@@ -304,8 +306,13 @@ async fn a_mount_that_is_there_is_not_made_again() {
 #[tokio::test]
 async fn a_mount_made_from_another_address_is_cleared_and_made_again() {
     let (rig, _) = attached("nfs-restart-mounted-from");
+    let lent = Lent::new();
+    let lent_at = NfsSettings {
+        listen: lent.addr(),
+        ..loopback()
+    };
     let first = Running::start(
-        (&settings(&rig, loopback()), &rig.calls()),
+        (&settings(&rig, lent_at), &rig.calls()),
         Recorder::new(true),
         euid(),
         None,
@@ -317,7 +324,8 @@ async fn a_mount_made_from_another_address_is_cleared_and_made_again() {
     let noted = std::fs::read_to_string(rig.runtime.join("nfs-mounted")).unwrap();
     assert_eq!(noted, was.to_string());
     first.leave(Leaving::Signal).await.unwrap();
-    // The server the stop ended closes its socket when the runtime drops its task.
+    // The server the stop ended closes its socket when the runtime drops its task: the bind
+    // succeeds once that listener is closed, and the lent port keeps other tests off the number.
     while std::net::TcpListener::bind(was).is_err() {
         tokio::task::yield_now().await;
     }
@@ -339,7 +347,7 @@ async fn a_mount_made_from_another_address_is_cleared_and_made_again() {
     assert_eq!(kept.programs(), ["/sbin/mount"]);
     again.leave(Leaving::Signal).await.unwrap();
 
-    // Port 0 binds another port than `was`, which the stopped server has released.
+    // Port 0 binds another port than `was`, which the lent port holds.
     let stale = Recorder::mounted_at(&rig.mountpoint);
     let other = Running::start(
         (&settings(&rig, loopback()), &rig.calls()),

@@ -169,12 +169,14 @@ fn a_program_that_cannot_run_says_why_with_its_status() {
 }
 
 /// Asserts that `--listen` is the address the service is served on, as the start line says,
-/// and that one that cannot be bound (another program's) exits 1, naming it.
+/// and that one that cannot be bound (another program's listener on a lent port) exits 1, naming
+/// it, while the same address is served once that listener is gone.
 #[test]
 fn the_service_is_served_on_the_address_it_is_given() {
     let (dir, control) = scratch("fake-s3-listen");
-    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let busy = taken.local_addr().unwrap().to_string();
+    let lent = tierstore_testkit::port::Lent::new();
+    let taken = std::net::TcpListener::bind(lent.addr()).unwrap();
+    let busy = lent.addr().to_string();
     let refused = Command::new(support::FAKE_S3)
         .arg("--control")
         .arg(&control)
@@ -210,6 +212,7 @@ fn the_service_is_served_on_the_address_it_is_given() {
     assert_eq!(status_of(&busy, "PUT", "k"), "HTTP/1.1 200 OK");
     assert_eq!(ask(&control, &["stop"]), ["ok"]);
     assert_eq!(child.wait().unwrap().code(), Some(0));
+    drop(lent);
 }
 
 /// Asserts that a service started with `--answer-delay-ms` still answers a PUT and a GET with their
