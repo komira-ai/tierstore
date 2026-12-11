@@ -85,7 +85,8 @@ impl Inner {
     /// pass (`reserve`), and until the objects are down to the low water mark of their bound
     /// (`index_bounds`), if they are above its high water mark. It works out what is due first and
     /// takes no name when nothing is; otherwise it takes the oldest in batches of `EVICT_BATCH`.
-    /// Does nothing if a pass is running, or if the cache is read-only.
+    /// Does nothing if a pass is running, if the cache is read-only, or while a start of a mount
+    /// defers the eviction ([`LocalCache::defer_eviction`]).
     pub(super) fn evict_pass(&self) -> Pass {
         let _one = match self.passes.try_lock() {
             Ok(one) => one,
@@ -107,6 +108,12 @@ impl Inner {
     /// caller holds `passes`.
     fn pass_for(&self, free: u64) -> Pass {
         if !self.read_write() {
+            return Pass::default();
+        }
+        // The pins of a mount's trees end with the process: until its start has pinned again
+        // what the cache holds of them, a blob a running job reads may be pinned by nothing, and
+        // a pass would take it. The pass is not made; the next one after the start is.
+        if self.repinning.load(Ordering::SeqCst) > 0 {
             return Pass::default();
         }
         if self.evicting.swap(true, Ordering::SeqCst) {
