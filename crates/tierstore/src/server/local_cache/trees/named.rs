@@ -1,64 +1,150 @@
-//! The packs the node's live placements name, which the read path's removal of closed entries
-//! keeps ([`InProcStore::keep_packs`]): a closed entry is one no process has open, such as every
-//! entry of a restarted node before its mounts open their packs again, and every entry the
-//! instance an update took over from let go of at the hand-over. A pack named by a placement that
-//! is alive (its lease has not ended, or a mount or a read holds it) is one a running job may read
-//! next, so its entry is kept, whole, until no live placement names it; the others are removed as
-//! before. The placements and the trees are the store's, in memory, read from the directory at
-//! the start: no file is read to answer.
+//! The holds of the node's live placements on their packs, in the read path's entry store
+//! ([`InProcStore::hold_packs`]). A placement that is alive (its lease has not ended, or a mount or
+//! a read holds it) holds, by key, the packs its tree and every tree below it by digest are read
+//! from, so a closed entry of one of them (one no process has open: every entry of a restarted node
+//! before its mounts open their packs again, and every entry the instance an update took over from
+//! let go of at the hand-over) stays on the volume for as long as a live placement holds it. The
+//! entries no hold keeps are removed as before.
 //!
-//! The read path starts before the tree store is opened, so the cache node's store keeps every
-//! closed entry until the tree store has read its placements and says which packs it names
-//! (`large/stack.rs`). A store dropped (the process stops) names none it could answer for: the
-//! entry store keeps every closed entry again.
+//! Each placement has a holder of its own in the store (`ServedTrees::new_holder`). Its hold is
+//! taken when the placement is made or read from the directory, and follows it: it lasts until the
+//! lease ends, read on the cache's clock, so a lease that ends ends the hold with no sweep; with no
+//! end while a mount or a read holds the placement; and it ends with the placement (released with
+//! nothing holding it, or taken out of the store), or when the store is dropped. A change of a
+//! placement costs the packs of that placement (a new hold) or none (a new end, an ended hold); only
+//! a read of the directory looks at every placement. The store keeps each hold by its pack, so a
+//! removal of closed entries looks at the holds of the packs it passes, never at every placement.
 //!
-//! [`InProcStore::keep_packs`]: tierstore_entry::inproc::InProcStore::keep_packs
+//! The read path starts before the tree store is opened, so a cache node's store removes no closed
+//! entry until the tree store has read its placements and taken their holds
+//! ([`InProcStore::await_holds`], `large/stack.rs`). Once the store is dropped (the process stops)
+//! the holds are not known again, and no closed entry is removed for want of a hold.
+//!
+//! [`InProcStore::hold_packs`]: tierstore_entry::inproc::InProcStore::hold_packs
+//! [`InProcStore::await_holds`]: tierstore_entry::inproc::InProcStore::await_holds
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use tierstore_fetch_api::ids::PackKey;
+use tierstore_fetch_api::ids::{HolderId, PackKey};
 
+use super::super::locked;
 use super::TreeStore;
-use super::state::{Shared, State};
+use super::location::PlacementId;
+use super::state::{Placement, Shared, State};
+use crate::TreeDigest;
+
+/// The hold of a placement on its packs: its holder in the read path's store, and when it ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PackHold {
+    holder: HolderId,
+    /// When it ends, on the cache's clock; none: when the placement ends.
+    until: Option<u64>,
+}
+
+/// The cache's clock, as the store reads the ends of the holds on.
+struct CacheClock(Arc<dyn crate::Clock>);
+
+impl tierstore_fetch_api::clock::Clock for CacheClock {
+    fn now_ms(&self) -> u64 {
+        self.0.now()
+    }
+}
+
+/// How long `placement` holds its packs: with no end while a mount or a read holds it, until its
+/// lease ends otherwise; not at all once it is released and nothing holds it.
+fn hold_end(placement: &Placement) -> Option<Option<u64>> {
+    if placement.held() {
+        Some(None)
+    } else {
+        (!placement.released).then_some(Some(placement.expires_ms))
+    }
+}
 
 impl TreeStore {
-    /// Has the entry store of the read path attached to the cache, if one is, keep the closed
-    /// entries of the packs this store's live placements name, from now on (see the module).
-    pub(super) fn keep_named_packs(&self) {
-        let Some(served) = self.shared.cache.served() else {
-            return;
-        };
-        let open = Arc::downgrade(&self.shared);
-        served.keep_packs(Arc::new(move || {
-            open.upgrade().map(|shared| shared.named_packs())
-        }));
-    }
-
-    /// The keys of the packs the live placements name (see the module).
-    #[cfg(test)]
-    pub(in crate::server) fn named_packs(&self) -> BTreeSet<PackKey> {
-        self.shared.named_packs()
+    /// Says to the read path's store attached to the cache, if one is, that the holds of the
+    /// placements are known: those the store has read are taken (see the module).
+    pub(super) fn know_holds(&self) {
+        if let Some(served) = self.shared.cache.served() {
+            let clock = CacheClock(self.shared.cache.inner.clock.clone());
+            served.store().holds_known(Arc::new(clock));
+        }
     }
 }
 
 impl Shared {
-    /// The keys of the packs the files of the live placements' trees are read from: each
-    /// placement alive now (a lease that has not ended, or a holder), its tree and every tree
-    /// below it by digest.
-    fn named_packs(&self) -> BTreeSet<PackKey> {
-        let now = self.now();
-        let guard = self.lock();
-        let state: &State = &guard;
-        state
-            .placements
-            .values()
-            .filter(|placement| placement.retained(now))
-            .filter_map(|placement| state.trees.get(&placement.tree))
-            .flat_map(|tree| &tree.closure)
-            .filter_map(|digest| state.trees.get(digest))
-            .flat_map(|tree| tree.packs())
-            .map(|key| PackKey(key.to_owned()))
-            .collect()
+    /// Brings the hold of the placement `id` in line with it in `state` (see the module): taken
+    /// when it is new, its end moved when the placement's moved, ended when the placement is gone
+    /// or nothing keeps it. Nothing without a read path attached to the cache.
+    pub(super) fn hold_placement(&self, state: &State, id: &PlacementId) {
+        let Some(served) = self.cache.served() else {
+            return;
+        };
+        let store = served.store();
+        let mut holds = locked(&self.pack_holds);
+        let placement = state.placements.get(id);
+        let end = placement.and_then(|placement| hold_end(placement).map(|end| (placement, end)));
+        match (holds.get(id).copied(), end) {
+            (Some(hold), None) => {
+                holds.remove(id);
+                // A hold of no pack ends it: the placement's holder holds nothing else.
+                store.hold_packs(hold.holder, BTreeSet::new(), None);
+            }
+            (None, Some((placement, until))) => {
+                let holder = served.new_holder();
+                store.hold_packs(holder, packs_of(state, &placement.tree), until);
+                holds.insert(id.clone(), PackHold { holder, until });
+            }
+            (Some(hold), Some((_, until))) if hold.until != until => {
+                store.hold_packs_until(hold.holder, until);
+                holds.insert(id.clone(), PackHold { until, ..hold });
+            }
+            // No hold and none to take, or one that is as it was.
+            _ => {}
+        }
     }
+
+    /// Brings the hold of every placement of `state` in line ([`Self::hold_placement`]), and ends
+    /// those of the placements it no longer has: after the directory is read.
+    pub(super) fn hold_placements(&self, state: &State) {
+        let gone: Vec<PlacementId> = locked(&self.pack_holds)
+            .keys()
+            .filter(|id| !state.placements.contains_key(*id))
+            .cloned()
+            .collect();
+        for id in gone.iter().chain(state.placements.keys()) {
+            self.hold_placement(state, id);
+        }
+    }
+
+    /// Ends the hold of every placement, the holds not known first: the store is dropped.
+    fn end_holds(&self) {
+        let Some(served) = self.cache.served() else {
+            return;
+        };
+        let store = served.store();
+        store.await_holds();
+        for (_, hold) in locked(&self.pack_holds).drain() {
+            store.hold_packs(hold.holder, BTreeSet::new(), None);
+        }
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        self.end_holds();
+    }
+}
+
+/// The keys of the packs the files of `tree` and of every tree below it by digest are read from.
+fn packs_of(state: &State, tree: &TreeDigest) -> BTreeSet<PackKey> {
+    state
+        .trees
+        .get(tree)
+        .into_iter()
+        .flat_map(|info| &info.closure)
+        .filter_map(|digest| state.trees.get(digest))
+        .flat_map(|tree| tree.packs())
+        .map(|key| PackKey(key.to_owned()))
+        .collect()
 }

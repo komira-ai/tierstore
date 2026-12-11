@@ -167,6 +167,15 @@ impl<T: EntryStore + ?Sized> EntryStore for Committed<T> {
         self.inner.drop_holder(holder)
     }
 
+    fn hold_groups(
+        &self,
+        holder: HolderId,
+        spec: &EntrySpec,
+        groups: &[u32],
+    ) -> Result<u32, EntryError> {
+        self.inner.hold_groups(holder, spec, groups)
+    }
+
     fn drop_holder_on(&self, holder: HolderId, packs: &[PackId]) -> u32 {
         self.inner.drop_holder_on(holder, packs)
     }
@@ -260,6 +269,10 @@ impl Entry for Committed<dyn Entry> {
 
     fn holders(&self) -> u32 {
         self.inner.holders()
+    }
+
+    fn group_held(&self, group: u32) -> bool {
+        self.inner.group_held(group)
     }
 
     fn commit_batch(&self) -> Result<CommitReport, EntryError> {

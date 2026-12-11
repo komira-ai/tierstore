@@ -10,7 +10,13 @@
 //! remap the holder's counter memfd: an `mmap`, no disk I/O). It is never locked across a read, a
 //! write, a sync or a punch of a cell, and the FUSE path never takes it (5.5): an open that
 //! truncates delays other opens, removals, attaches and the evictor's `entries`, not a reader. The
-//! order is: the map of entries, then the map of holders, then an entry's own locks.
+//! order is: the map of entries, then the holds of packs not open, then the map of holders, then
+//! an entry's own locks.
+//!
+//! **Holds of groups.** A hold of a pack that is open is its entry's; one of a pack that is not
+//! open is kept by name ([`NamedHolds`]) and given to the entry when the pack is opened. Both are
+//! taken under the map of entries, so a removal checks the holders of the entry it removes after
+//! any hold taken before it.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -19,6 +25,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tierstore_fetch_api::entry::{
     Entry, EntryError, EntryInfo, EntrySpec, EntryStore, HolderCounters,
 };
+use tierstore_fetch_api::holds::{NamedHolds, check_groups};
 use tierstore_fetch_api::ids::{HolderId, PackId};
 use tierstore_fetch_api::page::CounterRegion;
 
@@ -30,6 +37,8 @@ use crate::layout::{StoreError, entry_dir, packs_dir, region_end, unlink};
 pub struct FileEntryStore {
     dir: PathBuf,
     entries: Mutex<BTreeMap<PackId, Arc<FileEntry>>>,
+    /// The holds of packs that are not open; locked only with `entries` held.
+    named: Mutex<NamedHolds>,
     holders: Mutex<BTreeMap<HolderId, Arc<dyn HolderCounters>>>,
 }
 
@@ -45,6 +54,7 @@ impl FileEntryStore {
         Ok(Self {
             dir: packs_dir(cache)?,
             entries: Mutex::new(BTreeMap::new()),
+            named: Mutex::new(NamedHolds::default()),
             holders: Mutex::new(BTreeMap::new()),
         })
     }
@@ -85,6 +95,8 @@ impl EntryStore for FileEntryStore {
             }
             return Ok(e.clone());
         }
+        let mut named = lock(&self.named);
+        named.check(&spec.pack, spec.size)?;
         let paths = self.paths(&spec.pack);
         std::fs::create_dir_all(&paths.dir).map_err(|source| EntryError::Io {
             pack: spec.pack.clone(),
@@ -92,6 +104,10 @@ impl EntryStore for FileEntryStore {
             source,
         })?;
         let entry = Arc::new(FileEntry::open(&spec.pack, spec.size, paths)?);
+        // The holds of the pack by name are the entry's from now on.
+        for (holder, groups) in named.take(&spec.pack) {
+            entry.hold_groups(holder, &groups);
+        }
         entries.insert(spec.pack.clone(), entry.clone());
         Ok(entry)
     }
@@ -187,11 +203,38 @@ impl EntryStore for FileEntryStore {
     }
 
     /// Forgets the holder's counters first, so an [`EntryStore::attach`] that starts after can no
-    /// longer find them, then its regions and holds on every entry.
+    /// longer find them, then its regions and holds on every entry, and its holds by name.
     fn drop_holder(&self, holder: HolderId) -> u32 {
         lock(&self.holders).remove(&holder);
-        let entries: Vec<Arc<FileEntry>> = lock(&self.entries).values().cloned().collect();
+        let (entries, by_name) = {
+            let entries = lock(&self.entries);
+            let by_name = lock(&self.named).forget(holder);
+            (entries.values().cloned().collect::<Vec<_>>(), by_name)
+        };
         // One entry per pack; a store does not hold 2^32 of them.
-        entries.iter().filter(|e| e.forget_holder(holder)).count() as u32
+        entries.iter().filter(|e| e.forget_holder(holder)).count() as u32 + by_name
+    }
+
+    /// Under the map of entries: a pack that is open is held in its entry, one that is not by
+    /// name.
+    fn hold_groups(
+        &self,
+        holder: HolderId,
+        spec: &EntrySpec,
+        groups: &[u32],
+    ) -> Result<u32, EntryError> {
+        let entries = lock(&self.entries);
+        let Some(entry) = entries.get(&spec.pack) else {
+            return lock(&self.named).hold(holder, &spec.pack, spec.size, groups);
+        };
+        if entry.size() != spec.size {
+            return Err(EntryError::SizeMismatch {
+                pack: spec.pack.clone(),
+                size: spec.size,
+                existing: entry.size(),
+            });
+        }
+        check_groups(&spec.pack, spec.size, groups)?;
+        Ok(entry.hold_groups(holder, groups))
     }
 }

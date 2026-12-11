@@ -141,8 +141,9 @@ listed.
   process fails at once as an `Io` error.
 - The store knows a closed entry (one let go of, or one an earlier process left) only by the stem
   of its path (`crates/tierstore-entry/src/inproc/closed.rs`), not by its `PackId`; a removal of
-  closed entries reads the key of an entry's pack from its snapshot, to keep the entries of the
-  packs the tree store's live placements name. The `Evictor` punches cell groups only of open
+  closed entries reads an entry's pack from its snapshot, once for as long as the entry is counted,
+  to keep the entries of the packs a hold names (the holds of the tree store's live placements, and
+  holds of groups taken while a pack is not open). The `Evictor` punches cell groups only of open
   entries.
 - Prepare's "hold on every pack" (6, step 7 of [fetch-cache-serve](fetch-cache-serve.md)) is, in
   the code, the session's holds: `serve` in `crates/tierstore/src/server/provider/serving.rs`
