@@ -379,8 +379,10 @@ pub fn drop_holder_forgets_counters_and_releases_holds_so_eviction_proceeds(
 /// `drop_holder_on` releases the holder's regions and holds on each named pack and forgets its
 /// counters: the named entries are released once each (a pack named twice, or one with no entry,
 /// adds nothing), their group sums drop the holder's counter, the holder is unknown afterwards,
-/// and a second drop releases nothing. Whether a hold on an entry not named stays is the store's
-/// choice (the default drops every entry), so no case looks at one.
+/// and a second drop releases nothing. The holder's hold by name of a named pack that is not open
+/// ends too, counted once (so no closing mount keeps such a pack's closed entry). Whether a hold on
+/// an entry not named stays is the store's choice (the default drops every entry), so no case
+/// looks at one.
 pub fn drop_holder_on_releases_the_named_packs_and_forgets_the_counters(f: &dyn EntryStoreFixture) {
     let rig = Rig::new(f, 64);
     let p2 = open(&*rig.store, "p2", 17 * MIB);
@@ -420,6 +422,26 @@ pub fn drop_holder_on_releases_the_named_packs_and_forgets_the_counters(f: &dyn 
         rig.store.drop_holder_on(HolderId(9), &[]),
         0,
         "a holder that never registered, with no pack, releases nothing",
+    );
+    let q = spec_of("q", MIB);
+    ensure_eq(
+        expect_ok(
+            rig.store.hold_groups(HolderId(1), &q, &[0]),
+            "hold q by name",
+        ),
+        1,
+        "q, not open, is held by name",
+    );
+    ensure_eq(
+        rig.store
+            .drop_holder_on(HolderId(1), &[pack("q"), pack("q")]),
+        1,
+        "the hold by name of a named pack is released once",
+    );
+    ensure_eq(
+        expect_ok(rig.store.hold_groups(HolderId(2), &q, &[0]), "hold q again"),
+        1,
+        "no holder of q is left",
     );
 }
 
