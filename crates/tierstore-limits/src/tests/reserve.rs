@@ -220,7 +220,7 @@ fn admit_permille_limits_reservations_not_leases() {
     let _most = m.try_reserve(&Charge::of(CacheReserved, 900)).unwrap();
     let over = m.try_reserve(&Charge::of(CacheReserved, 1)).unwrap_err();
     assert_eq!((over.budget, over.held, over.needed), (900, 900, 1));
-    let mut lease = m.fixed(Charge::of(CacheReserved, 100));
+    let lease = m.fixed(Charge::of(CacheReserved, 100));
     assert_eq!(held(&m, CacheReserved), 1000);
     lease.resize(CacheReserved, 150);
     assert_eq!(held(&m, CacheReserved), 1050);

@@ -33,9 +33,17 @@
 //!   above the floor enter the index and the copier, so a restart copies again only what had not
 //!   passed. A record of a kind this release cannot read but must keep holds the floor below it,
 //!   and while one is live the outbox takes no write.
+//! - **Hand-over** (6.5, `hand.rs`). Only the process that holds the cache lock writes behind and
+//!   copies. At a hand-over of the lock the outbox takes no write and starts no copy from then on
+//!   ([`Outbox::stop`], [`Reserve::NotOwner`]), and [`Outbox::hand_over`] waits for the writes on
+//!   their way, syncs every lane file (so a `page` record is durable too), waits for the copies in
+//!   flight to answer, and settles what passed, before the lock is passed; the process that takes
+//!   it replays the rest. A cache that loses its lock stops the outbox as well, and writes no floor
+//!   and removes no lane file from then on ([`Outbox::lose`]).
 //! - **Barriers.** A write through, and a flush, wait for the records of their order group
 //!   committed before them ([`barrier`]).
 
+mod bodies;
 mod bounds;
 mod lost;
 
@@ -47,24 +55,24 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use async_trait::async_trait;
-use bytes::Bytes;
-use futures::{StreamExt as _, stream};
+use futures::StreamExt as _;
 use tierstore_limits::{Charge, Lease, Manager, Resource};
 use tierstore_outbox_index::{
     IndexError, Kind as IndexKind, LaneId, Location, Lookup, OutboxIndex, Record as IndexRecord,
     Seq as IndexSeq,
 };
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::Notify;
 
 use super::files::{LaneFiles, LaneName};
 use super::format::{Header, Kind, Level, WriteMode};
 use super::lanes::{LaneConfig, Lanes, Stored};
 use super::replay::Replay;
 use super::{LaneError, floor, lock};
+
+#[path = "hand.rs"]
+mod hand;
 use crate::outbox_copier::{
-    Action, Bodies, Copier, CopierConfig, Group, Passed, PutRecord, Record, Seq,
-    WriteMode as CopyMode,
+    Action, Copier, CopierConfig, Group, Passed, PutRecord, Record, Seq, WriteMode as CopyMode,
 };
 use crate::{Backend, Clock, Error, Listed, Meta, PartBody, Sleeper, TreeDigest, blocking};
 
@@ -91,6 +99,9 @@ pub(crate) struct OutboxSettings {
     /// The copier's settings; its `max_records` bounds the records not yet passed (the budget
     /// of `outbox_records`).
     pub(crate) copier: CopierConfig,
+    /// The prefixes whose keys may be written behind. None in this release: `writers = "node"`,
+    /// which opens one, is refused at load; the tests open prefixes themselves.
+    pub(crate) open: Vec<OpenPrefix>,
     /// The most a barrier waits for the records before it (`barrier_wait`, 5.2).
     pub(crate) barrier_wait: Duration,
     /// Every policy's prefix and the order group it names: the group of a barrier's key.
@@ -101,8 +112,8 @@ impl OutboxSettings {
     /// The most a barrier waits by default: 30 s.
     pub(crate) const BARRIER_WAIT: Duration = Duration::from_secs(30);
 
-    /// An outbox in `path` of `budget` bytes, with the defaults of the design for the rest, and
-    /// no policy.
+    /// An outbox in `path` of `budget` bytes, with the defaults of the design for the rest, no
+    /// prefix open and no policy.
     pub(crate) fn at(path: PathBuf, budget: u64) -> Self {
         Self {
             path,
@@ -111,9 +122,15 @@ impl OutboxSettings {
             max_age: Duration::from_secs(60),
             lanes: LaneConfig::default(),
             copier: CopierConfig::default(),
+            open: Vec::new(),
             barrier_wait: Self::BARRIER_WAIT,
             ordered: Vec::new(),
         }
+    }
+
+    /// The open prefix `key` is under, if one is: the longest that holds it.
+    pub(crate) fn open_for(&self, key: &str) -> Option<&OpenPrefix> {
+        under(&self.open, key)
     }
 }
 
@@ -180,6 +197,9 @@ pub(crate) enum Reserve {
     /// record not yet passed, which a write through would go around upstream, and the outbox
     /// cannot take another; or the outbox is at its budget and the upstream refuses the copies.
     Refused(String),
+    /// The write may go neither way: this process handed the cache lock over, or lost it, so the
+    /// outbox is another process's to order (6.5).
+    NotOwner,
 }
 
 /// Why a write went through: tests read the counts by it until slice 8 exports them.
@@ -191,7 +211,18 @@ pub(crate) use bounds::held_back;
 /// once its record is committed, the record is counted among those not yet passed and its bytes
 /// in its lane file instead.
 pub(crate) struct Slot {
+    shared: Arc<Shared>,
+    used: bool,
     charge: Option<Lease>,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if !self.used {
+            self.shared.state().reserved -= 1;
+            self.shared.freed.notify_waiters();
+        }
+    }
 }
 
 /// What a write behind was answered with.
@@ -281,6 +312,9 @@ impl FileState {
 struct State {
     index: OutboxIndex,
     held: BTreeMap<u64, Held>,
+    /// The slots of the writes on their way, which a hand-over waits for (their charges are on
+    /// the manager).
+    reserved: usize,
     /// The records of `held`, charged to `outbox_records`.
     records: Lease,
     /// The records the copier passed that the index has not taken out yet, because an older record
@@ -291,6 +325,13 @@ struct State {
     kept: BTreeSet<u64>,
     /// The floor on the disk.
     floor: u64,
+    /// Set by [`Outbox::stop`]: no write is taken from then on.
+    stopped: bool,
+    /// Whether [`Outbox::hand_over`] has handed the outbox over.
+    handed: bool,
+    /// Set by [`Outbox::lose`]: the cache lost its lock; no floor is written and no lane file
+    /// removed from then on.
+    lost: bool,
 }
 
 /// What the writes, the reads, the copier's bodies and the loop share.
@@ -309,6 +350,9 @@ struct Shared {
     /// The lanes, once the directory is there.
     lanes: Mutex<Option<Arc<OutboxLanes>>>,
     state: Mutex<State>,
+    /// Notified each time a slot is given back or used: a hand-over waits on it for the writes on
+    /// their way.
+    freed: Notify,
 }
 
 impl Shared {
@@ -346,6 +390,9 @@ impl Shared {
     ) {
         let modified = self.clock.now();
         let mut state = self.state();
+        slot.used = true;
+        state.reserved -= 1;
+        self.freed.notify_waiters();
         let file = state.files.entry(stored.at.file).or_default();
         file.max_seq = file.max_seq.max(stored.seq);
         file.grow(&self.manager, stored.at.end());
@@ -382,6 +429,9 @@ impl Shared {
         let Some(lanes) = self.lanes_now() else {
             return Ok(());
         };
+        if self.state().lost {
+            return Ok(());
+        }
         if !left.is_empty()
             && let Err(error) = lanes.prepare()
         {
@@ -397,7 +447,11 @@ impl Shared {
             state
                 .passed
                 .extend(passed.into_iter().map(|(seq, _)| seq.0));
+            let had = state.held.len();
             take_out(&mut state);
+            if had > 0 && state.held.is_empty() {
+                tracing::info!("tierstore: outbox: every record has passed");
+            }
         }
         let floor = lanes.with_next_seq(|next| {
             let state = self.state();
@@ -516,17 +570,16 @@ pub(crate) struct Outbox {
 
 impl Outbox {
     /// Opens the outbox of `files`: replays it if its directory is there (6.4), and makes nothing
-    /// if it is not. The keys under `open` may be written behind; the copier copies to
-    /// `upstream`, timing its retries, and the barriers their deadlines, by `clock` and waiting
-    /// through `sleeper`. Its bounds are set on `manager` (`outbox_records` and `outbox_bytes`),
-    /// and what the replay found is charged to them whatever they are.
+    /// if it is not. The keys under the open prefixes of `settings` may be written behind; the
+    /// copier copies to `upstream`, timing its retries, and the barriers their deadlines, by
+    /// `clock` and waiting through `sleeper`. Its bounds are set on `manager` (`outbox_records`
+    /// and `outbox_bytes`), and what the replay found is charged to them whatever they are.
     ///
     /// # Errors
     /// The directory cannot be listed or replayed, or its floor file does not read.
     pub(crate) fn open(
         files: Arc<dyn LaneFiles>,
         settings: &OutboxSettings,
-        open: Vec<OpenPrefix>,
         upstream: Arc<dyn Backend>,
         clock: Arc<dyn Clock>,
         sleeper: Arc<dyn Sleeper>,
@@ -551,11 +604,15 @@ impl Outbox {
             // does below, even past a bound lowered since the records were written.
             index: OutboxIndex::new(max_records.max(replay.records.len())),
             held: BTreeMap::new(),
+            reserved: 0,
             records: manager.fixed(Charge::EMPTY),
             passed: Vec::new(),
             files: BTreeMap::new(),
             kept: replay.kept.iter().map(|kept| kept.seq).collect(),
             floor: replay.floor,
+            stopped: false,
+            handed: false,
+            lost: false,
         };
         for name in &replay.files {
             let len = files.len(*name).map_err(|source| LaneError::File {
@@ -570,6 +627,7 @@ impl Outbox {
         for kept in &replay.kept {
             state.files.entry(kept.at.file).or_default().kept = true;
         }
+        let open = settings.open.clone();
         let mut records = Vec::with_capacity(replay.records.len());
         for found in &replay.records {
             let (header, stored) = (&found.header, &found.stored);
@@ -610,8 +668,9 @@ impl Outbox {
             clock: Arc::clone(&clock),
             lanes: Mutex::new(lanes),
             state: Mutex::new(state),
+            freed: Notify::new(),
         });
-        let bodies = Arc::new(LaneBodies(Arc::clone(&shared)));
+        let bodies = Arc::new(bodies::LaneBodies(Arc::clone(&shared)));
         let copier = Copier::new(upstream, bodies, clock, Arc::clone(&sleeper), copier_config);
         for record in records {
             // The copier's bound counts every replayed record, so this logs only a fault.
@@ -805,7 +864,7 @@ impl Outbox {
         window: Option<(u64, u64)>,
     ) -> PartBody<'static> {
         let LiveRecord { stored, pin, .. } = *record;
-        read_body(&self.shared, stored, window, Some(pin))
+        bodies::read_body(&self.shared, stored, window, Some(pin))
     }
 
     /// Takes out of `page` the keys this outbox has a record of, live or deleted: a listing adds
@@ -926,63 +985,5 @@ fn joined<T, E: std::fmt::Display>(
         Ok(Ok(value)) => Ok(value),
         Ok(Err(error)) => Err(Error::Other(error.to_string())),
         Err(error) => Err(Error::Other(format!("outbox: {error}"))),
-    }
-}
-
-/// The body of `stored`, or its window, read on a thread of the wait lane into a queue of two
-/// chunks; `hold` is dropped when the read ends.
-fn read_body<H: Send + 'static>(
-    shared: &Shared,
-    stored: Stored,
-    window: Option<(u64, u64)>,
-    hold: Option<H>,
-) -> PartBody<'static> {
-    let (sender, receiver) = mpsc::channel::<Result<Bytes, Error>>(2);
-    let lanes = shared.lanes_now();
-    let reading = blocking::spawn_wait(move || {
-        let _hold = hold;
-        let Some(lanes) = lanes else {
-            let gone = Error::Other("outbox: the record's lanes are not open".to_owned());
-            let _ = sender.blocking_send(Err(gone));
-            return;
-        };
-        let mut reader = match window {
-            Some((first, len)) => lanes.body_window(&stored, first, len),
-            None => lanes.body(&stored),
-        };
-        loop {
-            let next = match reader.next_chunk() {
-                Ok(Some(chunk)) => Ok(Bytes::from(chunk)),
-                Ok(None) => return,
-                Err(error) => Err(Error::Other(error.to_string())),
-            };
-            let failed = next.is_err();
-            if sender.blocking_send(next).is_err() || failed {
-                return;
-            }
-        }
-    });
-    drop(reading);
-    stream::unfold(receiver, |mut receiver| async move {
-        receiver.recv().await.map(|item| (item, receiver))
-    })
-    .boxed()
-}
-
-/// Where the copier reads a put record's body back from: its lane.
-struct LaneBodies(Arc<Shared>);
-
-#[async_trait]
-impl Bodies for LaneBodies {
-    async fn open(&self, record: &Record) -> Result<PartBody<'static>, Error> {
-        let stored = self
-            .0
-            .state()
-            .held
-            .get(&record.seq.0)
-            .map(|held| held.stored);
-        let stored = stored
-            .ok_or_else(|| Error::Other(format!("outbox: record {} has passed", record.seq.0)))?;
-        Ok(read_body::<()>(&self.0, stored, None, None))
     }
 }

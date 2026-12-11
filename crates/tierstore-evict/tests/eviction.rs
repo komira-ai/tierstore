@@ -22,7 +22,7 @@ use support::*;
 use tierstore_evict::{EvictConfig, EvictError, EvictFailure, Evictor, EvictorLock};
 use tierstore_fetch_api::cell::CellState::{Absent, Bad, Claimed, Evicting, Present, Recheck};
 use tierstore_fetch_api::clock::ManualClock;
-use tierstore_fetch_api::entry::{Entry, EntryError, ReaderCounters, Settle};
+use tierstore_fetch_api::entry::{Entry, EntryError, EntryStore, ReaderCounters, Settle};
 use tierstore_fetch_api::ids::{CellRun, HolderId};
 use tierstore_journal::FileKind;
 use tierstore_journal::fake::{Crash, FsEntry, Keep, Op};
@@ -71,6 +71,25 @@ fn entries_used_at_the_same_time_are_removed_in_pack_order() {
     let r = rig.evictor.evict(2 * MIB).unwrap();
     assert_eq!(*store.removals.lock().unwrap(), [pack(1), pack(2)]);
     assert_eq!(r.used_after, 2 * MIB);
+}
+
+/// Asserts that `evict_from` evicts by the listing it is given, the one its caller counted the use
+/// from, and lists the store no second time: an entry added after the listing is neither counted
+/// nor removed. Catches a pass that lists the store's entries once for its count and again to
+/// evict.
+#[test]
+fn evict_from_evicts_by_the_listing_it_is_given() {
+    let store = TestStore::new();
+    three_unheld(&store);
+    let infos = store.entries();
+    let late = mem(9, 4, 0..4);
+    late.touch(1, 0);
+    store.insert(late);
+    let rig = Rig::plain(store.clone());
+    let r = rig.evictor.evict_from(8 * MIB, infos).unwrap();
+    assert_eq!(*store.removals.lock().unwrap(), [pack(2)]);
+    assert!(store.has(9));
+    assert_eq!((r.used_before, r.used_after), (12 * MIB, 8 * MIB));
 }
 
 #[test]

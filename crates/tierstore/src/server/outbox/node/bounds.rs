@@ -22,9 +22,10 @@
 //!   this release cannot read (12.2): a write goes through, or is refused for a key with a record
 //!   not yet passed.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tierstore_limits::{Charge, Manager, Over, Resource, Why};
+use tierstore_limits::{Charge, Lease, Manager, Over, Resource, Why};
 
 use super::{Behind, Outbox, OutboxSettings, Reserve, Slot, State};
 use crate::server::outbox::format::{
@@ -101,7 +102,10 @@ impl Outbox {
         let failed = shared
             .lanes_now()
             .is_some_and(|lanes| !lanes.failed_files().is_empty());
-        let state = shared.state();
+        let mut state = shared.state();
+        if state.stopped {
+            return Reserve::NotOwner;
+        }
         let unpassed = state.index.lookup(key).is_some();
         let stopped = if failed {
             Some((Through::SyncFailed, "since a sync of its lane files failed"))
@@ -133,16 +137,15 @@ impl Outbox {
         };
         let why = match soft {
             Ok(reserved) => {
-                return Reserve::Behind(Slot {
-                    charge: Some(reserved.into_fixed()),
-                });
+                return Reserve::Behind(self.slot(&mut state, reserved.into_fixed()));
             }
             Err(why) => why,
         };
         match (unpassed, self.full(need)) {
-            (true, None) => Reserve::Behind(Slot {
-                charge: Some(shared.manager.fixed(charge)),
-            }),
+            (true, None) => {
+                let fixed = shared.manager.fixed(charge);
+                Reserve::Behind(self.slot(&mut state, fixed))
+            }
             (true, Some(over)) => {
                 let refusal = self.refusal(over);
                 Reserve::Refused(format!(
@@ -157,6 +160,16 @@ impl Outbox {
                 ))
             }
             (false, _) => self.through(why),
+        }
+    }
+
+    /// The slot of a write on its way, of `charge`: counted among those a hand-over waits for.
+    fn slot(&self, state: &mut State, charge: Lease) -> Slot {
+        state.reserved += 1;
+        Slot {
+            shared: Arc::clone(&self.shared),
+            used: false,
+            charge: Some(charge),
         }
     }
 

@@ -125,6 +125,7 @@ pub(super) fn node_on(rig: &Rig, cache: &LocalCache, spec: Spec) -> Node {
             retry_max: Duration::from_millis(1),
             max_records: NonZeroUsize::new(max_records).unwrap(),
         },
+        open,
         barrier_wait,
         ordered,
     };
@@ -135,7 +136,6 @@ pub(super) fn node_on(rig: &Rig, cache: &LocalCache, spec: Spec) -> Node {
     let opened = Outbox::open(
         files,
         &settings,
-        open,
         upstream,
         clock,
         sleeper,
