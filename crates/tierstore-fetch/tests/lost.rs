@@ -3,7 +3,8 @@
 //! LOCATE once more, a promoted copy that answers 404 is only excluded, and a lost fill is
 //! remembered for `lost_ttl` and then starts afresh.
 //!
-//! Catches: a definitive miss that does not lose the fill; a lost fill that fails the cells that
+//! Catches: a LOCATE asked as of another class than the best one the fill is wanted at; a
+//! definitive miss that does not lose the fill; a lost fill that fails the cells that
 //! are already present; a lost fill that keeps issuing GETs for its other parts; a lost fill that
 //! answers anything but `Lost` before the TTL, or that never starts a new fill after it; `ensure`
 //! reviving a lost fill; a miss that is not definitive (or a LOCATE error) that fails the fill
@@ -80,6 +81,37 @@ async fn a_definitive_miss_at_the_first_locate_loses_the_pack_without_a_get() {
     assert_eq!(stats.packs_lost, 1);
     assert_eq!(stats.fills, 1);
     assert_eq!(rig.cells(&pack), vec![CellState::Absent; 6]);
+}
+
+/// A fill asks LOCATE as of the best class it is wanted at when it starts (the class its upstream
+/// orders its requests by): prepare for a pack Prepare ensures, demand for one a reader waits for,
+/// and background for one nothing is wanted of.
+#[tokio::test]
+async fn locate_is_asked_as_of_the_best_class_the_fill_is_wanted_at() {
+    let rig = Rig::default_rig();
+    let prepared = Pack::new("class/prepared", 2 * MIB, 1);
+    let read = Pack::new("class/read", 2 * MIB, 2);
+    let idle = Pack::new("class/idle", 2 * MIB, 3);
+    rig.engine.ensure(
+        &prepared.spec,
+        &[CellRun { first: 0, count: 1 }],
+        Class::Prepare,
+        CLIENT,
+        Rank(0),
+    );
+    rig.until(|s| s.locates == 1).await;
+    assert_eq!(wait_cells(&rig, &read, 0, 1).await, WaitOutcome::Lost);
+    rig.engine
+        .ensure(&idle.spec, &[], Class::Background, CLIENT, Rank(0));
+    rig.until(|s| s.locates == 3).await;
+    assert_eq!(
+        rig.upstream.locate_classes(),
+        vec![
+            (prepared.key(), Class::Prepare),
+            (read.key(), Class::Demand),
+            (idle.key(), Class::Background),
+        ]
+    );
 }
 
 /// The object disappears after the first cells landed: the retry of the part that was waiting

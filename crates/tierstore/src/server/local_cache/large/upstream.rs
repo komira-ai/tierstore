@@ -48,9 +48,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::StreamExt as _;
+use objstore_s3::s3::RequestClass;
 use objstore_s3::{ByteRange, ObjectKey, ObjectStoreError};
 use sha2::{Digest as _, Sha256};
-use tierstore_fetch_api::ids::{ByteRange as PackRange, PackKey};
+use tierstore_fetch_api::ids::{ByteRange as PackRange, Class, PackKey};
 use tierstore_fetch_api::upstream::{
     DeviceRef, DriveSignals, GetRequest, Located, Location, PartResponse, Report, Sent, Source,
     SourceKind, Upstream, UpstreamError,
@@ -161,9 +162,18 @@ impl S3Upstream {
     }
 }
 
-#[async_trait::async_trait]
-impl Upstream for S3Upstream {
-    async fn locate(&self, key: &PackKey) -> Result<Located, UpstreamError> {
+/// The class of the store's queue that a request of the engine's `class` waits in.
+fn request_class(class: Class) -> RequestClass {
+    match class {
+        Class::Demand => RequestClass::Demand,
+        Class::Prepare => RequestClass::Prepare,
+        Class::Background => RequestClass::Background,
+    }
+}
+
+impl S3Upstream {
+    /// `LOCATE`: one HEAD of `key`.
+    async fn located(&self, key: &PackKey) -> Result<Located, UpstreamError> {
         let object = object_key(key)?;
         let head = match self.backend.store.head(&object).await {
             Ok(head) => head,
@@ -180,20 +190,9 @@ impl Upstream for S3Upstream {
         }))
     }
 
-    async fn get(&self, req: GetRequest) -> Result<PartResponse, UpstreamError> {
-        self.part(req, &|| {}, &|| {}).await
-    }
-
-    async fn get_sent(&self, req: GetRequest, sent: &Sent) -> Result<PartResponse, UpstreamError> {
-        self.part(req, &|| sent.waiting(), &|| sent.now()).await
-    }
-
-    async fn report(&self, _key: &PackKey, _source: &Source, _range: PackRange, _report: Report) {}
-}
-
-impl S3Upstream {
-    /// One part: a ranged GET with `If-Match`, `waiting` called once its tag is known and before
-    /// the GET asks for a connection, `sent` each time the GET is handed to one (see the module).
+    /// One part: a ranged GET with `If-Match`, after a HEAD if the tag is not remembered;
+    /// `waiting` called once its tag is known and before the GET asks for a connection, `sent`
+    /// each time the GET is handed to one (see the module).
     async fn part(
         &self,
         req: GetRequest,
@@ -228,6 +227,32 @@ impl S3Upstream {
             body,
         })
     }
+}
+
+#[async_trait::async_trait]
+impl Upstream for S3Upstream {
+    /// `LOCATE` as of class `demand`, as every request outside a scope (module docs).
+    async fn locate(&self, key: &PackKey) -> Result<Located, UpstreamError> {
+        self.locate_as(key, Class::Demand).await
+    }
+
+    async fn locate_as(&self, key: &PackKey, class: Class) -> Result<Located, UpstreamError> {
+        request_class(class).scope(self.located(key)).await
+    }
+
+    async fn get(&self, req: GetRequest) -> Result<PartResponse, UpstreamError> {
+        let class = request_class(req.class);
+        class.scope(self.part(req, &|| {}, &|| {})).await
+    }
+
+    async fn get_sent(&self, req: GetRequest, sent: &Sent) -> Result<PartResponse, UpstreamError> {
+        let class = request_class(req.class);
+        class
+            .scope(self.part(req, &|| sent.waiting(), &|| sent.now()))
+            .await
+    }
+
+    async fn report(&self, _key: &PackKey, _source: &Source, _range: PackRange, _report: Report) {}
 }
 
 /// The generation an entity tag names (see the module).

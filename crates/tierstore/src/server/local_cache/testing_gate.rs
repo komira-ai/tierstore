@@ -1,7 +1,7 @@
 //! The gates of the tests' disk ([`FakeDisk`](super::testing::FakeDisk)): one that its threads
 //! wait at, and one that its making of stage files waits at; and of the tests' upstream
 //! ([`Tamper`](super::testing::Tamper)): one that holds a body half given, of one key or of every
-//! key under a prefix.
+//! key under a prefix, and the record of the class each of its requests carried.
 
 use std::io;
 use std::path::Path;
@@ -10,6 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use bytes::Bytes;
 use futures::StreamExt as _;
+use objstore_s3::s3::RequestClass;
 use tokio::sync::Semaphore;
 
 use super::{Disk as _, SystemDisk};
@@ -207,5 +208,38 @@ impl StageCreates {
         };
         let _ = self.returned.fetch_add(1, Ordering::SeqCst);
         made
+    }
+}
+
+/// The class ([`RequestClass::current`]) each request of the upstream carried, with its key, in
+/// the order the requests came.
+#[derive(Default)]
+pub(in crate::server) struct Classes(Mutex<Vec<(String, RequestClass)>>);
+
+impl Classes {
+    /// Notes a request of `key`, of the class it runs in.
+    pub(super) fn note(&self, key: &str) {
+        let mut seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.push((key.to_owned(), RequestClass::current()));
+    }
+
+    /// How many requests of `key` came.
+    pub(in crate::server) fn count(&self, key: &str) -> usize {
+        let seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        seen.iter().filter(|(asked, _)| asked == key).count()
+    }
+
+    /// The classes of the requests of `key` after its first `skip`, each once, in the order each
+    /// was first seen: one class for requests all of one class, none for no request.
+    pub(in crate::server) fn of(&self, key: &str, skip: usize) -> Vec<RequestClass> {
+        let seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let of_key = seen.iter().filter(|(asked, _)| asked == key).skip(skip);
+        let mut classes = Vec::new();
+        for (_, class) in of_key {
+            if !classes.contains(class) {
+                classes.push(*class);
+            }
+        }
+        classes
     }
 }

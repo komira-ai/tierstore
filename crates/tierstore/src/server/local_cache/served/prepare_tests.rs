@@ -106,7 +106,13 @@ impl Rig {
             committer: Arc::new(Committer::new(CommitPolicy::default())),
             engine: engine.clone(),
             upstream: upstream.clone(),
-            admission: Admission::new(store.clone(), free, EvictConfig::new(1 << 30), cache),
+            admission: Admission::new(
+                store.clone(),
+                free,
+                EvictConfig::new(1 << 30),
+                cache,
+                tierstore_limits::Manager::unlimited(),
+            ),
             fetch: fetch.clone(),
             #[cfg(target_os = "linux")]
             touches: registry.first_touch(),

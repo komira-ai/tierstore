@@ -1,6 +1,6 @@
 //! The connections of a store to each of its endpoints, bounded by construction: a fixed pool of
-//! [`S3Tuning::connections_per_endpoint`] for each endpoint, and a bounded queue of the requests
-//! that wait for one ([`S3Tuning::requests_waiting`]).
+//! [`S3Tuning::connections_per_endpoint`] for each endpoint, and a bounded queue for each class of
+//! the requests that wait for one ([`S3Tuning::requests_waiting`]).
 //!
 //! The client speaks HTTP/1.1, one request on a connection at a time, and its pool (hyper's) has no
 //! bound of its own on the connections it opens to an address: it opens one for each request
@@ -17,13 +17,24 @@
 //! in turn that has one (not one set aside, `health.rs`), and is sent there: the endpoints serve
 //! the same objects, so the places of one whose requests stall (each holds its place until it
 //! fails) send the others' requests elsewhere rather than holding them in the queue. Only a
-//! request that finds no endpoint in turn with a free place waits for one of its own endpoint, in
-//! a queue shared by the
-//! endpoints of the store (and of the stores that share its connections,
-//! [`S3Store::new_sharing`](super::S3Store::new_sharing)), of at most `requests_waiting`, and for
-//! at most the store's `request_timeout`. A request that finds the queue full, or that waited that
-//! long and got no place, is not sent: it fails with [`ObjectStoreError::Transport`] whose cause
-//! is a [`NoConnection`], and is counted ([`ConnectionCounts::queue_full`],
+//! request that finds no endpoint in turn with a free place waits for one of its own endpoint.
+//!
+//! A waiting request waits in the queue of its class ([`RequestClass`], `class.rs`, which the
+//! caller's scope sets): metadata (the reads of what a tree is, which a mount waits for), demand
+//! (a read a client waits for), prepare (a pack read ahead of a job), background. A place let go
+//! goes to the request of the best class waiting for its endpoint, the oldest of that class
+//! first, and back to its pool only when none waits; a request finds a place of an endpoint free
+//! only when none waits for one. So a tree's metadata read takes the next place let go, ahead of
+//! every pack read queued before it, and a job's read the next after the metadata reads. No place
+//! is set aside for a class: a class takes every place while no better one waits. Each class
+//! waits in a queue of its own, shared by the endpoints of the store (and of the stores that share
+//! its connections, [`S3Store::new_sharing`](super::S3Store::new_sharing)), of at most
+//! `requests_waiting`, so requests of one class never fill the queue of another; and a request
+//! waits at most the store's `request_timeout`, so a request of a worse class, passed by better
+//! ones as long as they keep coming, is refused after that long rather than waiting for ever. A
+//! request that finds the queue of its class full, or that waited that long and got no place, is
+//! not sent: it fails with [`ObjectStoreError::Transport`] whose cause is a [`NoConnection`] that
+//! names its class, and is counted ([`ConnectionCounts::queue_full`],
 //! [`ConnectionCounts::waited_out`]); the first of each, and each after it whose count is a power
 //! of two, is logged. A waiting request holds no descriptor, only its task. The wait's limit also
 //! ends the wait of a caller that holds the answers of an endpoint's every place and asks it for
@@ -45,21 +56,23 @@
 //! (`Connections::report_to`): the manager reads each endpoint's semaphore when it exports its
 //! accounts, as what is held and in use of `Resource::S3Connections` (`tierstore-limits`), and
 //! counts each request that waited in the queue and each one refused. A take makes no call to the
-//! manager while a place is free, and holds no lease of it: the semaphore stays the only thing a
-//! request touches, and the waits and refusals are counted with atomics alone, under no lock of
-//! the manager.
+//! manager while a place is free, and holds no lease of it: the semaphore and the queues of its
+//! endpoint are the only things a request touches, and the waits and refusals are counted with
+//! atomics alone, under no lock of the manager.
 //!
 //! The health probes of endpoints set aside (`health.rs`) take no place: at most one runs for each
 //! endpoint aside, on a connection of its own.
 
+use std::collections::VecDeque;
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
+use super::RequestClass;
 use super::timed::{OpTimes, Outcome, RequestOp, Series, Times};
 use crate::ObjectStoreError;
 
@@ -74,10 +87,11 @@ use crate::ObjectStoreError;
 /// [`S3Tuning::connections_per_endpoint`]: super::S3Tuning::connections_per_endpoint
 pub const CONNECTIONS_PER_ENDPOINT: usize = 64;
 
-/// How many requests of a store wait for a connection at most, all endpoints together; one more
-/// is refused at once, as is one that waited the store's `request_timeout`. A waiting request
-/// holds a task and its request's headers, some KiB, so the queue holds some MiB at most. This is
-/// the default of [`S3Tuning::requests_waiting`].
+/// How many requests of one class of a store wait for a connection at most, all endpoints
+/// together; one more of that class is refused at once, as is one that waited the store's
+/// `request_timeout`. A waiting request holds a task and its request's headers, some KiB, so the
+/// queues of the four classes hold some MiB at most. This is the default of
+/// [`S3Tuning::requests_waiting`].
 ///
 /// [`S3Tuning::requests_waiting`]: super::S3Tuning::requests_waiting
 pub const REQUESTS_WAITING: usize = 4096;
@@ -87,11 +101,13 @@ pub const REQUESTS_WAITING: usize = 4096;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum NoConnection {
-    /// Every connection of its endpoint was in use, and the queue of the requests waiting for one
-    /// already held its bound,
+    /// Every connection of its endpoint was in use, and the queue of the requests of its class
+    /// waiting for one already held its bound,
     /// [`S3Tuning::requests_waiting`](super::S3Tuning::requests_waiting).
     QueueFull {
-        /// The bound of the queue.
+        /// Its class, whose queue was full.
+        class: RequestClass,
+        /// The bound of the queue of each class.
         waiting: usize,
         /// The places of its endpoint: [`S3Tuning::connections_per_endpoint`](super::S3Tuning::connections_per_endpoint).
         budget: usize,
@@ -103,6 +119,8 @@ pub enum NoConnection {
     /// It waited the store's `request_timeout` for a connection of its endpoint, and none came
     /// free.
     WaitedOut {
+        /// Its class.
+        class: RequestClass,
         /// How long it waited.
         waited: Duration,
         /// The places of its endpoint, as for [`NoConnection::QueueFull`].
@@ -118,6 +136,7 @@ impl fmt::Display for NoConnection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::QueueFull {
+                class,
                 waiting,
                 budget,
                 held,
@@ -125,9 +144,10 @@ impl fmt::Display for NoConnection {
             } => write!(
                 f,
                 "not sent: s3_connections of its endpoint: budget {budget}, held {held}, needed \
-                 {needed}: {waiting} requests already wait for a connection to the store"
+                 {needed}: {waiting} {class} requests already wait for a connection to the store"
             ),
             Self::WaitedOut {
+                class,
                 waited,
                 budget,
                 held,
@@ -135,7 +155,8 @@ impl fmt::Display for NoConnection {
             } => write!(
                 f,
                 "not sent: s3_connections of its endpoint: budget {budget}, held {held}, needed \
-                 {needed}: no connection to the store came free in {waited:?}"
+                 {needed}: no connection to the store came free for this {class} request in \
+                 {waited:?}"
             ),
         }
     }
@@ -156,9 +177,11 @@ pub struct Connections {
 
 struct Shared {
     /// One pool of places for each endpoint, in the order of the store's endpoints.
-    endpoints: Vec<(String, Arc<Semaphore>)>,
+    endpoints: Vec<(String, Arc<Pool>)>,
     per_endpoint: usize,
-    waiting: AtomicUsize,
+    /// The requests waiting, all endpoints together, for each class in the order of
+    /// [`RequestClass::ALL`].
+    waiting: [AtomicUsize; RequestClass::ALL.len()],
     most_waiting: usize,
     queue_full: AtomicU64,
     waited_out: AtomicU64,
@@ -187,6 +210,148 @@ struct Recorded {
     held: Times,
 }
 
+/// The places of an endpoint and the requests waiting for one, a queue for each class.
+#[derive(Debug)]
+struct Pool {
+    /// One permit for each place.
+    places: Arc<Semaphore>,
+    /// The requests waiting for a place: a permit is back in `places` only while it is empty.
+    queues: Mutex<Queues>,
+}
+
+/// The requests waiting for a place of an endpoint, a queue for each class in the order of
+/// [`RequestClass::ALL`].
+#[derive(Debug, Default)]
+struct Queues {
+    classes: [VecDeque<Waiter>; RequestClass::ALL.len()],
+    /// The number of the next request to wait.
+    next: u64,
+}
+
+/// A request waiting for a place.
+#[derive(Debug)]
+struct Waiter {
+    /// Its number, to find it again when it stops waiting.
+    id: u64,
+    /// Where it is handed the place let go for it.
+    handed: Arc<Handed>,
+}
+
+/// The permit of the place handed to a waiting request, until it takes it, and its wake.
+#[derive(Debug, Default)]
+struct Handed {
+    permit: Mutex<Option<OwnedSemaphorePermit>>,
+    wake: Notify,
+}
+
+/// `mutex`, locked; a holder that panicked left nothing half done that a later holder trips on
+/// (each change is one queue operation or one assignment).
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Pool {
+    fn new(places: usize) -> Self {
+        Self {
+            places: Arc::new(Semaphore::new(places)),
+            queues: Mutex::default(),
+        }
+    }
+
+    /// A place free, if one is and no request waits for one.
+    fn free(&self) -> Option<OwnedSemaphorePermit> {
+        let queues = lock(&self.queues);
+        let waits = queues.classes.iter().any(|queue| !queue.is_empty());
+        let free = if waits {
+            None
+        } else {
+            Arc::clone(&self.places).try_acquire_owned().ok()
+        };
+        drop(queues);
+        free
+    }
+
+    /// A place free, if one is and no request waits for one; else the request waits in the queue
+    /// of `class`, behind every request of its class and of the better ones.
+    fn free_or_wait(
+        &self,
+        class: RequestClass,
+    ) -> Result<OwnedSemaphorePermit, (u64, Arc<Handed>)> {
+        let mut queues = lock(&self.queues);
+        let waits = queues.classes.iter().any(|queue| !queue.is_empty());
+        if !waits && let Ok(permit) = Arc::clone(&self.places).try_acquire_owned() {
+            return Ok(permit);
+        }
+        let id = queues.next;
+        queues.next += 1;
+        let handed = Arc::new(Handed::default());
+        queues.classes[class.rank()].push_back(Waiter {
+            id,
+            handed: Arc::clone(&handed),
+        });
+        Err((id, handed))
+    }
+
+    /// Lets `permit` go: to the waiting request of the best class, the oldest of it first, or
+    /// back to the pool if none waits.
+    fn let_go(&self, permit: OwnedSemaphorePermit) {
+        let mut queues = lock(&self.queues);
+        match queues.classes.iter_mut().find_map(VecDeque::pop_front) {
+            Some(waiter) => {
+                *lock(&waiter.handed.permit) = Some(permit);
+                waiter.handed.wake.notify_one();
+            }
+            // Back to the pool under the lock, so that no request queues in between.
+            None => drop(permit),
+        }
+        drop(queues);
+    }
+
+    /// The request `id` of `class` stops waiting: it leaves the queue, and a place handed to it
+    /// that it did not take goes to the next waiting request.
+    fn leave(&self, class: RequestClass, id: u64, handed: &Handed) {
+        let mut queues = lock(&self.queues);
+        let queue = &mut queues.classes[class.rank()];
+        if let Some(at) = queue.iter().position(|waiter| waiter.id == id) {
+            queue.remove(at);
+        }
+        drop(queues);
+        let left = lock(&handed.permit).take();
+        if let Some(permit) = left {
+            self.let_go(permit);
+        }
+    }
+}
+
+/// A request in the queue of its class until it takes a place or stops waiting
+/// ([`Pool::leave`]).
+struct Queued {
+    pool: Arc<Pool>,
+    class: RequestClass,
+    id: u64,
+    handed: Arc<Handed>,
+}
+
+impl Queued {
+    /// Waits until a place is handed to the request, and takes it.
+    async fn handed(&self) -> OwnedSemaphorePermit {
+        loop {
+            let woken = self.handed.wake.notified();
+            let handed = lock(&self.handed.permit).take();
+            if let Some(permit) = handed {
+                return permit;
+            }
+            woken.await;
+        }
+    }
+}
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        self.pool.leave(self.class, self.id, &self.handed);
+    }
+}
+
 /// A place of an endpoint's pool, held in the answer of the request that took it
 /// ([`reqwest::Response::extensions_mut`]) until the answer is dropped.
 #[derive(Clone, Debug)]
@@ -195,23 +360,32 @@ pub(super) struct Place {
     taken: Arc<Taken>,
 }
 
-/// What a place holds: the permit of its pool, when it was taken, and the operation of the
-/// request that took it, once told ([`Place::serves`]).
+/// What a place holds: the permit of its pool and the pool, when it was taken, and the operation
+/// of the request that took it, once told ([`Place::serves`]).
 #[derive(Debug)]
 struct Taken {
-    _permit: OwnedSemaphorePermit,
+    /// Let go to the pool when the place is ([`Pool::let_go`]).
+    permit: Option<OwnedSemaphorePermit>,
+    pool: Arc<Pool>,
     since: Instant,
     op: std::sync::OnceLock<RequestOp>,
     recorded: Arc<Recorded>,
 }
 
 impl Drop for Taken {
-    /// The place is let go: the time it was held is counted under its operation, if it was told
-    /// one.
+    /// The place is let go, to the next request waiting for one of its endpoint if one waits:
+    /// the time it was held is counted under its operation, if it was told one.
     fn drop(&mut self) {
         if let Some(op) = self.op.get() {
             self.recorded.held.record(*op, self.since.elapsed());
         }
+        // The permit is there until this drop takes it; the option only lets it go from
+        // `&mut self`.
+        let pool = &self.pool;
+        self.permit
+            .take()
+            .into_iter()
+            .for_each(|permit| pool.let_go(permit));
     }
 }
 
@@ -244,11 +418,13 @@ pub struct ConnectionCounts {
     /// Each endpoint as the store was given it, with the requests that hold one of its
     /// connections now.
     pub in_use: Vec<(String, usize)>,
-    /// The requests waiting for a connection now, all endpoints together.
+    /// The requests waiting for a connection now, all endpoints and classes together.
     pub waiting: usize,
-    /// The most requests that may wait: [`S3Tuning::requests_waiting`](super::S3Tuning::requests_waiting).
+    /// The most requests of one class that may wait:
+    /// [`S3Tuning::requests_waiting`](super::S3Tuning::requests_waiting).
     pub waiting_limit: usize,
-    /// The requests refused so far because the queue was full ([`NoConnection::QueueFull`]).
+    /// The requests refused so far because the queue of their class was full
+    /// ([`NoConnection::QueueFull`]).
     pub queue_full: u64,
     /// The requests that waited the store's `request_timeout` so far and got no connection
     /// ([`NoConnection::WaitedOut`]).
@@ -257,18 +433,18 @@ pub struct ConnectionCounts {
 
 impl Connections {
     /// Pools of `per_endpoint` places (at least one) for each of `endpoints`, and a queue of
-    /// `most_waiting` requests.
+    /// `most_waiting` requests for each class.
     pub(super) fn new(endpoints: Vec<String>, per_endpoint: usize, most_waiting: usize) -> Self {
         let per_endpoint = per_endpoint.max(1);
         let endpoints = endpoints
             .into_iter()
-            .map(|endpoint| (endpoint, Arc::new(Semaphore::new(per_endpoint))))
+            .map(|endpoint| (endpoint, Arc::new(Pool::new(per_endpoint))))
             .collect();
         Self {
             shared: Arc::new(Shared {
                 endpoints,
                 per_endpoint,
-                waiting: AtomicUsize::new(0),
+                waiting: Default::default(),
                 most_waiting,
                 queue_full: AtomicU64::new(0),
                 waited_out: AtomicU64::new(0),
@@ -292,20 +468,21 @@ impl Connections {
     /// A place of endpoint `index`, or of another, with the endpoint it is of: at once if one of
     /// `index` is free; else at once one of the first endpoint after it, in their order, that
     /// `aside` (asked only then: for each endpoint, whether it is set aside) does not set aside
-    /// and has one free; else one of `index` after a wait in the queue, if it has room, of at most
-    /// `wait` ([`NoConnection`] if it has none, or none came free).
+    /// and has one free; else one of `index` after a wait in the queue of `class`, if it has room,
+    /// of at most `wait` ([`NoConnection`] if it has none, or none came free). A place counts as
+    /// free only while no request waits for one of its endpoint.
     pub(super) async fn take(
         &self,
         index: usize,
+        class: RequestClass,
         aside: impl FnOnce() -> Vec<bool>,
         wait: Duration,
     ) -> Result<(usize, Place), ObjectStoreError> {
         let shared = &*self.shared;
         let asked = Instant::now();
         let free = |at: usize| {
-            let pool = Arc::clone(&shared.endpoints[at].1);
-            let permit = pool.try_acquire_owned().ok()?;
-            Some((at, self.place(permit, asked)))
+            let permit = shared.endpoints[at].1.free()?;
+            Some((at, self.place(at, permit, asked)))
         };
         if let Some(taken) = free(index) {
             return Ok(taken);
@@ -319,12 +496,13 @@ impl Connections {
         if let Some(taken) = elsewhere {
             return Ok(taken);
         }
-        let pool = Arc::clone(&shared.endpoints[index].1);
-        let before = shared.waiting.fetch_add(1, Ordering::AcqRel);
-        let waiting = Waiting(&shared.waiting);
+        let of_class = &shared.waiting[class.rank()];
+        let before = of_class.fetch_add(1, Ordering::AcqRel);
+        let waiting = Waiting(of_class);
         if before >= shared.most_waiting {
             drop(waiting);
             let full = NoConnection::QueueFull {
+                class,
                 waiting: shared.most_waiting,
                 budget: shared.per_endpoint,
                 held: self.held(index),
@@ -332,18 +510,29 @@ impl Connections {
             };
             return Err(self.refuse(&shared.queue_full, full));
         }
+        let pool = Arc::clone(&shared.endpoints[index].1);
+        // A place of its endpoint let go while it looked at the others is free again: it takes it.
+        let (id, handed) = match pool.free_or_wait(class) {
+            Ok(permit) => return Ok((index, self.place(index, permit, asked))),
+            Err(queued) => queued,
+        };
+        let queued = Queued {
+            pool,
+            class,
+            id,
+            handed,
+        };
         self.tell(false);
-        let waited = tokio::time::timeout(wait, pool.acquire_owned()).await;
+        let waited = tokio::time::timeout(wait, queued.handed()).await;
+        // Out of the queue before it is counted out of it, and a place handed to it too late goes
+        // to the next waiting request.
+        drop(queued);
         drop(waiting);
         match waited {
-            // The pools are never closed, so a wait that ends in time ends with a place.
-            Ok(permit) => {
-                let permit =
-                    permit.map_err(|closed| ObjectStoreError::Transport(Arc::new(closed)))?;
-                Ok((index, self.place(permit, asked)))
-            }
+            Ok(permit) => Ok((index, self.place(index, permit, asked))),
             Err(_) => {
                 let out = NoConnection::WaitedOut {
+                    class,
                     waited: wait,
                     budget: shared.per_endpoint,
                     held: self.held(index),
@@ -354,16 +543,15 @@ impl Connections {
         }
     }
 
-    /// Counts a request that got no connection in `count`, logs it if its count is 1 or a power
-    /// of two, and gives its error.
-    /// The place of `permit`, taken now by a request that asked for one at `asked`: its wait is
-    /// counted.
-    fn place(&self, permit: OwnedSemaphorePermit, asked: Instant) -> Place {
+    /// The place of `permit` of endpoint `at`, taken now by a request that asked for one at
+    /// `asked`: its wait is counted.
+    fn place(&self, at: usize, permit: OwnedSemaphorePermit, asked: Instant) -> Place {
         let since = Instant::now();
         let recorded = Arc::clone(&self.shared.recorded);
         recorded.waits.record(since - asked);
         let taken = Taken {
-            _permit: permit,
+            permit: Some(permit),
+            pool: Arc::clone(&self.shared.endpoints[at].1),
             since,
             op: std::sync::OnceLock::new(),
             recorded,
@@ -405,6 +593,8 @@ impl Connections {
         self.shared.recorded.held.of(op)
     }
 
+    /// Counts a request that got no connection in `count`, logs it if its count is 1 or a power
+    /// of two, and gives its error.
     fn refuse(&self, count: &AtomicU64, why: NoConnection) -> ObjectStoreError {
         let shared = &*self.shared;
         let refused = count.fetch_add(1, Ordering::Relaxed) + 1;
@@ -434,7 +624,7 @@ impl Connections {
             return;
         }
         for (_, pool) in &shared.endpoints {
-            let pool = Arc::clone(pool);
+            let pool = Arc::clone(&pool.places);
             let per_endpoint = shared.per_endpoint;
             let taken = move || {
                 let taken = per_endpoint.saturating_sub(pool.available_permits());
@@ -449,7 +639,7 @@ impl Connections {
     /// The places of endpoint `index` taken now.
     fn held(&self, index: usize) -> usize {
         let shared = &*self.shared;
-        let free = shared.endpoints[index].1.available_permits();
+        let free = shared.endpoints[index].1.places.available_permits();
         shared.per_endpoint.saturating_sub(free)
     }
 
@@ -482,11 +672,15 @@ impl Connections {
                 .endpoints
                 .iter()
                 .map(|(endpoint, pool)| {
-                    let free = pool.available_permits();
+                    let free = pool.places.available_permits();
                     (endpoint.clone(), shared.per_endpoint.saturating_sub(free))
                 })
                 .collect(),
-            waiting: shared.waiting.load(Ordering::Acquire),
+            waiting: shared
+                .waiting
+                .iter()
+                .map(|count| count.load(Ordering::Acquire))
+                .sum(),
             waiting_limit: shared.most_waiting,
             queue_full: shared.queue_full.load(Ordering::Relaxed),
             waited_out: shared.waited_out.load(Ordering::Relaxed),

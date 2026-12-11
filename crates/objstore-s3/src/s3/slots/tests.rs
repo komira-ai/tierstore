@@ -31,9 +31,18 @@ fn cause(error: &ObjectStoreError) -> Option<&NoConnection> {
 #[tokio::test]
 async fn places_are_taken_at_once_while_free_and_let_go_with_their_last_clone() {
     let pools = pools(2, 0);
-    let first = pools.take(0, only(0), Duration::ZERO).await.unwrap();
-    let second = pools.take(0, only(0), Duration::ZERO).await.unwrap();
-    let other = pools.take(1, only(1), Duration::ZERO).await.unwrap();
+    let first = pools
+        .take(0, RequestClass::Demand, only(0), Duration::ZERO)
+        .await
+        .unwrap();
+    let second = pools
+        .take(0, RequestClass::Demand, only(0), Duration::ZERO)
+        .await
+        .unwrap();
+    let other = pools
+        .take(1, RequestClass::Demand, only(1), Duration::ZERO)
+        .await
+        .unwrap();
     let held = pools.counts();
     assert_eq!(
         held,
@@ -65,7 +74,10 @@ async fn places_are_taken_at_once_while_free_and_let_go_with_their_last_clone() 
 async fn a_pool_of_no_places_has_one() {
     let pools = pools(0, 0);
     assert_eq!(pools.per_endpoint(), 1);
-    let _held = pools.take(0, only(0), Duration::ZERO).await.unwrap();
+    let _held = pools
+        .take(0, RequestClass::Demand, only(0), Duration::ZERO)
+        .await
+        .unwrap();
     assert_eq!(pools.counts().in_use[0].1, 1);
 }
 
@@ -76,21 +88,22 @@ async fn a_pool_of_no_places_has_one() {
 async fn a_request_over_the_queue_is_refused_at_once_and_counted() {
     let pools = pools(1, 0);
     let _held = pools
-        .take(0, only(0), Duration::from_secs(3600))
+        .take(0, RequestClass::Demand, only(0), Duration::from_secs(3600))
         .await
         .unwrap();
     for refused in 1..=3 {
         let error = pools
-            .take(0, only(0), Duration::from_secs(3600))
+            .take(0, RequestClass::Demand, only(0), Duration::from_secs(3600))
             .await
             .unwrap_err();
         assert_eq!(
             text(&error),
-            "request to the store failed: not sent: s3_connections of its endpoint: budget 1, held 1, needed 1: 0 requests already wait for a connection to the store"
+            "request to the store failed: not sent: s3_connections of its endpoint: budget 1, held 1, needed 1: 0 demand requests already wait for a connection to the store"
         );
         assert_eq!(
             cause(&error),
             Some(&NoConnection::QueueFull {
+                class: RequestClass::Demand,
                 waiting: 0,
                 budget: 1,
                 held: 1,
@@ -108,10 +121,17 @@ async fn a_request_over_the_queue_is_refused_at_once_and_counted() {
 #[tokio::test(start_paused = true)]
 async fn a_waiting_request_takes_the_place_let_go() {
     let pools = pools(1, 1);
-    let held = pools.take(1, only(1), Duration::ZERO).await.unwrap();
+    let held = pools
+        .take(1, RequestClass::Demand, only(1), Duration::ZERO)
+        .await
+        .unwrap();
     let waiter = {
         let pools = pools.clone();
-        tokio::spawn(async move { pools.take(1, only(1), Duration::from_secs(3600)).await })
+        tokio::spawn(async move {
+            pools
+                .take(1, RequestClass::Demand, only(1), Duration::from_secs(3600))
+                .await
+        })
     };
     while pools.counts().waiting == 0 {
         tokio::task::yield_now().await;
@@ -119,14 +139,17 @@ async fn a_waiting_request_takes_the_place_let_go() {
     // The queue of one is full: a request to the same endpoint is refused, and one to an endpoint
     // with a free place takes it without queueing.
     let refused = pools
-        .take(1, only(1), Duration::from_secs(3600))
+        .take(1, RequestClass::Demand, only(1), Duration::from_secs(3600))
         .await
         .unwrap_err();
     assert!(
-        text(&refused).contains("1 requests already wait"),
+        text(&refused).contains("1 demand requests already wait"),
         "{refused}"
     );
-    let free = pools.take(0, only(0), Duration::ZERO).await.unwrap();
+    let free = pools
+        .take(0, RequestClass::Demand, only(0), Duration::ZERO)
+        .await
+        .unwrap();
     drop((free, held));
     let place = waiter.await.unwrap().unwrap();
     let counts = pools.counts();
@@ -140,14 +163,22 @@ async fn a_waiting_request_takes_the_place_let_go() {
 #[tokio::test(start_paused = true)]
 async fn a_request_that_waits_its_limit_fails_and_is_counted() {
     let pools = pools(1, 4);
-    let _held = pools.take(0, only(0), Duration::ZERO).await.unwrap();
+    let _held = pools
+        .take(0, RequestClass::Demand, only(0), Duration::ZERO)
+        .await
+        .unwrap();
     let error = pools
-        .take(0, only(0), Duration::from_millis(1500))
+        .take(
+            0,
+            RequestClass::Demand,
+            only(0),
+            Duration::from_millis(1500),
+        )
         .await
         .unwrap_err();
     assert_eq!(
         text(&error),
-        "request to the store failed: not sent: s3_connections of its endpoint: budget 1, held 1, needed 1: no connection to the store came free in 1.5s"
+        "request to the store failed: not sent: s3_connections of its endpoint: budget 1, held 1, needed 1: no connection to the store came free for this demand request in 1.5s"
     );
     let counts = pools.counts();
     assert_eq!(
@@ -173,9 +204,15 @@ fn the_debug_of_the_pools_is_their_counts() {
 async fn a_request_whose_endpoint_is_full_takes_a_free_place_of_the_next_in_turn() {
     let pools = pools(1, 4);
     let in_turn = || vec![false, false];
-    let (at, own) = pools.take(0, in_turn, Duration::ZERO).await.unwrap();
+    let (at, own) = pools
+        .take(0, RequestClass::Demand, in_turn, Duration::ZERO)
+        .await
+        .unwrap();
     assert_eq!(at, 0);
-    let (at, other) = pools.take(0, in_turn, Duration::ZERO).await.unwrap();
+    let (at, other) = pools
+        .take(0, RequestClass::Demand, in_turn, Duration::ZERO)
+        .await
+        .unwrap();
     assert_eq!(at, 1, "the next endpoint in turn, which had a place free");
     let counts = pools.counts();
     assert_eq!(
@@ -188,7 +225,12 @@ async fn a_request_whose_endpoint_is_full_takes_a_free_place_of_the_next_in_turn
         let pools = pools.clone();
         tokio::spawn(async move {
             pools
-                .take(0, || vec![false, true], Duration::from_secs(3600))
+                .take(
+                    0,
+                    RequestClass::Demand,
+                    || vec![false, true],
+                    Duration::from_secs(3600),
+                )
                 .await
         })
     };
@@ -200,6 +242,9 @@ async fn a_request_whose_endpoint_is_full_takes_a_free_place_of_the_next_in_turn
     let (at, _place) = waiter.await.unwrap().unwrap();
     assert_eq!(at, 0);
 }
+
+#[path = "order_tests.rs"]
+mod order;
 
 #[path = "limits_tests.rs"]
 mod limits;

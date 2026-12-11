@@ -1,11 +1,13 @@
 //! What a preparation asks of the store, and when: the sidecar, and the list of a tree with none,
 //! each read with one GET and no HEAD, and kept so that a preparation of the tree again asks for
 //! nothing; and the reads of the tree's files made only once the source is placed, none for a tree
-//! the store did not make, and a tree the store no longer has when they end not pinned.
+//! the store did not make, and a tree the store no longer has when they end not pinned; and the
+//! class of each: the tree's reads `metadata`, its files' `prepare`.
 
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use objstore_s3::s3::RequestClass;
 use tokio::sync::watch;
 use tracing::Level;
 use tracing::subscriber::set_default;
@@ -121,6 +123,32 @@ async fn the_reads_of_the_files_begin_once_the_source_is_placed() {
     gate.add_permits(64);
     preparing.await.expect("the preparation ends");
     rig.filled().await;
+}
+
+/// Asserts the class of each request a preparation makes of the store: what the tree is placed
+/// from (its sidecar, or the list of a tree with none) is `metadata`, the best class of the
+/// store's queue, and the reads of the tree's files that follow are `prepare`, behind every read a
+/// job waits for and ahead of the background's.
+#[tokio::test]
+async fn a_preparation_asks_for_its_tree_as_metadata_and_its_files_as_prepare() {
+    let rig = Rig::new("prov-reads-classes").await;
+    let classes = &rig.bench.rig.tamper.classes;
+    let (sidecar, pack) = (sidecar_key_of(&rig.key), rig.bench.pack.key.clone());
+    let before = (classes.count(&sidecar), classes.count(&pack));
+    assert_eq!(prepared(&rig, "js.1", &rig.key).await, Stage::Placed);
+    rig.filled().await;
+    assert_eq!(classes.of(&sidecar, before.0), [RequestClass::Metadata]);
+    assert_eq!(classes.of(&pack, before.1), [RequestClass::Prepare]);
+
+    let lazy = lazy("prov-reads-classes-list").await;
+    let mut list = list_of(&lazy.bench.pack);
+    list.entries
+        .push(member(&lazy.bench.pack, "more", 1, 0o644));
+    let key = lazy.put_bytes(&list.encode_v2().unwrap()).await;
+    let classes = &lazy.bench.rig.tamper.classes;
+    let before = classes.count(&key);
+    assert_eq!(prepared(&lazy, "js.1", &key).await, Stage::Placed);
+    assert_eq!(classes.of(&key, before), [RequestClass::Metadata]);
 }
 
 /// The lines a test's log writes.

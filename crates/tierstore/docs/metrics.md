@@ -361,7 +361,8 @@ line. The engine's GET counts, the bytes it fetched, the copies it found at
 another generation, and the budget's ceiling, parts in flight and reason are copied in each time
 the page is read; the evictor counts into its families as it runs. Over an S3 store the budget's
 ceiling is the process's `s3_connections` budget and does not move, and its reason is always
-`steady`: it has no pacing and no ladder (`local_cache/large/fetch_budget.rs`), so
+`steady`: it has no pacing and no ladder, and grants a connection let go to the waiting part of
+the best class, demand, then prepare, then background (`local_cache/large/fetch_budget.rs`), so
 `budget_ladder_step` is 0. A part's wait for its permit counts into
 `part_permit_wait_seconds{class}`, and its pre-first-byte timeout runs from when its GET takes a
 connection of the store's pool, not from when it asked for one. A family no
@@ -627,16 +628,17 @@ S3 store shows the three `# TYPE` lines and the wait's series at 0.
 | `tierstore_upstream_connections_in_use` | gauge | `endpoint`: the address of `[cold_store]`'s `endpoints` as the file gives it | the requests that hold a connection of that endpoint now, from before the request is sent until its answer is dropped |
 | `tierstore_upstream_connections_limit` | gauge | none | the most that may, for each endpoint: 64, a constant of the release |
 | `tierstore_upstream_request_seconds` | histogram | `op` as above; `outcome`: `2xx`, `3xx`, `4xx`, `5xx`, `other` (the answer's status class), `failed` (no answer); `le` as above | one sample per request sent: the seconds from just before it was signed until its answer's headers arrived, or it failed |
-| `tierstore_upstream_requests_waiting` | gauge | none | the requests that wait for a connection now, every endpoint together |
-| `tierstore_upstream_requests_waiting_limit` | gauge | none | the most that may wait: 4096, a constant of the release |
-| `tierstore_upstream_requests_refused_total` | counter | `reason`: `queue_full`, `waited_out` | a request got no connection and was not sent: the queue held 4096 already, or no connection of its endpoint came free in `server.s3_request_timeout` |
+| `tierstore_upstream_requests_waiting` | gauge | none | the requests that wait for a connection now, every endpoint and class together |
+| `tierstore_upstream_requests_waiting_limit` | gauge | none | the most of one class that may wait (metadata, demand, prepare, background, each a queue of its own): 4096, a constant of the release |
+| `tierstore_upstream_requests_refused_total` | counter | `reason`: `queue_full`, `waited_out` | a request got no connection and was not sent: the queue of its class held 4096 already, or no connection of its endpoint came free in `server.s3_request_timeout` |
 
 The process also logs the refusals, the first of each reason and each after it whose count is a
 power of two (1, 2, 4, 8, ...), as a warning: `a request got no connection to the store: not sent:
-s3_connections of its endpoint: budget 64, held 64, needed 1: 4096 requests already wait for a
-connection to the store` (or `... needed 1: no connection to the store came free in 60s`), with the
-count (`refused`), the queue's bound (`waiting`) and the pool's size (`per_endpoint`) as fields:
-the budget is the places of the request's endpoint, held those taken when it was refused.
+s3_connections of its endpoint: budget 64, held 64, needed 1: 4096 prepare requests already wait
+for a connection to the store` (or `... needed 1: no connection to the store came free for this
+background request in 60s`), with the count (`refused`), the bound of each class's queue
+(`waiting`) and the pool's size (`per_endpoint`) as fields: the class is the refused request's, the
+budget is the places of the request's endpoint, held those taken when it was refused.
 
 ```promql ignore (queries need a live Prometheus)
 # An endpoint at its pool: its requests wait; slow answers or answers held unread by their readers.
@@ -801,17 +803,29 @@ use (`present`, `claimed`, `recheck`); each closed entry is charged the bytes of
 pack is opened again or it is removed. An entry a mount holds is in use exactly; one held only by a
 reference (a fill, a read) is counted in use at the manager's last census; the rest is unused, what
 the entry's let-go would free. The read path adopts the three resources, so their accounts are
-shown whole under the same families as the accounts below; nothing sets a budget of `cache_disk`
-(it is unlimited, `18446744073709551615`), and nothing is bounded by these charges yet.
+shown whole under the same families as the accounts below. The budget of `cache_disk` is the budget
+of `packs-v2/` (`cache_budget_bytes`) at the start; each pass of the evictor then sets it
+to the target the pass keeps the store under (that budget, less what the local cache holds when the
+two share it, less what the file system lacks of `local_cache.free_floor`), and a move of more than
+one percent is said on stderr. Nothing refuses for `cache_disk`: the evictor makes the room.
+
+The read path's admission of whole trees charges a fourth resource, `cache_reserved`: the bytes a
+tree's `Prepare` reserves (the cells it needs less those present), held until the tree is released,
+all in use. Its budget is the budget of `packs-v2/`, and reservations may hold 900 thousandths of
+it; a tree past that is refused with the manager's refusal, `cache_reserved: budget <n>, held <n>
+(<n> in use), needed <n>: every item that holds it is in use`, counted in
+`tierstore_resource_refusals_total{resource="cache_reserved"}` as well as in
+the cache's `admission_refusals_total{reason="budget"}`. The two accounts are never summed: the
+cache's bytes count only as room the device can give a reservation.
 
 | name | type | labels | value |
 |---|---|---|---|
-| `tierstore_resource_budget` | gauge | `resource` (`descriptors`, `memory`, and the charged or reported `cache_disk`, `s3_connections`, `front_connections`, `placements`, `sources`, `attachments`, `tree_lists`, `tree_spans`, `tree_pins`, `known_dirs`, `let_go_record`, `tree_reads`, `detached_slots`, `record_bytes`, `idle_tree_bytes`, `concurrent_read_bytes`, `fetch_buffer_bytes`) | the budget of the resource: what is left of the limit read at start after the carve-outs and the headroom (descriptors), half the lower of RAM and the cgroup's limit (memory, bytes); unlimited (`cache_disk`, bytes, which nothing bounds yet); the bound the settings give (connections); `trees.max_placements`, `trees.max_sources` and 65,536 for the placements, the sources and the attachments; an eighth of the memory budget, and never under 256 MiB, or `trees.tree_lists_bytes` when set, for the tree lists; the holder's own bound for the rest (above) |
+| `tierstore_resource_budget` | gauge | `resource` (`descriptors`, `memory`, and the charged or reported `cache_disk`, `cache_reserved`, `s3_connections`, `front_connections`, `placements`, `sources`, `attachments`, `tree_lists`, `tree_spans`, `tree_pins`, `known_dirs`, `let_go_record`, `tree_reads`, `detached_slots`, `record_bytes`, `idle_tree_bytes`, `concurrent_read_bytes`, `fetch_buffer_bytes`) | the budget of the resource: what is left of the limit read at start after the carve-outs and the headroom (descriptors), half the lower of RAM and the cgroup's limit (memory, bytes); unlimited (`cache_disk`, bytes, which nothing bounds yet); the bound the settings give (connections); `trees.max_placements`, `trees.max_sources` and 65,536 for the placements, the sources and the attachments; an eighth of the memory budget, and never under 256 MiB, or `trees.tree_lists_bytes` when set, for the tree lists; the holder's own bound for the rest (above) |
 | `tierstore_resource_carved` | gauge | `resource` (`descriptors`), `user` (`s3`, `front`, `oci_front`, `handoff`, `staged_files`, `fs_core`) | what is taken out of the budget for the user; a user the process does not have has no series; `fs_core` is what the fs core holds open at its last look around |
-| `tierstore_resource_held` | gauge | `resource` (every resource but `descriptors` and `memory`, and those two on a node with a read path) | what is charged against the budget, or read from its holders at this scrape: the read path's pack entries (descriptors, memory and `cache_disk` in bytes, on a node with a read path), the places of the S3 pools taken, the fronts' open connections, the placements the tree store holds, the sources of the provider's table, the attachments of runs, and the rest as above |
+| `tierstore_resource_held` | gauge | `resource` (every resource but `descriptors` and `memory`, and those two on a node with a read path) | what is charged against the budget, or read from its holders at this scrape: the read path's pack entries (descriptors, memory and `cache_disk` in bytes, on a node with a read path), the bytes the trees it admitted reserve (`cache_reserved`), the places of the S3 pools taken, the fronts' open connections, the placements the tree store holds, the sources of the provider's table, the attachments of runs, and the rest as above |
 | `tierstore_resource_in_use` | gauge | `resource` | what of `held` cannot be let go: for the pack entries, exact for the closed ones and those a mount holds, sampled at the last census for those held through a reference; all of it for the connections, these three and the rest, but the spans of closed pack files and the idle tree bytes |
 | `tierstore_resource_in_use_peak` | gauge | `resource` | the highest `in_use` since the start, as seen at a scrape or, for `fetch_buffer_bytes`, recorded by the engine |
-| `tierstore_resource_refusals_total` | counter | `resource` | the requests refused for want of the resource: an S3 request not sent for want of a connection (`queue_full` and `waited_out` together), a create of a placement, a `Prepare` of a new source, an attach of a run, a detached call, a GET for want of a read permit, a span or a pin not kept, a create of a tree of records; the fronts refuse none, and nothing refuses a pack entry yet |
+| `tierstore_resource_refusals_total` | counter | `resource` | the requests refused for want of the resource: an S3 request not sent for want of a connection (`queue_full` and `waited_out` together), a create of a placement, a `Prepare` of a new source, an attach of a run, a detached call, a GET for want of a read permit, a span or a pin not kept, a create of a tree of records, a tree's reservation past 900 thousandths of the budget of `packs-v2/` (`cache_reserved`), an open of a pack entry whose descriptors or memory do not fit while every entry that holds them is in use (`descriptors` or `memory`); the fronts refuse none |
 | `tierstore_resource_sweep_stuck` | gauge | `resource` | 1 while the sweep of the resource backs off, having let go of nothing; always 0 for the resources read from their holders and these three, which have no sweep, and for the pack entries' resources, whose sweep nothing runs yet |
 | `tierstore_resource_unused` | gauge | `resource` | `held` less `in_use` |
 | `tierstore_resource_waits_total` | counter | `resource` | the requests that waited for room: an S3 request that waited for a place of its endpoint, a front's accept loop that waited for room, a read of a tree of manifests that waited for a permit, a preparation that waited for the admission of its tree's list; none waits for the three charged tables, which are refused at once, nor for a pack entry, which nothing bounds yet |

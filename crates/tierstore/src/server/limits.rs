@@ -56,8 +56,12 @@
 //! carve-out with its user, and `/metricz` shows the budgets and the carve-outs ([`render`]).
 //! The accounts of the resources charged or reported other than the descriptors and the memory are
 //! shown whole; on a node with a read path so are those two and the cache's bytes, which its pack
-//! entries are charged (`server/local_cache/large/limits.rs`). No bound is enforced by the charges
-//! of the pack entries yet.
+//! entries are charged and whose budget its evictor's passes set
+//! (`server/local_cache/large/limits.rs`), and the bytes whole trees reserve, which its admission
+//! charges and bounds at 900 thousandths of the budget of `packs-v2/` (`tierstore-evict`). The
+//! charges of the pack entries bound their opens by the budgets of the descriptors and the memory
+//! (an open that does not fit makes room or is refused); the cache's bytes bound nothing, and the
+//! evictor makes their room.
 //!
 //! What the real descriptors obey is the soft limit: the count of open descriptors
 //! (`process_open_fds`) stays under it. What an account holds may be above or below that

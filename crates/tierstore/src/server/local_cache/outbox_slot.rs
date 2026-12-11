@@ -158,7 +158,11 @@ impl LocalCache {
                         tracing::warn!(
                             "tierstore: outbox: the cache lost its lock: the outbox takes no write and starts no copy until the process starts again"
                         );
-                        outbox.lose();
+                        // It waits for a settling in flight: on a thread of its own, once in
+                        // the life of the process, so no full lane of the blocking pool delays
+                        // it. `lose` does not fail; a panic of it is said by the panic hook.
+                        let outbox = Arc::clone(&outbox);
+                        let _ = blocking::own_thread("ts-outbox-lose", move || outbox.lose()).await;
                     }
                     break;
                 }

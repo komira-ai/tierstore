@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::StreamExt as _;
-use objstore_s3::s3::fake::{Failure, FakeRead, FakeS3};
+use objstore_s3::s3::fake::{Failure, FakeRead, FakeS3, Serving};
 use objstore_s3::s3::{Addressing, Credentials, S3Config, S3Store, S3Tuning};
 use objstore_s3::{Capabilities, ObjectKey, ObjectStore as _};
 use tierstore_fetch_api::clock::ManualClock;
@@ -55,6 +55,18 @@ fn config_at(endpoint: &str, key_id: &str, secret: &str) -> S3Config {
         request_timeout: Duration::from_secs(60),
         min_body_rate: None,
     }
+}
+
+/// A backend over the bucket of `s3` whose one endpoint has one connection and a queue of eight
+/// requests of each class waiting for it.
+fn backend_of_one_connection(s3: &FakeS3) -> Arc<S3Backend> {
+    let tuning = S3Tuning {
+        connections_per_endpoint: 1,
+        requests_waiting: 8,
+        ..S3Tuning::default()
+    };
+    let config = config_at(s3.endpoint(), "test-key", "test-secret");
+    Arc::new(S3Backend::new_tuned(config, tuning).unwrap())
 }
 
 /// The upstream over the bucket of `s3`.
@@ -520,6 +532,125 @@ async fn the_read_path_of_a_node_with_a_mount_provider_finds_the_check_objects_i
         assert_eq!(located, Located::DefinitiveMiss, "{key}");
     }
     assert_eq!(heads(&s3), heads_before + 3);
+}
+
+/// Asserts that `LOCATE` asks the store as of the engine's class: with the one connection of the
+/// store held by a `LOCATE` the service stalls, and a background, a prepare and a demand `LOCATE`
+/// queued in that order, the service takes their HEADs demand first, then prepare, then
+/// background, each answered, none refused. Catches an upstream that sends every request of the
+/// engine as of one class, so that the store's queue serves them in the order they came.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn locate_asks_the_store_as_of_the_engines_class() {
+    let s3 = FakeS3::start().await;
+    let backend = backend_of_one_connection(&s3);
+    let up = Arc::new(S3Upstream::new(Arc::clone(&backend)));
+    s3.serve_as(Serving::Stalled {
+        prefix: "held/".to_owned(),
+    });
+    let ask = |name: &'static str, class: Class| {
+        let up = Arc::clone(&up);
+        tokio::spawn(async move { up.locate_as(&pack(name), class).await })
+    };
+    let mut asked = vec![ask("held/k", Class::Demand)];
+    while s3.stalled_requests() != 1 {
+        tokio::task::yield_now().await;
+    }
+    let counts = || backend.store.connection_counts();
+    for (n, (name, class)) in [
+        ("wait/background", Class::Background),
+        ("wait/prepare", Class::Prepare),
+        ("wait/demand", Class::Demand),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        asked.push(ask(name, class));
+        while counts().waiting != n + 1 {
+            tokio::task::yield_now().await;
+        }
+    }
+    s3.serve_as(Serving::All);
+    for located in asked {
+        assert_eq!(located.await.unwrap().unwrap(), Located::DefinitiveMiss);
+    }
+    let sent: Vec<String> = s3
+        .requests()
+        .into_iter()
+        .filter(|line| line.contains("/wait/"))
+        .collect();
+    // `HEAD /<bucket>/wait/<name>`: the name.
+    let order: Vec<&str> = sent
+        .iter()
+        .filter_map(|line| line.rsplit('/').next()?.split('?').next())
+        .collect();
+    assert_eq!(order, ["demand", "prepare", "background"], "{sent:?}");
+    assert_eq!(counts().queue_full, 0);
+}
+
+/// Asserts that a part is asked of the store as of its class: with the one connection of the
+/// store held by a `LOCATE` the service stalls, and a background, a prepare and a demand part
+/// queued in that order (their generations remembered, so each is one GET), the service takes
+/// their GETs demand first, then prepare, then background, each giving the bytes of its object,
+/// none refused. Catches an upstream that sends the engine's parts as of one class, so that a pack
+/// fill of the background is sent ahead of the part a job waits for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_part_asks_the_store_as_of_its_class() {
+    let s3 = FakeS3::start().await;
+    let store = s3.store(CONDITIONAL);
+    let parts = [
+        ("wait/background", Class::Background, &b"background"[..]),
+        ("wait/prepare", Class::Prepare, &b"prepare"[..]),
+        ("wait/demand", Class::Demand, &b"demand"[..]),
+    ];
+    for (name, _, bytes) in parts {
+        let body = Bytes::copy_from_slice(bytes);
+        store.put_new(&object(name), body, None).await.unwrap();
+    }
+    let backend = backend_of_one_connection(&s3);
+    let up = Arc::new(S3Upstream::new(Arc::clone(&backend)));
+    let mut generations = Vec::new();
+    for (name, _, _) in parts {
+        generations.push(found(up.locate(&pack(name)).await.unwrap()).generation);
+    }
+    s3.serve_as(Serving::Stalled {
+        prefix: "held/".to_owned(),
+    });
+    let held = {
+        let up = Arc::clone(&up);
+        tokio::spawn(async move { up.locate(&pack("held/k")).await })
+    };
+    while s3.stalled_requests() != 1 {
+        tokio::task::yield_now().await;
+    }
+    let counts = || backend.store.connection_counts();
+    let mut asked = Vec::new();
+    for (n, ((name, class, _), g)) in parts.into_iter().zip(generations).enumerate() {
+        let request = GetRequest {
+            class,
+            ..part(name, g, 0, 4)
+        };
+        let up = Arc::clone(&up);
+        // Each body is read in its own task: a part holds its connection until its body ends.
+        asked.push(tokio::spawn(async move {
+            bytes_of(up.get(request).await?).await
+        }));
+        while counts().waiting != n + 1 {
+            tokio::task::yield_now().await;
+        }
+    }
+    s3.serve_as(Serving::All);
+    assert_eq!(held.await.unwrap().unwrap(), Located::DefinitiveMiss);
+    for (served, (_, _, bytes)) in asked.into_iter().zip(parts) {
+        assert_eq!(served.await.unwrap().unwrap(), bytes[..4]);
+    }
+    let order: Vec<String> = s3
+        .reads()
+        .into_iter()
+        .map(|read| read.key)
+        .filter(|key| key.starts_with("wait/"))
+        .collect();
+    assert_eq!(order, ["wait/demand", "wait/prepare", "wait/background"]);
+    assert_eq!(counts().queue_full, 0);
 }
 
 /// Asserts that a part is out of the process only once its GET takes a connection of the store's
