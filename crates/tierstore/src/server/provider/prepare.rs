@@ -42,9 +42,10 @@
 //! The requests of the store that the tree is placed from (the sidecar, the list, the listing of
 //! the roots and the write of the root) are of the class `metadata`, the best of the store's queue
 //! of requests waiting for a connection (`objstore_s3::s3::RequestClass`): a place let go goes to
-//! them before any read of a pack, and a full queue refuses a waiting read of a pack for them
-//! rather than refusing them. The reads of the files that follow (a version 1 list's) are of the
-//! class `prepare`, behind every read a job waits for.
+//! them before any read of a pack, and they wait in a queue of their own bound, which reads of
+//! packs never fill. The tree is placed from these reads alone, and the `Mount`s of the source
+//! wait for nothing more; the reads of the files that follow (a version 1 list's) are of the
+//! class `prepare`, behind every read a job waits for, and run after the tree is placed.
 //!
 //! Each step is timed on the cache's clock as it ends (module `timings`), from the `Prepare` that
 //! began the preparation: the wait for a turn, the read of the sidecar, the read of the list, the

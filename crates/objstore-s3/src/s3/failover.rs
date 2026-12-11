@@ -32,9 +32,9 @@ impl Conn {
     /// of the CreateSession that failed last, `express.rs`). An answer, of any status, also
     /// begins a pass over the aborts that failed (`cleanup.rs`). Each send's time is counted
     /// under `op` (`timed.rs`). Each send first takes a place of its endpoint's connections, held
-    /// in the answer until the answer is dropped, after a wait in the store's queue of at most
-    /// `request_timeout` if all are in use; a request the full queue refuses, or whose wait ran
-    /// out, fails with [`NoConnection`](super::NoConnection), unsent and not sent again
+    /// in the answer until the answer is dropped, after a wait in the store's queue of its class
+    /// of at most `request_timeout` if all are in use; a request the full queue refuses, or whose
+    /// wait ran out, fails with [`NoConnection`](super::NoConnection), unsent and not sent again
     /// (`slots.rs`).
     pub(super) async fn failing_over<F, Fut>(
         &self,

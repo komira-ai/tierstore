@@ -361,7 +361,9 @@ line. The engine's GET counts, the bytes it fetched, the copies it found at
 another generation, and the budget's ceiling, parts in flight and reason are copied in each time
 the page is read; the evictor counts into its families as it runs. Over an S3 store the budget's
 ceiling is the process's `s3_connections` budget and does not move, and its reason is always
-`steady`: it has no pacing and no ladder (`local_cache/large/fetch_budget.rs`). A family no
+`steady`: it has no pacing and no ladder, and grants a connection let go to the waiting part of
+the best class, demand, then prepare, then background (`local_cache/large/fetch_budget.rs`). A
+family no
 part of this release counts into yet stays at 0.
 
 The node cache's `cache_budget_bytes` is the budget the evictor keeps `packs-v2/` within:
@@ -623,16 +625,17 @@ S3 store shows the three `# TYPE` lines and the wait's series at 0.
 | `tierstore_upstream_connections_in_use` | gauge | `endpoint`: the address of `[cold_store]`'s `endpoints` as the file gives it | the requests that hold a connection of that endpoint now, from before the request is sent until its answer is dropped |
 | `tierstore_upstream_connections_limit` | gauge | none | the most that may, for each endpoint: 64, a constant of the release |
 | `tierstore_upstream_request_seconds` | histogram | `op` as above; `outcome`: `2xx`, `3xx`, `4xx`, `5xx`, `other` (the answer's status class), `failed` (no answer); `le` as above | one sample per request sent: the seconds from just before it was signed until its answer's headers arrived, or it failed |
-| `tierstore_upstream_requests_waiting` | gauge | none | the requests that wait for a connection now, every endpoint together |
-| `tierstore_upstream_requests_waiting_limit` | gauge | none | the most that may wait: 4096, a constant of the release |
-| `tierstore_upstream_requests_refused_total` | counter | `reason`: `queue_full`, `waited_out` | a request got no connection and was not sent: the queue held 4096 already, or no connection of its endpoint came free in `server.s3_request_timeout` |
+| `tierstore_upstream_requests_waiting` | gauge | none | the requests that wait for a connection now, every endpoint and class together |
+| `tierstore_upstream_requests_waiting_limit` | gauge | none | the most of one class that may wait (metadata, demand, prepare, background, each a queue of its own): 4096, a constant of the release |
+| `tierstore_upstream_requests_refused_total` | counter | `reason`: `queue_full`, `waited_out` | a request got no connection and was not sent: the queue of its class held 4096 already, or no connection of its endpoint came free in `server.s3_request_timeout` |
 
 The process also logs the refusals, the first of each reason and each after it whose count is a
 power of two (1, 2, 4, 8, ...), as a warning: `a request got no connection to the store: not sent:
-s3_connections of its endpoint: budget 64, held 64, needed 1: 4096 requests already wait for a
-connection to the store` (or `... needed 1: no connection to the store came free in 60s`), with the
-count (`refused`), the queue's bound (`waiting`) and the pool's size (`per_endpoint`) as fields:
-the budget is the places of the request's endpoint, held those taken when it was refused.
+s3_connections of its endpoint: budget 64, held 64, needed 1: 4096 prepare requests already wait
+for a connection to the store` (or `... needed 1: no connection to the store came free for this
+background request in 60s`), with the count (`refused`), the bound of each class's queue
+(`waiting`) and the pool's size (`per_endpoint`) as fields: the class is the refused request's, the
+budget is the places of the request's endpoint, held those taken when it was refused.
 
 ```promql ignore (queries need a live Prometheus)
 # An endpoint at its pool: its requests wait; slow answers or answers held unread by their readers.

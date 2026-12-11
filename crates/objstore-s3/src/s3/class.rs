@@ -1,6 +1,7 @@
 //! The class of a request to the store, which orders the queue of the requests waiting for a
 //! connection (`slots.rs`): a place let go goes to a waiting request of the best class, the oldest
-//! of that class first, and a full queue refuses a request of the worst class there is in it.
+//! of that class first, and each class waits in a queue of its own bound, so a class's requests
+//! never fill another's queue.
 //!
 //! A caller says the class of its requests by running them in [`RequestClass::scope`]: every
 //! request a store sends from within it, on the task that runs it, takes its place as of that
