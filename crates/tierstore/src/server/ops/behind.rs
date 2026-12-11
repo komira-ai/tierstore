@@ -25,6 +25,12 @@
 //! record not yet passed is `503 SlowDown`, as is a write behind the outbox cannot take while the
 //! key has a record, and a write at `page` or `disk` that goes through.
 //!
+//! Past a bound of the outbox (7.3) a write behind goes through, answered at the upstream's
+//! level, which `x-tierstore-ack` names; a write of a key with a record not yet passed is written
+//! behind past the bound while the outbox's budget has room. At the budget, such a write, and
+//! while the upstream refuses the copies any write behind, is `503 SlowDown` with `Retry-After`,
+//! naming the limit; nothing of it is stored.
+//!
 //! A `GET` or `HEAD` asks the outbox first: a live record is served from its lane, whole or by
 //! range, with its SHA-256 as the `ETag`, its conditions judged against it, and its level in
 //! `x-tierstore-ack`; a delete not yet passed is `404`, whatever the upstream holds.
@@ -46,7 +52,7 @@ use super::{
 use crate::outbox_copier::Scope;
 use crate::server::Server;
 use crate::server::outbox::node::barrier::GaveUp;
-use crate::server::outbox::node::{Found, Outbox, Reserve, Slot};
+use crate::server::outbox::node::{Found, Outbox, Reserve, Slot, held_back};
 use crate::server::reply::{Answer, S3Error, answer};
 use crate::server::request::{BoxError, Check, Query, Reader, Refused, Target, header, pieces};
 use crate::{Error, Window};
@@ -57,6 +63,11 @@ pub(super) struct Taken {
     slot: Slot,
 }
 
+/// The refusal of a write for the reason `why`: `503 SlowDown` with `Retry-After`, `why` its text.
+fn refused(why: String) -> S3Error {
+    S3Error::slow_down(why)
+}
+
 /// The refusal of the write of `key`, a barrier that gave up after waiting at most `wait`.
 pub(in crate::server) fn gave_up(key: &str, gave: &GaveUp, wait: Duration) -> S3Error {
     let text = gave.text(&format!("the write of {key}"), wait);
@@ -65,8 +76,7 @@ pub(in crate::server) fn gave_up(key: &str, gave: &GaveUp, wait: Duration) -> S3
 
 /// The refusal of a write through of `key`, which has a record not yet passed.
 fn held(key: &str) -> S3Error {
-    let why = format!("{key} has a write behind that has not reached the upstream yet");
-    S3Error::from(Error::SlowDown(why))
+    refused(held_back(key))
 }
 
 /// The refusal of a write of `key`, under the open prefix `prefix`, by a process that does not
@@ -122,8 +132,9 @@ impl Server {
     ///
     /// # Errors
     /// `503 SlowDown` for a write of a key with a record not yet passed that does not go behind
-    /// and did not wait at a barrier, a copy from such a key, and a write of a key under an open
-    /// prefix in a process that does not own the outbox.
+    /// and did not wait at a barrier, a copy from such a key, a write of a key under an open
+    /// prefix in a process that does not own the outbox, and a write behind the outbox refuses at
+    /// its budget.
     pub(super) fn taken_behind(
         &self,
         parts: &Parts,
@@ -161,9 +172,9 @@ impl Server {
             ) | (&Method::DELETE, false, _, _)
         );
         if goes && let Some(write) = behind {
-            return match write.outbox.reserve(key) {
+            return match write.outbox.reserve(&write.behind, key) {
                 Reserve::Behind(slot) => Ok(Some(Taken { write, slot })),
-                Reserve::Held => Err(held(key)),
+                Reserve::Refused(why) => Err(refused(why)),
                 Reserve::Through => Ok(None),
                 Reserve::NotOwner => Err(S3Error::from(not_owner(key, &write.behind.open.prefix))),
             };

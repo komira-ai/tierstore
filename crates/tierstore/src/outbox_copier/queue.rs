@@ -56,6 +56,9 @@ pub(super) struct Queue {
     /// The records that passed since [`Queue::take_passed`] was last called, in the order they
     /// passed: at most one entry per record taken since then.
     passed: Vec<(Seq, Passed)>,
+    /// Whether the last attempt that ended with the upstream's answer failed for a reason that
+    /// can pass.
+    refusing: bool,
 }
 
 impl Queue {
@@ -72,6 +75,7 @@ impl Queue {
             in_flight: 0,
             counts: Counts::default(),
             passed: Vec::new(),
+            refusing: false,
         }
     }
 
@@ -173,8 +177,13 @@ impl Queue {
         }
         self.in_flight -= 1;
         match attempt {
-            Attempt::Passed(how) => self.pass(seq, entry.record, how),
+            Attempt::Passed(how) => {
+                self.refusing = false;
+                self.pass(seq, entry.record, how);
+            }
             Attempt::Kept(why) => {
+                // A body that does not read back is the node's, not the upstream's answer.
+                self.refusing &= matches!(why, Kept::ReadBack(_));
                 let kept = KeptRecord {
                     seq,
                     key: entry.record.key.clone(),
@@ -185,6 +194,7 @@ impl Queue {
                 self.records.insert(seq, entry);
             }
             Attempt::Retry(_) => {
+                self.refusing = true;
                 self.counts.failed_attempts += 1;
                 if self.deleted_later(&entry.record.key, seq) {
                     self.pass(seq, entry.record, Passed::Cancelled);
@@ -264,6 +274,24 @@ impl Queue {
         kept.collect()
     }
 
+    pub(super) fn refusing(&self) -> bool {
+        self.refusing
+    }
+
+    /// Passes record `seq` as lost, unless its copy is in flight or it is not held: whether it
+    /// did.
+    pub(super) fn lose(&mut self, seq: Seq) -> bool {
+        let Some(entry) = self.records.remove(&seq) else {
+            return false;
+        };
+        if entry.state == State::InFlight {
+            self.records.insert(seq, entry);
+            return false;
+        }
+        self.forget(seq, entry, Passed::Lost);
+        true
+    }
+
     pub(super) fn unpassed(&self) -> usize {
         self.records.len()
     }
@@ -292,11 +320,16 @@ impl Queue {
 
     /// Passes record `seq`, taken out of `records` while it was waiting, as cancelled.
     fn cancel(&mut self, seq: Seq, entry: Entry) {
+        self.forget(seq, entry, Passed::Cancelled);
+    }
+
+    /// Passes record `seq`, taken out of `records` while it was not in flight, as `how`.
+    fn forget(&mut self, seq: Seq, entry: Entry, how: Passed) {
         self.ready.remove(&seq);
         if let State::Waiting { due: Some(due) } = entry.state {
             self.delayed.remove(&(due, seq));
         }
-        self.pass(seq, entry.record, Passed::Cancelled);
+        self.pass(seq, entry.record, how);
     }
 
     /// Forgets record `seq`, already taken out of `records`, which passed as `how`, and lets the
@@ -307,6 +340,7 @@ impl Queue {
             Passed::Same => &mut self.counts.same,
             Passed::Cancelled => &mut self.counts.cancelled,
             Passed::Deleted => &mut self.counts.deleted,
+            Passed::Lost => &mut self.counts.lost,
         };
         *count += 1;
         self.passed.push((seq, how));

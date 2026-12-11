@@ -69,7 +69,12 @@ tierstore crate, no clock, no I/O, no unsafe. The reads of the operating system 
 One process-wide `Manager` (a cheap `Clone` over an `Arc`). Its parts:
 
 - **`Resource`**: a closed enum that names every resource from the first pull request, so the
-  list does not change later: `Descriptors`, `Memory`, `CacheDisk`, `CacheReserved`, `PutDirs`,
+  list does not change later, but for the two accounts of the outbox of write-behind
+  (`docs/design/ack-levels.md` 7.3), which came with it: `Descriptors`, `Memory`, `CacheDisk`,
+  `CacheReserved`,
+  `OutboxBytes`,
+  `OutboxRecords`,
+  `PutDirs`,
   `StagedFiles`, `CommittedNames`, `S3Connections`, `FrontConnections`, `Placements`, `Sources`,
   `Attachments`, `TreeSpans`, `TreePins`, `KnownDirs`, `LetGoRecord`, `TreeReads`,
   `DetachedSlots`, `RecordBytes`, `IdleTreeBytes`, `ConcurrentReadBytes`, `FetchBufferBytes`. Its
@@ -84,8 +89,11 @@ One process-wide `Manager` (a cheap `Clone` over an `Arc`). Its parts:
 - **`Overlap`**: how a resource is shared in a hand-over: `PerProcess`, `Split(permille)` or
   `Volume` (section 8).
 - **Marks**: high 900 permille, low 800 permille. An admit limit for each resource:
-  `CacheReserved` 900 permille, all others 1000; with holds (section 5a) `CacheDisk` is admitted
-  up to its held limit and `CacheReserved` is no longer charged.
+  `CacheReserved` 900 permille, `OutboxBytes` the outbox's `high_water` (800 permille unless
+  configured), all others 1000; with holds (section 5a) `CacheDisk` is admitted up to its held
+  limit and `CacheReserved` is no longer charged. `Manager::set_bound` sets a budget, its admit
+  limit and the source it names after the manager is built, for an account whose owner opens
+  after the start (the outbox).
 - **`Kind`**: one for each kind of item that can be let go. It answers `in_use(item, resource)`,
   `let_go(items, resource)` (a batch: one hold of the store's lock for the batch; each item comes
   back `Gone`, `Kept` or `Busy`), `census(resource)` (what its items in use hold, run only inside
@@ -427,6 +435,8 @@ stores.
 | `Memory` | bytes | 500 permille of the lowest of RAM and a cgroup memory limit, when set; the other half is left for the page cache, the buffers of the HTTP stack and the rest of the process (a guess, to revise after a measurement) | an entry's state memfd pages and readers from its layout; 64 bytes for each item of the manager; a stated estimate for each item of the put tables (a committed name 300 bytes, a put folder 200, a staged file 400: guesses) | as its item | as a second dimension of the entries: dropping an entry frees it | as its item | split 500/500 |
 | `CacheDisk` | bytes of `packs-v2/` | the cache budget (halved while old files exist, or the remainder beside the object cache), lowered by the free floor; logged at start and when it moves by more than 1% | cells x 1 MiB for each open entry, kept by an incremental tally at publish, punch and remove; closed entries keep their block bytes on a fixed lease; entries an earlier process left are registered at start | its held groups (section 5a): a group a holder will read, at its whole size, until the holder ends; a held entry cannot go whole, and only its unheld groups can be punched | the `Evictor`, driven to 80% when held passes 90%, and inline from a fill or put that would pass the budget; only the holder of `packs-v2/.lock` sweeps | as today | the volume's (see section 8) |
 | `CacheReserved` | bytes promised to whole-tree reservations; replaced by holds (section 5a, step H2), after which nothing charges it | the same budget, admit limit 900 permille | a reservation, until its job releases it | always | never | `Admission` refuses with the numbers; `Oversize` and `Enospc` stay its own checks | the volume's |
+| `OutboxBytes` | bytes of the lane files of the outbox of a node that writes behind | `local_cache.outbox.budget`, admit limit `high_water` percent; set when the outbox opens (`outbox.budget`) | a write behind reserves its framing (header, end of body, trailer) before it is written, not its body, whose length a stream does not give ahead (bodies in flight may pass the budget); once committed, the bytes of its lane file to the record's end, and of a file the lanes moved off, its length, on a fixed lease of each file, released when the file is removed | always | never: a record is never unused until it is copied | past the admit limit a write goes through (`bytes`); at the budget a write of a key with a record not yet copied, and any write while the upstream refuses the copies, is `503 SlowDown` naming the budget, held and needed | the volume's |
+| `OutboxRecords` | records of the outbox not yet copied | `local_cache.outbox.max_records` (1,000,000); set when the outbox opens (`outbox.max_records`) | 1 reserved by a write behind before it is written; once committed, the records held on one fixed lease, resized as they are held and pass | always | never: a record is never unused until it is copied | at the budget a write goes through (`records`), or a write of a key with a record not yet copied, and any write while the upstream refuses the copies, is `503 SlowDown` naming the budget, held and needed | per process |
 | `PutDirs` | put folders told to the kernel | 65,536 | 1 at `tell_dir`, released at `forget` or a let-go; folders a hand-over brings and a recall charge without a refusal and are trimmed after | `may_let_go` is false; the count comes from an incremental count of files for each folder, and the exact test runs only inside a sweep | least recently named unused folders first (their stamp is the old tick), kept in the record of folders let go of; from 90% to 80% in the sweep thread; inline after the state lock is dropped | with only folders in use: a lookup of a new folder `ENOENT` and a `mkdir` `EDQUOT`, as today, with the numbers from the manager | per process |
 | `StagedFiles` | open staged files | the lower of 131,072 and one eighth of the soft rlimit; that many descriptors are carved out at start | 1 at create and at replay (every reopened file, never refused, logged when over); released by `Table::take`; a fixed lease | always | never: only a commit, an unlink or the 12 h stage TTL ends one | a create is refused at once, before a file is made, `EDQUOT`, with the numbers | per process (a handle a hand-over brings is not a second charge) |
 | `CommittedNames` | committed names shown in the put directory's namespace until their TTL (no bytes, and no record of dedup) | 262,144 | 1 and the memory estimate at `Commit::finish`; a bulk kind over `committed_order` (no lease for each name) | never: a committed name holds no bytes, no read of data and no upload depends on it, and letting one go early answers as after its TTL (section 5a.1), so it costs no data | the oldest names; from 90% to 80% in the sweep; the 600 s TTL stays | a commit is never refused: `finish` tries under the table lock, and when it does not fit it drops the lock, makes room, locks again and tries again | per process |
@@ -508,6 +518,8 @@ During a live hand-over two processes share one volume, one machine and one kern
 | `Descriptors` | the rlimit part is per process; tierstore takes half of the machine's table of open files and splits it 500/500, so each process budgets from the lower of the rlimit part and a quarter of the table (`table-share`), and the jobs and the system keep the other half |
 | `S3Connections`, `FrontConnections`, the put tables, `Placements`, `Sources`, `Attachments` | per process |
 | `CacheDisk`, `CacheReserved` | the volume's |
+| `OutboxBytes` | the volume's |
+| `OutboxRecords` | per process |
 
 `Manager::begin_overlap` applies the splits, and the process sweeps its unused items down to them.
 The successor ends the overlap when the predecessor exits (the same event that gives it the write

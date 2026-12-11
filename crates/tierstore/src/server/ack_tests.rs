@@ -333,7 +333,7 @@ async fn a_put_with_no_level_is_exactly_todays_put() {
     };
     let mut kept = made(&with);
     let settings = kept.cache.outbox.take();
-    let mut wanted = OutboxSettings::at(outbox.clone());
+    let mut wanted = OutboxSettings::at(outbox.clone(), 1 << 30);
     wanted.ordered = vec![Ordered {
         prefix: "cas/".to_owned(),
         order: None,
