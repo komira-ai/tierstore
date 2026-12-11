@@ -85,6 +85,8 @@ mod leftovers_tests;
 #[cfg(test)]
 mod limits_tests;
 #[cfg(test)]
+mod named_tests;
+#[cfg(test)]
 mod open_bound_tests;
 #[cfg(test)]
 mod pooled_tests;

@@ -14,7 +14,8 @@
 //! pack is opened again or the evictor removes it ([`InProcStore::remove_closed`], under the map,
 //! one entry at a time); the entries another process left are counted the same way, and looked at
 //! again at each count ([`InProcStore::count_left`]). [`InProcStore::closed_bytes`] is what they
-//! take.
+//! take. A removal keeps the entries of the packs its caller names ([`InProcStore::keep_packs`]),
+//! by the key each entry's snapshot holds, and every entry while the caller names none yet.
 //!
 //! **The bound of the open entries.** Each open entry holds its data file's descriptor, and an
 //! entry a let-go took out of the map holds it until its close ends. A store made
@@ -82,6 +83,21 @@ pub struct ClosedEntries {
     pub entries: usize,
     /// The bytes of their files: their blocks, as the volume counts them.
     pub bytes: u64,
+}
+
+/// What a removal of closed entries asks, once, before it removes any
+/// ([`InProcStore::keep_packs`]): the keys of the packs whose entries it keeps, or `None` to keep
+/// every closed entry (the caller cannot say yet which packs are needed).
+pub type KeepPacks = Arc<dyn Fn() -> Option<BTreeSet<PackKey>> + Send + Sync>;
+
+/// The [`KeepPacks`] of a store, if it was given one.
+#[derive(Default)]
+struct Keep(Option<KeepPacks>);
+
+impl std::fmt::Debug for Keep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Keep").field(&self.0.is_some()).finish()
+    }
 }
 
 /// The map of entries of a store and the condition of its closes, shared by the store and the
@@ -180,6 +196,8 @@ pub struct InProcStore {
     open_most: usize,
     /// The opens refused at that bound.
     refused: AtomicU64,
+    /// What a removal of closed entries keeps ([`Self::keep_packs`]).
+    keep: Mutex<Keep>,
     /// What the entries are charged on ([`InProcStore::with_limits`]).
     limits: Limits,
     #[cfg(test)]
@@ -212,6 +230,7 @@ impl InProcStore {
             holders: Mutex::new(BTreeMap::new()),
             open_most: usize::MAX,
             refused: AtomicU64::new(0),
+            keep: Mutex::default(),
             limits,
             #[cfg(test)]
             hooks: FoldHooks::default(),
@@ -503,6 +522,13 @@ impl InProcStore {
             .collect()
     }
 
+    /// Has each removal of closed entries from now on ask `keep` which packs' entries it keeps
+    /// ([`Self::remove_closed`]), in place of the one given before. A store given none keeps no
+    /// entry for its pack.
+    pub fn keep_packs(&self, keep: KeepPacks) {
+        lock(&self.keep).0 = Some(keep);
+    }
+
     /// Removes closed entries, the first of the order first (those an earlier process left, the
     /// least recently written first, then those this store closed, in the order it closed them),
     /// until their files took at least `excess` bytes or none is left: what it removed, each entry
@@ -512,21 +538,41 @@ impl InProcStore {
     /// journal and snapshot. An entry another process has open now (the instance an update hands
     /// the node to, or the one it took it from) is kept, and stays counted: its files take the
     /// volume still. So is one whose data file cannot be opened or whose files cannot all be
-    /// unlinked; one whose data file is gone already is removed.
+    /// unlinked; one whose data file is gone already is removed. And so is the entry of a pack
+    /// [`Self::keep_packs`] names, by the key its snapshot holds (one whose snapshot cannot be read
+    /// is removed: an open of it starts it empty), or every entry while that names none: it is
+    /// asked once, before the map of entries is locked, and only for an `excess`; the snapshot is
+    /// read out of the map's lock.
     pub fn remove_closed(&self, excess: u64) -> ClosedEntries {
         let mut removed = ClosedEntries::default();
+        if excess == 0 {
+            return removed;
+        }
+        let keep = lock(&self.keep).0.clone();
+        let named = match keep.map(|keep| keep()) {
+            None => BTreeSet::new(),
+            Some(None) => return removed,
+            Some(Some(named)) => named,
+        };
         let mut cursor = None;
         while removed.bytes < excess {
-            let mut map = lock(&self.map.entries);
-            let Some((place, bytes)) = map.closed.after(cursor.as_ref()) else {
+            let Some((place, bytes)) = lock(&self.map.entries).closed.after(cursor.as_ref()) else {
                 break;
             };
-            // Its files may have grown since it was counted (another process opened it meanwhile).
-            let freed = bytes.max(closed::files_bytes(&place.1));
-            if closed::remove_files(&place.1) {
-                map.closed.forget(&place.1);
-                removed.entries += 1;
-                removed.bytes = removed.bytes.saturating_add(freed);
+            // The key is read out of the map's lock: a read of the snapshot is file work, and an
+            // open of the pack meanwhile locks the data file, which the removal then finds.
+            let kept = !named.is_empty()
+                && closed::key_of(&place.1).is_some_and(|key| named.contains(&key));
+            if !kept {
+                let mut map = lock(&self.map.entries);
+                // Its files may have grown since it was counted (another process opened it
+                // meanwhile).
+                let freed = bytes.max(closed::files_bytes(&place.1));
+                if closed::remove_files(&place.1) {
+                    map.closed.forget(&place.1);
+                    removed.entries += 1;
+                    removed.bytes = removed.bytes.saturating_add(freed);
+                }
             }
             cursor = Some(place);
         }

@@ -21,7 +21,9 @@ use std::ops::Bound;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
+use tierstore_fetch_api::ids::PackKey;
 use tierstore_journal::FileKind;
+use tierstore_journal::format::Snapshot;
 use tierstore_limits::{Charge, Lease, Manager, Resource};
 
 use super::charge::On;
@@ -163,6 +165,16 @@ pub(super) fn files_bytes(stem: &Path) -> u64 {
         .iter()
         .map(|kind| std::fs::metadata(file_of(stem, *kind)).map_or(0, |m| m.blocks() * 512))
         .sum()
+}
+
+/// The key of the pack of the entry `stem`, as its snapshot names it: none when the snapshot is
+/// not there or cannot be read as one (an open of such an entry starts it empty, its data file
+/// punched whole, so nothing of it is kept by keeping its files).
+pub(super) fn key_of(stem: &Path) -> Option<PackKey> {
+    let bytes = std::fs::read(file_of(stem, FileKind::Snapshot)).ok()?;
+    Snapshot::decode(&bytes)
+        .ok()
+        .map(|snapshot| snapshot.pack.key)
 }
 
 /// What an open of an entry's data file, to remove it or count it, found.
