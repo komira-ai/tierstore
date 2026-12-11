@@ -12,7 +12,7 @@ use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use tierstore_fetch_api::entry::EntryStore;
-use tierstore_limits::{Manager, Refusal, Resource, Why};
+use tierstore_limits::{Charge, Manager, Refusal, Resource, Why};
 use tierstore_metrics::Cache;
 use tierstore_metrics::labels::AdmissionReason;
 
@@ -90,9 +90,7 @@ struct Inner {
     device: Arc<dyn CacheDevice>,
     metrics: Arc<Cache>,
     /// The manager whose account of [`Resource::CacheReserved`] holds every live [`Reservation`].
-    _limits: Manager,
-    /// The bytes of every live reservation.
-    held: Mutex<u64>,
+    limits: Manager,
     /// One look at the account at a time: what is held is read, charged and checked against the
     /// device by one admission before the next reads it.
     turn: Mutex<()>,
@@ -129,7 +127,7 @@ impl Inner {
 
     /// The bytes every live reservation holds: the manager's account.
     fn held(&self) -> u64 {
-        *self.held.lock().unwrap_or_else(PoisonError::into_inner)
+        self.limits.held(Resource::CacheReserved)
     }
 }
 
@@ -155,6 +153,7 @@ impl std::fmt::Debug for Admission {
 #[must_use = "a reservation is released when dropped"]
 pub struct Reservation {
     admission: Admission,
+    reserved: tierstore_limits::Reservation,
     bytes: u64,
 }
 
@@ -168,10 +167,11 @@ impl Reservation {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
+        // Under the turn, as an admission sets the gauge: the last to set it read the account last.
         let inner = &self.admission.inner;
-        let mut held = inner.held.lock().unwrap_or_else(PoisonError::into_inner);
-        *held = held.saturating_sub(self.bytes);
-        inner.metrics.held_bytes.set((), *held as f64);
+        let _turn = inner.turn();
+        self.reserved.refund(&self.reserved.charge());
+        inner.metrics.held_bytes.set((), inner.held() as f64);
     }
 }
 
@@ -187,14 +187,15 @@ impl Admission {
         metrics: Arc<Cache>,
         limits: Manager,
     ) -> Self {
+        limits.set_budget(Resource::CacheReserved, config.budget_bytes);
+        limits.adopt(Resource::CacheReserved);
         Self {
             inner: Arc::new(Inner {
                 config,
                 store,
                 device,
                 metrics,
-                _limits: limits,
-                held: Mutex::new(0),
+                limits,
                 turn: Mutex::new(()),
                 room: OnceLock::new(),
             }),
@@ -252,7 +253,7 @@ impl Admission {
         let Some(room) = self.inner.room.get() else {
             return Err(refused.error);
         };
-        for _ in 0..1 {
+        for _ in 0..ROOM_ASKS {
             let Some(short) = refused.short else {
                 break;
             };
@@ -292,39 +293,32 @@ impl Admission {
             .saturating_add(inner.store.closed_bytes());
 
         let turn = inner.turn();
-        let mut held = inner.held.lock().unwrap_or_else(PoisonError::into_inner);
-        let wanted = held.saturating_add(estimate);
-        let limit =
-            u64::try_from(u128::from(inner.config.budget_bytes) * 900 / 1000).unwrap_or(u64::MAX);
-        if wanted > limit {
-            let over = tierstore_limits::Over {
-                resource: Resource::CacheReserved,
-                budget: limit,
-                held: *held,
-                needed: estimate,
-                in_use: *held,
-            };
-            return Err(ReserveError::Budget(over.refusal(Why::Full)).into());
-        }
+        let charge = Charge::of(Resource::CacheReserved, estimate);
+        let reserved = inner
+            .limits
+            .try_reserve(&charge)
+            .map_err(|over| ReserveError::Budget(over.refusal(Why::Full)))?;
+        let wanted = inner.held();
         if wanted > available {
+            drop(reserved);
             return Err(Refused {
                 error: ReserveError::Enospc {
                     estimate,
-                    held: *held,
+                    held: wanted.saturating_sub(estimate),
                     available,
                 },
                 short: Some(Short {
+                    // What the device lacks, on top of what it has free.
                     free: free.saturating_add(wanted - available),
                     available,
                 }),
             });
         }
-        *held = wanted;
         inner.metrics.held_bytes.set((), wanted as f64);
-        drop(held);
         drop(turn);
         Ok(Reservation {
             admission: self.clone(),
+            reserved,
             bytes: estimate,
         })
     }

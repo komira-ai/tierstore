@@ -8,7 +8,7 @@
 
 use std::io;
 use std::path::Path;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tierstore_entry::inproc::InProcStore;
 use tierstore_journal::BootId;
@@ -17,6 +17,7 @@ use tierstore_metrics::Cache;
 
 use super::stack::{LEGACY_DIRS, OPEN_MOST};
 use crate::server::local_cache::disk::Space;
+use crate::server::local_cache::percent_of;
 
 /// The resources the entries of the read path are charged: the descriptors and the memory each
 /// open entry holds, and the cache's bytes of its cells and of the closed entries' files.
@@ -87,6 +88,7 @@ pub(super) struct DiskBudget {
 impl DiskBudget {
     /// The budget `full` of the cache's bytes, set on `limits` now.
     pub(super) fn new(limits: Manager, full: u64) -> Self {
+        limits.set_budget(Resource::CacheDisk, full);
         Self {
             limits,
             full,
@@ -102,9 +104,23 @@ impl DiskBudget {
     /// Sets the budget to `target`, the target of a pass, and says it on stderr when it is more
     /// than one percent away from the budget last said: `target`.
     pub(super) fn follow(&self, target: u64) -> u64 {
-        let _ = (&self.limits, &self.said);
+        self.limits.set_budget(Resource::CacheDisk, target);
+        let said = self.said.load(Ordering::Acquire);
+        if moved(said, target) {
+            self.said.store(target, Ordering::Release);
+            tracing::info!(
+                "tierstore: new cache: the budget of its bytes is now {target} bytes, was {said} \
+                 bytes (of {} at the start)",
+                self.full
+            );
+        }
         target
     }
+}
+
+/// Whether `to` is more than one percent of `from` away from it.
+fn moved(from: u64, to: u64) -> bool {
+    u128::from(from.abs_diff(to)) * 100 > u128::from(from)
 }
 
 /// Sets the gauges of the budget of `packs-v2/` at `dir` and of the free floor its evictor keeps
@@ -124,8 +140,22 @@ pub(super) fn said_at_start(
         .set((), f64::from(floor) / 100.0);
     tracing::info!(
         "tierstore: new cache at {}: budget {budget} bytes, free floor {floor} percent of the \
-         file system, evictor: {is_evictor}",
-        dir.display()
+         file system ({}), evictor: {is_evictor}",
+        dir.display(),
+        volume(space, floor)
     );
-    let _unread = space;
+}
+
+/// The volume of the start's line: the floor of `floor` percent in bytes, the size and the free
+/// bytes of the file system, or why they could not be read.
+fn volume(space: io::Result<Space>, floor: u8) -> String {
+    match space {
+        Ok(space) => format!(
+            "{} bytes of a volume of {} bytes, {} free",
+            percent_of(space.total, floor),
+            space.total,
+            space.free
+        ),
+        Err(why) => format!("the size of the volume could not be read: {why}"),
+    }
 }

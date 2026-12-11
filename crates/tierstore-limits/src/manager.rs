@@ -400,8 +400,7 @@ impl Manager {
     /// external gauges of [`Manager::watch`] add when exported. Takes no lock, so a holder may
     /// read it under its own locks and on each release.
     pub fn held(&self, resource: Resource) -> u64 {
-        let _ = resource;
-        0
+        self.shared.account(resource).held()
     }
 
     /// Sets the part of what is in use of `resource` that a census measured (items held only
