@@ -36,6 +36,17 @@ fn started_core(name: &str, lens: &[usize]) -> (Rig, Arc<Core>, PathBuf, LocalCa
     started_core_with(name, lens, |_| {})
 }
 
+/// Settings of a cache that holds the sample tree's 3,010 bytes past its high water mark (2,000 of
+/// a budget of 4,000 bytes), so that a pass is due, and with room below its critical mark for the
+/// tree's manifests, which a fill past it would be refused.
+fn past_its_high_water(config: &mut CacheConfig) {
+    config.budget = 4000;
+    config.high_water = 50;
+    config.low_water = 40;
+    config.critical = 100;
+    config.pin_limit = 1 << 30;
+}
+
 /// [`started_core`] with the settings of its cache changed by `settings`.
 fn started_core_with(
     name: &str,
@@ -221,17 +232,15 @@ fn a_start_pins_again_the_held_blobs_of_its_restored_trees_with_no_file_and_no_o
 
 /// Asserts that a start defers the cache's eviction until it has pinned its restored trees again.
 /// The cache restarts over a directory that holds the 3,010 bytes of the tree's blobs, past its
-/// high water mark (a budget of 1,000 bytes), and the start makes the tree's attachment again; a
+/// high water mark (`past_its_high_water`), and the start makes the tree's attachment again; a
 /// pass then, before the announcement is told and with nothing pinned, evicts nothing. Once the
 /// start has pinned the tree's blobs, the passes run again and skip both as pinned. Catches a pass
 /// in the window between the cache's take of the lock and the start's pins, which takes the blobs
 /// a running job reads.
 #[test]
 fn a_start_defers_the_eviction_until_its_restored_trees_are_pinned_again() {
-    let (rig, core, _, cache) = started_core_with("tfs-core-pins-defer", &[3000, 10], |config| {
-        config.budget = 1000;
-        config.pin_limit = 1 << 30;
-    });
+    let (rig, core, _, cache) =
+        started_core_with("tfs-core-pins-defer", &[3000, 10], past_its_high_water);
     core.defer_eviction();
     let root = rig.upstream.built.lock().unwrap().root.clone();
     let saved = vec![(TreeDigest::from_hex(&root).unwrap(), "run-1".to_owned())];
@@ -252,17 +261,15 @@ fn a_start_defers_the_eviction_until_its_restored_trees_are_pinned_again() {
 
 /// Asserts that a successor taking over keeps the eviction deferred, and that the pins are asked
 /// again once its hold is let go. The thread of the announcement runs with the core held: its pins
-/// of the tree ask nothing, and a pass over the high water mark (a budget of 1,000 bytes) evicts
+/// of the tree ask nothing, and a pass over the high water mark (`past_its_high_water`) evicts
 /// nothing of the tree's 3,010 bytes. Once the hold is let go (a hand-over that did not complete),
 /// the thread pins the tree's blobs and ends, and the passes run again and skip both as pinned.
 /// Catches a deferral ended by a hold that is then let go, which leaves the blobs a running job
 /// reads unpinned with the passes running.
 #[test]
 fn a_hold_let_go_keeps_the_eviction_deferred_until_the_pins_are_asked_again() {
-    let (rig, core, _, cache) = started_core_with("tfs-core-pins-held", &[3000, 10], |config| {
-        config.budget = 1000;
-        config.pin_limit = 1 << 30;
-    });
+    let (rig, core, _, cache) =
+        started_core_with("tfs-core-pins-held", &[3000, 10], past_its_high_water);
     core.defer_eviction();
     let root = rig.upstream.built.lock().unwrap().root.clone();
     let _ = core.attach(&root, "run-1").unwrap();
