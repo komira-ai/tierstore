@@ -375,7 +375,8 @@ async fn no_pins_file_is_written_and_a_pinned_blob_goes_only_after_its_tree_ends
 
     assert_eq!(cache.unpin(MOUNT, "a"), Ok(1));
     let fourth = body(4);
-    rig.put(&format!("cas/l/{}", digest(&fourth)), &fourth).await;
+    rig.put(&format!("cas/l/{}", digest(&fourth)), &fourth)
+        .await;
     assert_eq!(
         cache
             .get(&format!("cas/l/{}", digest(&fourth)), None)

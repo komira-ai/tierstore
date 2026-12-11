@@ -176,7 +176,8 @@ fn announce(core: &Weak<Core>) {
                 core.wait_restored();
                 let trees = core.pin_attached();
                 tracing::info!(
-                    "tierstore fs: asked the cache to pin what it holds of {trees} attached trees"
+                    "tierstore fs: the cache took the pins of what it holds for {trees} of the \
+                     attached trees"
                 );
                 return;
             }

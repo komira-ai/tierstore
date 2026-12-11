@@ -140,7 +140,12 @@ impl Inner {
 /// are dropped. No pin is read from anywhere but memory.
 pub(super) fn carry(current: &mut Index, mut index: Index) {
     let mut pins = std::mem::take(&mut current.pins);
-    let _ = pins.keep_held(|hex| index.held_size(hex));
+    let dropped = pins.keep_held(|hex| index.held_size(hex));
+    if dropped > 0 {
+        tracing::info!(
+            "tierstore: local cache: the take dropped the pins of {dropped} objects gone"
+        );
+    }
     index.pins = pins;
     *current = index;
 }

@@ -11,8 +11,9 @@
 //! trees of its own set.
 //!
 //! A start pins again, once its announcement is told, the blobs the cache holds of every tree it
-//! has attached ([`Core::pin_attached`]): the cache keeps its pins in memory only, so a restart of
-//! it, or a hand-over to a successor, starts with none, and the trees the start attached again from
+//! has attached ([`Core::pin_attached`]): the cache keeps its pins in memory only, and runs in this
+//! process (`in_process.rs`), so a start of the process, a restart or a hand-over's successor,
+//! starts with none, and the trees the start attached again from
 //! its attachments file would otherwise be kept by recency alone until each blob is opened again.
 //! Those pins are made as an open's are, under the lock of the tree's set and only while the tree
 //! is attached.

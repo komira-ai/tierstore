@@ -516,7 +516,11 @@ impl Attachments {
             .runs
             .values()
             .flat_map(|trees| trees.iter().map(|(number, got)| (*number, got.digest)))
-            .chain(self.implicit.iter().map(|(number, got)| (*number, got.digest)))
+            .chain(
+                self.implicit
+                    .iter()
+                    .map(|(number, got)| (*number, got.digest)),
+            )
             .collect();
         trees.sort_by_key(|(number, _)| *number);
         trees.dedup_by_key(|(number, _)| *number);

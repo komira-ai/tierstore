@@ -112,7 +112,10 @@ fn a_take_carries_the_pins_of_the_objects_it_still_has_at_their_size() {
         let size = current.held_size(hex);
         assert_eq!(current.pins.pin(who, hex, size, 1000), Pinned::Yes);
     }
-    assert_eq!(current.pins.pin(&b, "kept", Some(10), 1000), Pinned::Refused);
+    assert_eq!(
+        current.pins.pin(&b, "kept", Some(10), 1000),
+        Pinned::Refused
+    );
     assert_eq!(current.pins.bytes(), 60);
 
     let mut read = Index::default();
