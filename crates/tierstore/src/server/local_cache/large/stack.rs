@@ -51,10 +51,10 @@
 //!   the packs the live placements of the node's tree store name (`trees/named.rs`), and on a cache
 //!   node every closed entry until that store, opened after the read path, has read them
 //!   ([`StackParts::keep_until_named`]);
-//! - the budget of section 4.3 over one device (the store,
-//!   [`STORE`](super::upstream::STORE)) that takes
-//!   [`QUEUE_DEPTH`](super::fetch_budget::QUEUE_DEPTH) parts at once, the hash pool (one thread: an S3 object has no cell
-//!   digests), and the fetch engine with the design's constants;
+//! - the engine's budget ([`FetchBudget`](super::fetch_budget::FetchBudget)): as many parts at
+//!   once as the process's `s3_connections` budget, with no pacing and no ladder, the hash pool
+//!   (one thread: an S3 object has no cell digests), and the fetch engine with the design's
+//!   constants;
 //! - the registry of the section 12 families of the engine, its budget and the node cache, which
 //!   `/metricz` shows after the local cache's own counters.
 //!
@@ -93,7 +93,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use tierstore_budget::ClientBudget;
 use tierstore_entry::PACKS_DIR;
 use tierstore_entry::inproc::InProcStore;
 use tierstore_evict::{Admission, EvictConfig, EvictReport, Evictor, EvictorLock, SleepPause};
@@ -106,10 +105,11 @@ use tierstore_fetch_api::upstream::Upstream;
 use tierstore_hashpool::HashPool;
 use tierstore_journal::{BootId, CommitPolicy, Committer};
 use tierstore_limits::Manager;
-use tierstore_metrics::labels::GetKind as GetLabel;
+use tierstore_metrics::labels::{BudgetReason, GetKind as GetLabel};
 use tierstore_metrics::{Cache, CopyGeneration, Fetch, FetchEngineConfig, Metrics};
 
 use super::committed::{Committed, Wake};
+use super::fetch_budget::FetchBudget;
 use super::leftovers::Leftovers;
 pub(crate) use super::limits::overlap_budget;
 use super::upstream::S3Upstream;
@@ -461,6 +461,8 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
     } else {
         overlap_budget(parts.budget, &parts.legacy)
     };
+    // Read before the store takes the manager.
+    let client = Arc::new(super::fetch_budget::of(&parts.limits));
     let store = Arc::new(super::limits::store(&parts.root, parts.boot, parts.limits)?);
     if parts.keep_until_named {
         store.keep_packs(Arc::new(|| None));
@@ -480,7 +482,6 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
     ));
     let entries: Arc<dyn EntryStore> = committed.clone();
     let timer = Arc::new(TokioTimer::new());
-    let client = super::fetch_budget::of(&parts.limits, timer.clone())?;
     let pool = HashPool::start(NonZeroUsize::MIN, timer.clone());
     let pool = pool.map_err(|error| format!("the hash pool of the new cache: {error}"))?;
     let registry = Metrics::new(VERSION);
@@ -489,7 +490,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         EngineParts {
             store: entries.clone(),
             upstream: parts.upstream.clone(),
-            budget: Arc::new(client.clone()),
+            budget: client.clone(),
             verifier: Arc::new(pool),
             timer,
             // The engine's dirty bytes and writeback stalls count into the node cache's families.
@@ -913,7 +914,7 @@ pub(crate) struct Exported {
     fetch: Arc<Fetch>,
     copy: Arc<CopyGeneration>,
     engine: Arc<FetchEngine>,
-    budget: ClientBudget,
+    budget: Arc<FetchBudget>,
     /// The entry store, for its open entries against their bound.
     store: Arc<InProcStore>,
     /// The engine's counts at the last time they were copied.
@@ -969,13 +970,14 @@ impl Exported {
             .store_copy_generation_mismatch_total
             .add((), mismatched);
         *seen = now;
-        let snapshot = self.budget.snapshot();
+        // The budget has no ladder: its ceiling is the connections, and it never moves.
+        let budget = &self.budget;
         self.fetch
             .budget_ceiling_parts
-            .set((), f64::from(snapshot.ceiling));
+            .set((), f64::from(budget.ceiling()));
         self.fetch
             .parts_in_flight
-            .set((), f64::from(snapshot.parts_in_flight));
-        self.fetch.budget_reason.set((), snapshot.reason);
+            .set((), f64::from(budget.in_flight()));
+        self.fetch.budget_reason.set((), BudgetReason::Steady);
     }
 }
