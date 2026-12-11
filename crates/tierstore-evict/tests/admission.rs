@@ -3,7 +3,8 @@
 //! `enospc` refusals, each counted by reason, reservations released when dropped, the account of
 //! the cache's bytes (`CacheDisk`) never summed with the reservations, a held-only cache that
 //! admits a new job because punch eviction makes the room, and the room asked of the object cache
-//! beside the store before an `enospc` refusal, again while it frees more.
+//! beside the store before an `enospc` refusal, once for all the device lacks and again only
+//! while an ask made the device give more, with no count.
 //!
 //! Section 14 row: "Held-only cache: punch eviction admits a new job; admission refuses when
 //! estimate exceeds 0.9 x budget".
@@ -20,7 +21,7 @@ use std::sync::{Arc, Mutex};
 
 use support::*;
 use tierstore_evict::{
-    Admission, CacheDevice, EvictConfig, ROOM_ASKS, ReserveError, Room, Statvfs,
+    Admission, CacheDevice, EvictConfig, ReserveError, Room, Statvfs,
 };
 use tierstore_fetch_api::cell::CellState::{Absent, Present};
 use tierstore_fetch_api::entry::{Entry, EntryStore};
@@ -654,23 +655,34 @@ fn room_that_frees_part_of_what_is_lacking_is_asked_again_until_the_job_fits() {
     assert_eq!(refusals(&m, AdmissionReason::Enospc), 0);
 }
 
-/// Asserts that room that frees a little at every pass and never enough is asked [`ROOM_ASKS`]
-/// times and no more, and the job is then refused with `enospc` and the numbers after the last
-/// pass, counted once. Catches an admission that asks without end while each pass frees a byte.
+/// Asserts that a room that frees in several slices is asked until the shortfall is met, with no
+/// count of asks: 20 lacking, 1 freed a pass, admitted at the twentieth ask, each ask for the 40
+/// the device is to have free, and no more let go of than was lacking. Then, with 5 left in the
+/// room, a job 10 short is refused with `enospc` after the room was asked until it had nothing
+/// left: five asks that each free 1, and a sixth that frees nothing and is the last. Catches a
+/// fixed count of asks that refuses a job while the room still lets go of bytes at every ask.
 #[test]
-fn room_that_keeps_freeing_too_little_is_asked_at_most_room_asks_times() {
-    let (a, m, beside, _device) = beside_one_that_frees(60 * MIB, MIB);
+fn a_room_that_frees_in_several_slices_is_asked_until_the_shortfall_is_met() {
+    let (a, m, beside, device) = beside_one_that_frees(25 * MIB, MIB);
     let _running = a.reserve(25 * MIB).unwrap();
-    let e = a.reserve(30 * MIB).unwrap_err();
-    assert_eq!(beside.asked().len(), ROOM_ASKS);
-    let freed = ROOM_ASKS as u64 * MIB;
+    let job = a.reserve(30 * MIB).unwrap();
+    assert_eq!(job.bytes(), 30 * MIB);
+    assert_eq!(beside.asked(), vec![40 * MIB; 20]);
+    assert_eq!(device.free_bytes().unwrap(), 40 * MIB);
+    assert_eq!(beside.unused(), 5 * MIB, "no more than what was lacking");
+    assert_eq!(refusals(&m, AdmissionReason::Enospc), 0);
+
+    // 55 held and 55 the device gives: 10 more are 10 short, and the room has 5.
+    let e = a.reserve(10 * MIB).unwrap_err();
+    assert_eq!(beside.asked()[20..].to_vec(), vec![50 * MIB; 6]);
     assert!(matches!(
         e,
-        ReserveError::Enospc { held, available, .. }
-            if held == 25 * MIB && available == 35 * MIB + freed
+        ReserveError::Enospc { estimate, held, available }
+            if estimate == 10 * MIB && held == 55 * MIB && available == 60 * MIB
     ));
+    assert_eq!(beside.unused(), 0);
     assert_eq!(refusals(&m, AdmissionReason::Enospc), 1);
-    assert_eq!(a.held_bytes(), 25 * MIB);
+    assert_eq!(a.held_bytes(), 55 * MIB, "a refusal charges nothing");
 }
 
 /// Asserts the case of the second outage with its numbers, in bytes: 55,363,149,251 reserved by

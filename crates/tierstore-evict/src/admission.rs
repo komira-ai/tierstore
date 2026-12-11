@@ -19,11 +19,6 @@ use tierstore_metrics::labels::AdmissionReason;
 use crate::config::{CELL_BYTES, EvictConfig};
 use crate::space::CacheDevice;
 
-/// The most times the room attached with [`Admission::share_room`] is asked for one reservation:
-/// after the first, it is asked again only while the last ask made the device give more, so a
-/// room whose pass stopped short is asked to go on, and one that can free nothing is asked once.
-pub const ROOM_ASKS: usize = 4;
-
 /// Why [`Admission::reserve`] did not admit a job.
 #[derive(Debug, thiserror::Error)]
 pub enum ReserveError {
@@ -224,11 +219,18 @@ impl Admission {
     /// too), or when the cache device's free bytes plus the cache's use (with its closed entries,
     /// [`EntryStore::closed_bytes`]) are less than that sum ([`ReserveError::Enospc`]). What the
     /// cache's bytes hold of their own budget does not refuse a job. Before the refusal for
-    /// `enospc`, the room attached with [`share_room`](Self::share_room) is asked, with the
-    /// account unlocked, for the device to have free what it has and what it lacks; then the
-    /// device and the store are read again. While the device is still short and the last ask made
-    /// it give more, the room is asked again, at most [`ROOM_ASKS`] times in all; the job is
-    /// refused only if the device is still short then. A refusal is counted by reason, once.
+    /// `enospc`, the room attached with [`share_room`](Self::share_room) is asked once, with the
+    /// account unlocked, for the device to have free what it has and all it lacks; its pass lets
+    /// go until it has freed that, by its own count of the bytes it removed, or has nothing left
+    /// it may let go of. Then the device and the store are read again, and the job is refused if
+    /// the device is still short. The device can show less than the pass let go of: xfs gives an
+    /// unlinked file's blocks back a while after the unlink (C-5 of
+    /// `docs/measurements/2026-11-t0.md`), and a file another process has open keeps its blocks
+    /// until it is closed. So, while the device is still short and the last ask made it give
+    /// more, the room is asked again for what it lacks now. There is no count: each further ask
+    /// follows one that made the device give more, which it cannot do past its size, and an ask
+    /// that makes it give nothing more (a room with nothing left to let go of) is the last. A
+    /// refusal is counted by reason, once.
     /// The room may block (it removes files): call this from a blocking thread. Admission does not
     /// evict its own store: the evictor makes the room as the cells of the work are fetched.
     pub fn reserve(&self, estimate: u64) -> Result<Reservation, ReserveError> {
@@ -253,10 +255,8 @@ impl Admission {
         let Some(room) = self.inner.room.get() else {
             return Err(refused.error);
         };
-        for _ in 0..ROOM_ASKS {
-            let Some(short) = refused.short else {
-                break;
-            };
+        // Asked again only after an ask that made the device give more (see `reserve`).
+        while let Some(short) = refused.short {
             room(short.free);
             refused = match self.admit(estimate) {
                 Ok(reservation) => return Ok(reservation),

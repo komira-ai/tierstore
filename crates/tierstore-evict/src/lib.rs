@@ -23,9 +23,10 @@
 //!   `tierstore-limits`, whose refusal names the budget, what is held and what was needed), and
 //!   (`enospc`) when the cache device could not hold them even with every unreserved cached byte
 //!   evicted, once the room attached with [`Admission::share_room`] (the object cache beside it on
-//!   the same device) was asked for what the device lacked, again while it freed more, at most
-//!   [`ROOM_ASKS`] times. An admitted estimate is a [`Reservation`] of that account, charged until
-//!   it is dropped. The cache's own bytes are another account (`CacheDisk`), never summed with it.
+//!   the same device) was asked once for all the device lacked, and again only while an ask made
+//!   the device give more, with no count. An admitted estimate is a [`Reservation`] of that
+//!   account, charged until it is dropped. The cache's own bytes are another account
+//!   (`CacheDisk`), never summed with it.
 //! - The **grace window**: [`Evictor::evict`] does nothing for 60 s after the evictor was made at
 //!   process start, so the mounts rebind their holds first ([`EvictError::Grace`]).
 //! - The **evictor lock** [`EvictorLock`]: `flock` on `packs-v2/.lock`, so exactly one process of
@@ -51,7 +52,7 @@ mod pause;
 mod protocol;
 mod space;
 
-pub use admission::{Admission, ROOM_ASKS, Reservation, ReserveError, Room};
+pub use admission::{Admission, Reservation, ReserveError, Room};
 pub use config::{CELL_BYTES, EvictConfig};
 pub use evictor::{EvictError, EvictFailure, EvictReport, Evictor};
 pub use lock::{EVICTOR_LOCK, EvictorLock, LockError};
