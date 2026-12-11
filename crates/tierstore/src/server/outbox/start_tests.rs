@@ -26,21 +26,25 @@ async fn pending(settings: &OutboxSettings, key: &str, body: Vec<u8>) {
         order: None,
     };
     let nowhere: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let settings = OutboxSettings {
+        open: vec![open.clone()],
+        ..settings.clone()
+    };
     let outbox = Outbox::open(
         files,
-        settings,
-        vec![open.clone()],
+        &settings,
         nowhere,
         Arc::new(SystemClock),
         Arc::new(TokioSleeper),
+        tierstore_limits::Manager::unlimited(),
     )
     .unwrap();
-    let Reserve::Behind(slot) = outbox.reserve(key) else {
-        panic!("{key} is not taken behind");
-    };
     let behind = Behind {
         level: Level::Disk,
         open,
+    };
+    let Reserve::Behind(slot) = outbox.reserve(&behind, key) else {
+        panic!("{key} is not taken behind");
     };
     let len = u64::try_from(body.len()).unwrap();
     let body = stream::iter([Ok(Bytes::from(body))]).boxed();
@@ -59,7 +63,7 @@ async fn a_node_started_with_an_outbox_replays_its_record_and_copies_it_upstream
     let path = node.cache_dir().with_file_name("outbox");
     let body = pattern(5000);
     pending(
-        &OutboxSettings::at(path.clone()),
+        &OutboxSettings::at(path.clone(), 1 << 30),
         "wb/pending",
         body.clone(),
     )
@@ -94,12 +98,59 @@ async fn a_cache_without_its_lock_opens_no_outbox() {
     let rig = Rig::with("tsoutbox-readonly", |config| {
         config.write_through = true;
         let path = config.path.with_file_name("outbox");
-        config.outbox = Some(OutboxSettings::at(path));
+        config.outbox = Some(OutboxSettings::at(path, 1 << 30));
     });
     let holder = rig.locked();
     let reader = rig.locked();
-    holder.open_outbox().await.unwrap();
-    reader.open_outbox().await.unwrap();
+    holder
+        .open_outbox(tierstore_limits::Manager::unlimited())
+        .await
+        .unwrap();
+    reader
+        .open_outbox(tierstore_limits::Manager::unlimited())
+        .await
+        .unwrap();
     assert!(holder.outbox().is_some());
     assert!(reader.outbox().is_none());
+}
+
+/// The start refuses an outbox whose budget is more than its file system holds beside the cache
+/// on the same file system, naming the numbers, and attaches none; a budget that fits exactly
+/// opens.
+#[tokio::test]
+async fn an_outbox_budget_past_its_file_system_beside_the_cache_is_refused_at_start() {
+    let with_outbox = |name: &str| {
+        Rig::with(name, |config| {
+            config.write_through = true;
+            let path = config.path.with_file_name("outbox");
+            config.outbox = Some(OutboxSettings::at(path, 1000));
+        })
+    };
+    let rig = with_outbox("tsoutbox-budget-over");
+    let cache_budget = rig.cache.config().budget;
+    let total = cache_budget + 999;
+    rig.disk.set_space(total, total);
+    let cache = rig.locked();
+    let refused = cache
+        .open_outbox(tierstore_limits::Manager::unlimited())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        format!(
+            "outbox: a budget of 1000 bytes is more than its file system holds for it: {total} \
+             bytes, less the cache's budget of {cache_budget} bytes when the cache is on the \
+             same file system, leaves 999"
+        )
+    );
+    assert!(cache.outbox().is_none());
+    let rig = with_outbox("tsoutbox-budget-fits");
+    let total = rig.cache.config().budget + 1000;
+    rig.disk.set_space(total, total);
+    let cache = rig.locked();
+    cache
+        .open_outbox(tierstore_limits::Manager::unlimited())
+        .await
+        .unwrap();
+    assert!(cache.outbox().is_some());
 }

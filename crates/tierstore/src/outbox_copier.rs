@@ -37,12 +37,27 @@
 //!   with an error before it completes, so nothing of it is stored, and the record is kept
 //!   ([`Kept::ReadBack`]), as is one whose body cannot be read.
 //!
+//! - **The upstream's state.** Whether the upstream refuses the copies now
+//!   ([`Copier::refusing`]): the last attempt that ended with an answer failed for a reason that
+//!   can pass. The outbox refuses a write at its budget then, rather than send it through (7.3).
+//! - **A lost record** (6.2). A record the outbox finds it lost (its lane file failed a sync and
+//!   it does not read back) is passed as [`Passed::Lost`] and never sent, unless its copy is in
+//!   flight ([`Copier::lose`]).
+//!
+//! - **Stopping** (6.5). At a hand-over of the cache lock, or when the cache loses it, the copier
+//!   is told to stop ([`Copier::stop`]): it starts no copy from then on, a record waiting for a
+//!   retry included, and its loop ends once the copies in flight have answered.
+//!   [`Copier::stopped`] returns then, or once the loop was dropped (its copies cut), or at once
+//!   for a copier whose loop is not running; the records not passed stay for the process that
+//!   replays the outbox next.
+//!
 //! The records not yet passed are held in memory, at most [`CopierConfig::max_records`] of them:
 //! a commit past that is refused ([`CommitError::Full`]), so the copier's maps are bounded by
 //! construction. The time of a retry is read from an injected [`Clock`] and waited for through an
 //! injected [`Sleeper`], so a test moves time by hand.
 
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -141,6 +156,8 @@ pub(crate) enum Passed {
     Cancelled,
     /// Its delete was acknowledged upstream.
     Deleted,
+    /// It was lost on the node before it was sent: its bytes do not read back (6.2).
+    Lost,
 }
 
 /// Why a record is kept for the operator: it holds its key and its group until it is dropped.
@@ -216,6 +233,8 @@ pub(crate) struct Counts {
     pub(crate) cancelled: u64,
     /// Records passed as [`Passed::Deleted`].
     pub(crate) deleted: u64,
+    /// Records passed as [`Passed::Lost`].
+    pub(crate) lost: u64,
     /// Attempts that failed and are tried again.
     pub(crate) failed_attempts: u64,
 }
@@ -284,6 +303,21 @@ pub(crate) struct Copier {
     wake: Notify,
     /// Moved on each time a record is committed or an attempt ends, for a caller to wait on.
     progress: watch::Sender<u64>,
+    /// Set by [`Copier::stop`]: no copy starts from then on.
+    stopping: AtomicBool,
+    /// Whether [`Copier::run`] is being polled.
+    running: AtomicBool,
+}
+
+/// Says that [`Copier::run`] runs, until it is dropped: when the loop ends, or when its future is
+/// dropped with copies in flight.
+struct Running<'a>(&'a Copier);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.running.store(false, Ordering::SeqCst);
+        self.0.moved();
+    }
 }
 
 impl Copier {
@@ -305,6 +339,8 @@ impl Copier {
             queue: Mutex::new(Queue::new(config.max_records)),
             wake: Notify::new(),
             progress: watch::Sender::new(0),
+            stopping: AtomicBool::new(false),
+            running: AtomicBool::new(false),
         }
     }
 
@@ -389,6 +425,23 @@ impl Copier {
         self.queue().counts()
     }
 
+    /// Whether the upstream refuses the copies now: the last attempt that ended with the
+    /// upstream's answer (a put or a delete made, found the same, kept for an answer that will
+    /// not change, or failed for one that can pass) failed for a reason that can pass.
+    pub(crate) fn refusing(&self) -> bool {
+        self.queue().refusing()
+    }
+
+    /// Passes the record `seq` as [`Passed::Lost`], never sent, unless its copy is in flight or it
+    /// is not held: whether it did.
+    pub(crate) fn lose(&self, seq: Seq) -> bool {
+        let lost = self.queue().lose(seq);
+        if lost {
+            self.moved();
+        }
+        lost
+    }
+
     /// The records that passed since the last call, in the order they passed, each with how: the
     /// outbox that committed them writes their passing ([`Copier::subscribe`] sees a change after
     /// each). The outbox takes them after each change and commits no record past its own bound
@@ -402,14 +455,42 @@ impl Copier {
         self.progress.subscribe()
     }
 
-    /// Copies the records, for as long as the future is polled. A copier is run once: dropping
-    /// the future stops the loop and cuts the copies in flight, whose records stay unpassed here
-    /// and are copied again by the process that replays the outbox next.
+    /// Tells the copier to stop: from now on it starts no copy, and [`Copier::run`] returns once
+    /// the copies in flight have answered. The records not passed stay unpassed here.
+    pub(crate) fn stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.wake.notify_one();
+        self.moved();
+    }
+
+    /// Returns once [`Copier::run`] is not running: after [`Copier::stop`], once the copies in
+    /// flight have answered, or once the loop's future was dropped and its copies cut; at once
+    /// when no loop runs. Call it after [`Copier::stop`]: a copier not told to stop runs on.
+    pub(crate) async fn stopped(&self) {
+        let mut progress = self.subscribe();
+        while self.running.load(Ordering::SeqCst) {
+            // The sender is this copier's own, so the wait ends only with a change.
+            let _ = progress.changed().await;
+        }
+    }
+
+    /// Copies the records, for as long as the future is polled, until [`Copier::stop`] is called
+    /// and the copies in flight have answered. A copier is run once: dropping the future stops the
+    /// loop and cuts the copies in flight, whose records stay unpassed here and are copied again
+    /// by the process that replays the outbox next.
     pub(crate) async fn run(&self) {
+        self.running.store(true, Ordering::SeqCst);
+        let _running = Running(self);
         let mut copies = FuturesUnordered::new();
         loop {
+            let stopping = self.stopping.load(Ordering::SeqCst);
+            if stopping && copies.is_empty() {
+                return;
+            }
             let now = self.clock.now();
-            let (jobs, due) = {
+            let (jobs, due) = if stopping {
+                (Vec::new(), None)
+            } else {
                 let mut queue = self.queue();
                 (
                     queue.start(now, self.config.copy_parallel.get()),

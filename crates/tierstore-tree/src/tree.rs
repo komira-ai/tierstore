@@ -6,12 +6,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tierstore_fetch_api::clock::Clock;
 use tierstore_fetch_api::engine::WaitOutcome;
-use tierstore_fetch_api::ids::{ByteRange, ClientId, TreeRef};
+use tierstore_fetch_api::entry::EntryStore;
+use tierstore_fetch_api::ids::{ByteRange, CellRun, ClientId, TreeRef};
 use tierstore_fetch_api::list::NodeIndex;
-use tierstore_fetch_api::page::CELL_SHIFT;
+use tierstore_fetch_api::page::{CELL_SHIFT, epoch_of, groups_of};
 use tierstore_metrics::FirstTouch;
 use tierstore_metrics::labels::Ready;
-use tierstore_mount_client::{Attempt, OpenSpec, Pack, PackClient};
+use tierstore_mount_client::{Attempt, OpenSpec, Pack, PackClient, PackView};
 use tokio::sync::watch;
 
 use crate::error::TreeError;
@@ -48,6 +49,30 @@ impl fmt::Debug for TouchMetrics {
     }
 }
 
+/// Where a tree stamps the recency of the reads it serves (7): the entry store that serves its
+/// packs, and the injected clock.
+///
+/// A served read stamps every 16-cell group it covered with the clock's time
+/// ([`Entry::touch`](tierstore_fetch_api::entry::Entry::touch): the group's touch epoch and the
+/// entry's last use), which the evictor orders by. The stamp is written through the store's entry,
+/// which holds the state page's writable mapping; the mount maps the page read-only and only reads
+/// it, to skip a group whose epoch is already the clock's second or later. So a read costs at most
+/// one stamp per group per second, and none on a group read in the same second before, counted in
+/// [`TreeStats::stamped`].
+#[derive(Clone)]
+pub struct Recency {
+    /// The store whose entries serve the tree's packs: the mount protocol server's own.
+    pub entries: Arc<dyn EntryStore>,
+    /// The injected clock a read is stamped on.
+    pub clock: Arc<dyn Clock>,
+}
+
+impl fmt::Debug for Recency {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Recency").finish_non_exhaustive()
+    }
+}
+
 /// The counts of a tree since it was opened.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TreeStats {
@@ -67,6 +92,9 @@ pub struct TreeStats {
     pub first_touch_ready: u64,
     /// First reads of a cell that found it not `present` (`first_touch_total{ready="no"}`).
     pub first_touch_unready: u64,
+    /// Groups a served read stamped with the clock's time ([`Recency`]): at most one per group per
+    /// second, the writes recency adds to the read path.
+    pub stamped: u64,
     /// Whether the tree is lost.
     pub lost: bool,
 }
@@ -80,6 +108,7 @@ struct Counts {
     waiting: AtomicU64,
     first_touch_ready: AtomicU64,
     first_touch_unready: AtomicU64,
+    stamped: AtomicU64,
 }
 
 /// A pack of the tree, opened, and which of its cells this session has read.
@@ -112,6 +141,7 @@ pub struct Tree {
     lost_tx: watch::Sender<bool>,
     counts: Counts,
     touches: Option<TouchMetrics>,
+    recency: Option<Recency>,
     /// Set by the first served read, which `first_read_seconds` samples.
     first_read: AtomicBool,
 }
@@ -157,6 +187,7 @@ impl Tree {
             lost_tx: watch::Sender::new(false),
             counts: Counts::default(),
             touches: None,
+            recency: None,
             first_read: AtomicBool::new(false),
         })
     }
@@ -165,6 +196,13 @@ impl Tree {
     #[must_use]
     pub fn with_touch_metrics(mut self, touches: TouchMetrics) -> Self {
         self.touches = Some(touches);
+        self
+    }
+
+    /// The tree, stamping the recency of the reads it serves through `recency` from now on.
+    #[must_use]
+    pub fn with_recency(mut self, recency: Recency) -> Self {
+        self.recency = Some(recency);
         self
     }
 
@@ -204,6 +242,7 @@ impl Tree {
             waiting: c.waiting.load(Ordering::Relaxed),
             first_touch_ready: c.first_touch_ready.load(Ordering::Relaxed),
             first_touch_unready: c.first_touch_unready.load(Ordering::Relaxed),
+            stamped: c.stamped.load(Ordering::Relaxed),
             lost: self.is_lost(),
         }
     }
@@ -234,6 +273,36 @@ impl Tree {
         }
     }
 
+    /// Stamps the recency of a served read of `range` of `slot`'s pack, whose cells were checked in
+    /// `view` ([`Recency`]): every group the range covers whose epoch the page shows before the
+    /// clock's second, through the store's entry of the pack. Nothing if the tree has no recency or
+    /// the store has no entry of the pack.
+    fn stamp(&self, slot: &Slot, view: &PackView, range: ByteRange) {
+        let Some(recency) = &self.recency else {
+            return;
+        };
+        let now_ms = recency.clock.now_ms();
+        let epoch = epoch_of(now_ms);
+        // A group past the page is never stale (the range is inside the pack the page is of).
+        let mut stale = range
+            .cells(CELL_SHIFT)
+            .and_then(groups_of)
+            .into_iter()
+            .flat_map(CellRun::cells)
+            .filter(|group| view.epoch(*group).unwrap_or(epoch) < epoch)
+            .peekable();
+        if stale.peek().is_none() {
+            return;
+        }
+        let Some(entry) = recency.entries.get(slot.pack.id()) else {
+            return;
+        };
+        for group in stale {
+            entry.touch(now_ms, group);
+            self.counts.stamped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Samples `first_read_seconds` at the tree's first served read: the clock's time since the
     /// provider's Prepare (0 if the clock reads earlier).
     fn served(&self) {
@@ -255,11 +324,14 @@ impl Tree {
     /// 3. the stage reads the bytes from the pack's data descriptor;
     /// 4. the post-read recheck loads every covered cell again: if one is no longer `present`,
     ///    the bytes are discarded unserved, the counters lowered, and the read parks;
-    /// 5. the bytes are committed, then the counters lowered.
+    /// 5. the bytes are committed, the recency of every covered group stamped ([`Recency`]), then
+    ///    the counters lowered.
     ///
     /// A read at or past the end of the file is [`ReadStep::Empty`]; a read past it is cut to it.
-    /// Runs inline with no wait and no lock: on a FUSE reader thread, the stage's `pread` or
-    /// `splice` of `present` cells is the only I/O.
+    /// Runs inline with no wait and no lock of its own: on a FUSE reader thread, the stage's `pread`
+    /// or `splice` of `present` cells is the only I/O. A tree with a [`Recency`] also looks the
+    /// pack's entry up in the store (which may lock the store's map) on a read that covers a group
+    /// not stamped this second, and writes its stamps.
     pub fn read<S: Stage>(&self, file: NodeIndex, offset: u64, size: u32, stage: S) -> ReadStep<S> {
         if self.is_lost() {
             return ReadStep::Failed(stage, ReadFailure::Lost);
@@ -321,6 +393,7 @@ impl Tree {
         };
         if guard.recheck() {
             let committed = staged.commit();
+            self.stamp(slot, guard.view(), range);
             drop(guard);
             self.counts.served.fetch_add(1, Ordering::Relaxed);
             self.served();

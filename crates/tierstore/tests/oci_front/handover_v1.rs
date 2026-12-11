@@ -20,6 +20,7 @@ use bytes::Bytes;
 use objstore_s3::s3::fake::FakeS3;
 use objstore_s3::s3::{Addressing, Credentials, S3Config, S3Store};
 use objstore_s3::{Capabilities, ObjectKey, ObjectStore};
+use tierstore_testkit::port::Lent;
 
 use crate::cache_node::{Launch, Node, counter, pattern, pull_whole_at, seed};
 use crate::client::Conn;
@@ -69,16 +70,12 @@ const FILL: [&str; 4] = [
 /// The key a client puts through the read-only instance.
 const WRITTEN: &str = "oci/written-beside-the-holder";
 
-/// Two ports, one for each front, that are free on the wildcard of both families when this
-/// returns: each is found by a socket on `[::]` (on Linux with the default
-/// `net.ipv6.bindv6only = 0` it holds the IPv4 port as well), and both are held until both are
-/// found, so they differ. The node binds them itself, so the sockets cannot be handed over (see
-/// `tierstore_testkit::port`).
-fn free_ports() -> (u16, u16) {
-    let bind = || TcpListener::bind("[::]:0").expect("a port on [::]");
-    let (s3, oci) = (bind(), bind());
-    let port = |probe: &TcpListener| probe.local_addr().expect("an address").port();
-    (port(&s3), port(&oci))
+/// Two ports, one for each front, lent to the node: each is held on the wildcard of IPv4 and,
+/// where the number is free there, of IPv6, for as long as its `Lent` lives, and the two differ.
+/// The node binds them itself, with `SO_REUSEADDR`, so the caller keeps both values until the
+/// node is gone (see `tierstore_testkit::port`).
+fn free_ports() -> (Lent, Lent) {
+    (Lent::new(), Lent::new())
 }
 
 /// The two wildcard addresses on `port`, the IPv6 one first.
@@ -426,7 +423,9 @@ async fn handover_v1_is_listed_with_the_three_behaviours_it_promises() {
         "{before:?}"
     );
 
-    let ports = free_ports();
+    // Lent until the end of the test, after the node is gone.
+    let lent = free_ports();
+    let ports = (lent.0.port(), lent.1.port());
     let mut launch = Launch::loopback(SETTLE);
     launch.listen = wildcards(ports.0);
     launch.oci_listen = wildcards(ports.1);

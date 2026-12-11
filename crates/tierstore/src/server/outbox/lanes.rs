@@ -161,6 +161,27 @@ impl<F: LaneFiles> Lanes<F> {
         lock(&self.pool).waiting
     }
 
+    /// The lane files whose sync failed, in the round of the group commit that failed: none
+    /// while no sync failed. Once one failed, the lanes take no record until the process
+    /// restarts.
+    pub(crate) fn failed_files(&self) -> Vec<LaneName> {
+        self.commit.failed_files()
+    }
+
+    /// Reads the record `stored` back and checks it: its header and trailer as a replay does
+    /// (their framing and CRC, and the trailer's sequence number, length, SHA-256 and outcome
+    /// those of `stored`), and its body as a read does (each chunk's CRC32C, the length and the
+    /// SHA-256).
+    ///
+    /// # Errors
+    /// The first check that failed, or a read of the file that failed.
+    pub(crate) fn check(&self, stored: &Stored) -> Result<(), LaneError> {
+        super::replay::check(&self.files, stored)?;
+        let mut body = self.body(stored);
+        while body.next_chunk()?.is_some() {}
+        Ok(())
+    }
+
     /// The files lanes moved off since the last call, each with its length: no record is
     /// written to them again, so their owner may remove each once its records have passed.
     pub(crate) fn take_left(&self) -> Vec<(LaneName, u64)> {
@@ -173,6 +194,15 @@ impl<F: LaneFiles> Lanes<F> {
     pub(crate) fn with_next_seq<T>(&self, with: impl FnOnce(u64) -> T) -> T {
         let next = lock(&self.next_seq);
         with(*next)
+    }
+
+    /// Syncs every lane file written so far, through the group commit (a record of `page`
+    /// included): what a hand-over of the cache lock does before it passes the lock (6.5).
+    ///
+    /// # Errors
+    /// [`LaneError::SyncFailed`] when a sync failed, now or before.
+    pub(crate) fn sync_written(&self) -> Result<(), LaneError> {
+        self.commit.sync_written(&self.files)
     }
 
     /// Makes spare lane files until there are as many as lanes, and syncs the directory once;

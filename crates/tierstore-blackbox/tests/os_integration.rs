@@ -193,6 +193,75 @@ fn a_line_without_an_address_is_no_start_line() {
     assert!(out.contains("--small-disk"), "{out}");
 }
 
+/// A shell that leaves a `cat` in the background, which holds the shell's standard output open
+/// until the input the test gives it is closed, prints `line` and ends with 0.
+fn held(line: &str) -> Command {
+    let mut shell = Command::new("/bin/sh");
+    shell
+        .arg("-c")
+        .arg(format!("exec 3<&0; cat <&3 & echo '{line}'"));
+    shell
+}
+
+/// Asserts that a program is seen to end by its exit, not by the close of its standard output: a
+/// program whose output another process still holds open (a background `cat` it left, which ends
+/// only when the test closes its input) and which ends after a line with no address ended before
+/// its start line, with its status, its line in its log; and that one that so ends right after
+/// its start line is started all the same.
+#[test]
+fn a_program_that_ends_while_another_holds_its_output_is_seen_to_end() {
+    let (dir, _) = scratch("os-held");
+    let (input, holding) = std::io::pipe().unwrap();
+    let ended = Process::start_with_stdin(
+        held("usage: no address here"),
+        "held",
+        dir.path(),
+        WAIT,
+        input.into(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        ended.to_string(),
+        "held ended before it printed its start line (exit status: 0); see held.err"
+    );
+    let out = std::fs::read_to_string(dir.path().join("held.out")).unwrap();
+    assert_eq!(out, "usage: no address here\n");
+    drop(holding);
+
+    let (input, holding) = std::io::pipe().unwrap();
+    let started = Process::start_with_stdin(
+        held("listen=127.0.0.1:1 held"),
+        "started",
+        dir.path(),
+        WAIT,
+        input.into(),
+    )
+    .unwrap();
+    assert_eq!(started.line(), "listen=127.0.0.1:1 held");
+    assert_eq!(started.listen(), "127.0.0.1:1");
+    drop(holding);
+}
+
+/// Asserts that a program that closes its standard output and runs on has not ended: it is killed
+/// when its time is up, and named, whatever that time (the shell's own `read` waits on the input
+/// the test gives it, which stays open, so it never ends by itself; no program it runs looks at the
+/// closed output, as a `cat` that checks its output at start would).
+#[test]
+fn a_program_that_closes_its_output_and_runs_on_is_killed_at_its_time() {
+    let (dir, _) = scratch("os-closed");
+    let mut closed = Command::new("/bin/sh");
+    closed.arg("-c").arg("exec >&-; read line");
+    let (input, holding) = std::io::pipe().unwrap();
+    let waited = Duration::from_millis(200);
+    let refused =
+        Process::start_with_stdin(closed, "closed", dir.path(), waited, input.into()).unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "closed printed no start line within 200ms, and was killed; see closed.err"
+    );
+    drop(holding);
+}
+
 /// Asserts that a program given no time for its start line, or none to end after SIGTERM, is
 /// dealt with all the same: started, or killed and named; and ended, by the SIGTERM or by the
 /// SIGKILL that follows it. Which of the two comes first is the machine's, not the test's.

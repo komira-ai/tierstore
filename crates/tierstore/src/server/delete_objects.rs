@@ -5,7 +5,8 @@
 //! level, `hot` or `cold` is a barrier, as a single delete of it is: it is sent once the records of
 //! its order group and of its key, committed before the call arrived, have passed, and is
 //! `SlowDown` when the barrier gives up. A key with a record in the outbox whose delete is neither
-//! is `SlowDown`: its delete through would go around the record.
+//! is `SlowDown`: its delete through would go around the record. So is the delete of a key under
+//! an open prefix in a process that does not own the outbox (it does not hold the cache lock).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -25,9 +26,9 @@ use super::Server;
 use super::detached::detached;
 use super::digests::Algorithm;
 use super::ops::ack::{Barrier, WriteBehind, barrier_of, behind_of};
-use super::ops::behind::gave_up;
+use super::ops::behind::{gave_up, not_owner};
 use super::ops::placed::read_only;
-use super::outbox::node::{Reserve, Slot};
+use super::outbox::node::{Reserve, Slot, held_back};
 use super::reply::{Answer, S3Error, xml_answer};
 use super::request::{BoxError, Check, Reader};
 use super::xml::{self, Outcome};
@@ -55,8 +56,12 @@ enum Way {
     /// Through the backend, once the records up to this number of the barrier's group and of the
     /// key have passed.
     Ordered(Barrier, Seq),
-    /// Nowhere: the key has a record in the outbox that a delete through would go around.
-    Held,
+    /// Nowhere, for the reason given: the key has a record in the outbox that a delete through
+    /// would go around, and the outbox takes no other; or the outbox is at its budget and the
+    /// upstream refuses its copies.
+    Refused(String),
+    /// Nowhere: the key is under this open prefix, and another process owns the outbox.
+    NotOwner(String),
 }
 
 /// The outcome of the delete of one key.
@@ -73,30 +78,21 @@ async fn delete_one(backend: &dyn crate::Backend, key: &str, way: Way) -> Outcom
             let scope = Scope::Group(barrier.group);
             match outbox.barrier(&scope, Some(key), upto, wait).await {
                 Ok(_) => backend.delete(key).await,
-                Err(gave) => {
-                    let refusal = gave_up(key, &gave, wait);
-                    return Outcome::Failed {
-                        code: refusal.code(),
-                        message: refusal.message().to_owned(),
-                    };
-                }
+                Err(gave) => return told(&gave_up(key, &gave, wait)),
             }
         }
-        Way::Held => {
-            let why = format!("{key} has a write behind that has not reached the upstream yet");
-            Err(Error::SlowDown(why))
-        }
+        Way::Refused(why) => return told(&S3Error::slow_down(why)),
+        Way::NotOwner(prefix) => Err(not_owner(key, &prefix)),
     };
     match deleted {
         Ok(()) => Outcome::Deleted,
-        Err(error) => failed(error),
+        Err(error) => told(&S3Error::from(error)),
     }
 }
 
-/// The outcome a failed call is told as: the code and the text a single delete of the key gives.
+/// The outcome a refusal is told as: the code and the text a single delete of the key gives.
 /// What the store said goes to the log, as it does for a single call.
-fn failed(error: Error) -> Outcome {
-    let refusal = S3Error::from(error);
+fn told(refusal: &S3Error) -> Outcome {
     if let Some(why) = refusal.detail() {
         tracing::warn!("tierstore: DeleteObjects: a key failed: {why}");
     }
@@ -217,11 +213,16 @@ impl Server {
     /// Where the delete of `key` goes: behind where its policy's level and the outbox say so,
     /// and after its barrier where it is one.
     fn way_of(&self, key: &str) -> Way {
+        let cache = self.config.cache.as_ref();
+        if let Some(open) = cache.and_then(|cache| cache.unowned_open(key)) {
+            return Way::NotOwner(open.prefix.clone());
+        }
         if let Some(write) = behind_of(&self.config, key, None) {
-            return match write.outbox.reserve(key) {
+            return match write.outbox.reserve(&write.behind, key) {
                 Reserve::Behind(slot) => Way::Behind(write, slot),
-                Reserve::Held => Way::Held,
+                Reserve::Refused(why) => Way::Refused(why),
                 Reserve::Through => Way::Through,
+                Reserve::NotOwner => Way::NotOwner(write.behind.open.prefix),
             };
         }
         if let Some(barrier) = barrier_of(&self.config, key, None) {
@@ -229,7 +230,7 @@ impl Server {
             return Way::Ordered(barrier, upto);
         }
         match self.outbox() {
-            Some(outbox) if outbox.has_record(key) => Way::Held,
+            Some(outbox) if outbox.has_record(key) => Way::Refused(held_back(key)),
             _ => Way::Through,
         }
     }
@@ -239,7 +240,7 @@ impl Server {
 /// tree (`placed`) or a version id is refused for that key alone.
 fn plan(object: &xml::DeleteObject, placed: bool) -> Plan {
     if is_reserved(&object.key) {
-        return Plan::Refuse(failed(Error::Reserved(object.key.clone())));
+        return Plan::Refuse(told(&S3Error::from(Error::Reserved(object.key.clone()))));
     }
     if placed {
         let refused = read_only();

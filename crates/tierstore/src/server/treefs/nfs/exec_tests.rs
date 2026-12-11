@@ -9,6 +9,8 @@
 use std::os::fd::AsFd as _;
 use std::path::PathBuf;
 
+use tierstore_testkit::port::Lent;
+
 use super::super::fixtures::{EPOCH, RUN, attached, endless};
 use super::super::wire_client::{Client, Dec, Enc, NFS, READ};
 use super::handoff_tests::{getattr, handing, lookup, me, running};
@@ -179,12 +181,25 @@ async fn the_next_image_serves_the_handed_sockets_and_finds_its_mount() {
 /// start with the reason and closes what it was handed, and that the start launchd makes next,
 /// without the offer, binds the same address itself (the refused socket is closed) and finds the
 /// mount the old image left: it runs no mount command but the look, and the clients' mount reaches
-/// it with the handles of before.
+/// it with the handles of before. The old image serves on a lent port, which the cold start binds
+/// again.
 #[tokio::test]
 async fn an_offer_the_new_image_refuses_starts_it_cold_on_the_same_addresses_and_mount() {
     let (rig, digest) = attached("nfs-exec-refused");
-    let (old, client, root, _) = running(&rig).await;
+    let lent = Lent::new();
+    let old = Running::start(
+        (&handing(&rig, lent.port()), &rig.calls()),
+        Recorder::new(true),
+        euid(),
+        Some(endless()),
+        EPOCH,
+    )
+    .await
+    .unwrap();
     let address = old.address;
+    assert_eq!(address, lent.addr());
+    let mut client = Client::connect(address).await;
+    let root = client.mount("/").await;
     drop(client);
     let end = handed_end(old.hand_to_image().await.unwrap()).await;
 

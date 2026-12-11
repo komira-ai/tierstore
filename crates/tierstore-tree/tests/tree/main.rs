@@ -18,5 +18,6 @@ mod support;
 mod changed;
 mod open;
 mod read;
+mod recency;
 mod rig;
 mod wait;

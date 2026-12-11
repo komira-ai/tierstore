@@ -3,7 +3,7 @@
 //! `tests/os_integration.rs`).
 
 use super::*;
-use crate::start_line::listen_of;
+use tierstore_testkit::dir::TestDir;
 
 /// Asserts that the address of a start line is the word after `listen=`, wherever the word is,
 /// for tierstore's line and fake-s3's, and that a line with no such word, or an empty one, names
@@ -96,4 +96,54 @@ fn a_fill_stops_at_any_other_failure() {
     assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     // The disk of these tests keeps nothing back.
     assert!(disk(1, 1, || Ok(0)).flush().is_ok());
+}
+
+/// Lines told to a log of the test: what the log holds, and what was told.
+fn told(feed: &[&[u8]], end: bool) -> (String, Vec<Heard>) {
+    let dir = TestDir::under(std::env::temp_dir(), "blackbox-lines");
+    let path = dir.path().join("x.out");
+    let (sent, heard) = mpsc::channel();
+    let mut lines = Lines {
+        log: File::create(&path).unwrap(),
+        pending: Vec::new(),
+        sent: Some(sent),
+    };
+    for bytes in feed {
+        lines.feed(bytes);
+    }
+    if end {
+        lines.ended();
+    }
+    drop(lines);
+    (
+        std::fs::read_to_string(&path).unwrap(),
+        heard.into_iter().collect(),
+    )
+}
+
+/// Asserts that a line is taken at its newline, however the bytes come (a line split across reads,
+/// two lines in one read, a `\r\n` end, bytes that are not UTF-8); that a last line with no
+/// newline is taken at the end; that only the first line with a `listen=` word is told, as the
+/// start line with its address; and that the end is told only when no start line was.
+#[test]
+fn a_line_is_taken_at_its_end_and_only_the_first_start_line_is_told() {
+    let start = |line: &str, listen: &str| Heard::Start(line.to_owned(), listen.to_owned());
+    let (log, heard) = told(
+        &[b"usa", b"ge\r\nx listen=1:2 y\nlisten=3:4\n", b"\xff end"],
+        true,
+    );
+    assert_eq!(log, "usage\nx listen=1:2 y\nlisten=3:4\n\u{fffd} end\n");
+    assert_eq!(heard, [start("x listen=1:2 y", "1:2")]);
+
+    let (log, heard) = told(&[b"no address\nlisten=5:6"], true);
+    assert_eq!(log, "no address\nlisten=5:6\n");
+    assert_eq!(heard, [start("listen=5:6", "5:6")]);
+
+    let (log, heard) = told(&[b"no address\n", b"half"], true);
+    assert_eq!(log, "no address\nhalf\n");
+    assert_eq!(heard, [Heard::Ended]);
+
+    let (log, heard) = told(&[b"half"], false);
+    assert_eq!(log, "");
+    assert_eq!(heard, []);
 }
