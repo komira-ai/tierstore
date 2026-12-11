@@ -41,8 +41,9 @@
 # komira main at the commit below, which has the packages src/ needs (`toml` for src/tierstore_config)
 # and komira-ai/komira#2605, whose tools/build/mojo/cxx.bzl loads under the buck2 release farm.yml
 # installs (2026-11-15).
-# komira's own .buckconfig pins buildrules at an ancestor of the commit above, whose Mojo and mopm rules are
-# the same; only the pin above is read (buildrules is one cell, and the root's pin wins). A bump is one
+# komira's own .buckconfig pins buildrules at an ancestor of the commit above; the commits between them only
+# add to the Mojo and mopm rules (a newer unit-graph format, new pins), and change none that komira's
+# packages use. Only the pin above is read (buildrules is one cell, and the root's pin wins). A bump is one
 # change: this line, and toolchains/mojo_pins.bzl and mopm_pins.bzl from komira's
 # tools/build/cells/toolchains/ at the new commit.
 [external_cell_komira]
