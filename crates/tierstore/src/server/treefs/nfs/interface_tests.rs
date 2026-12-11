@@ -19,6 +19,7 @@ use futures::future::BoxFuture;
 use nfsserve::tcp::NFSTcpListener;
 use objstore_s3::{ByteRange as ObjectRange, ObjectKey, ObjectStore as _};
 use tierstore_testkit::dir::TestDir;
+use tierstore_testkit::port::Lent;
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 use tracing::Level;
@@ -299,12 +300,14 @@ async fn the_start_on_macos_serves_the_fs_interface_over_nfs_from_the_nodes_cach
 
 /// Asserts that a start after a crash, with the mount the crashed process made still up, makes no
 /// second mount: it lists the mounts, finds the export mounted from the address it serves on, and
-/// serves the clients' mount there (a handle the client got before the crash is answered).
+/// serves the clients' mount there (a handle the client got before the crash is answered). The
+/// first node serves on a lent port, which the restart binds again after the crash.
 /// Catches a restart that mounts again over a mount the jobs hold.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restart_with_the_mount_up_makes_no_second_mount() {
     let node = NfsNode::new("nfs-one-restart");
-    let settings = node.settings("127.0.0.1:0", "127.0.0.1:0");
+    let lent = Lent::new();
+    let settings = node.settings("127.0.0.1:0", &lent.addr().to_string());
     let runner = Recorder::new(true);
     let upstream: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
     let system = node.service(&settings, &runner, handle);
@@ -317,6 +320,7 @@ async fn a_restart_with_the_mount_up_makes_no_second_mount() {
     );
     within("the first serves", &mut first.bound).await.unwrap();
     let port = runner.mounted_port().unwrap();
+    assert_eq!(port, lent.port());
     let mut client = Client::connect(loopback(port)).await;
     let top = client.mount("/").await;
     drop(client);

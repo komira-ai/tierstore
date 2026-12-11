@@ -11,8 +11,10 @@
 //!   binary runs.
 //! - [`Reserved`]: a port held until the test is ready, and then turned into the
 //!   listener (no second bind, so nothing can come between).
-//! - [`own_loopback_port`]: for a port a *child process* or code that binds by itself
-//!   will bind, so no socket can be handed over.
+//! - [`Lent`]: a port for code that binds it by itself (a server given the address in
+//!   its settings, a child process), as often as it likes: held from every bind of
+//!   port 0 for as long as the value lives, and still bound by a listener that sets
+//!   `SO_REUSEADDR`, as `std`, tokio, tierstore's own listeners and Go's do.
 //!
 //! # What holds a port and refuses
 //!
@@ -32,15 +34,27 @@
 //!   with `EADDRINUSE`. A bind of exactly that number *with* `SO_REUSEADDR` (what
 //!   `std` does) succeeds on macOS, so a test that probes by hand uses [`is_taken`].
 //!   (Connecting the socket to its own address, which would need no peer, is
-//!   refused by macOS with `EINVAL`.) [`Reserved::listen`] has to drop that socket
-//!   and its peer and bind the listener; between the two a thief would need to draw
-//!   exactly that number from the kernel's random ephemeral range within
-//!   microseconds (on Linux the socket itself listens and there is no gap).
+//!   refused by macOS with `EINVAL`.) A connected socket cannot listen, so
+//!   [`Reserved::listen`] binds the listener beside it, with `SO_REUSEADDR`, and only
+//!   then drops it and its peer: the port is never free in between (on Linux the
+//!   socket itself listens).
+//!
+//! # How a lent port is held
+//!
+//! - Linux: by a socket bound to the wildcard address `0.0.0.0` (and one on `[::]`, for
+//!   IPv6 only), with `SO_REUSEADDR`, that never listens. A bind of port 0 and a
+//!   connection's source port count any socket bound to a port as a conflict, so they
+//!   skip it, on every address of the host; a bind of exactly that number with
+//!   `SO_REUSEADDR`, on the wildcard or on any one address, is let through beside a
+//!   socket with `SO_REUSEADDR` that does not listen, and may listen. Nothing listens
+//!   on the holder, so a connection to the port while no listener is bound is refused.
+//! - macOS: by the connected sockets of a [`Reserved`] (on `127.0.0.1` and `::1`), which
+//!   a bind with `SO_REUSEADDR` passes, as said above.
 //!
 //! The tests below prove the behaviour on the platform they run on, macOS included.
 
 use std::fmt::Display;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::os::fd::OwnedFd;
 use std::sync::{Mutex, PoisonError};
 
@@ -96,16 +110,17 @@ impl Reserved {
         let fd = self.v4.fd;
         #[cfg(not(target_os = "linux"))]
         let fd = {
-            // A connected socket cannot listen: release it and its peer and bind the listener
-            // (SO_REUSEADDR for the closing connection's leftover state).
+            // A connected socket cannot listen: the listener is bound beside it (a bind with
+            // SO_REUSEADDR passes a connected owner), and only then are it and its peer
+            // released, so the port is never free in between.
             let addr = self.addr();
-            drop(self.v4);
             let fd = must(
                 net::socket(AddressFamily::INET, SocketType::STREAM, None),
                 "socket",
             );
             must(net::sockopt::set_socket_reuseaddr(&fd, true), "reuseaddr");
             must(net::bind(&fd, &addr), "bind the held port");
+            drop(self.v4);
             fd
         };
         must(net::listen(&fd, 128), "listen");
@@ -125,6 +140,102 @@ impl Default for Reserved {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// A loopback port lent to code that binds it by itself: no bind of port 0 and no
+/// connection's source port takes it while this value lives, and a listener that sets
+/// `SO_REUSEADDR` binds it, as often as it is started again (see the module docs).
+///
+/// On Linux the number is held on every address of the host, so a server may bind it on
+/// `127.0.0.1`, on another address of `127.0.0.0/8` or on the wildcard; the IPv6 side is
+/// held too when the number is free there (best effort, as for [`Reserved`]). On macOS
+/// it is held on `127.0.0.1` and, best effort, `::1`.
+#[derive(Debug)]
+pub struct Lent {
+    // Held for its lifetime only.
+    _v4: Held,
+    _v6: Option<Held>,
+    port: u16,
+}
+
+impl Lent {
+    /// Holds a fresh port for code that will bind it by itself.
+    ///
+    /// # Panics
+    /// If the socket cannot be made or bound: a test cannot go on without a port.
+    #[must_use]
+    pub fn new() -> Self {
+        let v4 = must(
+            lent_socket(SocketAddr::from((LENT_V4, 0))),
+            "bind a lent port",
+        );
+        let port = local_port(&v4.fd);
+        let v6 = lent_socket(SocketAddr::from((LENT_V6, port))).ok();
+        Self {
+            _v4: v4,
+            _v6: v6,
+            port,
+        }
+    }
+
+    /// The port number.
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// The port on `127.0.0.1`.
+    #[must_use]
+    pub fn addr(&self) -> SocketAddr {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, self.port))
+    }
+}
+
+impl Default for Lent {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The IPv4 address a lent port is held on: the wildcard, which every address of the host
+/// conflicts with when the kernel picks a port.
+#[cfg(target_os = "linux")]
+const LENT_V4: Ipv4Addr = Ipv4Addr::UNSPECIFIED;
+
+/// The IPv6 address a lent port is held on: the wildcard, for IPv6 only.
+#[cfg(target_os = "linux")]
+const LENT_V6: Ipv6Addr = Ipv6Addr::UNSPECIFIED;
+
+/// The IPv4 address a lent port is held on: the one a [`Reserved`] holds.
+#[cfg(not(target_os = "linux"))]
+const LENT_V4: Ipv4Addr = Ipv4Addr::LOCALHOST;
+
+/// The IPv6 address a lent port is held on: the one a [`Reserved`] holds.
+#[cfg(not(target_os = "linux"))]
+const LENT_V6: Ipv6Addr = Ipv6Addr::LOCALHOST;
+
+/// The socket that holds a lent `addr` on Linux: bound with `SO_REUSEADDR` (and
+/// `IPV6_V6ONLY` for IPv6, so the two families are held apart) and never listening.
+#[cfg(target_os = "linux")]
+fn lent_socket(addr: SocketAddr) -> rustix::io::Result<Held> {
+    let family = if addr.is_ipv4() {
+        AddressFamily::INET
+    } else {
+        AddressFamily::INET6
+    };
+    let fd = net::socket(family, SocketType::STREAM, None)?;
+    net::sockopt::set_socket_reuseaddr(&fd, true)?;
+    if addr.is_ipv6() {
+        net::sockopt::set_ipv6_v6only(&fd, true)?;
+    }
+    net::bind(&fd, &addr)?;
+    Ok(Held { fd, _peer: None })
+}
+
+/// The socket that holds a lent `addr` elsewhere: the connected one of a [`Reserved`].
+#[cfg(not(target_os = "linux"))]
+fn lent_socket(addr: SocketAddr) -> rustix::io::Result<Held> {
+    connected_socket(addr)
 }
 
 /// A socket bound to `addr`, never listening and without `SO_REUSEADDR`.
@@ -202,7 +313,8 @@ fn local_port(fd: &OwnedFd) -> u16 {
 /// socket (the owner of a [`Reserved`] there), so the check is a bind without it,
 /// which fails with `EADDRINUSE`; what keeps the other binders away on macOS is that
 /// the kernel does not give an owned port to a bind of port 0 or to a connection's
-/// source port.
+/// source port. A [`Lent`] port is not taken by this check on Linux: a bind with
+/// `SO_REUSEADDR` is the one it lets through.
 #[must_use]
 pub fn is_taken(addr: SocketAddr) -> bool {
     cannot_bind(addr)
@@ -233,55 +345,6 @@ pub fn dead_addr() -> SocketAddr {
         .unwrap_or_else(PoisonError::into_inner)
         .push(held);
     addr
-}
-
-/// An address of this call's own, with a port nothing listens on yet, for a port that
-/// code outside the test (a child process, a function that binds for itself) will bind
-/// and the test cannot hold.
-///
-/// A port number probed on `127.0.0.1` is free only until a test binding
-/// `127.0.0.1:0`, or a connection's source port, takes it. So on Linux the address is
-/// a loopback address of this call's own (127 and three more bytes: the
-/// whole loopback block is the host's own there) that nothing else binds, with a port
-/// probed on it; the one thing that could take the port is a process that chose the
-/// same address. Elsewhere (macOS has only `127.0.0.1`) this is a probed port on
-/// `127.0.0.1` and the window stays; there, prefer [`Reserved::listen`].
-///
-/// # What the address guarantees (Linux)
-/// The address is per process and per call: it is derived from the process id and a
-/// counter of this process's calls (`pid * 16 + call`, kept to 23 bits). Two calls in
-/// one process never share an address. Two concurrent test processes can share one
-/// only if their pids are congruent modulo 2^19 (524288) and they are at the same call
-/// number; with the counter under 15 no other pair of inputs gives the same address.
-/// On other platforms every call returns `127.0.0.1` with a probed port, so nothing
-/// above holds there.
-///
-/// # Panics
-/// After 15 calls in one process, or if no socket can be bound.
-#[must_use]
-pub fn own_loopback_port() -> SocketAddr {
-    let ip = own_loopback_ip();
-    let probe = must(TcpListener::bind(SocketAddr::new(ip, 0)), "bind");
-    must(probe.local_addr(), "addr")
-}
-
-#[cfg(target_os = "linux")]
-fn own_loopback_ip() -> IpAddr {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static CALLS: AtomicU32 = AtomicU32::new(0);
-    let call = CALLS.fetch_add(1, Ordering::Relaxed);
-    assert!(call < 15, "more addresses than one process can tell apart");
-    // 23 bits of process and call number under a leading 1 bit: the second byte is
-    // never 0, so never the usual loopback address, and with a call number under 15
-    // the three bytes are never all ones (the block's broadcast address).
-    let host = ((std::process::id().wrapping_mul(16) + call) & 0x7F_FFFF) | 0x80_0000;
-    let [_, a, b, c] = host.to_be_bytes();
-    IpAddr::from([127, a, b, c])
-}
-
-#[cfg(not(target_os = "linux"))]
-fn own_loopback_ip() -> IpAddr {
-    IpAddr::from(Ipv4Addr::LOCALHOST)
 }
 
 #[cfg(test)]
@@ -359,29 +422,74 @@ mod tests {
         drop(held);
     }
 
-    /// Catches a probed port on the usual loopback address, which another test's
-    /// `127.0.0.1:0` bind can take (Linux; elsewhere only `127.0.0.1` exists).
-    ///
-    /// The helper promises an address that is not `127.0.0.1` and differs per call, not
-    /// that the probed port stays free: any socket may take that number after the probe.
-    /// So the test asserts the promise (the address) and the property it is for, that a
-    /// thief on `127.0.0.1` does not block the address, on ports the test holds itself.
+    /// Whether a bind of `addr` without `SO_REUSEADDR` is refused because the port is in
+    /// use: what a lent port must refuse (a bind with it is let through, by design).
+    fn held_from_others(addr: SocketAddr) -> bool {
+        matches!(bound_socket(addr), Err(rustix::io::Errno::ADDRINUSE))
+    }
+
+    /// Catches a lent port that the kernel could hand to another bind (a bind of the
+    /// number without `SO_REUSEADDR`, which the kernel's own choice of a port is stricter
+    /// than, fails while it is lent), one that answers while nothing listens, and one
+    /// that a listener with `SO_REUSEADDR` cannot bind, or cannot bind again after the
+    /// last one was closed: twice a listener binds it and is connected to, a second
+    /// listener on it is refused, and once it is closed the port is still held.
+    #[test]
+    fn a_lent_port_is_held_and_bound_again_by_each_listener() {
+        let lent = Lent::new();
+        let addr = lent.addr();
+        assert_eq!(addr.port(), lent.port());
+        assert!(held_from_others(addr), "a thief took the lent port");
+        let err = TcpStream::connect(addr).expect_err("refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused, "{err}");
+        for _ in 0..2 {
+            let listener = TcpListener::bind(addr).expect("a listener on the lent port");
+            TcpStream::connect(addr).expect("queued for the listener");
+            assert!(
+                TcpListener::bind(addr).is_err(),
+                "two listeners on one port"
+            );
+            drop(listener);
+            assert!(
+                held_from_others(addr),
+                "the port was let go with the listener"
+            );
+        }
+    }
+
+    /// Catches a lent port held on `127.0.0.1` alone (Linux, where all of
+    /// `127.0.0.0/8` is the host's): it is held on another loopback address too, and
+    /// listeners bind it there and on `127.0.0.1` at once.
     #[cfg(target_os = "linux")]
     #[test]
-    fn an_own_address_is_not_the_usual_loopback_and_is_stable() {
-        let a = own_loopback_port();
-        let b = own_loopback_port();
-        assert_ne!(a.ip(), IpAddr::from(Ipv4Addr::LOCALHOST));
-        assert!(a.ip().is_loopback());
-        assert_ne!(a.ip(), b.ip());
-        // A thief holds a number on 127.0.0.1; our address must still bind that number.
-        // Another process may hold it on a wildcard address, so a few fresh numbers are
-        // tried: a bounded retry, and the thief's number is held while we bind.
-        let bound = (0..8).any(|_| {
-            let thief = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("thief");
-            let port = thief.local_addr().expect("addr").port();
-            TcpListener::bind((a.ip(), port)).is_ok()
-        });
-        assert!(bound, "{} never bound next to a 127.0.0.1 thief", a.ip());
+    fn a_lent_port_is_held_on_every_loopback_address() {
+        let lent = Lent::default();
+        let beside = SocketAddr::from(([127, 0, 0, 2], lent.port()));
+        assert!(
+            held_from_others(beside),
+            "a thief took the lent port beside loopback"
+        );
+        let there = TcpListener::bind(beside).expect("a listener beside loopback");
+        let here = TcpListener::bind(lent.addr()).expect("and one on 127.0.0.1");
+        TcpStream::connect(beside).expect("queued beside loopback");
+        TcpStream::connect(lent.addr()).expect("queued on 127.0.0.1");
+        drop((there, here));
+    }
+
+    /// Catches a lent port held on IPv4 alone, or held on IPv6 for both families (Linux):
+    /// a bind of the number on `[::1]` without `SO_REUSEADDR` (which only an IPv6 holder
+    /// conflicts with) is refused, and a listener with it binds `[::1]` on the number
+    /// beside one on `0.0.0.0`. It needs IPv6
+    /// loopback, which the hosts that run this crate's tests have (ci.yml's runners; the
+    /// farm does not run them, see Cargo.toml).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lent_port_is_held_on_ipv6_apart_from_ipv4() {
+        let lent = Lent::new();
+        let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, lent.port()));
+        assert!(held_from_others(v6), "the lent port is not held on IPv6");
+        let v4 = TcpListener::bind((Ipv4Addr::UNSPECIFIED, lent.port())).expect("IPv4");
+        let one = TcpListener::bind(v6).expect("IPv6");
+        drop((v4, one));
     }
 }

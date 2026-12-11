@@ -5,6 +5,8 @@
 
 use std::net::SocketAddr;
 
+use tierstore_testkit::port::Lent;
+
 use super::super::config::NfsSettings;
 use super::super::fixtures::{EPOCH, attached, loopback, settings};
 use super::super::watch::Looked;
@@ -304,8 +306,13 @@ async fn a_mount_that_is_there_is_not_made_again() {
 #[tokio::test]
 async fn a_mount_made_from_another_address_is_cleared_and_made_again() {
     let (rig, _) = attached("nfs-restart-mounted-from");
+    let lent = Lent::new();
+    let lent_at = NfsSettings {
+        listen: lent.addr(),
+        ..loopback()
+    };
     let first = Running::start(
-        (&settings(&rig, loopback()), &rig.calls()),
+        (&settings(&rig, lent_at), &rig.calls()),
         Recorder::new(true),
         euid(),
         None,
@@ -317,7 +324,8 @@ async fn a_mount_made_from_another_address_is_cleared_and_made_again() {
     let noted = std::fs::read_to_string(rig.runtime.join("nfs-mounted")).unwrap();
     assert_eq!(noted, was.to_string());
     first.leave(Leaving::Signal).await.unwrap();
-    // The server the stop ended closes its socket when the runtime drops its task.
+    // The server the stop ended closes its socket when the runtime drops its task: the bind
+    // succeeds once that listener is closed, and the lent port keeps other tests off the number.
     while std::net::TcpListener::bind(was).is_err() {
         tokio::task::yield_now().await;
     }
@@ -339,7 +347,7 @@ async fn a_mount_made_from_another_address_is_cleared_and_made_again() {
     assert_eq!(kept.programs(), ["/sbin/mount"]);
     again.leave(Leaving::Signal).await.unwrap();
 
-    // Port 0 binds another port than `was`, which the stopped server has released.
+    // Port 0 binds another port than `was`, which the lent port holds.
     let stale = Recorder::mounted_at(&rig.mountpoint);
     let other = Running::start(
         (&settings(&rig, loopback()), &rig.calls()),
@@ -419,4 +427,74 @@ async fn a_mount_made_from_another_address_is_cleared_and_made_again() {
         Some(format!("not mounted: {point} ({unmounting})"))
     );
     drop(uncleared);
+}
+
+/// Asserts that a start touches nothing at the mount point before it serves: under a mount that
+/// goes on (no one serves it until this start does, so a `stat` of it would wait for this start's
+/// own serving, up to the mount's dead timeout) a mount point under a file, which a `mkdir` or a
+/// `stat` fails on, does not stop the start, which serves and lists the mounts and runs nothing
+/// else; that a start with nothing mounted makes a mount point that is not there and mounts it;
+/// and that one whose mount point cannot be made serves, not ready, naming the key, and mounts
+/// nothing. Catches a start that makes the mount point of the mount it takes over.
+#[tokio::test]
+async fn a_start_under_a_mount_touches_nothing_at_the_mount_point_before_it_serves() {
+    let (rig, _) = attached("nfs-restart-untouched");
+    let file = rig.dir.path().join("a-file");
+    std::fs::write(&file, "x").unwrap();
+    let under_file = crate::server::treefs::config::FsSettings {
+        mountpoint: file.join("mnt"),
+        ..settings(&rig, loopback())
+    };
+    let runner = Recorder::mounted_at(&under_file.mountpoint);
+    let running = Running::start(
+        (&under_file, &rig.calls()),
+        runner.clone(),
+        euid(),
+        None,
+        EPOCH,
+    )
+    .await
+    .unwrap();
+    assert_eq!(runner.programs(), ["/sbin/mount"]);
+    let mut client = Client::connect(running.address).await;
+    let _root = client.mount("/").await;
+    drop(client);
+    running.leave(Leaving::Signal).await.unwrap();
+
+    let missing = crate::server::treefs::config::FsSettings {
+        mountpoint: rig.dir.path().join("made/mnt"),
+        ..settings(&rig, loopback())
+    };
+    let runner = Recorder::new(true);
+    let running = Running::start(
+        (&missing, &rig.calls()),
+        runner.clone(),
+        euid(),
+        None,
+        EPOCH,
+    )
+    .await
+    .unwrap();
+    assert!(missing.mountpoint.is_dir());
+    assert_eq!(runner.programs(), ["/sbin/mount", "/sbin/mount_nfs"]);
+    running.leave(Leaving::Signal).await.unwrap();
+
+    let runner = Recorder::new(true);
+    let mut running = Running::start(
+        (&under_file, &rig.calls()),
+        runner.clone(),
+        euid(),
+        None,
+        EPOCH,
+    )
+    .await
+    .unwrap();
+    let point = under_file.mountpoint.display();
+    let problem = running.take_watch().unwrap().state.problem().unwrap();
+    assert!(
+        problem.starts_with(&format!("not mounted: {point} (fs.mountpoint {point}: ")),
+        "{problem}"
+    );
+    assert_eq!(runner.programs(), ["/sbin/mount"]);
+    running.leave(Leaving::Signal).await.unwrap();
 }

@@ -96,6 +96,9 @@ struct Held {
     released: usize,
     /// Whether a sync panics once let through.
     panicking: bool,
+    /// Whether the next sync fails, and if so whether the device dropped the file's pages that
+    /// were not synced (the file is then as it was at its last good sync).
+    failing: Option<bool>,
 }
 
 impl HeldSyncs {
@@ -115,6 +118,17 @@ impl HeldSyncs {
     /// From now on, a sync panics.
     pub(super) fn panic_syncs(&self) {
         lock(&self.state).panicking = true;
+    }
+
+    /// The next sync fails, the file's pages kept.
+    pub(super) fn fail_next_sync(&self) {
+        lock(&self.state).failing = Some(false);
+    }
+
+    /// The next sync fails, and the file is as it was at its last good sync: the kernel dropped
+    /// its pages that were not synced.
+    pub(super) fn drop_pages_at_next_sync(&self) {
+        lock(&self.state).failing = Some(true);
     }
 
     /// Lets `n` more held syncs through.
@@ -162,9 +176,17 @@ impl LaneFiles for HeldSyncs {
         while s.holding && s.released < me {
             s = wait(&self.changed, s);
         }
-        let panicking = s.panicking;
+        let (panicking, failing) = (s.panicking, s.failing.take());
         drop(s);
         assert!(!panicking, "a sync of {name} that panics");
+        if let Some(dropped) = failing {
+            if dropped {
+                let synced = self.fs.durable(name).unwrap_or_default();
+                self.fs.resize_file(name, 0)?;
+                self.fs.write_file(name, 0, &synced)?;
+            }
+            return Err(io::Error::other("the device failed the sync"));
+        }
         LaneFiles::sync_data(&self.fs, name)
     }
 

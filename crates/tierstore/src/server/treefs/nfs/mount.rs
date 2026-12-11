@@ -263,9 +263,9 @@ pub(super) struct Mounter {
     dead_after: u64,
     /// The user id of the mount user, once found: an unmount does not ask again.
     uid: Arc<OnceLock<u32>>,
-    /// The mount point as it resolves, found at the first look ([`Mounter::is_mounted`]): a later
-    /// look, the watch's (`watch.rs`) among them, does not resolve the path again, so it touches
-    /// nothing below a mount whose server may not answer.
+    /// The mount point as it resolves, found at the first look ([`Mounter::is_mounted`]) at which
+    /// it is there: a later look, the watch's (`watch.rs`) among them, does not resolve the path
+    /// again, so it touches nothing below a mount whose server may not answer.
     real: Arc<OnceLock<PathBuf>>,
 }
 
@@ -423,9 +423,16 @@ impl Mounter {
                 source: std::io::Error::new(std::io::ErrorKind::TimedOut, self.said(&listing)),
             });
         }
-        let real = self.real.get_or_init(|| {
-            std::fs::canonicalize(&self.mountpoint).unwrap_or_else(|_| self.mountpoint.clone())
-        });
+        // Kept only once it resolves: a mount point that is not there yet (a start makes it only
+        // where it mounts) is compared as written and resolved again at the next look. Nothing is
+        // mounted at a path that is not there, so that look touches no mount.
+        let real = match self.real.get() {
+            Some(real) => real.clone(),
+            None => match std::fs::canonicalize(&self.mountpoint) {
+                Ok(real) => self.real.get_or_init(|| real).clone(),
+                Err(_) => self.mountpoint.clone(),
+            },
+        };
         let marks = [
             format!(" on {} (", self.mountpoint.display()),
             format!(" on {} (", real.display()),
@@ -662,6 +669,10 @@ mod tests;
 #[cfg(test)]
 #[path = "spawn_fds_tests.rs"]
 mod spawn_fds_tests;
+
+#[cfg(test)]
+#[path = "resolve_tests.rs"]
+mod resolve_tests;
 
 #[cfg(test)]
 #[path = "set_aside_tests.rs"]

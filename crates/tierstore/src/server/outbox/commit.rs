@@ -7,8 +7,9 @@
 //!
 //! A sync that fails fails every writer of its round, and every later wait and record: after a
 //! failed `fdatasync` the kernel may have dropped the file's dirty pages, so the device is not
-//! trusted again until the process restarts (6.2; what a restart and the records since the last
-//! good sync then need is slice 7's).
+//! trusted again until the process restarts (6.2). Every file of the round is synced even after
+//! one fails, and the files whose sync failed are kept ([`GroupCommit::failed_files`]): the outbox
+//! reads their records back (`node::lost`).
 
 use std::collections::BTreeSet;
 use std::io;
@@ -22,12 +23,15 @@ use super::{LaneError, lock, wait};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Round(pub(crate) u64);
 
-/// The first sync that failed.
+/// The first round whose sync failed.
 #[derive(Debug, Clone)]
 struct Failure {
     round: u64,
+    /// The first file whose sync failed, and why.
     file: LaneName,
     cause: String,
+    /// Every file of the round whose sync failed.
+    files: Vec<LaneName>,
 }
 
 impl Failure {
@@ -85,6 +89,16 @@ impl GroupCommit {
             .failed
             .as_ref()
             .map_or(Ok(()), |f| Err(f.error()))
+    }
+
+    /// The files whose sync failed in the round that failed: none while no sync failed.
+    pub(crate) fn failed_files(&self) -> Vec<LaneName> {
+        let rounds = lock(&self.rounds);
+        rounds
+            .failed
+            .as_ref()
+            .map(|f| f.files.clone())
+            .unwrap_or_default()
     }
 
     /// The rounds that have finished.
@@ -149,11 +163,12 @@ impl GroupCommit {
             r = lock(&self.rounds);
             r.running = false;
             r.finished = this;
-            if let Err((file, e)) = synced {
+            if let Some((file, e)) = synced.first() {
                 r.failed.get_or_insert(Failure {
                     round: this,
-                    file,
+                    file: *file,
                     cause: e.to_string(),
+                    files: synced.iter().map(|(file, _)| *file).collect(),
                 });
             }
             self.ended.notify_all();
@@ -162,15 +177,16 @@ impl GroupCommit {
 }
 
 /// Syncs every file of `batch`, on up to `workers` threads, the calling one among them; the
-/// first failure, with its file.
+/// files whose sync failed, each with its failure, in the order of `batch`.
 fn sync_all<F: LaneFiles>(
     files: &F,
     batch: &[LaneName],
     workers: usize,
-) -> Result<(), (LaneName, io::Error)> {
-    let sync_part = |part: &[LaneName]| {
+) -> Vec<(LaneName, io::Error)> {
+    let sync_part = |part: &[LaneName]| -> Vec<(LaneName, io::Error)> {
         part.iter()
-            .try_for_each(|&file| sync_one(files, file).map_err(|e| (file, e)))
+            .filter_map(|&file| sync_one(files, file).err().map(|e| (file, e)))
+            .collect()
     };
     let per = batch.len().div_ceil(workers).max(1);
     let mut parts = batch.chunks(per);
@@ -179,14 +195,14 @@ fn sync_all<F: LaneFiles>(
         let others: Vec<_> = parts
             .map(|part| scope.spawn(move || sync_part(part)))
             .collect();
-        let mut result = sync_part(here);
+        let mut failed = sync_part(here);
         for other in others {
             let done = other
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            result = result.and(done);
+            failed.extend(done);
         }
-        result
+        failed
     })
 }
 

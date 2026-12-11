@@ -3,7 +3,7 @@
 use std::thread;
 
 use super::held;
-use crate::Resource::{CacheDisk, CacheReserved, Descriptors, Memory};
+use crate::Resource::{CacheDisk, CacheReserved, Descriptors, Memory, OutboxBytes};
 use crate::{Charge, Manager, Over, Refusal, Resource, Why};
 
 /// A manager whose budgets are `budgets`.
@@ -311,4 +311,34 @@ fn held_follows_the_account_and_takes_no_lock() {
     drop(lease);
     assert_eq!(m.held(CacheReserved), 0);
     assert_eq!(m.inner_locks(), locks, "no read or release took the lock");
+}
+
+/// A bound set after the manager is made takes the place of the builder's: the budget, the
+/// thousandths of it a reservation may fill, and the source the export names, for a resource
+/// nothing had charged. A fixed lease is charged past the admission limit, and a lower bound set
+/// later refuses what the first let in. Catches an admission limit read once at build, or a
+/// source left as the builder's.
+#[test]
+fn a_bound_set_after_the_build_budgets_admits_and_names_its_source() {
+    let m = Manager::builder().build();
+    assert!(m.snapshot().rows.is_empty());
+    m.set_bound(OutboxBytes, 1000, 800, "outbox.budget");
+    let row = m.row(OutboxBytes);
+    assert_eq!((row.budget, row.source.as_str()), (1000, "outbox.budget"));
+    assert_eq!(m.snapshot().rows.len(), 1, "exported once bounded");
+    let fits = m.try_reserve(&Charge::of(OutboxBytes, 800)).unwrap();
+    let over = m.try_reserve(&Charge::of(OutboxBytes, 1)).unwrap_err();
+    assert_eq!((over.budget, over.held, over.needed), (800, 800, 1));
+    let past = m.fixed(Charge::of(OutboxBytes, 150));
+    assert_eq!(held(&m, OutboxBytes), 950);
+    drop((fits, past));
+    m.set_bound(OutboxBytes, 100, 1500, "lowered");
+    let whole = m.try_reserve(&Charge::of(OutboxBytes, 100)).unwrap();
+    let over = m.try_reserve(&Charge::of(OutboxBytes, 1)).unwrap_err();
+    assert_eq!(
+        over.budget, 100,
+        "an admission past the whole budget is the whole budget"
+    );
+    assert_eq!(m.row(OutboxBytes).source, "lowered");
+    drop(whole);
 }

@@ -146,6 +146,22 @@ fn a_busy_key_is_answered_slowdown_with_retry_after() {
     assert_eq!(sent.headers()["retry-after"], "1");
 }
 
+/// Asserts that a write the outbox refuses is answered `SlowDown` (503) with `Retry-After: 1`,
+/// and that the client reads the outbox's reason as the message, whole, with nothing kept back
+/// for the log.
+#[test]
+fn a_write_the_outbox_refuses_is_slowdown_with_its_reason() {
+    let reason = "the outbox is full and the upstream refuses its copies: outbox_records: budget \
+                  1, held 1 (1 in use), needed 1: every item that holds it is in use";
+    let refused = S3Error::slow_down(reason);
+    assert_eq!(refused.code(), "SlowDown");
+    assert_eq!(refused.message(), reason);
+    assert_eq!(refused.detail(), None);
+    let sent = refused.into_answer("/b/wb/b", "ID");
+    assert_eq!(sent.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(sent.headers()["retry-after"], "1");
+}
+
 /// Asserts that a request whose body stalled is `RequestTimeout` (400) with `Connection: close`
 /// and the idle time in its text, that only it says so when asked, and that the answer sent
 /// carries the header.

@@ -187,6 +187,10 @@ pub const CASES: &[(&str, Case)] = &[
         holders::drop_holder_forgets_counters_and_releases_holds_so_eviction_proceeds,
     ),
     (
+        "drop_holder_on_releases_the_named_packs_and_forgets_the_counters",
+        holders::drop_holder_on_releases_the_named_packs_and_forgets_the_counters,
+    ),
+    (
         "a_dropped_holder_can_register_again_with_fresh_counters",
         holders::a_dropped_holder_can_register_again_with_fresh_counters,
     ),

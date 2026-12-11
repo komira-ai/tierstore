@@ -37,6 +37,13 @@
 //!   with an error before it completes, so nothing of it is stored, and the record is kept
 //!   ([`Kept::ReadBack`]), as is one whose body cannot be read.
 //!
+//! - **The upstream's state.** Whether the upstream refuses the copies now
+//!   ([`Copier::refusing`]): the last attempt that ended with an answer failed for a reason that
+//!   can pass. The outbox refuses a write at its budget then, rather than send it through (7.3).
+//! - **A lost record** (6.2). A record the outbox finds it lost (its lane file failed a sync and
+//!   it does not read back) is passed as [`Passed::Lost`] and never sent, unless its copy is in
+//!   flight ([`Copier::lose`]).
+//!
 //! - **Stopping** (6.5). At a hand-over of the cache lock, or when the cache loses it, the copier
 //!   is told to stop ([`Copier::stop`]): it starts no copy from then on, a record waiting for a
 //!   retry included, and its loop ends once the copies in flight have answered.
@@ -149,6 +156,8 @@ pub(crate) enum Passed {
     Cancelled,
     /// Its delete was acknowledged upstream.
     Deleted,
+    /// It was lost on the node before it was sent: its bytes do not read back (6.2).
+    Lost,
 }
 
 /// Why a record is kept for the operator: it holds its key and its group until it is dropped.
@@ -224,6 +233,8 @@ pub(crate) struct Counts {
     pub(crate) cancelled: u64,
     /// Records passed as [`Passed::Deleted`].
     pub(crate) deleted: u64,
+    /// Records passed as [`Passed::Lost`].
+    pub(crate) lost: u64,
     /// Attempts that failed and are tried again.
     pub(crate) failed_attempts: u64,
 }
@@ -412,6 +423,23 @@ impl Copier {
     )]
     pub(crate) fn counts(&self) -> Counts {
         self.queue().counts()
+    }
+
+    /// Whether the upstream refuses the copies now: the last attempt that ended with the
+    /// upstream's answer (a put or a delete made, found the same, kept for an answer that will
+    /// not change, or failed for one that can pass) failed for a reason that can pass.
+    pub(crate) fn refusing(&self) -> bool {
+        self.queue().refusing()
+    }
+
+    /// Passes the record `seq` as [`Passed::Lost`], never sent, unless its copy is in flight or it
+    /// is not held: whether it did.
+    pub(crate) fn lose(&self, seq: Seq) -> bool {
+        let lost = self.queue().lose(seq);
+        if lost {
+            self.moved();
+        }
+        lost
     }
 
     /// The records that passed since the last call, in the order they passed, each with how: the
