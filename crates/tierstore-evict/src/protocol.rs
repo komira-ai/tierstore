@@ -3,9 +3,15 @@
 //! 1. For each candidate cell, CAS `present -> evicting`; only the cells won go on. A cell in any
 //!    other state (`claimed` by a fetch, `absent`, `recheck`, `bad`) is not touched.
 //! 2. For each 16-cell group with a won cell, sum the group's reader counters over every holder
-//!    (`SeqCst`, [`Entry::group_readers`]) until the sum is 0, pausing between polls.
-//! 3. A group whose sum has not reached 0 by `evict_wait` after the wait began: its won cells
-//!    go back `evicting -> present`. Nothing of it was journaled (wait first, journal second).
+//!    (`SeqCst`, [`Entry::group_readers`]) until the sum is 0, pausing between polls. A group a
+//!    holder holds by then ([`Entry::group_held`], `SeqCst`; section 5a.2 of
+//!    `docs/design/resource-budgets.md`) leaves the wait at once: the first poll is before any
+//!    pause, so a group held before its cells were won is not waited for.
+//! 3. A group whose sum has not reached 0 by `evict_wait` after the wait began, and a group held
+//!    (seen in the wait, or read again now, after the wait): its won cells go back
+//!    `evicting -> present`. Nothing of it was journaled (wait first, journal second). A hold
+//!    raises its group's count before its holder reads the cells, and the evictor reads the count
+//!    after it won them, so a hold this last read misses sees the cells `evicting` or `absent`.
 //! 4. For each entry, the won cells of its clear groups as contiguous runs: one
 //!    [`Entry::punch`] (one batch of `PUNCH` records, one journal `fsync`, then the punches),
 //!    then CAS `evicting -> absent` on each.
@@ -43,6 +49,8 @@ pub(crate) struct Outcome {
     pub groups_timed_out: u32,
     /// Cells put back `present` because their group stayed busy.
     pub restored: u64,
+    /// Cells put back `present` because a holder held their group once they were won.
+    pub held: u64,
     /// The entries whose punch failed, with the error. Their cells went to `absent` all the
     /// same: whether or not their bytes were released, a later fetch overwrites them.
     pub punch_failures: Vec<(PackId, EntryError)>,
@@ -76,10 +84,17 @@ pub(crate) fn run(
         .enumerate()
         .flat_map(|(i, cells)| cells.iter().map(move |c| (i, c / GROUP_CELLS)))
         .collect();
+    let mut held: BTreeSet<(usize, u32)> = BTreeSet::new();
     let deadline = clock.now_ms().saturating_add(wait_ms);
     let mut attempt = 0u32;
     loop {
-        pending.retain(|&(i, g)| batches[i].entry.group_readers(g) != 0);
+        pending.retain(|&(i, g)| {
+            if batches[i].entry.group_held(g) {
+                held.insert((i, g));
+                return false;
+            }
+            batches[i].entry.group_readers(g) != 0
+        });
         if pending.is_empty() || clock.now_ms() >= deadline {
             break;
         }
@@ -87,17 +102,22 @@ pub(crate) fn run(
         attempt = attempt.saturating_add(1);
     }
 
-    // Step 3: the groups still busy go back to `present`, unjournaled.
+    // Step 3: the groups still busy and the groups held go back to `present`, unjournaled.
     out.groups_timed_out = u32::try_from(pending.len()).unwrap_or(u32::MAX);
     for (i, (batch, cells)) in batches.iter().zip(&won).enumerate() {
-        let (busy, clear): (Vec<u32>, Vec<u32>) = cells
+        let (busy, rest): (Vec<u32>, Vec<u32>) = cells
             .iter()
             .partition(|&&c| pending.contains(&(i, c / GROUP_CELLS)));
-        for &c in &busy {
+        let (kept, clear): (Vec<u32>, Vec<u32>) = rest.into_iter().partition(|&c| {
+            let group = c / GROUP_CELLS;
+            held.contains(&(i, group)) || batch.entry.group_held(group)
+        });
+        for &c in busy.iter().chain(&kept) {
             // Only the evictor leaves `evicting`, so the CAS of a won cell wins.
             batch.entry.evict_cell_cas(c, EvictStep::Abort);
         }
         out.restored += busy.len() as u64;
+        out.held += kept.len() as u64;
 
         // Step 4: one journaled punch for the entry's clear cells, then `absent`.
         let runs = runs_of(&clear);

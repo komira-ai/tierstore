@@ -4,8 +4,10 @@
 //! writes those keys; a hand-over passes the lock only once its copies in flight have answered and
 //! its lane files are synced, and the process that takes it serves and copies what was left.
 
+use std::io;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -22,7 +24,7 @@ use crate::server::auth::sign;
 use crate::server::lock::Received;
 use crate::server::ops::ack::AckLevel;
 use crate::server::ops::behind::not_owner;
-use crate::server::outbox::files::{DirLaneFiles, LaneFiles};
+use crate::server::outbox::files::{DirLaneFiles, LaneFiles, LaneName};
 use crate::server::outbox::lanes::LaneConfig;
 use crate::server::outbox::node::{OpenPrefix, Outbox, OutboxSettings};
 use crate::server::testing::{BUCKET, KEY_ID, NOW, Reply, SECRET, checksum};
@@ -85,6 +87,11 @@ impl Front {
     /// The front over `cache`, with its outbox opened as a start opens it, and its loop running.
     async fn of(rig: &Rig, cache: &LocalCache) -> Self {
         cache.open_outbox(Manager::unlimited()).await.unwrap();
+        Self::over(rig, cache)
+    }
+
+    /// The front over `cache`, whose outbox the test attached, and its loop running.
+    fn over(rig: &Rig, cache: &LocalCache) -> Self {
         let mut config = ServerConfig::new(BUCKET, KEY_ID, SECRET, rig.clock.clone());
         config.rate_clock = rig.clock.clone();
         config.cache = Some(cache.clone());
@@ -363,6 +370,158 @@ async fn a_cache_that_loses_its_lock_stops_its_outbox() {
     let outbox = cache.outbox().unwrap();
     assert_eq!(outbox.unpassed(), 2, "nothing is settled");
     assert_eq!(outbox.floor(), floor, "no floor is written");
+}
+
+/// The lane files of a directory whose first floor write, once begun, waits until the test lets
+/// it go, and which note whether the outbox had taken the loss of its cache's lock when a floor
+/// was written.
+struct HeldFloor {
+    dir: DirLaneFiles,
+    /// Notified when the first floor write has begun.
+    begun: tokio::sync::Notify,
+    /// Whether the test let that write go, and the change of it.
+    go: (Mutex<bool>, Condvar),
+    held: AtomicBool,
+    outbox: OnceLock<Weak<Outbox>>,
+    after_loss: AtomicBool,
+}
+
+impl HeldFloor {
+    fn new(dir: std::path::PathBuf) -> Self {
+        Self {
+            dir: DirLaneFiles::new(dir),
+            begun: tokio::sync::Notify::new(),
+            go: (Mutex::new(false), Condvar::new()),
+            held: AtomicBool::new(false),
+            outbox: OnceLock::new(),
+            after_loss: AtomicBool::new(false),
+        }
+    }
+
+    fn let_go(&self) {
+        *self.go.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.go.1.notify_all();
+    }
+}
+
+/// Lets the held floor write go when dropped, so a failed assertion does not leave a blocking
+/// thread waiting for ever.
+struct LetGo<'a>(&'a HeldFloor);
+
+impl Drop for LetGo<'_> {
+    fn drop(&mut self) {
+        self.0.let_go();
+    }
+}
+
+impl LaneFiles for HeldFloor {
+    fn list(&self) -> io::Result<Vec<LaneName>> {
+        self.dir.list()
+    }
+
+    fn create(&self, name: LaneName) -> io::Result<()> {
+        self.dir.create(name)
+    }
+
+    fn len(&self, name: LaneName) -> io::Result<u64> {
+        self.dir.len(name)
+    }
+
+    fn read_at(&self, name: LaneName, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        self.dir.read_at(name, offset, len)
+    }
+
+    fn write_at(&self, name: LaneName, offset: u64, bytes: &[u8]) -> io::Result<()> {
+        self.dir.write_at(name, offset, bytes)
+    }
+
+    fn sync_data(&self, name: LaneName) -> io::Result<()> {
+        self.dir.sync_data(name)
+    }
+
+    fn sync_dir(&self) -> io::Result<()> {
+        self.dir.sync_dir()
+    }
+
+    fn make_dir(&self) -> io::Result<()> {
+        self.dir.make_dir()
+    }
+
+    fn remove(&self, name: LaneName) -> io::Result<()> {
+        self.dir.remove(name)
+    }
+
+    fn read_floor(&self) -> io::Result<Option<Vec<u8>>> {
+        self.dir.read_floor()
+    }
+
+    fn write_floor(&self, bytes: &[u8]) -> io::Result<()> {
+        if !self.held.swap(true, Ordering::SeqCst) {
+            self.begun.notify_one();
+            let mut go = self.go.0.lock().unwrap_or_else(PoisonError::into_inner);
+            while !*go {
+                go = self.go.1.wait(go).unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+        let outbox = self.outbox.get().and_then(Weak::upgrade);
+        if outbox.is_some_and(|outbox| outbox.is_lost()) {
+            self.after_loss.store(true, Ordering::SeqCst);
+        }
+        self.dir.write_floor(bytes)
+    }
+}
+
+/// A floor write that had begun when the cache lost its lock (a settling of the outbox is writing
+/// it on a blocking thread) ends before the outbox takes the loss: once the outbox says it lost
+/// the lock, no floor is written into a directory another process may hold now, by a write begun
+/// before or after. Catches a loss that is taken while a floor write is in flight, which then
+/// lands after it (the floor that moved after the outbox said it stopped).
+#[tokio::test]
+async fn a_floor_write_begun_before_the_loss_of_the_lock_ends_before_the_loss_is_taken() {
+    let rig = rig("tsoutbox-lost-floor");
+    let gate = rig.tamper.hold_puts();
+    let cache = rig.locked();
+    let settings = rig.config.outbox.clone().unwrap();
+    let files = Arc::new(HeldFloor::new(settings.path.clone()));
+    let lane_files: Arc<dyn LaneFiles> = files.clone();
+    let opened = Outbox::open(
+        lane_files,
+        &settings,
+        Arc::new(cache.clone()),
+        rig.clock.clone(),
+        Arc::new(TokioSleeper),
+        Manager::unlimited(),
+    );
+    let outbox = Arc::new(opened.unwrap());
+    files.outbox.set(Arc::downgrade(&outbox)).unwrap();
+    assert!(cache.attach_outbox(Arc::clone(&outbox)));
+    let front = Front::over(&rig, &cache);
+    let let_go = LetGo(&files);
+    let reply = front.put("wb/a", &[PAGE, CREATE], b"behind").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    // The record's commit moved the copier: a settling writes the floor above it, and waits.
+    files.begun.notified().await;
+    let lock = rig.config.path.join(".lock");
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::write(&lock, b"").unwrap();
+    assert_eq!(cache.tick().unwrap(), Tick::Lost);
+    // The loop of the outbox sees the loss within these turns.
+    for _ in 0..1000 {
+        tokio::task::yield_now().await;
+    }
+    drop(let_go);
+    wait_until("the outbox is stopped", || !outbox.takes_writes()).await;
+    assert!(outbox.is_lost());
+    let floor = outbox.floor();
+    assert_eq!(floor, 1, "the floor write begun before the loss landed");
+    gate.add_permits(10);
+    front.running.await.unwrap();
+    assert!(
+        !files.after_loss.load(Ordering::SeqCst),
+        "a floor was written after the outbox took the loss of the lock"
+    );
+    assert_eq!(outbox.floor(), floor, "no floor is written after the loss");
+    assert_eq!(outbox.unpassed(), 1, "nothing is settled after the loss");
 }
 
 /// An outbox whose directory cannot be read (its path is a file) fails the open at start, and

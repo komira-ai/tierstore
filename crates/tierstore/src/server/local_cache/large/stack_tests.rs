@@ -109,7 +109,7 @@ pub(super) fn holding(objects: &[(&str, &Bytes, Generation)]) -> Arc<FakeUpstrea
 }
 
 /// A disk whose file system is `total` bytes with `free` of them free.
-fn disk(total: u64, free: u64) -> Arc<FakeDisk> {
+pub(super) fn disk(total: u64, free: u64) -> Arc<FakeDisk> {
     let disk = Arc::new(FakeDisk::new());
     disk.set_space(total, free);
     disk
@@ -689,7 +689,7 @@ async fn after_the_hand_over_a_pass_lets_go_of_an_entry_once_it_is_not_in_use() 
     assert!(
         matches!(
             locked,
-            tierstore_fetch_api::entry::EntryError::Io { op: "flock", .. }
+            tierstore_fetch_api::entry::EntryError::HeldByOtherProcess { .. }
         ),
         "{locked:?}"
     );
@@ -704,7 +704,7 @@ async fn after_the_hand_over_a_pass_lets_go_of_an_entry_once_it_is_not_in_use() 
 /// Asserts that the store of a started stack, on every system, opens, and holds at once, the
 /// entries of 2,000 distinct packs, as a mount does for every pack of its tree for the mount's
 /// life, with none refused and no bound shown; and that a pass lets go of none of them while they
-/// are in use. 0.3.252 to 0.3.254 refused the 1,537th open (`TooManyOpen`) on Linux, and macOS did
+/// are in use. 0.3.252 to 0.3.254 refused the 1,537th open (a count bound) on Linux, and macOS did
 /// until its bound went too, which the mount server answered as an unknown pack, so no job whose
 /// tree had more packs than that mounted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -842,7 +842,7 @@ async fn the_let_go_past_the_bound_counts_and_lets_go_an_entry_whose_close_fails
 /// An entry of `key` opened in the store of `stack` and let go of, its data file then holding
 /// `mib` MiB on disk last written `seconds` after the epoch: no entry of the store counts it, and
 /// no process has it open. Its data file.
-fn closed(stack: &Stack, key: &str, mib: u64, seconds: u64) -> PathBuf {
+pub(super) fn closed(stack: &Stack, key: &str, mib: u64, seconds: u64) -> PathBuf {
     let spec = EntrySpec {
         pack: pack_id(key, generation(1)),
         size: mib * MIB,

@@ -8,6 +8,11 @@
 //! The wait for a buffer is local: it moves the pre-first-byte and stall deadlines on by its
 //! length (a drive is not stalled because the node is out of buffers), and is left out of the
 //! first-byte and network times the controller is told (4.3: local time is excluded).
+//!
+//! The upstream's own wait before the request leaves this process (for a connection of its pool,
+//! `Upstream::get_sent`) is local too: no pre-first-byte timer runs while the upstream says the
+//! request waits, the timeout runs from the send (from the last one, for a request sent again),
+//! and the first-byte time the controller is told is from the send to the first byte.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -17,7 +22,9 @@ use futures::StreamExt;
 use futures::future::Either;
 use tierstore_fetch_api::budget::{Observation, Outcome, Permit};
 use tierstore_fetch_api::ids::{ByteRange, CellRun, Class, ClientId, Rank};
-use tierstore_fetch_api::upstream::{DriveSignals, DriveState, GetRequest, Source, UpstreamError};
+use tierstore_fetch_api::upstream::{
+    DriveSignals, DriveState, GetRequest, Sent, Source, UpstreamError,
+};
 use tierstore_fetch_api::verify::{CellJob, Verdict, VerifyPriority};
 use tierstore_format::ids::Generation;
 use tokio::sync::mpsc;
@@ -193,13 +200,12 @@ impl Attempt {
             rank: self.rank,
         };
         let t0 = inner.now();
-        let answer = race(
-            &inner,
-            inner.parts.upstream.get(req),
-            TimerKind::FirstByte,
-            t0 + first_byte,
-        )
-        .await;
+        let sent = Sent::new(inner.parts.timer.clone());
+        let get = inner.parts.upstream.get_sent(req, &sent);
+        let answer = first_answer(&inner, get, &sent, first_byte).await;
+        // When the request left: the drive's time runs from there. An upstream that answered
+        // while it still said the request waits is timed from the call.
+        let out = sent.at().unwrap_or(t0);
         let response = match answer {
             None => return Err(self.refused(FailKind::Stall, DriveSignals::default())),
             Some(Err(e)) => {
@@ -221,7 +227,7 @@ impl Attempt {
         // clock starts again.
         let mut deadline = match signals.queue_wait_ms {
             Some(_) => inner.now() + first_byte,
-            None => t0 + first_byte,
+            None => out + first_byte,
         };
         let mut cells = Cells::new(&fill, run);
         let mut first_at = None;
@@ -263,7 +269,7 @@ impl Attempt {
             if first_at.is_none() {
                 first_at = Some(now);
                 local_before_first = local;
-                let ms = (now - t0).saturating_sub(local);
+                let ms = (now - out).saturating_sub(local);
                 self.observe(
                     Some(u32::try_from(ms).unwrap_or(u32::MAX)),
                     signals,
@@ -319,7 +325,7 @@ impl Attempt {
             return Err(self.fail(FailKind::Transport));
         }
         let elapsed =
-            (inner.now() - first_at.unwrap_or(t0)).saturating_sub(local - local_before_first);
+            (inner.now() - first_at.unwrap_or(out)).saturating_sub(local - local_before_first);
         let ms_per_mib = elapsed.saturating_mul(CELL_BYTES) / range.len.max(1);
         inner.parts.budget.observe(Observation::Network {
             node: Some(self.source.device.node()),
@@ -327,6 +333,31 @@ impl Attempt {
         });
         inner.lock().baselines.network(class, ms_per_mib);
         Ok(())
+    }
+}
+
+/// A part's request (`get`), or `None` once it has been out of this process for `first_byte`
+/// with no answer (the pre-first-byte timeout). No timer runs while `sent` says the request waits
+/// in this process; a timer that ends after the request was sent again, or while it waits again,
+/// is not a timeout: the next one runs from the last send.
+async fn first_answer<F: Future>(
+    inner: &Arc<Inner>,
+    get: F,
+    sent: &Sent,
+    first_byte: u64,
+) -> Option<F::Output> {
+    let mut get = Box::pin(get);
+    loop {
+        let out = match futures::future::select(get.as_mut(), sent.out()).await {
+            Either::Left((answer, _)) => return Some(answer),
+            Either::Right((out, _)) => out,
+        };
+        let timer = Armed::new(inner, TimerKind::FirstByte, out + first_byte);
+        match futures::future::select(get.as_mut(), timer).await {
+            Either::Left((answer, _)) => return Some(answer),
+            Either::Right(((), _)) if sent.at() == Some(out) => return None,
+            Either::Right(((), _)) => {}
+        }
     }
 }
 

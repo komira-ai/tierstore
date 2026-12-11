@@ -9,8 +9,10 @@
 //!   resources: [`Manager::try_reserve`] charges all of it or none of it, takes no lock while no
 //!   request waits, and a charge that does not fit is told [`Over`], which a caller turns into a [`Refusal`] that
 //!   names the resource, its budget, what is held and what was needed.
-//! - A [`Reservation`] holds a request's charge before its items exist; a fixed [`Lease`] holds
-//!   the charge of an item that is never let go. Dropping either releases it with atomics alone.
+//! - A [`Reservation`] holds a request's charge before its items exist, and becomes the lease of
+//!   an item on the list without its charge leaving the accounts ([`Reservation::into_lease`]); a
+//!   fixed [`Lease`] holds the charge of an item that is never let go. Dropping either releases it
+//!   with atomics alone.
 //! - Items that can be let go are on one list, ordered by when each was last used: a [`Kind`]
 //!   registers each of its items with [`Manager::register`], and a [`Lease::touch`] marks a use.
 //!   [`Manager::sweep`] lets go of the least recently used items that are not in use and free a
@@ -23,7 +25,9 @@
 //!   more; [`Manager::reserve`] makes room and charges the whole request, or refuses it with the
 //!   numbers when only items in use hold what it lacks; [`Manager::admit`] instead waits, holding
 //!   nothing, in a bounded first-in, first-out queue per resource, and is granted its whole charge
-//!   by hand-off, so that small requests cannot starve a large one. A head that needs more than
+//!   by hand-off, so that small requests cannot starve a large one; [`Manager::try_admit`]
+//!   admits a request only if it fits at once beside what the waiting requests claim, and
+//!   otherwise leaves it to wait with [`Manager::admit`]. A head that needs more than
 //!   is free blocks the requests behind it: that is chosen on purpose, as the price of no
 //!   starvation; the queue's limit and each request's own deadline bound the wait.
 //! - What a request was admitted for can be kept in a pool ([`Manager::pool`]) that its owner

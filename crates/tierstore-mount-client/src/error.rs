@@ -45,7 +45,8 @@ pub enum ClientError {
     /// The server refused `open-pack` (an unknown tree or pack, a list that is not L2, a pack of
     /// another cell size, a region it would not attach, an entry its store could not open): the
     /// reader's miss path; or its store's open-entry budget is full
-    /// ([`RefusalCode::OpenEntriesFull`]), which may pass, and the words say how full.
+    /// ([`RefusalCode::OpenEntriesFull`]), or another process holds the pack's entry
+    /// ([`RefusalCode::HeldByOtherProcess`]), which may pass, and the words say which.
     #[error("the server refused open-pack of {pack:?}: {code}")]
     OpenRefused {
         /// The pack.

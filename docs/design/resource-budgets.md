@@ -68,17 +68,17 @@ tierstore crate, no clock, no I/O, no unsafe. The reads of the operating system 
 
 One process-wide `Manager` (a cheap `Clone` over an `Arc`). Its parts:
 
-- **`Resource`**: a closed enum that names every resource from the first pull request, so the
-  list does not change later, but for the two accounts of the outbox of write-behind
-  (`docs/design/ack-levels.md` 7.3), which came with it: `Descriptors`, `Memory`, `CacheDisk`,
+- **`Resource`**: a closed enum that names every resource (the two accounts of the outbox of
+  write-behind are those of `docs/design/ack-levels.md` 7.3): `Descriptors`, `Memory`, `CacheDisk`,
   `CacheReserved`,
   `OutboxBytes`,
   `OutboxRecords`,
   `PutDirs`,
   `StagedFiles`, `CommittedNames`, `S3Connections`, `FrontConnections`, `Placements`, `Sources`,
   `Attachments`, `TreeSpans`, `TreePins`, `KnownDirs`, `LetGoRecord`, `TreeReads`,
-  `DetachedSlots`, `RecordBytes`, `IdleTreeBytes`, `ConcurrentReadBytes`, `FetchBufferBytes`. Its
-  label is the `resource` label on `/metricz`.
+  `DetachedSlots`, `RecordBytes`, `IdleTreeBytes`, `ConcurrentReadBytes`, `FetchBufferBytes`, and
+  `TreeLists`, added last when the mount provider's count of preparations was retired. Its label is
+  the `resource` label on `/metricz`.
 - **`Charge`**: a short inline list (at most four) of `(Resource, amount)` pairs, for example
   `Charge::of(Descriptors, 3).and(Memory, m)`. Each registered item also charges 64 bytes of
   Memory for the manager's own record of it, so the manager's overhead shows.
@@ -222,7 +222,7 @@ must confirm first (step H0).
 |---|---|---|
 | A cell being read now | partly | the reader raises the counter of its group of 16 cells before it reads and lowers it after (5.1 of `fetch-cache-serve.md`); the evictor wins a cell (`present` to `evicting`), waits up to `evict_wait` (2 s) for the group's readers to leave, and puts a group still read at the deadline back to `present` (`crates/tierstore-evict/src/protocol.rs`). Only the instant of the read is covered: a group idle between two reads of one file has a counter of 0 |
 | Cells of a mounted tree that no read is on | no (the entry: yes) | a session holds every pack of its tree (`Tree::open`), so `remove_unheld`, which keeps only entries with no holder, keeps the entry; `punch_groups` then takes the present groups of every open entry, held or not, coldest first, with no look at holders (`crates/tierstore-evict/src/evictor.rs`) |
-| Cells Prepare fetched | no | Prepare asks one `Engine::ensure` at class `prepare` for each run of its plan and does not wait (`crates/tierstore/src/server/local_cache/served.rs`); its cells arrive `present`, with no reader, and are candidates of `punch_groups` at once |
+| Cells Prepare fetched | no | Prepare asks one `Engine::ensure` at class `prepare` for each run of its plan whose pack's cells are not all present already, and does not wait (`crates/tierstore/src/server/local_cache/served.rs`); its cells arrive `present`, with no reader, and are candidates of `punch_groups` at once |
 | A pack being filled | partly | a cell with a fetch in flight (`claimed`) or waiting for its hash (`recheck`) is never won, since only `present` cells are; the other cells of the pack can be punched. A fill of the engine takes no hold of its own: outside tests only `attach_region` calls `Entry::hold` (`crates/tierstore-entry/src/entry.rs`, `crates/tierstore-entry/src/inproc/entry.rs`), so a pack filled with no session holding it can be removed whole under the fill. The range fills of the local cache are another store and already hold their entry while they run (`Holding` in `crates/tierstore/src/server/local_cache/extents/fill.rs`) |
 | Closed entries (packs on disk that no process has open) | no | `InProcStore::remove_closed` removes them oldest first, before any open entry is looked at, with no look at a holder: in each pass of the evictor (`evict_for`), when the process takes the evictor lock (`take_lock`, in `crates/tierstore/src/server/local_cache/large/stack.rs`), and, in a process without the lock, for the free floor (`Leftovers::bytes`, `large/leftovers.rs`). After a restart or a hand-over the packs of a running job that are not open again yet are closed entries |
 | Recency on the Linux read path | yes (step H0) | A served read of a tree mount stamps every group it covered and its pack's entry (`Entry::touch`: the group's epoch, the entry's last use) on the trees' clock, through the read path's entry store, which holds the state page's writable mapping (`Tree::stamp`, `crates/tierstore-tree/src/tree.rs`); a group already stamped in the clock's second is not stamped again. Before H0 the one caller of `Entry::touch` outside tests was the in-process reader `inproc::read`, which macOS uses for every tree and Linux only for the object sessions of `served/objects.rs`: every group sorted as epoch 0 and both orders of the evictor fell back to the order of pack ids, as the tests of H0 showed on main |
@@ -443,6 +443,7 @@ stores.
 | `S3Connections` | requests in flight to one endpoint | 64 for each endpoint (the tuning value stays) | the tokio semaphore stays the only object on the hot path; the manager reads it at scrape time; its descriptors are a carve-out | a request in flight; idle pooled connections are unused and close after the idle timeout | none | the bounded FIFO and the request timeout stay; the refusal names the budget, held and needed | per process (upstream concurrency may double during the overlap) |
 | `FrontConnections` | accepted client connections | 8,192 (the OCI front reports into the same resource with its own bound) | an atomic through the drain's connection guard; read at scrape time; descriptors carved out | while the connection is open | none | the accept waits in the kernel backlog, as today; `waits_total` counts the waits | per process (the old process stops accepting) |
 | `Placements` | placement slots | `trees.max_placements` (1024) | 1 for each placement at insert, released at purge only when it is not retained; the placements read at start charge without a refusal | held, or its lease is live | an early purge of expired unheld placements above 90% (their order is the end of the lease) | `CreateError::TooMany` carries the refusal | per process; for the overlap both processes may count the same placements |
+| `TreeLists` | bytes of the tree lists the mount provider's preparations hold | an eighth of the `Memory` budget, and never under the largest list (256 MiB); or `trees.tree_lists_bytes` (256 MiB to 1 TiB) when the file sets it | a preparation's list whole, by the size the store's answer gives before any of it is read; once admitted, from that admission until its tree is made or refused | always | never | the preparation waits first in, first out, holding nothing of its list, then is refused with the numbers past the queue's bound | per process |
 | `Sources`, `Attachments` | prepared sources (16,384, `trees.max_sources`); attachments of runs to trees (65,536) | as the constants | 1 at `prepare` or `Attachments::add`; start-up charges without a refusal; fixed leases | always | never | the existing errors carry the refusal | per process |
 | `TreeSpans` | spans of one tree | 65,536 for each tree; the account is the highest over the trees | at the existing insert and remove points | as their items | the spans of closed files (`spans.retain(strong_count > 0)` is the kind's let-go) | as today, with the numbers | per process |
 | `TreePins` | pins of one tree | 262,144 for each tree | at the existing insert and remove points | as their items | never | as today, with the numbers | per process |
@@ -516,7 +517,7 @@ During a live hand-over two processes share one volume, one machine and one kern
 |---|---|
 | `Memory` | split 500/500 |
 | `Descriptors` | the rlimit part is per process; tierstore takes half of the machine's table of open files and splits it 500/500, so each process budgets from the lower of the rlimit part and a quarter of the table (`table-share`), and the jobs and the system keep the other half |
-| `S3Connections`, `FrontConnections`, the put tables, `Placements`, `Sources`, `Attachments` | per process |
+| `S3Connections`, `FrontConnections`, the put tables, `Placements`, `Sources`, `Attachments`, `TreeLists` | per process |
 | `CacheDisk`, `CacheReserved` | the volume's |
 | `OutboxBytes` | the volume's |
 | `OutboxRecords` | per process |

@@ -5,14 +5,13 @@
 //!
 //! The case judges only bounds the node owns and shows: every `sample`, from the first Prepare to
 //! the stall's end, it reads each gauge of `crate::metrics::BOUNDED` (the heap of the queued reads,
-//! the preparations under way, the sources held, the blocking threads) and the limit the node
-//! shows beside it, and each gauge above its limit, or not shown, fails the case. It reads no
-//! resident memory: what the allocator keeps is not the node's bound. The stall must have held
-//! requests of the node (else the case proved nothing). Within `drain` of the stall's end the
-//! queue gauges must be 0, and once every source is released the node must hold no source and
-//! keep no placement. A node with no bound on the heap of its queued reads
-//! (komira-ai/tierstore#613) shows that heap over its limit; a release that does not show a gauge
-//! or its limit fails, since it cannot be held to it.
+//! the sources held, the blocking threads) and the limit the node shows beside it, and each gauge
+//! above its limit, or not shown, fails the case. It reads no resident memory: what the allocator
+//! keeps is not the node's bound. The stall must have held requests of the node (else the case
+//! proved nothing). Within `drain` of the stall's end the queue gauges must be 0, and once every
+//! source is released the node must hold no source and keep no placement. A node with no bound on
+//! the heap of its queued reads (komira-ai/tierstore#613) shows that heap over its limit; a release
+//! that does not show a gauge or its limit fails, since it cannot be held to it.
 
 use std::collections::BTreeMap;
 use std::time::Duration;

@@ -8,8 +8,8 @@
 //! charge released before the entry's descriptors close, or at a removal while a reference still
 //! holds the entry; a tally of the cells that drifts from their count; a let-go entry still charged
 //! its descriptors, or charged its cache bytes twice (once open, once closed); an entry opened again
-//! charged both as open and as closed; and an entry a holder holds counted in use only at the next
-//! census.
+//! charged both as open and as closed; and an entry a holder holds, whole or by a group, counted in
+//! use only at the next census.
 
 use std::fs::File;
 use std::sync::{Arc, Mutex};
@@ -24,7 +24,7 @@ use tierstore_limits::Resource::{CacheDisk, Descriptors, Memory};
 use tierstore_limits::{MANAGER_ITEM_BYTES, Manager, Resource};
 use tierstore_testkit::dir::TestDir;
 
-use super::{BOOT, MIB, byte, cell_bytes, open, pack, publish, run, scratch, store};
+use super::{BOOT, MIB, byte, cell_bytes, open, pack, publish, run, scratch, spec, store};
 use crate::inproc::{FDS_PER_ENTRY, InProcEntry, InProcStore, memory_of};
 
 /// A store of `dir` charging its entries on `manager`.
@@ -371,6 +371,49 @@ fn in_use_counts_holders_exactly() {
     let shown = format!("{s:?}");
     assert!(shown.contains("manager: Manager"), "{shown}");
     assert!(shown.contains("entries: OpenEntries"), "{shown}");
+}
+
+/// Asserts that a hold of groups alone makes an entry's descriptors and memory in use at once,
+/// with no census: for a group of an open entry, past the end of a hold of the whole entry by the
+/// same holder, and for a hold by name that the entry takes when its pack is opened; and that the
+/// end of the holder makes them not in use again. Catches a charge marked in use only by holds of
+/// whole entries, which a census would let go while a job still reads the held groups.
+#[test]
+fn in_use_counts_holders_of_groups_exactly() {
+    let dir = scratch("inproc-charge-groups");
+    let m = Manager::unlimited();
+    let s = charged(&dir, &m);
+    let p = open(&s, "p", MIB);
+    let in_use = |r| m.row(r).in_use;
+    let (one, two) = (HolderId(1), HolderId(2));
+    assert_eq!(s.hold_groups(one, &spec("p", MIB), &[0]).unwrap(), 1);
+    assert_eq!(in_use(Descriptors), FDS_PER_ENTRY);
+    assert_eq!(in_use(Memory), p.charge().get(Memory));
+    p.hold(one);
+    assert!(p.release(one));
+    assert_eq!(
+        (in_use(Descriptors), in_use(Memory)),
+        (FDS_PER_ENTRY, p.charge().get(Memory)),
+        "the hold of its group stays"
+    );
+    assert_eq!(s.hold_groups(two, &spec("q", MIB), &[0]).unwrap(), 1);
+    assert_eq!(
+        in_use(Descriptors),
+        FDS_PER_ENTRY,
+        "a hold by name opens nothing"
+    );
+    let q = open(&s, "q", MIB);
+    assert_eq!(
+        in_use(Descriptors),
+        2 * FDS_PER_ENTRY,
+        "the opened entry takes it"
+    );
+    assert_eq!(s.drop_holder(one), 1);
+    assert_eq!(in_use(Descriptors), FDS_PER_ENTRY);
+    assert_eq!(s.drop_holder(two), 1);
+    assert_eq!((in_use(Descriptors), in_use(Memory)), (0, 0));
+    assert_eq!(held(&m, Descriptors), 2 * FDS_PER_ENTRY, "both still open");
+    drop((p, q));
 }
 
 /// Asserts that a sweep that reaches an entry removed from the store while a reference still

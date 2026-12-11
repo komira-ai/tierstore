@@ -10,8 +10,8 @@
 //! it starts, and a leaked child holds the lock for as long as it lives.
 //!
 //! See also [`crate::forks`]: a child between `fork` and `exec` holds every descriptor of the
-//! test process, and running the forks one at a time keeps such a child from making another
-//! test's mount busy.
+//! test process, so [`spawn`] forks under its lock, which keeps such a child from making another
+//! test's mount busy or its dropped listener still bound.
 
 #![expect(
     unsafe_code,
@@ -177,18 +177,34 @@ fn death_signal_outcome(set: i32, now: i32, parent: i32) -> io::Result<()> {
 /// ends). Hooks the caller put on `command` with `pre_exec` run first, so one
 /// that moves a descriptor into place keeps it by putting it below `keep_below`.
 ///
+/// The fork runs under [`crate::forks::one_at_a_time`], until the child has exec'd: a test
+/// that closes a descriptor under that lock (a listener it binds the address of again, the
+/// file of a mount it unmounts) does not meet a child that still holds a copy of it.
+///
 /// # Errors
 /// The `spawn` error.
 pub fn spawn(command: &mut Command, keep_below: i32) -> io::Result<Reaped> {
-    // SAFETY: the hook makes only async-signal-safe calls (`syscall`, `sysconf`, `fcntl`).
-    unsafe { command.pre_exec(cloexec_hook(keep_below)) };
+    spawn_after(command, keep_below, || Ok(()))
+}
+
+/// [`spawn`], whose child runs `first` before its descriptors are marked: a test holds a child
+/// between `fork` and `exec` with it. `first` makes only async-signal-safe calls (the test's
+/// writes and reads of a pipe).
+pub(crate) fn spawn_after(
+    command: &mut Command,
+    keep_below: i32,
+    first: impl FnMut() -> io::Result<()> + Send + Sync + 'static,
+) -> io::Result<Reaped> {
+    // SAFETY: the hook makes only async-signal-safe calls (`first`'s, `syscall`, `sysconf`,
+    // `fcntl`).
+    unsafe { command.pre_exec(cloexec_hook(keep_below, first)) };
     #[cfg(target_os = "linux")]
     {
         // SAFETY: the hook makes only async-signal-safe calls (`prctl`, `getppid`).
         let parent = unsafe { libc::getpid() };
         unsafe { command.pre_exec(death_hook(parent)) };
     }
-    command.spawn().map(Reaped)
+    crate::forks::one_at_a_time(|| command.spawn()).map(Reaped)
 }
 
 /// The `pre_exec` hook [`spawn`] installs for the death signal. Its own function so a test can
@@ -198,14 +214,36 @@ fn death_hook(parent: i32) -> impl FnMut() -> io::Result<()> + Send + Sync + 'st
     move || die_with_parent(parent)
 }
 
-/// The `pre_exec` hook [`spawn`] installs. Its own function so a test can run it in the
-/// test process: inside the forked child no coverage is recorded.
-fn cloexec_hook(keep_below: i32) -> impl FnMut() -> io::Result<()> + Send + Sync + 'static {
-    move || cloexec_from(keep_below)
+/// A first step for [`spawn_after`] that holds the child between `fork` and `exec`: it writes a
+/// byte to `forked` and waits for one on `go`. A test uses it to do something while a child is
+/// there, and lets it go by writing to the other end of `go`.
+#[cfg(test)]
+pub(crate) fn held_step(
+    forked: io::PipeWriter,
+    go: io::PipeReader,
+) -> impl FnMut() -> io::Result<()> + Send + Sync + 'static {
+    use std::io::{Read as _, Write as _};
+    move || {
+        (&forked).write_all(b"f")?;
+        (&go).read_exact(&mut [0])
+    }
+}
+
+/// The `pre_exec` hook [`spawn_after`] installs: `first`, then the marking. Its own function so
+/// a test can run it in the test process: inside the forked child no coverage is recorded.
+fn cloexec_hook(
+    keep_below: i32,
+    mut first: impl FnMut() -> io::Result<()> + Send + Sync + 'static,
+) -> impl FnMut() -> io::Result<()> + Send + Sync + 'static {
+    move || {
+        first()?;
+        cloexec_from(keep_below)
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read as _, Write as _};
     use std::os::fd::AsRawFd as _;
     use std::sync::{Mutex, MutexGuard};
 
@@ -283,9 +321,11 @@ mod tests {
         unsafe { libc::close(fd) };
     }
 
-    /// Catches a hook that marks the wrong range or ignores `keep_below`: the hook `spawn`
-    /// installs, run here (a forked child records no coverage), marks from its number up
-    /// and leaves a lower descriptor alone. Placed from 1400 and 1500.
+    /// Catches a hook that marks the wrong range or ignores `keep_below`, or that marks
+    /// although its first step failed: the hook `spawn` installs, run here (a forked child
+    /// records no coverage), returns the first step's error and marks nothing, and with a
+    /// first step that succeeds marks from its number up and leaves a lower descriptor alone.
+    /// Placed from 1400 and 1500.
     #[test]
     fn the_spawn_hook_marks_from_keep_below_up() {
         let _fd_tests = exclusive();
@@ -297,7 +337,12 @@ mod tests {
             fd
         };
         let (below, above) = (dup_from(1400), dup_from(1500));
-        cloexec_hook(1500)().expect("hook");
+        let refused = cloexec_hook(1400, || Err(io::Error::other("the first step failed")))();
+        assert_eq!(
+            refused.expect_err("first fails").to_string(),
+            "the first step failed"
+        );
+        cloexec_hook(1500, || Ok(()))().expect("hook");
         let flags = |fd: i32| {
             // SAFETY: reading the flags of a descriptor this test holds.
             unsafe { libc::fcntl(fd, libc::F_GETFD) }
@@ -440,6 +485,57 @@ mod tests {
         let mut next = String::new();
         reader.read_line(&mut next).expect("next");
         assert_eq!(next, "two\n");
+    }
+
+    /// Catches a held step that does not say it was reached, that returns before it is let go,
+    /// or that hides a failure: run here (a forked child records no coverage), it writes its
+    /// byte and returns once a byte is there to read; with nobody to read its byte it fails with
+    /// the broken pipe, and with its other end closed before a byte it fails at the end of file.
+    #[test]
+    fn the_held_step_says_it_was_reached_and_returns_once_let_go() {
+        let (mut forked, forked_in_step) = io::pipe().expect("a pipe");
+        let (go_in_step, mut go) = io::pipe().expect("a pipe");
+        go.write_all(b"g").expect("let it go");
+        held_step(forked_in_step, go_in_step)().expect("held and let go");
+        let mut said = [0];
+        forked.read_exact(&mut said).expect("its byte");
+        assert_eq!(&said, b"f");
+
+        let (unread, forked_in_step) = io::pipe().expect("a pipe");
+        drop(unread);
+        let (go_in_step, _go) = io::pipe().expect("a pipe");
+        let err = held_step(forked_in_step, go_in_step)().expect_err("nobody reads");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+
+        let (_forked, forked_in_step) = io::pipe().expect("a pipe");
+        let (go_in_step, go) = io::pipe().expect("a pipe");
+        drop(go);
+        let err = held_step(forked_in_step, go_in_step)().expect_err("never let go");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    /// Catches a `spawn` that forks outside [`crate::forks::one_at_a_time`], so that its child,
+    /// between `fork` and `exec`, holds a copy of a descriptor another test closed under the
+    /// lock (the listener a test binds again on its port, the file of a mount it unmounts):
+    /// while the child is held there (its first step writes to one pipe and waits on another),
+    /// the fork lock is held; once it is let go it starts as any child.
+    #[test]
+    fn a_child_is_started_under_the_fork_lock() {
+        let (mut forked, forked_in_child) = io::pipe().expect("a pipe");
+        let (go_in_child, mut go) = io::pipe().expect("a pipe");
+        let first = held_step(forked_in_child, go_in_child);
+        // The thread that forks waits for the child too: on Linux the child dies with it.
+        let starting = std::thread::spawn(move || {
+            spawn_after(&mut Command::new("true"), 3, first).and_then(|mut child| child.wait())
+        });
+        forked
+            .read_exact(&mut [0])
+            .expect("the child is between fork and exec");
+        let locked = crate::forks::held();
+        go.write_all(b"g").expect("let the child go");
+        let exited = starting.join().expect("the spawning thread");
+        assert!(exited.expect("spawn and wait").success());
+        assert!(locked, "a child was forked outside the fork lock");
     }
 
     /// Catches a `spawn` that wraps or hides the start error: a program that does not exist

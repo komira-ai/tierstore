@@ -10,6 +10,7 @@ use crate::entry::{
     CellCounts, ClaimedCell, CommitReport, Entry, EntryError, EntryFds, EntryInfo, EntrySpec,
     EntryStore, EvictStep, HolderCounters, PunchReport, ReaderCounters, Settle, StateView,
 };
+use crate::holds::{GroupHolds, NamedHolds, check_groups};
 use crate::ids::{CellRun, HolderId, PackId};
 use crate::page::{CELL_SHIFT, CounterRegion, StatePageLayout, epoch_of};
 
@@ -18,7 +19,7 @@ type Attached = (CounterRegion, Arc<dyn HolderCounters>);
 
 /// One entry in memory: atomic cell bytes, the pack's bytes, reader counters per group (it is its
 /// own [`ReaderCounters`], as the in-process store of macOS is), the counter regions of attached
-/// holders, touch epochs and holds. It has no descriptors ([`Entry::fds`] is `None`).
+/// holders, touch epochs, holds and holds of groups. It has no descriptors ([`Entry::fds`] is `None`).
 #[derive(Debug)]
 pub struct MemEntry {
     pack: PackId,
@@ -27,6 +28,7 @@ pub struct MemEntry {
     readers: Vec<AtomicU32>,
     data: Mutex<Vec<u8>>,
     holders: Mutex<BTreeMap<HolderId, u32>>,
+    groups: GroupHolds,
     attached: Mutex<BTreeMap<HolderId, Attached>>,
     undurable: Mutex<BTreeSet<u32>>,
     last_use: AtomicU64,
@@ -49,6 +51,7 @@ impl MemEntry {
                 .collect(),
             data: Mutex::new(data),
             holders: Mutex::new(BTreeMap::new()),
+            groups: GroupHolds::new(layout.group_count()),
             attached: Mutex::new(BTreeMap::new()),
             undurable: Mutex::new(BTreeSet::new()),
             last_use: AtomicU64::new(0),
@@ -105,12 +108,13 @@ impl MemEntry {
         Ok(())
     }
 
-    /// The lifeline of `holder` hung up: drops its region and every hold of it. Whether it had
-    /// either.
+    /// The lifeline of `holder` hung up: drops its region and every hold of it, those of groups
+    /// included. Whether it had any.
     fn forget_holder(&self, holder: HolderId) -> bool {
         let region = lock(&self.attached).remove(&holder).is_some();
         let held = lock(&self.holders).remove(&holder).is_some();
-        region || held
+        let groups = self.groups.forget(holder);
+        region || held || groups
     }
 
     fn slot(&self, cell: u32) -> Result<&AtomicU8, EntryError> {
@@ -355,8 +359,13 @@ impl Entry for MemEntry {
     }
 
     fn holders(&self) -> u32 {
+        let holders = lock(&self.holders);
         // One map entry per distinct holder; a test does not make 2^32 of them.
-        lock(&self.holders).len() as u32
+        holders.len() as u32 + self.groups.holders_besides(|h| holders.contains_key(h))
+    }
+
+    fn group_held(&self, group: u32) -> bool {
+        self.groups.is_held(group)
     }
 
     fn commit_batch(&self) -> Result<CommitReport, EntryError> {
@@ -383,6 +392,8 @@ impl Entry for MemEntry {
 #[derive(Debug, Default)]
 pub struct MemEntryStore {
     entries: Mutex<BTreeMap<PackId, Arc<MemEntry>>>,
+    /// The holds of packs that are not open; locked after `entries`.
+    named: Mutex<NamedHolds>,
     holders: Mutex<BTreeMap<HolderId, Arc<dyn HolderCounters>>>,
 }
 
@@ -413,10 +424,16 @@ impl EntryStore for MemEntryStore {
             }
             return Ok(e.clone());
         }
+        let mut named = lock(&self.named);
+        named.check(&spec.pack, spec.size)?;
         let entry = Arc::new(MemEntry::new(spec).ok_or(EntryError::TooLarge {
             pack: spec.pack.clone(),
             size: spec.size,
         })?);
+        // The holds of the pack by name are the entry's from now on.
+        for (holder, groups) in named.take(&spec.pack) {
+            entry.groups.hold(holder, &groups);
+        }
         entries.insert(spec.pack.clone(), entry.clone());
         Ok(entry)
     }
@@ -491,15 +508,35 @@ impl EntryStore for MemEntryStore {
 
     fn drop_holder(&self, holder: HolderId) -> u32 {
         lock(&self.holders).remove(&holder);
-        let released = lock(&self.entries)
-            .values()
-            .filter(|e| e.forget_holder(holder))
-            .count();
+        let entries = lock(&self.entries);
+        let released = entries.values().filter(|e| e.forget_holder(holder)).count();
         // The store holds one entry per pack, and a test does not open 2^32 of them.
-        released as u32
+        released as u32 + lock(&self.named).forget(holder)
     }
 
-    /// As the in-process store does: the entries of `packs` alone, looked up under the map.
+    fn hold_groups(
+        &self,
+        holder: HolderId,
+        spec: &EntrySpec,
+        groups: &[u32],
+    ) -> Result<u32, EntryError> {
+        let entries = lock(&self.entries);
+        let Some(entry) = entries.get(&spec.pack) else {
+            return lock(&self.named).hold(holder, &spec.pack, spec.size, groups);
+        };
+        if entry.size != spec.size {
+            return Err(EntryError::SizeMismatch {
+                pack: spec.pack.clone(),
+                size: spec.size,
+                existing: entry.size,
+            });
+        }
+        check_groups(&spec.pack, spec.size, groups)?;
+        Ok(entry.groups.hold(holder, groups))
+    }
+
+    /// As the in-process store does: the entries of `packs` alone, looked up under the map, and
+    /// the holds by name of those of them that are not open.
     fn drop_holder_on(&self, holder: HolderId, packs: &[PackId]) -> u32 {
         lock(&self.holders).remove(&holder);
         let entries = lock(&self.entries);
@@ -509,6 +546,6 @@ impl EntryStore for MemEntryStore {
             .filter(|e| e.forget_holder(holder))
             .count();
         // At most one per pack named, and a test does not name 2^32 of them.
-        released as u32
+        released as u32 + lock(&self.named).forget_on(holder, packs)
     }
 }

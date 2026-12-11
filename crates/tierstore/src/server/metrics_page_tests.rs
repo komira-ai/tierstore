@@ -80,10 +80,10 @@ async fn every_block() -> String {
     );
     assert!(cache.cache.attach_outbox(Arc::new(outbox.unwrap())));
     cache.cache.queued_reads().set_limit(256 << 20);
-    cache.cache.preparations().set_limits(ProviderLimits {
-        sources: 16_384,
-        preparing: 8,
-    });
+    cache
+        .cache
+        .preparations()
+        .set_limits(ProviderLimits { sources: 16_384 });
     let rig = Rig::with(1 << 20, |config| {
         config.oci_metrics = Some(Arc::new(OciMetrics::default()));
         config.cache = Some(cache.cache.clone());

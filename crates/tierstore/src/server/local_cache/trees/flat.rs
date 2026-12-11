@@ -199,12 +199,16 @@ impl TreeStore {
     pub(in crate::server) fn holds_live(&self, run: &str, keep: &[PlacementId]) -> usize {
         let mut guard = self.shared.lock();
         let state = &mut *guard;
-        let mut ended = 0;
+        let mut ended = Vec::new();
         for placement in state.placements.values_mut() {
             if !keep.contains(&placement.id) && placement.attachments.remove(run) {
-                ended += 1;
+                ended.push(placement.id.clone());
             }
         }
+        for id in &ended {
+            self.shared.hold_placement(state, id);
+        }
+        let ended = ended.len();
         let now = self.shared.now();
         let _ = self.shared.purge(state, now);
         ended

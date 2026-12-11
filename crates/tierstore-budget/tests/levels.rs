@@ -10,7 +10,11 @@
 //! - one hot pack throttling its node or the farm;
 //! - a slow drive hidden in a median pooled across drives;
 //! - a node level moved by a third of its drives exactly (the rule is "over a third");
-//! - a `stalled`, `indexing`, transport or not-a-load answer read as load.
+//! - a `stalled`, `indexing`, transport or not-a-load answer read as load;
+//! - a first-byte time that runs from before the upstream's own wait for a connection, which
+//!   takes a busy pool of the node for a slow store and holds the store's permits and the client
+//!   ceiling at their floor (the engine and the budget together, over a store that is one device,
+//!   as a cache node's S3 store is).
 
 #![allow(
     clippy::unwrap_used,
@@ -20,6 +24,7 @@
 
 mod support;
 
+use support::engine::{EngineRig, HELD_MS, STORE};
 use support::{PAST_COOLDOWN, Rig, drive, drives_of, part, response, signals};
 use tierstore_budget::{BudgetConfig, DriveStep, LevelStep, Topology};
 use tierstore_fetch_api::budget::{Observation, Outcome, Permit};
@@ -361,4 +366,45 @@ fn a_drive_that_never_answered_is_not_traffic() {
     let s = rig.budget.snapshot();
     assert_eq!(s.nodes[&NodeId(1)].step, LevelStep::FewerParts);
     assert_eq!(s.reason, BudgetReason::ClientDrives);
+}
+
+/// After a window with every part answered at once, two windows whose 32 parts each wait 1 s for
+/// a place of the upstream's pool (fifty times the signal floor) and are then answered at once
+/// leave the store device at its full permits, unpaced and in no decrease state, and the client
+/// ceiling where it was.
+#[tokio::test]
+async fn a_part_that_waits_for_a_connection_of_its_own_pool_does_not_decrease_the_store() {
+    let mut rig = EngineRig::new();
+    let before = rig.budget.snapshot();
+    rig.quiet_window().await;
+    rig.window(HELD_MS, 0).await;
+    rig.window(HELD_MS, 0).await;
+
+    let after = rig.budget.snapshot();
+    let device = after.devices[&STORE];
+    assert_eq!(
+        (device.decrease, device.step, device.permits, device.pace_ms),
+        (false, DriveStep::Full, device.max, 0)
+    );
+    assert_eq!(
+        (after.ceiling, after.ceiling_step),
+        (before.ceiling, LevelStep::None)
+    );
+}
+
+/// The same windows with the wait after the request left (a store slow to its first byte) put
+/// the store device in a decrease state with fewer permits, and the client ceiling with it: the
+/// rig sees a decrease when there is one.
+#[tokio::test]
+async fn a_store_slow_to_its_first_byte_is_decreased() {
+    let mut rig = EngineRig::new();
+    rig.quiet_window().await;
+    rig.window(0, HELD_MS).await;
+    rig.window(0, HELD_MS).await;
+
+    let after = rig.budget.snapshot();
+    let device = after.devices[&STORE];
+    assert!(device.decrease, "{device:?}");
+    assert!(device.permits < device.max, "{device:?}");
+    assert_ne!(after.ceiling_step, LevelStep::None, "{after:?}");
 }

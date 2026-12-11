@@ -8,8 +8,9 @@
 //! - `ready` that accepts a non-present cell, a cell past the pack, or rejects an empty run;
 //! - `ready` that panics on a run ending at `u32::MAX`;
 //! - a claim token that names another cell than it was made for;
-//! - an entry error that loses the pack, the cell or a number it reports, or an `Io` error that
-//!   hides its source;
+//! - an entry error that loses the pack, the cell or a number it reports (a budget's refusal
+//!   that does not name its resource, budget, held and needed), or an `Io` error that hides its
+//!   source;
 //! - a spec `Debug` that prints the mapped list;
 //! - a verifier priority that sorts `recheck` before a fill.
 
@@ -32,6 +33,7 @@ use tierstore_fetch_api::ids::{CellRun, HolderId, PackId, PackKey, PackRoot};
 use tierstore_fetch_api::list::{CellDigest, ListL2, NodeIndex, PackRecord};
 use tierstore_fetch_api::page::CounterRegion;
 use tierstore_fetch_api::verify::{CellJob, Verdict, VerifyPriority};
+use tierstore_limits::{Refusal, Resource, Why};
 
 /// A state view over a fixed list of bytes: only `cell_count` and `load` are its own, so `ready`
 /// is the trait's default method.
@@ -175,10 +177,30 @@ fn every_entry_error_names_the_pack_the_cell_and_the_numbers() {
         .to_string(),
         format!("{id}: a pack of 77 bytes is too large")
     );
+    let refusal = Refusal {
+        resource: Resource::Descriptors,
+        budget: 12,
+        held: 12,
+        needed: 3,
+        in_use: 9,
+        why: Why::Full,
+    };
     assert_eq!(
-        EntryError::TooManyOpen { pack: p, open: 4 }.to_string(),
+        EntryError::Budget {
+            pack: p.clone(),
+            refusal: Box::new(refusal),
+        }
+        .to_string(),
         format!(
-            "{id}: not opened: 4 entries are open, the most the store holds, and every one is in use"
+            "{id}: not opened: descriptors: budget 12, held 12 (9 in use), needed 3: every item \
+             that holds it is in use"
+        )
+    );
+    assert_eq!(
+        EntryError::HeldByOtherProcess { pack: p }.to_string(),
+        format!(
+            "{id}: not opened: another process holds its entry (its data file is locked); ask \
+             again once it lets go"
         )
     );
 }

@@ -39,7 +39,7 @@ use tierstore::{
     BlobSource, BuiltTree, ContentStore as _, ExtraBlob, Mode, NewEntry, NewKind, TreeDigest,
     TreeLimits, build_tree, input_tree, tree_record_key, write_tree_records,
 };
-use tierstore_blackbox::live::{Live, Setup, Tuning};
+use tierstore_blackbox::live::{Live, Setup, Tuning, control_line};
 use tierstore_blackbox::provider::source;
 use tierstore_blackbox::rig::Rig as _;
 use tierstore_blackbox::tree::Tree;
@@ -293,6 +293,20 @@ impl Rig {
             let bytes = content(path);
             self.put_upstream(&whole_key(&bytes), bytes).await;
         }
+    }
+
+    /// The `HEAD`s the upstream was sent so far, whatever they named: the `requests_head` of
+    /// `fake-s3`'s `stats`.
+    async fn heads(&self) -> u64 {
+        let stats = control_line(self.live.upstream_control(), "stats")
+            .await
+            .unwrap();
+        let head = stats
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix("requests_head="));
+        head.unwrap_or_else(|| panic!("no requests_head in {stats:?}"))
+            .parse()
+            .unwrap()
     }
 
     /// The requests of the upstream that named `key`, so far.
@@ -664,5 +678,40 @@ async fn tstree_job_mount_still_reads_its_tree() {
     rig.live.read(&mounted, &tree).await.unwrap();
     tokio::task::block_in_place(|| tree.check_listing(&mounted)).unwrap();
     rig.live.release(&source(AGENT, "tstree", 0)).await.unwrap();
+    rig.stop().await;
+}
+
+/// Asserts that the second job of a tree the node holds whole sends the upstream no request for
+/// it: its Prepare and Mount, and the read of every file, send no `HEAD` at all (no `LOCATE` of
+/// the tree's pack) and no request that names the pack. The first job read every file, so every
+/// cell of the pack is in the cache, and its source is released before the second is prepared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn second_job_of_a_cached_tree_sends_no_head() {
+    let Some(mut rig) = start("tstr-cached-tree").await else {
+        return;
+    };
+    let tree = Tree::new("cached", 12, 4096).unwrap();
+    rig.live.put(&tree).await.unwrap();
+    let mounted = rig.mount_ref("cached-1", tree.key()).await;
+    rig.live.read(&mounted, &tree).await.unwrap();
+    rig.live
+        .release(&source(AGENT, "cached-1", 0))
+        .await
+        .unwrap();
+
+    let heads = rig.heads().await;
+    let pack = rig.seen(tree.pack_key()).await;
+    let mounted = rig.mount_ref("cached-2", tree.key()).await;
+    rig.live.read(&mounted, &tree).await.unwrap();
+    assert_eq!(rig.heads().await - heads, 0, "HEADs of the second job");
+    assert_eq!(
+        rig.seen(tree.pack_key()).await - pack,
+        0,
+        "requests of the pack"
+    );
+    rig.live
+        .release(&source(AGENT, "cached-2", 0))
+        .await
+        .unwrap();
     rig.stop().await;
 }

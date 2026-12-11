@@ -7,10 +7,16 @@
 //! Single flight, claims, verification, the controller and hedging are the engine's and do not
 //! change with the upstream.
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::{Context, Poll, Waker};
+
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use tierstore_format::ids::{BlockId, DriveId, Generation, NodeId};
 
+use crate::clock::Clock;
 use crate::ids::{ByteRange, Class, ClientId, PackKey, Rank};
 
 /// The device a source reads from, the unit the per-drive budget of 4.3 charges.
@@ -337,6 +343,111 @@ pub trait Upstream: Send + Sync {
     /// One part: `range` of the object from `source`, with `If-Match`, class, client and rank.
     async fn get(&self, req: GetRequest) -> Result<PartResponse, UpstreamError>;
 
+    /// One part, as [`Self::get`], saying on `sent` when its request leaves this process: the
+    /// engine's pre-first-byte timeout and the first-byte time it tells the budget run from
+    /// there (4.3: local time is excluded). The default sends at once: it is [`Self::get`], and
+    /// leaves `sent` at the time the engine made it. An upstream that holds a request in a queue
+    /// of its own first (a pool of connections) overrides it: [`Sent::waiting`] before that
+    /// wait, [`Sent::now`] once the request is handed to a connection.
+    async fn get_sent(&self, req: GetRequest, sent: &Sent) -> Result<PartResponse, UpstreamError> {
+        let _ = sent;
+        self.get(req).await
+    }
+
     /// Tells the node that served `range` from `source` what the client found.
     async fn report(&self, key: &PackKey, source: &Source, range: ByteRange, report: Report);
+}
+
+/// When a part's request left this process, on the engine's clock (see [`Upstream::get_sent`]).
+///
+/// The engine makes one for each part, at the time it calls the upstream: a request is taken for
+/// sent at that time unless the upstream says otherwise. [`Sent::waiting`] says the request waits
+/// in this process (for a connection of the upstream's own pool): it is not out, and no time of
+/// the storage tier's runs. [`Sent::now`] says it is out now; a request sent again (after a
+/// failure before its answer) is out again from then.
+pub struct Sent {
+    clock: Arc<dyn Clock>,
+    state: Mutex<SentState>,
+}
+
+#[derive(Default)]
+struct SentState {
+    /// When the request last left, or `None` while it waits in this process.
+    at: Option<u64>,
+    /// The task waiting for the request to leave ([`Sent::out`]).
+    waker: Option<Waker>,
+}
+
+impl Sent {
+    /// A request taken for sent now, by `clock`.
+    #[must_use]
+    pub fn new(clock: Arc<dyn Clock>) -> Self {
+        let at = Some(clock.now_ms());
+        Self {
+            clock,
+            state: Mutex::new(SentState { at, waker: None }),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, SentState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The request waits in this process: it is not out.
+    pub fn waiting(&self) {
+        self.lock().at = None;
+    }
+
+    /// The request leaves this process now.
+    pub fn now(&self) {
+        let at = self.clock.now_ms();
+        let waker = {
+            let mut state = self.lock();
+            state.at = Some(at);
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    /// When the request last left, or `None` while it waits in this process.
+    #[must_use]
+    pub fn at(&self) -> Option<u64> {
+        self.lock().at
+    }
+
+    /// Completes with [`Sent::at`] once the request is out: at once if it is, else at the next
+    /// [`Sent::now`]. One task waits on it at a time (the engine's part).
+    pub fn out(&self) -> impl Future<Output = u64> + Send + Unpin + '_ {
+        Out { sent: self }
+    }
+}
+
+impl std::fmt::Debug for Sent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sent")
+            .field("at", &self.at())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The future of [`Sent::out`].
+struct Out<'a> {
+    sent: &'a Sent,
+}
+
+impl Future for Out<'_> {
+    type Output = u64;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<u64> {
+        let mut state = self.sent.lock();
+        match state.at {
+            Some(at) => Poll::Ready(at),
+            None => {
+                state.waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
 }

@@ -567,7 +567,24 @@ impl Shared {
                 return (refused(RefusalCode::UnknownPack), Vec::new());
             }
             Err(e) => {
-                tracing::warn!(pack = ?spec.id, error = %e, "open-pack refused");
+                // The wire carries the refusal's code alone (`OpenEntriesFull` with entry counts
+                // made from the refusal, no words): the numbers of the budget that refused the
+                // open (its resource, budget, what is held and in use, what the entry needed)
+                // reach this log and not the mount.
+                if let EntryError::Budget { refusal, .. } = &e {
+                    tracing::warn!(
+                        pack = ?spec.id,
+                        resource = %refusal.resource,
+                        budget = refusal.budget,
+                        held = refusal.held,
+                        in_use = refusal.in_use,
+                        needed = refusal.needed,
+                        error = %e,
+                        "open-pack refused: the store's budget is full"
+                    );
+                } else {
+                    tracing::warn!(pack = ?spec.id, error = %e, "open-pack refused");
+                }
                 return (refused(attach_refusal(&e)), Vec::new());
             }
         };
@@ -701,15 +718,23 @@ fn attach_refusal(e: &EntryError) -> RefusalCode {
         EntryError::UnknownHolder { .. } => RefusalCode::NotHandshaken,
         // The entry opened is gone before the holder attached it.
         EntryError::UnknownPack { .. } => RefusalCode::UnknownPack,
-        // Every entry the store keeps open is in use: this open needs one more.
-        EntryError::TooManyOpen { open, .. } => {
-            let open = u64::try_from(*open).unwrap_or(u64::MAX);
+        // The store's budget has no room for the entry, and every entry holding it is in use.
+        // The code's numbers are entries, as they were when the store bounded a count of them:
+        // the refusal's own (descriptors, say) over what this entry needed, which is one entry.
+        // In entries of this pack's need of the refused resource: the budget and what is held,
+        // divided by what the entry needed, so the fields keep counting entries (exact for
+        // descriptors, which every entry needs alike; an estimate for memory).
+        EntryError::Budget { refusal, .. } => {
+            let entries = |n: u64| n / refusal.needed.max(1);
             RefusalCode::OpenEntriesFull {
-                budget: open,
-                held: open,
+                budget: entries(refusal.budget),
+                held: entries(refusal.held),
                 needed: 1,
             }
         }
+        // Another process holds the pack's entry (the other side of a hand-over): it may pass, so
+        // the mount may ask again; nothing waits for it here.
+        EntryError::HeldByOtherProcess { .. } => RefusalCode::HeldByOtherProcess,
         // The pack cannot be cached here (too large, another size under the same id, I/O), or an
         // error of the cells, which neither `open` nor `attach` gives.
         EntryError::TooLarge { .. }
@@ -726,6 +751,7 @@ fn attach_refusal(e: &EntryError) -> RefusalCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tierstore_limits::{Refusal, Resource, Why};
 
     #[test]
     fn a_range_is_clamped_to_the_pack() {
@@ -750,7 +776,7 @@ mod tests {
     }
 
     /// The variants of [`EntryError`], as many as the arms of [`variant`].
-    const VARIANTS: usize = 13;
+    const VARIANTS: usize = 14;
 
     /// The name of each error of the store: an arm per variant, so an error the store gains
     /// fails to build here; once it has an arm (and [`VARIANTS`] counts it), the test below fails
@@ -768,16 +794,19 @@ mod tests {
             EntryError::UnknownHolder { .. } => "UnknownHolder",
             EntryError::BadRegion { .. } => "BadRegion",
             EntryError::CountersMap { .. } => "CountersMap",
-            EntryError::TooManyOpen { .. } => "TooManyOpen",
+            EntryError::Budget { .. } => "Budget",
+            EntryError::HeldByOtherProcess { .. } => "HeldByOtherProcess",
             EntryError::Io { .. } => "Io",
         }
     }
 
     /// Asserts the refusal of every error of the store, one of each variant: only a missing
-    /// entry is `UnknownPack`; a full open-entry budget is `OpenEntriesFull` with the budget,
-    /// what it holds and the one more the open needs; the failures of a pack that cannot be
-    /// cached here are `EntryFailed`. Catches a full budget, or an I/O failure, told to the mount
-    /// as a pack that does not exist.
+    /// entry is `UnknownPack`; a full budget is `OpenEntriesFull` with the budget, what it holds
+    /// and the one more the open needs, in entries (the refusal's descriptors over the 3 the
+    /// refused entry needed); an entry another process holds is `HeldByOtherProcess`; the
+    /// failures of a pack that cannot be cached here are `EntryFailed`. Catches a full budget, an
+    /// entry held elsewhere or an I/O failure told to the mount as a pack that does not exist, and
+    /// a full budget told in descriptors as if they were entries.
     #[test]
     fn every_entry_error_is_refused_with_its_own_code() {
         let pack = PackId {
@@ -858,15 +887,26 @@ mod tests {
                 RefusalCode::BadRegion,
             ),
             (
-                EntryError::TooManyOpen {
+                EntryError::Budget {
                     pack: p(),
-                    open: 1536,
+                    refusal: Box::new(Refusal {
+                        resource: Resource::Descriptors,
+                        budget: 4608,
+                        held: 4608,
+                        needed: 3,
+                        in_use: 4600,
+                        why: Why::Full,
+                    }),
                 },
                 RefusalCode::OpenEntriesFull {
                     budget: 1536,
                     held: 1536,
                     needed: 1,
                 },
+            ),
+            (
+                EntryError::HeldByOtherProcess { pack: p() },
+                RefusalCode::HeldByOtherProcess,
             ),
             (
                 EntryError::Io {

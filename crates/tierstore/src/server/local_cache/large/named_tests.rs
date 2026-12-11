@@ -3,8 +3,11 @@
 //! them, at the start of a restarted node before its tree store has read its placements, at a pass
 //! after it has, and at a pass of the instance an update took over from after the hand-over. The
 //! entries no live placement names are removed as before: those of no placement, of a placement
-//! released, and of one whose lease has ended. The evictor's and the committer's clock is injected
-//! and moved by hand; the passes are run by the tests.
+//! released, and of one whose lease has ended. An entry the earlier store of a restart still has
+//! open when the restarted node takes the evictor lock is neither counted nor removed. The
+//! evictor's and the committer's clock is injected and moved by hand; the passes are run by the
+//! tests, and a restart starts once the earlier stack's data files are unlocked, as after a
+//! process's exit.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -24,15 +27,15 @@ use super::testing::{MIB, generation, pack_id};
 use crate::{NewEntry, NewKind};
 
 /// The pack the placed tree's files are members of.
-const PACK: &str = "cas/pack/one";
+pub(super) const PACK: &str = "cas/pack/one";
 
 /// A pack no placement names.
-const OTHER: &str = "cas/other";
+pub(super) const OTHER: &str = "cas/other";
 
 /// The parts of the read path of a cache node at `root`, whose target is `budget`: as the node's
 /// start gives them, so that its store removes no closed entry until the tree store, opened after
 /// the read path, has read its placements.
-fn node_parts(
+pub(super) fn node_parts(
     root: &Path,
     budget: u64,
     legacy: &Path,
@@ -45,7 +48,7 @@ fn node_parts(
 
 /// Opens the pack `key` of `cells` cells in the store of `stack` and publishes every cell, as a
 /// fill does: the path of its data file. Nothing holds the entry once this returns.
-fn written(stack: &Stack, key: &str, cells: u32) -> PathBuf {
+pub(super) fn written(stack: &Stack, key: &str, cells: u32) -> PathBuf {
     let spec = EntrySpec {
         pack: pack_id(key, generation(1)),
         size: u64::from(cells) * MIB,
@@ -67,19 +70,25 @@ fn files(data: &Path) -> [PathBuf; 3] {
 }
 
 /// Whether the data, journal and snapshot of the entry whose data file is `data` are all there.
-fn whole(data: &Path) -> bool {
+pub(super) fn whole(data: &Path) -> bool {
     files(data).iter().all(|file| file.exists())
 }
 
+/// Whether no open file holds the lock of the data file `data`: the store that had its entry open
+/// is gone.
+fn unlocked(data: &Path) -> bool {
+    std::fs::File::open(data).is_ok_and(|file| file.try_lock().is_ok())
+}
+
 /// Whether none of the data, journal and snapshot of the entry whose data file is `data` is there.
-fn removed(data: &Path) -> bool {
+pub(super) fn removed(data: &Path) -> bool {
     files(data).iter().all(|file| !file.exists())
 }
 
 /// A cache named `name` with [`PACK`] in its upstream, and the placement of the small tree of the
 /// tree-store bench, whose files are members of it, at `jobs/1` with a lease of `ttl` (none:
 /// `trees.ttl`): the placement record of a node, on disk. The tree store that made it is dropped.
-async fn placed(name: &str, ttl: Option<Duration>) -> (Rig, PlacementId) {
+pub(super) async fn placed(name: &str, ttl: Option<Duration>) -> (Rig, PlacementId) {
     let bench = Bench::new(name).await;
     assert_eq!(bench.pack.key, PACK);
     let mut request = bench.request(vec![fs_at("jobs/1")]);
@@ -91,7 +100,7 @@ async fn placed(name: &str, ttl: Option<Duration>) -> (Rig, PlacementId) {
 
 /// The tree store of the node of `rig` opened over its cache, as the node's start opens it once
 /// the read path `stack` is attached: it reads the placement record.
-fn trees_of(rig: &Rig, stack: &Stack) -> TreeStore {
+pub(super) fn trees_of(rig: &Rig, stack: &Stack) -> TreeStore {
     assert!(rig.cache.serve_trees(stack.served()));
     Bench::reopen(rig.cache.clone())
 }
@@ -103,7 +112,9 @@ fn trees_of(rig: &Rig, stack: &Stack) -> TreeStore {
 /// removes neither; its first pass after the tree store is open removes the entry of [`OTHER`]
 /// (data, journal and snapshot) and keeps that of [`PACK`] whole. Catches a removal of the closed
 /// entries that does not look at the placements, which deleted the entries of a placed tree
-/// whole at the start, so that the job's next read was a fetch from the cold store again.
+/// whole at the start, so that the job's next read was a fetch from the cold store again. The
+/// restarted node starts once the earlier store's data files are unlocked, as after a process's
+/// exit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn after_a_restart_the_closed_entries_of_a_placed_tree_are_kept_and_the_others_removed() {
     let dir = TestDir::under(std::env::temp_dir(), "tsnamed-restart");
@@ -112,7 +123,14 @@ async fn after_a_restart_the_closed_entries_of_a_placed_tree_are_kept_and_the_ot
     let before = stack::start(parts(&root, 64 * MIB, &legacy, &upstream)).unwrap();
     let named = written(&before, PACK, 2);
     let other = written(&before, OTHER, 2);
+    // A restart starts once the earlier process is gone, whose exit unlocks its entries' data
+    // files. In one process the earlier store outlives its stack until the runtime drops the
+    // fetch engine's aborted loops, which hold it: the restart waits until both are unlocked.
     drop(before);
+    wait_until("the earlier store's data files are unlocked", || {
+        unlocked(&named) && unlocked(&other)
+    })
+    .await;
     let (rig, _placement) = placed("tsnamed-restart-cache", None).await;
     let after = stack::start(node_parts(&root, MIB, &legacy, &upstream)).unwrap();
     assert!(
@@ -127,6 +145,36 @@ async fn after_a_restart_the_closed_entries_of_a_placed_tree_are_kept_and_the_ot
         after.store().closed_bytes() > 0,
         "the entry kept is still counted closed"
     );
+}
+
+/// Asserts that a restarted node whose evictor takes the lock while the earlier store still has
+/// its entries open (their data files locked) neither counts nor removes them: its pass keeps
+/// both whole, the entry of [`OTHER`], which no placement names, too, and counts no closed byte.
+/// The boundary of the restart above: the entries counted when the lock is taken are those no
+/// process has open. Catches a count or a removal that takes an entry another process still has
+/// open, whose files would be removed under it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn at_a_restart_the_entries_the_earlier_store_still_has_open_are_kept() {
+    let dir = TestDir::under(std::env::temp_dir(), "tsnamed-open");
+    let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
+    let upstream = holding(&[]);
+    let before = stack::start(parts(&root, 64 * MIB, &legacy, &upstream)).unwrap();
+    let named = written(&before, PACK, 2);
+    let other = written(&before, OTHER, 2);
+    // Held until the end: the earlier store's entries stay open, their data files locked.
+    let earlier = before.store().clone();
+    drop(before);
+    let (rig, _placement) = placed("tsnamed-open-cache", None).await;
+    let after = stack::start(node_parts(&root, MIB, &legacy, &upstream)).unwrap();
+    let _trees = trees_of(&rig, &after);
+    assert!(after.pass().is_some(), "the restarted node is the evictor");
+    assert!(whole(&named), "the entry of a placed tree's pack is kept");
+    assert!(
+        whole(&other),
+        "the entry the earlier store has open is kept"
+    );
+    assert_eq!(after.store().closed_bytes(), 0, "neither entry is counted");
+    drop(earlier);
 }
 
 /// Asserts that the instance an update took over from keeps a running job's packs after the

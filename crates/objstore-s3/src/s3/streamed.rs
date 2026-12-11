@@ -83,7 +83,10 @@ impl S3Store {
         key: &ObjectKey,
         range: Option<ByteRange>,
     ) -> Result<ObjectRead, ObjectStoreError> {
-        retrying(&self.conn.tuning, move || self.open_read(key, range, None)).await
+        retrying(&self.conn.tuning, move || {
+            self.open_read(key, range, None, &|| {})
+        })
+        .await
     }
 
     /// Reads `range` of the object (cut at the end of the object) as [`S3Store::get_stream`]
@@ -100,9 +103,29 @@ impl S3Store {
         range: ByteRange,
         etag: &str,
     ) -> Result<ObjectRead, ObjectStoreError> {
+        self.get_stream_if_match_sent(key, range, etag, &|| {})
+            .await
+    }
+
+    /// [`S3Store::get_stream_if_match`], calling `sent` each time the GET is handed to a
+    /// connection: after its wait for a place of the store's pool of connections (`slots.rs`), if
+    /// it had to wait, and before it is signed. It is called once for a GET sent once, and again
+    /// for each send after a failure (to the next endpoint, or a read started again); a request
+    /// refused a place is never handed over, and `sent` is not called for it. So the caller can
+    /// tell its own wait for a connection from the store's time.
+    ///
+    /// # Errors
+    /// As [`S3Store::get_stream_if_match`].
+    pub async fn get_stream_if_match_sent(
+        &self,
+        key: &ObjectKey,
+        range: ByteRange,
+        etag: &str,
+        sent: &(dyn Fn() + Sync),
+    ) -> Result<ObjectRead, ObjectStoreError> {
         let asked = Some(range);
         retrying(&self.conn.tuning, move || {
-            self.open_read(key, asked, Some(etag))
+            self.open_read(key, asked, Some(etag), sent)
         })
         .await
     }
@@ -112,6 +135,7 @@ impl S3Store {
         key: &ObjectKey,
         range: Option<ByteRange>,
         if_match: Option<&str>,
+        sent: &(dyn Fn() + Sync),
     ) -> Result<ObjectRead, ObjectStoreError> {
         let ranged = range.map(|asked| {
             (
@@ -121,7 +145,7 @@ impl S3Store {
         });
         let condition = if_match.map(|etag| ("if-match", etag.to_owned()));
         let headers: Vec<(&'static str, String)> = ranged.into_iter().chain(condition).collect();
-        let resp = self.conn.send_read(key, headers).await?;
+        let resp = self.conn.send_read(key, headers, sent).await?;
         let size = match (resp.status(), range) {
             (StatusCode::OK, None) => resp.content_length(),
             (StatusCode::PARTIAL_CONTENT, Some(asked)) => {

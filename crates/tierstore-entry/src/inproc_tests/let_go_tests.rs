@@ -197,7 +197,7 @@ fn an_open_of_a_pack_being_let_go_waits_for_its_close_and_finds_its_cells() {
     let other = store(&w.dir, Some(BOOT));
     let err = other.open(&spec("a", 2 * MIB)).err().unwrap();
     assert!(
-        matches!(err, EntryError::Io { op: "flock", .. }),
+        matches!(err, EntryError::HeldByOtherProcess { .. }),
         "the entry opened again holds the lock: {err:?}"
     );
 }

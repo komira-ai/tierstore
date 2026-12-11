@@ -52,6 +52,7 @@
 mod bodies;
 mod bounds;
 mod counted;
+mod disk;
 mod ledger;
 mod lost;
 mod settings;
@@ -76,7 +77,7 @@ use super::files::{LaneFiles, LaneName};
 use super::format::{Header, Kind, Level, WriteMode};
 use super::lanes::{LaneConfig, Lanes, Stored};
 use super::replay::Replay;
-use super::{LaneError, floor, lock};
+use super::{LaneError, lock};
 
 #[path = "hand.rs"]
 mod hand;
@@ -239,8 +240,8 @@ struct State {
     stopped: bool,
     /// Whether [`Outbox::hand_over`] has handed the outbox over.
     handed: bool,
-    /// Set by [`Outbox::lose`]: the cache lost its lock; no floor is written and no lane file
-    /// removed from then on.
+    /// Set by [`Outbox::lose`], under the disk lock: the cache lost its lock; no floor is written
+    /// and no lane file removed from then on.
     lost: bool,
 }
 
@@ -262,6 +263,9 @@ struct Shared {
     /// The lanes, once the directory is there.
     lanes: Mutex<Option<Arc<OutboxLanes>>>,
     state: Mutex<State>,
+    /// Held for each settling (which makes lane files, writes the floor and removes lane files)
+    /// and while the loss of the cache lock is taken (`disk.rs`). Taken before `state`.
+    disk: Mutex<()>,
     /// Notified each time a slot is given back or used: a hand-over waits on it for the writes on
     /// their way.
     freed: Notify,
@@ -336,11 +340,13 @@ impl Shared {
     }
 
     /// Takes the records `passed` out of the index, notes the files `left`, writes the floor
-    /// when it moved, and removes the files whose records are all below it.
+    /// when it moved, and removes the files whose records are all below it: under the disk lock,
+    /// and nothing once the outbox took the loss of the cache lock (`disk.rs`).
     fn settle(&self, passed: Vec<(Seq, Passed)>, left: Vec<(LaneName, u64)>) -> io::Result<()> {
         let Some(lanes) = self.lanes_now() else {
             return Ok(());
         };
+        let _disk = lock(&self.disk);
         if self.state().lost {
             return Ok(());
         }
@@ -378,31 +384,7 @@ impl Shared {
             let kept = state.kept.first().copied();
             [held, kept].into_iter().flatten().min().unwrap_or(next)
         });
-        if floor > self.state().floor {
-            self.files.write_floor(&floor::encode(floor))?;
-            self.state().floor = floor;
-        }
-        let doomed: Vec<LaneName> = {
-            let mut state = self.state();
-            let floor = state.floor;
-            let doomed: Vec<LaneName> = state
-                .files
-                .iter()
-                .filter(|(_, f)| f.left && !f.kept && f.readers == 0 && f.max_seq < floor)
-                .map(|(name, _)| *name)
-                .collect();
-            for name in &doomed {
-                state.files.remove(name);
-            }
-            doomed
-        };
-        for name in &doomed {
-            self.files.remove(*name)?;
-        }
-        if !doomed.is_empty() {
-            self.files.sync_dir()?;
-        }
-        Ok(())
+        self.write_down(floor)
     }
 }
 
@@ -598,6 +580,7 @@ impl Outbox {
             clock: Arc::clone(&clock),
             lanes: Mutex::new(lanes),
             state: Mutex::new(state),
+            disk: Mutex::new(()),
             freed: Notify::new(),
         });
         shared.counted.torn.store(

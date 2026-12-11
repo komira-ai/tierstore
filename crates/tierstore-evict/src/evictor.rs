@@ -75,6 +75,10 @@ pub struct EvictReport {
     pub groups_timed_out: u32,
     /// Cells put back `present` because their group stayed busy.
     pub cells_restored: u64,
+    /// Cells put back `present` at once because a holder held their group by the time they were
+    /// won (a hold taken after the candidates were listed; section 5a.2 of
+    /// `docs/design/resource-budgets.md`).
+    pub cells_held: u64,
     /// Entries the call could not finish.
     pub failures: Vec<EvictFailure>,
 }
@@ -139,9 +143,15 @@ impl Evictor {
     }
 
     /// Brings the cache's use down to `target` bytes, or as far as it can: whole unheld entries
-    /// by LRU first, then the coldest groups of held entries by the protocol of 5.1. Use is
-    /// `present + claimed + recheck` cells x [`CELL_BYTES`]; only `present` cells are evicted
+    /// by LRU first, then the coldest unheld groups of held entries by the protocol of 5.1. Use
+    /// is `present + claimed + recheck` cells x [`CELL_BYTES`]; only `present` cells are evicted
     /// (a `claimed` cell is a fetch in flight, a `recheck` cell waits for its hash).
+    ///
+    /// Nothing a holder holds is let go of ([`EntryStore::hold_groups`]): an entry with a holder
+    /// of any of its groups is held, so it is not removed whole, and a held group is not a
+    /// candidate; a group held after the candidates were listed is caught at the win step, its
+    /// cells put back `present` ([`EvictReport::cells_held`]). When only held groups are left
+    /// above `target`, the use left stays above it.
     ///
     /// Before the grace window has passed it does nothing and returns [`EvictError::Grace`].
     pub fn evict(&self, target: u64) -> Result<EvictReport, EvictError> {
@@ -224,9 +234,9 @@ impl Evictor {
         used
     }
 
-    /// Eviction order 2: the `present` cells of the groups untouched longest (by touch epoch;
-    /// ties by pack and group), until `need` bytes are chosen, evicted by the protocol of 5.1.
-    /// The use left.
+    /// Eviction order 2: the `present` cells of the unheld groups untouched longest (by touch
+    /// epoch; ties by pack and group), until `need` bytes are chosen, evicted by the protocol of
+    /// 5.1. The use left.
     fn punch_groups(&self, need: u64, used: u64, report: &mut EvictReport) -> u64 {
         let mut candidates = Vec::new();
         for pack in self.store.packs() {
@@ -273,6 +283,7 @@ impl Evictor {
         report.journal_syncs += out.journal_syncs;
         report.groups_timed_out += out.groups_timed_out;
         report.cells_restored += out.restored;
+        report.cells_held += out.held;
         report.failures.extend(
             out.punch_failures
                 .into_iter()
@@ -292,17 +303,17 @@ fn used_bytes(info: &EntryInfo) -> u64 {
     info.counts.used() * CELL_BYTES
 }
 
-/// The groups of `entry` with at least one `present` cell, with those cells.
+/// The groups of `entry` that no holder holds with at least one `present` cell, with those cells.
 fn groups_with_present(pack: &PackId, entry: &Arc<dyn Entry>) -> Vec<Candidate> {
     let state = entry.state();
     let cells = state.cell_count();
     let mut out: Vec<Candidate> = Vec::new();
     for cell in 0..cells {
         let present = state.load(cell).and_then(|b| b.state()) == Some(CellState::Present);
-        if !present {
+        let group = cell / GROUP_CELLS;
+        if !present || entry.group_held(group) {
             continue;
         }
-        let group = cell / GROUP_CELLS;
         match out.last_mut() {
             Some(c) if c.group == group => c.cells.push(cell),
             _ => out.push(Candidate {

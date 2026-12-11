@@ -10,9 +10,10 @@
 //!
 //! None of these needs the evictor lock: each entry is removed with its data file locked, so an
 //! entry another process has open (the instance a hand-over is taken from still holds those it
-//! uses) is kept, and so is one of a pack the live placements name (`trees/named.rs`). A count
-//! reads the whole of `packs-v2/`, so it runs at most once in [`COUNT_EVERY_MS`]. The eviction of
-//! open entries, held or not, is the evictor's alone and is not touched here.
+//! uses) is kept, and so is one of a pack a hold names (the live placements', `trees/named.rs`, or
+//! a hold of groups taken while the pack is not open). A count reads the whole of `packs-v2/`, so
+//! it runs at most once in [`COUNT_EVERY_MS`]. The eviction of open entries, held or not, is the
+//! evictor's alone and is not touched here.
 //!
 //! [`LocalCache::share_leftovers`]: crate::server::local_cache::LocalCache::share_leftovers
 

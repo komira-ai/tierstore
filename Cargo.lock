@@ -3449,7 +3449,6 @@ dependencies = [
  "sysctl",
  "thiserror",
  "tierstore 0.3.0",
- "tierstore-budget",
  "tierstore-entry",
  "tierstore-evict",
  "tierstore-examples",
@@ -3694,6 +3693,7 @@ dependencies = [
  "futures",
  "thiserror",
  "tierstore-format 0.1.0",
+ "tierstore-limits",
  "tokio",
 ]
 
@@ -3898,6 +3898,7 @@ dependencies = [
  "rustix",
  "thiserror",
  "tierstore-fetch-api 0.1.0",
+ "tierstore-limits",
  "tierstore-testkit",
  "tokio",
  "tracing",
