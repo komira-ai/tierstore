@@ -3,7 +3,8 @@
 # pinned actions with a version comment, to a top-level `permissions: {}`, to no
 # `pull_request_target`, and to write scopes that only the jobs named there may hold.
 #
-# `lint` is the format, cargo-deny (licences, bans and sources), clippy and the workflow lint.
+# `lint` is the format, cargo-deny (licences, bans and sources), clippy, the workflow lint and the
+# check that the Buck2 build's generated table is current.
 # `test` runs every test under cargo-llvm-cov with branch coverage and applies the 99% gate:
 # every crate of the workspace must reach 99.00% of its lines and 99.00% of its branches
 # (crates/coverage-gate). Every crate is judged, the tooling and the test helper included,
@@ -107,6 +108,14 @@ jobs:
       # The workflow lint is a test (crates/xtask/tests/workflows). The coverage run below runs
       # it too; running it alone here makes a bad workflow red in seconds, not after that run.
       - run: cargo test -p xtask --locked --test workflows
+        if: ${{ !cancelled() }}
+      # The Buck2 build's generated table (buildrules.lock.bzl) is current: every Cargo.toml,
+      # Cargo.lock and rust-toolchain.toml has the SHA-256 the table records, the comparison the
+      # farm's `//:check` makes, here without Buck2 (crates/xtask/tests/buildrules_table.rs). The
+      # farm lane is advisory, so without this step a pull request that changes a manifest or the
+      # lock without `buildrules sync` would merge, and a release's Linux build would be the first
+      # to fail on it.
+      - run: cargo test -p xtask --locked --test buildrules_table
         if: ${{ !cancelled() }}
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: ${{ github.event_name == 'push' && steps.cargo-cache.outputs.cache-hit != 'true' }}
