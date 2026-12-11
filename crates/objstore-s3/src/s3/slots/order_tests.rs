@@ -9,7 +9,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 
 use super::*;
-use RequestClass::{Background, Demand, Metadata, Prepare};
+use crate::s3::RequestClass::{Background, Demand, Metadata, Prepare};
 
 /// A wait no test reaches.
 const HOUR: Duration = Duration::from_secs(3600);

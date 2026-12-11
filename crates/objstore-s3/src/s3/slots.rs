@@ -60,6 +60,7 @@ use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
+use super::RequestClass;
 use super::timed::{OpTimes, Outcome, RequestOp, Series, Times};
 use crate::ObjectStoreError;
 
@@ -330,7 +331,7 @@ impl Connections {
         aside: impl FnOnce() -> Vec<bool>,
         wait: Duration,
     ) -> Result<(usize, Place), ObjectStoreError> {
-        let _ = class;
+        let _ = class.rank();
         let shared = &*self.shared;
         let asked = Instant::now();
         let free = |at: usize| {
