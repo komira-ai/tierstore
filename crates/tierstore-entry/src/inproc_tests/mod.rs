@@ -27,6 +27,7 @@ mod charge_tests;
 mod closed_tests;
 #[cfg(target_os = "linux")]
 mod descriptor_tests;
+mod drop_holder_tests;
 mod entry_tests;
 mod holes_tests;
 mod kept_tests;

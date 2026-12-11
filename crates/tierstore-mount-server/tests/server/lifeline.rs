@@ -17,7 +17,10 @@
 //!   after it is served;
 //! - 130 holders of one pack are all served and all their counters count;
 //! - a region past the server's mapping is mapped before `PackOpened` is sent, and one past what can
-//!   be mapped is refused with no hold.
+//!   be mapped is refused with no hold;
+//! - the end of a holder names to the store exactly the packs it opened or was attaching, so its
+//!   holds go with it; an attach that lands after its holder ended goes with the holder of that
+//!   id that registered since.
 
 use std::sync::atomic::Ordering;
 
@@ -67,6 +70,11 @@ async fn a_lifeline_hangup_drops_the_holder_and_lets_eviction_proceed() {
     let stats = fx.server.wait_for(|s| s.holders_hung_up == 1).await;
     assert_eq!(stats.holders_live(), 0);
     assert_eq!(*fx.store.dropped.lock().unwrap(), vec![mount.holder]);
+    // The store is told the packs the holder opened, and no other.
+    assert_eq!(
+        *fx.store.dropped_on.lock().unwrap(),
+        vec![(mount.holder, vec![pack_id(0), pack_id(1)])]
+    );
     // Its counters no longer count and its holds are gone: the evictor may proceed.
     assert_eq!(entry.group_readers(0), 0);
     assert_eq!((fx.store.holders_of(0), fx.store.holders_of(1)), (0, 0));
@@ -187,6 +195,10 @@ async fn release_ends_the_connection_holder_only() {
     let stats = fx.server.stats();
     assert_eq!((stats.holders_released, stats.holders_live()), (1, 0));
     assert_eq!(*fx.store.dropped.lock().unwrap(), vec![mount.holder]);
+    assert_eq!(
+        *fx.store.dropped_on.lock().unwrap(),
+        vec![(mount.holder, vec![pack_id(0)])]
+    );
     assert_eq!(fx.store.holders_of(0), 0);
     // The releasing connection is no longer bound; the other connection's holder has ended.
     let (reply, _) = conn.call(mount.open(0, 0), &[]).await;
@@ -300,6 +312,67 @@ async fn a_holder_that_ends_while_its_pack_is_attached_gets_no_handle_and_keeps_
     assert_eq!(reply.message, refused(RefusalCode::NotHandshaken));
     assert!(fds.is_empty());
     assert_eq!(fx.store.holders_of(0), 0);
+    // The end named the pack whose attach was in flight, though it had no handle yet.
+    assert_eq!(
+        fx.store.dropped_on.lock().unwrap()[0],
+        (mount.holder, vec![pack_id(0)])
+    );
+}
+
+#[tokio::test]
+async fn an_attach_that_lands_after_its_holder_ended_is_dropped_with_the_holder_of_that_id_now() {
+    let fx = Fixture::new();
+    let first = MountProc::new(9, 4096);
+    let mut conn = fx.connect();
+    let mut other = fx.connect();
+    assert_eq!(conn.handshake(&first).await, Message::HandshakeOk);
+    assert_eq!(other.handshake(&first).await, Message::HandshakeOk);
+    let (attaching_tx, attaching_rx) = std::sync::mpsc::channel();
+    let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+    *fx.store.attach_gate.lock().unwrap() = Some((attaching_tx, proceed_rx));
+    let id = conn.send(first.open(0, 0), &[]).await;
+    // Before the attach, the holder is released, and the same id registers again (another
+    // mount process, or the same one after its release) with new descriptors.
+    tokio::task::spawn_blocking(move || attaching_rx.recv().unwrap())
+        .await
+        .unwrap();
+    let (reply, _) = other
+        .call(
+            Message::Release {
+                holder: first.holder,
+            },
+            &[],
+        )
+        .await;
+    assert_eq!(reply.message, Message::Released);
+    let second = MountProc::new(9, 4096);
+    let mut third = fx.connect();
+    assert_eq!(third.handshake(&second).await, Message::HandshakeOk);
+    // The attach lands under the id's new registration; the first holder gets no handle.
+    proceed_tx.send(()).unwrap();
+    let (reply, fds) = conn.recv().await;
+    assert_eq!(reply.id, id);
+    assert_eq!(reply.message, refused(RefusalCode::NotHandshaken));
+    assert!(fds.is_empty());
+    assert_eq!(fx.store.holders_of(0), 1);
+    // The end of the new registration names the pack, so the hold goes with it.
+    let (reply, _) = third
+        .call(
+            Message::Release {
+                holder: second.holder,
+            },
+            &[],
+        )
+        .await;
+    assert_eq!(reply.message, Message::Released);
+    assert_eq!(fx.store.holders_of(0), 0);
+    assert_eq!(
+        *fx.store.dropped_on.lock().unwrap(),
+        vec![
+            (first.holder, vec![pack_id(0)]),
+            (second.holder, vec![pack_id(0)])
+        ]
+    );
 }
 
 #[tokio::test]
@@ -343,6 +416,15 @@ async fn end_all_ends_every_live_holder_as_a_release_does_and_serves_a_later_one
     let mut dropped = fx.store.dropped.lock().unwrap().clone();
     dropped.sort();
     assert_eq!(dropped, vec![first.holder, second.holder]);
+    let mut dropped_on = fx.store.dropped_on.lock().unwrap().clone();
+    dropped_on.sort();
+    assert_eq!(
+        dropped_on,
+        vec![
+            (first.holder, vec![pack_id(0)]),
+            (second.holder, vec![pack_id(1)])
+        ]
+    );
     assert_eq!((fx.store.holders_of(0), fx.store.holders_of(1)), (0, 0));
     assert!(fx.store.remove(&pack_id(0)).unwrap());
     // Nothing of an ended holder is served again.
