@@ -510,23 +510,6 @@ impl Attachments {
         trees
     }
 
-    /// The trees attached now, by a run or by a lookup, by number, each once and in order.
-    pub(super) fn numbered(&self) -> Vec<(u64, TreeDigest)> {
-        let mut trees: Vec<(u64, TreeDigest)> = self
-            .runs
-            .values()
-            .flat_map(|trees| trees.iter().map(|(number, got)| (*number, got.digest)))
-            .chain(
-                self.implicit
-                    .iter()
-                    .map(|(number, got)| (*number, got.digest)),
-            )
-            .collect();
-        trees.sort_by_key(|(number, _)| *number);
-        trees.dedup_by_key(|(number, _)| *number);
-        trees
-    }
-
     /// Each run's attachment, as a digest and a run, by run.
     pub(super) fn listing(&self) -> Vec<(TreeDigest, String)> {
         self.runs

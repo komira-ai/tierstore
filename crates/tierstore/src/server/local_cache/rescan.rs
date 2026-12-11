@@ -138,18 +138,22 @@ pub(super) fn open_index(
         let stage = saved_index::stage_stamp(root);
         let loaded = saved_index::load_held(root, stage);
         saved_index::remove_leftovers(root, false);
-        pins::remove_earlier_file(root);
         let removed = layout::clear_stage(root)?;
         layout::make_dirs(root, &layout::objects_dir(root))?;
         add(&counters.discarded_at_start, removed);
         let (index, loaded) = match loaded {
-            Ok(entries) => (saved_index::index_of(entries, true), Ok(())),
+            Ok(entries) => {
+                let mut index = saved_index::index_of(entries, true);
+                pins::restore(config, &mut index, &HashMap::new());
+                (index, Ok(()))
+            }
             Err(why) => {
                 let scanned = layout::scan(root, &config.content_addressed)?;
                 add(&counters.discarded_at_start, scanned.discarded);
                 let found: Vec<Whole> = scanned.found.into_iter().map(Into::into).collect();
                 let partials = extents::scan(config, counters, &found, true);
-                let index = extents::build_index(root, found, partials, &|_| false);
+                let mut index = extents::build_index(root, found, partials, &|_| false);
+                pins::restore(config, &mut index, &scanned.renamed);
                 (index, Err(why))
             }
         };
@@ -238,6 +242,8 @@ pub(super) struct Listing {
     pub listed: Vec<Whole>,
     /// The files that were not part of a whole object and were deleted.
     pub discarded: u64,
+    /// The old fill entries given the name of their digest (see `layout::Scanned::renamed`).
+    pub renamed: HashMap<String, String>,
     /// The directories of objects there are.
     pub dirs: usize,
     /// The directories read again: those that changed since the open, or all of them.
@@ -253,6 +259,7 @@ impl Listing {
         Self {
             listed: scanned.found.into_iter().map(Whole::from).collect(),
             discarded: scanned.discarded,
+            renamed: scanned.renamed,
             dirs: scanned.dirs,
             read_dirs: scanned.dirs,
             read_objects,

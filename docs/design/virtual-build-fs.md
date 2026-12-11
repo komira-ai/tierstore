@@ -670,11 +670,9 @@ one writer and one budget:
   not lost. `tierstore fs` records, per attached tree, the blobs it has pinned, in its runtime directory.
 - The unit of reference counting is the attached tree, not the file and not the process, so no process attribution is
   needed (which FSKit, for one, cannot give [S25]).
-- The cache keeps, per entry, the set of trees that pin it, in memory only (step H8 of `resource-budgets.md`; earlier
-  releases also wrote it to `<cache>/pins`, which a cache that takes the lock now removes unread). The pins end with the
-  process: after a restart or a hand-over of the cache process, a start of `tierstore fs` pins again, once its `pins-live`
-  is answered, the blobs the cache holds of every tree it attached again from its attachments file (`core/pins.rs`),
-  and a cache that loses the lock and takes it back in one process keeps its pins.
+- The cache keeps, per entry, the set of trees that pin it, in memory, and writes the pin set to `<cache>/pins`
+  (rewritten by rename, by the cache's lock holder only, at most once a second and when it gives up the lock), so pins
+  survive a restart and a hand-over of the cache process: the new holder reads the file when it takes the lock.
 - **Pins never outlive their mount or their attachment.** At every start of either process, and after a hand-over of
   either, `tierstore fs` sends `pins-live <mount id> <trees>`, the trees attached now (by runs and by lookups), and the cache drops every pin of
   another mount id or of a tree not in the list. A reboot makes a new mount id, so the old mount's pins go at the first
@@ -1637,7 +1635,7 @@ owner has not confirmed it, and on 2026-11-23 the owner reversed C5 (one process
 | Lazy metadata (load a directory on its first lookup, as Buildbarn [S6]) | Inode numbers would depend on lookup order, which a restarted or new process cannot recover (6.3). |
 | Source fills under the client-visible key `cas/l/<sha256>`, served as objects | A `HEAD` would say the object exists on this node when upstream has no such key, and a client could skip an upload. Superseded: the entry is named by the digest and its sidecar origin `span` keeps the S3 front from serving it (prefetch-api.md, section 4). |
 | Pins as hard links made by `tierstore fs` in the cache directory | A second writer in a single-writer directory, and the cache's non-eviction removals would leave the linked copy outside the budget (6.5). |
-| Pins by an in-memory count only | Lost on the cache's restart and update; a start of the mount pins again what the cache holds of the trees it attached (the pins are in memory only since step H8 of `resource-budgets.md`, which removed the pins file). |
+| Pins by an in-memory count only | Lost on the cache's restart and update; the pins file keeps them. |
 | A whole-store namespace (`/tierstore/blobs/<digest>`) | Exposes every blob to every reader; the CEO's framing excludes it. |
 | An abort of the FUSE connection from `ExecStopPost` after a wait | `ExecStopPost` runs at every stop, including a restart and the old instance's exit at hand-over, before the restart it would wait for [S11]; the unit's start limit (since removed) gave the same bound with no extra unit. |
 | macOS union mounts, `nullfs`, APFS snapshots, library interposition, Endpoint Security redirects | Unsupported, absent, read-only, stripped from hardened binaries, or allow/deny only (4.2, [S30]). |

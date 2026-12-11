@@ -6,10 +6,7 @@
 //! whole cache before it answers the file system's calls, minutes for a cache of hundreds of thousands of
 //! objects, and a start that waited for the cache would not be ready within the service
 //! manager's start timeout. So a start marks the announcement owed ([`Core::tell_live_later`]) and
-//! a thread of its own sends it once the cache answers, asking again until it does. Once it is
-//! told, and a restore behind the serving has ended, the thread asks the cache to pin what it holds
-//! of the trees attached (`Core::pin_attached`, `core/pins.rs`): the cache keeps no pins across a
-//! restart.
+//! a thread of its own sends it once the cache answers, asking again until it does.
 //!
 //! Until then every request that changes what the node holds for this mount (`pin`, `unpin`,
 //! `place`, `unplace`) waits for the announcement first ([`Core::settled`]): a pin or a hold made
@@ -166,21 +163,11 @@ impl Core {
     }
 }
 
-/// Sends the announcement of `core` until it is told (see [`Core::tell_live_later`]), and then,
-/// once a restore behind the serving has ended, pins again the blobs the cache holds of the trees
-/// the start attached ([`Core::pin_attached`]): the cache's pins ended with its process.
+/// Sends the announcement of `core` until it is told (see [`Core::tell_live_later`]).
 fn announce(core: &Weak<Core>) {
     while let Some(core) = core.upgrade() {
         match core.settled() {
-            Ok(()) => {
-                core.wait_restored();
-                let trees = core.pin_attached();
-                tracing::info!(
-                    "tierstore fs: the cache took the pins of what it holds for {trees} of the \
-                     attached trees"
-                );
-                return;
-            }
+            Ok(()) => return,
             Err(_) if core.is_held() => core.fills.rest(),
             Err(why) => {
                 tracing::warn!(

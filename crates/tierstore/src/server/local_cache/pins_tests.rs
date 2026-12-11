@@ -329,22 +329,8 @@ async fn a_release_without_pins_starts_on_a_cache_with_a_pins_file() {
 #[tokio::test]
 async fn no_pins_file_is_written_and_a_pinned_blob_goes_only_after_its_tree_ends() {
     let rig = small("tscache-pin-no-file", 1000);
-    // Filled through the cache that holds the lock, in order, so that its index has them oldest
-    // first (a scan at its open would order files of the same time by name).
+    let blobs = filled(&rig, 3, 250).await;
     let cache = rig.locked();
-    let body = |n: u8| {
-        let mut body = pattern(250);
-        body[0] = n;
-        body
-    };
-    let mut blobs = Vec::new();
-    for n in 0..3 {
-        let bytes = body(n);
-        let key = format!("cas/l/{}", digest(&bytes));
-        rig.put(&key, &bytes).await;
-        assert_eq!(cache.get(&key, None).await.unwrap().len(), 250);
-        blobs.push(digest(&bytes));
-    }
     let root = rig.config.path.clone();
     let no_file = || {
         assert!(!root.join("pins").exists());
@@ -359,7 +345,12 @@ async fn no_pins_file_is_written_and_a_pinned_blob_goes_only_after_its_tree_ends
     no_file();
 
     // A fill past the high water mark: the pass takes the oldest unpinned blob, not the pinned one.
-    let third = body(3);
+    let fill = |n: u8| {
+        let mut body = pattern(250);
+        body[0] = n;
+        body
+    };
+    let third = fill(3);
     rig.put(&format!("cas/l/{}", digest(&third)), &third).await;
     assert_eq!(
         cache
@@ -374,7 +365,7 @@ async fn no_pins_file_is_written_and_a_pinned_blob_goes_only_after_its_tree_ends
     assert_eq!(cache.pinned_bytes(), 250);
 
     assert_eq!(cache.unpin(MOUNT, "a"), Ok(1));
-    let fourth = body(4);
+    let fourth = fill(4);
     rig.put(&format!("cas/l/{}", digest(&fourth)), &fourth)
         .await;
     assert_eq!(

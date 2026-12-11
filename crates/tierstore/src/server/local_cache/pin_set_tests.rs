@@ -1,9 +1,8 @@
 //! The set of pins and its place in the index: whose pins count once, what takes them away, and
-//! what of them a take of the lock carries into the index it read again. No disk, no cache.
+//! when the file is due. No disk, no cache.
 
 use super::index::Index;
-use super::pin_set::{MOST_PIN_EDGES, Owner, PinSet, Pinned};
-use super::pins::carry;
+use super::pin_set::{MOST_PIN_EDGES, Owner, PinSet, Pinned, PinsFile, SAVE_EVERY, TreePins};
 
 fn owner(mount: &str, tree: &str) -> Owner {
     Owner {
@@ -86,70 +85,42 @@ fn forgetting_an_object_takes_its_pins_from_every_tree() {
     pins.forget("z");
     pins.forget("x");
     assert_eq!(pins.bytes(), 5);
-    assert_eq!(pins.edges(), 1);
-    assert!(!pins.is_pinned("x"));
-    assert_eq!(pins.owners_of("y"), vec![b.clone()]);
-    // The owner whose only blob went has no pins left.
-    assert_eq!(pins.unpin(&a), 0);
-    assert_eq!(pins.unpin(&b), 1);
-}
-
-/// Asserts what a take of the lock carries into the index it read again (`pins::carry`): the pins
-/// of the objects the new index holds, at their size there (a blob written over meanwhile), and not
-/// those of an object gone meanwhile, whose owners lose it and whose bytes and edges go; an owner
-/// left with no blob is gone too. The bound of the edges and the refusals counted carry with the
-/// set.
-/// Catches a take that drops the pins it held, or keeps a pin of an object it no longer has.
-#[test]
-fn a_take_carries_the_pins_of_the_objects_it_still_has_at_their_size() {
-    let mut current = Index::default();
-    current.pins = PinSet::with_max_edges(3);
-    for (hex, size) in [("kept", 10), ("grown", 20), ("gone", 30)] {
-        current.insert(hex, (size, "t".to_owned(), 0), None);
-    }
-    let (a, b) = (owner("m", "a"), owner("m", "b"));
-    for (who, hex) in [(&a, "kept"), (&a, "grown"), (&b, "gone")] {
-        let size = current.held_size(hex);
-        assert_eq!(current.pins.pin(who, hex, size, 1000), Pinned::Yes);
-    }
+    let file = pins.to_file();
+    let tree = |t: &str, blobs: &[&str]| TreePins {
+        mount: "m".to_owned(),
+        tree: t.to_owned(),
+        blobs: blobs.iter().map(|b| (*b).to_owned()).collect(),
+    };
     assert_eq!(
-        current.pins.pin(&b, "kept", Some(10), 1000),
-        Pinned::Refused
+        file,
+        PinsFile {
+            trees: vec![tree("b", &["y"])]
+        }
     );
-    assert_eq!(current.pins.bytes(), 60);
-
-    let mut read = Index::default();
-    read.insert("kept", (10, "t".to_owned(), 0), None);
-    read.insert("grown", (25, "u".to_owned(), 0), None);
-    read.insert("new", (5, "t".to_owned(), 0), None);
-    carry(&mut current, read);
-    assert_eq!(current.len(), 3);
-    assert_eq!(current.pins.bytes(), 35);
-    assert_eq!(current.pins.edges(), 2);
-    assert!(current.pins.is_pinned("kept") && current.pins.is_pinned("grown"));
-    assert!(!current.pins.is_pinned("gone") && !current.pins.is_pinned("new"));
-    assert_eq!(current.pins.unpin(&b), 0);
-    assert_eq!(current.pins.max_edges(), 3);
-    assert_eq!(current.pins.edges_refused(), 1);
-    assert_eq!(current.pins.unpin(&a), 2);
-    assert_eq!(current.pins.bytes(), 0);
 }
 
-/// Asserts that a set none of whose blobs is held any more is emptied, and one whose blobs are all
-/// held keeps them, and that `keep_held` says how many it dropped.
+/// Asserts the file is due when the set changed and a second has passed since the last write (or
+/// the clock went back), at once when forced, never when nothing changed, and again after a write
+/// that failed.
 #[test]
-fn keep_held_drops_every_blob_that_is_not_held_and_says_how_many() {
+fn the_file_is_due_once_a_second_when_the_set_changed() {
     let mut pins = PinSet::default();
-    let a = owner("m", "a");
-    for hex in ["x", "y"] {
-        assert_eq!(pins.pin(&a, hex, Some(4), 100), Pinned::Yes);
-    }
-    assert_eq!(pins.keep_held(|_| Some(4)), 0);
-    assert_eq!(pins.bytes(), 8);
-    assert_eq!(pins.keep_held(|_| None), 2);
-    assert_eq!((pins.bytes(), pins.edges()), (0, 0));
-    assert_eq!(pins.unpin(&a), 0);
-    assert_eq!(PinSet::default().keep_held(|_| None), 0);
+    assert!(pins.due(5000, true).is_none());
+    assert_eq!(pins.pin(&owner("m", "a"), "x", Some(1), 10), Pinned::Yes);
+    assert_eq!(pins.due(5000, false).map(|f| f.trees.len()), Some(1));
+    assert!(pins.due(5000, false).is_none());
+    assert_eq!(pins.pin(&owner("m", "b"), "x", Some(1), 10), Pinned::Yes);
+    assert!(pins.due(5000 + SAVE_EVERY - 1, false).is_none());
+    assert!(pins.is_dirty());
+    assert!(pins.due(5000 + SAVE_EVERY - 1, true).is_some());
+    assert_eq!(pins.pin(&owner("m", "c"), "x", Some(1), 10), Pinned::Yes);
+    assert!(pins.due(5000 + 2 * SAVE_EVERY - 2, false).is_none());
+    assert!(pins.due(5000 + 2 * SAVE_EVERY - 1, false).is_some());
+    // The clock was set back: the file is due, not held until the old time comes round.
+    assert_eq!(pins.pin(&owner("m", "d"), "x", Some(1), 10), Pinned::Yes);
+    assert!(pins.due(10, false).is_some());
+    pins.unsaved();
+    assert!(pins.due(10 + SAVE_EVERY, false).is_some());
 }
 
 /// Asserts that an object written over (the index inserts one of the name again) keeps its pins

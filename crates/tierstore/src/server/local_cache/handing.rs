@@ -95,7 +95,7 @@ impl LocalCache {
         }
     }
 
-    /// The step of `ready`: from here the cache starts no write. It
+    /// The step of `ready`: the pins file is written, and from here the cache starts no write. It
     /// is read-only for good and never tries the lock again, whatever it stood (a cache that lost
     /// the lock since the offer does not take it back); a lock it held is kept, disarmed, so that
     /// the end of this process closes it and does not unlock it. A write already under way stops
@@ -104,6 +104,7 @@ impl LocalCache {
     /// outbox, if one is attached, takes no write and starts no copy from here (`Outbox::stop`).
     pub(in crate::server) fn hand_writes(&self) {
         let inner = &self.inner;
+        inner.save_pins(true);
         let hold = &inner.hold;
         let mut standing = locked(&hold.standing);
         // Under the standing: an outbox is attached before this and stopped here, or refused.
@@ -135,7 +136,7 @@ impl LocalCache {
     /// after which none starts): a fill of an object or a range (the fills of the mounts are
     /// fills of the table too), a put, a keep, an eviction pass, or the hand-over's let-go of the
     /// read path's entries. It looks every 20 ms. The short writes that are not counted (a stamp
-    /// of file times, a scrub's removal of a damaged object) look at the mode before
+    /// of file times, the pins file, a scrub's removal of a damaged object) look at the mode before
     /// each file they write, as on a lost lock, so what is left of them is the step under way.
     ///
     /// Then the outbox, if one is attached, is handed over (`Outbox::hand_over`): its writes on
