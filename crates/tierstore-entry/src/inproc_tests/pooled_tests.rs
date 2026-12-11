@@ -121,7 +121,7 @@ fn an_open_as_beyond_its_pool_reserves_as_any_open_and_is_counted() {
     m.pool(Owner(MOUNT.0), m.try_reserve(&one).unwrap());
     let held_entry = opened(&s, "p");
     let other = opened(&s, "q");
-    let refused = opened_as(&s, "r");
+    let refused = opened_as(&s, "r").map(|_| "opened");
     assert!(
         matches!(&refused, Err(EntryError::Budget { refusal, .. }) if refusal.why == Why::Full),
         "{refused:?}"

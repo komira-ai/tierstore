@@ -97,8 +97,9 @@ struct Inner {
     room: OnceLock<Room>,
 }
 
-/// The bytes one look at the account checks: an estimate it charges itself ([`Admission::reserve`]),
-/// or a reservation of the manager that holds them already ([`Admission::adopt`]).
+/// The bytes one look at the account checks: an estimate it charges itself
+/// ([`Admission::reserve`]), or a reservation of the manager that holds them already
+/// ([`Admission::adopt`]).
 enum Bytes {
     Estimate(u64),
     Reserved(tierstore_limits::Reservation),

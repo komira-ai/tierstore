@@ -58,9 +58,9 @@ impl Listed {
 }
 
 /// The tree of `packs` files of 10 bytes, each at the start of a pack of its own, `cas/<name>/<i>`,
-/// with a directory `salt` that makes trees of the same packs differ, held by the source `source`.
-/// Its packs are 1 MiB each, but the pack of `big`, which is its bytes.
-fn tree(name: &str, packs: usize, salt: &str, big: Option<&Pack>) -> Listed {
+/// with a directory `dir` that makes trees of the same packs differ, held by the source
+/// `<name>-<dir>`. Its packs are 1 MiB each, but the pack of `big`, which is its bytes.
+fn tree(name: &str, packs: usize, dir: &str, big: Option<&Pack>) -> Listed {
     let mode = Mode::new(0o644).expect("a mode");
     let mut entries: Vec<ListEntry> = (0..packs)
         .map(|i| ListEntry {
@@ -77,7 +77,7 @@ fn tree(name: &str, packs: usize, salt: &str, big: Option<&Pack>) -> Listed {
         })
         .collect();
     entries.push(ListEntry {
-        path: salt.to_owned(),
+        path: dir.to_owned(),
         kind: ListKind::Dir {
             mode: Mode::new(0o755).expect("a mode"),
         },
@@ -89,7 +89,7 @@ fn tree(name: &str, packs: usize, salt: &str, big: Option<&Pack>) -> Listed {
     Listed {
         digest,
         list: Arc::new(list),
-        path: format!("{name}-{salt}"),
+        path: format!("{name}-{dir}"),
     }
 }
 
