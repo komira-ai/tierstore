@@ -3693,6 +3693,7 @@ dependencies = [
  "futures",
  "thiserror",
  "tierstore-format 0.1.0",
+ "tierstore-limits",
  "tokio",
 ]
 
@@ -3897,6 +3898,7 @@ dependencies = [
  "rustix",
  "thiserror",
  "tierstore-fetch-api 0.1.0",
+ "tierstore-limits",
  "tierstore-testkit",
  "tokio",
  "tracing",

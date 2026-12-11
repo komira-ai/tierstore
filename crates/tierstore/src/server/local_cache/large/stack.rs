@@ -160,7 +160,8 @@ pub(crate) const LET_GO_PER_PASS: usize = 64;
 /// There is none (`usize::MAX`), on every system: a mount opens every pack of its tree at once
 /// and holds each entry for its life, so two mounts of trees of 1,000 packs or more passed a
 /// bound of 1,536 (on Linux until komira-ai/tierstore#821, on macOS after it), and every open
-/// after was refused. The ceiling is the process's limit of open files. The 10,240 descriptors that
+/// after was refused. The ceiling is the process's budgets of descriptors and memory, on which
+/// each entry is charged (`limits.rs`). The 10,240 descriptors that
 /// macOS's bound stayed under were not a limit of files but of the programs a process starts
 /// through `posix_spawn`, and the server starts none once its cache opens entries: the mount
 /// commands run in the command helper (`treefs/nfs/helper.rs`), which the server forks and

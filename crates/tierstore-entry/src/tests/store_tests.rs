@@ -89,7 +89,10 @@ fn a_second_store_cannot_open_a_locked_entry_and_changes_nothing_of_it() {
     let journal_len = std::fs::metadata(e.journal_path()).unwrap().len();
     let second = FileEntryStore::new(dir.path()).unwrap();
     let err = second.open(&spec("p", 2 * MIB)).err().unwrap();
-    assert!(matches!(err, EntryError::Io { op: "flock", .. }), "{err}");
+    assert!(
+        matches!(err, EntryError::HeldByOtherProcess { .. }),
+        "{err}"
+    );
     assert!(second.packs().is_empty());
     // The first store's entry is intact: bytes, size and journal.
     assert_eq!(e.read_cell(0).unwrap(), bytes(0x33, MIB));

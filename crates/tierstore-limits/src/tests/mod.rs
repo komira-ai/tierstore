@@ -10,6 +10,7 @@ mod queue;
 mod queue_edges;
 mod render;
 mod reserve;
+mod reserved_item;
 mod resource;
 mod room;
 mod store;
