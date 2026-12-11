@@ -26,6 +26,7 @@ use super::cells::Cells;
 use super::charge::{Charged, charge_of, counts_as_use, use_delta};
 use super::holes::{cells_in, holes};
 use super::{SEQ, lock};
+use crate::layout::flock_err;
 
 /// A holder's region of this entry and the counters it lives in.
 type Attached = (CounterRegion, Arc<dyn HolderCounters>);
@@ -152,33 +153,29 @@ impl InProcEntry {
     /// removed first: they name the cells of the file before it.
     ///
     /// Nothing is changed on disk unless the lock is won: a data file another process (or another
-    /// store in this one: `flock` is per open file) has locked is [`EntryError::Io`] with the op
-    /// `"flock"`. A pack of more than `u32::MAX` cells is [`EntryError::TooLarge`], before any
-    /// file is made.
+    /// store in this one: `flock` is per open file) has locked is
+    /// [`EntryError::HeldByOtherProcess`], and any other failure of the lock [`EntryError::Io`]
+    /// with the op `"flock"`. `layout` is the pack's ([`StatePageLayout::for_pack`] of its size),
+    /// which the caller found before it charged the entry.
     ///
     /// Once every step has succeeded, `register` is called once with the entry, the charge of what
     /// it holds and its last use, and gives the lease the entry keeps.
     pub(crate) fn open(
         spec: &EntrySpec,
-        dir: &Path,
-        stem: &str,
+        layout: StatePageLayout,
+        (dir, stem): (&Path, &str),
         boot: Option<BootId>,
         punch: bool,
         register: impl FnOnce(&Weak<Self>, Charge, u64) -> Lease,
     ) -> Result<Arc<Self>, EntryError> {
         let pack = &spec.pack;
-        let layout = StatePageLayout::for_pack(spec.size).ok_or_else(|| EntryError::TooLarge {
-            pack: pack.clone(),
-            size: spec.size,
-        })?;
         std::fs::create_dir_all(dir).map_err(io_err(pack, "make entry directory"))?;
         let created = !dir
             .join(format!("{stem}{}", FileKind::Data.suffix()))
             .exists();
         let files = Arc::new(DirFiles::open(dir, stem).map_err(io_err(pack, "open data file"))?);
         rustix::fs::flock(files.data(), FlockOperation::NonBlockingLockExclusive)
-            .map_err(io::Error::from)
-            .map_err(io_err(pack, "flock"))?;
+            .map_err(flock_err(pack))?;
         let len = files
             .data()
             .metadata()

@@ -10,7 +10,9 @@
 //! - a drive state header that does not round trip, collides, or parses from a miscased value;
 //! - `stalled` or `indexing` counted as a load signal, or any other state not;
 //! - an error message that drops the object, the device or the reason;
-//! - a part response whose `Debug` prints the body.
+//! - a part response whose `Debug` prints the body;
+//! - a `Sent` that is not out when made, is out while it waits, keeps an earlier send after
+//!   `now`, or does not wake the task waiting for the send.
 
 #![allow(
     clippy::unwrap_used,
@@ -18,12 +20,19 @@
     reason = "an integration test: a failed unwrap or expect is the failure it reports"
 )]
 
+use std::future::Future;
+use std::pin::pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll, Wake, Waker};
+
 use bytes::Bytes;
 use futures::StreamExt;
+use tierstore_fetch_api::clock::ManualClock;
 use tierstore_fetch_api::ids::{ByteRange, Class, ClientId, PackKey, Rank};
 use tierstore_fetch_api::upstream::{
     DeviceRef, DriveSignals, DriveState, GetRequest, Located, Location, NotDefinitive,
-    PartResponse, Report, Source, SourceKind, UpstreamError,
+    PartResponse, Report, Sent, Source, SourceKind, UpstreamError,
 };
 use tierstore_format::ids::{BlockId, DriveId, Generation, NodeId};
 
@@ -281,4 +290,47 @@ async fn a_part_response_streams_its_body_in_order() {
         got.extend_from_slice(&part.expect("a part"));
     }
     assert_eq!(got, b"abcd");
+}
+
+/// A waker that counts its wakes.
+#[derive(Default)]
+struct Wakes(AtomicUsize);
+
+impl Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// A `Sent` is out when made, at its clock's time, and its `out` is ready at once; after
+/// `waiting` it is not out and `out` is pending; `now` marks it out at the clock's time then,
+/// wakes the task that waited on `out` once, and `out` gives that time; a `now` with no waiter
+/// wakes nobody and moves the time on. Its `Debug` shows the time.
+#[test]
+fn a_sent_mark_is_out_when_made_not_out_while_waiting_and_wakes_its_waiter_at_now() {
+    let clock = ManualClock::new();
+    clock.advance(5);
+    let sent = Sent::new(Arc::new(clock.clone()));
+    let wakes = Arc::new(Wakes::default());
+    let waker = Waker::from(wakes.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert_eq!(sent.at(), Some(5));
+    assert_eq!(pin!(sent.out()).poll(&mut cx), Poll::Ready(5));
+
+    sent.waiting();
+    assert_eq!(sent.at(), None);
+    let mut out = pin!(sent.out());
+    assert_eq!(out.as_mut().poll(&mut cx), Poll::Pending);
+    clock.advance(4);
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+    sent.now();
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+    assert_eq!(out.poll(&mut cx), Poll::Ready(9));
+    assert_eq!(sent.at(), Some(9));
+
+    clock.advance(2);
+    sent.now();
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+    assert_eq!(sent.at(), Some(11));
+    assert_eq!(format!("{sent:?}"), "Sent { at: Some(11), .. }");
 }

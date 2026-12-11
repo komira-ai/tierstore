@@ -1,14 +1,16 @@
-//! The open entries of the read path's entry store against their bound, which the read path
-//! shows on `/metricz` beside the families of section 12 (`stack.rs`). Each open entry holds its
-//! data file's descriptor, and the store never holds more than `OPEN_MOST` of them, those a
-//! let-go is still closing included; an open at the bound lets go of the least recently used
-//! entry nothing uses, and is refused when every entry is in use (`tierstore-entry`'s
-//! `InProcStore::with_open_most`). The read path sets no bound, on any system, and the limit shown is `usize::MAX`.
+//! The open entries of the read path's entry store, which the read path shows on `/metricz` beside
+//! the families of section 12 (`stack.rs`). Each open entry holds its data file's descriptors and
+//! the memory of its cells, charged on the process's budgets of descriptors and memory; an open
+//! whose charge does not fit lets go of the least recently used entries nothing uses, waits for a
+//! close in flight, and is refused (`EntryError::Budget`) only when every entry holding the budget
+//! is in use (`tierstore-entry`'s `InProcStore::open`). The store has no bound of its own on the
+//! count of entries (`OPEN_MOST`), on any system, so the limit shown is `usize::MAX`.
 //!
 //! - `tierstore_cache_entries_open` (a gauge): the entries whose data file is open now.
-//! - `tierstore_cache_entries_open_limit` (a gauge): the bound of those.
-//! - `tierstore_cache_entries_open_refused_total` (a counter): the opens refused at the bound
-//!   because every entry was in use; each fails the fill that asked for it.
+//! - `tierstore_cache_entries_open_limit` (a gauge): the bound of the count of those.
+//! - `tierstore_cache_entries_open_refused_total` (a counter): the opens refused because their
+//!   charge did not fit and every entry holding the budget was in use; each fails the fill that
+//!   asked for it.
 
 use std::fmt::Write as _;
 

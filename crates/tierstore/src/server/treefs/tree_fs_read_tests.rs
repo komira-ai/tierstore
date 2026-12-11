@@ -487,8 +487,8 @@ fn a_drain_answers_a_parked_read_by_the_drains_bound_and_says_so() {
 /// Asserts the end a drain gives a parked READ, on instants given by hand: its bound from when the
 /// READ parked where the drain began after that, from the drain's start where it began before;
 /// never later than the READ's own end; and none with no bound or no start. It would catch a
-/// drain measured from its own start for a READ that has waited already: sent again to a
-/// successor, it would wait its whole bound once more.
+/// drain measured from its own start for a READ that has waited already: where the kernel cannot
+/// send it again (the only hand-over that drains READs), the READ would wait past its bound.
 #[test]
 fn a_drains_end_is_its_bound_from_the_park_or_from_the_drains_start() {
     let (second, hour) = (Duration::from_secs(1), Duration::from_secs(3600));

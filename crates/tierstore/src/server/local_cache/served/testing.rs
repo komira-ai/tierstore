@@ -70,8 +70,8 @@ impl Served {
         Self::open_most(name, budget, free, usize::MAX)
     }
 
-    /// Trees served as [`Served::new`] makes them, over a store that keeps at most `most` entries
-    /// open at once (`InProcStore::with_open_most`).
+    /// Trees served as [`Served::new`] makes them, over a store whose budget of descriptors holds
+    /// `most` entries (`InProcStore::with_open_most`).
     #[cfg(target_os = "linux")]
     pub(in crate::server) fn open_most(name: &str, budget: u64, free: u64, most: usize) -> Self {
         let dir = Arc::new(TestDir::under(std::env::temp_dir(), name));

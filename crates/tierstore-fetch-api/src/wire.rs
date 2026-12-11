@@ -91,10 +91,13 @@ pub enum RefusalCode {
     /// The server's store already holds the most entries it keeps open, every one in use, so the
     /// pack's entry was not opened: nothing was held. It may pass once other holders let go, so
     /// the caller may ask again later.
+    ///
+    /// The server counts in entries of the refused entry's need: the budget of the resource that
+    /// did not fit and what is held of it, each divided by what the refused entry needed of it.
     OpenEntriesFull {
-        /// The most entries the store keeps open.
+        /// The most entries the store keeps open, of the refused entry's need.
         budget: u64,
-        /// The entries open, every one in use.
+        /// The entries open, every one in use, of the refused entry's need.
         held: u64,
         /// The entries the refused request needed open beside them.
         needed: u64,
@@ -103,6 +106,10 @@ pub enum RefusalCode {
     /// than a missing pack, a bad region, an ended holder or a full budget: an I/O failure, an
     /// entry of another size under the pack's id, a pack too large for the store.
     EntryFailed,
+    /// Another process holds the pack's entry in the server's store (its data file is locked: the
+    /// other process of a hand-over has it open), so the entry was not opened and nothing was
+    /// held. It passes once that process lets go of it, so the caller may ask again later.
+    HeldByOtherProcess,
 }
 
 impl RefusalCode {
@@ -116,6 +123,7 @@ impl RefusalCode {
             Self::NotHandshaken => 6,
             Self::OpenEntriesFull { .. } => 7,
             Self::EntryFailed => 8,
+            Self::HeldByOtherProcess => 9,
         }
     }
 
@@ -135,13 +143,14 @@ impl RefusalCode {
                 needed: r.u64()?,
             },
             8 => Self::EntryFailed,
+            9 => Self::HeldByOtherProcess,
             _ => return Ok(None),
         }))
     }
 }
 
 /// The name of the refusal; for [`RefusalCode::OpenEntriesFull`], the budget, what it holds and
-/// what the request needed.
+/// what the request needed; for [`RefusalCode::HeldByOtherProcess`], that it may pass.
 impl std::fmt::Display for RefusalCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -154,6 +163,10 @@ impl std::fmt::Display for RefusalCode {
                 "OpenEntriesFull: the open-entry budget of the server's store is full: {held} \
                  entries of {budget} held, every one in use, and the request needs {needed} more; \
                  ask again once holders let go"
+            ),
+            Self::HeldByOtherProcess => f.write_str(
+                "HeldByOtherProcess: another process holds the pack's entry in the server's \
+                 store; ask again once it lets go",
             ),
             other => std::fmt::Debug::fmt(other, f),
         }

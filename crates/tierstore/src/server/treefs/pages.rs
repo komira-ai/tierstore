@@ -27,6 +27,16 @@
 //! - A file read through a handle the process before this one gave out ([`Pages::distrust`]): the
 //!   kernel is told to drop its pages and attributes, unless this process vouches for it.
 //!
+//! A notification of a file's pages is not written while a READ of the file is parked in this
+//! process ([`Pages::hold`]): it would wait on that READ's page for as long as the READ waits (its
+//! parked-read bound), and every notification queued behind it would too. It is written once the
+//! last such READ is answered. Once the process leaves its parked READs to a hand-over's successor
+//! ([`Pages::leave`]) it writes none: a notification waiting on the page of a READ the successor
+//! answers keeps this process from ending, and the successor cannot open a pack this process holds
+//! until it ends, so neither would answer (the successor's own reads of its earlier handles drop
+//! the pages again). Those kept are written if the hand-over does not complete. A notification
+//! already being written when a READ of its file arrives still waits for that READ.
+//!
 //! The marks are a map by inode split in [`SHARDS`], each at most [`MOST_PER_SHARD`] inodes; a
 //! shard that is full is emptied, which only makes the next open of each of its files drop pages
 //! that were right.
@@ -34,9 +44,9 @@
 use std::collections::HashMap;
 #[cfg(target_os = "linux")]
 use std::io;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 #[cfg(target_os = "linux")]
-use std::sync::{Arc, Condvar, mpsc};
+use std::sync::{Condvar, mpsc};
 
 #[cfg(target_os = "linux")]
 use tsfuse::ReplyDevice;
@@ -59,12 +69,156 @@ enum Mark {
     Doubted,
 }
 
-/// The marks of the files, and the thread that has the kernel drop what it kept of one.
+/// The marks of the files, and what has the kernel drop what it kept of one.
 #[derive(Default)]
 pub(super) struct Pages {
     shards: [Mutex<HashMap<u64, Mark>>; SHARDS],
+    teller: Arc<Teller>,
+}
+
+/// What has the kernel drop what it kept of a file: the thread that writes it, and the
+/// notifications that wait.
+#[derive(Default)]
+struct Teller {
+    waits: Arc<Waits>,
     #[cfg(target_os = "linux")]
     notifier: Mutex<Option<Notifier>>,
+}
+
+/// The READs of each file parked in this process, and whether the process left its requests to a
+/// hand-over's successor (module docs).
+#[derive(Default)]
+struct Waits {
+    state: Mutex<WaitState>,
+}
+
+/// [`Waits`]: a file is in `files` only while a READ of it is parked, or while a notification of it
+/// waits for a hand-over that did not complete.
+#[derive(Default)]
+struct WaitState {
+    files: HashMap<u64, Held>,
+    leaving: bool,
+}
+
+/// A file's READs parked, and whether a notification of it waits for them.
+#[derive(Default)]
+struct Held {
+    parked: u32,
+    waits: bool,
+}
+
+impl Waits {
+    /// Whether the notification of `ino` waits rather than be written now: while a READ of it is
+    /// parked, or while the process leaves its requests to a successor. One that waits is kept.
+    fn defers(&self, ino: u64) -> bool {
+        let state = &mut *locked(&self.state);
+        match state.files.get_mut(&ino) {
+            Some(held) => {
+                held.waits = true;
+                true
+            }
+            None if state.leaving => {
+                let held = Held {
+                    parked: 0,
+                    waits: true,
+                };
+                let _ = state.files.insert(ino, held);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A READ of `ino` parks.
+    fn hold(&self, ino: u64) {
+        locked(&self.state).files.entry(ino).or_default().parked += 1;
+    }
+
+    /// A READ of `ino` is no longer parked: whether the notification that waited for it is to be
+    /// written now (the last one, and the process does not leave its requests).
+    fn release(&self, ino: u64) -> bool {
+        let state = &mut *locked(&self.state);
+        let Some(held) = state.files.get_mut(&ino) else {
+            return false;
+        };
+        held.parked = held.parked.saturating_sub(1);
+        if held.parked > 0 || state.leaving {
+            return false;
+        }
+        state.files.remove(&ino).is_some_and(|held| held.waits)
+    }
+
+    /// Leaves the requests to a successor (`on`), or serves on: the notifications to write now,
+    /// those kept of files with no READ parked, by inode.
+    fn leave(&self, on: bool) -> Vec<u64> {
+        let state = &mut *locked(&self.state);
+        state.leaving = on;
+        let mut written = Vec::new();
+        if !on {
+            state.files.retain(|&ino, held| {
+                if held.parked == 0 && held.waits {
+                    written.push(ino);
+                }
+                held.parked > 0
+            });
+            written.sort_unstable();
+        }
+        written
+    }
+}
+
+impl Teller {
+    /// Has the thread drop the pages and the attributes of `ino` unless that waits.
+    fn queue(&self, ino: u64) {
+        if !self.waits.defers(ino) {
+            self.write(ino);
+        }
+    }
+
+    /// Has the thread drop the pages and the attributes of `ino`, if there is one.
+    #[cfg(target_os = "linux")]
+    fn write(&self, ino: u64) {
+        if let Some(notifier) = locked(&self.notifier).as_ref() {
+            notifier.queue(ino);
+        }
+    }
+
+    /// Off Linux there is no FUSE connection to tell: macOS serves NFS, and only the marks are
+    /// kept.
+    #[cfg(not(target_os = "linux"))]
+    fn write(&self, _ino: u64) {}
+}
+
+/// Holds the notifications of the pages of files whose READs park ([`Pages::holds`]), for the
+/// parked READs of served trees (`tree_fs.rs`).
+#[derive(Clone)]
+pub(super) struct Holds(Arc<Teller>);
+
+impl Holds {
+    /// A READ of `ino` parks: no notification of its pages is written until the one this returns
+    /// is dropped (when the READ was answered, or left to a successor).
+    pub(super) fn hold(&self, ino: u64) -> Hold {
+        self.0.waits.hold(ino);
+        Hold {
+            teller: Arc::clone(&self.0),
+            ino,
+        }
+    }
+}
+
+/// A READ of a file parked in this process ([`Holds::hold`]).
+#[must_use = "the notifications of the file wait only while it lives"]
+pub(super) struct Hold {
+    teller: Arc<Teller>,
+    ino: u64,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        if self.teller.waits.release(self.ino) {
+            self.teller.write(self.ino);
+        }
+    }
 }
 
 impl std::fmt::Debug for Pages {
@@ -100,8 +254,9 @@ fn inval(device: &dyn ReplyDevice, ino: u64, off: i64) {
 
 #[cfg(target_os = "linux")]
 impl Notifier {
-    /// A notifier writing to `device`, whose thread is started.
-    fn start(device: Arc<dyn ReplyDevice>) -> io::Result<Self> {
+    /// A notifier writing to `device`, whose thread is started; a notification `waits` keeps is
+    /// not written.
+    fn start(device: Arc<dyn ReplyDevice>, waits: Arc<Waits>) -> io::Result<Self> {
         let (queue, inodes) = mpsc::channel::<u64>();
         let pending = Arc::new(Pending::default());
         let (writer, done) = (Arc::clone(&device), Arc::clone(&pending));
@@ -109,7 +264,10 @@ impl Notifier {
             .name("tierstore-inval".to_owned())
             .spawn(move || {
                 for ino in inodes {
-                    inval(writer.as_ref(), ino, 0);
+                    // Looked at again here: a READ of the file may have parked since it was asked.
+                    if !waits.defers(ino) {
+                        inval(writer.as_ref(), ino, 0);
+                    }
                     let mut count = locked(&done.count);
                     *count = count.saturating_sub(1);
                     done.none.notify_all();
@@ -138,9 +296,29 @@ impl Pages {
     /// What the system said when the thread could not be started.
     #[cfg(target_os = "linux")]
     pub(super) fn notify_through(&self, device: Arc<dyn ReplyDevice>) -> io::Result<()> {
-        let notifier = Notifier::start(device)?;
-        *locked(&self.notifier) = Some(notifier);
+        let notifier = Notifier::start(device, Arc::clone(&self.teller.waits))?;
+        *locked(&self.teller.notifier) = Some(notifier);
         Ok(())
+    }
+
+    /// What holds the notifications of a file while a READ of it is parked, for the READs that
+    /// park on a task of their own.
+    pub(super) fn holds(&self) -> Holds {
+        Holds(Arc::clone(&self.teller))
+    }
+
+    /// A READ of `ino` is parked, or about to be: as [`Holds::hold`].
+    pub(super) fn hold(&self, ino: u64) -> Hold {
+        self.holds().hold(ino)
+    }
+
+    /// Leaves the requests to a hand-over's successor (`on`: no notification of pages is written
+    /// from now on, and the READs that end are not waited for), or serves on after a hand-over that
+    /// did not complete (the notifications kept are written).
+    pub(super) fn leave(&self, on: bool) {
+        for ino in self.teller.waits.leave(on) {
+            self.teller.write(ino);
+        }
     }
 
     /// The map that holds the mark of `ino`.
@@ -168,7 +346,7 @@ impl Pages {
     /// open of it that does not keep its pages. It waits on no page.
     #[cfg(target_os = "linux")]
     pub(super) fn drop_attrs(&self, ino: u64) {
-        let device = locked(&self.notifier)
+        let device = locked(&self.teller.notifier)
             .as_ref()
             .map(|notifier| Arc::clone(&notifier.device));
         if let Some(device) = device {
@@ -214,23 +392,15 @@ impl Pages {
         }
     }
 
-    /// Has the thread drop the pages and the attributes of `ino`, if there is one.
-    #[cfg(target_os = "linux")]
+    /// Has the thread drop the pages and the attributes of `ino`, now or once that does not wait.
     fn queue(&self, ino: u64) {
-        if let Some(notifier) = locked(&self.notifier).as_ref() {
-            notifier.queue(ino);
-        }
+        self.teller.queue(ino);
     }
-
-    /// Off Linux there is no FUSE connection to tell: macOS serves NFS, and only the marks are
-    /// kept.
-    #[cfg(not(target_os = "linux"))]
-    fn queue(&self, _ino: u64) {}
 
     /// Returns once every notification asked for has been written.
     #[cfg(all(test, target_os = "linux"))]
     pub(super) fn settled(&self) {
-        let Some(pending) = locked(&self.notifier)
+        let Some(pending) = locked(&self.teller.notifier)
             .as_ref()
             .map(|n| Arc::clone(&n.pending))
         else {

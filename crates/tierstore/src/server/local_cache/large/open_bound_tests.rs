@@ -33,7 +33,7 @@ fn mount(stack: &Stack, tree: &str) -> Vec<Result<Arc<dyn Entry>, EntryError>> {
 /// Asserts that the store of a started stack admits two mounts of trees of 1,000 distinct packs
 /// each, held at once: all 2,000 opens succeed, none is refused, no bound is shown, and a pass
 /// lets go of none while they are held. On macOS, 0.3.253 bounded the open entries at 1,536 and
-/// refused every open past it (`TooManyOpen`), which the mount server answered as an unknown
+/// refused every open past it (a count bound), which the mount server answered as an unknown
 /// pack, so the second of two such mounts failed, and with it the job that asked for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_mounts_of_trees_of_a_thousand_packs_each_are_both_admitted() {

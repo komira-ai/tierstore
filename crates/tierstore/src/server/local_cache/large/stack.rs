@@ -105,9 +105,10 @@ use tierstore_fetch_api::upstream::Upstream;
 use tierstore_hashpool::HashPool;
 use tierstore_journal::{BootId, CommitPolicy, Committer};
 use tierstore_limits::Manager;
-use tierstore_metrics::labels::{BudgetReason, GetKind as GetLabel};
+use tierstore_metrics::labels::GetKind as GetLabel;
 use tierstore_metrics::{Cache, CopyGeneration, Fetch, FetchEngineConfig, Metrics};
 
+use super::budget_shown::Timed;
 use super::committed::{Committed, Wake};
 use super::fetch_budget::FetchBudget;
 use super::leftovers::Leftovers;
@@ -159,7 +160,8 @@ pub(crate) const LET_GO_PER_PASS: usize = 64;
 /// There is none (`usize::MAX`), on every system: a mount opens every pack of its tree at once
 /// and holds each entry for its life, so two mounts of trees of 1,000 packs or more passed a
 /// bound of 1,536 (on Linux until komira-ai/tierstore#821, on macOS after it), and every open
-/// after was refused. The ceiling is the process's limit of open files. The 10,240 descriptors that
+/// after was refused. The ceiling is the process's budgets of descriptors and memory, on which
+/// each entry is charged (`limits.rs`). The 10,240 descriptors that
 /// macOS's bound stayed under were not a limit of files but of the programs a process starts
 /// through `posix_spawn`, and the server starts none once its cache opens entries: the mount
 /// commands run in the command helper (`treefs/nfs/helper.rs`), which the server forks and
@@ -486,11 +488,13 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
     let pool = pool.map_err(|error| format!("the hash pool of the new cache: {error}"))?;
     let registry = Metrics::new(VERSION);
     let cache = registry.node_cache().cache;
+    let fetch = registry.fetch_engine(&FetchEngineConfig { drives: Vec::new() });
+    let timed = Timed::new(client.clone(), timer.clone(), fetch.fetch.clone());
     let engine = Arc::new(FetchEngine::new(
         EngineParts {
             store: entries.clone(),
             upstream: parts.upstream.clone(),
-            budget: client.clone(),
+            budget: Arc::new(timed),
             verifier: Arc::new(pool),
             timer,
             // The engine's dirty bytes and writeback stalls count into the node cache's families.
@@ -500,7 +504,6 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         &tokio::runtime::Handle::current(),
     ));
     super::fetch_limits::report_engine(crate::server::runtime::limits::manager(), &engine);
-    let fetch = registry.fetch_engine(&FetchEngineConfig { drives: Vec::new() });
     let served_parts = ServedParts {
         entries: entries.clone(),
         store: store.clone(),
@@ -966,14 +969,6 @@ impl Exported {
             .store_copy_generation_mismatch_total
             .add((), mismatched);
         *seen = now;
-        // The budget has no ladder: its ceiling is the connections, and it never moves.
-        let budget = &self.budget;
-        self.fetch
-            .budget_ceiling_parts
-            .set((), f64::from(budget.ceiling()));
-        self.fetch
-            .parts_in_flight
-            .set((), f64::from(budget.in_flight()));
-        self.fetch.budget_reason.set((), BudgetReason::Steady);
+        super::budget_shown::show(&self.fetch, &self.budget);
     }
 }

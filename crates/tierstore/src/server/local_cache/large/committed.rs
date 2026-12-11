@@ -8,9 +8,10 @@
 //! when the committer says the pending bytes are reached, the committer's loop is woken
 //! ([`Wake`]) to commit at once.
 //!
-//! An open the store refuses because it holds the most entries it opens at once, every one in use
-//! ([`EntryError::TooManyOpen`]), is given as the store gives it, and logged as a warning: the
-//! first, and each after it whose count is a power of two.
+//! An open the store refuses because its budget has no room for the entry and every entry that
+//! holds the budget is in use ([`EntryError::Budget`], which names the resource, its budget, what
+//! is held and what the entry needed), is given as the store gives it, and logged as a warning:
+//! the first, and each after it whose count is a power of two.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -114,7 +115,7 @@ impl<T: ?Sized> Committed<T> {
 impl<T: EntryStore + ?Sized> EntryStore for Committed<T> {
     fn open(&self, spec: &EntrySpec) -> Result<Arc<dyn Entry>, EntryError> {
         let opened = self.inner.open(spec);
-        if let Err(error @ EntryError::TooManyOpen { .. }) = &opened {
+        if let Err(error @ EntryError::Budget { .. }) = &opened {
             let refused = self.refused.fetch_add(1, Ordering::Relaxed) + 1;
             if refused.is_power_of_two() {
                 tracing::warn!(refused, "a pack's entry was not opened: {error}");

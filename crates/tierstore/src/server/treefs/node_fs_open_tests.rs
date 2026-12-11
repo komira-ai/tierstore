@@ -6,12 +6,14 @@
 //! node's cache, which renders them. Also the frontend's part in a hand-over: the settle of the
 //! parked opens, and the errors left to a successor (`core/handing.rs`).
 
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::*;
 use crate::server::local_cache::attaches::BUCKETS;
 use crate::server::local_cache::opens::{Opens, Spans};
 use crate::server::treefs::locked;
+use crate::server::treefs::testing::{Logged, logged, until};
 
 /// The place of the kind `ok` and `cached` in a report (`local_cache/opens.rs`).
 const OK_CACHED: usize = 0;
@@ -221,12 +223,12 @@ fn the_stop_of_the_readers_reports_the_opens_once_they_are_answered() {
 /// Asserts a hand-over's settle over the frontend: settled with nothing parked; with an open parked
 /// on a fill that does not come and the settle's time gone on the core's clock, unsettled at once,
 /// the open still parked and not answered; and, once the fill comes, settled with the open
-/// answered. It would catch a settle that waits past its end, or one that answers what it leaves
-/// parked.
+/// answered, whether or not the kernel can send requests again (the opens are settled alike). It
+/// would catch a settle that waits past its end, or one that answers what it leaves parked.
 #[test]
 fn a_settle_waits_for_the_parked_opens_until_its_end() {
     let wire = Wire::new("nodefs-settle");
-    assert!(wire.fs.settle());
+    assert!(wire.fs.settle(false));
     wire.rig.core.leave_errors(false);
     wire.rig.upstream.gate_verb("fill");
     let device = Arc::new(Recorder::default());
@@ -236,13 +238,53 @@ fn a_settle_waits_for_the_parked_opens_until_its_end() {
     let end = wire.rig.core.settle_begins();
     let past = end - wire.rig.core.now() + 1;
     wire.rig.clock.advance(Duration::from_millis(past));
-    assert!(!wire.fs.settle());
+    assert!(!wire.fs.settle(true));
     assert_eq!(wire.fs.parked(), 1);
     assert!(locked(&device.0).is_empty());
     wire.rig.core.leave_errors(false);
     wire.rig.upstream.permit_verb("fill", 1);
-    assert!(wire.fs.settle());
+    assert!(wire.fs.settle(false));
     assert_eq!(locked(&device.0).len(), 1);
+}
+
+/// Asserts the measurement of the queue of the fetches: with one thread, an open parked behind one
+/// that waits for its fill waits in the queue as long as the core's clock goes on before the first
+/// is answered (4 s, within the rig's `fs.fetch_timeout` of 5 s); a hand-over's settle that waits
+/// for both says that on stderr, and not what waited before it (a wait kept before the settle,
+/// 9 s, is not its); taking it after leaves none. It would catch a measurement that counts the
+/// time a request runs, or a settle that reports a wait from before it.
+#[test]
+fn a_settle_says_the_longest_wait_in_the_queue_of_the_fetches_during_it() {
+    let mut wire = Wire::new("nodefs-queued");
+    wire.fs = NodeFs::new(Arc::clone(&wire.rig.core), std::num::NonZeroUsize::MIN).unwrap();
+    wire.fs.queued.store(9_000, Ordering::SeqCst);
+    wire.rig.upstream.gate_verb("fill");
+    let device = Arc::new(Recorder::default());
+    assert_eq!(hand(&wire, op::OPEN, node(TOOL), &device), Handled::Parked);
+    wire.rig.upstream.wait_for_verb("fill", 1);
+    // The one thread waits for the fill: the second open waits in the queue.
+    assert_eq!(hand(&wire, op::OPEN, node(TOOL), &device), Handled::Parked);
+    let log = Logged::default();
+    let said = std::thread::scope(|scope| {
+        let settling = scope.spawn(|| {
+            let guard = logged(&log, tracing::Level::INFO);
+            let settled = wire.fs.settle(true);
+            drop(guard);
+            settled
+        });
+        until(|| wire.rig.core.handing_over());
+        wire.rig.clock.advance(Duration::from_secs(4));
+        wire.rig.upstream.permit_verb("fill", 2);
+        settling.join().unwrap()
+    });
+    assert!(said);
+    wire.rig.core.leave_errors(false);
+    assert_eq!(locked(&device.0).len(), 2);
+    assert!(locked(&device.0).iter().all(|reply| reply.error == 0));
+    let line = "tierstore fs: a request that a thread of the fetches took up in the hand-over's \
+                settle had waited at most 4000 ms for it";
+    assert_eq!(log.text().lines().collect::<Vec<_>>(), [line]);
+    assert_eq!(wire.fs.take_queued(), 0);
 }
 
 /// Asserts that while the core leaves errors to a successor, an error of a request of the node is
