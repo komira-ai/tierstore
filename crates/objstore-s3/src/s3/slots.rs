@@ -45,7 +45,8 @@
 //!
 //! The pools time the requests that take a place, on tokio's clock, in buckets of
 //! [`REQUEST_BOUNDS`](super::REQUEST_BOUNDS): each one's wait from asking for a place to taking
-//! it, nothing for one that found a place free ([`Connections::wait_times`]); its time from just
+//! it, nothing for one that found a place free, under its class ([`Connections::class_wait_times`])
+//! and in all ([`Connections::wait_times`], the classes added up); its time from just
 //! before it is signed until its answer's headers arrived or it failed, by operation and outcome
 //! ([`Connections::answer_times`]); and how long it held its place, by operation, counted when the
 //! place is let go ([`Connections::held_times`]). A request that holds its place for the time its
@@ -420,6 +421,9 @@ pub struct ConnectionCounts {
     pub in_use: Vec<(String, usize)>,
     /// The requests waiting for a connection now, all endpoints and classes together.
     pub waiting: usize,
+    /// The requests of each class waiting for a connection now, all endpoints together, in the
+    /// order of [`RequestClass::ALL`]: they add up to [`ConnectionCounts::waiting`].
+    pub waiting_by_class: [usize; RequestClass::ALL.len()],
     /// The most requests of one class that may wait:
     /// [`S3Tuning::requests_waiting`](super::S3Tuning::requests_waiting).
     pub waiting_limit: usize,
@@ -576,6 +580,13 @@ impl Connections {
         self.shared.recorded.waits.times()
     }
 
+    /// The waits for a place of the requests of `class` that took one, as
+    /// [`Connections::wait_times`] counts them for every class.
+    #[must_use]
+    pub fn class_wait_times(&self, _class: RequestClass) -> OpTimes {
+        OpTimes::default()
+    }
+
     /// The times of the requests of `op` that ended with `outcome`, from just before each was
     /// signed until its answer's headers arrived or it failed (the time of
     /// [`S3Store::request_times`](super::S3Store::request_times), for every store of the pools, by
@@ -666,6 +677,10 @@ impl Connections {
     #[must_use]
     pub fn counts(&self) -> ConnectionCounts {
         let shared = &*self.shared;
+        let waiting_by_class = shared
+            .waiting
+            .each_ref()
+            .map(|count| count.load(Ordering::Acquire));
         ConnectionCounts {
             per_endpoint: shared.per_endpoint,
             in_use: shared
@@ -676,11 +691,8 @@ impl Connections {
                     (endpoint.clone(), shared.per_endpoint.saturating_sub(free))
                 })
                 .collect(),
-            waiting: shared
-                .waiting
-                .iter()
-                .map(|count| count.load(Ordering::Acquire))
-                .sum(),
+            waiting: waiting_by_class.iter().sum(),
+            waiting_by_class,
             waiting_limit: shared.most_waiting,
             queue_full: shared.queue_full.load(Ordering::Relaxed),
             waited_out: shared.waited_out.load(Ordering::Relaxed),

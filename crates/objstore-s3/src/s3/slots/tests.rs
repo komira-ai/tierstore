@@ -50,6 +50,7 @@ async fn places_are_taken_at_once_while_free_and_let_go_with_their_last_clone() 
             per_endpoint: 2,
             in_use: vec![("http://a:1".to_owned(), 2), ("http://b:2".to_owned(), 1)],
             waiting: 0,
+            waiting_by_class: [0; 4],
             waiting_limit: 0,
             queue_full: 0,
             waited_out: 0,
