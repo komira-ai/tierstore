@@ -22,10 +22,6 @@ const RELEASE_DOC: &str = "docs/ci-and-release.md";
 /// read from, both from the repository's root.
 const NAMING: &[(&str, &str)] = &[
     ("crates/tierstore/docs/install.md", "crates/tierstore/docs"),
-    (
-        "crates/tierstore/site/content/install.html",
-        "crates/tierstore/site",
-    ),
     ("packaging/README.md", "packaging"),
     ("packaging/tierstore.service", "packaging"),
 ];
@@ -33,7 +29,7 @@ const NAMING: &[(&str, &str)] = &[
 /// The pages whose `packaging/...` paths must exist, from the repository's root.
 const PACKAGING_NAMED_BY: &[&str] = &[
     "crates/tierstore/docs/clients.md",
-    "crates/tierstore/site/content/demo.html",
+    "crates/tierstore/docs/install.md",
 ];
 
 fn root() -> PathBuf {
@@ -537,16 +533,7 @@ fn claims_cosign_check_fails_on_wrong_page() {
                 "{name}: the cosign command has no --certificate-identity-regexp"
             )]
         );
-        // The site's page writes the placeholder as markup.
-        let tarball = if page.contains("&lt;tarball&gt;") {
-            "&lt;tarball&gt;"
-        } else {
-            "<tarball>"
-        };
-        let unbundled = wrong(
-            &format!("--bundle {tarball}.sigstore.json \\\n  --type"),
-            "--type",
-        );
+        let unbundled = wrong("--bundle <tarball>.sigstore.json \\\n  --type", "--type");
         assert_eq!(
             unbundled,
             [format!("{name}: the cosign command has no --bundle")]
@@ -615,7 +602,7 @@ fn claims_named_documents_fails_on_wrong_page() {
     assert_eq!(named_documents("[a](b.md#c", "d"), Vec::<PathBuf>::new());
 }
 
-/// Asserts that every `packaging` path the demo page and the clients page name is in the
+/// Asserts that every `packaging` path the clients page and the install guide name is in the
 /// repository. Catches a page that cites a file under `packaging/` that was moved or never
 /// existed.
 #[test]
@@ -630,15 +617,13 @@ fn claims_packaging_paths_exist() {
 #[test]
 fn claims_packaging_paths_fails_on_wrong_page() {
     let mut files = packaging_named();
-    files[1]
-        .1
-        .push_str("\n<code>packaging/tierstore/README.md</code>\n");
+    files[1].1.push_str("\n`packaging/tierstore/README.md`\n");
     let (problems, _) = packaging_problems(&files, |p| in_repository(Path::new(p)));
     assert_eq!(
         problems,
         [
-            "crates/tierstore/site/content/demo.html names packaging/tierstore/README.md, which \
-             does not exist"
+            "crates/tierstore/docs/install.md names packaging/tierstore/README.md, which does \
+             not exist"
         ]
     );
     assert_eq!(

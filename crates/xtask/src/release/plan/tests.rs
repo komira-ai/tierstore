@@ -247,8 +247,8 @@ fn only_docs_paths_are_docs() {
         "crates/tierstore/docs/install.md",
         "crates/tierstore/docs/diagram.svg",
         "crates/xtask/docs/x.txt",
-        "crates/tierstore/site/content/index.html",
-        "crates/tierstore/site/package-lock.json",
+        "crates/other/site/index.html",
+        "crates/tierstore/site/static/install.sh",
     ] {
         assert!(is_docs_path(path), "{path}");
     }

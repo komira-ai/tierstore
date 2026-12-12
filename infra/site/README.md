@@ -1,7 +1,7 @@
 # infra/site
 
 The AWS side of tierstore.dev, as a CDK app, run once by an operator with their own credentials. Nothing in CI
-deploys it: CI runs its tests (`.github/workflows/tierstore-site.yml`) and the workflows it serves only publish.
+deploys it, and no workflow runs its tests: run them with `npm test` in this directory.
 
 | Stack | What it holds |
 |---|---|
@@ -27,7 +27,7 @@ workflow file on `main`.
 
 | Role | Environment | Workflow | May |
 |---|---|---|---|
-| `tierstore-prod-publish` | `prod-site-tierstore` | `.github/workflows/tierstore-site-publish.yml` | list the bucket; put and delete objects outside `releases/` (what `crates/tierstore/site/tools/publish.ts` runs: `s3 sync --delete`, `s3 cp`); create an invalidation. Explicitly denied: put, delete and delete-version under `releases/` |
+| `tierstore-prod-publish` | `prod-site-tierstore` | `.github/workflows/tierstore-site-publish.yml` | list the bucket; put and delete objects outside `releases/` (an `s3 sync --delete` and `s3 cp` of the built site); create an invalidation. Explicitly denied: put, delete and delete-version under `releases/` |
 | `tierstore-prod-releases` | `prod-releases-tierstore` | `.github/workflows/release.yml` | put `releases/<version>/<file>` only with `If-None-Match: *`; put `releases/latest.json`; read `releases/*` (`GetObject`, public downloads anyway); list the bucket only with an `s3:prefix` under `releases/` (so a missing key answers 404, not 403); create an invalidation. Explicitly denied: put without `If-None-Match: *` under `releases/<version>/`, and delete or delete-version anywhere. These reads are what `cargo xtask channels upload` needs for a re-run and for `latest.json` |
 
 **Single-part uploads.** A multipart upload sends its parts without the `If-None-Match` header, so the releases role
@@ -51,7 +51,7 @@ The environments already exist, each limited to the branch `main`: `prod-site-ti
 
 Every command below is a dry run unless it says `--apply`; there is no `--force`; every AWS step refuses unless the
 profile's account is the `--account` given. Use your own admin profile for `<profile>` and its 12-digit account id for
-`<account>`. Needs Node as in `crates/tierstore/site/.node-version`, the AWS CLI and `gh` (logged in).
+`<account>`. Needs Node 24.21.0, the AWS CLI and `gh` (logged in).
 
 ```
 cd infra/site
@@ -115,6 +115,6 @@ npx cdk synth -c account=<12 digits> -c githubRepo=<owner>/<name> -c githubRepoI
 ```
 
 `synth` looks the hosted zone up by name and so needs AWS credentials for the account; the tests do not. The
-Content-Security-Policy in `lib/site-stack.ts` is held equal to `crates/tierstore/site/served-policy.ts` by
-`test/site-stack.test.ts`; change both together. Dependencies are exact versions with a lockfile, installed with
+Content-Security-Policy is `CONTENT_SECURITY_POLICY` in `lib/site-stack.ts`, held to its exact text by
+`test/site-stack.test.ts`. Dependencies are exact versions with a lockfile, installed with
 `npm ci --ignore-scripts`.

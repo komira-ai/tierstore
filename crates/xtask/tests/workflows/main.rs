@@ -137,8 +137,6 @@ fn the_workflows_a_release_needs_are_all_there() {
         "ci.yml",
         "hostkeeper-desired.yml",
         "release.yml",
-        "tierstore-site-publish.yml",
-        "tierstore-site.yml",
     ] {
         assert!(
             names.iter().any(|n| n == needed),

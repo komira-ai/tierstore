@@ -50,9 +50,8 @@ is enabled at boot, that both wait for the drain, that no secret is on the comma
 
 A user who wants tierstore on a host without hostkeeper has three package channels, besides the
 script (`curl -fsSL https://tierstore.dev/install.sh | sh`, which puts the binary in
-`~/.local/bin`, checks its SHA-256 and starts nothing) and the tarball. The same steps are on the
-site's install page (`crates/tierstore/site/content/install.html`) and in the install guide
-(`crates/tierstore/docs/install.md`). Every channel serves a release that has passed the install
+`~/.local/bin`, checks its SHA-256 and starts nothing) and the tarball. The same steps are in the
+install guide (`crates/tierstore/docs/install.md`), which is the site's install page. Every channel serves a release that has passed the install
 checks (`docs/ci-and-release.md`); none starts a server.
 
 Homebrew (macOS on Apple silicon, Linux x86_64 and aarch64) puts `tierstore` on the `PATH`:
