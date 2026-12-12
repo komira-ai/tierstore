@@ -45,8 +45,8 @@ printf 'AKIDEXAMPLE\nexample-secret-change-me\n' > access.key
 
 ### Check a file, then start it
 
-Check a file before starting it. `--check-config` binds nothing. It prints nothing and exits 0 when a start would accept the file,
-and prints the refusal and exits 2 when it would not:
+Check a file before starting it. `--check-config` binds nothing. It exits 0 when a start would accept the file, printing nothing or
+a warning for each key this release does not know (which a start ignores), and prints the refusal and exits 2 when it would not:
 
 ```sh ignore (needs the tierstore binary and a configuration file)
 ./tierstore --config tierstore.toml --check-config

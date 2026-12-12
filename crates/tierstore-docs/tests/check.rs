@@ -289,9 +289,12 @@ fn the_binaries_forward_their_arguments_and_status() {
         format!("{NEW_KNOB}\n")
     );
     let good = example(dir.path(), "good", Some(STAND_IN_SAID));
+    // The binary takes the system's directory for temporary files as its scratch: here, the test's.
+    let runs = scratch("binaries-runs");
     let out = Command::new(env!("CARGO_BIN_EXE_tierstore-docs-examples"))
         .args(flags())
         .arg(good)
+        .env("TMPDIR", runs.path())
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0));

@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::cli::Cli;
+use crate::server::cli::Cli;
 
 /// The skill's text, which `docs.toml`'s `[skill] text` names (from this crate's directory).
 const SKILL: &str = "skills/tierstore/skill.md";
