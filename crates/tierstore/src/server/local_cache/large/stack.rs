@@ -592,8 +592,10 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
             }
         })
     };
+    // The lock is taken by the evictor's loop, not here: its take counts every entry an earlier
+    // process left in `packs-v2/`, a walk as long as the volume holds entries, and nothing the
+    // start serves waits for it (see `Evicting::first_take`).
     let at_start = (budget, parts.free_floor);
-    evicting.first_take(at_start);
     let passes = Arc::new(Wake::default());
     let committing = {
         let (committer, wake, clock) = (committer.clone(), commits.clone(), parts.clock);
@@ -601,7 +603,14 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
     };
     let passing = {
         let (evicting, wake, every) = (evicting.clone(), passes.clone(), parts.evict_every);
-        move || evict_loop(&evicting, &wake, every)
+        // The loop's lines go where the start's go.
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        move || {
+            tracing::dispatcher::with_default(&dispatch, || {
+                evicting.first_take(at_start);
+                evict_loop(&evicting, &wake, every);
+            });
+        }
     };
     let mut stack = Stack {
         large,

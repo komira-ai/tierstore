@@ -48,6 +48,14 @@
 //! there, and a loaded entry that no use checked yet is checked. A release that does not know the
 //! file reads the directory as it always did and leaves the file where it is.
 //!
+//! A start that takes the lock and finds a file that reads but whose stamp `.stage/` no longer
+//! has ([`behind`]: the holder was stopped before it wrote the file again, after a crash) reads
+//! the directory before it returns, unless its caller runs [`LocalCache::hold`] and set
+//! `CacheConfig::defer_take`: then it keeps the lock, opens read-only on the file as a cache
+//! that waits for the lock does, and its first tick takes the write role with that lock, reading
+//! the directory then. Nothing is written to the directory before that read, so no fill meets a
+//! file that a fill of the crashed process left and the file does not hold.
+//!
 //! [`LocalCache::hold`]: super::LocalCache::hold
 
 use std::io::{self, Write as _};

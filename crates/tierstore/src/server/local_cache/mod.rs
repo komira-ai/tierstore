@@ -543,6 +543,11 @@ impl LocalCache {
     /// [`Mode`]), and [`tick`](Self::tick), which [`hold`](Self::hold) calls, takes the lock
     /// when it is free and makes the cache read-write.
     ///
+    /// With `config.defer_take`, a cache that takes the lock and finds a saved index that a fill
+    /// left behind (after a crash: `saved_index::behind`) keeps the lock but opens read-only on
+    /// that file, and its first tick takes the write role with that lock, reading the directory
+    /// then: the open reads no object's files.
+    ///
     /// # Errors
     /// What the system said about the directory or the lock file.
     pub fn open_locked(
@@ -552,11 +557,21 @@ impl LocalCache {
         clock: Arc<dyn Clock>,
     ) -> io::Result<Self> {
         std::fs::create_dir_all(&config.path)?;
-        let standing = match lock::try_take(&config.path.join(hold::LOCK))? {
-            Some(file) => Standing::Holding(file),
-            None => Standing::Waiting,
+        let (standing, deferred) = match lock::try_take(&config.path.join(hold::LOCK))? {
+            Some(file) if config.defer_take && saved_index::behind(&config.path) => {
+                tracing::info!(
+                    "tierstore: local cache at {}: a fill ran since the saved index was written; \
+                     read-only on it until the first tick of the lock reads the directory",
+                    config.path.display()
+                );
+                (Standing::Waiting, Some(file))
+            }
+            Some(file) => (Standing::Holding(file), None),
+            None => (Standing::Waiting, None),
         };
-        Self::start(config, upstream, disk, clock, standing, None)
+        let cache = Self::start(config, upstream, disk, clock, standing, None)?;
+        *locked(&cache.inner.hold.deferred) = deferred;
+        Ok(cache)
     }
 
     /// Whether the cache holds a lock it took at its open and left for its first tick
