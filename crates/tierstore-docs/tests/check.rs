@@ -154,7 +154,10 @@ fn ran_examples(flags: &[OsString], checks: &[OsString], scratch: &Path) -> (u8,
     let args: Vec<OsString> = flags.iter().chain(checks).cloned().collect();
     let mut out = Vec::new();
     let status = examples(&args, scratch, &mut out);
-    (status, String::from_utf8(out).unwrap())
+    (
+        status,
+        String::from_utf8(out).unwrap_or_else(|why| panic!("not UTF-8: {why}")),
+    )
 }
 
 /// The work directory of the run of the example at `index` under `scratch`.
