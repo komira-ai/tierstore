@@ -83,6 +83,18 @@ pub fn open_charge(size: u64) -> Charge {
     StatePageLayout::for_pack(size).map_or(Charge::EMPTY, |layout| cost_of(&layout))
 }
 
+/// The open entries the budget of descriptors of `manager` holds: its budget (times this
+/// process's share, less the carve-outs) over [`FDS_PER_ENTRY`], rounded down. What the store
+/// shows as the limit of its open entries ([`InProcStore::open_counts`]): it has no bound of the
+/// count of its own, and the budget moves with the manager's.
+///
+/// [`InProcStore::open_counts`]: super::InProcStore::open_counts
+#[must_use]
+pub fn entries_limit(manager: &Manager) -> usize {
+    let budget = manager.row(Resource::Descriptors).budget;
+    usize::try_from(budget / FDS_PER_ENTRY).unwrap_or(usize::MAX)
+}
+
 /// The manager a store charges its entries on, shown by its `Debug` as no more than that.
 pub(super) struct On(pub(super) Manager);
 

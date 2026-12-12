@@ -451,7 +451,7 @@ async fn a_session_that_cannot_be_opened_is_unavailable_and_the_next_mount_prepa
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mount_beyond_the_descriptor_budget_is_unavailable_with_its_numbers_and_retried() {
     let rig = Rig::with("prov-served-full", TreesConfig::default(), |_| {}).await;
-    let served = Served::open_most("prov-served-full-served", 1 << 30, 1 << 40, 1);
+    let served = Served::entries_most("prov-served-full-served", 1 << 30, 1 << 40, 1);
     assert!(rig.bench.rig.cache.serve_trees(served.trees.clone()));
     let other = EntrySpec {
         pack: PackId {

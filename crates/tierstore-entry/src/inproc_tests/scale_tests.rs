@@ -240,12 +240,14 @@ fn touch_takes_no_map_lock(s: &InProcStore) {
 }
 
 /// A drop of every unused entry looks at their files' sizes with the map unlocked: under one hold
-/// of the lock it takes them out, then counts each closed and ends its closing, twice per entry.
+/// of the lock for each batch it takes them out, then counts each closed and ends its closing,
+/// twice per entry.
 fn drop_unused_takes_no_stat_under_the_map_lock(s: &InProcStore) {
     let open = s.open_counts().open as u64;
     let (cost, dropped) = counted(|| s.drop_unused());
     assert_eq!(dropped as u64, open);
     assert_eq!(cost.stats_under_map, 0, "{cost:?}");
-    assert!(cost.map_locks <= 2 * open + 1, "{cost:?}");
+    let batches = open / LET_GO_BATCH as u64 + 1;
+    assert!(cost.map_locks <= 2 * open + batches, "{cost:?}");
     assert_eq!(s.open_counts().open, 0);
 }

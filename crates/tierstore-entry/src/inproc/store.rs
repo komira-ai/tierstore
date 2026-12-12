@@ -47,6 +47,7 @@
 
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, btree_map};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
@@ -58,15 +59,15 @@ use tierstore_fetch_api::holds::check_groups;
 use tierstore_fetch_api::ids::{HolderId, PackId, PackKey, PackRoot};
 use tierstore_fetch_api::page::{CounterRegion, StatePageLayout};
 use tierstore_journal::{BootId, DirFiles, EntryFiles, FileKind};
-use tierstore_limits::{Charge, KindId, Lease, Manager, Owner, Reservation, Resource, Why};
+use tierstore_limits::{Charge, KindId, Lease, Manager, Owner, Reservation, Why};
 
-use super::charge::{FDS_PER_ENTRY, On, cost_of};
+use super::charge::{On, cost_of};
 use super::closed::{self, Closed};
 #[cfg(test)]
 use super::fold_hooks::{FoldHooks, Step};
 use super::held::Held;
 use super::holes::REMOVAL_ORDER;
-use super::kind::OpenEntries;
+use super::kind::{LET_GO_BATCH, OpenEntries};
 use super::pooled;
 use super::{InProcEntry, lock};
 use crate::layout::{StoreError, entry_dir, packs_dir, region_end, unlink};
@@ -194,8 +195,8 @@ pub struct OpenCounts {
     /// The entries whose data file is open now: those in the map, and those a let-go took out of
     /// it and is still closing.
     pub open: usize,
-    /// The most of them the store holds ([`InProcStore::with_open_most`]); `usize::MAX` for a
-    /// store with no such bound (its manager's budget bounds them).
+    /// The most of them the budget of descriptors of the store's manager holds
+    /// ([`entries_limit`](super::entries_limit)): the store has no bound of the count of its own.
     pub limit: usize,
     /// The opens refused so far because the entry's charge did not fit the budget and every entry
     /// was in use ([`EntryError::Budget`]).
@@ -215,9 +216,6 @@ pub struct InProcStore {
     /// find the data file the other is looking at locked, and forget an entry counted.
     counting: Mutex<()>,
     holders: Mutex<BTreeMap<HolderId, Arc<dyn HolderCounters>>>,
-    /// The most entries open at once, those closing included, as [`InProcStore::with_open_most`]
-    /// gave it.
-    open_most: usize,
     /// The opens refused at the budget.
     refused: AtomicU64,
     /// The opens on behalf of a holder that went beyond its mount's pool.
@@ -234,8 +232,7 @@ impl InProcStore {
     /// `cache/packs-v2`, which is made if it is missing, and whether eviction may punch is probed
     /// there once ([`punches_inside_a_file`]). It starts with no entry open: an entry is opened,
     /// locked and restored from its journal by [`EntryStore::open`]. It charges its entries on a
-    /// manager of its own that bounds nothing, unless [`InProcStore::with_limits`] (or
-    /// [`InProcStore::with_open_most`]) gives another.
+    /// manager of its own that bounds nothing, unless [`InProcStore::with_limits`] gives another.
     pub fn new(cache: &Path, boot: Option<BootId>) -> Result<Self, StoreError> {
         let dir = packs_dir(cache)?;
         let punch = punches_inside_a_file(&dir);
@@ -252,7 +249,6 @@ impl InProcStore {
             map,
             counting: Mutex::new(()),
             holders: Mutex::new(BTreeMap::new()),
-            open_most: usize::MAX,
             refused: AtomicU64::new(0),
             beyond_pool: AtomicU64::new(0),
             limits,
@@ -283,37 +279,32 @@ impl InProcStore {
         &self.limits.manager.0
     }
 
-    /// This store holding at most `most` entries open at once (0 is taken as 1), those a let-go
-    /// is closing included: its entries charged on a manager of their own whose descriptor
-    /// budget is `most` entries' ([`FDS_PER_ENTRY`] each), as [`InProcStore::with_limits`]
-    /// charges them (module docs). `usize::MAX` bounds nothing: the store keeps its manager. Any
-    /// other bound replaces a manager given before it, as [`InProcStore::with_limits`] does, and a
-    /// later [`InProcStore::with_limits`] replaces the bound's manager.
-    #[must_use]
-    pub fn with_open_most(mut self, most: usize) -> Self {
-        self.open_most = most.max(1);
-        if most == usize::MAX {
-            return self;
-        }
-        let budget = u64::try_from(self.open_most)
-            .unwrap_or(u64::MAX)
-            .saturating_mul(FDS_PER_ENTRY);
-        self.with_limits(
-            Manager::builder()
-                .budget(Resource::Descriptors, budget, "open entries")
-                .build(),
-        )
-    }
-
-    /// The entries open now against the store's bound, and the opens refused at it.
+    /// The entries open now against the most the budget of descriptors holds, and the opens
+    /// refused at the budget.
     #[must_use]
     pub fn open_counts(&self) -> OpenCounts {
+        let limit = super::entries_limit(self.limits());
         let map = self.map.lock();
         OpenCounts {
             open: map.open.len() + map.closing.len(),
-            limit: self.open_most,
+            limit,
             refused: self.refused.load(Ordering::Relaxed),
         }
+    }
+
+    /// Folds in place, and keeps open, the entries nothing uses whose fold is due at `now_ms` on
+    /// the clock of their uses: idle for [`IDLE_FOLD_MS`](super::IDLE_FOLD_MS) since a use their
+    /// snapshot does not record, or with a journal of
+    /// [`JOURNAL_FOLD_BYTES`](super::JOURNAL_FOLD_BYTES); the longest idle first, at most `most`
+    /// (`kind.rs`). The read path's evictor calls it at each pass: entries stay open until the
+    /// budget of descriptors passes its high mark, and this keeps their journals short. How many
+    /// were folded. Blocks for each fold's file work, with the map of entries unlocked.
+    ///
+    /// # Errors
+    /// The first error of a fold, after every entry due was tried; an entry whose fold failed is
+    /// let go of, with no fold, so its next open replays its files.
+    pub fn fold_idle(&self, now_ms: u64, most: usize) -> Result<usize, EntryError> {
+        super::kind::fold_idle(&self.map, now_ms, most)
     }
 
     /// The opens of a new entry on behalf of a holder ([`EntryStore::open_as`]) whose mount's pool
@@ -486,31 +477,45 @@ impl InProcStore {
     /// have recorded and the journal does not is lost: the entry's last use since its last fold,
     /// and a failed recheck, which is checked again. How many were dropped.
     ///
-    /// The entries are taken out of the map under one hold of its lock, once no let-go (the
-    /// evictor's pass) is closing an entry, so no [`EntryStore::get`] or [`EntryStore::open`]
-    /// takes a reference to an entry between the look and its removal; each is then counted
-    /// closed and dropped as a let-go's is, its files looked at with the map unlocked and its pack
-    /// marked closing until then (an open of it waits), so every entry nothing uses is unlocked
-    /// when it returns, and no open or read of another pack waits for the looks.
+    /// The entries are taken out of the map a batch of at most
+    /// [`LET_GO_BATCH`](super::kind::LET_GO_BATCH) at a time, in the order of their packs, each
+    /// batch under one hold of its lock, once no let-go (the evictor's pass) is closing an entry,
+    /// so no [`EntryStore::get`] or [`EntryStore::open`] takes a reference to an entry between the
+    /// look and its removal, and an open of another pack waits for one batch at most; each is then
+    /// counted closed and dropped as a let-go's is, its files looked at with the map unlocked and
+    /// its pack marked closing until then (an open of it waits), so every entry nothing used when
+    /// its batch was taken is unlocked when it returns, and no open or read of another pack waits
+    /// for the looks.
     pub fn drop_unused(&self) -> usize {
-        let taken: Vec<Taken> = {
-            let mut map = self.lock_no_closing();
-            let packs: Vec<PackId> = map
-                .open
-                .iter()
-                .filter(|(_, e)| unused(e))
-                .map(|(pack, _)| pack.clone())
-                .collect();
-            packs
-                .iter()
-                .filter_map(|pack| take_if(&self.map, &mut map, pack, &|_| true))
-                .collect()
-        };
-        let count = taken.len();
-        for taken in taken {
-            close_taken(&self.map, taken);
+        let mut count = 0;
+        let mut after: Option<PackId> = None;
+        loop {
+            let (taken, last, full) = {
+                let mut map = self.lock_no_closing();
+                let start = after.map_or(Bound::Unbounded, Bound::Excluded);
+                let packs: Vec<PackId> = map
+                    .open
+                    .range((start, Bound::Unbounded))
+                    .filter(|(_, e)| unused(e))
+                    .map(|(pack, _)| pack.clone())
+                    .take(LET_GO_BATCH)
+                    .collect();
+                let taken: Vec<Taken> = packs
+                    .iter()
+                    .filter_map(|pack| take_if(&self.map, &mut map, pack, &|_| true))
+                    .collect();
+                let full = packs.len() == LET_GO_BATCH;
+                (taken, packs.last().cloned(), full)
+            };
+            count += taken.len();
+            for taken in taken {
+                close_taken(&self.map, taken);
+            }
+            if !full {
+                return count;
+            }
+            after = last;
         }
-        count
     }
 
     /// The bytes on the volume of the closed entries: those a let-go or a drop of this store

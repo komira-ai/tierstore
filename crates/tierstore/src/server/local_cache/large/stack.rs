@@ -40,7 +40,8 @@
 //!   process it took over from still runs and holds the lock. The entries no process has open also
 //!   give way, whether or not this process is the evictor, to a fill beside the cache refused for
 //!   its floor and, in a process that has not the lock, for the free space kept (`leftovers.rs`);
-//! - **closed entries.** An entry the pass lets go of (past [`KEEP_OPEN`], or every unused one
+//! - **closed entries.** An entry let go of (by the sweep of the process's resource manager once
+//!   the budget of descriptors or memory passes its high mark, or by the pass, every unused one
 //!   after the hand-over) keeps its files on the volume. The store counts it closed, by the blocks
 //!   of its files ([`InProcStore::closed_bytes`]), until its pack is opened again; the evictor
 //!   counts those bytes with the cells of the open entries, and a pass over its target removes
@@ -136,40 +137,6 @@ pub(crate) fn engine_config() -> EngineConfig {
 
 /// The holder whose hold keeps an entry while the S3 front reads it.
 pub(crate) const FRONT: HolderId = HolderId(1);
-
-/// The open entries of the entry store a pass keeps when nothing uses them
-/// ([`InProcStore::let_go_unused_past`]): each holds its data file open and locked, so a node that
-/// kept every entry it opened held a descriptor per pack it ever served (0.3.230: past 10240 on a
-/// Mac of the farm, where that release then started no command). A pass lets go of the least
-/// recently used past it, at most [`LET_GO_PER_PASS`] of them; an entry in use is kept, and let go
-/// by the first pass past the bound after its use ends.
-pub(crate) const KEEP_OPEN: usize = 1024;
-
-/// The most entries one pass lets go of past [`KEEP_OPEN`]: each is a fold of its journal (a
-/// snapshot written and synced), run out of the map of entries, so no open of the read path waits
-/// for it but an open of that same pack; the cap bounds the time a pass spends on folds before its
-/// commit and its eviction, so a backlog (thousands of entries let go of at once by their users)
-/// is let go over passes.
-pub(crate) const LET_GO_PER_PASS: usize = 64;
-
-/// The most entries open at once, those a let-go is still closing included: an open never
-/// passes it (`InProcStore::with_open_most`); at it, an open lets go of the least recently used
-/// entry nothing uses, and is refused when every entry is in use. [`KEEP_OPEN`] is what the
-/// evictor's pass keeps; this is the ceiling between passes.
-///
-/// There is none (`usize::MAX`), on every system: a mount opens every pack of its tree at once
-/// and holds each entry for its life, so two mounts of trees of 1,000 packs or more passed a
-/// bound of 1,536 (on Linux until komira-ai/tierstore#821, on macOS after it), and every open
-/// after was refused. The ceiling is the process's budgets of descriptors and memory, on which
-/// each entry is charged (`limits.rs`). The 10,240 descriptors that
-/// macOS's bound stayed under were not a limit of files but of the programs a process starts
-/// through `posix_spawn`, and the server starts none once its cache opens entries: the mount
-/// commands run in the command helper (`treefs/nfs/helper.rs`), which the server forks and
-/// executes rather than `posix_spawn`s; the boot id is read through `sysctl`
-/// (`boot_source.rs`); the one lookup it runs itself, of the names of users and groups
-/// (`treefs/groups.rs`), runs while the configuration is read, before its cache opens an entry;
-/// and a hand-over replaces the process (`handoff/exec.rs`) rather than starting one.
-pub(crate) const OPEN_MOST: usize = usize::MAX;
 
 /// How often the evictor's loop runs a pass.
 pub(crate) const EVICT_EVERY: Duration = Duration::from_secs(1);
@@ -836,24 +803,22 @@ impl Evicting {
         })
     }
 
-    /// One pass: the let-go of the entries nothing uses any more, every one once the served trees
-    /// are handed over, dropped with no fold (an entry a fill or a read still used at the
-    /// hand-over is let go by the first pass after; `served/hand.rs`), and before, the least
-    /// recently used past [`KEEP_OPEN`], at most [`LET_GO_PER_PASS`] of them; then the eviction of [`evict_for`](Self::evict_for), for the
-    /// floor alone, after which `tierstore_closed_bytes` is set. Its commit comes first so that no
-    /// round of the committer writes the journal of an entry the pass removed, which would be left
-    /// without its data. An entry let go of keeps its files, and is counted closed until it is
-    /// opened again or removed.
+    /// One pass: once the served trees are handed over, the let-go of every entry nothing uses
+    /// any more, dropped with no fold, a batch at a time (an entry a fill or a read still used at
+    /// the hand-over is let go by the first pass after; `served/hand.rs`); before, the open
+    /// entries' part of the process's resource limits (`limits.rs`, [`relieve`]): the manager's
+    /// sweep past the high mark of a budget, and the background fold of the entries due; then the
+    /// eviction of [`evict_for`](Self::evict_for), for the floor alone, after which
+    /// `tierstore_closed_bytes` is set. Its commit comes first so that no round of the committer
+    /// writes the journal of an entry the pass removed, which would be left without its data. An
+    /// entry let go of keeps its files, and is counted closed until it is opened again or removed.
     ///
-    /// Before the hand-over the pass keeps [`KEEP_OPEN`] entries rather than none: each let-go is
-    /// a fold of the entry's journal (a snapshot written and synced), and the next use of the pack
-    /// opens it again and replays its journal; a pack in use now and then would be closed and
-    /// opened again every second.
+    /// [`relieve`]: super::limits::relieve
     fn pass(&self) -> Option<EvictReport> {
         if self.served.is_handed() {
             self.served.let_go();
         } else {
-            self.served.let_go_past(KEEP_OPEN, LET_GO_PER_PASS);
+            super::limits::relieve(&self.packs, self.clock.now_ms());
         }
         let report = self.evict_for(0);
         let closed = self.packs.closed_bytes();

@@ -4,10 +4,12 @@
 //! whose charge does not fit lets go of the least recently used entries nothing uses, waits for a
 //! close in flight, and is refused (`EntryError::Budget`) only when every entry holding the budget
 //! is in use (`tierstore-entry`'s `InProcStore::open`). The store has no bound of its own on the
-//! count of entries (`OPEN_MOST`), on any system, so the limit shown is `usize::MAX`.
+//! count of entries, on any system, so the limit shown is what the budget of descriptors holds:
+//! the budget over the descriptors of an entry (`entries_limit`).
 //!
 //! - `tierstore_cache_entries_open` (a gauge): the entries whose data file is open now.
-//! - `tierstore_cache_entries_open_limit` (a gauge): the bound of the count of those.
+//! - `tierstore_cache_entries_open_limit` (a gauge): the entries the budget of descriptors
+//!   holds.
 //! - `tierstore_cache_entries_open_refused_total` (a counter): the opens refused because their
 //!   charge did not fit and every entry holding the budget was in use; each fails the fill that
 //!   asked for it.
