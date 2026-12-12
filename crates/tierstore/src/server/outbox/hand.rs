@@ -17,7 +17,12 @@
 //!   (each has written its record or given it up), syncs every lane file written (a `page` record
 //!   is durable from here, as a `disk` one is), waits until the copier's copies in flight have
 //!   answered or were cut (the loop's future dropped, at the end of the drain), and settles what
-//!   passed, so that the floor on the disk is the newest. Called before the lock is passed
+//!   passed, so that the floor on the disk is the newest, and then writes one last report
+//!   (`report.rs`): the loop writes none once the outbox is stopped, and the losses recorded and
+//!   the records passed since its last report would be named by no report. The process that
+//!   takes the cache lock reads that report and names every loss of this one once. Nothing is
+//!   written if the loop has not read the last report, or the outbox lost the lock; a put that
+//!   fails is logged and the hand-over goes on. Called before the lock is passed
 //!   (`LocalCache::writes_ended`); a second call does nothing more.
 //!
 //! One residual remains, as with any client that retries after a timeout: a copy the upstream
@@ -62,6 +67,10 @@ impl Outbox {
         }
         self.copier.stopped().await;
         self.settle().await;
+        let lost = self.shared.state().lost;
+        if !lost {
+            crate::server::outbox::report::last_report(self).await;
+        }
         let (first, left) = {
             let mut state = self.shared.state();
             let first = !std::mem::replace(&mut state.handed, true);

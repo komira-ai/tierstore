@@ -26,7 +26,14 @@
 //! The report is JSON, `format` 1. A reader ignores the fields it does not know, and the node
 //! carries those of the last report it read, at the top level, into the reports it writes
 //! (a later release's fields are not lost by this one). An outbox that has stopped, for a hand-over
-//! of the cache lock or the loss of it, writes no more reports: the process that takes it does.
+//! of the cache lock or the loss of it, writes no more reports from the loop. A hand-over writes
+//! one last report ([`last_report`]) after it has settled, so that the process that takes the lock
+//! reads a report that names every loss of the old one and the records it left: the losses and
+//! the passing since the loop's last report would else be known to no report. It is written only
+//! if the loop has read the last report (the writer is shared with the loop and held for each
+//! write, so the two do not race), in one attempt (a failed put is logged and the hand-over goes
+//! on), and only if its content differs from the last shown. The outbox that lost the lock writes
+//! none.
 
 use std::future::pending;
 
@@ -286,8 +293,9 @@ fn check_start(outbox: &Outbox, last: &Report) {
     outbox.note_missing(missing.collect());
 }
 
-/// What the loop knows of the reports it has read and written.
-struct Writer {
+/// What the loop knows of the reports it has read and written; it is shared with the hand-over
+/// ([`Outbox::writer`]) once the last report is read.
+pub(super) struct Writer {
     /// The prefix of the keys of the node's reports.
     reports: String,
     /// The number of the next report to put.
@@ -328,11 +336,17 @@ impl Writer {
         }
     }
 
-    /// Puts the report of the outbox now, if it differs from the last one shown.
+    /// Puts the report of the outbox now, if it takes writes and the report differs from the last
+    /// one shown.
     async fn tick(&mut self, outbox: &Outbox) {
-        if !outbox.takes_writes() {
-            return;
+        if outbox.takes_writes() {
+            self.write(outbox).await;
         }
+    }
+
+    /// Puts the report of the outbox now, stopped or not, if it differs from the last one shown:
+    /// one attempt.
+    async fn write(&mut self, outbox: &Outbox) {
         let view = outbox.view(outbox.report_keys());
         let now = outbox.clock().now();
         let report = Report::of(self.next, now, &view, self.carried.clone());
@@ -397,9 +411,20 @@ pub(super) async fn report(outbox: &Outbox) {
     } else {
         drop(outbox.take_replayed());
     }
-    let mut writer = Writer::after(reports, last);
+    *outbox.writer().lock().await = Some(Writer::after(reports, last));
     loop {
-        writer.tick(outbox).await;
+        if let Some(writer) = outbox.writer().lock().await.as_mut() {
+            writer.tick(outbox).await;
+        }
         outbox.sleeper().sleep(outbox.report_interval()).await;
+    }
+}
+
+/// The last report of a hand-over (see the module): written after the outbox has settled, even
+/// though it is stopped. Nothing is written before the loop has read the last report (there is no
+/// writer yet, as for an outbox with no `state_prefix`).
+pub(super) async fn last_report(outbox: &Outbox) {
+    if let Some(writer) = outbox.writer().lock().await.as_mut() {
+        writer.write(outbox).await;
     }
 }

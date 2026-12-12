@@ -477,6 +477,8 @@ pub(crate) struct Outbox {
     retry: (Duration, Duration),
     /// What the replay found, until the start check takes it.
     replayed: Mutex<Option<Replayed>>,
+    /// The writer of the report, once the loop has read the last report.
+    writer: tokio::sync::Mutex<Option<super::report::Writer>>,
 }
 
 impl Outbox {
@@ -632,6 +634,7 @@ impl Outbox {
             report_keys: settings.report_keys,
             retry: (settings.copier.retry_min, settings.copier.retry_max),
             replayed: Mutex::new(replayed),
+            writer: tokio::sync::Mutex::new(None),
         })
     }
 

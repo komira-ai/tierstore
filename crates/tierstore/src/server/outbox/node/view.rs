@@ -259,6 +259,14 @@ impl Outbox {
         &self.upstream
     }
 
+    /// The writer of the report: set by the loop of the report once it has read the last report,
+    /// and held for each write, by the loop and by the hand-over's last report.
+    pub(in crate::server::outbox) fn writer(
+        &self,
+    ) -> &tokio::sync::Mutex<Option<crate::server::outbox::report::Writer>> {
+        &self.writer
+    }
+
     /// The outbox's clock.
     pub(crate) fn clock(&self) -> &Arc<dyn Clock> {
         &self.shared.clock
