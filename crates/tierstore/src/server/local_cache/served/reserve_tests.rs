@@ -169,6 +169,20 @@ fn holders(served: &Served, tree: &Listed) -> Vec<u32> {
         .collect()
 }
 
+/// Whether every entry of `tree` is open and unused as the store's let-go reads it: no holder,
+/// and no reference to it but the store's map (and this look's). A holder count of 0 alone is
+/// not that: the session's end drops its holder in the store at once, while the mount server
+/// keeps its handles of the packs, each a reference to its entry, until its own end of the
+/// holder, which runs on its connection's task after.
+fn unused(served: &Served, tree: &Listed) -> bool {
+    tree.packs().iter().all(|p| {
+        served
+            .store
+            .entry(p)
+            .is_some_and(|e| e.holders() == 0 && Arc::strong_count(&e) == 2)
+    })
+}
+
 /// Ends the session of `tree`: its source released and the last handle of it dropped.
 pub(super) fn end(served: &Served, tree: &Listed, session: Arc<Session>) {
     assert!(served.trees.release(&tree.path));
@@ -314,9 +328,9 @@ async fn a_mount_that_fits_only_after_another_ends_is_admitted_without_a_sweep()
 }
 
 /// Asserts that the mount of a tree whose entries' budget is held by entries no holder uses any
-/// more (a session that ended) is admitted at once, the unused entries let go of to make room:
-/// it never joins the queue. Catches a mount that waits, or is refused, while unused entries hold
-/// the room it needs.
+/// more (a session that ended, the mount server's end of its holder included) is admitted at
+/// once, the unused entries let go of to make room: it never joins the queue. Catches a mount
+/// that waits, or is refused, while unused entries hold the room it needs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mount_finding_the_budget_held_by_unused_entries_lets_them_go_and_is_admitted_at_once() {
     let manager = manager(3 * PER_PACK, 1024);
@@ -324,8 +338,8 @@ async fn a_mount_finding_the_budget_held_by_unused_entries_lets_them_go_and_is_a
     let (a, b) = (tree("a", 3, "s", None), tree("b", 3, "s", None));
     let first = mounted(&served, &a).await;
     end(&served, &a, first);
-    let unused = || holders(&served, &a) == vec![0, 0, 0];
-    until("the ended session's holds were dropped", unused).await;
+    let ended = || unused(&served, &a);
+    until("the ended session's entries were unused", ended).await;
     assert_eq!(descriptors(&manager), 3 * FDS_PER_ENTRY);
     let _session = mounted(&served, &b).await;
     assert_eq!(manager.row(Resource::Descriptors).waits, 0);
