@@ -148,7 +148,8 @@ fn cli_reference_lists_every_subcommand() {
 /// nothing on stderr, and its help is not empty, is UTF-8, and holds no escape byte, no run of 40
 /// hex digits and no absolute path. Catches a help that would make the build of the site fail
 /// (the reference is refused, and the site is not written): a time, a directory or a path of the
-/// machine, a commit, or a colour in the help.
+/// machine, a commit, or a colour in the help. It also holds no rustdoc link (`](`), which clap
+/// copies from a doc comment and the page would show as written.
 #[test]
 fn help_text_is_stable_two_runs() {
     let dir = TestDir::under(env!("CARGO_TARGET_TMPDIR"), "cli-reference-stable");
@@ -174,6 +175,7 @@ fn help_text_is_stable_two_runs() {
             "{words:?}"
         );
         assert!(!text.is_empty(), "{words:?}");
+        assert!(!text.contains("]("), "{words:?}: a rustdoc link\n{text}");
         assert!(
             !text.contains('\u{1b}'),
             "{words:?}: an escape byte\n{text}"

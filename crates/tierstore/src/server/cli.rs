@@ -162,9 +162,9 @@ pub(super) const DEFAULT_PUT_MIN_BYTES_PER_SEC: u64 = 1024;
 /// The signing region of an S3 tier whose region is not given.
 pub(super) const DEFAULT_REGION: &str = "us-east-1";
 
-/// What `tierstore` is started with: the flags of one run. Everything that describes the data
-/// path is in the file `--config` names (see [`config`](super::config)); a flag that used to
-/// hold a setting of it is refused with the key that replaces it.
+/// The flags of a start of the tierstore node, an S3 server in front of a small, fast store and a
+/// large, cheap one. Everything that describes the data path is in the file `--config` names; a
+/// flag that used to hold a setting of it is refused with the key that replaces it.
 #[derive(Clone, Debug, PartialEq, Parser)]
 #[command(name = "tierstore", version = RELEASE_VERSION, after_help = COMMANDS_HELP)]
 pub struct Args {
