@@ -24,7 +24,9 @@
 //! does not make the probe of the file system (the probe writes to the directory), `/readyz`
 //! says `ready read-only`, and a task tries the lock every second, so that it becomes
 //! read-write when the holder has exited. A start that is alone holds the lock before it binds
-//! the address, so it is read-write from its first answer.
+//! the address, so it is read-write from its first answer, except after a crash: then it keeps
+//! the lock, makes the probe, serves read-only on the saved index, and its first try of the lock
+//! reads the directory and makes it read-write.
 //!
 //! With `server.handoff_socket` the start gets its listening sockets as a storage node's does
 //! (see [`bind_fronts`]): after the cache is open it takes the S3 sockets, the loopback ones

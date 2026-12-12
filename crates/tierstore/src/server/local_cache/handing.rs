@@ -80,7 +80,9 @@ impl Inner {
 impl LocalCache {
     /// The path of the lock and a copy of its descriptor, for an offer of the lock: `None` when the
     /// cache holds no lock (it waits for one, takes none, or handed it over), or when the process
-    /// it was handed over from still holds a descriptor of it.
+    /// it was handed over from still holds a descriptor of it. A lock taken at the open and left
+    /// for the first tick (`CacheConfig::defer_take`) is offered as a held one is: the successor's
+    /// take reads the directory.
     ///
     /// # Errors
     /// What the system said about the copy.
@@ -91,6 +93,10 @@ impl LocalCache {
             Standing::Holding(file) if !hold.inherited.load(Ordering::SeqCst) => {
                 Ok(Some((file.path().to_owned(), file.share()?)))
             }
+            Standing::Waiting => match &*locked(&hold.deferred) {
+                Some(file) => Ok(Some((file.path().to_owned(), file.share()?))),
+                None => Ok(None),
+            },
             _ => Ok(None),
         }
     }
@@ -117,10 +123,15 @@ impl LocalCache {
                 file.disarm();
                 Some(file)
             }
+            // A lock taken at the open and left for the first tick is kept as a held one is.
+            Standing::Waiting => locked(&hold.deferred).take().map(|mut file| {
+                file.disarm();
+                file
+            }),
             // A lock lost between the offer and `ready` (its file replaced), or none: nothing to
             // keep, and the cache does not take the lock again either.
             Standing::Handed(file) => file,
-            Standing::Waiting | Standing::Lockless => None,
+            Standing::Lockless => None,
         });
         // The generation first: a fill that sees the cache read-only has the old number.
         let _ = hold.generation.fetch_add(1, Ordering::SeqCst);

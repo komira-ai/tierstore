@@ -38,7 +38,8 @@ fn gate(called: Sender<String>, open: Receiver<()>) -> BeforeCount {
 /// Asserts that a stack started over the entries an earlier process left does not count them in
 /// its start: the count is made on the evictor's thread, and while it is held there the restarted
 /// read path serves an object read before from the cells its journal kept, with its bytes and no
-/// request to the upstream; once the count is let go, the first take ends with the lock taken.
+/// request to the upstream, and the gauge of the budget is set; once the count is let go, the
+/// first take ends with the lock taken.
 /// Catches a start that walks the whole of `packs-v2/` before it returns, which after a crash
 /// keeps every call on the mount waiting for as long as the volume holds entries.
 #[tokio::test]
@@ -78,6 +79,9 @@ async fn a_restart_serves_while_the_evictor_counts_the_entries_an_earlier_proces
         (StatusCode::OK, bytes.to_vec())
     );
     assert!(after.gets().is_empty(), "{:?}", after.gets());
+    let gauge = format!("\ntierstore_cache_budget_bytes {}\n", 64 * MIB);
+    let metrics = stack.large().metrics();
+    assert!(metrics.contains(&gauge), "{gauge} in {metrics}");
     open.send(()).unwrap();
     stack.first_take().await;
     assert!(stack.is_evictor());

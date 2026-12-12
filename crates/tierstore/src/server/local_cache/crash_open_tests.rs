@@ -20,6 +20,7 @@ use super::metrics::read;
 use super::saved_index::{self, Loaded, stage_stamp};
 use super::testing::{Rig, pattern, tree};
 use super::{Disk, LocalCache, Mode, Tick};
+use crate::server::lock::{Received, try_take};
 use crate::{Backend, Clock, Op};
 
 /// The objects the saved index holds.
@@ -165,6 +166,30 @@ async fn a_cache_that_left_its_take_for_the_first_tick_keeps_the_lock() {
     assert_eq!(other.tick().unwrap(), Tick::Waiting);
     assert_eq!(cache.tick().unwrap(), Tick::Took);
     assert_eq!(other.tick().unwrap(), Tick::Waiting);
+}
+
+/// Asserts that a cache that left its take for the first tick offers that lock to a successor
+/// and keeps it, disarmed, at `ready`: it never takes the write role after, and the successor
+/// takes it with the lock handed over, reading the directory then. Catches a deferred lock that a
+/// hand-over neither offers nor gives up, so that the successor stays read-only until this
+/// process exits.
+#[tokio::test]
+async fn a_cache_that_left_its_take_for_the_first_tick_hands_the_lock_over() {
+    let rig = crashed("tscache-crash-open-handed").await;
+    let (_, cache) = open_gated(&rig, true).await;
+    let successor = rig.locked();
+    assert_eq!(successor.mode(), Mode::ReadOnly);
+    let (path, fd) = cache.lock_to_hand().unwrap().unwrap();
+    let received = Received::of(fd, &path).unwrap();
+    cache.hand_writes();
+    assert!(!cache.holds_deferred());
+    assert_eq!(cache.tick().unwrap(), Tick::Waiting);
+    assert_eq!(cache.mode(), Mode::ReadOnly);
+    drop(cache);
+    assert!(try_take(&path).unwrap().is_none(), "the handed copy holds it");
+    assert_eq!(successor.take_handed(received).unwrap(), Tick::Took);
+    assert_eq!(successor.mode(), Mode::ReadWrite);
+    assert_eq!(successor.held(), (30 * (SAVED as u64 + 1), SAVED + 1));
 }
 
 /// Asserts that a cache whose lock file was replaced before its first tick does not take the

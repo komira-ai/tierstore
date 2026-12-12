@@ -138,7 +138,9 @@
 //! nothing in the directory (no clean-up at open, no probe, no fill, no eviction, no file time, no
 //! deletion on a read error). When the
 //! lock is free, [`LocalCache::tick`] takes it, cleans up, reads again what changed since the
-//! open and makes the cache read-write. The module `hold` has the rules.
+//! open and makes the cache read-write. The module `hold` has the rules. A process alone on a
+//! directory whose holder was killed is read-only the same way until its first tick, which takes
+//! the write role with the lock its open kept (`CacheConfig::defer_take`).
 //!
 //! # Scrub
 //!

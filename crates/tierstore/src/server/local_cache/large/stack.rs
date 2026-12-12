@@ -596,6 +596,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
     // process left in `packs-v2/`, a walk as long as the volume holds entries, and nothing the
     // start serves waits for it (see `Evicting::first_take`).
     let at_start = (budget, parts.free_floor);
+    super::limits::gauges_at_start(&cache, at_start);
     let passes = Arc::new(Wake::default());
     let committing = {
         let (committer, wake, clock) = (committer.clone(), commits.clone(), parts.clock);
