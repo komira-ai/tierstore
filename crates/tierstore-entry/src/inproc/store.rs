@@ -122,14 +122,18 @@ pub(super) struct Map {
 #[derive(Debug)]
 pub(super) struct Entries {
     pub(super) open: BTreeMap<PackId, Arc<InProcEntry>>,
-    /// The packs a let-go took out of `open` and has not closed yet: the entry is folded and
-    /// dropped (which unlocks its data file) after the map's lock is released, and its pack leaves
-    /// this set, with [`Map::closed`] notified, once it is. An open of such a pack waits
-    /// until then, so it never meets the data file still locked or the journal mid-fold.
-    pub(super) closing: BTreeSet<PackId>,
+    /// The packs a let-go took out of `open` and has not closed yet, each with the stem of its
+    /// entry's files: the entry is folded and dropped (which unlocks its data file) after the
+    /// map's lock is released, and its pack leaves this set, with [`Map::closed`] notified, once
+    /// it is counted closed. An open of such a pack waits until then, so it never meets the data
+    /// file still locked or the journal mid-fold; a count of the entries left
+    /// ([`InProcStore::count_left`]) takes the stem as the store's own, so an entry dropped and
+    /// not counted yet is never counted as left.
+    pub(super) closing: BTreeMap<PackId, PathBuf>,
     /// The entries closed or left on the volume and not opened again ([`closed`]). A let-go
-    /// counts its entry here before the entry is dropped (and its pack leaves `closing`), so an
-    /// open that waited for the pack finds it counted, and forgets it.
+    /// counts its entry here after the entry is dropped and before its pack leaves `closing`, so
+    /// the count sees the files as the volume has them once no descriptor is open, and an open
+    /// that waited for the pack finds it counted, and forgets it.
     pub(super) closed: Closed,
     /// The holds that name packs not open, which keep their closed entries (`held.rs`).
     held: Held,
@@ -140,7 +144,7 @@ impl Entries {
     fn new(manager: Manager) -> Self {
         Self {
             open: BTreeMap::new(),
-            closing: BTreeSet::new(),
+            closing: BTreeMap::new(),
             closed: Closed::new(manager),
             held: Held::default(),
         }
@@ -488,10 +492,11 @@ impl InProcStore {
     ///
     /// The entries are taken out of the map under one hold of its lock, once no let-go (the
     /// evictor's pass) is closing an entry, so no [`EntryStore::get`] or [`EntryStore::open`]
-    /// takes a reference to an entry between the look and its removal; each is then counted
-    /// closed and dropped as a let-go's is, its files looked at with the map unlocked and its pack
-    /// marked closing until then (an open of it waits), so every entry nothing uses is unlocked
-    /// when it returns, and no open or read of another pack waits for the looks.
+    /// takes a reference to an entry between the look and its removal; each is then dropped and
+    /// counted closed as a let-go's is ([`close_taken`]), its files looked at with the map
+    /// unlocked and its descriptors closed, and its pack marked closing until then (an open of it
+    /// waits), so every entry nothing uses is unlocked when it returns, and no open or read of
+    /// another pack waits for the looks.
     pub fn drop_unused(&self) -> usize {
         let taken: Vec<Taken> = {
             let mut map = self.lock_no_closing();
@@ -562,11 +567,12 @@ impl InProcStore {
         Self::own_in(&self.map.lock())
     }
 
-    /// The stems of the entries `map` has open or counts closed by this store.
+    /// The stems of the entries `map` has open, is closing or counts closed by this store.
     fn own_in(map: &Entries) -> BTreeSet<PathBuf> {
         map.open
             .values()
             .map(|e| closed::stem_of(&e.path(FileKind::Data)))
+            .chain(map.closing.values().cloned())
             .chain(map.closed.closed_stems().cloned())
             .collect()
     }
@@ -637,7 +643,9 @@ pub(super) fn take_if(
         return None;
     }
     let entry = slot.remove();
-    entries.closing.insert(pack.clone());
+    entries
+        .closing
+        .insert(pack.clone(), closed::stem_of(&entry.path(FileKind::Data)));
     Some(Taken {
         entry,
         _closing: Closing {
@@ -647,17 +655,25 @@ pub(super) fn take_if(
     })
 }
 
-/// Counts the entry `taken` holds closed, by the bytes its files take, and drops it, which closes
-/// its descriptors, unlocks its data file and releases the rest of its charge; then its pack
-/// leaves [`Entries::closing`]. The entry's cache bytes are released before the closed record
-/// charges its files', so they are never charged twice; the record is made before the pack
-/// leaves `closing`, so an open that waits for the pack finds it counted.
+/// Drops the entry `taken` holds, which closes its descriptors, unlocks its data file and
+/// releases the rest of its charge, then counts it closed, by the bytes its files take, and then
+/// its pack leaves [`Entries::closing`]. The files are looked at once no descriptor of them is
+/// open: a volume may count the blocks of data written and not yet flushed only once the file's
+/// last descriptor is closed (APFS does), so a look before would count fewer bytes than the files
+/// take once closed. The entry's cache bytes are released before the closed record charges its
+/// files', so they are never charged twice; the record is made before the pack leaves
+/// `closing`, so an open that waits for the pack finds it counted.
 pub(super) fn close_taken(map: &Map, taken: Taken) {
-    let stem = closed::stem_of(&taken.entry.path(FileKind::Data));
+    let Taken {
+        entry,
+        _closing: closing,
+    } = taken;
+    let stem = closed::stem_of(&entry.path(FileKind::Data));
+    entry.release_cache_bytes();
+    drop(entry);
     let bytes = map.files_bytes(&stem);
-    taken.entry.release_cache_bytes();
     map.lock().closed.close(stem, bytes);
-    drop(taken);
+    drop(closing);
 }
 
 /// An entry a let-go took out of the map ([`take_if`]). Dropped, it drops the entry first (fields
@@ -698,7 +714,7 @@ impl InProcStore {
         let (mut reserved, mut made_room) = (None, false);
         let mut map = self.map.lock();
         let (reservation, layout) = loop {
-            while map.closing.contains(&spec.pack) {
+            while map.closing.contains_key(&spec.pack) {
                 #[cfg(test)]
                 self.hooks.saw(Step::OpenWaits(spec.pack.clone()));
                 map = self.wait_closed(map);
@@ -823,7 +839,8 @@ impl EntryStore for InProcStore {
                 return Ok(false);
             }
             let entry = slot.remove();
-            map.closing.insert(pack.clone());
+            map.closing
+                .insert(pack.clone(), closed::stem_of(&entry.path(FileKind::Data)));
             entry
         };
         let _closing = Closing {
