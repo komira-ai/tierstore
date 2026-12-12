@@ -912,8 +912,8 @@ impl Server {
             ops::refuse_unsigned_overrides(parts)?;
         }
         let signed = auth::verify(&self.config, parts)?;
-        if hosted.is_none() && ops::flush::asked(&parts.method, parts.uri.path()) {
-            return self.flush(parts, &signed, body).await;
+        if let Some(call) = ops::outbox_calls::Call::of(parts, hosted.is_none()) {
+            return self.control(call, parts, &signed, body).await;
         }
         let reads = matches!(parts.method, Method::GET | Method::HEAD);
         if self.config.cache.is_some() && !self.config.cache_writes && !reads {

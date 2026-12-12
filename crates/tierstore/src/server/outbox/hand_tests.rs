@@ -47,6 +47,9 @@ fn outbox(fs: &MemFs<LaneName>) -> Arc<Outbox> {
         open: vec![open_prefix()],
         barrier_wait: OutboxSettings::BARRIER_WAIT,
         ordered: Vec::new(),
+        state_prefix: None,
+        report_interval: OutboxSettings::REPORT_INTERVAL,
+        report_keys: OutboxSettings::REPORT_KEYS,
     };
     let files: Arc<dyn LaneFiles> = Arc::new(fs.clone());
     let upstream: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
