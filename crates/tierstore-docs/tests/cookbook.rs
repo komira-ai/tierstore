@@ -213,7 +213,9 @@ fn a_program_that_fails_fails_the_example() {
 }
 
 /// Asserts that a node that refuses its file, and a node that is not there, fail the example
-/// before the program runs: the first ends without a start line, the second never starts.
+/// before the program runs: the first ends without a start line, the second never starts. The
+/// first is also the run of `tierstore-docs-node` that ends by itself, so it writes its coverage
+/// profile; the passing examples stop their node with a kill.
 #[test]
 fn a_node_that_does_not_start_fails_the_example() {
     let pages = scratch("refused-page");
