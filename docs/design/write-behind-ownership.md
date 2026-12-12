@@ -128,26 +128,28 @@ The checks at load (B20):
 - `claim_segments` is at least 1;
 - a policy with `writers = "node"` and an `order` group needs every policy of the group to use the same `claim_segments`.
 
-An order group's barrier waits only for records of its own claimable prefix, since only that prefix's records are on one node (ack-levels.md 5.2).
+An order group's barrier waits only for records of its own claimable prefix, since only that prefix's records are on one node (ack-levels.md 5.2). Slice C1 does not narrow it yet: a barrier still waits for every record of its group on the node, which is the same while one node holds every claim of a group.
+
+As built in slice C1, a key's claimable prefix also needs each of its `k` segments to be non-empty (`a//b` has none), and `claim_segments` may be given on a policy without `writers`, so that every policy of a group can name it; it has no effect there.
 
 ### 4.2 Claim, renew, release
 
-The calls go to the node's own front, under `/_tierstore/v1/`, signed like any S3 request with a key allowed to write the prefix. `tierstore outbox claim`, `renew` and `release` do the same from the command line.
+The calls go to the node's own front, under `/_tierstore/v1/`, signed like any S3 request. Slice C1 answers them only to the node's full key, as the outbox's operator calls are (`403` to another key); a scoped key allowed to write the prefix is not enough yet. `tierstore outbox claim`, `renew` and `release` do the same from the command line.
 
 - **`POST claim`** `{"prefix": P, "generation": G, "valid_for_ms": D}`, where `G` is an integer or `"next"`. The node reads `<state_prefix>claims/<sha256 of P>`:
-  - **absent, or a lower generation**: it writes the claim with `If-None-Match: *`, or `If-Match` on the tag it read. The claim holds `{"prefix", "generation", "node", "peer"}`, with `"earlier"` carried forward (4.4). On `412` it reads again and decides again. On success it answers `200` with the generation.
+  - **absent, or a lower generation**: it writes the claim with `If-None-Match: *`, or `If-Match` on the tag it read. The claim holds `{"prefix", "generation", "node", "peer"}`, with `"earlier"` carried forward (4.4). On `412` (or the object gone under an `If-Match`) it reads again and decides again, at most 8 times, then `503`. On success it answers `200` with the generation. The claims of one node are made one at a time.
   - **the same generation and this node**: a renewal (below).
   - **the same generation and another node, or a higher generation**: `409 Conflict`, naming the stored generation and node. Nothing changes.
   - **`"next"`**: one more than the stored generation, or 1. Two nodes that both claim `"next"` each get a claim, and the earlier one is not told, so `"next"` is only for a prefix that is per-node by construction, such as one that names the node. A generation given as a number is at least 1, since an object without one counts as 0 (5.2).
   - **the same generation, this node, and not held in memory** (after a restart of the process without a hand-over, or after a `release`): granted with the one `GET` and no write, and a fresh deadline.
-- **Renewal**: a claim at the generation this node already holds is answered **from memory**, with no request to the upstream. It resets the claim's local deadline to `now + D`, on the node's own clock. The application renews from its own heartbeat: the broker node renews on each coordinator reply that keeps the partition. It passes as `D` the claim's length less the time since it **sent** that heartbeat, so the deadline never runs past what the coordinator believes.
-- **`POST release`** `{"prefix": P, "generation": G}`: the node stops answering at `page` and `disk` under P at once, and answers `200` with the count of its unpassed records of P. Its records keep being copied (5.1), and it removes itself from `"earlier"` when they have all passed (4.4).
+- **Renewal**: a claim at the generation this node already holds is answered **from memory**, with no request to the upstream; so is `POST renew` `{"prefix": P, "generation": G, "valid_for_ms": D}`, which is `409 NotClaimed` when the node does not hold `G` live (a lapsed claim is claimed again, with one `GET`). It resets the claim's local deadline to `now + D`, on the node's own clock. The application renews from its own heartbeat: the broker node renews on each coordinator reply that keeps the partition. It passes as `D` the claim's length less the time since it **sent** that heartbeat, so the deadline never runs past what the coordinator believes.
+- **`POST release`** `{"prefix": P, "generation": G}`: the node stops answering at `page` and `disk` under P at once, and answers `200` with the count of its unpassed records of P. Its records keep being copied (5.1), and it removes itself from `"earlier"` when they have all passed (4.4; slice C2). A release of a claim the node does not hold is answered the same; one of another generation than it holds is `409`. It makes no request to the upstream.
 
-A node **answers a put at `page` or `disk` under P only while** it holds a claim on P whose local deadline has not passed. Acceptance is at the moment of the record's trailer, as in ack-levels.md 6.1: a trailer that finds the deadline passed ends the record `void`. The client gets the next level up (`hot`): the node writes the body through, read back once from the lane it was streamed into, so nothing is held whole in memory (B16). If that fails, the client gets `503`. A put whose headers arrive with no valid claim is streamed straight through. Each record carries the claim's generation.
+A node **answers a put at `page` or `disk` under P only while** it holds a claim on P whose local deadline has not passed. Acceptance is at the moment of the record's trailer, as in ack-levels.md 6.1: a trailer that finds the deadline passed ends the record `void`. The client gets the next level up (`hot`): the node writes the body through, read back once from the lane it was streamed into, so nothing is held whole in memory (B16). If that fails, the client gets the store's error (`503` when the store is unavailable). A put whose headers arrive with no valid claim is streamed straight through. A delete is gated the same way: a void delete record is followed by a delete through. Each record carries the claim's generation (slice C3).
 
-A put under P on a node **without a valid claim** is written through and answered at `hot`. That is ack-levels.md 1.2: a level is a floor, and the answer names the level reached. Nothing is refused, so a misrouted write costs latency, not an error.
+A put under P on a node **without a valid claim** is written through and answered at `hot`. That is ack-levels.md 1.2: a level is a floor, and the answer names the level reached. Nothing is refused, so a misrouted write costs latency, not an error. Such a write, and the write-through of a void record, wait at their barrier first, as a write at `hot` does (ack-levels.md 5.2), so neither goes around a record of the node not yet copied. Each is counted in `tierstore_outbox_written_through_total{reason="unclaimed"}`.
 
-The clock counts suspended time (`CLOCK_BOOTTIME`), so a node that wakes from a suspension finds its claims expired.
+The clock counts suspended time (`CLOCK_BOOTTIME`), so a node that wakes from a suspension finds its claims expired. On macOS, which has no `CLOCK_BOOTTIME`, it is `CLOCK_MONOTONIC`, which there counts sleep too. The clock is the machine's, so a hand-over of the cache lock passes the live claims to the next process with their deadlines unchanged, before its `written`; a process that starts again without a hand-over holds none, and claims again with one `GET`. A node keeps at most 65,536 claims in memory; past that it drops lapsed and released ones, and a claim with no room is `503`.
 
 ### 4.3 What an application must do
 
@@ -237,7 +239,7 @@ A planned move of P from N to M:
 
 For create-only keys there is **no drain**. M writes new keys, and N's records keep copying in the background (5.1). A segment N wrote stays readable from N through the earlier list (section 9).
 
-For overwrite workloads, the application can wait for N's records to pass before it moves P. `release` answers with the count of N's unpassed records of P (4.2), and `GET /_tierstore/v1/claims/<prefix>` gives the count on N. Otherwise N's overwrites that M has superseded are fenced (5.2).
+For overwrite workloads, the application can wait for N's records to pass before it moves P. `release` answers with the count of N's unpassed records of P (4.2), and `GET /_tierstore/v1/claims/<prefix>` gives the count on N, with the state of N's claim (`held`, `lapsed`, `released` or `none`) and its generation. Otherwise N's overwrites that M has superseded are fenced (5.2; slice C3).
 
 A move costs about four requests to the store:
 - the claim: one `GET` and one conditional `PUT`;
@@ -390,11 +392,11 @@ Everything here is new and additive, and no default comes from a measurement.
 
 | Name | Where | Values and default |
 |---|---|---|
-| `policy.claim_segments` | config | an integer from 1; required with `writers = "node"` (4.1) |
+| `policy.claim_segments` | config | an integer from 1; required with `writers = "node"` (4.1), which slice C1 does not check yet, since `writers = "node"` is still refused |
 | `outbox.state_prefix` | config (ack-levels.md section 9) | required with `writers = "node"`; holds `claims/` and the reports |
 | `outbox.peer_listen`, `outbox.peer_advertise`, `outbox.peer_key` | config | the peer channel (section 9); `peer_key` names a key in the secret key file (S1) |
 | `outbox.peer_read_wait`, `outbox.claim_cache`, `outbox.earlier_max` | config | `1s`; `1s`; 8 |
-| `outbox.node` | config (proposed by ack-levels.md section 9 before) | **dropped**: the id is generated into `<outbox.path>/node` |
+| `outbox.node` | config (proposed by ack-levels.md section 9 before) | **dropped**: the id is generated into `<outbox.path>/node` (slice C2; until then a node names itself `unclaimed`, as its report does) |
 | `/_tierstore/v1/claim`, `/renew`, `/release`, `GET /claims/<prefix>` | the S3 front | 4.2, 7 |
 | `tierstore outbox claim`, `renew`, `release`, `list --fenced` | CLI verbs | 4.2, 5.3 |
 | `<state_prefix>claims/<sha256>` | in the upstream | the claim JSON, format 1 (4.4) |
@@ -402,6 +404,7 @@ Everything here is new and additive, and no default comes from a measurement.
 | `x-amz-meta-tierstore-generation` | metadata of each overwrite or delete copied under a claimed prefix | 5.2; not shown by the S3 front |
 | `tierstore_claims{state}` | gauge | `held`, `lapsed`, `released_unpassed` |
 | `tierstore_claim_answers_total{outcome}` | counter | `granted`, `renewed`, `refused` |
+| `tierstore_outbox_written_through_total{reason="unclaimed"}` | a new value of ack-levels.md's counter | 4.2 |
 | `tierstore_peer_reads_total{outcome}` | counter | `record`, `tombstone`, `none`, `unreachable` |
 | `tierstore_outbox_lost_records_total{why="fenced"}` | a new value of ack-levels.md's counter | 5.3 |
 

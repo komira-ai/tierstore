@@ -1,0 +1,225 @@
+//! The claims of the outbox (`docs/design/write-behind-ownership.md` 4.2; slice C1): which writes
+//! the node may take behind under a prefix with claim segments, and the records whose trailer
+//! found the claim gone.
+//!
+//! A write of a key under an open prefix with claim segments goes behind only while the node
+//! holds a live claim on the key's claimable prefix ([`Outbox::gate_for`]); a key with no
+//! claimable prefix (too few segments) never does. The slot of the write keeps the claim it was
+//! taken under ([`Gate`]), and the trailer looks at it again, under the lock of the sequence
+//! numbers: a claim that lapsed or was released since makes the record void
+//! ([`super::super::lanes::Ended::Void`]), so no record of a node without its claim is indexed,
+//! served or copied. The void record's body stays in its lane, which is held until it has been
+//! read back once ([`VoidRecord::body`]) for the write to go through.
+
+use std::sync::Arc;
+
+use super::{Outbox, Pin, Shared, Written};
+use crate::server::outbox::claims::{ClaimError, Claims, HandedClaim, claimable, is_claimable};
+use crate::server::outbox::lanes::Stored;
+use crate::{Backend, Clock, PartBody};
+
+/// The claim a write behind was taken under, which its trailer looks at again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Gate {
+    /// None: the key is under an open prefix with no claim segments (the prefixes the slices
+    /// before the claims opened), and its record is live whatever the claims are.
+    Free,
+    /// The claim of this claimable prefix at this generation.
+    Held {
+        /// The claimable prefix.
+        prefix: String,
+        /// The generation the node held as the write was taken.
+        generation: u64,
+    },
+}
+
+/// Whether the record of a write taken under `gate` ends live: its claim, if it has one, is
+/// still held, live, at the same generation.
+pub(super) fn is_live(claims: &Claims, gate: &Gate) -> bool {
+    match gate {
+        Gate::Free => true,
+        Gate::Held { prefix, generation } => claims.live_at(prefix, *generation),
+    }
+}
+
+/// What a write into the outbox came to.
+pub(crate) enum Wrote {
+    /// It is behind: answered at its level.
+    Behind(Written),
+    /// Its trailer found its claim gone: it is void, and its body is in its lane, to be written
+    /// through.
+    Void(VoidRecord),
+}
+
+/// A void record whose body is to be written through: its lane file is held until the body has
+/// been read.
+pub(crate) struct VoidRecord {
+    shared: Arc<Shared>,
+    stored: Stored,
+    pin: Pin,
+}
+
+impl VoidRecord {
+    /// The void record `stored`, whose lane file the trailer held ([`Shared::hold_file`]).
+    pub(super) fn of(shared: &Arc<Shared>, stored: Stored) -> Self {
+        let pin = Pin {
+            shared: Arc::clone(shared),
+            file: stored.at.file,
+        };
+        Self {
+            shared: Arc::clone(shared),
+            stored,
+            pin,
+        }
+    }
+
+    /// The length of its body.
+    pub(crate) fn len(&self) -> u64 {
+        self.stored.body_len
+    }
+
+    /// The SHA-256 of its body.
+    pub(crate) fn sha256(&self) -> [u8; 32] {
+        self.stored.sha256
+    }
+
+    /// Its body, read from its lane a chunk at a time and checked against its SHA-256 as it is
+    /// read; the lane file is let go when the read ends.
+    pub(crate) fn body(self) -> PartBody<'static> {
+        let Self {
+            shared,
+            stored,
+            pin,
+        } = self;
+        super::bodies::read_body(&shared, stored, None, Some(pin))
+    }
+}
+
+impl Shared {
+    /// Holds the lane file `file` of a void record until its body has been read back: called
+    /// under the lanes' sequence lock, as its trailer is written.
+    pub(super) fn hold_file(&self, file: super::LaneName) {
+        self.state().files.entry(file).or_default().readers += 1;
+    }
+}
+
+impl Outbox {
+    /// The node's claims.
+    pub(crate) fn claims(&self) -> &Claims {
+        &self.claims
+    }
+
+    /// The same outbox, whose claims keep their objects in `store` and their deadlines on `boot`.
+    #[must_use]
+    pub(crate) fn with_claims(self, store: Arc<dyn Backend>, boot: Arc<dyn Clock>) -> Self {
+        let claims = Claims::new(
+            self.claims.node().to_owned(),
+            self.state_prefix.clone(),
+            store,
+            boot,
+        );
+        Self {
+            claims: Arc::new(claims),
+            ..self
+        }
+    }
+
+    /// The claim a write of `key` may go behind under: [`Gate::Free`] under an open prefix with
+    /// no claim segments (or under none), the live claim on its claimable prefix under one with
+    /// them; none when the node holds no live claim on it, or the key has no claimable prefix.
+    pub(crate) fn gate_for(&self, key: &str) -> Option<Gate> {
+        if !super::super::claims::CLAIMS {
+            return Some(Gate::Free);
+        }
+        let Some(open) = self.open_for(key) else {
+            return Some(Gate::Free);
+        };
+        let Some(segments) = open.claim_segments else {
+            return Some(Gate::Free);
+        };
+        let prefix = claimable(&open.prefix, segments, key)?;
+        let generation = self.claims.live(prefix)?;
+        Some(Gate::Held {
+            prefix: prefix.to_owned(),
+            generation,
+        })
+    }
+
+    /// Whether `prefix` is a claimable prefix of an open prefix of this outbox.
+    pub(crate) fn is_claimable(&self, prefix: &str) -> bool {
+        let open = self.open_for(prefix);
+        let segments = open.and_then(|open| open.claim_segments.map(|k| (open, k)));
+        segments.is_some_and(|(open, k)| is_claimable(&open.prefix, k, prefix))
+    }
+
+    /// The records of this node under `prefix` that have not passed.
+    pub(crate) fn unpassed_under(&self, prefix: &str) -> usize {
+        self.shared.state().index.records_under(prefix)
+    }
+
+    /// Ends the claim of `prefix` at `generation` (see [`Claims::release`]): from now on no write
+    /// under it goes behind, and a record whose trailer is not yet written ends void. The records
+    /// of this node under `prefix` that have not passed.
+    ///
+    /// # Errors
+    /// As [`Claims::release`].
+    pub(crate) fn release(&self, prefix: &str, generation: u64) -> Result<usize, ClaimError> {
+        self.claims.release(prefix, generation)?;
+        // The release takes the lanes' sequence lock, so that a trailer written after it finds
+        // the claim gone, and none written before it is missed in the count.
+        let lanes = self.shared.lanes_now();
+        let count = || self.unpassed_under(prefix);
+        Ok(lanes.map_or_else(count, |lanes| lanes.with_next_seq(|_| count())))
+    }
+
+    /// Takes the live claims a hand-over passed on, with their deadlines.
+    pub(crate) fn adopt_claims(&self, handed: Vec<HandedClaim>) {
+        self.claims.adopt(handed);
+    }
+}
+
+#[cfg(test)]
+impl Outbox {
+    /// The slots of the writes on their way.
+    pub(crate) fn reserved(&self) -> usize {
+        self.shared.state().reserved
+    }
+
+    /// [`Outbox::put_or_void`] for a test that expects the put behind: a void record is an
+    /// error.
+    pub(crate) async fn put(
+        &self,
+        slot: super::Slot,
+        behind: &super::Behind,
+        key: &str,
+        create_only: bool,
+        len: Option<u64>,
+        body: PartBody<'_>,
+    ) -> Result<Written, crate::Error> {
+        let wrote = self.put_or_void(slot, behind, key, create_only, len, body);
+        behind_only(wrote.await?)
+    }
+
+    /// [`Outbox::delete_or_void`] for a test that expects the delete behind.
+    pub(crate) async fn delete(
+        &self,
+        slot: super::Slot,
+        behind: &super::Behind,
+        key: &str,
+    ) -> Result<Written, crate::Error> {
+        behind_only(self.delete_or_void(slot, behind, key).await?)
+    }
+}
+
+/// The record `wrote` wrote behind; a void one is an error.
+#[cfg(test)]
+fn behind_only(wrote: Wrote) -> Result<Written, crate::Error> {
+    match wrote {
+        Wrote::Behind(written) => Ok(written),
+        Wrote::Void(_) => Err(crate::Error::Other("the record ended void".to_owned())),
+    }
+}
+
+#[cfg(test)]
+#[path = "claimed_tests.rs"]
+mod tests;

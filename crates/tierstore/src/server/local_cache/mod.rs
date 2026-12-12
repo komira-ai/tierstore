@@ -481,6 +481,8 @@ pub(super) struct Inner {
     served: std::sync::OnceLock<Arc<served::ServedTrees>>,
     /// The outbox the S3 front writes behind into, once attached (see `outbox_slot`).
     outbox: std::sync::OnceLock<Arc<crate::server::outbox::node::Outbox>>,
+    /// The claims a hand-over passed on, until the outbox opens and takes them (`outbox_slot`).
+    handed_claims: Mutex<Vec<crate::server::outbox::claims::HandedClaim>>,
     /// The last write of the saved index (`saved_index`), and whether a check of the directory
     /// is due after a load of it (`reconcile`).
     saved: Mutex<saved_index::Written>,
@@ -611,6 +613,7 @@ impl LocalCache {
             large: std::sync::OnceLock::new(),
             served: std::sync::OnceLock::new(),
             outbox: std::sync::OnceLock::new(),
+            handed_claims: Mutex::new(Vec::new()),
             saved: Mutex::new(opened.written),
             reconcile_due: AtomicBool::new(opened.loaded && writable),
         });

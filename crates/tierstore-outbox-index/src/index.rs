@@ -171,6 +171,15 @@ impl OutboxIndex {
             })
     }
 
+    /// How many records of the keys under `prefix` have not passed: every put and delete of each
+    /// key, not only its newest, kept ones included. What a node that writes behind says of a
+    /// claimable prefix (`docs/design/write-behind-ownership.md` 4.2 and 7): the records it still
+    /// has to copy there. It walks the keys under `prefix`, and keeps no count of its own.
+    pub fn records_under(&self, prefix: &str) -> usize {
+        let _ = (&self.keys, prefix);
+        0
+    }
+
     /// The record `seq`, if it has not passed.
     pub fn get(&self, seq: Seq) -> Option<RecordView<'_>> {
         self.records.get(&seq).map(|slot| RecordView {

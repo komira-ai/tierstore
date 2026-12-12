@@ -24,6 +24,7 @@ async fn pending(settings: &OutboxSettings, key: &str, body: Vec<u8>) {
     let open = OpenPrefix {
         prefix: "wb/".to_owned(),
         order: None,
+        claim_segments: None,
     };
     let nowhere: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
     let settings = OutboxSettings {

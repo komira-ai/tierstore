@@ -215,6 +215,41 @@ fn a_range_lists_the_keys_under_a_prefix_in_key_order_with_their_newest_records(
     assert_eq!(keys(&ix, "c", None), Vec::<&str>::new());
 }
 
+/// The count under a claimable prefix (`docs/design/write-behind-ownership.md` 4.2 and 7) is every
+/// record not passed of every key under it: each put and delete of a key, a kept one too, and
+/// nothing of a key outside it, however close its name.
+#[test]
+fn the_records_under_a_prefix_count_every_record_of_every_key_under_it() {
+    let mut ix = index();
+    assert_eq!(ix.records_under("t/p/"), 0);
+    ix.insert(put("t/p/a", 1, at(1, 0, 10))).unwrap();
+    ix.insert(put("t/p/a", 2, at(1, 10, 10))).unwrap();
+    ix.insert(delete("t/p/b", 3, at(1, 20, 5))).unwrap();
+    ix.insert(put("t/p/c/d", 4, at(1, 25, 10))).unwrap();
+    // Outside the prefix: a key of a longer name beside it, the prefix's own name without its
+    // slash, and a key before it.
+    ix.insert(put("t/pq/a", 5, at(1, 35, 10))).unwrap();
+    ix.insert(put("t/p", 6, at(1, 45, 10))).unwrap();
+    ix.insert(put("t/o/a", 7, at(1, 55, 10))).unwrap();
+    assert_eq!(ix.records_under("t/p/"), 4);
+    assert_eq!(ix.records_under("t/"), 7);
+    assert_eq!(ix.records_under(""), 7);
+    assert_eq!(ix.records_under("u/"), 0);
+
+    // A kept record has not passed: it still counts.
+    ix.start_copy(Seq(4)).unwrap();
+    ix.keep(Seq(4)).unwrap();
+    assert_eq!(ix.records_under("t/p/"), 4);
+    // A record that passed does not.
+    ix.pass(Seq(1)).unwrap();
+    assert_eq!(ix.records_under("t/p/"), 3);
+    ix.pass(Seq(2)).unwrap();
+    ix.pass(Seq(3)).unwrap();
+    ix.pass(Seq(4)).unwrap();
+    assert_eq!(ix.records_under("t/p/"), 0);
+    assert_eq!(ix.records_under("t/"), 3);
+}
+
 fn keys<'a>(ix: &'a OutboxIndex, prefix: &'a str, after: Option<&'a str>) -> Vec<&'a str> {
     ix.range(prefix, after).map(|(key, _)| key).collect()
 }

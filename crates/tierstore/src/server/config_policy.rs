@@ -5,7 +5,7 @@ use serde::Deserialize;
 use super::config::{ConfigError, invalid};
 use super::config_units::Dur;
 use super::ops::ack::AckLevel;
-use super::ops::ack::config_ack::check_policy_levels;
+use super::ops::ack::config_ack::{check_claim_segments, check_policy_levels};
 use crate::journal::RESERVED_PREFIXES;
 
 /// `[[policy]]`: what is done with the keys under a prefix.
@@ -32,13 +32,20 @@ pub(super) struct Policy {
     /// The order group of the policy: none, its own.
     #[serde(default)]
     pub order: Option<String>,
+    /// How many path segments below the prefix make a claimable prefix
+    /// (`docs/design/write-behind-ownership.md` 4.1): the policy's prefix and exactly this many
+    /// more segments. None: the prefix names no claimable prefix.
+    #[serde(default)]
+    pub claim_segments: Option<u32>,
 }
 
 /// Refuses the policies that are duplicates, overlap or name a reserved prefix, those that ask for
 /// a cache when the shape has none (`caching` says whether it has), a `revalidate_after` on a
 /// policy that keeps nothing, and those whose levels of acknowledgement the table of legal
-/// combinations refuses (`check_policy_levels`).
+/// combinations refuses (`check_policy_levels`); first, the `claim_segments` that the rules of the
+/// claimable prefixes refuse (`check_claim_segments`).
 pub(super) fn check_policies(policies: &[Policy], caching: bool) -> Result<(), ConfigError> {
+    check_claim_segments(policies)?;
     for (at, policy) in policies.iter().enumerate() {
         let key = format!("policy[{at}]");
         let prefix = policy.prefix.as_str();

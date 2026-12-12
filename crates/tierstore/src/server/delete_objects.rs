@@ -25,10 +25,10 @@ use crate::outbox_copier::{Scope, Seq};
 use super::Server;
 use super::detached::detached;
 use super::digests::Algorithm;
-use super::ops::ack::{AckLevel, Barrier, WriteBehind, barrier_of, behind_of, counting};
-use super::ops::behind::{gave_up, not_owner};
+use super::ops::ack::{AckLevel, Barrier, WriteBehind, counting, route_of};
+use super::ops::behind::{gave_up, not_owner, through_after_barrier};
 use super::ops::placed::read_only;
-use super::outbox::node::{Outbox, Reserve, Slot, held_back};
+use super::outbox::node::{Outbox, Reserve, Slot, Wrote, held_back};
 use super::reply::{Answer, S3Error, xml_answer};
 use super::request::{BoxError, Check, Reader};
 use super::xml::{self, Outcome};
@@ -75,7 +75,7 @@ async fn delete_one(
     way: Way,
     acks: Option<&(Arc<Outbox>, AckLevel)>,
 ) -> Outcome {
-    let behind = match &way {
+    let mut behind_level = match &way {
         Way::Behind(write, _) => Some(AckLevel::from(write.behind.level)),
         _ => None,
     };
@@ -83,7 +83,19 @@ async fn delete_one(
         Way::Through => backend.delete(key).await,
         Way::Behind(write, slot) => {
             let behind = &write.behind;
-            write.outbox.delete(slot, behind, key).await.map(drop)
+            match write.outbox.delete_or_void(slot, behind, key).await {
+                Ok(Wrote::Behind(_)) => Ok(()),
+                // Its trailer found the claim gone: it goes through, after its barrier, and is
+                // answered at the node's level.
+                Ok(Wrote::Void(_)) => match through_after_barrier(&write.outbox, key).await {
+                    Ok(()) => {
+                        behind_level = None;
+                        backend.delete(key).await
+                    }
+                    Err(refused) => return told(&refused),
+                },
+                Err(error) => Err(error),
+            }
         }
         Way::Ordered(barrier, upto) => {
             let outbox = &barrier.outbox;
@@ -100,7 +112,7 @@ async fn delete_one(
     match deleted {
         Ok(()) => {
             if let Some((outbox, reached)) = acks {
-                outbox.acked(behind.unwrap_or(*reached));
+                outbox.acked(behind_level.unwrap_or(*reached));
             }
             Outcome::Deleted
         }
@@ -237,7 +249,8 @@ impl Server {
         if let Some(open) = cache.and_then(|cache| cache.unowned_open(key)) {
             return Way::NotOwner(open.prefix.clone());
         }
-        if let Some(write) = behind_of(&self.config, key, None) {
+        let route = route_of(&self.config, key, None);
+        if let Some(write) = route.behind {
             return match write.outbox.reserve(&write.behind, key) {
                 Reserve::Behind(slot) => Way::Behind(write, slot),
                 Reserve::Refused(why) => Way::Refused(why),
@@ -245,7 +258,7 @@ impl Server {
                 Reserve::NotOwner => Way::NotOwner(write.behind.open.prefix),
             };
         }
-        if let Some(barrier) = barrier_of(&self.config, key, None) {
+        if let Some(barrier) = route.barrier {
             let upto = barrier.outbox.arrived();
             return Way::Ordered(barrier, upto);
         }

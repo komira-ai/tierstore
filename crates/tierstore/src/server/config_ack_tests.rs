@@ -143,6 +143,56 @@ fn writers_node_is_refused_while_no_prefix_is_open_to_write_behind() {
     }
 }
 
+/// Asserts the rules of `claim_segments` at load: at least 1 (0 is refused naming the key), on a
+/// policy of any shape with or without `writers`; and every policy of an order group that has a
+/// `writers = "node"` policy gives the same value (none against a value is a difference), a
+/// difference refused naming both policies, both values and the group; a group that writes
+/// nothing behind may differ. A file whose group agrees is still refused for `writers = "node"`,
+/// as in slice 8: this release opens no prefix from the file.
+#[test]
+fn claim_segments_rules_are_checked_at_load() {
+    for (shape, text, at) in shapes() {
+        assert_eq!(
+            loads(&with_policy(&text, "claim_segments = 2")),
+            Ok(()),
+            "{shape}"
+        );
+        assert_eq!(
+            refusal(&with_policy(&text, "claim_segments = 0")),
+            format!(
+                "policy[{at}].claim_segments: must be at least 1: a claimable prefix is the policy's prefix and that many more segments of a key"
+            ),
+            "{shape}"
+        );
+    }
+    let group = |first: &str, second: &str, writers: bool| {
+        let writers = if writers { "writers = \"node\"\n" } else { "" };
+        let one = with_policy(BUILD, &format!("order = \"g\"\n{writers}{first}"));
+        format!("{one}\n[[policy]]\nprefix = \"views/\"\norder = \"g\"\n{second}\n")
+    };
+    assert_eq!(
+        refusal(&group("claim_segments = 1", "claim_segments = 2", true)),
+        "policy[2].claim_segments: policy[1] and policy[2] are in the order group \"g\", which writes behind: they need the same claim_segments, and give 1 and 2"
+    );
+    assert_eq!(
+        refusal(&group("claim_segments = 1", "", true)),
+        "policy[2].claim_segments: policy[1] and policy[2] are in the order group \"g\", which writes behind: they need the same claim_segments, and give 1 and none"
+    );
+    assert_eq!(
+        refusal(&group("", "claim_segments = 3", true)),
+        "policy[2].claim_segments: policy[1] and policy[2] are in the order group \"g\", which writes behind: they need the same claim_segments, and give none and 3"
+    );
+    assert_eq!(
+        loads(&group("claim_segments = 1", "claim_segments = 2", false)),
+        Ok(())
+    );
+    let agreed = refusal(&group("claim_segments = 1", "claim_segments = 1", true));
+    assert!(
+        agreed.starts_with("policy[1].writers: no prefix is open to write-behind"),
+        "{agreed}"
+    );
+}
+
 /// Asserts which `ack` of a policy each shape takes: `hot` everywhere; `cold` only on a cache node
 /// whose `upstream_level` says its upstream is the final store, and elsewhere a refusal naming the
 /// policy's `ack` and the level the node's writes reach; and a value that is not a level is a

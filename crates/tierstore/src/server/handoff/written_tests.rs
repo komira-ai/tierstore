@@ -12,11 +12,12 @@ use tracing::subscriber::set_default;
 
 use super::super::testing::{settle, within};
 use super::super::wire;
-use super::{Predecessor, Wrote, after_ready, follow};
+use super::{Predecessor, Wrote, after_ready, claim_frame, follow, handed_claim};
 use crate::server::build_info::stderr_log::LineLog;
 use crate::server::local_cache::testing::{Rig, wait_until};
 use crate::server::local_cache::{LocalCache, Mode};
 use crate::server::lock::{Received, try_take};
+use crate::server::outbox::claims::HandedClaim;
 
 /// The length of a predecessor's drain no test reaches.
 const LONG: Duration = Duration::from_secs(3600);
@@ -52,7 +53,7 @@ async fn the_successor_waits_for_written_or_the_end() {
     let predecessor = std::sync::Arc::new(Predecessor(new));
     let waiting = tokio::spawn({
         let predecessor = std::sync::Arc::clone(&predecessor);
-        async move { predecessor.written().await }
+        async move { predecessor.written(&mut Vec::new()).await }
     });
     wire::send(&old, &["something else".to_owned()], &[])
         .await
@@ -72,9 +73,75 @@ async fn the_successor_waits_for_written_or_the_end() {
     let (old, new) = pair();
     drop(old);
     assert_eq!(
-        within("the end", Predecessor(new).written()).await,
+        within("the end", Predecessor(new).written(&mut Vec::new())).await,
         Wrote::Ended
     );
+}
+
+/// Asserts that a hand-over keeps the claims of the running instance and their deadlines: a claim
+/// goes over as a frame, with its prefix (any bytes), generation and deadline, and the successor
+/// keeps every claim sent before `written`; a frame that is not a claim frame, or is one that does
+/// not read, is skipped, as a successor of a release before the claims skips every claim frame;
+/// and an instance that ends without `written` is told apart (`Wrote::Ended`), on which `follow`
+/// takes none of its claims.
+#[tokio::test]
+async fn a_hand_over_keeps_the_claims_and_their_deadlines() {
+    let claims = [
+        HandedClaim {
+            prefix: "tables/t1/".to_owned(),
+            generation: 3,
+            until: 90_000,
+        },
+        HandedClaim {
+            prefix: "odd \n prefix/".to_owned(),
+            generation: u64::MAX,
+            until: 1,
+        },
+    ];
+    for claim in &claims {
+        assert_eq!(handed_claim(&claim_frame(claim)).as_ref(), Some(claim));
+    }
+    let skipped: [&[&str]; 5] = [
+        &["claim", "zz", "1", "2"],
+        &["claim", "6162", "x", "2"],
+        &["claim", "6162", "1", "x"],
+        &["claim", "6162", "1"],
+        &["other", "6162", "1", "2"],
+    ];
+    for lines in skipped {
+        let lines: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
+        assert_eq!(handed_claim(&lines), None, "{lines:?}");
+    }
+    assert_eq!(
+        handed_claim(&[
+            "claim".to_owned(),
+            "ff".to_owned(),
+            "1".to_owned(),
+            "2".to_owned()
+        ]),
+        None
+    );
+
+    let (old, new) = pair();
+    for claim in &claims {
+        wire::send(&old, &claim_frame(claim), &[]).await.unwrap();
+    }
+    wire::send(&old, &["claim".to_owned()], &[]).await.unwrap();
+    wire::send(&old, &["written".to_owned()], &[])
+        .await
+        .unwrap();
+    let mut kept = Vec::new();
+    let wrote = within("written", Predecessor(new).written(&mut kept)).await;
+    assert_eq!(wrote, Wrote::Written);
+    assert_eq!(kept, claims);
+
+    let (old, new) = pair();
+    wire::send(&old, &claim_frame(&claims[0]), &[])
+        .await
+        .unwrap();
+    drop(old);
+    let wrote = within("the end", Predecessor(new).written(&mut Vec::new())).await;
+    assert_eq!(wrote, Wrote::Ended);
 }
 
 /// Asserts the running instance after `bye` when its writes end first: it says `written`, keeps

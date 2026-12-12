@@ -1,0 +1,548 @@
+//! The claims of a node that writes behind (`docs/design/write-behind-ownership.md` 4.2 and 4.4;
+//! slice C1 of 14.3): which claimable prefixes this node may answer at `page` and `disk`, at which
+//! generation, and until when.
+//!
+//! - **The claim** ([`Claims::claim`]) reads the claim object of the prefix
+//!   (`<state_prefix>claims/<sha256 of the prefix>`, [`object`]) and decides: absent, or of a lower
+//!   generation, it writes the claim (`If-None-Match: *`, or `If-Match` on the tag it read) and
+//!   grants it; of the same generation and this node, it grants it with no write (a process that
+//!   started again without a hand-over, or a node that released it); of the same generation and
+//!   another node, or of a higher one, it refuses it, naming the stored generation and node, and
+//!   changes nothing. A write that finds the object changed since its read (`412`, or `404` for an
+//!   `If-Match`) reads again and decides again, at most [`ROUNDS`] times. `"next"` asks for one more
+//!   than the stored generation, or 1. The claims of a node are made one at a time.
+//! - **The renewal**: a claim of the generation this node holds, while its deadline has not
+//!   passed, is answered from memory with no request to the upstream, and moves the deadline to
+//!   now and `valid_for` ([`Claims::renew`] does only that). A claim whose deadline passed is no
+//!   longer held: claimed again, it is read again, since another node may have taken it.
+//! - **The deadline** is on [`boot::BootClock`] (`CLOCK_BOOTTIME`), which counts the time the
+//!   machine was suspended: a node that wakes finds its claims lapsed.
+//! - **The release** ([`Claims::release`]) ends the claim at once; it makes no request.
+//! - **The bound**: a node holds at most [`MAX_CLAIMS`] claims in memory. A new one past it first
+//!   drops the lapsed and the released ones, and is refused if that is not room enough.
+//! - **A hand-over** ([`Claims::handed`], [`Claims::adopt`]): the process that takes the cache
+//!   lock takes the live claims of the one before, with their deadlines.
+//!
+//! The lock of the claims is taken after the outbox's state lock and the lanes' sequence lock,
+//! never before them.
+
+mod boot;
+mod object;
+mod prefix;
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+
+pub(crate) use boot::BootClock;
+pub(crate) use object::{ClaimObject, Unreadable, claim_key};
+pub(crate) use prefix::{claimable, is_claimable};
+
+use super::lock;
+use crate::{Backend, Clock, Error};
+
+/// The most claims a node holds in memory.
+pub(crate) const MAX_CLAIMS: usize = 65_536;
+
+/// The most times a claim reads the claim object and decides again after a write that found it
+/// changed.
+pub(crate) const ROUNDS: usize = 8;
+
+/// Whether the claims are taken: not before the change that makes them, which this commit, the
+/// tests first, precedes; every call answers as slice 8 did.
+pub(crate) const CLAIMS: bool = false;
+
+/// The generation a claim asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Asked {
+    /// This generation, at least 1.
+    At(u64),
+    /// One more than the stored generation, or 1 (`"next"`).
+    Next,
+}
+
+/// Why a call on the claims was refused.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ClaimError {
+    /// The call cannot be made as it was asked (`400`).
+    #[error("{0}")]
+    Invalid(String),
+    /// The stored claim is of a higher generation, or of the same one and another node (`409`).
+    #[error("the claim of {prefix} is at generation {generation} on node {node}")]
+    Conflict {
+        /// The claimable prefix.
+        prefix: String,
+        /// The stored generation.
+        generation: u64,
+        /// The node that holds it.
+        node: String,
+    },
+    /// This node does not hold the claim of the generation asked for, live (`409`).
+    #[error("this node does not hold a live claim of {prefix} at generation {generation}{}", held_text(.held))]
+    NotHeld {
+        /// The claimable prefix.
+        prefix: String,
+        /// The generation asked for.
+        generation: u64,
+        /// The generation this node holds in memory, if it holds one.
+        held: Option<u64>,
+    },
+    /// The claim object is not a claim this release judges (`409`): it is left as it is.
+    #[error("the claim object {key} does not read, and is left as it is: {why}")]
+    Unreadable {
+        /// Its key.
+        key: String,
+        /// Why.
+        why: Unreadable,
+    },
+    /// The upstream failed a read or a write of the claim object (`503`).
+    #[error("the claim object {key}: {error}")]
+    Store {
+        /// Its key.
+        key: String,
+        /// What the upstream said.
+        error: Error,
+    },
+    /// The claim object changed under every one of [`ROUNDS`] writes (`503`).
+    #[error("the claim object of {0} changed under each of {ROUNDS} writes; retry")]
+    Unsettled(String),
+    /// The node holds [`MAX_CLAIMS`] claims (`503`).
+    #[error("this node holds {MAX_CLAIMS} claims, the most it holds; release one")]
+    Full,
+}
+
+/// The words of a generation this node holds, for [`ClaimError::NotHeld`].
+fn held_text(held: &Option<u64>) -> String {
+    held.map(|generation| format!("; it holds generation {generation}"))
+        .unwrap_or_default()
+}
+
+/// What a node knows of a claimable prefix, as the claims call shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaimState {
+    /// It holds a live claim: it answers at `page` and `disk` under the prefix.
+    Held,
+    /// It held a claim whose deadline passed.
+    Lapsed,
+    /// It released its claim.
+    Released,
+    /// It holds nothing of the prefix.
+    None,
+}
+
+impl ClaimState {
+    /// The word of the state, as the claims call spells it.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Held => "held",
+            Self::Lapsed => "lapsed",
+            Self::Released => "released",
+            Self::None => "none",
+        }
+    }
+}
+
+/// A claim this node holds, as a hand-over passes it on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HandedClaim {
+    /// The claimable prefix.
+    pub(crate) prefix: String,
+    /// The generation.
+    pub(crate) generation: u64,
+    /// The deadline, in milliseconds of the claims' clock.
+    pub(crate) until: u64,
+}
+
+/// The outcomes of the claim calls (`tierstore_claim_answers_total`), in this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Answered {
+    /// A claim granted, with a write or without.
+    Granted,
+    /// A claim of a generation this node held live, answered from memory.
+    Renewed,
+    /// A claim refused with `409` (another node's or a higher generation, or an object that does
+    /// not read), or a renewal of a claim the node does not hold live.
+    Refused,
+}
+
+impl Answered {
+    /// Every outcome, in the order of `Answered as usize`.
+    pub(crate) const ALL: [Answered; 3] = [Answered::Granted, Answered::Renewed, Answered::Refused];
+
+    /// The word of the outcome, as the metric's `outcome` label spells it.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Granted => "granted",
+            Self::Renewed => "renewed",
+            Self::Refused => "refused",
+        }
+    }
+}
+
+/// A claim in memory: its generation, and its deadline, none once released.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Entry {
+    generation: u64,
+    until: Option<u64>,
+}
+
+/// What a claim decides of the object it read.
+#[derive(Debug, PartialEq, Eq)]
+enum Decision {
+    /// Write the claim at this generation.
+    Write(u64),
+    /// Grant this generation with no write: the stored claim is this node's.
+    Granted(u64),
+    /// Refuse: the stored claim is of this generation, on this node.
+    Conflict(u64, String),
+}
+
+/// What a claim of `asked` by `node` decides over the stored claim `stored`, if there is one.
+fn decide(stored: Option<&ClaimObject>, asked: Asked, node: &str) -> Decision {
+    let target = match asked {
+        Asked::At(generation) => generation,
+        Asked::Next => stored.map_or(0, |s| s.generation).saturating_add(1),
+    };
+    match stored {
+        Some(s) if s.generation > target || (s.generation == target && s.node != node) => {
+            Decision::Conflict(s.generation, s.node.clone())
+        }
+        Some(s) if s.generation == target => Decision::Granted(target),
+        _ => Decision::Write(target),
+    }
+}
+
+/// The claims of a node: see the module.
+pub(crate) struct Claims {
+    /// The name of the node in the objects it writes.
+    node: String,
+    /// The prefix the claim objects are under; none: this node takes no claim.
+    state_prefix: Option<String>,
+    /// The store the claim objects are read from and written to.
+    store: Arc<dyn Backend>,
+    /// The clock of the deadlines.
+    boot: Arc<dyn Clock>,
+    /// The claims in memory, by claimable prefix: at most [`MAX_CLAIMS`].
+    held: Mutex<BTreeMap<String, Entry>>,
+    /// Held for each claim that reads the claim object: one at a time.
+    calls: tokio::sync::Mutex<()>,
+    /// The answers, by [`Answered`].
+    answers: [AtomicU64; Answered::ALL.len()],
+}
+
+impl Claims {
+    /// The claims of the node `node`, whose objects are under `state_prefix` in `store`, with
+    /// their deadlines on `boot`.
+    pub(crate) fn new(
+        node: String,
+        state_prefix: Option<String>,
+        store: Arc<dyn Backend>,
+        boot: Arc<dyn Clock>,
+    ) -> Self {
+        Self {
+            node,
+            state_prefix,
+            store,
+            boot,
+            held: Mutex::new(BTreeMap::new()),
+            calls: tokio::sync::Mutex::new(()),
+            answers: Default::default(),
+        }
+    }
+
+    /// The name of the node in the objects it writes.
+    pub(crate) fn node(&self) -> &str {
+        &self.node
+    }
+
+    fn count(&self, answered: Answered) {
+        self.answers[answered as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The answers, by [`Answered`].
+    pub(crate) fn answers(&self) -> [u64; Answered::ALL.len()] {
+        Answered::ALL.map(|answered| self.answers[answered as usize].load(Ordering::Relaxed))
+    }
+
+    /// The generation of the live claim this node holds on `prefix`, if it holds one.
+    pub(crate) fn live(&self, prefix: &str) -> Option<u64> {
+        if !CLAIMS {
+            return None;
+        }
+        let now = self.boot.now();
+        let held = lock(&self.held);
+        held.get(prefix)
+            .filter(|entry| entry.until.is_some_and(|until| now < until))
+            .map(|entry| entry.generation)
+    }
+
+    /// Whether this node holds a live claim on `prefix` at `generation`.
+    pub(crate) fn live_at(&self, prefix: &str, generation: u64) -> bool {
+        self.live(prefix) == Some(generation)
+    }
+
+    /// Moves the deadline of the live claim of `prefix` at `generation` to now and
+    /// `valid_for_ms`, if this node holds it: whether it did.
+    fn renewed(&self, prefix: &str, generation: u64, valid_for_ms: u64) -> bool {
+        let now = self.boot.now();
+        let mut held = lock(&self.held);
+        let live = held.get_mut(prefix).filter(|entry| {
+            entry.generation == generation && entry.until.is_some_and(|until| now < until)
+        });
+        live.map(|entry| entry.until = Some(now.saturating_add(valid_for_ms)))
+            .is_some()
+    }
+
+    /// Renews the live claim of `prefix` at `generation` for `valid_for_ms`, from memory.
+    ///
+    /// # Errors
+    /// [`ClaimError::NotHeld`] when this node does not hold it live.
+    pub(crate) fn renew(
+        &self,
+        prefix: &str,
+        generation: u64,
+        valid_for_ms: u64,
+    ) -> Result<(), ClaimError> {
+        if !CLAIMS {
+            return Err(ClaimError::NotHeld {
+                prefix: prefix.to_owned(),
+                generation,
+                held: None,
+            });
+        }
+        if self.renewed(prefix, generation, valid_for_ms) {
+            self.count(Answered::Renewed);
+            return Ok(());
+        }
+        self.count(Answered::Refused);
+        let held = lock(&self.held)
+            .get(prefix)
+            .filter(|entry| entry.until.is_some())
+            .map(|entry| entry.generation);
+        Err(ClaimError::NotHeld {
+            prefix: prefix.to_owned(),
+            generation,
+            held,
+        })
+    }
+
+    /// Claims `prefix` at the generation `asked` for `valid_for_ms` (see the module): the
+    /// generation granted.
+    ///
+    /// # Errors
+    /// [`ClaimError::Invalid`] on a node with no `state_prefix`; [`ClaimError::Conflict`];
+    /// [`ClaimError::Unreadable`]; [`ClaimError::Store`]; [`ClaimError::Unsettled`];
+    /// [`ClaimError::Full`].
+    pub(crate) async fn claim(
+        &self,
+        prefix: &str,
+        asked: Asked,
+        valid_for_ms: u64,
+    ) -> Result<u64, ClaimError> {
+        if !CLAIMS {
+            return Err(ClaimError::Unsettled(prefix.to_owned()));
+        }
+        let claimed = self.claim_once(prefix, asked, valid_for_ms).await;
+        if let Err(ClaimError::Conflict { .. } | ClaimError::Unreadable { .. }) = &claimed {
+            self.count(Answered::Refused);
+        }
+        claimed
+    }
+
+    /// [`Claims::claim`], but for the count of its refusals.
+    async fn claim_once(
+        &self,
+        prefix: &str,
+        asked: Asked,
+        valid_for_ms: u64,
+    ) -> Result<u64, ClaimError> {
+        // The deadline counts from the call, not from the store's answer: an application counts
+        // `valid_for_ms` from when it sent the claim (4.3), and the reads and the write may take
+        // a while.
+        let now = self.boot.now();
+        if let Asked::At(generation) = asked
+            && self.renewed(prefix, generation, valid_for_ms)
+        {
+            self.count(Answered::Renewed);
+            return Ok(generation);
+        }
+        let Some(state_prefix) = &self.state_prefix else {
+            let why = "this node has no outbox.state_prefix to keep its claims under";
+            return Err(ClaimError::Invalid(why.to_owned()));
+        };
+        let key = claim_key(state_prefix, prefix);
+        let _one = self.calls.lock().await;
+        if !self.room_for(prefix) {
+            return Err(ClaimError::Full);
+        }
+        for _ in 0..ROUNDS {
+            let stored = self.read(&key, prefix).await?;
+            let (object, tag) = stored.map_or((None, None), |(o, t)| (Some(o), Some(t)));
+            match decide(object.as_ref(), asked, &self.node) {
+                Decision::Conflict(generation, node) => {
+                    return Err(ClaimError::Conflict {
+                        prefix: prefix.to_owned(),
+                        generation,
+                        node,
+                    });
+                }
+                Decision::Granted(generation) => {
+                    return Ok(self.grant(prefix, generation, now, valid_for_ms));
+                }
+                Decision::Write(generation) => {
+                    let next = ClaimObject::next(object, prefix, generation, &self.node);
+                    let bytes = Bytes::from(next.bytes());
+                    let written = match &tag {
+                        None => self.store.put_tagged(&key, bytes).await,
+                        Some(tag) => self.store.put_if_match(&key, bytes, tag).await,
+                    };
+                    // Another write came first: the object was created, changed, or (under
+                    // `If-Match`) deleted since the read. Read again and decide again.
+                    match written {
+                        Ok(_) => return Ok(self.grant(prefix, generation, now, valid_for_ms)),
+                        Err(Error::AlreadyExists(_) | Error::PreconditionFailed(_)) => {}
+                        Err(Error::NotFound(_)) if tag.is_some() => {}
+                        Err(error) => return Err(ClaimError::Store { key, error }),
+                    }
+                }
+            }
+        }
+        Err(ClaimError::Unsettled(prefix.to_owned()))
+    }
+
+    /// The claim object of `prefix` at `key` and its tag, or none.
+    async fn read(
+        &self,
+        key: &str,
+        prefix: &str,
+    ) -> Result<Option<(ClaimObject, String)>, ClaimError> {
+        let (bytes, tag) = match self.store.get_tagged(key, None).await {
+            Ok(read) => read,
+            Err(Error::NotFound(_)) => return Ok(None),
+            Err(error) => {
+                let key = key.to_owned();
+                return Err(ClaimError::Store { key, error });
+            }
+        };
+        let object = ClaimObject::read(&bytes, prefix).map_err(|why| ClaimError::Unreadable {
+            key: key.to_owned(),
+            why,
+        })?;
+        Ok(Some((object, tag)))
+    }
+
+    /// Whether a claim of `prefix` has room in memory: it is there already, or there is room
+    /// once the lapsed and the released claims are dropped.
+    fn room_for(&self, prefix: &str) -> bool {
+        let now = self.boot.now();
+        let mut held = lock(&self.held);
+        if held.contains_key(prefix) || held.len() < MAX_CLAIMS {
+            return true;
+        }
+        held.retain(|_, entry| entry.until.is_some_and(|until| now < until));
+        held.len() < MAX_CLAIMS
+    }
+
+    /// Holds the claim of `prefix` at `generation` until `valid_for_ms` after `now`, the time of
+    /// the call: the generation.
+    fn grant(&self, prefix: &str, generation: u64, now: u64, valid_for_ms: u64) -> u64 {
+        let until = Some(now.saturating_add(valid_for_ms));
+        lock(&self.held).insert(prefix.to_owned(), Entry { generation, until });
+        self.count(Answered::Granted);
+        generation
+    }
+
+    /// Ends the claim of `prefix` at `generation` at once, if this node holds it, live or lapsed;
+    /// a release of a claim it does not hold, or released, is answered as done.
+    ///
+    /// # Errors
+    /// [`ClaimError::NotHeld`] when this node holds the prefix at another generation.
+    pub(crate) fn release(&self, prefix: &str, generation: u64) -> Result<(), ClaimError> {
+        let mut held = lock(&self.held);
+        match held.get_mut(prefix) {
+            Some(entry) if entry.until.is_some() && entry.generation != generation => {
+                Err(ClaimError::NotHeld {
+                    prefix: prefix.to_owned(),
+                    generation,
+                    held: Some(entry.generation),
+                })
+            }
+            Some(entry) => {
+                entry.until = None;
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// What this node knows of `prefix`: its state, and the generation it holds or held.
+    pub(crate) fn state(&self, prefix: &str) -> (ClaimState, Option<u64>) {
+        let now = self.boot.now();
+        let held = lock(&self.held);
+        match held.get(prefix) {
+            None => (ClaimState::None, None),
+            Some(entry) => {
+                let state = match entry.until {
+                    None => ClaimState::Released,
+                    Some(until) if now < until => ClaimState::Held,
+                    Some(_) => ClaimState::Lapsed,
+                };
+                (state, Some(entry.generation))
+            }
+        }
+    }
+
+    /// The claims in memory, each prefix with its state.
+    pub(crate) fn states(&self) -> Vec<(String, ClaimState)> {
+        let now = self.boot.now();
+        let held = lock(&self.held);
+        let state = |entry: &Entry| match entry.until {
+            None => ClaimState::Released,
+            Some(until) if now < until => ClaimState::Held,
+            Some(_) => ClaimState::Lapsed,
+        };
+        held.iter()
+            .map(|(prefix, entry)| (prefix.clone(), state(entry)))
+            .collect()
+    }
+
+    /// The live claims, with their deadlines: what a hand-over passes on.
+    pub(crate) fn handed(&self) -> Vec<HandedClaim> {
+        let now = self.boot.now();
+        let held = lock(&self.held);
+        held.iter()
+            .filter_map(|(prefix, entry)| {
+                let until = entry.until.filter(|until| now < *until)?;
+                Some(HandedClaim {
+                    prefix: prefix.clone(),
+                    generation: entry.generation,
+                    until,
+                })
+            })
+            .collect()
+    }
+
+    /// Takes the claims `handed` a hand-over passed on, with their deadlines: those whose deadline
+    /// has not passed, up to [`MAX_CLAIMS`].
+    pub(crate) fn adopt(&self, handed: Vec<HandedClaim>) {
+        let now = self.boot.now();
+        let mut held = lock(&self.held);
+        for claim in handed {
+            let room = held.contains_key(&claim.prefix) || held.len() < MAX_CLAIMS;
+            if claim.until <= now || !room {
+                continue;
+            }
+            let entry = Entry {
+                generation: claim.generation,
+                until: Some(claim.until),
+            };
+            held.insert(claim.prefix, entry);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "claims_tests.rs"]
+mod tests;

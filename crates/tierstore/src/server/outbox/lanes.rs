@@ -190,7 +190,7 @@ impl<F: LaneFiles> Lanes<F> {
 
     /// Runs `with` on the sequence number the next record takes, holding it: no record commits
     /// meanwhile, so `with` sees every record committed before it as its committer's
-    /// [`RecordWriter::commit_with`] left it.
+    /// [`RecordWriter::commit_gated`] left it.
     pub(crate) fn with_next_seq<T>(&self, with: impl FnOnce(u64) -> T) -> T {
         let next = lock(&self.next_seq);
         with(*next)
@@ -322,6 +322,15 @@ impl<F: LaneFiles> Lanes<F> {
     }
 }
 
+/// How a record that reached its trailer ended ([`RecordWriter::commit_gated`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ended {
+    /// Live: indexed, served and copied.
+    Live(Stored),
+    /// Void at its trailer: its body is in its lane, and nothing of it is indexed or copied.
+    Void(Stored),
+}
+
 /// A record being written into a lane. Its bytes go to the lane file a chunk at a time; at most
 /// one chunk and the header are held. [`RecordWriter::commit`] ends it live, and
 /// [`RecordWriter::abort`], or a drop without either, ends it void.
@@ -403,13 +412,24 @@ impl<F: LaneFiles> RecordWriter<F> {
     /// syncs its lane file. A body whose length is not the one the request declared ends void.
     #[cfg(test)]
     pub(crate) fn commit(self) -> Result<Stored, LaneError> {
-        self.commit_with(|_| ())
+        match self.commit_gated(|| true, |_, _| ())? {
+            Ended::Live(stored) | Ended::Void(stored) => Ok(stored),
+        }
     }
 
     /// [`RecordWriter::commit`], calling `then` with the record once its trailer is written and
     /// before any later record takes a sequence number, so the records reach `then` in sequence
-    /// order (and before a `disk` record's sync).
-    pub(crate) fn commit_with(mut self, then: impl FnOnce(&Stored)) -> Result<Stored, LaneError> {
+    /// order (and before a `disk` record's sync); `live`, asked under the lock of the sequence
+    /// numbers as the trailer is written, says whether the record ends live: when it says no, the record ends
+    /// void (`docs/design/write-behind-ownership.md` 4.2: a trailer that finds the node's claim
+    /// lapsed), takes no sequence number and is not synced. `then` is called with the record and
+    /// whether it is live, under that lock; a void record is given with the sequence number 0 and
+    /// its body's real length and SHA-256, so that its body can be read back from its lane once.
+    pub(crate) fn commit_gated(
+        mut self,
+        live: impl FnOnce() -> bool,
+        then: impl FnOnce(&Stored, bool),
+    ) -> Result<Ended, LaneError> {
         self.usable()?;
         if let Some(declared) = self.declared_len.filter(|&d| d != self.body_len) {
             self.give_up()?;
@@ -422,51 +442,53 @@ impl<F: LaneFiles> RecordWriter<F> {
         self.end_body();
         let sha256: [u8; 32] = std::mem::take(&mut self.hasher).finalize().into();
         let lanes = Arc::clone(&self.lanes);
-        let (seq, at) = {
+        let (stored, live) = {
             let mut next = lock(&lanes.next_seq);
             lanes.commit.check()?;
+            let live = live();
             let trailer = Trailer {
-                seq: *next,
+                seq: if live { *next } else { 0 },
                 body_len: self.body_len,
-                sha256,
-                outcome: Outcome::Live,
+                sha256: if live { sha256 } else { [0; 32] },
+                outcome: if live { Outcome::Live } else { Outcome::Void },
             };
             self.pending.extend(trailer.encode(self.header_crc));
             self.write_out(lane, self.pending.len())?;
-            *next += 1;
+            if live {
+                *next += 1;
+            }
             let at = RecordAt {
                 file: lane.file,
                 offset: lane.end,
                 body: lane.end + self.header_len,
                 len: self.flushed,
             };
-            // From here the record is live: a `disk` record whose sync then fails is still
-            // indexed, served and copied, and its writer's error says only that its durability
-            // is not known, as an error after the upstream took a put does.
-            then(&Stored {
+            let stored = Stored {
                 seq: trailer.seq,
                 at,
                 body_len: self.body_len,
                 sha256,
-            });
-            (trailer.seq, at)
+            };
+            // From here a live record is live: a `disk` record whose sync then fails is still
+            // indexed, served and copied, and its writer's error says only that its durability
+            // is not known, as an error after the upstream took a put does.
+            then(&stored, live);
+            (stored, live)
         };
-        let round = self.lanes.commit.written(lane.file);
+        let round = live.then(|| self.lanes.commit.written(lane.file));
         self.lane = None;
         self.lanes.give_back(Lane {
             file: lane.file,
-            end: at.end(),
+            end: stored.at.end(),
             broken: false,
         });
+        let Some(round) = round else {
+            return Ok(Ended::Void(stored));
+        };
         if self.level == Level::Disk {
             self.lanes.commit.wait(&self.lanes.files, round)?;
         }
-        Ok(Stored {
-            seq,
-            at,
-            body_len: self.body_len,
-            sha256,
-        })
+        Ok(Ended::Live(stored))
     }
 
     /// Ends the record void: nothing of it is indexed or visible, and its space is dead.

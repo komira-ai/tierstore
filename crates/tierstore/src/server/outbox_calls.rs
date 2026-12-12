@@ -29,6 +29,9 @@
 //! `409 NotKept` when the record has not passed and is not kept: only a kept record is dropped;
 //! `400 InvalidRequest` for a body that is not the shape. A server that does not know the paths (a
 //! release before this one) answers a signed request to them `404 NoSuchBucket`.
+//!
+//! The claim calls of the node (`claim`, `renew`, `release` and `claims/<prefix>`) are on the same
+//! listener, under the same rules: see `claim_calls`.
 
 use std::sync::Arc;
 
@@ -47,6 +50,7 @@ use crate::server::keys::Role;
 use crate::server::outbox::node::{LostRecord, Outbox};
 use crate::server::reply::{Answer, S3Error, answer};
 use crate::server::request::{BoxError, Check, Reader};
+use claim_calls::Asks;
 
 /// The path of the list.
 pub(crate) const LIST: &str = "/_tierstore/v1/outbox";
@@ -67,7 +71,7 @@ const NOT_FULL: Refusal = Refusal {
 const SHAPE: &str = "The body must be a JSON object with \"seq\", a number.";
 
 /// A call of the front to a path outside every bucket.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::server) enum Call {
     /// The flush call (`flush`).
     Flush,
@@ -75,6 +79,10 @@ pub(in crate::server) enum Call {
     List,
     /// The drop of a kept record.
     Drop,
+    /// A claim, a renewal or a release (`claim_calls`).
+    Claims(Asks),
+    /// What the node knows of the claim of this claimable prefix (`claim_calls`).
+    Claimed(String),
 }
 
 impl Call {
@@ -91,6 +99,10 @@ impl Call {
         match (&parts.method, path) {
             (&Method::GET, LIST) => Some(Self::List),
             (&Method::POST, DROP) => Some(Self::Drop),
+            (&Method::POST, claim_calls::CLAIM) => Some(Self::Claims(Asks::Claim)),
+            (&Method::POST, claim_calls::RENEW) => Some(Self::Claims(Asks::Renew)),
+            (&Method::POST, claim_calls::RELEASE) => Some(Self::Claims(Asks::Release)),
+            (&Method::GET, _) => claim_calls::claims_prefix(path).map(Self::Claimed),
             _ => None,
         }
     }
@@ -173,12 +185,17 @@ impl Server {
             Call::Flush => self.flush(parts, signed, body).await,
             Call::List => self.outbox_list(signed),
             Call::Drop => self.outbox_drop(parts, signed, body).await,
+            Call::Claims(asks) => self.claim_call(asks, parts, signed, body).await,
+            Call::Claimed(prefix) => self.claims_call(signed, &prefix),
         }
     }
 
     /// The outbox of the node, to call: none when the node has none; `503` when it has one this
     /// process does not hold.
-    fn outbox_to_call(&self, signed: &Signed) -> Result<Option<Arc<Outbox>>, S3Error> {
+    pub(in crate::server) fn outbox_to_call(
+        &self,
+        signed: &Signed,
+    ) -> Result<Option<Arc<Outbox>>, S3Error> {
         if !matches!(signed.role, Role::Full) {
             return Err(S3Error::from(NOT_FULL));
         }
@@ -252,6 +269,9 @@ impl Server {
         }
     }
 }
+
+#[path = "claim_calls.rs"]
+pub(in crate::server) mod claim_calls;
 
 #[cfg(test)]
 #[path = "outbox_calls_testing.rs"]

@@ -20,6 +20,7 @@ use super::ledger::{LostRecord, LostWhy};
 use super::{Outbox, State, take_out};
 use crate::outbox_copier::{DropError, Kept, KeptRecord, Seq};
 use crate::server::ops::ack::AckLevel;
+use crate::server::outbox::claims::ClaimState;
 use crate::server::outbox::lock;
 use crate::{Backend, Clock, Sleeper};
 
@@ -236,7 +237,25 @@ impl Outbox {
             barrier_waits: counted.waited,
             dropped_torn: counted.torn,
             lost: self.shared.ledger.counts(),
+            claims: self.claim_counts(),
+            claim_answers: self.claims.answers(),
         }
+    }
+
+    /// The claims in memory: held live, lapsed, and released with records under them that have
+    /// not passed.
+    fn claim_counts(&self) -> [u64; 3] {
+        let mut counts = [0; 3];
+        for (prefix, state) in self.claims.states() {
+            let at = match state {
+                ClaimState::Held => 0,
+                ClaimState::Lapsed => 1,
+                ClaimState::Released if self.unpassed_under(&prefix) > 0 => 2,
+                ClaimState::Released | ClaimState::None => continue,
+            };
+            counts[at] += 1;
+        }
+        counts
     }
 
     /// The prefix of the upstream's keys the report is written under.

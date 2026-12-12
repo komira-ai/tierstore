@@ -78,7 +78,7 @@ fn all(file: &OsString) -> (String, String, String) {
 
 /// Asserts that a cache node's file with every new key this branch takes (`upstream_level`,
 /// `[local_cache.outbox]` with its `state_prefix`, `report_interval` and `report_keys`, a policy's
-/// `ack` and `order`) is read by this branch and by the release
+/// `ack`, `order` and `claim_segments`) is read by this branch and by the release
 /// with the tree store, which warns of the keys and starts, and refused with status 2 by the
 /// release before that, which refuses a key it does not know, so a host that may roll back that
 /// far takes the keys out first; that a file with `writers = "node"`, which this branch refuses
@@ -94,7 +94,7 @@ fn the_previous_release_starts_over_a_config_with_the_new_keys() {
          state_prefix = \"spill-state/\"\nreport_interval = \"10s\"\nreport_keys = 100",
         dir.path().join("outbox").display()
     );
-    let policy = "ack = \"cold\"\norder = \"cas\"";
+    let policy = "ack = \"cold\"\norder = \"cas\"\nclaim_segments = 1";
     let with = cache_node_file(dir.path(), "upstream_level = \"cold\"", &outbox, policy);
     assert_eq!(all(&with), (ok.clone(), ok.clone(), refused.clone()));
     let writers = cache_node_file(dir.path(), "", "", "ack = \"disk\"\nwriters = \"node\"");
