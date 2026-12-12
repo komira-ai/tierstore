@@ -474,15 +474,18 @@ async fn with_none_the_first_mount_answers_the_refusal_of_the_admission() {
         prepare_prefetch: PreparePrefetch::None,
         ..TreesConfig::default()
     };
-    let (rig, served) = served_rig("prov-served-none-refused", config, 1 << 30, 0).await;
+    let (rig, served) = served_rig("prov-served-none-refused", config, 1, 1 << 40).await;
     rig.prepared("js.1", 0);
     let path = Rig::place_of("js.1", 0);
     rig.placed("js.1", 0).await;
-    let why = ReserveError::Enospc {
-        estimate: pack_size(&rig),
+    let why = ReserveError::Budget(Refusal {
+        resource: Resource::CacheDisk,
+        budget: 0,
         held: 0,
-        available: 0,
-    };
+        needed: pack_size(&rig),
+        in_use: 0,
+        why: Why::Full,
+    });
     assert_eq!(rig.provider.mount(source("js.1", 0)).await, refused(&why));
     assert!(served.trees.at(&path).is_none());
 }

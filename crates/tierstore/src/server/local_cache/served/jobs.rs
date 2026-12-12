@@ -79,6 +79,9 @@ pub(super) enum NotAdmitted {
 #[derive(Default)]
 pub(super) struct Jobs {
     by_name: Mutex<HashMap<String, Weak<Slot>>>,
+    /// A test's pause of each admitted mount before its opens, run on a blocking thread.
+    #[cfg(test)]
+    pause: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// What a tree of a job does.
@@ -131,6 +134,21 @@ impl Jobs {
                 Ok(part) => Ok((part, Member { _slot: Some(slot) })),
                 Err(over) => Err(NotAdmitted::Refused(over.refusal(Why::Full))),
             },
+        }
+    }
+
+    /// Pauses each mount admitted from now on in `pause`, before its opens.
+    #[cfg(test)]
+    pub(super) fn pause_admitted(&self, pause: Arc<dyn Fn() + Send + Sync>) {
+        *lock(&self.pause) = Some(pause);
+    }
+
+    /// Runs the test's pause of an admitted mount, if any.
+    #[cfg(test)]
+    pub(super) async fn admitted(&self) {
+        let pause = lock(&self.pause).clone();
+        if let Some(pause) = pause {
+            let _ran = tokio::task::spawn_blocking(move || pause()).await;
         }
     }
 

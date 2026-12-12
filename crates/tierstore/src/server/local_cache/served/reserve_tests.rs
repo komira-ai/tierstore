@@ -384,10 +384,11 @@ async fn two_trees_sharing_all_packs_charge_the_entries_once() {
     assert_eq!(served.store.opens_beyond_pool(), 0);
 }
 
-/// Asserts that a mount whose tree fails to open (one pack is held at another size) leaves no
-/// pool and gives back all it was admitted for that its opens did not draw: what stays held is
-/// the entry at the other size and the entries the other packs opened. Catches a pool, or a bytes
-/// reservation, left charged by a mount that failed.
+/// Asserts that a mount whose tree fails to open (one pack is open at another size) leaves no
+/// pool and gives back all it was admitted for: the holds of its tree are refused whole, so no
+/// other pack of it is opened, and what stays held is the entry at the other size alone. Catches
+/// a pool, a bytes reservation, or the entries of the other packs, left charged by a mount that
+/// failed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pool_surplus_is_released_after_tree_open() {
     let manager = manager(100, 1024);
@@ -402,7 +403,7 @@ async fn pool_surplus_is_released_after_tree_open() {
     let error = failed(mount(&served, &a)).await;
     assert!(matches!(error, ServeError::Open(_)), "{error}");
     assert_eq!(manager.pooled(Owner(FIRST_HOLDER)), None);
-    assert_eq!(descriptors(&manager), 3 * FDS_PER_ENTRY);
+    assert_eq!(descriptors(&manager), FDS_PER_ENTRY);
     assert_eq!(served.trees.reserved(), 0);
 }
 
@@ -523,28 +524,30 @@ async fn same_tree_second_mount_waits_on_the_opening_mutex_then_reuses_the_sessi
     assert_eq!(holders(&served, &b), vec![1, 1, 1]);
 }
 
+/// Pauses each mount `served` admits, before its opens, until the test sends on the sender: the
+/// flag is set once a mount is paused.
+fn paused(served: &Served) -> (Arc<AtomicBool>, mpsc::Sender<()>) {
+    let (asked, (go, wait)) = (Arc::new(AtomicBool::new(false)), mpsc::channel::<()>());
+    let (flag, wait) = (asked.clone(), Mutex::new(wait));
+    served.trees.jobs.pause_admitted(Arc::new(move || {
+        flag.store(true, Ordering::SeqCst);
+        let _ = wait.lock().expect("the answer").recv();
+    }));
+    (asked, go)
+}
+
 /// Asserts that a second mount of a tree waits for the tree's opening until its own deadline at
-/// most: with the first mount held in the device check (the room beside the cache is asked and
-/// has not answered), the second is refused at its deadline, naming the opening it waited for;
-/// the first, once the room is made, opens the tree. Catches an unbounded wait for the opening.
+/// most: with the first mount held once admitted, before its opens, the second is refused at its
+/// deadline, naming the opening it waited for; the first, let go on, opens the tree. Catches an
+/// unbounded wait for the opening.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_second_mount_of_a_tree_waits_for_its_opening_until_its_deadline_at_most() {
     let manager = manager(100, 1024);
     let served = served("served-reserve-opening", &manager);
-    served.free.0.store(0, Ordering::SeqCst);
-    let (asked, answer) = (Arc::new(AtomicBool::new(false)), mpsc::channel::<()>());
-    let (go, wait) = answer;
-    let wait = Mutex::new(wait);
-    let free = served.free.clone();
-    let flag = asked.clone();
-    assert!(served.trees.share_room(Arc::new(move |_| {
-        flag.store(true, Ordering::SeqCst);
-        let _ = wait.lock().expect("the answer").recv();
-        free.0.store(1 << 40, Ordering::SeqCst);
-    })));
+    let (asked, go) = paused(&served);
     let a = tree("a", 2, "s", None);
     let first = mount(&served, &a);
-    until("the room was asked", || asked.load(Ordering::SeqCst)).await;
+    until("the mount was admitted", || asked.load(Ordering::SeqCst)).await;
     let again = Listed {
         path: "a-again".to_owned(),
         ..tree("a", 2, "s", None)
@@ -560,7 +563,7 @@ async fn a_second_mount_of_a_tree_waits_for_its_opening_until_its_deadline_at_mo
         ),
         other => panic!("the second mount was not refused at its deadline: {other}"),
     }
-    go.send(()).expect("the room answered");
+    go.send(()).expect("the mount let go on");
     let session = first.await.expect("the mount ran").expect("admitted");
     assert!(session.tree().is_some());
 }
@@ -573,16 +576,7 @@ async fn a_second_mount_of_a_tree_waits_for_its_opening_until_its_deadline_at_mo
 async fn no_open_pack_is_refused_unknown_pack_for_a_full_budget() {
     let manager = manager(3 * PER_PACK + 3 * FDS_PER_ENTRY + 1, 1024);
     let served = served("served-reserve-full", &manager);
-    served.free.0.store(0, Ordering::SeqCst);
-    let (asked, (go, wait)) = (Arc::new(AtomicBool::new(false)), mpsc::channel::<()>());
-    let wait = Mutex::new(wait);
-    let free = served.free.clone();
-    let flag = asked.clone();
-    assert!(served.trees.share_room(Arc::new(move |_| {
-        flag.store(true, Ordering::SeqCst);
-        let _ = wait.lock().expect("the answer").recv();
-        free.0.store(1 << 40, Ordering::SeqCst);
-    })));
+    let (asked, go) = paused(&served);
     let a = tree("a", 3, "s", None);
     let mounting = mount(&served, &a);
     until("the mount was admitted", || asked.load(Ordering::SeqCst)).await;
@@ -600,7 +594,7 @@ async fn no_open_pack_is_refused_unknown_pack_for_a_full_budget() {
         served.store.open(&spec(3)),
         Err(EntryError::Budget { .. })
     ));
-    go.send(()).expect("the room answered");
+    go.send(()).expect("the mount let go on");
     let _session = mounting.await.expect("the mount ran").expect("admitted");
     assert_eq!(holders(&served, &a), vec![1, 1, 1]);
     let refused = served.store.open_counts().refused;

@@ -288,6 +288,8 @@ impl ServedTrees {
             _client: client,
             _holds: Some((holding, member)),
         };
+        #[cfg(test)]
+        self.jobs.admitted().await;
         Ok((held, Pooled { manager, owner }))
     }
 

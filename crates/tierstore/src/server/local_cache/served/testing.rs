@@ -76,8 +76,6 @@ pub(in crate::server) struct Served {
     pub clock: ManualClock,
     /// The timer of the trees' mounts: a mount waits for its turn until it passes its deadline.
     pub waits: ManualTimer,
-    /// The cache device of the admission, whose free bytes the test sets.
-    pub free: Arc<Free>,
     /// The directory of the read path, shared with every [`Served::beside`] of these trees.
     dir: Arc<TestDir>,
 }
@@ -170,7 +168,6 @@ impl Served {
         #[cfg(target_os = "linux")]
         let touches = registry.first_touch();
         let clock = ManualClock::new();
-        let free = Arc::new(Free(AtomicU64::new(free)));
         let trees = make(ServedParts {
             entries: store.clone(),
             store: store.clone(),
@@ -179,7 +176,7 @@ impl Served {
             upstream: Arc::new(FakeUpstream::new()),
             admission: Admission::new(
                 store.clone(),
-                free.clone(),
+                Arc::new(Free(AtomicU64::new(free))),
                 EvictConfig::new(budget),
                 cache.clone(),
                 store.limits().clone(),
@@ -203,7 +200,6 @@ impl Served {
             touches,
             clock,
             waits,
-            free,
             dir,
         }
     }
