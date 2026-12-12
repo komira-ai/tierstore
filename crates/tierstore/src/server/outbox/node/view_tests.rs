@@ -353,7 +353,7 @@ async fn the_metrics_count_answers_writes_through_and_barriers() {
     outbox.not_open();
     let metrics = outbox.metrics();
     assert_eq!(metrics.acks, [1, 1, 2, 1]);
-    let mut through = [0; 6];
+    let mut through = [0; Through::ALL.len()];
     through[Through::NotOpen as usize] = 1;
     assert_eq!(metrics.written_through, through);
     assert_eq!(outbox.written_through(Through::NotOpen), 1);
@@ -435,6 +435,7 @@ fn the_reasons_a_write_goes_through_have_their_words_in_order() {
         "sync_failed",
         "not_open",
         "unreadable",
+        "unclaimed",
     ];
     assert_eq!(words, wanted);
     for (at, why) in Through::ALL.iter().enumerate() {

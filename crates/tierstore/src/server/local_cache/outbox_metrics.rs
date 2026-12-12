@@ -5,7 +5,8 @@
 //! The families are the answers by level, the gauges of what has not passed (records, bytes,
 //! lane bytes, the age of the oldest, the records kept for the operator), the histogram of the
 //! copy times, and the counters of the records passed, the copy attempts that failed, the writes
-//! that went through, the barriers, the lane tails cut at the replay and the records lost. Each
+//! that went through, the barriers, the lane tails cut at the replay and the records lost; and
+//! the node's claims, by state, and the answers of its claim calls. Each
 //! has a `# TYPE` line before its samples, and a labelled family has a sample for every value of
 //! its label, 0 or not.
 
@@ -14,6 +15,7 @@ use std::fmt::{Display, Write as _};
 use super::starts::seconds;
 use crate::outbox_copier::Failure;
 use crate::server::ops::ack::AckLevel;
+use crate::server::outbox::claims::Answered;
 use crate::server::outbox::node::{COPY_BOUNDS_MS, LostWhy, OutboxMetrics, Through};
 
 /// The families, each with a `# TYPE` line, written out for `docs/metrics.md`.
@@ -33,6 +35,8 @@ const WRITTEN_THROUGH: &str = "tierstore_outbox_written_through_total";
 const BARRIER_WAITS: &str = "tierstore_outbox_barrier_waits_total";
 const DROPPED: &str = "tierstore_outbox_dropped_total";
 const LOST: &str = "tierstore_outbox_lost_records_total";
+const CLAIMS: &str = "tierstore_claims";
+const CLAIM_ANSWERS: &str = "tierstore_claim_answers_total";
 
 /// The levels of `acks`, in its order.
 const LEVELS: [AckLevel; 4] = [
@@ -44,6 +48,9 @@ const LEVELS: [AckLevel; 4] = [
 
 /// The outcomes of `passed`, in its order.
 const OUTCOMES: [&str; 4] = ["created", "same", "cancelled", "deleted"];
+
+/// The states of `claims`, in its order.
+const CLAIM_STATES: [&str; 3] = ["held", "lapsed", "released_unpassed"];
 
 /// The outcomes of `barrier_waits`, in its order.
 const WAITS: [&str; 3] = ["passed", "deadline", "kept"];
@@ -91,6 +98,13 @@ pub(super) fn render(metrics: &OutboxMetrics) -> String {
     counter(&mut text, (DROPPED, "why"), torn);
     let lost = LostWhy::ALL.iter().map(|why| why.label());
     counter(&mut text, (LOST, "why"), lost.zip(metrics.lost));
+    let _ = writeln!(text, "# TYPE {CLAIMS} gauge");
+    for (state, count) in CLAIM_STATES.into_iter().zip(metrics.claims) {
+        let _ = writeln!(text, "{CLAIMS}{{state=\"{state}\"}} {count}");
+    }
+    let answers = Answered::ALL.iter().map(|answered| answered.label());
+    let answers = answers.zip(metrics.claim_answers);
+    counter(&mut text, (CLAIM_ANSWERS, "outcome"), answers);
     text
 }
 

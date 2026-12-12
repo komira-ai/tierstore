@@ -158,6 +158,7 @@ impl AckBench {
         settings.open = vec![OpenPrefix {
             prefix: OPEN_PREFIX.to_owned(),
             order: None,
+            claim_segments: None,
         }];
         settings.ordered = vec![Ordered {
             prefix: OPEN_PREFIX.to_owned(),

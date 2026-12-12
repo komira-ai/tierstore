@@ -84,6 +84,7 @@ pub(super) fn settings() -> OutboxSettings {
         open: vec![OpenPrefix {
             prefix: "wb/".to_owned(),
             order: None,
+            claim_segments: None,
         }],
         ..OutboxSettings::at("/unused".into(), 1 << 30)
     }
@@ -100,6 +101,7 @@ fn ordered(order: Option<&str>) -> Behind {
         open: OpenPrefix {
             prefix: "wb/".to_owned(),
             order: order.map(str::to_owned),
+            claim_segments: None,
         },
     }
 }

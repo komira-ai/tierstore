@@ -4,6 +4,9 @@
 //! ```text
 //! tierstore outbox list [--conflicts] [--config <node file>]
 //! tierstore outbox drop <seq> [--config <node file>]
+//! tierstore outbox claim <prefix> <generation | next> --valid-for-ms <ms> [--config <node file>]
+//! tierstore outbox renew <prefix> <generation> --valid-for-ms <ms> [--config <node file>]
+//! tierstore outbox release <prefix> <generation> [--config <node file>]
 //! ```
 //!
 //! `list` and `drop` call the running node, on the first address of the `s3` interface of its file
@@ -24,6 +27,9 @@
 //! `drop <seq>` drops the record the node keeps for the operator, as `list` numbers it: it is
 //! never copied, it is counted and named lost, and the records of its key and the barriers of its
 //! group go on. It says so on standard output.
+//!
+//! `claim`, `renew` and `release` make the claim calls of the node
+//! (`docs/design/write-behind-ownership.md` 4.2): see `outbox_claims`.
 //!
 //! The exit status is 0 when the verb did what it says, 2 for a command line or a node file it
 //! cannot use, and 1 for every other failure, with one line on standard error: a node that cannot
@@ -54,6 +60,7 @@ use crate::server::config_load::load;
 use crate::server::keys::read_credentials;
 use crate::server::ops::outbox_calls::{DROP, LIST};
 use crate::{Clock, SystemClock};
+use claims::{ClaimArgs, ReleaseArgs, RenewArgs};
 
 /// The name of the verb.
 pub(super) const VERB: &str = "outbox";
@@ -68,7 +75,7 @@ const ANSWER_LIMIT: usize = 256 << 20;
 /// The arguments of the verb.
 #[derive(Debug, Parser)]
 #[command(
-    about = "The outbox of a node that writes behind: the records it keeps for the operator, and the drop of one"
+    about = "The outbox of a node that writes behind: the records it keeps for the operator, the drop of one, and the node's claims"
 )]
 pub(super) struct Args {
     #[command(subcommand)]
@@ -82,6 +89,12 @@ enum Command {
     List(ListArgs),
     /// Drop a record the node keeps for the operator: it is never copied, it is counted lost, and the records behind it go on.
     Drop(DropArgs),
+    /// Claim a claimable prefix for the node at a generation: from then until the claim's deadline the node answers writes under it at page or disk.
+    Claim(ClaimArgs),
+    /// Move the deadline of the node's live claim of a prefix, with no request to the upstream.
+    Renew(RenewArgs),
+    /// End the node's claim of a prefix at once, and say how many of its records under it have not passed.
+    Release(ReleaseArgs),
 }
 
 // The arguments of `outbox list` (a plain comment: the variant's doc is the subcommand's help).
@@ -444,6 +457,17 @@ pub(super) fn run_with(
                 block_on(drop_record(front, seq, out, knobs))
             })
         }
+        Command::Claim(args) => with_front("outbox claim", args.config.clone(), err, |front, _| {
+            block_on(claims::claim(front, &args, out, knobs))
+        }),
+        Command::Renew(args) => with_front("outbox renew", args.config.clone(), err, |front, _| {
+            block_on(claims::renew(front, &args, out, knobs))
+        }),
+        Command::Release(args) => {
+            with_front("outbox release", args.config.clone(), err, |front, _| {
+                block_on(claims::release(front, &args, out, knobs))
+            })
+        }
     }
 }
 
@@ -455,6 +479,9 @@ pub(super) fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -
     };
     run_with(args, out, err, &knobs)
 }
+
+#[path = "outbox_claims.rs"]
+mod claims;
 
 #[cfg(test)]
 #[path = "outbox_tests.rs"]

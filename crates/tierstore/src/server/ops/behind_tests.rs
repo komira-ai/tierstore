@@ -65,6 +65,7 @@ impl Spec {
             open: vec![OpenPrefix {
                 prefix: wb.clone(),
                 order: None,
+                claim_segments: None,
             }],
             ordered: vec![Ordered {
                 prefix: wb,
@@ -131,6 +132,7 @@ pub(super) fn node_on(rig: &Rig, cache: &LocalCache, spec: Spec) -> Node {
         state_prefix: None,
         report_interval: OutboxSettings::REPORT_INTERVAL,
         report_keys: OutboxSettings::REPORT_KEYS,
+        node: OutboxSettings::NODE.to_owned(),
     };
     change(&mut settings);
     let files: Arc<dyn LaneFiles> = Arc::new(DirLaneFiles::new(settings.path.clone()));

@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use tierstore_limits::{Charge, Lease, Manager, Over, Resource, Why};
 
-use super::{Behind, Outbox, OutboxSettings, Reserve, Slot, State};
+use super::{Behind, Gate, Outbox, OutboxSettings, Reserve, Slot, State};
 use crate::server::outbox::format::{
     FRAME_BYTES, HEADER_PREFIX_BYTES, TRAILER_PREFIX_BYTES, TRAILER_V1_BYTES,
 };
@@ -49,17 +49,22 @@ pub(crate) enum Through {
     /// The outbox holds a record this release cannot read and must keep (`unreadable`: the design
     /// has no reason for it).
     Unreadable,
+    /// A write that asked for `page` or `disk` of a key under a prefix with claim segments, on a
+    /// node that holds no live claim on its claimable prefix, or of a key with none (`unclaimed`):
+    /// it goes through as a write at `hot` does, after its barrier.
+    Unclaimed,
 }
 
 impl Through {
     /// Every reason, in the order of `Through as usize`.
-    pub(crate) const ALL: [Through; 6] = [
+    pub(crate) const ALL: [Through; 7] = [
         Through::Bytes,
         Through::Records,
         Through::Age,
         Through::SyncFailed,
         Through::NotOpen,
         Through::Unreadable,
+        Through::Unclaimed,
     ];
 
     /// The word of the reason, as the metric's `reason` label spells it.
@@ -71,6 +76,7 @@ impl Through {
             Self::SyncFailed => "sync_failed",
             Self::NotOpen => "not_open",
             Self::Unreadable => "unreadable",
+            Self::Unclaimed => "unclaimed",
         }
     }
 }
@@ -119,6 +125,19 @@ impl Outbox {
             return Reserve::NotOwner;
         }
         let unpassed = state.index.lookup(key).is_some();
+        let Some(gate) = self.gate_for(key) else {
+            // The front sends a write behind only while the node holds the claim: it lapsed or
+            // was released since. The write goes through, as one the outbox does not take,
+            // unless its key has a record not yet passed, which it would go around upstream.
+            if unpassed {
+                let refused = format!(
+                    "{}, and this node's claim on its prefix ended",
+                    held_back(key)
+                );
+                return Reserve::Refused(refused);
+            }
+            return self.through(Through::Unclaimed);
+        };
         let stopped = if failed {
             Some((Through::SyncFailed, "since a sync of its lane files failed"))
         } else if !state.kept.is_empty() {
@@ -149,14 +168,14 @@ impl Outbox {
         };
         let why = match soft {
             Ok(reserved) => {
-                return Reserve::Behind(self.slot(&mut state, reserved.into_fixed()));
+                return Reserve::Behind(self.slot(&mut state, reserved.into_fixed(), gate));
             }
             Err(why) => why,
         };
         match (unpassed, self.full(need)) {
             (true, None) => {
                 let fixed = shared.manager.fixed(charge);
-                Reserve::Behind(self.slot(&mut state, fixed))
+                Reserve::Behind(self.slot(&mut state, fixed, gate))
             }
             (true, Some(over)) => {
                 let refusal = self.refusal(over);
@@ -176,12 +195,13 @@ impl Outbox {
     }
 
     /// The slot of a write on its way, of `charge`: counted among those a hand-over waits for.
-    fn slot(&self, state: &mut State, charge: Lease) -> Slot {
+    fn slot(&self, state: &mut State, charge: Lease, gate: Gate) -> Slot {
         state.reserved += 1;
         Slot {
             shared: Arc::clone(&self.shared),
             used: false,
             charge: Some(charge),
+            gate,
         }
     }
 
@@ -230,6 +250,12 @@ impl Outbox {
     /// through, as any write of a node whose outbox is closed to the key.
     pub(crate) fn not_open(&self) {
         self.shared.counted.through(Through::NotOpen);
+    }
+
+    /// Counts a write that asked for `page` or `disk` of a key under a prefix with claim segments
+    /// that goes through for want of a live claim on its claimable prefix.
+    pub(crate) fn unclaimed(&self) {
+        self.shared.counted.through(Through::Unclaimed);
     }
 
     /// The records lost on this live node, by every reason.

@@ -58,6 +58,7 @@ fn open(prefix: &str, order: Option<&str>) -> OpenPrefix {
     OpenPrefix {
         prefix: prefix.to_owned(),
         order: order.map(str::to_owned),
+        claim_segments: None,
     }
 }
 

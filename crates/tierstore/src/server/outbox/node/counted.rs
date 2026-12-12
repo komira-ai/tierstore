@@ -10,6 +10,7 @@ use super::bounds::Through;
 use super::ledger::LostWhy;
 use crate::outbox_copier::Failure;
 use crate::server::ops::ack::AckLevel;
+use crate::server::outbox::claims::Answered;
 use crate::server::outbox::lock;
 
 /// The upper bounds of the buckets of the copy times, in milliseconds: those of the other
@@ -123,7 +124,8 @@ pub(super) struct Read {
 /// A snapshot of what the outbox counts and holds, for `/metricz` (section 10). Each array is in
 /// the order of its labels: `acks` by level (`page`, `disk`, `hot`, `cold`), `passed` as `created`,
 /// `same`, `cancelled`, `deleted`, `failures` as [`Failure::ALL`], `written_through` as
-/// [`Through::ALL`], `barrier_waits` as `passed`, `deadline`, `kept`, `lost` as [`LostWhy::ALL`].
+/// [`Through::ALL`], `barrier_waits` as `passed`, `deadline`, `kept`, `lost` as [`LostWhy::ALL`],
+/// `claims` as `held`, `lapsed`, `released_unpassed`, `claim_answers` as [`Answered::ALL`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OutboxMetrics {
     /// Puts and deletes answered, by the level reached.
@@ -152,4 +154,9 @@ pub(crate) struct OutboxMetrics {
     pub(crate) dropped_torn: u64,
     /// The records lost, by [`LostWhy`].
     pub(crate) lost: [u64; LostWhy::ALL.len()],
+    /// The claims in memory: held live, lapsed, and released with records under them that have
+    /// not passed.
+    pub(crate) claims: [u64; 3],
+    /// The answers of the claim calls, by [`Answered`].
+    pub(crate) claim_answers: [u64; Answered::ALL.len()],
 }

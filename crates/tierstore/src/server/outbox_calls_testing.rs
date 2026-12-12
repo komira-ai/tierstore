@@ -7,8 +7,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
-use http_body_util::{BodyExt as _, Full};
+use http_body_util::BodyExt as _;
 use hyper::{Request, StatusCode};
 use tierstore_limits::Manager;
 use tokio::net::TcpListener;
@@ -23,7 +22,7 @@ use crate::server::outbox::lanes::LaneConfig;
 use crate::server::outbox::node::{OpenPrefix, Ordered, Outbox, OutboxSettings};
 use crate::server::testing::{BUCKET, KEY_ID, NOW, Never, Reply, SECRET};
 use crate::server::{AccessKey, Server, ServerConfig};
-use crate::{Backend, Sleeper};
+use crate::{Backend, Clock, Sleeper};
 
 /// The id and the secret of a read-only key of the node.
 pub(in crate::server) const READER: (&str, &str) = ("AKIDREADER", "reader-secret-0123456789");
@@ -86,6 +85,17 @@ impl Node {
         sleeper: Arc<dyn Sleeper>,
         change: impl FnOnce(&mut OutboxSettings),
     ) -> Self {
+        Self::claiming(rig, sleeper, change, None)
+    }
+
+    /// [`Node::started`], whose outbox keeps its claim objects in the store and its deadlines on
+    /// the clock of `claims`, if it is given.
+    pub(in crate::server) fn claiming(
+        rig: Rig,
+        sleeper: Arc<dyn Sleeper>,
+        change: impl FnOnce(&mut OutboxSettings),
+        claims: Option<(Arc<dyn Backend>, Arc<dyn Clock>)>,
+    ) -> Self {
         rig.clock.set(NOW);
         let wb = "wb/".to_owned();
         let mut settings = OutboxSettings {
@@ -106,6 +116,7 @@ impl Node {
             open: vec![OpenPrefix {
                 prefix: wb.clone(),
                 order: None,
+                claim_segments: None,
             }],
             barrier_wait: OutboxSettings::BARRIER_WAIT,
             ordered: vec![Ordered {
@@ -115,6 +126,7 @@ impl Node {
             state_prefix: Some(STATE_PREFIX.to_owned()),
             report_interval: OutboxSettings::REPORT_INTERVAL,
             report_keys: OutboxSettings::REPORT_KEYS,
+            node: OutboxSettings::NODE.to_owned(),
         };
         change(&mut settings);
         let files: Arc<dyn LaneFiles> = Arc::new(DirLaneFiles::new(settings.path.clone()));
@@ -127,7 +139,11 @@ impl Node {
             sleeper,
             Manager::unlimited(),
         );
-        let outbox = Arc::new(opened.expect("an outbox"));
+        let mut outbox = opened.expect("an outbox");
+        if let Some((store, boot)) = claims {
+            outbox = outbox.with_claims(store, boot);
+        }
+        let outbox = Arc::new(outbox);
         assert!(rig.cache.attach_outbox(Arc::clone(&outbox)));
         let (server, config) = front_of(&rig);
         let halt = Arc::new(Notify::new());
@@ -146,7 +162,12 @@ impl Node {
     }
 
     /// What the server answers to `request`.
-    pub(in crate::server) async fn answer(&self, request: Request<Full<Bytes>>) -> Reply {
+    pub(in crate::server) async fn answer<B>(&self, request: Request<B>) -> Reply
+    where
+        B: hyper::body::Body + Send,
+        B::Data: Send,
+        B::Error: Into<crate::server::request::BoxError>,
+    {
         let response = self.server.handle(request).await;
         let (parts, body) = response.into_parts();
         let bytes = body.collect().await.expect("a whole body").to_bytes();
