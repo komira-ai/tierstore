@@ -9,6 +9,19 @@ use crate::TreeDigest;
 use crate::server::local_cache::served::ServeError;
 use crate::server::provider::sources::Stage;
 
+/// A refusal of the manager of a mount that waited out its deadline for descriptors.
+#[cfg(target_os = "linux")]
+fn waited_out() -> tierstore_limits::Refusal {
+    tierstore_limits::Refusal {
+        resource: tierstore_limits::Resource::Descriptors,
+        budget: 30,
+        held: 24,
+        in_use: 6,
+        needed: 12,
+        why: tierstore_limits::Why::WaitedOut,
+    }
+}
+
 /// Every cause an open of a session gives that may pass, with its words.
 fn passing() -> Vec<(ServeError, String)> {
     let refused = || ReserveError::Enospc {
@@ -49,6 +62,10 @@ fn passing() -> Vec<(ServeError, String)> {
         (
             ServeError::Server("no epoch".to_owned()),
             "the mount protocol server: no epoch".to_owned(),
+        ),
+        (
+            ServeError::Admit(waited_out()),
+            format!("the mount of the tree was not admitted: {}", waited_out()),
         ),
     ]);
     causes

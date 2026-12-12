@@ -550,7 +550,8 @@ impl Shared {
         );
         self.registry.attaching(&holder, &spec.id);
         let attached = blocking(move || {
-            let entry = store.open(&entry_spec)?;
+            // On behalf of the holder: an admitted mount's opens draw on what it was admitted for.
+            let entry = store.open_as(&entry_spec, id)?;
             // An entry with no descriptors (the in-process store of macOS, a fake) cannot be
             // served to a mount; it is refused before the holder takes a hold.
             let Some(fds) = entry_fds(entry.as_ref()) else {

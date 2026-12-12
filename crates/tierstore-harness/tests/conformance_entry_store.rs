@@ -117,6 +117,8 @@ cases! {
         "read_cell refuses absent, claimed and out-of-range cells."),
     (store, open_returns_the_one_entry_of_a_pack,
         "Open gives one entry per pack, refuses another size and an oversized pack."),
+    (store, open_as_gives_the_entry_open_gives,
+        "Open as a holder gives the entry open gives, and refuses as open does."),
     (store, packs_and_entries_are_in_pack_order,
         "packs and entries list in pack order with each entry's info."),
     (store, remove_refuses_a_held_entry_and_removes_an_unheld_one,
