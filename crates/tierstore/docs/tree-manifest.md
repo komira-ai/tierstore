@@ -8,7 +8,7 @@ The keys on this page (`cas/l/<hex>` and `cas/l2/<hex>`) are those of the defaul
 
 A manifest is a JSON object:
 
-```json run
+```json
 {"v":1,"children":[
   {"name":"bin","kind":"dir","sha256":"<64 hex of the child manifest>","size":812},
   {"name":"cc","kind":"file","exec":true,"sha256":"<64 hex>","size":1048576,

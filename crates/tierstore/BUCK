@@ -1,14 +1,17 @@
+load("@buildrules//rules/docs:defs.bzl", "doc_examples", "docs_site")
 load("//:buildrules.bzl", "cargo_package")
+load("//:program.bzl", "program")
 
 # What this package reads beyond src/, tests/ and build.rs, which a Buck2 action sees only when
 # declared (a unit sees its own src/, tests/ or build.rs alone). The library's tests include the
-# stored-format fixtures of tests/ and read the crate's docs, the repository's README, the handover
-# design, the packaging and the mount provider's `.proto` they are held to, and include the farm's
+# stored-format fixtures of tests/ and read the crate's docs, the example files the docs link to, the
+# repository's README, the handover design, the packaging and the mount provider's `.proto` they are held to, and include the farm's
 # host configurations of tests/live_configs; the integration tests include the benchmarks of
 # examples/ and read the packaging.
 cargo_package(
     path = ".",
     extra_srcs = [
+        "config-examples",
         "docs",
         "examples",
         "tests/live_configs",
@@ -61,4 +64,50 @@ export_file(
     src = "tests/stored_formats/fixtures",
     mode = "reference",
     visibility = ["PUBLIC"],
+)
+
+# The documentation site (docs.toml, which says why it is in this package): the checks of the pages of docs/ and the site built behind
+# them, `:docs` (buildrules' rules/docs/README.md, "docs_site"). The tool `tierstore` on the PATH of every block is the node built from
+# this commit; the runner `tierstore-config` loads each TOML block as a start loads it; `sh` blocks run in buildrules' busybox. The
+# farm lane builds `:docs` and `:docs_check_dist` (.github/workflows/farm.yml).
+docs_site(
+    name = "docs",
+    manifest = "docs.toml",
+    tools = {"tierstore": ":tierstore_bin"},
+    runners = {"tierstore-config": ":check_config"},
+    interpreters = {"sh": "buildrules//rules/pins:busybox"},
+    examples = [":examples"],
+    example_roots = ["config-examples"],
+    pages = glob(["docs/**/*.md"]),
+    visibility = ["PUBLIC"],
+)
+
+# The example files of the docs: each `tierstore.toml` loaded as a start loads it, its verdict compared with the `expected.txt` beside
+# it, written by hand (crates/tierstore-docs). The marker exists only when every example matched.
+doc_examples(
+    name = "examples",
+    srcs = glob(["config-examples/**"]),
+    run = ":examples_test",
+    args = ["crates/tierstore/" + f for f in glob(["config-examples/*/tierstore.toml"])],
+    exec_compatible_with = ["buildrules//platforms:linux", "buildrules//platforms:x86_64"],
+)
+
+# The programs the site binds, each one binary with RunInfo (program.bzl): the node (crates/tierstore-node, the `tierstore` binary with
+# the `server` feature), the runner of the TOML blocks and the test of the example files (crates/tierstore-docs).
+program(
+    name = "tierstore_bin",
+    bins = "//crates/tierstore-node:bin",
+    main = "tierstore-node",
+)
+
+program(
+    name = "check_config",
+    bins = "//crates/tierstore-docs:bin",
+    main = "tierstore-docs-config",
+)
+
+program(
+    name = "examples_test",
+    bins = "//crates/tierstore-docs:bin",
+    main = "tierstore-docs-examples",
 )

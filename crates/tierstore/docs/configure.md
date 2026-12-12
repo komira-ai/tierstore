@@ -32,7 +32,7 @@ Everything else (the timeouts, the retries, the reconciler's intervals) is left 
 
 A hot tier on SSD and a cold tier on spinning disks, each an S3 bucket of its own store (MinIO, for instance), and no cache. The hot store is the fast one and the cold store the large one; tierstore writes new objects to the hot bucket, copies them to the cold bucket, and evicts them from the hot bucket as it fills.
 
-```toml run
+```toml
 [[interface]]
 type   = "s3"
 params = { addresses = ["192.0.2.10:9000"] }
@@ -74,7 +74,7 @@ One process on a machine that takes writes and keeps a disk cache, with no hot t
 
 Use it rather than the three tiers in one process when the hot tier would be on the drives the cache is on. There each object would be written to those drives twice (once for the cache, once for the hot tier, and read back for the copy to the cold tier), and the cache's reads would wait behind those writes. A hot tier helps a node only on drives of its own.
 
-```toml run
+```toml
 [[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:9300"] }
@@ -120,7 +120,7 @@ One process on a machine that owns the data and keeps a disk cache in front of i
 
 Here the hot and the cold tier are S3 buckets of one store that is reached through three storage endpoints. `endpoints` in place of `endpoint` makes each request go to the next address in turn, and a request whose connection to its address cannot be made goes to the next one, up to `server.s3_endpoint_attempts` addresses (3 by default, one try for each of the three here).
 
-```toml run
+```toml
 [[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:9300"] }
@@ -178,7 +178,7 @@ What to hold to in this shape:
 
 A cache node that owns no data: a read cache on local disk in front of tierstores that are storage nodes. The file has `[local_cache]` and `[cold_store]` and no `[hot_store]`; the cold store is the upstream, here the S3 fronts of two storage nodes that share their tiers, read with a read-only key.
 
-```toml run
+```toml
 [[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:9400"] }
@@ -222,7 +222,7 @@ cache  = true
 
 One process that serves the S3 front over a cold store and keeps nothing on its machine: `[cold_store]` with no `[hot_store]` and no `[local_cache]`. A write is in the cold store when it is acknowledged, a read goes to the cold store, and the process has no registration, lease or reconciler. It suits a front on a machine that must not hold data, in front of a cold store that other nodes write too.
 
-```toml run
+```toml
 [[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:9300"] }
@@ -251,7 +251,7 @@ hash   = "sha256"
 
 In an AWS account a tier signs with the credentials of an IAM role rather than a key in a file: `credential_source = "auto"` finds them as the AWS SDKs do, from the environment, a profile of the shared AWS files, a web identity token (EKS), the ECS or EKS Pod Identity endpoint, or the EC2 instance profile (IMDSv2), and renews them before they expire. [AWS credentials](configuration.md#aws-credentials) says what each source reads and in which order `auto` tries them; name one source in place of `auto` to use that one alone. A front over a cold bucket of AWS S3, on an EC2 instance whose role may read and write the bucket:
 
-```toml run
+```toml
 [[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:9300"] }
@@ -308,7 +308,7 @@ A cache node or a node with a cache keeps a key only if the longest `[[policy]]`
 
 Put `cache = true` only on prefixes of content-addressed data: objects whose key is their digest, which are never rewritten. A kept object is never checked against the upstream again, so a key that is overwritten would be served stale for as long as the cache holds it. (`local_cache.revalidate_after`, or a policy's own `revalidate_after`, adds a check of the tag for hits older than a time, `0s` for every hit; an object named by its hash is never checked. It is not in a release yet, see [limits](limits.md).) Leave the mutable prefixes (a ref, an index, a latest pointer) out; a prefix with no `cache = true` is read through to the upstream every time.
 
-```toml fragment ignore (a fragment of a file; only its keys are checked)
+```toml ignore (a fragment of a file; only its keys are checked)
 [[policy]]
 prefix = "data/"
 cache  = true
@@ -331,3 +331,70 @@ A key file is the access key id and the secret, in JSON or as two lines, owned b
 | `hot_store.credentials_file` and `cold_store.credentials_file` | tierstore's own requests to its stores, not a client's key (or none: in an AWS account a tier may take a role's credentials instead, `credential_source`) |
 
 On a cache node chained to storage nodes, `cold_store.credentials_file` holds a key that the storage nodes know. [Keys and roles](keys.md) says what each role may do, and covers the presigning, GC and scoped keys, rotation, and the file's forms.
+
+## Check a file before a start
+
+`tierstore --config <file> --check-config` reads the file as a start does, with the key files it names, and starts nothing: it prints nothing and exits 0 for a file a start would take, and prints the refusal and exits 2 for one it would refuse. A key this release does not know is no refusal: it prints the warning a start prints for it and exits 0 ([Keys this release does not know](configuration.md#keys-this-release-does-not-know)). [The flags of a run](configuration.md#the-flags-of-a-run) lists what it checks and what only a start finds.
+
+Here it checks a storage node's file in an empty directory. The file names its key file and its tiers by relative paths, read from the directory tierstore runs in, and the key file is written first, with no access for its group or others:
+
+```toml file=tierstore.toml group=check
+[[interface]]
+type   = "s3"
+params = { addresses = ["127.0.0.1:9000"] }
+
+[server]
+proxy_id        = "tierstore-1"
+bucket          = "tierstore"
+access_key_file = "access.key"
+
+[hot_store]
+kind   = "dir"
+path   = "hot"
+budget = "1GiB"
+
+[cold_store]
+kind = "dir"
+path = "cold"
+```
+
+```sh group=check
+umask 077
+printf 'AKIDEXAMPLE\nexample-secret-change-me\n' > access.key
+tierstore --config tierstore.toml --check-config
+```
+
+```output
+```
+
+A file the loader takes can still be one a start refuses. A bucket named like a probe path (`healthz`, `readyz`, `usagez` or `metricz`) is one: `--check-config` refuses it with the start's message and status 2.
+
+```toml file=probe.toml group=check
+[[interface]]
+type   = "s3"
+params = { addresses = ["127.0.0.1:9000"] }
+
+[server]
+proxy_id        = "tierstore-1"
+bucket          = "metricz"
+access_key_file = "access.key"
+
+[hot_store]
+kind   = "dir"
+path   = "hot"
+budget = "1GiB"
+
+[cold_store]
+kind = "dir"
+path = "cold"
+```
+
+```sh group=check exit=2
+tierstore --config probe.toml --check-config
+```
+
+```output stderr
+tierstore: server.bucket "metricz" is the name of a probe path
+```
+
+Whole files to start from, each loaded by the build of these pages as a start loads it and held to the output written beside it: [a storage node over two directories](../config-examples/storage-node/tierstore.toml), [a cache node in front of two storage nodes](../config-examples/cache-node/tierstore.toml), and [a file with a key of a later release](../config-examples/key-of-a-later-release/tierstore.toml), which loads with one warning.

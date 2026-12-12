@@ -421,8 +421,8 @@ entry holding the budget is in use. The limit shows 18446744073709551615 (`usize
 with no read path shows the families at 0, with the limit. The evictor's pass keeps 1024 entries
 open when nothing uses them, and lets go of the least recently used past those, at most 64 a pass.
 A refused open is logged as a warning, the first and each after it whose count is a power of two
-(`a pack's entry was not opened: <pack>: not opened: descriptors: budget <n>, held <n> (<n> in
-use), needed <n>: every item that holds it is in use`, with the count, `refused`, as a field).
+(`a pack's entry was not opened: <pack>: not opened: descriptors: budget <n>, held <n> (<n> in use), needed <n>: every item that holds it is in use`,
+with the count, `refused`, as a field).
 
 | name | type | labels | value |
 |---|---|---|---|
@@ -812,8 +812,8 @@ one percent is said on stderr. Nothing refuses for `cache_disk`: the evictor mak
 The read path's admission of whole trees charges a fourth resource, `cache_reserved`: the bytes a
 tree's `Prepare` reserves (the cells it needs less those present), held until the tree is released,
 all in use. Its budget is the budget of `packs-v2/`, and reservations may hold 900 thousandths of
-it; a tree past that is refused with the manager's refusal, `cache_reserved: budget <n>, held <n>
-(<n> in use), needed <n>: every item that holds it is in use`, counted in
+it; a tree past that is refused with the manager's refusal,
+`cache_reserved: budget <n>, held <n> (<n> in use), needed <n>: every item that holds it is in use`, counted in
 `tierstore_resource_refusals_total{resource="cache_reserved"}` as well as in
 the cache's `admission_refusals_total{reason="budget"}`. The two accounts are never summed: the
 cache's bytes count only as room the device can give a reservation.
@@ -1155,9 +1155,9 @@ overlap, so their seconds add up to more than the attach took.
 What they do not count: a report that was lost, as a `started` is lost (above); a lookup of a tree
 that was attached already; a placement's tree, which is read whole with no manifest. Each attach is
 also said on stderr, with the levels of the read, the fills of each and the slowest of them, and
-the `fill-tree` if the read asked one: `tierstore fs: lookup of <digest>: ok in 12 ms; 40
-manifests: 40 from the cache, 0 filled, 0 not had; 4 levels; fills by level: 0 0 0 0, slowest ms
-by level: 0 0 0 0; fill-tree ok in 9 ms, 8 ms at the node, fills by level: 1 1 1 0`. Any other answer
+the `fill-tree` if the read asked one:
+`tierstore fs: lookup of <digest>: ok in 12 ms; 40 manifests: 40 from the cache, 0 filled, 0 not had; 4 levels; fills by level: 0 0 0 0, slowest ms by level: 0 0 0 0; fill-tree ok in 9 ms, 8 ms at the node, fills by level: 1 1 1 0`.
+Any other answer
 is said as `fill-tree failed in <ms> ms: <words>`.
 
 The share of the manifests read that needed a fill of the read's own, over an hour (a manifest the

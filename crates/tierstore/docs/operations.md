@@ -328,7 +328,7 @@ A release that has the outbox but not the report warns of `local_cache.outbox.st
 
 A node that answered a write at `page` or `disk` holds the only copy of it until the upstream has it. If its disk is lost, the upstream cannot tell a write that was never made from one that was acknowledged and lost, so the node says what it holds: it publishes a report to its upstream, and a person reads it. The report is on when `local_cache.outbox.state_prefix` is set (a prefix of keys of the upstream that ends in `/`, such as `spill-state/`); without it the node writes no report, as before. Until the node claims of `docs/design/write-behind-ownership.md` land, the report is under `nodes/unclaimed/` (below), so a `state_prefix` must be one node's own: two nodes with the same `state_prefix` would write the same objects. A later release moves the report under the node's id.
 
-```toml fragment ignore (a fragment of a file; only its keys are checked)
+```toml ignore (a fragment of a file; only its keys are checked)
 [local_cache.outbox]
 path = "/var/lib/tierstore-outbox"
 budget = "20GiB"
