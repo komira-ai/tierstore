@@ -404,17 +404,14 @@ fn a_scratch_directory_that_is_a_file_fails_the_run_at_the_directory_upstream() 
 }
 
 #[test]
-fn a_node_directory_that_cannot_be_made_fails_the_run_naming_the_cache_and_removes_the_files() {
-    let d = dir("ack-node");
+fn what_an_earlier_run_left_is_removed_before_the_run_and_does_not_fail_it() {
+    let d = dir("ack-left");
     let work = d.path().join("ack-run");
     std::fs::create_dir_all(&work).unwrap();
-    let node = work.join("node");
-    std::fs::write(&node, "x").unwrap();
-    let err = run(&[], Upstream::Dir, d.path(), &clock()).unwrap_err();
-    assert!(
-        matches!(&err, Error::Net(m) if m.starts_with(&format!("the cache in {}", node.join("cache").display()))),
-        "{err}"
-    );
+    // A file where the node's directory goes would fail the cache's open if it were kept.
+    std::fs::write(work.join("node"), "x").unwrap();
+    let rows = run(&[], Upstream::Dir, d.path(), &clock()).unwrap();
+    assert_eq!(rows, Vec::new());
     assert!(!work.exists());
 }
 

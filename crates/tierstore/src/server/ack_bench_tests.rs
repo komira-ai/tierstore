@@ -89,11 +89,13 @@ async fn a_put_at_hot_is_answered_hot_and_is_in_the_upstream_before_any_flush() 
 
 #[tokio::test]
 async fn a_create_only_put_of_a_name_put_before_is_answered_412_naming_its_key() {
+    // At `hot` the upstream holds the first put when it is answered, so the second is refused by
+    // the upstream's own create-only check whatever the copier has done meanwhile.
     let rig = Rig::new("ack-bench-exists");
-    let first = rig.put("c", AckLevel::Disk, true, b"one").await;
-    assert_eq!(first.expect("answered"), Some(AckLevel::Disk));
+    let first = rig.put("c", AckLevel::Hot, true, b"one").await;
+    assert_eq!(first.expect("answered"), Some(AckLevel::Hot));
     let error = rig
-        .put("c", AckLevel::Disk, true, b"two")
+        .put("c", AckLevel::Hot, true, b"two")
         .await
         .expect_err("a refusal");
     match error {
