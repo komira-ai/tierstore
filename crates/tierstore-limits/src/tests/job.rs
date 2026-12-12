@@ -6,7 +6,7 @@ use std::sync::Arc;
 use super::held;
 use super::queue::{d, manager};
 use super::task::{GiveUp, Held, Task, never};
-use crate::Resource::{Descriptors, Memory};
+use crate::Resource::{CacheDisk, Descriptors, Memory};
 use crate::{Charge, Manager, Refusal, Why};
 
 /// A job that fits is admitted at once with all it needs, and grows no more: a part that comes
@@ -222,4 +222,82 @@ fn a_dropped_admission_leaves_its_queue_and_its_job_grows_no_more() {
         Task::new(m.admit(&ten, never())).ready().unwrap().charge(),
         ten
     );
+}
+
+/// A job granted while it waited, whose admission has not yet returned its grant, grows no more:
+/// the grant holds what it needed when it was granted, and a part that comes after is the caller's
+/// to admit or refuse. Catches a part added to a request already granted, which its grant would
+/// never hold.
+#[test]
+fn a_job_granted_but_not_yet_answered_grows_no_more() {
+    let m = manager(100);
+    let hold = m.try_reserve(&d(100)).unwrap();
+    let job = m.job(&d(30));
+    let mut waiting = Task::new(job.admit(never()));
+    waiting.pending();
+    drop(hold);
+    assert!(!job.grow(&d(1)));
+    assert_eq!(job.charge(), d(30));
+    assert_eq!(waiting.ready().unwrap().charge(), d(30));
+}
+
+/// A grown head woken to make room that gives up while its room is being made is refused `waited
+/// out` with all it needed, and leaves its queue. Catches a head that waits for its room-making
+/// past its deadline.
+#[test]
+fn a_grown_head_giving_up_while_its_room_is_made_is_refused_with_all_it_needed() {
+    let runner = Arc::new(Held::default());
+    let m = Manager::builder()
+        .budget(Descriptors, 100, "test")
+        .blocking(Arc::clone(&runner) as Arc<dyn crate::Blocking>)
+        .build();
+    let hold = m.try_reserve(&d(90)).unwrap();
+    let job = m.job(&d(20));
+    let give_up = GiveUp::new();
+    let mut waiting = Task::new(job.admit(give_up.future()));
+    waiting.pending();
+    runner.run_all();
+    waiting.pending();
+    assert_eq!(m.waiting(Descriptors), (1, 20));
+    assert!(job.grow(&d(5)));
+    waiting.pending();
+    assert_eq!(
+        runner.held(),
+        1,
+        "the head makes room for what it needs now"
+    );
+    give_up.fire();
+    let refused = waiting.ready().unwrap_err();
+    let want = Refusal {
+        resource: Descriptors,
+        budget: 100,
+        held: 90,
+        needed: 25,
+        in_use: 90,
+        why: Why::WaitedOut,
+    };
+    assert_eq!(refused, want);
+    assert_eq!(m.waiting(Descriptors), (0, 0));
+    runner.run_all();
+    drop(hold);
+}
+
+/// A waiting head whose room came with no pass to grant it (a hold made a fixed lease, which on
+/// an account of holds is no longer in use) is granted by its own growth, with all it needs.
+/// Catches a grown head left waiting though the pass its growth runs finds it fits.
+#[test]
+fn a_head_that_fits_once_grown_is_granted_in_place() {
+    let m = Manager::builder().budget(CacheDisk, 1000, "test").build();
+    m.count_holds(CacheDisk);
+    let hold = m.try_reserve(&Charge::of(CacheDisk, 800)).unwrap();
+    let job = m.job(&Charge::of(CacheDisk, 100));
+    let mut waiting = Task::new(job.admit(never()));
+    waiting.pending();
+    let fixed = hold.into_fixed();
+    assert_eq!(waiting.wakes(), 0);
+    assert!(job.grow(&Charge::of(CacheDisk, 50)));
+    let got = waiting.ready().unwrap();
+    assert_eq!(got.charge(), Charge::of(CacheDisk, 150));
+    assert_eq!(m.waiting(CacheDisk), (0, 0));
+    drop((got, fixed));
 }
