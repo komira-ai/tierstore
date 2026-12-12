@@ -20,9 +20,10 @@ use tracing::subscriber::with_default;
 
 use super::super::hold::{Taken, Trace};
 use super::super::layout::{Origin, Sidecar, data_path, digits_of, leaves, meta_path, name_of};
+use super::super::metrics::Counters;
 use super::super::testing::{Rig, age, digest, pattern};
 use super::super::{LocalCache, Tick};
-use super::SETTLED_MS;
+use super::{SETTLED_MS, open_index};
 use crate::server::build_info::stderr_log::LineLog;
 use crate::{Backend, Clock, Op};
 
@@ -512,6 +513,55 @@ async fn the_open_and_the_take_say_what_they_read_and_how_long_it_took() {
                  them read from 0 of {dirs} directories of objects (the rest as the open read \
                  them), 0 entries by extents; the stores beside it read the directory in 7 ms of \
                  that; the saved index was not loaded: there is none"
+            ),
+        ]
+    );
+}
+
+/// Asserts the line the open of a cache that may write to its directory says on stderr, word for
+/// word, on a clock the test moves a second at each of its readings: the parts of the open in
+/// order, each with the time it took, then the whole time. With no saved index the open reads the
+/// directory, and the line names the read of the saved index, the emptying of `.stage/`, the read
+/// of `obj/`, that of `extents-v1/` and the making of the index; with a saved index that holds
+/// what the directory does, it names the read of the saved index, `.stage/` and the index, and no
+/// read of `obj/`. Catches a part left out or said in another order, a part timed from another
+/// point, and a whole time that is not the sum of its parts.
+#[tokio::test]
+async fn the_writable_open_says_how_long_each_of_its_parts_took() {
+    let keys = keys(3);
+    let rig = filled("tscache-rescan-parts", &keys).await;
+    let clock = Ticking {
+        now: AtomicU64::new(LATER_MS),
+        step: AtomicU64::new(1000),
+    };
+    let (root, counters) = (rig.config.path.clone(), Counters::default());
+    let lines = Lines::default();
+    let opened = with_default(LineLog::new(lines.clone(), Level::INFO), || {
+        open_index(&rig.config, &counters, &clock, true).unwrap()
+    });
+    assert!(!opened.loaded);
+    assert_eq!(opened.index.len(), 3);
+
+    rig.cache.inner.save_index(true);
+    let opened = with_default(LineLog::new(lines.clone(), Level::INFO), || {
+        open_index(&rig.config, &counters, &clock, true).unwrap()
+    });
+    assert!(opened.loaded);
+    assert_eq!(opened.index.len(), 3);
+    let path = root.display();
+    assert_eq!(
+        lines.of(&root),
+        [
+            format!(
+                "tierstore: local cache at {path}: read the directory: 3 objects and 0 entries by \
+                 extents in 6000 ms (the saved index 1000 ms, .stage/ 1000 ms, obj/ 1000 ms, \
+                 extents-v1/ 1000 ms, the index 1000 ms); the saved index was not loaded: there \
+                 is none"
+            ),
+            format!(
+                "tierstore: local cache at {path}: loaded the saved index: 3 objects and 0 \
+                 entries by extents in 4000 ms (the saved index 1000 ms, .stage/ 1000 ms, the \
+                 index 1000 ms); their files are checked at their first use and behind the serving"
             ),
         ]
     );
