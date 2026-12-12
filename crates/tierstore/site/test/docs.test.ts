@@ -11,7 +11,7 @@ import { join, relative, sep } from 'node:path';
 import { test } from 'node:test';
 import { buildSite } from '../tools/build';
 import { listFiles } from '../tools/check-dist';
-import { isGenerated, loadDocs, renderMarkdown, slug } from '../tools/docs';
+import { type Doc, fromDocs, isGenerated, loadDocs, rawMarkdown, renderMarkdown, slug } from '../tools/docs';
 import { guideStems } from '../tools/manifest';
 import { buildReal, copyTree, DOCS, REPO, scratch, SITE } from './support';
 
@@ -102,6 +102,31 @@ test('a link to a page of the guide is a link when the page is there and its lab
   assert.match(without.body, /See the metrics and <a href="\/docs\/keys\/#rotation">keys<\/a>\./);
   const withIt = renderMarkdown(`# T\n\n${md}`, new Set(['keys', 'metrics']));
   assert.match(withIt.body, /<a href="\/docs\/metrics\/#names">the metrics<\/a>/);
+});
+
+test('a link is read from the directory of its page: an example names another as a sibling and a page of docs/ one level up, and a file of the crate is its address on GitHub', () => {
+  const known = new Set(['operations', 'examples/a', 'examples/b']);
+  const from = (stem: string, md: string): string => renderMarkdown(`# T\n\n${md}\n`, known, 'a page', stem).body;
+  assert.match(from('examples/a', '[b](b.md) [ops](../operations.md#store)'), /<a href="\/docs\/examples\/b\/">b<\/a> <a href="\/docs\/operations\/#store">ops<\/a>/);
+  assert.match(from('operations', '[a](examples/a.md)'), /<a href="\/docs\/examples\/a\/">a<\/a>/);
+  assert.match(from('operations', '[f](../config-examples/node/tierstore.toml)'), /<a href="https:\/\/github\.com\/komira-ai\/tierstore\/blob\/main\/crates\/tierstore\/config-examples\/node\/tierstore\.toml">f<\/a>/);
+  assert.match(from('examples/a', '[f](../../config-examples/node/expected.txt)'), /blob\/main\/crates\/tierstore\/config-examples\/node\/expected\.txt">f/);
+  // Read from docs/, an example's sibling is no page of the guide; a .md outside docs/, a file outside the crate and a
+  // file of the crate with an anchor are not read.
+  assert.match(from('operations', '[b](b.md)'), /<p>b<\/p>/);
+  assert.throws(() => from('operations', '[r](../README.md)'), /only https links/);
+  assert.throws(() => from('operations', '[r](../../README.md)'), /only https links/);
+  assert.throws(() => from('operations', '[f](../config-examples/node/tierstore.toml#x)'), /only https links/);
+  assert.equal(fromDocs('examples/a', '../../x/./y.toml'), '../x/y.toml');
+  assert.equal(fromDocs('', '../../y.toml'), '../../y.toml');
+});
+
+test('the served Markdown keeps the links between pages as written and names a file of the crate by its address on GitHub', () => {
+  const doc = (stem: string, md: string): Doc => ({ stem, md, ...renderMarkdown(md, new Set(['operations', 'examples/a']), 'a page', stem) });
+  const md = '# T\n\n[ops](../operations.md#store) and [f](../../config-examples/node/tierstore.toml).\n';
+  assert.equal(rawMarkdown(doc('examples/a', md)), '# T\n\n[ops](../operations.md#store) and [f](https://github.com/komira-ai/tierstore/blob/main/crates/tierstore/config-examples/node/tierstore.toml).\n');
+  const top = '# T\n\n[a](examples/a.md) and [web](https://tierstore.dev/docs/).\n';
+  assert.equal(rawMarkdown(doc('operations', top)), top);
 });
 
 test('text is escaped, in prose, code, tables and fences; a quote in a link target cannot leave its attribute', () => {

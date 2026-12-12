@@ -1,0 +1,114 @@
+//! The programs the build of the documentation runs over the configuration files it shows
+//! (`crates/tierstore/docs.toml`, built by `crates/tierstore/BUCK`'s `docs_site`). Each loads a
+//! file as a start loads it, through [`Cli::check_config_text`], and reads none of the files it
+//! names, so a page's file may name key files and directories of a real host.
+//!
+//! - [`config_block`] (`tierstore-docs-config FILE DIR`) is the runner the build binds to the
+//!   TOML blocks of the pages (`[code.runner] toml = "tierstore-config"`): docblocks writes a
+//!   block's text to `FILE` and runs it in `DIR`. It exits 0 and prints nothing when the file
+//!   loads and has no key this release does not know; else it prints what a start prints (the
+//!   warnings, or the refusal) on stderr and exits 1 for warnings, 2 for a refusal. A block a page
+//!   shows is a file an operator may copy: a key this release would ignore is a fault there.
+//! - [`examples`] (`tierstore-docs-examples FILE...`) is the test of the example files
+//!   (`crates/tierstore/config-examples`, the `doc_examples` target `examples`): each `FILE` is a
+//!   `tierstore.toml`, and its [`verdict`] must equal the `expected.txt` beside it, written by
+//!   hand. It prints each difference on stderr and exits 1 if there is one.
+//!
+//! The real `tierstore --config FILE --check-config`, which also reads the key files, runs in a
+//! block of `docs/configure.md`, on a file whose key file the block before it writes.
+
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::Path;
+
+use tierstore::server::cli::Cli;
+
+/// The name of the expected file beside each example's `tierstore.toml`.
+pub const EXPECTED: &str = "expected.txt";
+
+/// What the loader says of the file `text`, as an expected file holds it: `exit 0` and the
+/// warning of each key this release does not know, one to a line, or `exit 2` and the refusal a
+/// start prints (`tierstore: <message>`); each line ends in a newline.
+#[must_use]
+pub fn verdict(text: &str) -> String {
+    let (status, lines) = match Cli::check_config_text(text) {
+        Ok(warnings) => (0, warnings),
+        Err(why) => (2, vec![format!("tierstore: {why}")]),
+    };
+    let mut out = format!("exit {status}\n");
+    for line in lines {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+/// `tierstore-docs-config FILE DIR`: the runner of a TOML block, whose text docblocks wrote to
+/// `FILE` (`DIR` is the block's directory, which it does not use). Writes what a start would
+/// print to `stderr`; the exit status is 0 for a file that loads with no warning, 1 for one with a
+/// warning, 2 for a refused file, a file that cannot be read, or arguments that are not two.
+pub fn config_block(args: &[OsString], stderr: &mut dyn Write) -> u8 {
+    let [file, _dir] = args else {
+        say(stderr, "usage: tierstore-docs-config FILE DIR\n");
+        return 2;
+    };
+    let text = match read(Path::new(file)) {
+        Ok(text) => text,
+        Err(why) => {
+            say(stderr, &why);
+            return 2;
+        }
+    };
+    let verdict = verdict(&text);
+    let (status, said) = verdict.split_once('\n').unwrap_or_default();
+    say(stderr, said);
+    match status {
+        "exit 0" if said.is_empty() => 0,
+        "exit 0" => 1,
+        _ => 2,
+    }
+}
+
+/// `tierstore-docs-examples FILE...`: each `FILE` an example's `tierstore.toml`, whose
+/// [`verdict`] must equal the [`EXPECTED`] file beside it byte for byte. Writes each difference,
+/// and each file that cannot be read, to `out`; the exit status is 0 when every example matched,
+/// 1 when one did not, 2 when no file is given.
+pub fn examples(args: &[OsString], out: &mut dyn Write) -> u8 {
+    if args.is_empty() {
+        say(out, "usage: tierstore-docs-examples FILE...\n");
+        return 2;
+    }
+    let mut failed = false;
+    for file in args {
+        let file = Path::new(file);
+        let expected_file = file.with_file_name(EXPECTED);
+        let wrong = match (read(file), read(&expected_file)) {
+            (Ok(text), Ok(expected)) => {
+                let found = verdict(&text);
+                (found != expected).then(|| {
+                    format!(
+                        "{}: the loader says\n{found}and {} holds\n{expected}",
+                        file.display(),
+                        expected_file.display()
+                    )
+                })
+            }
+            (Err(why), _) | (_, Err(why)) => Some(why),
+        };
+        if let Some(wrong) = wrong {
+            say(out, &wrong);
+            failed = true;
+        }
+    }
+    u8::from(failed)
+}
+
+/// The text of the file at `path`, or the line that says why it cannot be read.
+fn read(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|why| format!("cannot read {}: {why}\n", path.display()))
+}
+
+/// Writes `text` to `out`; a stream that cannot be written to has no one to tell.
+fn say(out: &mut dyn Write, text: &str) {
+    out.write_all(text.as_bytes()).ok();
+}

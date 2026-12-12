@@ -10,7 +10,7 @@ required.
 
 ## What it builds
 
-`buck2 build //:ci //:mojo`. `//:ci` is, for every member of the workspace, its `:fmt` (the pinned `rustfmt --check`
+`buck2 build //:ci //:mojo //:docs`. `//:ci` is, for every member of the workspace, its `:fmt` (the pinned `rustfmt --check`
 over the files `cargo fmt` reads, with `rustfmt.toml`), its `:lint` (clippy over the library, the
 binaries and every test target, with `[workspace.lints]` and `clippy.toml`, warnings as errors)
 and, for the members not listed below, its `:test`. A test target runs as a build action: its
@@ -18,7 +18,12 @@ and, for the members not listed below, its `:test`. A test target runs as a buil
 tests passed on byte-identical inputs. `//:mojo` (the root `BUCK`) is every Mojo package under `src/`,
 built with komira's Mojo rules (komira is the git external cell `komira`, pinned by commit in `.buckconfig`;
 `docs/design/mojo-tierstore.md`, section 4.2): a package is made only once each of its tests and its
-README's examples passed, each run as a build action, like a test target above. The summary line must read
+README's examples passed, each run as a build action, like a test target above. `//:docs` (the root `BUCK`) is
+the documentation site of `crates/tierstore/docs.toml`, through buildrules' `docs_site` (`crates/tierstore/BUCK`): the
+site, `dist`, is made only once every block of its pages that runs passed (the TOML blocks loaded by
+`crates/tierstore-docs`, the `sh` blocks run with the `tierstore` built from this commit), every link resolved and
+every example file of `crates/tierstore/config-examples` matched its expected file, and `docsite check-dist` passed on
+it; `dist` stays in `buck-out` and is published by no build. The summary line must read
 `Commands: N (cached: N, remote: N, local: 0)`: no action ran on the runner. `farm.yml` first runs
 `cargo xtask farm-check` (`crates/xtask/src/farm.rs`), which refuses to go on without the farm's
 worker property set, then the build through komira's buck2-farm action (below), which fails a
@@ -138,7 +143,7 @@ neither. Then:
 
 ```sh
 buck2 build //crates/tierstore-format:test    # one crate's tests
-buck2 build //:ci //:mojo                     # what farm.yml builds
+buck2 build //:ci //:mojo //:docs                     # what farm.yml builds
 buck2 log what-failed                         # the failing actions and their commands
 ```
 
@@ -162,7 +167,7 @@ starts that holds a write scope (AGENTS.md, B10 of this repository). The workflo
 scope and `contents: read`; the exact `if:` that skips a fork's pull request (which gets no OIDC
 token) and Dependabot's; farm-connect's inputs exactly the variables above, and farm-connect the
 two actions (with buck2-farm) pinned by commit with no version comment, in this file alone; the
-build of `//:ci //:mojo` through buck2-farm with exactly its three inputs, after the farm check, after
+build of `//:ci //:mojo //:docs` through buck2-farm with exactly its three inputs, after the farm check, after
 farm-connect, after the build of the action's tool from komira's sources, all at one komira commit;
 after the build, in order, the four steps that offer the sync patch (above), each word for word;
 and the triggers, one job and one runner. It does not fix the job's other steps, each of which could ask for the token: a change to

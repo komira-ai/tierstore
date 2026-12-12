@@ -1,0 +1,92 @@
+# The documentation site of tierstore: the pages of crates/tierstore/docs, written by hand, for the docs tools of buildrules (the
+# docs_site `docs` of crates/tierstore/BUCK; buildrules' tools/docs/README.md has every key). Its paths are relative to the repository.
+#
+# It sits in crates/tierstore, beside docs/, because docs_site reads the pages of the package that calls it and a glob does not go into a
+# package below: the pages are files of this package (crates/tierstore has a BUCK file), and the repository's README.md, a file of the
+# root package, is not a page of the site, as it is not one of the site the TypeScript generator of site/ builds.
+#
+# Each TOML block of a page that runs is a whole file, loaded by the runner `tierstore-config` (crates/tierstore-docs) as a start loads
+# it, and refused if it has a key this release does not know; `docs/configure.md` runs `tierstore --config FILE --check-config` itself,
+# with the tool `tierstore`. The files under config-examples/ are tested by the doc_examples target `examples`.
+schema = 1
+name = "tierstore"
+summary = "tierstore is an open source S3 server in front of a small, fast store and a large, cheap one."
+domain = "tierstore.dev"
+repo = "https://github.com/komira-ai/tierstore"
+license = "Apache-2.0"
+lang = "en"
+home = "crates/tierstore/docs/index.md"
+
+[pages]
+roots = ["crates/tierstore/docs"]
+
+[[section]]
+name = "Start"
+pages = [
+    "crates/tierstore/docs/index.md",
+    "crates/tierstore/docs/overview.md",
+    "crates/tierstore/docs/install.md",
+]
+
+[[section]]
+name = "Guide"
+pages = [
+    "crates/tierstore/docs/configure.md",
+    "crates/tierstore/docs/configuration.md",
+    "crates/tierstore/docs/keys.md",
+    "crates/tierstore/docs/limits.md",
+    "crates/tierstore/docs/operations.md",
+    "crates/tierstore/docs/metrics.md",
+    "crates/tierstore/docs/clients.md",
+    "crates/tierstore/docs/troubleshooting.md",
+    "crates/tierstore/docs/update-hook.md",
+]
+
+# Each example page holds the whole file of its node, which the runner loads.
+[[section]]
+name = "Examples"
+pages = [
+    "crates/tierstore/docs/examples/directory-as-bucket.md",
+    "crates/tierstore/docs/examples/cache-in-front-of-s3.md",
+    "crates/tierstore/docs/examples/cache-hot-cold.md",
+]
+blocks = "run"
+
+# How tierstore works inside, and the formats a client of the mount writes: pages a reader of the guide does not need first.
+[[section]]
+name = "Optional"
+optional = true
+pages = [
+    "crates/tierstore/docs/tree-manifest.md",
+    "crates/tierstore/docs/handover.md",
+    "crates/tierstore/docs/mount-provider.md",
+    "crates/tierstore/docs/request-paths.md",
+    "crates/tierstore/docs/s3-front.md",
+]
+
+[code]
+timeout_secs = 60
+
+[code.runner]
+toml = "tierstore-config"
+
+# Each block of these languages is marked `ignore (reason)` on its page too; the reason here is why the build has no runner for it.
+[code.skip]
+go = "A client of another language: the build has no Go toolchain."
+java = "A client of another language: the build has no Java toolchain."
+js = "A client of another language: the build has no Node runtime."
+promql = "The queries need a live Prometheus scraping a running server."
+python = "A client of another language: the build has no Python runtime."
+rust = "A client snippet: it needs a crate of its own and the network."
+yaml = "A Prometheus scrape configuration: it needs a live Prometheus."
+
+[examples]
+roots = ["crates/tierstore/config-examples"]
+
+[[binding]]
+name = "tierstore"
+kind = "command"
+
+[[binding]]
+name = "tierstore-config"
+kind = "runner"

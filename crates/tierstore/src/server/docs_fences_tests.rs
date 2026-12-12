@@ -1,20 +1,23 @@
 //! The fence lines of the README and of every page of the guide: each fenced block says what the
-//! build does with it.
+//! build does with it, in the words of the docs tools' fence reader (docblocks, which builds the
+//! site of `crates/tierstore/docs.toml`).
 //!
 //! A fence line is the language and then its attributes (`toml file=tierstore.toml group=quick`,
 //! `sh ignore (needs the aws CLI and a running tierstore)`). A block in a language that makes no
-//! claim a program could check (`text`, `message`, `output`, `diagram`) takes no attribute. A block
-//! in a language the build can check or run says one of:
+//! claim a program could check (`text`, `message`, `diagram`) takes no attribute, and an `output`
+//! block, what the block before it prints, takes none but `stderr`. A block in a language the build
+//! checks or runs (`json`, `sh`, `toml`) runs as it is, or says one of:
 //!
-//! - `run`: the build runs or checks it;
 //! - `file=PATH`: the build writes it to `PATH`, relative and inside the block's directory;
-//! - `group=NAME`: the blocks of one page with the same name share one directory, in page order,
-//!   so a command can read a file an earlier block wrote; a group has at least two blocks;
-//! - `ignore (reason)`: the build does not run it, for the reason given, of 8 to 160 characters.
+//! - `ignore (reason)`: the build does not run it, for the reason given, of 8 to 160 characters;
 //!
-//! `run` goes with neither `file=` nor `ignore`, and `file=` not with `ignore`. Besides `run`, a
-//! `toml` block may have the marks `docs_tests` reads: `fragment` (only its keys are checked) and
-//! `linux` (it loads on Linux alone). A `mermaid` block is refused: a picture is a `diagram` block,
+//! and may say `group=NAME` (the blocks of one page with the same name share one directory, in
+//! page order, so a command can read a file an earlier block wrote; a group has at least two
+//! blocks) and, if it runs, `exit=N` (the status it must exit with, 0 to 255). A `toml` block is
+//! ignored only as a fragment of a file, with the reason [`FRAGMENT`]: `docs_tests` checks the keys
+//! of a fragment and loads every other `toml` block as a whole file. A block in a language the
+//! build has no runner for (`go`, `java`, `js`, `promql`, `python`, `rust`, `yaml`) says
+//! `ignore (reason)` and nothing else. A `mermaid` block is refused: a picture is a `diagram` block,
 //! whose text GitHub shows as written. A link of a page into an `examples/` directory names a file
 //! that exists, so a page can show a long example as a link to its file.
 //!
@@ -26,15 +29,16 @@ use std::path::{Path, PathBuf};
 use super::{docs_dir, links_in, read_docs};
 
 /// The languages whose blocks make no claim a program could check; they take no attribute.
-const TEXT_LANGS: &[&str] = &["diagram", "message", "output", "text"];
+const TEXT_LANGS: &[&str] = &["diagram", "message", "text"];
 
-/// The languages whose blocks the build can check or run; each says what the build does with it.
-const RUN_LANGS: &[&str] = &[
-    "go", "java", "js", "json", "promql", "python", "rust", "sh", "toml", "yaml",
-];
+/// The languages whose blocks the build checks or runs.
+const RUN_LANGS: &[&str] = &["json", "sh", "toml"];
 
-/// The marks a `toml` block may have besides `run` (see `docs_tests`).
-const TOML_MARKS: &[&str] = &["fragment", "linux"];
+/// The languages the build has no runner for (`[code.skip]` of `docs.toml`): each block is ignored.
+const SKIPPED_LANGS: &[&str] = &["go", "java", "js", "promql", "python", "rust", "yaml"];
+
+/// The reason of the `ignore` of a `toml` block that is a fragment of a file, not a whole file.
+pub(in crate::server) const FRAGMENT: &str = "a fragment of a file; only its keys are checked";
 
 /// The fewest and the most characters the reason of an `ignore` may have.
 const REASON_CHARS: std::ops::RangeInclusive<usize> = 8..=160;
@@ -43,19 +47,25 @@ const REASON_CHARS: std::ops::RangeInclusive<usize> = 8..=160;
 #[derive(Debug, Default)]
 pub(in crate::server) struct Info {
     pub(in crate::server) lang: String,
-    /// The bare words after the language: `run` and the marks.
+    /// The bare words after the language (`stderr` of `output stderr`).
     words: Vec<String>,
     file: Option<String>,
     group: Option<String>,
+    exit: Option<String>,
     /// The reason of `ignore (reason)`.
     ignore: Option<String>,
 }
 
 impl Info {
-    /// Whether the fence line has the bare word `word` (`fragment` of `toml fragment`); a word of
-    /// the reason of an `ignore` is not one.
-    pub(in crate::server) fn has(&self, word: &str) -> bool {
-        self.words.iter().any(|w| w == word)
+    /// Whether the block is a `toml` fragment: ignored with the reason [`FRAGMENT`].
+    pub(in crate::server) fn is_fragment(&self) -> bool {
+        self.lang == "toml" && self.ignore.as_deref() == Some(FRAGMENT)
+    }
+
+    /// Whether the build runs the block: a block in a language it checks or runs that is neither
+    /// written to a file nor ignored.
+    fn runs(&self) -> bool {
+        RUN_LANGS.contains(&self.lang.as_str()) && self.file.is_none() && self.ignore.is_none()
     }
 }
 
@@ -97,6 +107,7 @@ pub(in crate::server) fn read_info(info: &str) -> Result<Info, String> {
             }
             Some(("file", value)) => (&mut out.file, value),
             Some(("group", value)) => (&mut out.group, value),
+            Some(("exit", value)) => (&mut out.exit, value),
             Some(_) => return Err(format!("`{word}` is not an attribute of a fence")),
         };
         if value.is_empty() || slot.replace(value.to_owned()).is_some() {
@@ -112,6 +123,12 @@ fn reason_problem(reason: &str) -> Option<String> {
         .then(|| format!("the reason of `ignore` has {chars} characters, not 8 to 160"))
 }
 
+/// Whether `exit` is a status a block may exit with: a decimal number from 0 to 255 without a
+/// leading zero.
+fn is_status(exit: &str) -> bool {
+    exit.parse::<u8>().is_ok_and(|n| n.to_string() == exit)
+}
+
 /// What is wrong with the fence line `info`, if anything: what the build does with its block is
 /// not said, or not said once.
 fn decision_problem(info: &str) -> Option<String> {
@@ -120,44 +137,55 @@ fn decision_problem(info: &str) -> Option<String> {
         Err(why) => return Some(why),
     };
     let lang = info.lang.as_str();
-    let run = info.has("run");
     let ignored = info.ignore.is_some();
-    let bare = info.words.is_empty() && info.file.is_none() && info.group.is_none() && !ignored;
+    let attributes = info.file.is_some() || info.group.is_some() || info.exit.is_some();
     if lang.is_empty() {
         return Some("a fence with no language".to_owned());
     }
     if TEXT_LANGS.contains(&lang) {
+        let bare = info.words.is_empty() && !attributes && !ignored;
         return (!bare).then(|| format!("a `{lang}` block makes no claim and takes no attribute"));
+    }
+    if lang == "output" {
+        let stream = info.words.is_empty() || info.words == ["stderr"];
+        return (!stream || attributes || ignored)
+            .then(|| "an `output` block takes no attribute but `stderr`".to_owned());
+    }
+    if SKIPPED_LANGS.contains(&lang) {
+        return match &info.ignore {
+            Some(reason) if info.words.is_empty() && !attributes => reason_problem(reason),
+            _ => Some(format!(
+                "a `{lang}` block is not run by the build: it says ignore (reason) alone"
+            )),
+        };
     }
     if !RUN_LANGS.contains(&lang) {
         return Some(format!("`{lang}` is not a language the build knows"));
     }
-    let marks: &[&str] = if lang == "toml" { TOML_MARKS } else { &[] };
-    if let Some(word) = info
-        .words
-        .iter()
-        .find(|w| *w != "run" && !marks.contains(&w.as_str()))
-    {
+    if let Some(word) = info.words.first() {
         return Some(format!("`{word}` is not an attribute of a `{lang}` block"));
     }
-    if !run && info.file.is_none() && info.group.is_none() && !ignored {
-        return Some(format!(
-            "a `{lang}` block says none of run, file=, group= and ignore (reason)"
-        ));
+    if info.file.is_some() && ignored {
+        return Some("a block is written to a file or ignored: one of them".to_owned());
     }
-    if [run, info.file.is_some(), ignored]
-        .iter()
-        .filter(|d| **d)
-        .count()
-        > 1
-    {
-        return Some("a block is run, written to a file or ignored: one of them".to_owned());
+    if let Some(exit) = &info.exit {
+        if !info.runs() {
+            return Some(format!("exit={exit} is said of a block that does not run"));
+        }
+        if !is_status(exit) {
+            return Some(format!("exit={exit} is not a status from 0 to 255"));
+        }
     }
     if let Some(file) = &info.file
         && (file.starts_with('/') || file.split('/').any(|part| part == ".."))
     {
         return Some(format!(
             "file={file} is not a path inside the block's directory"
+        ));
+    }
+    if lang == "toml" && ignored && !info.is_fragment() {
+        return Some(format!(
+            "a `toml` block is ignored only as a fragment: ignore ({FRAGMENT})"
         ));
     }
     info.ignore.as_deref().and_then(reason_problem)
@@ -242,25 +270,32 @@ fn missing_examples(name: &str, dir: &Path, text: &str) -> (usize, Vec<String>) 
 }
 
 /// The README and every page of the guide: the name, the directory its links are read in, and the
-/// text. A page of the guide names another from `docs/` (`examples/cache-hot-cold.md`, from a page
-/// of `docs/examples/` too), as the link check of `docs_tests` reads it; the README's links are
-/// read from the repository's root.
+/// text. A link is read from the directory of its page, as GitHub and the docs tools read it: a
+/// page of `docs/examples/` names another example as `cache-hot-cold.md` and a page of `docs/` as
+/// `../configuration.md`; the README's links are read from the repository's root.
 fn pages() -> Vec<(String, PathBuf, String)> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let readme = std::fs::read_to_string(root.join("README.md")).expect("the README is readable");
     let mut pages = vec![("README.md".to_owned(), root, readme)];
     for doc in read_docs() {
-        pages.push((doc.name, docs_dir(), doc.text));
+        let page = docs_dir().join(&doc.name);
+        let dir = page
+            .parent()
+            .expect("a page is in a directory")
+            .to_path_buf();
+        pages.push((doc.name, dir, doc.text));
     }
     pages
 }
 
 /// Asserts that every fence line of the README and of the guide says what the build does with its
-/// block, and that the check finds each way a fence line can fail to: a fence with no language,
-/// in a language the build does not know, in a runnable language with no decision, with a word
-/// that is no attribute, with two decisions that exclude each other, with a file outside the
-/// block's directory, a group of one block, and an attribute that cannot be read. Catches a block
-/// added to a page with a bare fence the build would not know what to do with.
+/// block, that some block runs, and that the check finds each way a fence line can fail to: a
+/// fence with no language, in a language the build does not know, a word that is no attribute,
+/// two decisions that exclude each other, a file outside the block's directory, a group of one
+/// block, an `exit=` that is no status or is said of a block that does not run, an `output` block
+/// with an attribute, a block of a language the build has no runner for that is not ignored, a
+/// `toml` block ignored for another reason than a fragment's, and an attribute that cannot be
+/// read. Catches a block added to a page with a fence line the docs tools would refuse.
 #[test]
 fn every_fence_has_a_decision() {
     let pages = pages();
@@ -271,7 +306,7 @@ fn every_fence_has_a_decision() {
         let read = fences(text)
             .into_iter()
             .filter_map(|(_, info)| read_info(&info).ok());
-        runs += read.filter(|info| info.has("run")).count();
+        runs += read.filter(Info::runs).count();
     }
     assert!(runs > 0, "no block of the pages runs");
     let wrong = [
@@ -281,32 +316,56 @@ fn every_fence_has_a_decision() {
             "`cobol` is not a language the build knows",
         ),
         (
-            "```sh\nls\n```\n",
-            "a `sh` block says none of run, file=, group= and ignore (reason)",
-        ),
-        (
-            "```text run\nx\n```\n",
+            "```text group=g\nx\n```\n",
             "a `text` block makes no claim and takes no attribute",
         ),
         (
-            "```sh rnu\nls\n```\n",
-            "`rnu` is not an attribute of a `sh` block",
+            "```output stdout\nx\n```\n",
+            "an `output` block takes no attribute but `stderr`",
         ),
         (
-            "```sh fragment\nls\n```\n",
-            "`fragment` is not an attribute of a `sh` block",
+            "```output stderr exit=1\nx\n```\n",
+            "an `output` block takes no attribute but `stderr`",
         ),
         (
-            "```sh run ignore (needs a live server)\nls\n```\n",
-            "a block is run, written to a file or ignored: one of them",
+            "```sh run\nls\n```\n",
+            "`run` is not an attribute of a `sh` block",
         ),
         (
-            "```toml run file=a.toml\nx = 1\n```\n",
-            "a block is run, written to a file or ignored: one of them",
+            "```toml fragment ignore (a fragment of a file; only its keys are checked)\nx = 1\n```\n",
+            "`fragment` is not an attribute of a `toml` block",
+        ),
+        (
+            "```rust\nfn main() {}\n```\n",
+            "a `rust` block is not run by the build: it says ignore (reason) alone",
+        ),
+        (
+            "```promql file=q.txt ignore (needs a live Prometheus)\nup\n```\n",
+            "a `promql` block is not run by the build: it says ignore (reason) alone",
+        ),
+        (
+            "```rust ignore (short)\nfn main() {}\n```\n",
+            "the reason of `ignore` has 5 characters, not 8 to 160",
         ),
         (
             "```toml file=a.toml ignore (needs a live server)\nx = 1\n```\n",
-            "a block is run, written to a file or ignored: one of them",
+            "a block is written to a file or ignored: one of them",
+        ),
+        (
+            "```toml ignore (needs a live server)\nx = 1\n```\n",
+            "a `toml` block is ignored only as a fragment: ignore (a fragment of a file; only its keys are checked)",
+        ),
+        (
+            "```sh exit=2 ignore (needs a live server)\nls\n```\n",
+            "exit=2 is said of a block that does not run",
+        ),
+        (
+            "```sh exit=256\nls\n```\n",
+            "exit=256 is not a status from 0 to 255",
+        ),
+        (
+            "```sh exit=02\nls\n```\n",
+            "exit=02 is not a status from 0 to 255",
         ),
         (
             "```toml file=/etc/a.toml\nx = 1\n```\n",
@@ -363,8 +422,13 @@ fn every_fence_has_a_decision() {
     let right = concat!(
         "```sh group=g\nprintf x > a.toml\n```\n\n",
         "```toml file=a.toml group=g\nx = 1\n```\n\n",
-        "```toml fragment linux run\nx = 1\n```\n\n",
+        "```sh group=g exit=2\nfalse\n```\n\n",
+        "```output stderr\n```\n\n",
+        "```toml\nx = 1\n```\n\n",
+        "```output\n```\n\n",
+        "```toml ignore (a fragment of a file; only its keys are checked)\nx = 1\n```\n\n",
         "```sh ignore(needs a live server)\nls\n```\n\n",
+        "```python ignore (a client of another language)\nprint(1)\n```\n\n",
         "```message\nwhat the program says\n```\n",
     );
     assert_eq!(fence_problems("page.md", right), Vec::<String>::new());

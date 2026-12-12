@@ -3623,6 +3623,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tierstore-docs"
+version = "0.1.0"
+dependencies = [
+ "tierstore 0.3.0",
+ "tierstore-testkit",
+]
+
+[[package]]
 name = "tierstore-entry"
 version = "0.1.0"
 dependencies = [
