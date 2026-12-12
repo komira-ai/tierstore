@@ -92,6 +92,8 @@ impl Common {
 
 #[derive(Debug, Subcommand)]
 enum Verb {
+    /// The ack levels: put latency at page, disk and hot on an in-process tierstore node.
+    Ack(crate::ack::Args),
     /// E: node facts (read only).
     Facts {
         #[command(flatten)]
@@ -503,6 +505,14 @@ pub struct Env<'a> {
 /// The verb's error.
 pub fn run(cli: Cli, env: &Env<'_>, stdout: &mut dyn Write) -> Result<(), Error> {
     match cli.verb {
+        Verb::Ack(a) => {
+            let out = Out::new(&a.out, "ack")?;
+            let rows = crate::ack::verb(&a, env.clock)?;
+            for r in &rows {
+                out.record(r)?;
+            }
+            out.tables(&crate::ack::tables(&rows))?;
+        }
         Verb::Facts {
             common,
             node,

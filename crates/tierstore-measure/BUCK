@@ -1,3 +1,15 @@
 load("//:buildrules.bzl", "cargo_package")
+load(":measure.bzl", "ts_measure_run")
 
 cargo_package(path = ".")
+
+# The latency of a put answered at each ack level (docs/design/ack-levels.md, slice 10): 4 KiB at page, disk and hot, and 8 MiB create-only at
+# disk and hot, on an in-process tierstore node over a directory, run as a build action on the farm (measure.bzl). It is in no aggregate: //:ci
+# does not build it, and a build of it measures. Run it by hand, with a nonce not used before so the farm does not answer from its cache:
+#   buck2 build -c ts_measure.nonce=<n> //crates/tierstore-measure:ack_levels --out <dir>
+ts_measure_run(
+    name = "ack_levels",
+    bins = ":release",
+    nonce = read_config("ts_measure", "nonce", ""),
+    verb = "ack",
+)

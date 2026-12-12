@@ -17,11 +17,16 @@
 //!   steady-state churn with eviction ([`write`], [`churn`]); C-6, drive facts and the object-size
 //!   distribution ([`facts`], [`sizes`]); C-7, placement ([`placement`]).
 //! - D, CPU rates of the hashes ([`cpu`]); E, node facts ([`facts`]).
+//! - The ack levels ([`ack`]): the latency of a put answered at `page`, `disk` and `hot`, and of
+//!   an 8 MiB create-only put at `disk` and `hot`, on an in-process tierstore node
+//!   (slice 10 of `docs/design/ack-levels.md`).
 //!
 //! The arms are Linux only (they read block devices, /proc and /sys, and use `O_DIRECT`,
 //! `posix_fadvise`, `fdatasync`, hole punching and `sendfile`). On another system the crate has
 //! only [`cli::main`], which says so and exits 2 (`src/unsupported.rs`).
 
+#[cfg(target_os = "linux")]
+pub mod ack;
 #[cfg(target_os = "linux")]
 pub mod blockdev;
 #[cfg(target_os = "linux")]
