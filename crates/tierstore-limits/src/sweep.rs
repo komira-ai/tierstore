@@ -37,8 +37,9 @@ pub struct SweepReport {
     /// For each resource a pass ran for, in the order of [`Resource::ALL`], what `held` fell by
     /// while its kinds let go of items.
     pub freed: Vec<(Resource, u64)>,
-    /// The resources above the high mark the sweep backs off from: their pass freed nothing, or
-    /// an earlier one did and nothing has changed since.
+    /// The resources the sweep backs off from, above the high mark or above the low mark on the
+    /// way down from it: their pass freed nothing, or an earlier one did and nothing has changed
+    /// since.
     pub stuck: Vec<Resource>,
 }
 
@@ -49,7 +50,7 @@ impl Manager {
     /// A pass examines at most [`SCAN_CAP`] items, so a call lets go of at most that many: with
     /// more to let go of, the pass leaves the resource marked, and the calls after it go on from
     /// where it stopped down to the low mark, though the resource is under the high mark by then.
-    /// The mark ends once a call finds the resource at or below the low mark.
+    /// The mark ends once a call, or a release, finds the resource at or below the low mark.
     ///
     /// For each such resource it runs the kinds' census (the sampled part of `in_use`), then takes
     /// batches of items whose charge names the resource, from the resource's cursor on (wrapping

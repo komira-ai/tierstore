@@ -47,8 +47,8 @@ pub(crate) struct Account {
     sweeping: AtomicBool,
     /// Whether the last pass of the sweep left the resource above the low mark (it stopped at its
     /// scan cap, or found the rest in use): the next sweep goes on down to the low mark, though
-    /// the resource is under the high mark by then. Ended once a sweep finds it at or below the
-    /// low mark.
+    /// the resource is under the high mark by then. Ended once a sweep or a release finds it at
+    /// or below the low mark.
     draining: AtomicBool,
     /// The back-off of the sweep: [`FREE`], [`PROBING`] or [`STUCK`].
     stuck: AtomicU8,
@@ -277,7 +277,8 @@ impl Account {
 
     /// Whether a sweep lets go of items of this resource: it is above `high` thousandths of the
     /// budget used, or above `low` while the last pass left it so ([`Account::drained`]). Found
-    /// at or below `low`, the mark the last pass left is ended.
+    /// at or below `low`, the mark the last pass left is ended (a release that brings it there
+    /// ends it too, [`Account::undrain`]).
     pub(crate) fn wants_sweep(&self, high: u32, low: u32) -> bool {
         if self.above(high) {
             return true;
@@ -292,6 +293,15 @@ impl Account {
     /// Notes, at the end of a pass of the sweep, whether it left the resource above `low`.
     pub(crate) fn drained(&self, low: u32) {
         self.draining.store(self.above(low), Ordering::Release);
+    }
+
+    /// Ends the mark the last pass left once a release brings the resource to `low` or below, so
+    /// that a resource charged up again under the high mark is not swept until it crosses it.
+    /// One atomic load while no pass left a mark.
+    pub(crate) fn undrain(&self, low: u32) {
+        if self.draining.load(Ordering::Acquire) && !self.above(low) {
+            self.draining.store(false, Ordering::Release);
+        }
     }
 
     /// Notes that a pass begins, so that a trigger during the pass is not lost.

@@ -111,6 +111,31 @@ fn a_sweep_from_91_percent_reaches_80_percent_in_12_sweeps_at_400k_each_examinin
     assert_eq!(m.sweep(), SweepReport::default());
 }
 
+/// A capped pass leaves the resource marked above the low mark; releases that bring it under the
+/// low mark end the mark, so charged up again to 85%, under the high mark, it is not swept. The
+/// releases above the low mark keep the mark: the sweep at 82.8% before them would go on.
+/// Catches a mark that only a sweep ends, which would let go of items at 85% with no crossing.
+#[test]
+fn a_release_under_80_percent_ends_the_sweeps_descent_so_85_percent_is_not_swept() {
+    let (m, store, kind) = setup(50_000);
+    let ids = store.fill(&m, kind, 45_500, 1);
+    assert_eq!(m.sweep().let_go, SCAN_CAP as u64);
+    assert_eq!(held(&m, Descriptors), 41_404);
+    // Releases down to 40,500 (81%): the mark stays.
+    let mut left = ids[SCAN_CAP..].iter();
+    for id in left.by_ref().take(904) {
+        store.remove(*id);
+    }
+    assert!(m.shared.account(Descriptors).wants_sweep(900, 800));
+    // Down to 39,000 (78%), then up to 42,500 (85%).
+    for id in left.take(1_500) {
+        store.remove(*id);
+    }
+    store.fill(&m, kind, 3_500, 50_000);
+    assert_eq!(held(&m, Descriptors), 42_500);
+    assert_eq!(m.sweep(), SweepReport::default());
+}
+
 /// With the budget full of 400,000 items, room for one more lets go of it and [`INLINE_BATCH`]
 /// more, the least recently used, examining no other: the lock is taken five times (the scan, and
 /// two batches each taken and settled).
