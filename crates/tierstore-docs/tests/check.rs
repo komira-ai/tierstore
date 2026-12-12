@@ -51,8 +51,11 @@ fn scratch(name: &str) -> TestDir {
 /// `text` written to `name` in `dir`, and its path.
 fn write(dir: &Path, name: &str, text: &str) -> OsString {
     let path = dir.join(name);
-    std::fs::create_dir_all(path.parent().expect("a file has a directory")).unwrap();
-    std::fs::write(&path, text).unwrap();
+    let parent = path.parent().unwrap_or(dir);
+    std::fs::create_dir_all(parent)
+        .unwrap_or_else(|why| panic!("cannot make {}: {why}", parent.display()));
+    std::fs::write(&path, text)
+        .unwrap_or_else(|why| panic!("cannot write {}: {why}", path.display()));
     path.into_os_string()
 }
 
@@ -60,7 +63,8 @@ fn write(dir: &Path, name: &str, text: &str) -> OsString {
 fn ran(run: fn(&[OsString], &mut dyn std::io::Write) -> u8, args: &[OsString]) -> (u8, String) {
     let mut out = Vec::new();
     let status = run(args, &mut out);
-    (status, String::from_utf8(out).unwrap())
+    let said = String::from_utf8(out).unwrap_or_else(|why| panic!("not UTF-8: {why}"));
+    (status, said)
 }
 
 /// Asserts the verdict of each kind of file: `exit 0` alone for a file it knows all of, `exit 0`

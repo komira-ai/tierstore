@@ -316,7 +316,7 @@ fn every_fence_has_a_decision() {
             "`cobol` is not a language the build knows",
         ),
         (
-            "```text group=g\nx\n```\n",
+            "```text file=a.txt\nx\n```\n",
             "a `text` block makes no claim and takes no attribute",
         ),
         (
