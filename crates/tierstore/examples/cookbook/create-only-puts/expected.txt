@@ -1,0 +1,10 @@
+first put: ok
+second put: 412 PreconditionFailed
+get config/v1.json: "{\"version\":1}\n"
+plain put of a new key: ok
+plain put of an existing key: 412 PreconditionFailed
+get config/v1.json: "{\"version\":1}\n"
+put with If-None-Match of a tag: 501 NotImplemented
+put with If-Match and If-None-Match: 501 NotImplemented
+write once, try 1: written by this run
+write once, try 2: already there
