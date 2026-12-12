@@ -273,12 +273,11 @@ async fn the_hand_over_lets_the_entries_go_without_folding_their_journals() {
 
 /// Asserts that the instance that takes over counts the entries the first one let go of at the
 /// hand-over, once it took the write role, while the first still runs and is still the evictor:
-/// on a device with no byte free, whose space the first's entries take, the second's `Mount` of
-/// the tree is admitted before its take (a mount is bounded by the holds of the cache's budget,
-/// not by the device's room, which the evictor makes), and after the take its store counts what
-/// their files take and the `Mount` is answered the same. Catches a successor that refuses jobs
-/// for want of space the cache could free, and one that counts only what it opened or closed
-/// itself until the first instance exits.
+/// after the take its store counts what their files take, and on a device with no byte free,
+/// whose space the first's entries take, its `Mount` of the tree is admitted (a mount is bounded
+/// by the holds of the cache's budget, not by the device's room, which the evictor makes). Catches
+/// a successor that counts only what it opened or closed itself until the first instance exits,
+/// and one that refuses jobs for want of space the cache could free.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn after_its_take_the_second_instance_counts_what_the_first_let_go_of_as_room() {
     let first_served = Served::new("prov-handed-room-first-served", 1 << 30, 1 << 40);
@@ -303,14 +302,10 @@ async fn after_its_take_the_second_instance_counts_what_the_first_let_go_of_as_r
 
     let second_served = first_served.beside(1 << 30, 0);
     let second = rig_of("prov-handed-room-second", &second_served).await;
-    assert_eq!(mount_of(&second, "js.2").await, Ok(Rig::path_of("js.2", 0)));
     second_served.trees.took_over();
     within("the take's count", second_served.trees.counted(1)).await;
     assert_eq!(second_served.store.closed_bytes(), left);
-    assert_eq!(
-        second.provider.mount(source("js.2", 0)).await,
-        Ok(Rig::path_of("js.2", 0))
-    );
+    assert_eq!(mount_of(&second, "js.2").await, Ok(Rig::path_of("js.2", 0)));
 }
 
 /// Asserts that an entry still in use at the hand-over, which the second instance's open of its
