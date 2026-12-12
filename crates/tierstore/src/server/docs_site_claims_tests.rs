@@ -1,13 +1,13 @@
-//! What the pages say tierstore does and does not do, and the lines of the site's demo, held to the
-//! binary's source.
+//! What the pages say tierstore does and does not do, and the lines of the program they show, held
+//! to the binary's source.
 //!
 //! The pages say that the per-node cache is a cache node (`[local_cache]` with `[cold_store]`),
 //! that the only exporters of metrics are the files of [`EXPORTERS`] (the OCI front's, the cache's
 //! and the tiers' counters), that the binary does not use `CachedStore`, which probe routes it
 //! answers, the start line it prints, the type line and sample of `tierstore_build_info` and of
 //! `tierstore_drain_late_requests_total`, and what the drain does to an answer and to an idle
-//! connection (`Connection: close`, then a lingering close bounded by the header timeout). The
-//! demo of the site (`site/content/demo.html`) quotes the bodies of the probes. Each of those is
+//! connection (`Connection: close`, then a lingering close bounded by the header timeout).
+//! `docs/operations.md` quotes the start line and the bodies of the probes. Each of those is
 //! read from the source here, so that a change of the code that makes a page wrong fails and says
 //! which page to update; and each page is read for the statement, so that the check of the code
 //! is not about a statement no page makes any more.
@@ -77,8 +77,6 @@ const PAGES: &[&str] = &[
     "docs/configuration.md",
     "docs/metrics.md",
     "docs/operations.md",
-    "site/content/demo.html",
-    "site/content/index.html",
 ];
 
 /// The source of the binary, by path from `src/`; the pages, by path from the crate.
@@ -261,8 +259,7 @@ fn stale_claims(src: &Files) -> Vec<String> {
     if !config.contains("cache-node shape") || !config.contains("[local_cache]") {
         out.push(
             "config.rs no longer reads a cache node ([local_cache] with [cold_store]): update \
-             docs/configuration.md, docs/operations.md (\"A cache node\"), docs/index.md and \
-             content/index.html (the status table)"
+             docs/configuration.md, docs/operations.md (\"A cache node\") and docs/index.md"
                 .to_owned(),
         );
     }
@@ -278,7 +275,7 @@ fn stale_claims(src: &Files) -> Vec<String> {
         if bounded(text, "CachedStore", true, true) {
             out.push(format!(
                 "{name} uses CachedStore: the binary has a cache now; update docs/operations.md \
-                 (\"A cache node\"), docs/examples/cache-in-front-of-s3.md and content/index.html"
+                 (\"A cache node\"), docs/examples/cache-in-front-of-s3.md and docs/index.md"
             ));
         }
     }
@@ -288,7 +285,7 @@ fn stale_claims(src: &Files) -> Vec<String> {
         let found: Vec<&str> = found.iter().map(String::as_str).collect();
         out.push(format!(
             "the probe routes in server/mod.rs are {}, not {}: update docs/operations.md \
-             (\"Probes\") and content/demo.html",
+             (\"Probes\")",
             found.join(", "),
             ROUTES.join(", ")
         ));
@@ -303,7 +300,8 @@ fn stale_claims(src: &Files) -> Vec<String> {
     if !cli.contains("format!(\"tierstore {VERSION} listen=") {
         out.push(
             "the start line \"tierstore <version> listen=<address>\" is no longer built by \
-             format!(\"tierstore {VERSION} listen=... in server/cli.rs: update content/demo.html"
+             format!(\"tierstore {VERSION} listen=... in server/cli.rs: update \
+             docs/operations.md (\"Starting\")"
                 .to_owned(),
         );
     }
@@ -335,7 +333,7 @@ fn stale_claims(src: &Files) -> Vec<String> {
     if !not_ready("closes_answers") || !closes_while_draining(&module) {
         out.push(
             "server/mod.rs no longer sets Connection: close on an answer while not ready: update \
-             content/demo.html (\"Stop it: the drain\")"
+             docs/operations.md (the drain)"
                 .to_owned(),
         );
     }
@@ -354,8 +352,8 @@ fn stale_claims(src: &Files) -> Vec<String> {
     if !lingers || !bounded_by_timeout {
         out.push(
             "the lingering close (server/linger.rs, used by server/mod.rs, bounded by \
-             header_timeout through server/drain.rs) is gone: update content/demo.html (\"Stop \
-             it: the drain\")"
+             header_timeout through server/drain.rs) is gone: update docs/operations.md (the \
+             drain)"
                 .to_owned(),
         );
     }
@@ -378,8 +376,10 @@ fn page_statements(pages: &Files) -> Vec<String> {
     if !cache_node {
         out.push("docs/configuration.md no longer gives the file of a cache node".into());
     }
-    if !page("site/content/index.html").contains("a cache node, file only") {
-        out.push("content/index.html no longer says the cache is a cache node, file only".into());
+    if !page("docs/operations.md").contains("A cache node (the file has `[local_cache]`") {
+        out.push(
+            "docs/operations.md no longer says a cache node is a file with [local_cache]".into(),
+        );
     }
     for name in [
         "tierstore_build_info",
@@ -389,36 +389,45 @@ fn page_statements(pages: &Files) -> Vec<String> {
             out.push(format!("docs/metrics.md no longer names `{name}`"));
         }
     }
-    let demo = page("site/content/demo.html");
-    let drain = demo.lines().any(|line| {
-        line.find("<code>Connection: close</code>")
-            .and_then(|at| line[at..].find("lingering close").map(|l| at + l))
-            .is_some_and(|at| line[at..].contains("not answered 503"))
-    });
-    if !drain {
+    let operations = page("docs/operations.md");
+    let on_one_line = |parts: &[&str]| {
+        operations.lines().any(|line| {
+            let mut rest = line;
+            parts.iter().all(|part| match rest.find(part) {
+                Some(at) => {
+                    rest = &rest[at + part.len()..];
+                    true
+                }
+                None => false,
+            })
+        })
+    };
+    if !on_one_line(&["every answer from then on carries `Connection: close`"]) {
+        out.push("docs/operations.md no longer says an answer carries Connection: close".into());
+    }
+    if !on_one_line(&["is served, with `Connection: close`, never answered 503"]) {
         out.push(
-            "content/demo.html no longer says an answer carries Connection: close, then a \
-             lingering close, and a request on the wire is not answered 503"
+            "docs/operations.md no longer says a request on the wire is served, not answered 503"
                 .into(),
         );
     }
-    let bound = "reads until the client closes, for at most the header timeout, 60 seconds by \
-                 default";
-    if !demo.contains(bound) {
-        out.push("content/demo.html no longer gives the bound of the lingering close".into());
+    let bound = "goes on reading until the client closes its end, or for `server.header_timeout` \
+                 (60 seconds) at most";
+    if !on_one_line(&["gets a lingering close", bound]) {
+        out.push("docs/operations.md no longer gives the bound of the lingering close".into());
     }
     out
 }
 
-/// The lines of the demo that are not strings the program prints, or that the demo no longer
-/// shows.
-fn demo_lines(src: &Files, pages: &Files) -> Vec<String> {
+/// The lines of `docs/operations.md` that are not strings the program prints, or that the page no
+/// longer shows.
+fn shown_lines(src: &Files, pages: &Files) -> Vec<String> {
     let mut out = Vec::new();
     let module = src.get("server/mod.rs").map_or("", String::as_str);
     for body in ["\"ok\"", "\"ready\"", "\"draining\""] {
         if !module.contains(body) {
             out.push(format!(
-                "{body} is not in server/mod.rs: update content/demo.html"
+                "{body} is not in server/mod.rs: update docs/operations.md (\"Probes\")"
             ));
         }
     }
@@ -429,23 +438,22 @@ fn demo_lines(src: &Files, pages: &Files) -> Vec<String> {
     ] {
         if !probe.contains(body) {
             out.push(format!(
-                "the /usagez body {body:?} changed: update content/demo.html and \
-                 docs/operations.md"
+                "the /usagez body {body:?} changed: update docs/operations.md (\"Usage\")"
             ));
         }
     }
-    let demo = pages
-        .get("site/content/demo.html")
-        .map_or("", String::as_str);
+    let page = pages.get("docs/operations.md").map_or("", String::as_str);
     let shown = [
-        "tierstore &lt;version&gt; listen=127.0.0.1:9000",
-        "<span class=\"o\">ok</span>",
-        "<span class=\"o\">ready</span>",
-        "<span class=\"o\">draining</span>",
+        "tierstore <version> listen=192.0.2.10:9000",
+        "200 `ok`",
+        "200 `ready`",
+        "503 `draining`",
+        "no usage yet, <N>s since start",
+        "usage published <N>s ago",
     ];
     for line in shown {
-        if !demo.contains(line) {
-            out.push(format!("the demo no longer shows {line}"));
+        if !page.contains(line) {
+            out.push(format!("docs/operations.md no longer shows {line}"));
         }
     }
     out
@@ -496,9 +504,9 @@ fn claims_page_statements_fails_on_wrong_page() {
             "docs/configuration.md no longer gives",
         ),
         (
-            "site/content/index.html",
-            "a cache node, file only",
-            "content/index.html no longer says",
+            "docs/operations.md",
+            "A cache node (the file has",
+            "no longer says a cache node is a file with [local_cache]",
         ),
         (
             "docs/metrics.md",
@@ -511,13 +519,23 @@ fn claims_page_statements_fails_on_wrong_page() {
             "no longer names `tierstore_drain_late_requests_total`",
         ),
         (
-            "site/content/demo.html",
-            "not answered 503",
-            "Connection: close, then a lingering close",
+            "docs/operations.md",
+            "every answer from then on carries",
+            "no longer says an answer carries Connection: close",
         ),
         (
-            "site/content/demo.html",
-            "for at most the header timeout",
+            "docs/operations.md",
+            "never answered 503",
+            "is served, not answered 503",
+        ),
+        (
+            "docs/operations.md",
+            "gets a lingering close",
+            "the bound of the lingering close",
+        ),
+        (
+            "docs/operations.md",
+            "or for `server.header_timeout` (60 seconds) at most",
             "the bound of the lingering close",
         ),
     ];
@@ -535,13 +553,25 @@ fn claims_page_statements_fails_on_wrong_page() {
         &page_statements(&reordered),
         "docs/configuration.md no longer gives"
     ));
-    // The drain's words on lines of their own are not one statement.
-    let split = with(&real, "site/content/demo.html", |text| {
-        text.replace("lingering close (", "\nlingering close (")
+    // The lingering close and its bound on lines of their own are not one statement, nor the bound
+    // before the lingering close.
+    let split = with(&real, "docs/operations.md", |text| {
+        text.replace("gets a lingering close", "gets a lingering close\n")
     });
     assert!(said(
         &page_statements(&split),
-        "Connection: close, then a lingering close"
+        "the bound of the lingering close"
+    ));
+    let bound = "goes on reading until the client closes its end";
+    let before = with(&real, "docs/operations.md", |text| {
+        text.replace(bound, "stops").replace(
+            "gets a lingering close",
+            &format!("{bound} gets a lingering close"),
+        )
+    });
+    assert!(said(
+        &page_statements(&before),
+        "the bound of the lingering close"
     ));
 }
 
@@ -625,7 +655,7 @@ fn claims_printed_lines_fails_on_changed_source() {
     });
     let problems = stale_claims(&start);
     assert!(
-        said(&problems, "start line") && said(&problems, "content/demo.html"),
+        said(&problems, "start line") && said(&problems, "docs/operations.md (\"Starting\")"),
         "{problems:?}"
     );
     // The exposition goes and the doc comment that names the metric stays.
@@ -733,42 +763,50 @@ fn claims_printed_lines_fails_on_changed_source() {
     assert!(said(&stale_claims(&no_module), linger));
 }
 
-/// Asserts that every line of the demo's output is a string the program prints, and that the demo
-/// shows each.
+/// Asserts that every line of the program's output that `docs/operations.md` shows is a string the
+/// program prints, and that the page shows each.
 #[test]
-fn claims_demo_lines_are_printed() {
-    assert_eq!(demo_lines(&binary_source(), &pages()), Vec::<String>::new());
+fn claims_operations_lines_are_printed() {
+    assert_eq!(
+        shown_lines(&binary_source(), &pages()),
+        Vec::<String>::new()
+    );
 }
 
-/// Asserts that a probe body the program no longer prints, and a line the demo no longer shows,
-/// are each reported.
+/// Asserts that a probe body the program no longer prints, and a line `docs/operations.md` no
+/// longer shows, are each reported.
 #[test]
-fn claims_demo_lines_fails_on_wrong_page() {
+fn claims_operations_lines_fails_on_wrong_page() {
     let src = binary_source();
     let real = pages();
     let ready = replaced(&src, "server/mod.rs", "\"ready\"", "\"up\"");
     assert!(said(
-        &demo_lines(&ready, &real),
+        &shown_lines(&ready, &real),
         "\"ready\" is not in server/mod.rs"
     ));
     let usage = replaced(&src, "server/usage_probe.rs", "no usage yet", "nothing yet");
-    assert!(said(&demo_lines(&usage, &real), "the /usagez body"));
+    assert!(said(&shown_lines(&usage, &real), "the /usagez body"));
     let published = replaced(
         &src,
         "server/usage_probe.rs",
         "usage published",
         "published",
     );
-    assert!(said(&demo_lines(&published, &real), "the /usagez body"));
+    assert!(said(&shown_lines(&published, &real), "the /usagez body"));
     for line in [
-        "listen=127.0.0.1:9000",
-        "<span class=\"o\">ok</span>",
-        "<span class=\"o\">ready</span>",
-        "<span class=\"o\">draining</span>",
+        "listen=192.0.2.10:9000",
+        "200 `ok`",
+        "200 `ready`",
+        "503 `draining`",
+        "no usage yet, <N>s",
+        "usage published <N>s",
     ] {
-        let wrong = replaced(&real, "site/content/demo.html", line, "");
+        let wrong = replaced(&real, "docs/operations.md", line, "");
         assert!(
-            said(&demo_lines(&src, &wrong), "the demo no longer shows"),
+            said(
+                &shown_lines(&src, &wrong),
+                "docs/operations.md no longer shows"
+            ),
             "{line}"
         );
     }

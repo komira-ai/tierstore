@@ -10,9 +10,10 @@
 //! holds. The other way round, every flag of the binary and every key of the table must be named
 //! by some page. A command a page names must be a verb of the binary (`docs_commands.rs`), and the
 //! files, functions and protocol declarations of the pages that describe the code itself must be
-//! in the repository (`docs_claims_tests.rs`). What the pages and the site's demo say the binary
-//! does and does not do is held to its source (`docs_site_claims_tests.rs`), and the sidebar of
-//! `docs.toml` to the pages (`docs_sidebar_tests.rs`). Every fence line of the pages and of the
+//! in the repository (`docs_claims_tests.rs`). What the pages say the binary does and does not do,
+//! and the lines of it they show, are held to its source (`docs_site_claims_tests.rs`), the sidebar
+//! of `docs.toml` to the pages (`docs_sidebar_tests.rs`), and `site/` to holding no TypeScript
+//! (`docs_site_files_tests.rs`). Every fence line of the pages and of the
 //! README says what the build does with its block (`docs_fences_tests.rs`); a block's language is
 //! the first word of its fence line.
 //!
@@ -61,6 +62,8 @@ mod linux_only;
 mod sidebar;
 #[path = "docs_site_claims_tests.rs"]
 mod site_claims;
+#[path = "docs_site_files_tests.rs"]
+mod site_files;
 
 /// The title of the sections that the exists-in-code checks leave out.
 const NOT_YET: &str = "Not in a release yet";
@@ -197,7 +200,6 @@ struct Parsed {
 }
 
 /// The anchor of a heading: letters and digits lowercased, `_` kept, spaces and `-` as `-`.
-/// The site's renderer makes the same ids.
 fn slug(heading: &str) -> String {
     heading
         .chars()

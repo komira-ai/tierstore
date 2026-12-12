@@ -12,8 +12,6 @@
 | `mac-check.yml` | called by `release.yml` alone (`workflow_call`, inputs `check`, `tag` and `commit`) | a black-box test of the release on the farm, by `check`: `mac`, the test of the release's macOS build on a farm Mac (the Buck2 target `//crates/tierstore-blackbox:released_macos_arm64`, which `deploy-mac` waits for; see [docs/mac-farm.md](mac-farm.md)), or `examples`, the examples of `examples/` on a clean install of the release (`//crates/tierstore-blackbox:examples_linux_x86_64` and `:examples_macos_arm64`, which `promote-check` waits for; see The examples on a clean install), or `linux`, the black-box suite of the release's `.deb` on the farm's Linux workers (the tests of `crates/tierstore-blackbox` that take the release's package, which `deploy` waits for; see "The release's gate" in [crates/tierstore-blackbox/README.md](../crates/tierstore-blackbox/README.md)). Through komira's buck2-farm action it runs the targets with the release's own files, given by their URLs on the published release, their SHA-256 and sizes (`cargo xtask release mac-check-args`), and the farm's Mac worker properties. |
 | `release.yml` | when `ci`, `artifacts` or `beta` finishes on a push to `main` (automatic, see Releases); by hand | `plan` decides which commit of `main` is released and as which tag (the newest whose build recorded that version); `verify` and `publish` attach the files that commit's push built and signed to a GitHub release, after checking them again; the release then goes through four stages (see The order of a release): `testing-upload`, `formula` and the `testing-apt-*` jobs publish it to testing, `check-apt`, `check-brew` and `check-install-sh` install it from there, `check-examples` runs the examples on a clean install of it on the farm (`mac-check.yml`), `farm-check`, `farm` and `soak` put it on the lab through hostkeeper when the lab is switched on (`TIERSTORE_LAB_INSTALL`) and configured, and `promote-check` then lets `promote-latest`, `tap` and the `stable-apt-*` jobs make it public. The deploy is not among these stages: `deploy-check`, then `deploy` (host group `all-in-one`) and `deploy-mac` (host group `mac-build`), set the release on the hostkeeper coordinator as soon as the suite `testing` lists it, beside the install checks and the lab, and none of them holds it, but that `deploy` also waits for `check-linux`, the black-box suite of the release's `.deb` on the farm, and sets the build nodes only when it passed, and `deploy-mac` for `check-mac`, the black-box test of the macOS build on a farm Mac (both `mac-check.yml`), and sets the Macs only when it passed (see The order of a release). Its last job, `red`, keeps the issue `RELEASE-RED: tierstore release` (see RELEASE-RED issues). Builds nothing of tierstore. |
 | `beta.yml` | main's merge queue, push to `main`; by hand; a pull request skips both jobs | runs every test of the workspace (`cargo test --locked --workspace --features tierstore/s3 --no-fail-fast`) on linux-arm64 (`ubuntu-24.04-arm`, job `beta-linux-arm64`) and macos-arm64 (`macos-15`, job `beta-macos-arm64`; the update hook's launchd steps and the macOS packaging are among the tests). Both jobs are required checks of the merge queue (see Merging into main), so a pull request lands only when they passed on the commit the queue built; a pull request starts the workflow only so that it reports them, as skipped. A release waits for it: the release plan reads `ci.yml`, `artifacts.yml` and the push run of this workflow, so a commit whose run failed is passed over (see Releases); a run by hand is not a push run and counts for nothing. Its last job, `red` (on `main` only), keeps the issue `RELEASE-RED: tierstore beta` (see RELEASE-RED issues). One concurrency group per commit, never cancelled. |
-| `tierstore-site.yml` | pull request, push to `main`, when the site changes | typecheck, tests and build of tierstore.dev. |
-| `tierstore-site-publish.yml` | push to `main` / by hand | builds the site again; uploads it only when the repository variable `TIERSTORE_SITE_PUBLISH` is `true`. |
 | `hostkeeper-desired.yml` | by hand from `main` only (input `version`) | sets the desired version of tierstore on the hostkeeper coordinator to the published release given, a rollback or a set again, by its apt targets (the testing `.deb` of each Linux platform) for the Linux build nodes and by its apt targets plus the signed macOS installer for the Macs (host group `mac-build`), and waits for each fleet to converge on it. No run of `release.yml` starts it: `release.yml` sets each new release itself (the deploy). Skipped while the repository variable `TIERSTORE_SETS_DESIRED` is not `true`. See [Setting the desired version on the hostkeeper coordinator](#setting-the-desired-version-on-the-hostkeeper-coordinator). |
 
 Every workflow is held to the same rules by `crates/xtask/tests/workflows`: every `uses:` is a
@@ -963,17 +961,13 @@ to a newer release's commit when a release changes what the tree store writes or
 latest when the release it names runs on no host. A move of either pin changes `Cargo.lock`, so it
 is followed by `buildrules sync` (docs/farm.md).
 
-## One-time setup for the site (a maintainer)
+## The site
 
-The site publish job is off until these exist:
-
-1. The environment `prod-site-tierstore`, restricted to `main`.
-2. Its variables `TIERSTORE_SITE_BUCKET`, `TIERSTORE_SITE_DISTRIBUTION_ID` and
-   `TIERSTORE_SITE_PUBLISH_ROLE_ARN`.
-3. A cloud role the job can assume through OIDC, whose trust names this repository (by id), the
-   workflow file `tierstore-site-publish.yml` at `refs/heads/main` and that environment, and that
-   can only write the site's bucket and invalidate its distribution.
-4. The repository variable `TIERSTORE_SITE_PUBLISH` set to `true`.
+No workflow publishes tierstore.dev. Its pages are `crates/tierstore/docs`, named by
+`crates/tierstore/docs.toml` and built by the Buck2 target `//crates/tierstore:docs` (buildrules'
+docs tools), which the farm lane builds, with `docsite check-dist` on the result, as part of
+`//:docs` (`farm.yml`, [docs/farm.md](farm.md)); the site stays in `buck-out` and nothing uploads
+it.
 
 ## The glibc floor of the Linux binaries
 
