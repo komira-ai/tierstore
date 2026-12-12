@@ -186,7 +186,10 @@ async fn a_cache_that_left_its_take_for_the_first_tick_hands_the_lock_over() {
     assert_eq!(cache.tick().unwrap(), Tick::Waiting);
     assert_eq!(cache.mode(), Mode::ReadOnly);
     drop(cache);
-    assert!(try_take(&path).unwrap().is_none(), "the handed copy holds it");
+    assert!(
+        try_take(&path).unwrap().is_none(),
+        "the handed copy holds it"
+    );
     assert_eq!(successor.take_handed(received).unwrap(), Tick::Took);
     assert_eq!(successor.mode(), Mode::ReadWrite);
     assert_eq!(successor.held(), (30 * (SAVED as u64 + 1), SAVED + 1));
