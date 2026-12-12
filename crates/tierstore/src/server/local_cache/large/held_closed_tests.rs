@@ -144,3 +144,55 @@ async fn closed_entries_a_pass_leaves_lower_nothing_of_the_held_limit() {
     let all = limits.try_reserve(&Charge::of(CacheDisk, low - MIB));
     assert!(all.is_ok(), "{all:?}");
 }
+
+/// Asserts that what a pass wants and cannot remove lowers the held limit by that much: the one
+/// closed entry, 12 MiB in a cache of 10 MiB, is held by name, so the pass removes nothing of the
+/// bytes past the budget it wants gone, and holds are admitted up to the low mark (80% of the
+/// budget) less those bytes and less the group held, a byte more refused with those numbers. Once
+/// the holder ends, the next pass removes the entry and the whole low mark is admitted again.
+///
+/// Catches: a pass that measures nothing that cannot go, so holds are admitted past what the
+/// cache can let go of, and a measure that stays once the entry can go.
+#[tokio::test]
+async fn what_a_pass_cannot_remove_lowers_the_held_limit_until_it_can() {
+    use tierstore_limits::{Charge, Over, Resource::CacheDisk};
+    let dir = TestDir::under(std::env::temp_dir(), "held-closed-stuck");
+    let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
+    let budget = 10 * MIB;
+    let stack = stack::start(parts(&root, budget, &legacy, &holding(&[]))).unwrap();
+    let older = closed(&stack, "cas/a", 12, 10);
+    let spec = EntrySpec {
+        pack: pack_id("cas/a", generation(1)),
+        size: 12 * MIB,
+    };
+    assert_eq!(stack.store().hold_groups(HOLDER, &spec, &[0]).unwrap(), 1);
+    let limits = stack.store().limits();
+    let in_use = limits.row(CacheDisk).in_use;
+    assert!(in_use > 0, "the group held is in use");
+    assert!(stack.pass().is_some());
+    assert!(kept(&older), "held by name");
+
+    let stuck = stack.store().closed_bytes() - budget;
+    let row = limits.row(CacheDisk);
+    let low = row.budget * 800 / 1000;
+    assert_eq!(row.budget, budget);
+    let all = low - stuck - in_use;
+    let over = limits
+        .try_reserve(&Charge::of(CacheDisk, all + 1))
+        .unwrap_err();
+    let want = Over {
+        resource: CacheDisk,
+        budget: low - stuck,
+        held: row.held,
+        needed: all + 1,
+        in_use,
+    };
+    assert_eq!(over, want);
+    drop(limits.try_reserve(&Charge::of(CacheDisk, all)).unwrap());
+
+    assert_eq!(stack.store().drop_holder(HOLDER), 1);
+    assert!(stack.pass().is_some());
+    assert!(!kept(&older), "removed once its holder ended");
+    assert!(limits.try_reserve(&Charge::of(CacheDisk, low + 1)).is_err());
+    drop(limits.try_reserve(&Charge::of(CacheDisk, low)).unwrap());
+}
