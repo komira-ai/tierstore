@@ -25,6 +25,20 @@ cargo_package(
 
 # Read by other members (their extra_srcs); exported by reference, so it stays at its path.
 export_file(
+    name = "docs/cookbook",
+    src = "docs/cookbook",
+    mode = "reference",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "examples/cookbook",
+    src = "examples/cookbook",
+    mode = "reference",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
     name = "src/server/provider/check",
     src = "src/server/provider/check",
     mode = "reference",
@@ -66,6 +80,16 @@ export_file(
     visibility = ["PUBLIC"],
 )
 
+# The pages of the cookbook (docs.toml, section Examples), one line each, sorted: each page's program, key files and expected output are
+# in examples/cookbook/<page>.
+_COOKBOOK = [
+    "ci-cache",
+    "create-only-puts",
+    "multipart-upload",
+    "put-and-get",
+    "range-reads",
+]
+
 # The documentation site (docs.toml, which says why it is in this package): the checks of the pages of docs/ and the site built behind
 # them, `:docs` (buildrules' rules/docs/README.md, "docs_site"). The tool `tierstore` on the PATH of every block is the node built from
 # this commit; the runner `tierstore-config` loads each TOML block as a start loads it; `sh` blocks run in buildrules' busybox. The
@@ -76,8 +100,8 @@ docs_site(
     tools = {"tierstore": ":tierstore_bin"},
     runners = {"tierstore-config": ":check_config"},
     interpreters = {"sh": "buildrules//rules/pins:busybox"},
-    examples = [":examples"],
-    example_roots = ["config-examples"],
+    examples = [":examples"] + [":cookbook_" + page.replace("-", "_") for page in _COOKBOOK],
+    example_roots = ["config-examples", "examples/cookbook"],
     pages = glob(["docs/**/*.md"]),
     visibility = ["PUBLIC"],
 )
@@ -92,8 +116,26 @@ doc_examples(
     exec_compatible_with = ["buildrules//platforms:linux", "buildrules//platforms:x86_64"],
 )
 
+# The examples of the cookbook, one target each, `cookbook_<page>`: the node built from this commit started on the node file of the page, the
+# page's program run against it and what it printed compared with the `expected.txt` beside the program, written by hand (crates/tierstore-docs,
+# `tierstore-docs-cookbook`). The marker exists only when the program printed it.
+[
+    doc_examples(
+        name = "cookbook_" + page.replace("-", "_"),
+        srcs = glob(["examples/cookbook/{}/**".format(page)]) + ["docs/cookbook/{}.md".format(page)],
+        run = ":cookbook_test",
+        args = [
+            "$(location :tierstore_bin)",
+            "crates/tierstore/docs/cookbook/{}.md".format(page),
+            "crates/tierstore/examples/cookbook/" + page,
+        ],
+        exec_compatible_with = ["buildrules//platforms:linux", "buildrules//platforms:x86_64"],
+    )
+    for page in _COOKBOOK
+]
+
 # The programs the site binds, each one binary with RunInfo (program.bzl): the node (crates/tierstore-node, the `tierstore` binary with
-# the `server` feature), the runner of the TOML blocks and the test of the example files (crates/tierstore-docs).
+# the `server` feature), the runner of the TOML blocks, the test of the example files and the test of the cookbook (crates/tierstore-docs).
 program(
     name = "tierstore_bin",
     bins = "//crates/tierstore-node:bin",
@@ -104,6 +146,12 @@ program(
     name = "check_config",
     bins = "//crates/tierstore-docs:bin",
     main = "tierstore-docs-config",
+)
+
+program(
+    name = "cookbook_test",
+    bins = "//crates/tierstore-docs:bin",
+    main = "tierstore-docs-cookbook",
 )
 
 program(

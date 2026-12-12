@@ -499,7 +499,7 @@ fn read_docs() -> Vec<Doc> {
 }
 
 /// The `.md` files of `dir`, named `prefix` and the file's name (`configuration.md`,
-/// `examples/cache-hot-cold.md`), and those of its `examples/` directory.
+/// `examples/cache-hot-cold.md`), and those of its `examples/` and `cookbook/` directories.
 fn read_pages(dir: &Path, prefix: &str, docs: &mut Vec<Doc>) {
     let entries = std::fs::read_dir(dir).expect("crates/tierstore/docs exists");
     for entry in entries {
@@ -509,8 +509,8 @@ fn read_pages(dir: &Path, prefix: &str, docs: &mut Vec<Doc>) {
             .expect("a name")
             .to_string_lossy()
             .into_owned();
-        if path.is_dir() && file == "examples" {
-            read_pages(&path, "examples/", docs);
+        if path.is_dir() && (file == "examples" || file == "cookbook") {
+            read_pages(&path, &format!("{file}/"), docs);
         } else if path.extension().is_some_and(|e| e == "md") {
             let text = std::fs::read_to_string(&path).expect("a readable page");
             docs.push(Doc {
