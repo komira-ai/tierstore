@@ -246,11 +246,14 @@ impl Outbox {
     /// not passed.
     fn claim_counts(&self) -> [u64; 3] {
         let mut counts = [0; 3];
-        for (prefix, state) in self.claims.states() {
-            let at = match state {
+        let states = self.claims.states();
+        // One hold of the state lock serves every released claim; the claims' lock is let go first.
+        let state = self.shared.state();
+        for (prefix, claim) in states {
+            let at = match claim {
                 ClaimState::Held => 0,
                 ClaimState::Lapsed => 1,
-                ClaimState::Released if self.unpassed_under(&prefix) > 0 => 2,
+                ClaimState::Released if state.index.records_under(&prefix) > 0 => 2,
                 ClaimState::Released | ClaimState::None => continue,
             };
             counts[at] += 1;

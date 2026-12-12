@@ -245,6 +245,7 @@ impl Server {
     ) -> Result<Answer, S3Error> {
         let (state, generation, unpassed) = match self.outbox_to_call(signed)? {
             Some(outbox) => {
+                claimable(&outbox, prefix)?;
                 let (state, generation) = outbox.claims().state(prefix);
                 (state, generation, outbox.unpassed_under(prefix))
             }

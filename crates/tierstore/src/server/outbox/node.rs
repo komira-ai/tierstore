@@ -783,16 +783,18 @@ impl Outbox {
             if let Err(LaneError::SyncFailed { .. }) = &done {
                 tracing::dispatcher::with_default(&dispatch, || shared.lose_unread(&copier));
             }
-            done
+            // A void record's hold on its lane file becomes its pin here, on this thread, so the
+            // hold is let go with the answer even when the request has gone away meanwhile.
+            done.map(|ended| match ended {
+                Ended::Live(stored) => Wrote::Behind(Written {
+                    seq: stored.seq,
+                    sha256: hex::encode(stored.sha256),
+                }),
+                Ended::Void(stored) => Wrote::Void(VoidRecord::of(&shared, stored)),
+            })
         })
         .await;
-        Ok(match joined(committed)? {
-            Ended::Live(stored) => Wrote::Behind(Written {
-                seq: stored.seq,
-                sha256: hex::encode(stored.sha256),
-            }),
-            Ended::Void(stored) => Wrote::Void(VoidRecord::of(&self.shared, stored)),
-        })
+        joined(committed)
     }
 
     fn lookup_raw(&self, key: &str) -> Option<Lookup> {

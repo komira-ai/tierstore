@@ -92,7 +92,9 @@ async fn the_claims_call_reports_the_count_on_the_node() {
         let reply = node.put(key, &[DISK, CREATE], b"bytes").await;
         assert_eq!(reply.header("x-tierstore-ack"), "disk");
     }
-    wait_until("a copy waits upstream", || node.rig.tamper.at_puts() == 1).await;
+    // The gate holds the node's report too (it has a state prefix, for its claims): a copy and the
+    // report may wait at once.
+    wait_until("a copy waits upstream", || node.rig.tamper.at_puts() >= 1).await;
     assert_eq!(
         claimed(&node, "wb/t1/").await,
         json!({"prefix": "wb/t1/", "state": "held", "generation": 1, "unpassed": 2})
@@ -113,9 +115,15 @@ async fn the_claims_call_reports_the_count_on_the_node() {
         json!({"prefix": "wb/t1/", "state": "released", "generation": 1, "unpassed": 2})
     );
     assert_eq!(node.outbox.metrics().claims, [0, 0, 1]);
-    gate.add_permits(2);
+    // Every put from now on, the report's among them, goes on.
+    gate.add_permits(1 << 20);
     wait_until("the records passed", || node.outbox.unpassed() == 0).await;
     assert_eq!(claimed(&node, "wb/t1/").await["unpassed"], 0);
+    assert_eq!(
+        node.outbox.metrics().claims,
+        [0, 0, 0],
+        "a released claim whose records passed is in no state"
+    );
     assert_eq!(
         claimed(&node, "wb/t9/").await,
         json!({"prefix": "wb/t9/", "state": "none", "generation": null, "unpassed": 0})
@@ -280,6 +288,18 @@ async fn the_claim_calls_refuse_what_they_cannot_do() {
         );
         assert_eq!(message(&reply), words, "{body}");
     }
+    let asked = node
+        .call("GET", "/_tierstore/v1/claims/wb%2Ft1%2Fa%2F", b"")
+        .await;
+    assert_eq!(
+        (asked.status, asked.code()),
+        (StatusCode::BAD_REQUEST, "InvalidRequest".to_owned())
+    );
+    assert_eq!(
+        message(&asked),
+        "\"wb/t1/a/\" is not a claimable prefix on this node: a policy's prefix open to \
+         write-behind and exactly its claim_segments more segments, each ended by /"
+    );
 
     claim(&node, "wb/t1/", json!(2)).await;
     let renewed = post(

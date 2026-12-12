@@ -297,9 +297,10 @@ async fn a_renewal_makes_no_request_to_the_upstream() {
     assert_eq!(requests(&store), before);
 }
 
-/// Asserts that the deadline is on the boot clock: a node whose machine slept past it (the clock
-/// moved on while nothing ran) finds its claim lapsed, renews nothing, and claims again by reading
-/// the object.
+/// Asserts that a deadline is on the clock the claims are given, a stepped one here standing for
+/// the boot clock: a node whose clock moved past the deadline while nothing ran (a machine that
+/// slept) finds its claim lapsed, renews nothing, and claims again by reading the object; and that
+/// the machine's boot clock reads.
 #[tokio::test]
 async fn a_suspended_node_finds_its_claim_expired() {
     let store = store();
@@ -443,7 +444,8 @@ async fn a_claim_the_store_fails_holds_nothing() {
 }
 
 /// A store whose object changes under every write: each write of a claim finds another object,
-/// or, with `gone`, each create finds no bucket to write in (`NotFound`). It counts the writes.
+/// or, with `gone`, each create finds no bucket to write in and each `If-Match` write finds the
+/// object deleted (both `NotFound`). It counts the writes.
 struct Shifting {
     inner: MemoryBackend,
     gone: bool,
@@ -480,6 +482,9 @@ impl Backend for Shifting {
 
     async fn put_if_match(&self, key: &str, _body: Bytes, _etag: &str) -> Result<String, Error> {
         self.writes.fetch_add(1, Ordering::SeqCst);
+        if self.gone {
+            return Err(Error::NotFound(key.to_owned()));
+        }
         Err(Error::PreconditionFailed(key.to_owned()))
     }
 
@@ -532,7 +537,9 @@ async fn a_claim_whose_object_never_settles_gives_up() {
 }
 
 /// Asserts that a create of the claim object answered `NotFound` (no bucket to write in) is the
-/// store's error at once, not a race to read again: one write, and nothing held.
+/// store's error at once, not a race to read again: one write, and nothing held. An `If-Match`
+/// write answered `NotFound` is a race (the object was deleted since the read): it reads again,
+/// up to [`ROUNDS`] writes.
 #[tokio::test]
 async fn a_create_the_store_answers_not_found_is_its_error() {
     let store = Arc::new(Shifting::new(true));
@@ -545,6 +552,13 @@ async fn a_create_the_store_answers_not_found_is_its_error() {
     assert_eq!(key, &claim_key(STATE, PREFIX));
     assert!(matches!(error, Error::NotFound(_)), "{error:?}");
     assert_eq!(store.writes(), 1);
+    assert_eq!(a.state(PREFIX), (ClaimState::None, None));
+    let object = ClaimObject::next(None, PREFIX, 1, "node-b");
+    let key = claim_key(STATE, PREFIX);
+    store.put(&key, Bytes::from(object.bytes())).await.unwrap();
+    let refused = a.claim(PREFIX, Asked::At(2), MINUTE).await.unwrap_err();
+    assert!(matches!(refused, ClaimError::Unsettled(_)), "{refused:?}");
+    assert_eq!(store.writes(), 1 + ROUNDS);
     assert_eq!(a.state(PREFIX), (ClaimState::None, None));
 }
 
@@ -653,7 +667,7 @@ async fn a_release_ends_the_claim_at_once() {
 
 /// Asserts the bound: a node holds at most [`MAX_CLAIMS`] claims; past it a new claim first drops
 /// the lapsed and the released ones, and is refused when that leaves no room. A claim it holds
-/// already is not refused.
+/// already is not refused, and a hand-over at the bound still takes a claim of a prefix it holds.
 #[tokio::test]
 async fn a_node_holds_at_most_max_claims() {
     let store = store();
@@ -684,10 +698,22 @@ async fn a_node_holds_at_most_max_claims() {
     }];
     a.adopt(more);
     assert_eq!(a.state("wb/more/"), (ClaimState::None, None), "no room");
+    let again = vec![HandedClaim {
+        prefix: "wb/p2/".to_owned(),
+        generation: 3,
+        until: MINUTE,
+    }];
+    a.adopt(again);
+    assert_eq!(
+        a.state("wb/p2/"),
+        (ClaimState::Held, Some(3)),
+        "held already"
+    );
 }
 
 /// Asserts what a hand-over passes on and takes: the live claims with their deadlines; a lapsed
-/// or released claim is not passed on, and one whose deadline passed meanwhile is not taken.
+/// or released claim is not passed on (`wb/short/` once its deadline came), and one whose deadline
+/// passed meanwhile is not taken.
 #[tokio::test]
 async fn the_live_claims_are_handed_on_with_their_deadlines() {
     let store = store();
@@ -715,6 +741,8 @@ async fn the_live_claims_are_handed_on_with_their_deadlines() {
         ]
     );
     boot.advance(Duration::from_millis(5));
+    let prefixes: Vec<String> = a.handed().into_iter().map(|claim| claim.prefix).collect();
+    assert_eq!(prefixes, ["wb/live/"], "wb/short/ lapsed");
     let b = claims_on("node-a", store.clone(), &boot);
     b.adopt(handed);
     assert_eq!(b.live("wb/live/"), Some(4));

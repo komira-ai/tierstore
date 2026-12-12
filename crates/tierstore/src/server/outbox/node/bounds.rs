@@ -124,14 +124,20 @@ impl Outbox {
         if state.stopped {
             return Reserve::NotOwner;
         }
+        let unpassed = state.index.lookup(key).is_some();
         let Some(gate) = self.gate_for(key) else {
             // The front sends a write behind only while the node holds the claim: it lapsed or
-            // was released since.
-            return Reserve::Refused(format!(
-                "this node's claim on the prefix of {key} ended as the write arrived; retry"
-            ));
+            // was released since. The write goes through, as one the outbox does not take,
+            // unless its key has a record not yet passed, which it would go around upstream.
+            if unpassed {
+                let refused = format!(
+                    "{}, and this node's claim on its prefix ended",
+                    held_back(key)
+                );
+                return Reserve::Refused(refused);
+            }
+            return self.through(Through::Unclaimed);
         };
-        let unpassed = state.index.lookup(key).is_some();
         let stopped = if failed {
             Some((Through::SyncFailed, "since a sync of its lane files failed"))
         } else if !state.kept.is_empty() {

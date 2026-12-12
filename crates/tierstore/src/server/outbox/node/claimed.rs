@@ -182,6 +182,12 @@ impl Outbox {
         self.shared.state().reserved
     }
 
+    /// The lane files held for a reader (a void record's body, a read of a record not passed).
+    pub(crate) fn held_files(&self) -> usize {
+        let state = self.shared.state();
+        state.files.values().filter(|file| file.readers > 0).count()
+    }
+
     /// [`Outbox::put_or_void`] for a test that expects the put behind: a void record is an
     /// error.
     pub(crate) async fn put(
