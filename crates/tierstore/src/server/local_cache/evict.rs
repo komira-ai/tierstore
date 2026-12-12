@@ -29,6 +29,23 @@ pub struct Pass {
     pub pin_skips: usize,
 }
 
+/// A start of a mount that has not yet pinned again what the cache holds of its trees: while one
+/// lives, no pass of the eviction evicts ([`LocalCache::defer_eviction`]). Dropping it ends it.
+#[must_use = "the eviction is deferred only while it lives"]
+pub(in crate::server) struct Repinning(Arc<Inner>);
+
+impl Drop for Repinning {
+    fn drop(&mut self) {
+        self.0.repinning.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl std::fmt::Debug for Repinning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Repinning")
+    }
+}
+
 /// Clears the flag of a running pass when the pass ends, however it ends.
 struct Running<'a>(&'a AtomicBool);
 
@@ -68,7 +85,8 @@ impl Inner {
     /// pass (`reserve`), and until the objects are down to the low water mark of their bound
     /// (`index_bounds`), if they are above its high water mark. It works out what is due first and
     /// takes no name when nothing is; otherwise it takes the oldest in batches of `EVICT_BATCH`.
-    /// Does nothing if a pass is running, or if the cache is read-only.
+    /// Does nothing if a pass is running, if the cache is read-only, or while a start of a mount
+    /// defers the eviction ([`LocalCache::defer_eviction`]).
     pub(super) fn evict_pass(&self) -> Pass {
         let _one = match self.passes.try_lock() {
             Ok(one) => one,
@@ -90,6 +108,12 @@ impl Inner {
     /// caller holds `passes`.
     fn pass_for(&self, free: u64) -> Pass {
         if !self.read_write() {
+            return Pass::default();
+        }
+        // The pins of a mount's trees end with the process: until its start has pinned again
+        // what the cache holds of them, a blob a running job reads may be pinned by nothing, and
+        // a pass would take it. The pass is not made; the next one after the start is.
+        if self.repinning.load(Ordering::SeqCst) > 0 {
             return Pass::default();
         }
         if self.evicting.swap(true, Ordering::SeqCst) {
@@ -133,6 +157,12 @@ impl Inner {
             for (_, hex, size, partial) in batch {
                 if pass.freed >= need && gone >= objects_need {
                     break;
+                }
+                // A start that defers the eviction while this pass runs stops it before its next
+                // object (`defer_eviction`); the room a fill asked for is left to the pass after.
+                if self.repinning.load(Ordering::SeqCst) > 0 {
+                    self.floor_wanted.fetch_max(wanted, Ordering::SeqCst);
+                    return pass;
                 }
                 let needs = (budget_need, need);
                 gone +=
@@ -209,6 +239,20 @@ pub(super) fn joined<T>(done: Result<T, JoinError>, what: &str) -> Option<T> {
 }
 
 impl LocalCache {
+    /// Defers every pass of the eviction, of the loop, of a fill and for room, until the
+    /// [`Repinning`] given is dropped: a start of a mount takes it before it makes its
+    /// attachments again, and drops it once it has pinned again what the cache holds of them, or
+    /// given that up (`treefs/core/live.rs`). A pass that runs when it is taken removes no object
+    /// after it, and stops before the next one it would take.
+    pub(in crate::server) fn defer_eviction(&self) -> Repinning {
+        // Under the lock of the index, at which a pass's removal looks again: none removes an
+        // object once this has returned.
+        let index = locked(&self.inner.index);
+        self.inner.repinning.fetch_add(1, Ordering::SeqCst);
+        drop(index);
+        Repinning(Arc::clone(&self.inner))
+    }
+
     /// One pass of the eviction now (see the module docs).
     #[must_use]
     pub fn evict(&self) -> Pass {
@@ -315,7 +359,11 @@ impl Inner {
         self.trace_between_delete_steps();
         {
             let mut index = locked(&self.index);
-            if keep_pinned && index.pins.is_pinned(hex) {
+            // A start that deferred the eviction since the pass chose the object keeps it too:
+            // the deferral is taken under this lock (`defer_eviction`).
+            if keep_pinned
+                && (index.pins.is_pinned(hex) || self.repinning.load(Ordering::SeqCst) > 0)
+            {
                 return false;
             }
             drop(index.remove(hex));

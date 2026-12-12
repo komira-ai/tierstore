@@ -13,6 +13,9 @@
 //! high_water   = 80                # percent of the budget past which a write goes through
 //! max_records  = 1000000           # the records not yet copied
 //! max_age      = "60s"             # the age of the oldest record not yet copied
+//! state_prefix = "nodes-state/"    # where the node's report is written upstream (left out: no report)
+//! report_interval = "10s"          # the most often the report is written (left out: 10s)
+//! report_keys  = 10000             # the keys the report names of each list (left out: 10000)
 //!
 //! [[policy]]
 //! prefix = "tables/"
@@ -40,7 +43,10 @@
 //! start once its cache holds the lock, and refuses to start with a `budget` larger than its file
 //! system less the cache's `budget` when the two share one: it replays the directory if one is
 //! there, and makes it with the first write behind, which no write is while no prefix is open, so
-//! this release makes no directory of it.
+//! this release makes no directory of it. `state_prefix` is a prefix of keys of the upstream and
+//! ends in `/`; the node writes its report under it (`docs/design/ack-levels.md` 9) at most every
+//! `report_interval` (above zero), and names at most `report_keys` keys (1 to 1,000,000) in each
+//! list of it.
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -60,6 +66,9 @@ const NODE: &str = "node";
 
 /// The name of the outbox table, as its keys are named in a refusal.
 const OUTBOX: &str = "local_cache.outbox";
+
+/// The most keys `report_keys` may name.
+const MOST_REPORT_KEYS: u64 = 1_000_000;
 
 /// `[local_cache.outbox]`: the directory and the budget of the outbox of a node that writes
 /// behind.
@@ -85,6 +94,16 @@ pub(in crate::server) struct OutboxTable {
     /// records of its order group written behind before it; left out, 30 s.
     #[serde(default)]
     pub barrier_wait: Option<Dur>,
+    /// The prefix of the upstream's keys the node's report is written under: it ends in `/`. Left
+    /// out, the node writes no report.
+    #[serde(default)]
+    pub state_prefix: Option<String>,
+    /// The most often the report is written, when it changed (`10s` if left out).
+    #[serde(default)]
+    pub report_interval: Option<Dur>,
+    /// The keys the report names of each of its lists (10,000 if left out).
+    #[serde(default)]
+    pub report_keys: Option<u64>,
 }
 
 /// Refuses the `ack`, `writers` and `order` of `policy`, whose keys are named `key.<name>`
@@ -111,7 +130,7 @@ pub(in crate::server) fn check_policy_levels(
         return Err(invalid(&format!("{key}.ack"), why));
     }
     if writers.is_some() {
-        let why = "no prefix is open to write-behind in this release: every write is sent to the upstream before it is answered; leave it out";
+        let why = "no prefix is open to write-behind in this release: it waits for the node claims of docs/design/write-behind-ownership.md (slices C1 to C4); leave it out";
         return Err(invalid(&format!("{key}.writers"), why));
     }
     if policy.ack == Some(AckLevel::Cold) && !caching {
@@ -203,6 +222,24 @@ pub(in crate::server) fn check_outbox(
             return Err(invalid(&format!("{OUTBOX}.max_age"), why));
         }
         settings.max_age = max_age;
+    }
+    if let Some(prefix) = &outbox.state_prefix {
+        if !prefix.ends_with('/') {
+            let why = "a prefix of keys of the upstream ending in /";
+            return Err(invalid(&format!("{OUTBOX}.state_prefix"), why));
+        }
+        settings.state_prefix = Some(prefix.clone());
+    }
+    if let Some(Dur(interval)) = outbox.report_interval {
+        if interval.is_zero() {
+            let why = "must be above zero: the report is written at most once in this time";
+            return Err(invalid(&format!("{OUTBOX}.report_interval"), why));
+        }
+        settings.report_interval = interval;
+    }
+    if let Some(keys) = outbox.report_keys {
+        let keys = within(OUTBOX, "report_keys", keys, 1, MOST_REPORT_KEYS)?;
+        settings.report_keys = usize::try_from(keys).unwrap_or(settings.report_keys);
     }
     settings.ordered = policies
         .iter()

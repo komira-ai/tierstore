@@ -154,6 +154,10 @@ pub const CASES: &[(&str, Case)] = &[
         store::open_returns_the_one_entry_of_a_pack,
     ),
     (
+        "open_as_gives_the_entry_open_gives",
+        store::open_as_gives_the_entry_open_gives,
+    ),
+    (
         "packs_and_entries_are_in_pack_order",
         store::packs_and_entries_are_in_pack_order,
     ),

@@ -520,7 +520,8 @@ impl LocalCache {
     /// of the entries by extents, then `tierstore_request_to_start_seconds` and the families of
     /// what the mounts report of their attaches (`attaches`), their descriptors (`descriptors`) and
     /// their opens (`opens`), and, with a read path attached (`[cache]`'s or the local cache's),
-    /// the section 12 families of its engine, its budget and its evictor (see `large::stack`).
+    /// the section 12 families of its engine, its budget and its evictor (see `large::stack`);
+    /// and, on a node with an outbox, its families (`outbox_metrics`).
     #[must_use]
     pub fn metrics(&self) -> String {
         let inner = &self.inner;
@@ -575,6 +576,9 @@ impl LocalCache {
         text.push_str(&inner.ingest_gauges.render());
         text.push_str(&inner.record_budget.render());
         text.push_str(&inner.index_bounds.render());
+        if let Some(outbox) = inner.outbox.get() {
+            text.push_str(&super::outbox_metrics::render(&outbox.metrics()));
+        }
         match inner.large.get() {
             Some(large) => text.push_str(&large.metrics()),
             None => text.push_str(&super::large::no_read_path()),

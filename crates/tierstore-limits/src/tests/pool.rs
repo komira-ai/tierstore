@@ -107,3 +107,42 @@ fn a_draw_of_a_resource_the_pool_does_not_hold_charges_it_beside_the_pool() {
     drop(drawn);
     assert_eq!((held(&m, Descriptors), held(&m, Memory)), (0, 0));
 }
+
+/// `pooled` says what an owner's pool holds after a draw and a refund, and `None` for an owner
+/// with no pool and once its pool is ended. Catches an owner that cannot tell that a draw would
+/// go beyond its pool, which the draw would then charge past the budget.
+#[test]
+fn pooled_says_what_a_pool_holds() {
+    let m = manager(100);
+    let owner = Owner(3);
+    assert_eq!(m.pooled(owner), None);
+    m.pool(owner, m.try_reserve(&d(30)).unwrap());
+    let drawn = m.draw(owner, &d(10)).unwrap();
+    assert_eq!(m.pooled(owner), Some(d(20)));
+    m.refund(owner, &d(5));
+    assert_eq!(m.pooled(owner), Some(d(15)));
+    m.refund_pool(owner);
+    assert_eq!(m.pooled(owner), None);
+    drop(drawn);
+    assert_eq!(held(&m, Descriptors), 0);
+}
+
+/// `take` moves all a reservation holds of one resource into a reservation of its own, nothing
+/// charged again or released; each releases its own part when dropped; a resource it holds none
+/// of gives an empty reservation. Catches a part released twice, or left in both reservations.
+#[test]
+fn take_moves_one_resource_out_of_a_reservation() {
+    let m = two();
+    let mut whole = m.try_reserve(&d(30).and(Memory, 40)).unwrap();
+    let memory = whole.take(Memory);
+    assert_eq!(
+        (whole.charge(), memory.charge()),
+        (d(30), Charge::of(Memory, 40))
+    );
+    assert_eq!((held(&m, Descriptors), held(&m, Memory)), (30, 40));
+    assert!(whole.take(Memory).charge().is_empty());
+    drop(memory);
+    assert_eq!((held(&m, Descriptors), held(&m, Memory)), (30, 0));
+    drop(whole);
+    assert_eq!(held(&m, Descriptors), 0);
+}

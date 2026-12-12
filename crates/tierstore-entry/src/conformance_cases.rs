@@ -23,6 +23,7 @@ macro_rules! conformance_cases {
             entry_store::touch_records_last_use_and_group_epochs,
             entry_store::read_cell_refuses_unreadable_cells,
             store::open_returns_the_one_entry_of_a_pack,
+            store::open_as_gives_the_entry_open_gives,
             store::packs_and_entries_are_in_pack_order,
             store::remove_refuses_a_held_entry_and_removes_an_unheld_one,
             store::holds_count_distinct_holders_with_a_refcount_each,

@@ -3,15 +3,11 @@
 //! A pin is held for a tree of a mount by the owner `(mount id, tree)`; a blob is pinned while
 //! any owner pins it, and its bytes count once however many trees pin it. The set knows nothing
 //! of the objects but their sizes, which the caller gives when it pins; the index calls
-//! [`PinSet::forget`] when it removes an object and [`PinSet::resize`] when it replaces one.
+//! [`PinSet::forget`] when it removes an object and [`PinSet::resize`] when it replaces one. The
+//! set is in memory only: no file holds it, and it ends with the process (see `pins`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-
-use serde::{Deserialize, Serialize};
-
-/// The least time, in milliseconds, between two writes of the file.
-pub(super) const SAVE_EVERY: u64 = 1000;
 
 /// The most edges the set holds: the pairs of an owner and a blob it pins. An edge is a blob's
 /// name in the owner's set and the owner in the blob's set, about 120 bytes with the maps' own
@@ -25,13 +21,11 @@ pub(super) const MOST_PIN_EDGES: usize = 1 << 22;
 /// the same way by this one.
 pub(super) const HOLD_MOUNT: &str = "hold";
 
-/// The mount of the owners that are created trees (see the module `trees`): their pins are in
-/// memory only, are not in the file, and `pins_live` leaves them. The tree store pins again what
-/// it keeps when it starts.
+/// The mount of the owners that are created trees (see the module `trees`): `pins_live` leaves
+/// their pins. The tree store pins again what it keeps when it starts.
 pub(super) const TREE_MOUNT: &str = "tree";
 
-/// Whether pins of `mount` are the cache's own, kept in memory and out of the file: those of a
-/// created tree.
+/// Whether pins of `mount` are the cache's own, which `pins_live` leaves: those of a created tree.
 pub(super) fn is_internal(mount: &str) -> bool {
     mount == TREE_MOUNT
 }
@@ -77,26 +71,6 @@ pub(super) struct PinSet {
     edges_refused: u64,
     /// The bytes of the blobs that any owner pins.
     bytes: u64,
-    /// Whether the set changed since [`PinSet::saved`].
-    dirty: bool,
-    /// When the file was last written, on the cache's clock in milliseconds.
-    written: Option<u64>,
-}
-
-/// The file `<cache>/pins`: the pins of each tree, as the digests of its blobs. Keys a later
-/// release adds are ignored here.
-#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct PinsFile {
-    #[serde(default)]
-    pub trees: Vec<TreePins>,
-}
-
-/// The pins of one tree of one mount.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct TreePins {
-    pub mount: String,
-    pub tree: String,
-    pub blobs: Vec<String>,
 }
 
 impl Default for PinSet {
@@ -115,8 +89,6 @@ impl PinSet {
             max_edges,
             edges_refused: 0,
             bytes: 0,
-            dirty: false,
-            written: None,
         }
     }
 
@@ -182,7 +154,6 @@ impl PinSet {
                 return Pinned::Refused;
             }
             let _ = pin.owners.insert(Arc::clone(&shared));
-            self.dirty = true;
             self.edges += 1;
             self.by_owner
                 .entry(shared)
@@ -198,7 +169,6 @@ impl PinSet {
             return Pinned::Refused;
         };
         self.bytes = total;
-        self.dirty = true;
         self.edges += 1;
         let owners = BTreeSet::from([Arc::clone(&shared)]);
         self.by_blob.insert(hex.to_owned(), Pin { size, owners });
@@ -214,7 +184,6 @@ impl PinSet {
         let Some(blobs) = self.by_owner.remove(owner) else {
             return 0;
         };
-        self.dirty = true;
         self.edges -= blobs.len();
         for hex in &blobs {
             let emptied = self.by_blob.get_mut(hex).is_some_and(|pin| {
@@ -249,7 +218,6 @@ impl PinSet {
         let Some(pin) = self.by_blob.remove(hex) else {
             return;
         };
-        self.dirty = true;
         self.bytes -= pin.size;
         for owner in pin.owners {
             let emptied = self.by_owner.get_mut(&owner).is_some_and(|blobs| {
@@ -270,45 +238,25 @@ impl PinSet {
         }
     }
 
-    /// The pins as a file holds them, the trees in order and their blobs in order; the pins of
-    /// created trees are not in it.
-    pub(super) fn to_file(&self) -> PinsFile {
-        let trees = self
-            .by_owner
-            .iter()
-            .filter(|(owner, _)| !is_internal(&owner.mount))
-            .map(|(owner, blobs)| TreePins {
-                mount: owner.mount.clone(),
-                tree: owner.tree.clone(),
-                blobs: blobs.iter().cloned().collect(),
-            })
+    /// Keeps the pins of the blobs that `held` gives a size for, at that size, and takes away the
+    /// pins of the others: the set is carried into an index that was read again (the cache took its
+    /// lock back), whose objects may have changed or gone meanwhile. Gives the blobs dropped.
+    pub(super) fn keep_held(&mut self, held: impl Fn(&str) -> Option<u64>) -> usize {
+        let blobs: Vec<(String, Option<u64>)> = self
+            .by_blob
+            .keys()
+            .map(|hex| (hex.clone(), held(hex)))
             .collect();
-        PinsFile { trees }
-    }
-
-    /// If the file is due: the set changed, and `now` is a second or more after the last write
-    /// (or the clock went back), or `force`. Marks the set saved as of `now`; [`PinSet::unsaved`]
-    /// undoes that if the write fails.
-    pub(super) fn due(&mut self, now: u64, force: bool) -> Option<PinsFile> {
-        let rested = self
-            .written
-            .is_none_or(|then| then > now || now - then >= SAVE_EVERY);
-        if !self.dirty || !(force || rested) {
-            return None;
+        let mut dropped = 0;
+        for (hex, size) in blobs {
+            match size {
+                Some(size) => self.resize(&hex, size),
+                None => {
+                    self.forget(&hex);
+                    dropped += 1;
+                }
+            }
         }
-        self.dirty = false;
-        self.written = Some(now);
-        Some(self.to_file())
-    }
-
-    /// Notes that the file [`PinSet::due`] gave was not written.
-    pub(super) fn unsaved(&mut self) {
-        self.dirty = true;
-    }
-
-    /// Whether the set changed since the file was last written.
-    #[cfg(test)]
-    pub(super) fn is_dirty(&self) -> bool {
-        self.dirty
+        dropped
     }
 }

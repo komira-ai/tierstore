@@ -18,8 +18,8 @@ fn what_is_not_a_verb_is_left_to_the_flags_of_a_start() {
     assert!(answer(&not_text).is_none());
 }
 
-/// Asserts that `format-epoch`, `entries`, `stub-backfill` and `tree` are answered by name, before
-/// any flag of a start is read: help for each is a status 0.
+/// Asserts that `format-epoch`, `entries`, `stub-backfill`, `tree` and `outbox` are answered by
+/// name, before any flag of a start is read: help for each is a status 0.
 #[test]
 fn the_operator_verbs_are_answered_by_name() {
     let epoch = answer(&args(&["format-epoch", "--help"])).unwrap();
@@ -30,6 +30,8 @@ fn the_operator_verbs_are_answered_by_name() {
     assert_eq!(format!("{backfill:?}"), status(0));
     let tree = answer(&args(&["tree", "--help"])).unwrap();
     assert_eq!(format!("{tree:?}"), status(0));
+    let outbox = answer(&args(&["outbox", "--help"])).unwrap();
+    assert_eq!(format!("{outbox:?}"), status(0));
 }
 
 /// Asserts that `mcp`, a verb of earlier releases, is no verb: `mcp --help` and the server entry an

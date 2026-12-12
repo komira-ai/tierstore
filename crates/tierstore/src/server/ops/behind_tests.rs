@@ -128,6 +128,9 @@ pub(super) fn node_on(rig: &Rig, cache: &LocalCache, spec: Spec) -> Node {
         open,
         barrier_wait,
         ordered,
+        state_prefix: None,
+        report_interval: OutboxSettings::REPORT_INTERVAL,
+        report_keys: OutboxSettings::REPORT_KEYS,
     };
     change(&mut settings);
     let files: Arc<dyn LaneFiles> = Arc::new(DirLaneFiles::new(settings.path.clone()));

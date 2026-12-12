@@ -232,7 +232,7 @@ must confirm first (step H0).
 | S3 and front connections, staged files | yes | by policy and by count, with no holder identity (section 6) |
 | Whole-tree reservations (`CacheReserved`) | partly | a byte count against 0.9 of the budget (`Admission::reserve`), the sum of the tree's pack sizes, held as long as the session; the evictor never reads it, so it admits jobs but keeps no cell |
 | Placements, sources, attachments | yes | in use while held, attached or leased, until a `Release` or a `Sweep`, or until the run detaches (step 19) |
-| Objects of the object cache (`obj/`) | partly | a pin set by owner (a mount and a tree): the eviction pass skips a pinned blob and one with more than one link; a pin past `pin_limit` or 4,194,304 pairs is refused and the blob is kept by recency only. The pins are still written to a file, `<path>/pins` (`PinsFile` in `crates/tierstore/src/server/local_cache/pin_set.rs`) |
+| Objects of the object cache (`obj/`) | partly | a pin set by owner (a mount and a tree): the eviction pass skips a pinned blob and one with more than one link; a pin past `pin_limit` or 4,194,304 pairs is refused and the blob is kept by recency only. The pins are in memory only (step H8): they end with their holder or the process, a start of the mount pins again what the cache holds of the trees it attached, and the file `<path>/pins` earlier releases wrote is removed unread |
 | Holds across a restart or a hand-over | no | the mount clients of the served trees run in the tierstore process (`served/connect.rs`), so a restart ends them with their holds, and a hand-over ends every holder at `ready` (`MountServer::end_all`, `served/hand.rs`). `resume` records the placed sources again but opens no session (`provider/serving.rs`): a tree is held again only at its next `Mount` or the next open of one of its files. The evictor of `packs-v2/` has no grace window (`grace_ms: 0` in `take_lock`), and `take_lock` removes closed entries at once. A connection that flaps within one process keeps its holder, and the client sends `open-pack` again for every pack of its table (`crates/tierstore-mount-client/src/driver.rs`) |
 
 ### 5a.2 What a hold is
@@ -418,8 +418,11 @@ The pin index the S3 front had was a record kept in files, keyed by a tree, that
 holder; a pin past its bound was dropped without a word, and the cache could fill with pins. A
 hold is in memory, keyed by a holder that is alive, ends with that holder, is rebuilt from the
 placement record that exists already, is charged to the budget, and is refused with the numbers.
-The object cache (`obj/`) still writes its pins to a file (`PinsFile`); step H8 replaces that file
-with the same holds in memory. The object cache stays off the manager (section 2).
+The object cache (`obj/`) keeps its pins in memory only, as these holds are (step H8): no file,
+ended with their holder, and made again by a start of the mount from the trees it attached; no
+pass of the eviction runs until that start has asked for them again, or the cache did not take
+a batch of them (it lost the write role). The
+object cache stays off the manager (section 2).
 
 What stays out: no hold of a tree that no source names, and no prefetch of whole trees beyond what
 Prepare plans. The entry trait is the same on Linux and macOS, so a hold behaves the same on

@@ -9,7 +9,7 @@ use crate::ShortObjects;
 /// The families of `text` in the order they come, each with its kind and its samples, or a
 /// problem: a sample with no `# TYPE` line for its family before it, a family typed twice, or
 /// samples of one family that are not together.
-fn families(text: &str) -> Result<Vec<(String, String, Vec<String>)>, String> {
+pub(super) fn families(text: &str) -> Result<Vec<(String, String, Vec<String>)>, String> {
     let mut found: Vec<(String, String, Vec<String>)> = Vec::new();
     for line in text.lines() {
         if let Some(typed) = line.strip_prefix("# TYPE ") {

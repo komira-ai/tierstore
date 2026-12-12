@@ -135,7 +135,7 @@ fn writers_node_is_refused_while_no_prefix_is_open_to_write_behind() {
             assert_eq!(
                 why,
                 format!(
-                    "policy[{at}].writers: no prefix is open to write-behind in this release: every write is sent to the upstream before it is answered; leave it out"
+                    "policy[{at}].writers: no prefix is open to write-behind in this release: it waits for the node claims of docs/design/write-behind-ownership.md (slices C1 to C4); leave it out"
                 ),
                 "{shape}: {ack:?}"
             );
@@ -303,13 +303,14 @@ fn an_outbox_needs_write_through_a_path_apart_from_the_cache_and_a_budget() {
 
 /// Asserts the warnings of a file with the new keys: this release knows `ack`, `writers` and
 /// `order` of a policy, `upstream_level` and the table `[local_cache.outbox]` with its `path`,
-/// `budget` and `barrier_wait`, and names a key of that table it does not know by its table, once.
+/// `budget`, `barrier_wait`, `state_prefix`, `report_interval` and `report_keys`, and names a key
+/// of that table it does not know by its table, once.
 #[test]
 fn a_key_of_the_outbox_this_release_does_not_know_is_named_by_its_table() {
     let text = with_policy(
         &with_outbox(
             &with_cache_keys(BUILD, "upstream_level = \"hot\""),
-            "path = \"/o\"\nbudget = 10\nbarrier_wait = \"1s\"\nlanes = 16",
+            "path = \"/o\"\nbudget = 10\nbarrier_wait = \"1s\"\nstate_prefix = \"s/\"\nreport_interval = \"5s\"\nreport_keys = 5\nlanes = 16",
         ),
         "ack = \"hot\"\norder = \"tables\"\nwriters = \"node\"",
     );
@@ -397,4 +398,62 @@ fn an_outbox_takes_a_barrier_wait_above_zero_and_the_order_group_of_each_policy(
         refusal(&with_outbox(BUILD, &zero)),
         "local_cache.outbox.barrier_wait: must be above 0: a write at hot waits this long for its order group"
     );
+}
+
+/// Asserts the report's keys of `[local_cache.outbox]` left out: no state prefix (no report), a report every 10 seconds, naming 10,000 keys of each list.
+#[test]
+fn the_report_of_an_outbox_is_off_with_the_defaults_of_the_design_when_the_keys_are_left_out() {
+    let settings = outbox_settings(&with_outbox(BUILD, "path = \"/o\"\nbudget = 10"));
+    assert_eq!(settings.state_prefix, None);
+    assert_eq!(settings.report_interval, Duration::from_secs(10));
+    assert_eq!(settings.report_keys, 10_000);
+}
+
+/// Asserts the report's keys given: `state_prefix` is taken as written, `report_interval` and
+/// `report_keys` as their values, and the largest `report_keys` is taken.
+#[test]
+fn the_keys_of_the_report_are_read_as_written() {
+    let keys = "path = \"/o\"\nbudget = 10\nstate_prefix = \"state/nodes/\"\nreport_interval = \"2m\"\nreport_keys = 7";
+    let settings = outbox_settings(&with_outbox(BUILD, keys));
+    assert_eq!(settings.state_prefix.as_deref(), Some("state/nodes/"));
+    assert_eq!(settings.report_interval, Duration::from_secs(120));
+    assert_eq!(settings.report_keys, 7);
+    let most = "path = \"/o\"\nbudget = 10\nreport_keys = 1000000";
+    assert_eq!(
+        outbox_settings(&with_outbox(BUILD, most)).report_keys,
+        1_000_000
+    );
+    let least = "path = \"/o\"\nbudget = 10\nreport_keys = 1";
+    assert_eq!(outbox_settings(&with_outbox(BUILD, least)).report_keys, 1);
+}
+
+/// Asserts what the report's keys refuse, by message: a `state_prefix` that is empty or does not
+/// end in `/`, a `report_interval` of zero, and a `report_keys` of 0 or above 1,000,000.
+#[test]
+fn a_state_prefix_that_is_no_prefix_and_a_report_out_of_range_are_refused() {
+    for (keys, wanted) in [
+        (
+            "state_prefix = \"\"",
+            "local_cache.outbox.state_prefix: a prefix of keys of the upstream ending in /",
+        ),
+        (
+            "state_prefix = \"state\"",
+            "local_cache.outbox.state_prefix: a prefix of keys of the upstream ending in /",
+        ),
+        (
+            "report_interval = \"0s\"",
+            "local_cache.outbox.report_interval: must be above zero: the report is written at most once in this time",
+        ),
+        (
+            "report_keys = 0",
+            "local_cache.outbox.report_keys: 0 is not between 1 and 1000000",
+        ),
+        (
+            "report_keys = 1000001",
+            "local_cache.outbox.report_keys: 1000001 is not between 1 and 1000000",
+        ),
+    ] {
+        let text = with_outbox(BUILD, &format!("path = \"/o\"\nbudget = 10\n{keys}"));
+        assert_eq!(refusal(&text), wanted, "{keys}");
+    }
 }

@@ -458,3 +458,48 @@ fn set_share_raising_the_budget_wakes_waiters() {
     m.carve(Descriptors, "test", 0);
     assert_eq!((third.wakes(), held(&m, Descriptors)), (1, 140));
 }
+
+/// A request for more of a resource than its admission limit holds with nothing held is refused
+/// at once, `full`, naming that resource with the limit as its budget, and counted; one within
+/// every limit passes whatever is held, and one for a resource with no budget is never refused
+/// here. The limit is the budget times the admission limit, times the share, less carve-outs.
+/// Catches a check against the budget alone (900 of 1000 is let wait for nothing) and a check
+/// against what is free now (a request that fits after a release is refused).
+#[test]
+fn refuse_beyond_limit_refuses_only_what_cannot_fit_with_nothing_held() {
+    let m = Manager::builder()
+        .budget(Descriptors, 1000, "test")
+        .admit_permille(Descriptors, 900)
+        .budget(Memory, 1000, "test")
+        .build();
+    let _held = m.try_reserve(&d(800)).unwrap();
+    assert_eq!(m.refuse_beyond_limit(&d(900).and(Memory, 1000)), Ok(()));
+    assert_eq!(
+        m.refuse_beyond_limit(&Charge::of(Resource::Placements, 5)),
+        Ok(())
+    );
+    let over = d(901).and(Memory, 10);
+    let refusal = Refusal {
+        resource: Descriptors,
+        budget: 900,
+        held: 800,
+        in_use: 800,
+        needed: 901,
+        why: Why::Full,
+    };
+    assert_eq!(m.refuse_beyond_limit(&over), Err(refusal));
+    assert_eq!(m.row(Descriptors).refusals, 1);
+    m.set_share(Descriptors, 500);
+    m.carve(Descriptors, "test", 50);
+    let beyond = Refusal {
+        resource: Descriptors,
+        budget: 405,
+        held: 800,
+        in_use: 800,
+        needed: 406,
+        why: Why::Full,
+    };
+    assert_eq!(m.refuse_beyond_limit(&d(405)), Ok(()));
+    assert_eq!(m.refuse_beyond_limit(&d(406)), Err(beyond));
+    assert_eq!(m.row(Memory).refusals, 0);
+}

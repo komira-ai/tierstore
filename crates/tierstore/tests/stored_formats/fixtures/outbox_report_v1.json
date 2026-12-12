@@ -1,0 +1,1 @@
+{"format":1,"n":7,"time_ms":1700000123456,"unpassed":{"records":3,"bytes":4096,"oldest_age_ms":2500},"oldest":[{"seq":41,"key":"spill/part-0001"},{"seq":42,"key":"spill/part-0002"}],"more_unpassed":1,"lost":[{"seq":17,"key":"spill/part-0000","why":"dropped"}],"more_lost":2}

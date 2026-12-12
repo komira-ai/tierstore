@@ -351,6 +351,24 @@ pub(crate) fn spawn_work<T: Send + 'static>(
     slots().spawn(Lane::Work, work)
 }
 
+/// Where the process's resource manager makes room for a request that waits
+/// ([`tierstore_limits::Manager::admit`], a mount): a call of the work lane, since letting go of
+/// unused entries closes their files and waits for no other work, spawned as a task of its own
+/// ([`spawn_work`]) so that a request that gives up does not cancel it. Never on a thread of the
+/// runtime.
+pub(crate) struct WorkLane;
+
+impl tierstore_limits::Blocking for WorkLane {
+    fn run(&self, job: Box<dyn FnOnce() + Send>) -> tierstore_limits::BoxFuture {
+        let spawned = spawn_work(job);
+        Box::pin(async move {
+            // A job that panicked, or a runtime that shut down first: the manager's request then
+            // waits as one that made no room.
+            let _ = spawned.await;
+        })
+    }
+}
+
 /// [`Slots::spawn`] with the lanes of this process, in the wait lane.
 pub(crate) fn spawn_wait<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,

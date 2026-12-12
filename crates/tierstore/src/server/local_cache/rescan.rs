@@ -140,15 +140,15 @@ pub(super) fn open_index(
         let loaded = saved_index::load_held(root, stage);
         parts.done("the saved index");
         saved_index::remove_leftovers(root, false);
+        pins::remove_earlier_file(root);
         let removed = layout::clear_stage(root)?;
         layout::make_dirs(root, &layout::objects_dir(root))?;
         add(&counters.discarded_at_start, removed);
         parts.done(".stage/");
         let (index, loaded) = match loaded {
             Ok(entries) => {
-                let mut index = saved_index::index_of(entries, true);
-                pins::restore(config, &mut index, &HashMap::new());
-                parts.done("the index and its pins");
+                let index = saved_index::index_of(entries, true);
+                parts.done("the index");
                 (index, Ok(()))
             }
             Err(why) => {
@@ -158,9 +158,8 @@ pub(super) fn open_index(
                 let found: Vec<Whole> = scanned.found.into_iter().map(Into::into).collect();
                 let partials = extents::scan(config, counters, &found, true);
                 parts.done("extents-v1/");
-                let mut index = extents::build_index(root, found, partials, &|_| false);
-                pins::restore(config, &mut index, &scanned.renamed);
-                parts.done("the index and its pins");
+                let index = extents::build_index(root, found, partials, &|_| false);
+                parts.done("the index");
                 (index, Err(why))
             }
         };
@@ -291,8 +290,6 @@ pub(super) struct Listing {
     pub listed: Vec<Whole>,
     /// The files that were not part of a whole object and were deleted.
     pub discarded: u64,
-    /// The old fill entries given the name of their digest (see `layout::Scanned::renamed`).
-    pub renamed: HashMap<String, String>,
     /// The directories of objects there are.
     pub dirs: usize,
     /// The directories read again: those that changed since the open, or all of them.
@@ -308,7 +305,6 @@ impl Listing {
         Self {
             listed: scanned.found.into_iter().map(Whole::from).collect(),
             discarded: scanned.discarded,
-            renamed: scanned.renamed,
             dirs: scanned.dirs,
             read_dirs: scanned.dirs,
             read_objects,
