@@ -79,7 +79,7 @@ So on the farm the protocol, not the store, sets today's floor (**inferred**: 47
 | `hot` | today's write-through to the upstream (A), or today's proxy put (C), after the order wait of 5.2 | today's figure (2.1); this design promises no change | 2.1 |
 | `cold` | in A with `upstream_level = "cold"`, as `hot`; in C, `hot` plus the wait for the proxy's copy to cold | as `hot` in A; in C, seconds while idle until slice 11 adds a wake-up: the reconciler waits 1 s doubling to 10 s between passes, with no wake-up (`crates/tierstore/src/entry_reconciler.rs`, module doc) | 2.1 |
 
-Slice 10 (section 16) measures the `page` and `disk` rows on the farm before any of them is quoted as a result.
+Slice 10 (section 16) measured these rows on the farm ([docs/measurements/2026-12-ack-levels.md](../measurements/2026-12-ack-levels.md), two runs, an in-process node over a `dir:` upstream on the action's overlay file system): **measured**, `page` 0.32 and 0.40 ms p50; `disk` 22.4 and 16.1 ms, slower than `hot` there (5.2 and 6.6 ms), which is **inferred** to come from the copier's synced copies to an upstream on the same device; an 8 MiB create-only put about 200 to 350 ms at both levels, set by that device. `page` meets its target; the `disk` targets are for an NVMe or gp3 volume and stay estimates until a run on AWS (Q4).
 
 ## 3. Where the write-behind lives
 
