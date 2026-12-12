@@ -1,0 +1,7 @@
+head alphabet.txt: 26 bytes, accept-ranges bytes
+bytes=0-4: content-range bytes 0-4/26, body "abcde"
+bytes=20-: content-range bytes 20-25/26, body "uvwxyz"
+bytes=-3: content-range bytes 23-25/26, body "xyz"
+bytes=24-100: content-range bytes 24-25/26, body "yz"
+bytes=26-: 416 InvalidRange
+bytes=0-1,3-4: content-range none, body "abcdefghijklmnopqrstuvwxyz"

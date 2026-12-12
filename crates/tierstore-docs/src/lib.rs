@@ -1,8 +1,9 @@
-//! The programs the build of the documentation runs over what it shows
+//! The programs the build of the documentation runs over the files it shows
 //! (`crates/tierstore/docs.toml`, built by `crates/tierstore/BUCK`'s `docs_site`). The two over
 //! configuration files load a file as a start loads it, through [`Cli::check_config_text`], and
 //! read none of the files it names, so a page's file may name key files and directories of a real
-//! host.
+//! host; the test of the cookbook runs its programs against a `tierstore` it starts, and the check
+//! of the command reference runs the `--help` of the `tierstore` it is given.
 //!
 //! - [`config_block`] (`tierstore-docs-config FILE DIR`) is the runner the build binds to the
 //!   TOML blocks of the pages (`[code.runner] toml = "tierstore-config"`): docblocks writes a
@@ -17,6 +18,10 @@
 //! - [`cli::cli_reference`] (`tierstore-docs-cli PAGE EXE`) is the check of the command reference
 //!   the build writes from the `--help` of `tierstore` (the `doc_examples` target
 //!   `cli_reference`): the help of each command of the page must be the one the program prints.
+//! - [`cookbook()`] (`tierstore-docs-cookbook NODE PAGE DIR`) is the test of one example of the
+//!   cookbook (`crates/tierstore/examples/cookbook`, the `doc_examples` targets `cookbook_*`): the
+//!   node `NODE` started on the node file of the page `PAGE`, the program of the page run against
+//!   it, and what it printed compared with the `expected.txt` of `DIR`, written by hand.
 //!
 //! The real `tierstore --config FILE --check-config`, which also reads the key files, runs in a
 //! block of `docs/configure.md`, on a file whose key file the block before it writes.
@@ -28,8 +33,11 @@ use std::path::Path;
 use tierstore::server::cli::Cli;
 
 pub mod cli;
+mod cookbook;
 
-/// The name of the expected file beside each example's `tierstore.toml`.
+pub use cookbook::cookbook;
+
+/// The name of the expected file of each example, beside its `tierstore.toml` or its program.
 pub const EXPECTED: &str = "expected.txt";
 
 /// What the loader says of the file `text`, as an expected file holds it: `exit 0` and the
