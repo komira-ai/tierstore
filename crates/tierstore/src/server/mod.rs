@@ -269,6 +269,7 @@
 //! The OCI read front drains the same way (`drain`, `linger`), with a drain of its own (`OciDrain`,
 //! begun with this one); its late requests count in `tierstore_oci_drain_late_requests_total`.
 
+pub mod ack_bench;
 mod admission;
 #[cfg(test)]
 mod admission_server_tests;
@@ -509,7 +510,6 @@ mod xml;
 mod xml_tests;
 
 use std::convert::Infallible;
-use std::future::poll_fn;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -733,7 +733,7 @@ impl Server {
     /// Takes the next connection `incoming` gives, once there is room (`bounds`), and serves it.
     async fn accept_one<I: Incoming>(self: &Arc<Self>, incoming: &mut I) {
         self.room_for_a_connection().await;
-        let accepted = poll_fn(|cx| incoming.poll_incoming(cx)).await;
+        let accepted = std::future::poll_fn(|cx| incoming.poll_incoming(cx)).await;
         self.take(accepted).await;
     }
 

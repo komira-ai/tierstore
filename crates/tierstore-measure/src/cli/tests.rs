@@ -438,3 +438,99 @@ fn cold_prep_local_serve_and_load() {
     let (code, _, _) = cli(&args(&format!("cold-prep --drive bad {}", common(&f))), &s);
     assert_eq!(code, 1);
 }
+
+#[test]
+fn ack_measures_the_five_cells_and_leaves_no_scratch_behind() {
+    let d = tierstore_testkit::dir::TestDir::under(std::env::temp_dir(), "cli-ack");
+    let out = d.path().join("out");
+    let scratch = d.path().join("scratch");
+    let line = format!(
+        "ack --out {} --scratch {} --count 2 --warmup 1 --large-count 1 --large-warmup 0",
+        out.display(),
+        scratch.display()
+    );
+    let (code, stdout, err) = cli(&args(&line), &Script::default());
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(stdout, "");
+    // Every put is timed by two reads of the stepping clock, so each takes one step: 1 ms.
+    let text = std::fs::read_to_string(out.join("ack.md")).unwrap();
+    let rows: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("| ") && !l.starts_with("| cell"))
+        .collect();
+    let small = " | 2 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |";
+    let large = " | 1 | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |";
+    let want = [
+        (
+            "| page-4k | page | 4096 | plain | dir | ",
+            " | page 3",
+            small,
+        ),
+        (
+            "| disk-4k | disk | 4096 | plain | dir | ",
+            " | disk 3",
+            small,
+        ),
+        ("| hot-4k | hot | 4096 | plain | dir | ", " | hot 3", small),
+        (
+            "| disk-8m-create | disk | 8388608 | create-only | dir | ",
+            " | disk 1",
+            large,
+        ),
+        (
+            "| hot-8m-create | hot | 8388608 | create-only | dir | ",
+            " | hot 1",
+            large,
+        ),
+    ];
+    assert_eq!(rows.len(), want.len(), "{text}");
+    for (row, (head, answered, tail)) in rows.iter().zip(want) {
+        assert!(row.starts_with(head), "{row}");
+        assert!(row.ends_with(&format!("{answered}{tail}")), "{row}");
+    }
+    let jsonl = std::fs::read_to_string(out.join("ack.jsonl")).unwrap();
+    assert_eq!(jsonl.lines().count(), 5);
+    assert!(!scratch.join("ack-run").exists());
+}
+
+#[test]
+fn ack_with_an_s3_endpoint_and_nothing_else_names_the_missing_flags() {
+    let d = tierstore_testkit::dir::TestDir::under(std::env::temp_dir(), "cli-ack");
+    let line = format!(
+        "ack --out {} --scratch {} --s3-endpoint http://{}",
+        d.path().join("out").display(),
+        d.path().join("scratch").display(),
+        tierstore_testkit::port::dead_addr()
+    );
+    let (code, _, err) = cli(&args(&line), &Script::default());
+    assert_eq!(code, 1);
+    assert_eq!(
+        err,
+        "ts-measure: an S3 upstream takes --s3-endpoint, --s3-bucket and --credentials together; missing --s3-bucket, --credentials\n"
+    );
+    assert!(!d.path().join("scratch").exists());
+}
+
+#[test]
+fn ack_with_an_out_that_is_a_file_fails_before_measuring() {
+    let d = tierstore_testkit::dir::TestDir::under(std::env::temp_dir(), "cli-ack");
+    let out = d.path().join("out");
+    std::fs::write(&out, "x").unwrap();
+    let scratch = d.path().join("scratch");
+    let line = format!(
+        "ack --out {} --scratch {} --count 1 --warmup 0 --large-count 0 --large-warmup 0",
+        out.display(),
+        scratch.display()
+    );
+    let (code, stdout, err) = cli(&args(&line), &Script::default());
+    assert_eq!(code, 1);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        err,
+        format!(
+            "ts-measure: mkdir {}: File exists (os error 17)\n",
+            out.display()
+        )
+    );
+    assert!(!scratch.join("ack-run").exists());
+}

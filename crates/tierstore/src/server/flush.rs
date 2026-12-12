@@ -7,8 +7,8 @@
 //! (the order group of the policy that holds the keys under the prefix), or `{}` (every record),
 //! and, optionally,
 //! `"level"` (a level of `x-tierstore-ack`; left out, `hot`) and `"deadline_ms"` (left out, the
-//! outbox's `barrier_wait`). A field the call does not know is ignored, so a later field is
-//! additive.
+//! outbox's `barrier_wait`, which is also the most it may be). A field the call does not know is
+//! ignored, so a later field is additive.
 //!
 //! The call takes the number of the last record committed when it arrives, and is answered
 //! `200 {"level": "<level>", "through": n}` once every record it covers numbered up to `n` has
@@ -23,8 +23,9 @@
 //! application flushes on the node it writes behind on.
 //!
 //! The other answers: `400` for a body that is not the shape, a group no policy names, a prefix no
-//! policy holds, `group` and `prefix` together, or a level that is not one of the four; `501` for a
-//! level above the one the node's writes reach; `403` for a key other than the full key (a
+//! policy holds, `group` and `prefix` together, a level that is not one of the four, or a
+//! `deadline_ms` above the outbox's `barrier_wait` (it names both); `501` for a level above the
+//! one the node's writes reach; `403` for a key other than the full key (a
 //! read-only, scoped or presigning key: the answer names keys of the bucket);
 //! `503 SlowDown` for a node whose outbox is not open because its cache does not hold the lock of
 //! its directory (the process that holds it has the records). A node without `[local_cache.outbox]`
@@ -169,9 +170,7 @@ impl Server {
             })?),
             (None, None) => Scope::All,
         };
-        let wait = request
-            .deadline_ms
-            .map_or(outbox.barrier_wait(), Duration::from_millis);
+        let wait = deadline(request.deadline_ms, outbox.barrier_wait())?;
         let upto = outbox.arrived();
         match outbox.barrier(&scope, None, upto, wait).await {
             Ok(through) => {
@@ -181,6 +180,24 @@ impl Server {
             Err(gave) => Ok(gave_up(reached, &gave, wait)),
         }
     }
+}
+
+/// How long a flush that asks for `deadline_ms` waits: `most`, the outbox's `barrier_wait`, when
+/// it asks for none, and what it asks for up to `most`. A larger one is refused, so a caller holds
+/// a connection of the front no longer than a barrier may wait.
+fn deadline(asked: Option<u64>, most: Duration) -> Result<Duration, S3Error> {
+    let Some(ms) = asked else {
+        return Ok(most);
+    };
+    let wait = Duration::from_millis(ms);
+    if wait > most {
+        return Err(S3Error::invalid(format!(
+            "deadline_ms {ms} is more than this node waits: a flush waits at most the outbox's \
+             barrier_wait, {} ms",
+            most.as_millis()
+        )));
+    }
+    Ok(wait)
 }
 
 #[cfg(test)]

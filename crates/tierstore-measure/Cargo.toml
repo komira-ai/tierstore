@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-description = "The farm measurements that set the constants of the fetch, cache and cold-tier design: HDDs, the cache device, silo ranged GETs, a cold-tier prototype, writes and churn, CPU, node facts."
+description = "The farm measurements that set the constants of the fetch, cache and cold-tier design: HDDs, the cache device, silo ranged GETs, a cold-tier prototype, writes and churn, CPU, node facts, and the latency of a put at each ack level."
 
 [[bin]]
 name = "ts-measure"
@@ -27,6 +27,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+tierstore = { workspace = true, features = ["server"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
