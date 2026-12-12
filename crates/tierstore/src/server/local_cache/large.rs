@@ -91,6 +91,8 @@ mod hand_over_tests;
 #[cfg(test)]
 mod held_closed_tests;
 #[cfg(test)]
+mod idle_tests;
+#[cfg(test)]
 mod leftovers_tests;
 #[cfg(test)]
 mod limits_tests;

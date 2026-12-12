@@ -42,6 +42,11 @@ impl Rig {
 
     /// A rig of a read path of `budget` bytes.
     fn budget(name: &str, budget: u64) -> Self {
+        Self::on(name, budget, tierstore_limits::Manager::unlimited())
+    }
+
+    /// A rig of a read path of `budget` bytes whose entries and bytes are charged on `limits`.
+    fn on(name: &str, budget: u64, limits: tierstore_limits::Manager) -> Self {
         let dir = TestDir::under(std::env::temp_dir(), name);
         let upstream = Arc::new(FakeUpstream::new());
         let disk = Arc::new(FakeDisk::new());
@@ -59,7 +64,7 @@ impl Rig {
             disk,
             free_floor: 10,
             read_buffers: super::super::super::large::READ_BUFFERS,
-            limits: tierstore_limits::Manager::unlimited(),
+            limits,
             keep_until_named: false,
             before_count: None,
         })
@@ -670,4 +675,107 @@ async fn two_checks_of_one_file_at_once_leave_one_hold_and_its_bytes_once() {
     assert!(entry.is_none_or(|entry| entry.holders() == 0));
     drop(stack);
     drop(dir);
+}
+
+/// Asserts that a file whose entry's descriptors do not fit the budget, while the one entry that
+/// holds them is in use, is refused at once with the manager's numbers (the descriptors' budget,
+/// what is held and in use, what its open needed), before any part of it is asked of the cold
+/// store, with none of its bytes reserved and no entry of it opened; the file kept reads on.
+/// Catches an object whose bytes were reserved apart from its entry, its open then refused as an
+/// error of the read that named no budget.
+#[tokio::test(flavor = "multi_thread")]
+async fn object_session_is_refused_with_the_descriptor_numbers_at_the_budget() {
+    use tierstore_entry::inproc::FDS_PER_ENTRY;
+    use tierstore_limits::{Manager, Resource};
+    let limits = Manager::builder()
+        .budget(Resource::Descriptors, FDS_PER_ENTRY, "test")
+        .build();
+    let rig = Rig::on("objects-admit", 64 * MIB, limits.clone());
+    let (one, two) = (nth_bytes(1), nth_bytes(2));
+    rig.put(&nth(1), &one);
+    rig.put(&nth(2), &two);
+    let kept = rig
+        .session
+        .file(&nth(1), one.len() as u64, &digest(&one))
+        .await
+        .unwrap();
+    let reserved_one = reserved(&rig.stack);
+    let refused = rig
+        .session
+        .file(&nth(2), two.len() as u64, &digest(&two))
+        .await
+        .unwrap_err();
+    let ObjectError::Admit { key, why } = refused else {
+        panic!("not refused by the manager: {refused}");
+    };
+    assert_eq!(key, nth(2));
+    assert_eq!(
+        (why.resource, why.budget, why.held, why.in_use, why.needed),
+        (
+            Resource::Descriptors,
+            FDS_PER_ENTRY,
+            FDS_PER_ENTRY,
+            FDS_PER_ENTRY,
+            FDS_PER_ENTRY
+        ),
+        "{why}"
+    );
+    assert_eq!(
+        rig.gets(),
+        [nth(1)],
+        "no part of the refused file was asked"
+    );
+    assert_eq!(
+        reserved(&rig.stack),
+        reserved_one,
+        "none of its bytes reserved"
+    );
+    assert!(rig.stack.store().entry(&Rig::id(&nth(2))).is_none());
+    assert_eq!(kept.read(0, 4).await.unwrap(), one[..4]);
+}
+
+/// Asserts that an object whose bytes fit the budget alone but not beside the bytes a kept file
+/// holds is refused by the one request of the manager for want of the bytes: as the admission's
+/// refusal for its budget (`ReserveError::Budget`, with the numbers of `CacheReserved`), counted
+/// once, before any part of it is asked, with no entry opened and nothing more reserved.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_object_whose_bytes_do_not_fit_beside_a_kept_file_is_refused_for_its_bytes() {
+    use tierstore_evict::ReserveError;
+    use tierstore_limits::Resource;
+    let rig = Rig::budget("objects-admit-bytes", 8 * MIB);
+    let size = 5 * MIB;
+    let (one, two) = (vec![1u8; 5 << 20], vec![2u8; 5 << 20]);
+    rig.put("cas/l/one", &one);
+    rig.put("cas/l/two", &two);
+    let kept = rig
+        .session
+        .file("cas/l/one", size, &digest(&one))
+        .await
+        .unwrap();
+    let refused = rig
+        .session
+        .file("cas/l/two", size, &digest(&two))
+        .await
+        .unwrap_err();
+    let ObjectError::Refused {
+        key,
+        why: ReserveError::Budget(why),
+    } = refused
+    else {
+        panic!("not refused for the bytes: {refused}");
+    };
+    assert_eq!(key, "cas/l/two");
+    assert_eq!(
+        (why.resource, why.held, why.needed),
+        (Resource::CacheReserved, size, size),
+        "{why}"
+    );
+    let gets = rig.gets();
+    assert!(
+        !gets.is_empty() && gets.iter().all(|key| key == "cas/l/one"),
+        "no part of the refused file was asked: {gets:?}"
+    );
+    assert_eq!(reserved(&rig.stack), size, "none of its bytes reserved");
+    assert!(rig.stack.store().entry(&Rig::id("cas/l/two")).is_none());
+    assert_eq!(kept.read(0, 4).await.unwrap(), one[..4]);
 }

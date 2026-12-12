@@ -31,6 +31,7 @@ mod descriptor_tests;
 mod drop_holder_tests;
 mod entry_tests;
 mod holes_tests;
+mod idle_tests;
 mod kept_tests;
 mod let_go_tests;
 mod pooled_tests;

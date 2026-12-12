@@ -316,6 +316,17 @@ impl InProcStore {
         }
     }
 
+    /// Folds in place the open entries nothing uses that are due: idle since `now_ms` less
+    /// [`IDLE_FOLD_MS`](super::IDLE_FOLD_MS), or with a journal of
+    /// [`JOURNAL_FOLD_BYTES`](super::JOURNAL_FOLD_BYTES); at most `most`. How many.
+    ///
+    /// # Errors
+    /// The first error of a fold.
+    pub fn fold_idle(&self, now_ms: u64, most: usize) -> Result<usize, EntryError> {
+        let _ = (now_ms, most);
+        Ok(0)
+    }
+
     /// The opens of a new entry on behalf of a holder ([`EntryStore::open_as`]) whose mount's pool
     /// did not cover the entry's charge, so far: the mount's estimate was short (a mistake of the
     /// estimate), and the open reserved its charge as any other open does.

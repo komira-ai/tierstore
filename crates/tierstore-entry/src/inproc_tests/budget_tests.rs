@@ -426,6 +426,24 @@ fn an_open_of_a_pack_already_open_is_not_refused_at_the_budget() {
     drop((entries, again));
 }
 
+/// Asserts that the limit of the open entries is the manager's budget of descriptors over the
+/// descriptors of one entry, rounded down, and follows the budget when it moves.
+/// Catches a limit shown that is not the budget's (a bound of a count of its own).
+#[test]
+fn the_open_limit_is_the_descriptor_budget_over_an_entrys_descriptors() {
+    let dir = scratch("inproc-budget-limit");
+    let (s, m) = budgeted(&dir, 7);
+    assert_eq!(s.open_counts().limit, 7);
+    m.set_budget(Descriptors, fds(7) + FDS_PER_ENTRY - 1);
+    assert_eq!(
+        s.open_counts().limit,
+        7,
+        "a part of an entry's descriptors is none"
+    );
+    m.set_budget(Descriptors, fds(12));
+    assert_eq!(s.open_counts().limit, 12);
+}
+
 /// Asserts that a bound of 0 is taken as 1, as a budget of one entry's descriptors, and that a
 /// bound of `usize::MAX` is none, as for a store given no bound: its limit reads `usize::MAX` and
 /// its budget is unlimited.

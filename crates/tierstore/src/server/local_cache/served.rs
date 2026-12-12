@@ -178,8 +178,8 @@ pub(in crate::server) enum ServeError {
     #[error("the tree could not be opened: {0}")]
     Open(String),
     /// The resource manager did not admit the mount of the tree as a whole for want of a
-    /// resource other than the tree's bytes (`reserve.rs`).
-    #[cfg(target_os = "linux")]
+    /// resource other than the tree's bytes (`reserve.rs`): the FUSE front's mount, or the open
+    /// of a tree read in this process.
     #[error("the mount of the tree was not admitted: {0}")]
     Admit(tierstore_limits::Refusal),
     /// This instance handed its trees over to the one an update started

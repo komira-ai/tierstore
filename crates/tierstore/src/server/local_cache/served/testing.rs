@@ -22,7 +22,6 @@ use tierstore_fetch_api::ids::CellRun;
 #[cfg(target_os = "linux")]
 use tierstore_fetch_api::list::NodeIndex;
 use tierstore_journal::{CommitPolicy, Committer};
-#[cfg(target_os = "linux")]
 use tierstore_limits::Manager;
 #[cfg(target_os = "linux")]
 use tierstore_metrics::FirstTouch;
@@ -43,7 +42,6 @@ enum Limits {
     #[cfg(target_os = "linux")]
     Most(usize),
     /// This manager.
-    #[cfg(target_os = "linux")]
     On(Manager),
 }
 
@@ -127,6 +125,19 @@ impl Served {
         Self::with(dir, (budget, free), Limits::Own, ServedTrees::in_process)
     }
 
+    /// Trees served in this process as [`Served::in_process`] makes them, over a store that charges
+    /// its entries on `manager`, which the admission charges the trees' bytes on too.
+    pub(in crate::server) fn in_process_on(
+        name: &str,
+        budget: u64,
+        free: u64,
+        manager: &Manager,
+    ) -> Self {
+        let dir = Arc::new(TestDir::under(std::env::temp_dir(), name));
+        let limits = Limits::On(manager.clone());
+        Self::with(dir, (budget, free), limits, ServedTrees::in_process)
+    }
+
     /// Trees served in this process as [`Served::in_process`] makes them, by a second instance
     /// over the read path of these, as [`Served::beside`] makes it.
     pub(in crate::server) fn beside_in_process(&self, budget: u64, free: u64) -> Self {
@@ -152,7 +163,6 @@ impl Served {
             Limits::Own => store,
             #[cfg(target_os = "linux")]
             Limits::Most(most) => store.with_open_most(most),
-            #[cfg(target_os = "linux")]
             Limits::On(manager) => store.with_limits(manager),
         });
         let engine = Arc::new(FakeEngine::new());

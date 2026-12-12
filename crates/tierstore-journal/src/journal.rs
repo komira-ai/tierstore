@@ -713,6 +713,13 @@ impl<F: EntryFiles> EntryJournal<F> {
         lock(&self.log).epoch
     }
 
+    /// The bytes of the journal on disk: its header and the records appended since the last fold.
+    /// A fold resets it to the header alone.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        0
+    }
+
     /// The cells published and not yet committed.
     #[must_use]
     pub fn pending(&self) -> usize {

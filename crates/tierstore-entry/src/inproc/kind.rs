@@ -19,13 +19,31 @@
 use std::sync::{Arc, Weak};
 
 use tierstore_fetch_api::entry::Entry as _;
+use tierstore_journal::FOLD_EVERY;
+use tierstore_journal::format::{HEADER_LEN, RECORD_LEN};
 use tierstore_limits::{Charge, ItemRef, Kind, LetGo, Resource};
 
 use super::InProcEntry;
 use super::store::{Map, close_taken, take_if, unused};
 
-/// The most entries one batch of the sweep takes.
+/// The most entries one batch of the sweep takes, and one batch of a drop of the unused entries
+/// ([`InProcStore::drop_unused`](super::InProcStore::drop_unused)).
 pub(crate) const LET_GO_BATCH: usize = 64;
+
+/// How long an open entry nothing uses stays with a use its snapshot does not record before the
+/// store's background fold folds it in place ([`InProcStore::fold_idle`]): ten minutes, on the
+/// clock of the entry's uses. So an entry kept open for hours, until the budget of descriptors
+/// passes its high mark, has its last use on disk, and a restart after a crash replays little.
+///
+/// [`InProcStore::fold_idle`]: super::InProcStore::fold_idle
+pub const IDLE_FOLD_MS: u64 = 10 * 60 * 1000;
+
+/// The length of an entry's journal at which the store's background fold folds it however
+/// recently it was used ([`InProcStore::fold_idle`]): its header and half the records a commit
+/// lets a journal hold before it folds it itself ([`FOLD_EVERY`]).
+///
+/// [`InProcStore::fold_idle`]: super::InProcStore::fold_idle
+pub const JOURNAL_FOLD_BYTES: u64 = HEADER_LEN as u64 + RECORD_LEN as u64 * (FOLD_EVERY as u64 / 2);
 
 /// A callback a test runs at the start of each let-go.
 #[cfg(test)]

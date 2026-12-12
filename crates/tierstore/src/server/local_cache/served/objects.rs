@@ -94,6 +94,19 @@ pub(in crate::server) enum ObjectError {
         /// Why.
         why: ReserveError,
     },
+    /// The resource manager did not admit the object's entry with its bytes for want of a
+    /// resource other than the bytes: the descriptors or the memory of its open.
+    #[error("the object {key} was not admitted: {why}")]
+    #[expect(
+        dead_code,
+        reason = "made by the admission of the object's entry, the next commit"
+    )]
+    Admit {
+        /// The object's key.
+        key: String,
+        /// The manager's refusal: the resource, its budget, what is held and what was needed.
+        why: tierstore_limits::Refusal,
+    },
     /// The object's entry could not be opened, filled or read.
     #[error("the object {key}: {why}")]
     Read {
