@@ -16,8 +16,10 @@
 //!   hand. It prints each difference on stderr and exits 1 if there is one.
 //! - [`cookbook()`] (`tierstore-docs-cookbook NODE PAGE DIR`) is the test of one example of the
 //!   cookbook (`crates/tierstore/examples/cookbook`, the `doc_examples` targets `cookbook_*`): the
-//!   node `NODE` started on the node file of the page `PAGE`, the program of the page run against
-//!   it, and what it printed compared with the `expected.txt` of `DIR`, written by hand.
+//!   node `NODE` started on the node file of the page `PAGE` (and, where that file reads a bucket
+//!   of an S3 store, the loopback S3 service of `objstore_s3::s3::fake` in place of the store),
+//!   the program of the page run against it with the arguments of the page's command line, and
+//!   what it printed compared with the `expected.txt` of `DIR`, written by hand.
 //!
 //! The real `tierstore --config FILE --check-config`, which also reads the key files, runs in a
 //! block of `docs/configure.md`, on a file whose key file the block before it writes.

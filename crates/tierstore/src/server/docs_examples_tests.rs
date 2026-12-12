@@ -29,10 +29,15 @@ const PAGES: &[(&str, &[Shape])] = &[
     ("examples/cache-in-front-of-s3.md", &[Shape::Cache]),
     ("examples/cache-hot-cold.md", &[Shape::Combined]),
     ("cookbook/ci-cache.md", &[Shape::Storage]),
+    ("cookbook/content-addressed-cache.md", &[Shape::Storage]),
     ("cookbook/create-only-puts.md", &[Shape::Storage]),
+    ("cookbook/disk-in-front-of-a-bucket.md", &[Shape::Storage]),
+    ("cookbook/metrics-scrape.md", &[Shape::Storage]),
     ("cookbook/multipart-upload.md", &[Shape::Storage]),
+    ("cookbook/presigned-urls.md", &[Shape::Storage]),
     ("cookbook/put-and-get.md", &[Shape::Storage]),
     ("cookbook/range-reads.md", &[Shape::Storage]),
+    ("cookbook/read-through-cache.md", &[Shape::Cache]),
     (
         "configure.md",
         &[

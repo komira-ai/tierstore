@@ -1,0 +1,13 @@
+upstream put cas/ab/layer-1: 22 bytes
+upstream put logs/build.txt: 30 bytes
+first read cas/ab/layer-1: "layer one of an image\n"
+the node kept a copy
+second read cas/ab/layer-1: "layer one of an image\n"
+tierstore_cache_hits_total 1
+tierstore_cache_misses_total 1
+tierstore_cache_fills_total 1
+read logs/build.txt: "a log the cache does not keep\n"
+tierstore_cache_hits_total 1
+tierstore_cache_misses_total 1
+tierstore_cache_fills_total 1
+put cas/ab/layer-2: 403 AccessDenied
