@@ -7,7 +7,12 @@
 #
 # Each TOML block of a page that runs is a whole file, loaded by the runner `tierstore-config` (crates/tierstore-docs) as a start loads
 # it, and refused if it has a key this release does not know; `docs/configure.md` runs `tierstore --config FILE --check-config` itself,
-# with the tool `tierstore`. The files under config-examples/ are tested by the doc_examples target `examples`.
+# with the tool `tierstore`. The files under config-examples/ are tested by the doc_examples target `examples`: each example's check.sh
+# runs that command with the `tierstore` of this commit, and what it prints must be the `expected` file beside it, written by hand.
+#
+# The skill (`[skill]`) is the page skills/tierstore/skill.md of this package, written by hand; `skillbundle assemble` makes the bundle
+# an agent installs from it (`:docs_skill`), and the site carries that bundle under skills/. Its links name pages of docs/ and the files
+# of the storage node's example.
 schema = 1
 name = "tierstore"
 summary = "tierstore is an open source S3 server in front of a small, fast store and a large, cheap one."
@@ -82,6 +87,17 @@ yaml = "A Prometheus scrape configuration: it needs a live Prometheus."
 
 [examples]
 roots = ["crates/tierstore/config-examples"]
+
+[skill]
+name = "tierstore"
+use_when = "Configure, run and check tierstore, an S3 server in front of a hot and a cold tier. Use when the user mentions tierstore, a hot and cold S3 cache, or needs a tierstore.toml."
+text = "crates/tierstore/skills/tierstore/skill.md"
+compatibility = "Needs a tierstore binary on PATH. Linux or macOS."
+
+# The program of the command reference: the bound tool `tierstore`. The pinned docs tools write no command reference yet, and the skill
+# does not include one (`include = ["cli"]`) until docs_site gives `skillbundle assemble` that page (`--cli`), which it does not yet.
+[api]
+cli = "tierstore"
 
 [[binding]]
 name = "tierstore"

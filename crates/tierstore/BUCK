@@ -1,11 +1,13 @@
 load("@buildrules//rules/docs:defs.bzl", "doc_examples", "docs_site")
 load("//:buildrules.bzl", "cargo_package")
 load("//:program.bzl", "program")
+load("//:skill_in_dist.bzl", "skill_in_dist")
 
 # What this package reads beyond src/, tests/ and build.rs, which a Buck2 action sees only when
 # declared (a unit sees its own src/, tests/ or build.rs alone). The library's tests include the
 # stored-format fixtures of tests/ and read the crate's docs, the example files the docs link to, the
-# repository's README, the handover design, the packaging and the mount provider's `.proto` they are held to, and include the farm's
+# repository's README, the handover design, the packaging and the mount provider's `.proto` they are held to, and the skill's text
+# and the example files it links (skills/, config-examples/), and include the farm's
 # host configurations of tests/live_configs; the integration tests include the benchmarks of
 # examples/ and read the packaging.
 cargo_package(
@@ -14,6 +16,7 @@ cargo_package(
         "config-examples",
         "docs",
         "examples",
+        "skills",
         "tests/live_configs",
         "tests/stored_formats/fixtures",
         "//:README.md",
@@ -66,10 +69,12 @@ export_file(
     visibility = ["PUBLIC"],
 )
 
-# The documentation site (docs.toml, which says why it is in this package): the checks of the pages of docs/ and the site built behind
-# them, `:docs` (buildrules' rules/docs/README.md, "docs_site"). The tool `tierstore` on the PATH of every block is the node built from
-# this commit; the runner `tierstore-config` loads each TOML block as a start loads it; `sh` blocks run in buildrules' busybox. The
-# farm lane builds `:docs` and `:docs_check_dist` (.github/workflows/farm.yml).
+# The documentation site (docs.toml, which says why it is in this package): the checks of the pages of docs/ and of the skill's text
+# (skills/tierstore/skill.md, docs.toml's `[skill]`), the bundle of the skill (`:docs_skill`, `skillbundle assemble`) and the site built
+# behind them with the bundle under skills/, `:docs` (buildrules' rules/docs/README.md, "docs_site"). The tool `tierstore` on the PATH of
+# every block is the node built from this commit; the runner `tierstore-config` loads each TOML block as a start loads it; `sh` blocks
+# run in buildrules' busybox. The farm lane builds `:docs`, `:docs_check_dist` and `:bundle_in_dist_equals_assembled_tree`
+# (.github/workflows/farm.yml, the root BUCK's `docs`).
 docs_site(
     name = "docs",
     manifest = "docs.toml",
@@ -78,18 +83,35 @@ docs_site(
     interpreters = {"sh": "buildrules//rules/pins:busybox"},
     examples = [":examples"],
     example_roots = ["config-examples"],
-    pages = glob(["docs/**/*.md"]),
+    pages = glob(["docs/**/*.md", "skills/**/*.md"]),
+    skill = True,
     visibility = ["PUBLIC"],
 )
 
-# The example files of the docs: each `tierstore.toml` loaded as a start loads it, its verdict compared with the `expected.txt` beside
-# it, written by hand (crates/tierstore-docs). The marker exists only when every example matched.
+# The example files of the docs: each example's `check.sh` run by buildrules' busybox `sh` in a copy of its directory, with the node
+# built from this commit as the `tierstore` on its PATH, and what it prints and then its exit status compared with the `expected` file
+# beside it, written by hand (crates/tierstore-docs). The marker exists only when every example matched.
 doc_examples(
     name = "examples",
     srcs = glob(["config-examples/**"]),
     run = ":examples_test",
-    args = ["crates/tierstore/" + f for f in glob(["config-examples/*/tierstore.toml"])],
+    args = [
+        "--sh",
+        "$(location buildrules//rules/pins:busybox)",
+        "--tierstore",
+        "$(location :tierstore_bin)",
+    ] + ["crates/tierstore/" + f for f in glob(["config-examples/*/check.sh"])],
     exec_compatible_with = ["buildrules//platforms:linux", "buildrules//platforms:x86_64"],
+)
+
+# The skill's bundle as the site carries it: `skills/` of `:docs` holds exactly the tree and tarball `:docs_skill` assembled, byte for
+# byte, and `skills/tierstore/SKILL.md` and `skills/tierstore.tar.gz` are among them (skill_in_dist.bzl).
+skill_in_dist(
+    name = "bundle_in_dist_equals_assembled_tree",
+    dist = ":docs",
+    bundle = ":docs_skill",
+    skill = "tierstore",
+    visibility = ["PUBLIC"],
 )
 
 # The programs the site binds, each one binary with RunInfo (program.bzl): the node (crates/tierstore-node, the `tierstore` binary with

@@ -367,6 +367,8 @@ mod digests_tests;
 #[cfg(test)]
 mod docs_examples_tests;
 #[cfg(test)]
+mod docs_skill_tests;
+#[cfg(test)]
 mod docs_tests;
 mod door;
 mod drain;

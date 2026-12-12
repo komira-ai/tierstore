@@ -14,7 +14,7 @@ Use it when:
 - you need a read cache of an S3 store on a machine that reads it, for content-addressed keys (keys that are their digest and never change).
 
 Not for: several buckets (a node serves one), or a key that is rewritten under a cached prefix (a cache serves the copy it keeps; see
-"What to cache" in [configure.md](../../crates/tierstore/docs/configure.md)).
+"What to cache" in [configure.md](../../docs/configure.md)).
 
 ## Key ideas
 
@@ -31,16 +31,16 @@ tar -xzf tierstore-*-linux-x86_64.tar.gz tierstore
 ./tierstore --version
 ```
 
-Packages, signature checks and service units are in [the install guide](../../crates/tierstore/docs/install.md).
+Packages, signature checks and service units are in [the install guide](../../docs/install.md).
 
 ### The key file
 
 A key file holds the access key id on the first line and the secret on the second. It must be mode 0600 and owned by the user that
-runs tierstore:
+runs tierstore, so write it with no access for its group or others:
 
 ```sh
+umask 077
 printf 'AKIDEXAMPLE\nexample-secret-change-me\n' > access.key
-chmod 0600 access.key
 ```
 
 ### Check a file, then start it
@@ -79,12 +79,12 @@ curl -s $S3 -T hello.txt http://127.0.0.1:<port>/tierstore/data/hello.txt    # P
 curl -s $S3 -o out.txt   http://127.0.0.1:<port>/tierstore/data/hello.txt    # GET: 200, the same bytes
 ```
 
-SDKs and the aws CLI: see [clients.md](../../crates/tierstore/docs/clients.md) for the settings each needs.
+SDKs and the aws CLI: see [clients.md](../../docs/clients.md) for the settings each needs.
 
 ### Read the metrics
 
 `GET /metricz` on the S3 listener, unsigned, answers Prometheus text. A series that is absent has not happened yet; it is not zero.
-Useful series, as [metrics.md](../../crates/tierstore/docs/metrics.md) describes them (it has them all):
+Useful series, as [metrics.md](../../docs/metrics.md) describes them (it has them all):
 
 | series | what it counts |
 | --- | --- |
@@ -121,24 +121,29 @@ What `--check-config` (and a start) refuses, with exit status 2 and this message
 | `server.access_key_file <path>: others can read it; make it mode 0600` | `chmod 0600` the key file |
 
 Exit statuses: 0 clean, 2 a flag or a file it refuses; the others, and every message at start, are in
-[troubleshooting.md](../../crates/tierstore/docs/troubleshooting.md).
+[troubleshooting.md](../../docs/troubleshooting.md).
 
 ## A valid file for a storage node
 
-[Two directories as one S3 bucket](../../crates/tierstore/docs/examples/directory-as-bucket.md) holds a whole file for a storage node:
-an S3 interface, a hot directory with a budget, and a cold directory. The tests of the `tierstore` crate load that file as a start
-loads it, so it is a file the release takes. Replace its paths and its key file with yours, and check it with `--check-config` before
-you start it.
+[tierstore.toml](../../config-examples/storage-node/tierstore.toml) is a whole file for a storage node: an S3 interface, a hot
+directory with a budget, and a cold directory, each path relative to the directory tierstore runs in. [check.sh](../../config-examples/storage-node/check.sh)
+writes the key file the file names and runs `tierstore --config tierstore.toml --check-config` on it. Run it with `sh check.sh` in a
+directory that holds both files and a `tierstore` on PATH: what it prints, and then its exit status, are
+[expected](../../config-examples/storage-node/expected). The build of these docs runs that script with the `tierstore` of the same
+commit and fails when its output is not that file, so it is a file the release takes. Replace the paths and the key with yours, and
+check the file again before you start it.
+
+[Two directories as one S3 bucket](../../docs/examples/directory-as-bucket.md) says what such a node does and how to start it.
 
 ## Choose a shape
 
 - One machine, two directories as one bucket (a storage node):
-  [directory-as-bucket.md](../../crates/tierstore/docs/examples/directory-as-bucket.md).
+  [directory-as-bucket.md](../../docs/examples/directory-as-bucket.md).
 - A cache node's cache in front of a remote S3-compatible store; it keeps only the keys under a `[[policy]]` prefix with
   `cache = true`, and a file with no such policy is refused:
-  [cache-in-front-of-s3.md](../../crates/tierstore/docs/examples/cache-in-front-of-s3.md). The upstream can be a storage node: its
+  [cache-in-front-of-s3.md](../../docs/examples/cache-in-front-of-s3.md). The upstream can be a storage node: its
   address is the `endpoint`, its key file the `credentials_file`.
-- A cache in front of a hot and a cold store: [cache-hot-cold.md](../../crates/tierstore/docs/examples/cache-hot-cold.md).
-- How to pick between them, and the smallest working file: [index.md](../../crates/tierstore/docs/index.md) and
-  [configure.md](../../crates/tierstore/docs/configure.md).
-- Every key and its default: [the configuration reference](../../crates/tierstore/docs/configuration.md).
+- A cache in front of a hot and a cold store: [cache-hot-cold.md](../../docs/examples/cache-hot-cold.md).
+- How to pick between them, and the smallest working file: [index.md](../../docs/index.md) and
+  [configure.md](../../docs/configure.md).
+- Every key and its default: [the configuration reference](../../docs/configuration.md).
