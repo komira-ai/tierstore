@@ -37,14 +37,20 @@ pub struct SweepReport {
     /// For each resource a pass ran for, in the order of [`Resource::ALL`], what `held` fell by
     /// while its kinds let go of items.
     pub freed: Vec<(Resource, u64)>,
-    /// The resources above the high mark the sweep backs off from: their pass freed nothing, or
-    /// an earlier one did and nothing has changed since.
+    /// The resources the sweep backs off from, above the high mark or above the low mark on the
+    /// way down from it: their pass freed nothing, or an earlier one did and nothing has changed
+    /// since.
     pub stuck: Vec<Resource>,
 }
 
 impl Manager {
     /// Lets go of items to bring each resource above [`HIGH_PERMILLE`] of its budget to
     /// [`LOW_PERMILLE`] or below, least recently used first, never one in use.
+    ///
+    /// A pass examines at most [`SCAN_CAP`] items, so a call lets go of at most that many: with
+    /// more to let go of, the pass leaves the resource marked, and the calls after it go on from
+    /// where it stopped down to the low mark, though the resource is under the high mark by then.
+    /// The mark ends once a call, or a release, finds the resource at or below the low mark.
     ///
     /// For each such resource it runs the kinds' census (the sampled part of `in_use`), then takes
     /// batches of items whose charge names the resource, from the resource's cursor on (wrapping
@@ -66,7 +72,7 @@ impl Manager {
         self.shared.reap();
         for resource in Resource::ALL {
             let account = self.shared.account(resource);
-            if !account.above(HIGH_PERMILLE) {
+            if !account.wants_sweep(HIGH_PERMILLE, LOW_PERMILLE) {
                 continue;
             }
             if account.is_stuck() {
@@ -102,6 +108,7 @@ impl Manager {
         }
         report.examined += scan.examined;
         report.freed.push((resource, freed));
+        account.drained(LOW_PERMILLE);
         if account.end_probe(freed == 0 && report.let_go == let_go) {
             report.stuck.push(resource);
         }

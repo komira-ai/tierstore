@@ -130,7 +130,10 @@ Entry points:
   runner; when only items in use could make room, the request joins a bounded queue (section 5).
   `give_up` is a future the caller builds from its own timer.
 - `sweep()`: for each resource above the high mark, lets go in batches until it is under the low
-  mark or a batch makes no progress. A resource whose items are all in use is not scanned again
+  mark or a batch makes no progress. A call examines at most the cap for each resource; one that
+  stops at the cap leaves the resource marked, and the calls after it go on down to the low mark,
+  though the resource is under the high mark by then (with 400,000 items, 12 calls from 91% to
+  80%). A resource whose items are all in use is not scanned again
   until a release, an item that turns unused, a budget change or a new item; it is exported as
   stuck (`tierstore_resource_sweep_stuck`). The existing loops (the 1 s pass of the cache, the sweep thread of the put directory)
   call it, and the crossing of 90% wakes it once.
