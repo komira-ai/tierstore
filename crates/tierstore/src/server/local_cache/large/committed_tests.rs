@@ -244,3 +244,37 @@ fn the_closed_bytes_are_the_wrapped_stores() {
     let store = Committed::new(wrapped, committer, Arc::new(Wake::default()));
     assert_eq!(store.closed_bytes(), inner.closed_bytes());
 }
+
+/// Asserts that an open on behalf of a holder reaches the wrapped store with the holder: with a
+/// budget of two entries, one held by its mount's pool and one by an entry in use, an open for no
+/// holder is refused, counted refused, and the holder's open draws on its pool and opens; its
+/// entry's publishes are told as any entry's. Catches a wrapper whose trait default drops the
+/// holder, so that a mount admitted whole is refused part way through its opens.
+#[test]
+fn an_open_as_a_holder_reaches_the_wrapped_store_with_its_holder() {
+    let dir = TestDir::under(std::env::temp_dir(), "tscommitted-open-as");
+    let inner = Arc::new(
+        InProcStore::new(dir.path(), None)
+            .unwrap()
+            .with_open_most(2),
+    );
+    let committer = Arc::new(Committer::new(CommitPolicy::default()));
+    let store = Committed::new(inner.clone(), committer.clone(), Arc::new(Wake::default()));
+    let mut other = spec(1);
+    other.pack.key = PackKey("cas/other".to_owned());
+    let manager = inner.limits().clone();
+    let pool = tierstore_limits::Owner(9);
+    let cost = tierstore_entry::inproc::open_charge(other.size);
+    manager.pool(pool, manager.try_reserve(&cost).unwrap());
+    let held = store.open(&spec(2)).unwrap();
+    assert!(store.open(&other).is_err(), "the budget is full");
+    assert_eq!(inner.open_counts().refused, 1);
+    let opened = store.open_as(&other, HolderId(9)).unwrap();
+    assert_eq!(opened.pack(), &other.pack);
+    assert_eq!(manager.pooled(pool), Some(tierstore_limits::Charge::EMPTY));
+    let won = opened.claim(CellRun { first: 0, count: 1 }).remove(0);
+    opened.publish(won, &vec![7; MIB]).unwrap();
+    assert_eq!(committer.dirty(), 1, "the publish was told");
+    manager.refund_pool(pool);
+    drop((held, opened));
+}

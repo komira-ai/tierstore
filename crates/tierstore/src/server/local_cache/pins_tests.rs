@@ -1,6 +1,7 @@
 //! The pins of the cache: what eviction does with a pinned object, the limit, what still removes
-//! a pinned object, the file and how the next holder of the lock reads it, and the answers a
-//! cache that is not the holder gives. Time is the rig's clock, moved by hand.
+//! a pinned object, that the pins are in memory only (no file is written, an earlier release's
+//! file is not read, the next holder of the lock starts with none), and the answers a cache that
+//! is not the holder gives. Time is the rig's clock, moved by hand.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,9 +11,9 @@ use tokio::sync::Notify;
 use super::hold::Trace;
 use super::layout;
 use super::metrics::read;
-use super::pin_set::{PinSet, PinsFile};
+use super::pin_set::PinSet;
 use super::testing::{Rig, digest, pattern};
-use super::{CacheConfig, Mode, PinAnswer, PinError, Tick, locked};
+use super::{Mode, PinAnswer, PinError, Tick, locked};
 use crate::{Backend as _, Error};
 
 const MOUNT: &str = "boot-1";
@@ -56,8 +57,11 @@ fn has(rig: &Rig, hex: &str) -> bool {
     rig.has_file(&format!("cas/l/{hex}"))
 }
 
-fn pins_file(rig: &Rig) -> PinsFile {
-    serde_json::from_slice(&std::fs::read(rig.config.path.join("pins")).unwrap()).unwrap()
+/// A pins file as an earlier release wrote it, naming `blobs` for one tree of [`MOUNT`].
+fn earlier_file(blobs: &[String]) -> Vec<u8> {
+    serde_json::json!({"trees": [{"mount": MOUNT, "tree": "t", "blobs": blobs}]})
+        .to_string()
+        .into_bytes()
 }
 
 fn one(hex: &str) -> Vec<String> {
@@ -247,6 +251,29 @@ async fn a_pin_made_while_the_pass_removes_the_object_holds() {
     assert_eq!(rig.cache.held(), (750, 3));
 }
 
+/// Asserts that a start of a mount that defers the eviction after the pass chose an object, but
+/// before the pass removed it, keeps it: the object stays, counted as skipped, and the pass takes
+/// nothing after it. Catches a pass already running that takes one more object once the start
+/// has deferred.
+#[tokio::test]
+async fn a_deferral_taken_while_the_pass_removes_the_object_keeps_it() {
+    let rig = small("tscache-defer-race", 1000);
+    let blobs = filled(&rig, 3, 250).await;
+    let (cache, deferred) = (rig.cache.clone(), Arc::new(std::sync::Mutex::new(None)));
+    let taken = Arc::clone(&deferred);
+    rig.cache.inner.set_trace(Trace {
+        between_delete_steps: Some(Arc::new(move || {
+            let _ = locked(&taken).get_or_insert_with(|| cache.defer_eviction());
+        })),
+        ..Trace::default()
+    });
+    let _ = filled_from(&rig, 3..4, 250).await;
+    assert!(locked(&deferred).is_some());
+    assert!(has(&rig, &blobs[0]) && has(&rig, &blobs[1]));
+    assert_eq!(read(&rig.cache.counters().pin_skips), 1);
+    assert_eq!(rig.cache.held(), (1000, 4));
+}
+
 /// Asserts that trees share a blob and that `unpin` and `pins_live` take away exactly what they
 /// name: a second tree's pin stays when the first is unpinned, and `pins_live` drops the trees
 /// that are not listed and the pins of another mount.
@@ -295,18 +322,16 @@ async fn a_bad_digest_pins_nothing_and_a_read_only_cache_refuses() {
 }
 
 /// Asserts that the scan of a directory reads `obj/` and `.stage/` only: a release that has no
-/// pins starts over a cache directory that has a pins file (also one it cannot parse, and one with
-/// keys it does not know), finds the same objects, discards nothing for it and leaves the file.
+/// pins starts over a cache directory that has a pins file an earlier release left (also one it
+/// cannot parse, and one with keys it does not know), finds the same objects, discards nothing for
+/// it and leaves the file to the take of the lock.
 #[tokio::test]
 async fn a_release_without_pins_starts_on_a_cache_with_a_pins_file() {
     let rig = small("tscache-pin-old-release", 1000);
     let blobs = filled(&rig, 2, 100).await;
-    let _ = rig.cache.pin(MOUNT, "t", &blobs).unwrap();
-    rig.cache.inner.save_pins(true);
     let root = &rig.config.path;
-    let written = std::fs::read(root.join("pins")).unwrap();
     for text in [
-        written.clone(),
+        earlier_file(&blobs),
         b"not json".to_vec(),
         br#"{"trees":[],"future":1}"#.to_vec(),
     ] {
@@ -319,113 +344,156 @@ async fn a_release_without_pins_starts_on_a_cache_with_a_pins_file() {
     }
 }
 
-/// Asserts the writes of the file: made at a tick, by rename (no half-written file is left), at
-/// most once a second however many ticks, not at all when nothing changed, and tried again at the
-/// next tick when it failed.
+/// Asserts that the pins are in memory only: a cache that holds the lock, with pins held, writes
+/// no file of pins at a tick, at a tick a second or more later, at the step of a hand-over's
+/// `ready` or when its loop ends (the cache giving up the lock); and that a pinned blob survives
+/// the pass a fill past the high water mark runs while its tree pins it, and goes at the next
+/// pass once the tree is unpinned. Catches a cache that still saves its pins to `<cache>/pins`.
 #[tokio::test]
-async fn the_pins_file_is_written_at_a_tick_at_most_once_a_second() {
-    let rig = small("tscache-pin-file", 1000);
-    let blobs = filled(&rig, 2, 100).await;
+async fn no_pins_file_is_written_and_a_pinned_blob_goes_only_after_its_tree_ends() {
+    let rig = small("tscache-pin-no-file", 1000);
+    // Filled through the cache that holds the lock, in order, so that its index has them oldest
+    // first (a scan at its open would order files of the same time by name).
     let cache = rig.locked();
-    let file = rig.config.path.join("pins");
+    let body = |n: u8| {
+        let mut body = pattern(250);
+        body[0] = n;
+        body
+    };
+    let mut blobs = Vec::new();
+    for n in 0..3 {
+        let bytes = body(n);
+        let key = format!("cas/l/{}", digest(&bytes));
+        rig.put(&key, &bytes).await;
+        assert_eq!(cache.get(&key, None).await.unwrap().len(), 250);
+        blobs.push(digest(&bytes));
+    }
+    let root = rig.config.path.clone();
+    let no_file = || {
+        assert!(!root.join("pins").exists());
+        assert!(!root.join("pins.new").exists());
+    };
     assert_eq!(cache.tick().unwrap(), Tick::Held);
-    assert!(!file.exists());
-
-    let _ = cache.pin(MOUNT, "a", &blobs[..1]).unwrap();
+    assert_eq!(cache.pin(MOUNT, "a", &one(&blobs[0])).unwrap().pinned, 1);
     assert_eq!(cache.tick().unwrap(), Tick::Held);
-    assert_eq!(pins_file(&rig).trees.len(), 1);
-    assert!(!rig.config.path.join("pins.new").exists());
-
-    let _ = cache.pin(MOUNT, "b", &blobs[1..]).unwrap();
-    rig.clock.advance(999);
-    assert_eq!(cache.tick().unwrap(), Tick::Held);
-    assert_eq!(pins_file(&rig).trees.len(), 1);
-    rig.clock.advance(1);
-    assert_eq!(cache.tick().unwrap(), Tick::Held);
-    assert_eq!(pins_file(&rig).trees.len(), 2);
-
-    // A write that fails leaves the old file and is tried at the next tick that is due.
-    let _ = cache.unpin(MOUNT, "a").unwrap();
-    std::fs::create_dir(rig.config.path.join("pins.new")).unwrap();
+    no_file();
     rig.clock.advance(1000);
     assert_eq!(cache.tick().unwrap(), Tick::Held);
-    assert_eq!(pins_file(&rig).trees.len(), 2);
-    std::fs::remove_dir(rig.config.path.join("pins.new")).unwrap();
-    rig.clock.advance(1000);
-    assert_eq!(cache.tick().unwrap(), Tick::Held);
-    assert_eq!(pins_file(&rig).trees.len(), 1);
+    no_file();
+
+    // A fill past the high water mark: the pass takes the oldest unpinned blob, not the pinned one.
+    let third = body(3);
+    rig.put(&format!("cas/l/{}", digest(&third)), &third).await;
+    assert_eq!(
+        cache
+            .get(&format!("cas/l/{}", digest(&third)), None)
+            .await
+            .unwrap()
+            .len(),
+        250
+    );
+    assert!(has(&rig, &blobs[0]));
+    assert!(!has(&rig, &blobs[1]));
+    assert_eq!(cache.pinned_bytes(), 250);
+
+    assert_eq!(cache.unpin(MOUNT, "a"), Ok(1));
+    let fourth = body(4);
+    rig.put(&format!("cas/l/{}", digest(&fourth)), &fourth)
+        .await;
+    assert_eq!(
+        cache
+            .get(&format!("cas/l/{}", digest(&fourth)), None)
+            .await
+            .unwrap()
+            .len(),
+        250
+    );
+    assert!(!has(&rig, &blobs[0]));
+    assert_eq!(cache.pin(MOUNT, "b", &one(&blobs[2])).unwrap().pinned, 1);
+
+    cache.hand_writes();
+    no_file();
+    let halt = Arc::new(Notify::new());
+    halt.notify_one();
+    cache.hold(Duration::from_secs(1), halt).await;
+    no_file();
 }
 
-/// Asserts that a read-only cache writes no pins file at a tick or when the loop ends.
+/// Asserts that the next holder of the lock does not have the pins of the one before it: they
+/// ended with their holder, and the next process's clients pin again what they hold. The holder
+/// pins two blobs and gives up the lock; the next takes it with no pin, and writes no file.
 #[tokio::test]
-async fn a_read_only_cache_writes_no_pins_file() {
-    let rig = small("tscache-pin-readonly-file", 1000);
-    let _ = filled(&rig, 1, 100).await;
-    let holder = rig.locked();
-    let waiting = rig.locked();
-    assert_eq!(waiting.tick().unwrap(), Tick::Waiting);
-    waiting.inner.save_pins(true);
-    assert!(!rig.config.path.join("pins").exists());
-    drop(holder);
-}
-
-/// Asserts the hand-over: the holder writes the file when its loop ends, the next process over the
-/// directory is read-only until the holder is gone, and at the tick where it takes the lock it
-/// reads the file and has the pins of the blobs it holds, up to its own limit; a tree of another
-/// mount stays until `pins_live`, and a blob the new holder lacks is dropped.
-#[tokio::test]
-async fn the_next_holder_reads_the_pins_when_it_takes_the_lock() {
+async fn the_next_holder_of_the_lock_starts_with_no_pins() {
     let rig = small("tscache-pin-handover", 1000);
-    let blobs = filled(&rig, 3, 100).await;
+    let blobs = filled(&rig, 2, 100).await;
     let first = rig.locked();
-    let second = rig.locked_with(|config: &mut CacheConfig| config.pin_limit = 200);
+    let second = rig.locked();
     assert_eq!(second.mode(), Mode::ReadOnly);
-    let missing = digest(b"gone before the hand-over");
-    // The file names a blob nobody holds, which only a hand-made file can: the cache reads it
-    // back as absent.
-    let _ = first.pin(MOUNT, "a", &blobs).unwrap();
-    let _ = first.pin("boot-0", "z", &blobs[..1]).unwrap();
+    assert_eq!(first.pin(MOUNT, "a", &blobs).unwrap().pinned, 2);
     let halt = Arc::new(Notify::new());
     halt.notify_one();
     first.hold(Duration::from_secs(1), halt).await;
-    let mut file = pins_file(&rig);
-    file.trees[0].blobs.push(missing);
-    std::fs::write(
-        rig.config.path.join("pins"),
-        serde_json::to_vec(&file).unwrap(),
-    )
-    .unwrap();
     drop(first);
 
-    assert_eq!(second.pinned_bytes(), 0);
     assert_eq!(second.tick().unwrap(), Tick::Took);
-    // Two of the three fit in 200; the other mount's tree shares the first blob.
-    assert_eq!(second.pinned_bytes(), 200);
-    assert_eq!(second.pins_live(MOUNT, &["a".to_owned()]), Ok(1));
-    assert_eq!(second.pinned_bytes(), 200);
-    assert_eq!(second.unpin(MOUNT, "a"), Ok(2));
     assert_eq!(second.pinned_bytes(), 0);
+    assert_eq!(second.unpin(MOUNT, "a"), Ok(0));
+    assert!(!rig.config.path.join("pins").exists());
 }
 
-/// Asserts that a cache that opens with the lock (or without one) reads the file at open, and
-/// that a file that is not there, is not valid JSON or is a directory means no pins and no
-/// failure to start.
+/// Asserts that a cache that loses the lock and takes it again in the same process keeps the pins
+/// it held, in memory, with no file between: the pinned bytes are the same after the take, and
+/// the pinned blob survives the next pass. Catches pins kept only by a file read at the take.
 #[tokio::test]
-async fn a_cache_reads_the_pins_file_at_open_and_starts_without_a_usable_one() {
-    let rig = small("tscache-pin-open", 1000);
-    let blobs = filled(&rig, 2, 100).await;
-    let _ = rig.cache.pin(MOUNT, "t", &blobs).unwrap();
-    rig.cache.inner.save_pins(true);
-    assert_eq!(rig.reopen().pinned_bytes(), 200);
-    assert_eq!(rig.locked().pinned_bytes(), 200);
+async fn the_pins_stay_in_memory_when_the_lock_is_lost_and_taken_again() {
+    let rig = small("tscache-pin-retake", 1000);
+    let blobs = filled(&rig, 3, 250).await;
+    let cache = rig.locked();
+    assert_eq!(cache.pin(MOUNT, "a", &one(&blobs[0])).unwrap().pinned, 1);
+    std::fs::remove_file(rig.config.path.join(".lock")).unwrap();
+    assert_eq!(cache.tick().unwrap(), Tick::Lost);
+    assert_eq!(cache.mode(), Mode::ReadOnly);
+    assert_eq!(cache.tick().unwrap(), Tick::Took);
+    assert_eq!(cache.mode(), Mode::ReadWrite);
+    assert_eq!(cache.pinned_bytes(), 250);
+    assert!(!rig.config.path.join("pins").exists());
+    assert_eq!(cache.unpin(MOUNT, "a"), Ok(1));
+}
 
+/// Asserts that a pins file an earlier release left (one that names held blobs, one that does
+/// not parse) is not read, by a cache that opens with the lock or by one that takes it later, and
+/// is removed by either: the cache starts with no pins, and a later release rolled back over the
+/// directory finds no stale file. A directory where the file was is left and the cache starts.
+#[tokio::test]
+async fn a_pins_file_an_earlier_release_left_is_not_read_and_is_removed() {
+    let rig = small("tscache-pin-earlier-file", 1000);
+    let blobs = filled(&rig, 2, 100).await;
     let file = rig.config.path.join("pins");
-    std::fs::write(&file, b"{").unwrap();
-    assert_eq!(rig.reopen().pinned_bytes(), 0);
-    std::fs::remove_file(&file).unwrap();
-    assert_eq!(rig.reopen().pinned_bytes(), 0);
+    for text in [earlier_file(&blobs), b"{".to_vec()] {
+        std::fs::write(&file, &text).unwrap();
+        std::fs::write(rig.config.path.join("pins.new"), &text).unwrap();
+        assert_eq!(rig.locked().pinned_bytes(), 0);
+        assert!(!file.exists());
+        assert!(!rig.config.path.join("pins.new").exists());
+    }
+
+    std::fs::write(&file, earlier_file(&blobs)).unwrap();
+    let holder = rig.locked();
+    std::fs::write(&file, earlier_file(&blobs)).unwrap();
+    let waiting = rig.locked();
+    assert_eq!(waiting.mode(), Mode::ReadOnly);
+    assert!(file.exists());
+    drop(holder);
+    assert_eq!(waiting.tick().unwrap(), Tick::Took);
+    assert_eq!(waiting.pinned_bytes(), 0);
+    assert!(!file.exists());
+
     std::fs::create_dir(&file).unwrap();
-    assert_eq!(rig.reopen().pinned_bytes(), 0);
+    drop(waiting);
+    let started = rig.locked();
+    assert_eq!(started.mode(), Mode::ReadWrite);
+    assert_eq!(started.pinned_bytes(), 0);
+    assert!(file.is_dir());
 }
 
 /// Asserts that a blob a fill for a tree kept (`fill_blob`, under `_tiering/fill/<sha256>`) is

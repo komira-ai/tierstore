@@ -42,17 +42,26 @@
 //!   and removes no lane file from then on ([`Outbox::lose`]).
 //! - **Barriers.** A write through, and a flush, wait for the records of their order group
 //!   committed before them ([`barrier`]).
+//! - **Losses and the view** (9, [`ledger`], [`view`]). Each record the node loses (a failed sync, a
+//!   body that does not read back, a record the last report lists that the replay lacks, a kept
+//!   record the operator drops) is counted by why and named, up to `report_keys` names. The kept
+//!   records, the records not passed and the counts of section 10 are read through [`view`].
+//! - **The report.** With a `state_prefix`, [`Outbox::run`] writes the node's report under it as
+//!   it changes ([`super::report`]).
 
 mod bodies;
 mod bounds;
+mod counted;
 mod disk;
+mod ledger;
 mod lost;
+mod settings;
+mod view;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -78,114 +87,18 @@ use crate::outbox_copier::{
 use crate::{Backend, Clock, Error, Listed, Meta, PartBody, Sleeper, TreeDigest, blocking};
 
 pub(crate) mod barrier;
+#[cfg(test)]
+pub(crate) use counted::Histogram;
+pub(crate) use counted::{COPY_BOUNDS_MS, OutboxMetrics};
+use ledger::Ledger;
+pub(crate) use ledger::{LostRecord, LostWhy};
+pub(crate) use settings::{Behind, OpenPrefix, Ordered, OutboxSettings};
+use settings::{copy_group, order_group, under};
+pub(crate) use view::Replayed;
+pub(crate) use view::View;
 
 /// The lanes of an outbox, over its directory.
 type OutboxLanes = Lanes<Arc<dyn LaneFiles>>;
-
-/// The settings of an outbox (`[local_cache.outbox]`, section 14).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct OutboxSettings {
-    /// The directory of the lane files.
-    pub(crate) path: PathBuf,
-    /// The bytes the lane files may hold (`budget`): past `high_water` percent of it a write goes
-    /// through, and at it a write that cannot go through is refused (7.3).
-    pub(crate) budget: u64,
-    /// The percent of `budget` past which a write goes through (`high_water`, 80 by default).
-    pub(crate) high_water: u8,
-    /// How old the oldest record not yet passed may be before a write goes through (`max_age`,
-    /// 60 s by default).
-    pub(crate) max_age: Duration,
-    /// The number and the size of the lanes.
-    pub(crate) lanes: LaneConfig,
-    /// The copier's settings; its `max_records` bounds the records not yet passed (the budget
-    /// of `outbox_records`).
-    pub(crate) copier: CopierConfig,
-    /// The prefixes whose keys may be written behind. None in this release: `writers = "node"`,
-    /// which opens one, is refused at load; the tests open prefixes themselves.
-    pub(crate) open: Vec<OpenPrefix>,
-    /// The most a barrier waits for the records before it (`barrier_wait`, 5.2).
-    pub(crate) barrier_wait: Duration,
-    /// Every policy's prefix and the order group it names: the group of a barrier's key.
-    pub(crate) ordered: Vec<Ordered>,
-}
-
-impl OutboxSettings {
-    /// The most a barrier waits by default: 30 s.
-    pub(crate) const BARRIER_WAIT: Duration = Duration::from_secs(30);
-
-    /// An outbox in `path` of `budget` bytes, with the defaults of the design for the rest, no
-    /// prefix open and no policy.
-    pub(crate) fn at(path: PathBuf, budget: u64) -> Self {
-        Self {
-            path,
-            budget,
-            high_water: 80,
-            max_age: Duration::from_secs(60),
-            lanes: LaneConfig::default(),
-            copier: CopierConfig::default(),
-            open: Vec::new(),
-            barrier_wait: Self::BARRIER_WAIT,
-            ordered: Vec::new(),
-        }
-    }
-
-    /// The open prefix `key` is under, if one is: the longest that holds it.
-    pub(crate) fn open_for(&self, key: &str) -> Option<&OpenPrefix> {
-        under(&self.open, key)
-    }
-}
-
-/// A policy's prefix and the order group it names with `order` (none: its own), for the order
-/// group of a barrier's key (5.2).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Ordered {
-    /// The policy's prefix.
-    pub(crate) prefix: String,
-    /// The order group it names; none for its own.
-    pub(crate) order: Option<String>,
-}
-
-/// A prefix whose keys may be written behind: a policy with `writers = "node"`, and its order
-/// group if it names one (`policy.order`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct OpenPrefix {
-    /// The policy's prefix.
-    pub(crate) prefix: String,
-    /// The order group it names; none for its own.
-    pub(crate) order: Option<String>,
-}
-
-/// Where a write goes behind: its level, and the order group of its key's policy.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Behind {
-    /// `page` or `disk`.
-    pub(crate) level: Level,
-    /// The open prefix the key is under.
-    pub(crate) open: OpenPrefix,
-}
-
-impl Behind {
-    /// The order group the record's header names: the policy's `order`, or none (its own).
-    fn header_group(&self) -> String {
-        self.open.order.clone().unwrap_or_default()
-    }
-}
-
-/// The copier's name of an order group: the one `order` names, if it names one, or else the own
-/// group of the policy of `prefix`.
-fn order_group(prefix: &str, order: Option<&str>) -> Group {
-    match order.filter(|order| !order.is_empty()) {
-        Some(order) => Group(format!("order:{order}")),
-        None => Group(format!("prefix:{prefix}")),
-    }
-}
-
-/// The copier's name of the order group of a record under `open` whose header names
-/// `header_group` (empty for the policy's own).
-fn copy_group(open: Option<&OpenPrefix>, header_group: &str) -> Group {
-    let prefix = open.map_or("", |open| open.prefix.as_str());
-    order_group(prefix, Some(header_group))
-}
 
 /// What [`Outbox::reserve`] decides for a write.
 pub(crate) enum Reserve {
@@ -203,10 +116,7 @@ pub(crate) enum Reserve {
     NotOwner,
 }
 
-/// Why a write went through: tests read the counts by it until slice 8 exports them.
-#[cfg(test)]
-pub(crate) use bounds::Through;
-pub(crate) use bounds::held_back;
+pub(crate) use bounds::{Through, held_back};
 
 /// The charge of one write on its way, a record and its framing: given back when it is dropped;
 /// once its record is committed, the record is counted among those not yet passed and its bytes
@@ -345,8 +255,10 @@ struct Shared {
     max_age: u64,
     /// Whether the records of the lane files whose sync failed were read back (once).
     checked: AtomicBool,
-    /// The writes that went through, by reason, and the records lost.
-    counted: bounds::Counted,
+    /// The writes that went through, the answers and the barriers, counted.
+    counted: counted::Counted,
+    /// The records lost, by why, and the first of them named.
+    ledger: Ledger,
     clock: Arc<dyn Clock>,
     /// The lanes, once the directory is there.
     lanes: Mutex<Option<Arc<OutboxLanes>>>,
@@ -450,6 +362,13 @@ impl Shared {
                 file.left = true;
                 file.grow(&self.manager, len);
             }
+            let now = self.clock.now();
+            for (seq, how) in &passed {
+                let copied = matches!(how, Passed::Created | Passed::Same | Passed::Deleted);
+                if let Some(held) = state.held.get(&seq.0).filter(|_| copied) {
+                    self.counted.copied(now.saturating_sub(held.modified));
+                }
+            }
             state
                 .passed
                 .extend(passed.into_iter().map(|(seq, _)| seq.0));
@@ -542,12 +461,24 @@ fn copy_record(header: &Header, group: Group, stored: &Stored) -> Record {
 pub(crate) struct Outbox {
     shared: Arc<Shared>,
     copier: Arc<Copier>,
+    /// The store the copier writes to, and the report is written to.
+    upstream: Arc<dyn Backend>,
     open: Vec<OpenPrefix>,
     ordered: Vec<Ordered>,
     barrier_wait: Duration,
     sleeper: Arc<dyn Sleeper>,
     /// The barriers waiting now.
     barriers: AtomicUsize,
+    /// The settings of the report (`state_prefix`, `report_interval`, `report_keys`).
+    state_prefix: Option<String>,
+    report_interval: Duration,
+    report_keys: usize,
+    /// The copier's waits between the attempts of a failed copy: the first and the most.
+    retry: (Duration, Duration),
+    /// What the replay found, until the start check takes it.
+    replayed: Mutex<Option<Replayed>>,
+    /// The writer of the report, once the loop has read the last report.
+    writer: tokio::sync::Mutex<Option<super::report::Writer>>,
 }
 
 impl Outbox {
@@ -646,15 +577,26 @@ impl Outbox {
             manager,
             max_age: u64::try_from(settings.max_age.as_millis()).unwrap_or(u64::MAX),
             checked: AtomicBool::new(false),
-            counted: bounds::Counted::default(),
+            counted: counted::Counted::default(),
+            ledger: Ledger::new(settings.report_keys),
             clock: Arc::clone(&clock),
             lanes: Mutex::new(lanes),
             state: Mutex::new(state),
             disk: Mutex::new(()),
             freed: Notify::new(),
         });
+        shared.counted.torn.store(
+            u64::try_from(replay.cuts.len()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
         let bodies = Arc::new(bodies::LaneBodies(Arc::clone(&shared)));
-        let copier = Copier::new(upstream, bodies, clock, Arc::clone(&sleeper), copier_config);
+        let copier = Copier::new(
+            Arc::clone(&upstream),
+            bodies,
+            clock,
+            Arc::clone(&sleeper),
+            copier_config,
+        );
         for record in records {
             // The copier's bound counts every replayed record, so this logs only a fault.
             let _ = copier.commit(record).inspect_err(|error| {
@@ -669,14 +611,30 @@ impl Outbox {
                 replay.below_floor
             );
         }
+        let replayed = settings.state_prefix.as_ref().map(|_| Replayed {
+            floor: replay.floor,
+            seqs: replay
+                .records
+                .iter()
+                .map(|found| found.stored.seq)
+                .chain(replay.kept.iter().map(|kept| kept.seq))
+                .collect(),
+        });
         Ok(Self {
             shared,
             copier: Arc::new(copier),
+            upstream,
             open,
             ordered: settings.ordered.clone(),
             barrier_wait: settings.barrier_wait,
             sleeper,
             barriers: AtomicUsize::new(0),
+            state_prefix: settings.state_prefix.clone(),
+            report_interval: settings.report_interval,
+            report_keys: settings.report_keys,
+            retry: (settings.copier.retry_min, settings.copier.retry_max),
+            replayed: Mutex::new(replayed),
+            writer: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -888,9 +846,10 @@ impl Outbox {
             .collect()
     }
 
-    /// Copies the records, and settles what passed after each step of the copier, until `halt`
-    /// is notified. The copies in flight are then cut: their records stay, and are copied again
-    /// after the next start.
+    /// Copies the records, settles what passed after each step of the copier, and writes the
+    /// report if the outbox has a `state_prefix` ([`super::report`]), until `halt` is notified.
+    /// The copies in flight are then cut: their records stay, and are copied again after the next
+    /// start.
     pub(crate) async fn run(&self, halt: &Notify) {
         let mut moved = self.copier.subscribe();
         let settling = async {
@@ -905,11 +864,14 @@ impl Outbox {
             () = halt.notified() => {}
             () = self.copier.run() => {}
             () = settling => {}
+            () = super::report::report(self) => {}
         }
     }
 
-    /// One settling of what passed (see [`Shared::settle`]).
+    /// One settling of what passed (see [`Shared::settle`]), after the records the copier keeps
+    /// because their bodies do not read back are lost (7.2).
     pub(crate) async fn settle(&self) {
+        self.lose_read_back();
         let passed = self.copier.take_passed();
         let left = self
             .shared
@@ -941,13 +903,6 @@ impl Outbox {
     pub(crate) fn copier(&self) -> &Copier {
         &self.copier
     }
-}
-
-/// The longest prefix of `open` that holds `key`.
-fn under<'a>(open: &'a [OpenPrefix], key: &str) -> Option<&'a OpenPrefix> {
-    open.iter()
-        .filter(|open| key.starts_with(open.prefix.as_str()))
-        .max_by_key(|open| open.prefix.len())
 }
 
 fn meta_of(record: &Held) -> Meta {

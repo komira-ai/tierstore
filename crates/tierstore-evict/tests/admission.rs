@@ -762,3 +762,130 @@ fn a_job_refused_for_the_budget_after_the_room_is_refused_with_the_managers_numb
     other.lock().unwrap().clear();
     assert_eq!(a.held_bytes(), 25 * MIB);
 }
+
+/// The admission of `store` on `device`, charging `limits`, its refusals counted in a family of
+/// its own.
+fn admission_of(
+    store: Arc<dyn EntryStore>,
+    device: Arc<FakeDevice>,
+    limits: &Manager,
+) -> (Admission, Arc<Cache>) {
+    let m = metrics();
+    let a = Admission::new(
+        store,
+        device,
+        EvictConfig::new(BUDGET),
+        m.clone(),
+        limits.clone(),
+    );
+    (a, m)
+}
+
+/// Asserts that `charge` gives a job's bytes as a charge of `cache_reserved` and charges nothing
+/// itself, and refuses at once, counted as `oversize`, a job larger than the budget, which would
+/// never fit. Catches a mount larger than the cache left to wait in a queue until its deadline.
+#[test]
+fn charge_gives_the_bytes_charge_and_refuses_an_oversize_job_at_once() {
+    let (a, m) = admission(TestStore::new(), BUDGET);
+    assert_eq!(
+        a.charge(30 * MIB).unwrap(),
+        Charge::of(CacheReserved, 30 * MIB)
+    );
+    assert_eq!(a.held_bytes(), 0);
+    let e = a.charge(BUDGET + 1).unwrap_err();
+    assert!(
+        matches!(e, ReserveError::Oversize { estimate, budget } if estimate == BUDGET + 1 && budget == BUDGET)
+    );
+    assert_eq!(refusals(&m, AdmissionReason::Oversize), 1);
+}
+
+/// Asserts that `adopt` admits a job whose bytes the manager charged already, without charging
+/// them again: the account holds the 30 MiB once while the job lives, and none once it is dropped.
+/// Catches a mount's bytes charged twice (once with its descriptors, once by the admission).
+#[test]
+fn adopt_admits_bytes_the_manager_charged_once() {
+    let limits = Manager::unlimited();
+    let (a, m) = admission_of(TestStore::new(), FakeDevice::new(BUDGET), &limits);
+    let reserved = limits.try_reserve(&a.charge(30 * MIB).unwrap()).unwrap();
+    let job = a.adopt(reserved).unwrap();
+    assert_eq!(job.bytes(), 30 * MIB);
+    assert_eq!(a.held_bytes(), 30 * MIB);
+    assert_eq!(m.held_bytes.with(()).get(), (30 * MIB) as f64);
+    drop(job);
+    assert_eq!(a.held_bytes(), 0);
+}
+
+/// Asserts that `adopt` of bytes the device is short of asks the room beside the store for what it
+/// lacks, keeping the reservation across the asks, and admits the job once the room let go of
+/// enough; nothing is counted refused. The numbers are those of
+/// `reserve_asks_the_legacy_cache_for_room_before_refusing`. Catches an adopted job refused with
+/// `enospc` while the object cache beside holds bytes nothing uses (the outage's shape).
+#[test]
+fn adopt_asks_the_room_before_refusing_and_keeps_the_reservation() {
+    let limits = Manager::unlimited();
+    let store = TestStore::new();
+    *store.closed.lock().unwrap() = 3 * 5 * MIB;
+    let device = FakeDevice::new(20 * MIB);
+    let (a, m) = admission_of(store, device.clone(), &limits);
+    let beside = Beside::new(&device, 60 * MIB);
+    assert!(a.share_room(beside.room()));
+    let running = a.reserve(25 * MIB).unwrap();
+    let reserved = limits.try_reserve(&a.charge(30 * MIB).unwrap()).unwrap();
+    let job = a.adopt(reserved).unwrap();
+    assert_eq!(job.bytes(), 30 * MIB);
+    assert_eq!(a.held_bytes(), 55 * MIB);
+    assert_eq!(beside.asked(), vec![40 * MIB]);
+    assert_eq!(refusals(&m, AdmissionReason::Enospc), 0);
+    drop((running, job));
+    assert_eq!(a.held_bytes(), 0);
+}
+
+/// Asserts that `adopt` of bytes the device cannot hold, with no room to ask, is refused with
+/// `enospc` and its numbers, counted once, and releases the manager's reservation of them; and
+/// that a device that cannot be read is an error, not a refusal, which releases it too. Catches a
+/// refused mount whose bytes stay charged.
+#[test]
+fn adopt_refuses_enospc_and_releases_the_reservation() {
+    let limits = Manager::unlimited();
+    let (a, m) = admission_of(TestStore::new(), FakeDevice::new(10 * MIB), &limits);
+    let reserved = limits.try_reserve(&a.charge(30 * MIB).unwrap()).unwrap();
+    let e = a.adopt(reserved).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        format!(
+            "0 bytes held and {} bytes needed exceed the {} bytes the cache device can give",
+            30 * MIB,
+            10 * MIB
+        )
+    );
+    assert_eq!(refusals(&m, AdmissionReason::Enospc), 1);
+    assert_eq!(a.held_bytes(), 0);
+
+    let (failing, m) = admission_of(TestStore::new(), FakeDevice::failing(), &limits);
+    let reserved = limits.try_reserve(&a.charge(MIB).unwrap()).unwrap();
+    let e = failing.adopt(reserved).unwrap_err();
+    assert!(matches!(e, ReserveError::Device { .. }), "{e:?}");
+    assert_eq!(e.reason(), None);
+    assert_eq!(refusals(&m, AdmissionReason::Enospc), 0);
+    assert_eq!(failing.held_bytes(), 0);
+}
+
+/// Asserts that `count_refusal` counts the manager's refusal of a request for want of
+/// `cache_reserved` as an admission refusal for `budget`, and that of another resource not at all.
+/// Catches mounts refused for the bytes they would hold that the admission's refusals never show.
+#[test]
+fn count_refusal_counts_only_a_refusal_of_the_bytes_as_budget() {
+    let (a, m) = admission(TestStore::new(), BUDGET);
+    let refusal = |resource| Refusal {
+        resource,
+        budget: 10,
+        held: 10,
+        needed: 1,
+        in_use: 10,
+        why: Why::WaitedOut,
+    };
+    a.count_refusal(&refusal(CacheDisk));
+    assert_eq!(refusals(&m, AdmissionReason::Budget), 0);
+    a.count_refusal(&refusal(CacheReserved));
+    assert_eq!(refusals(&m, AdmissionReason::Budget), 1);
+}

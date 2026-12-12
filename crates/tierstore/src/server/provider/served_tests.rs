@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use tierstore_entry::inproc::FDS_PER_ENTRY;
 use tierstore_evict::ReserveError;
 use tierstore_fetch_api::entry::{Entry as _, EntrySpec, EntryStore as _};
 use tierstore_fetch_api::ids::{CellRun, Class, PackId};
@@ -439,14 +440,16 @@ async fn a_session_that_cannot_be_opened_is_unavailable_and_the_next_mount_prepa
     assert_eq!(unavailable(&rig, "store_failed"), "1");
 }
 
-/// Asserts that a tree whose pack the read path's store cannot open because every entry it keeps
-/// open (one here) is in use is answered `UNAVAILABLE` (`store_failed`, a failure that may pass)
-/// with words that name the open-entry budget, the entries it holds and the one more the open
-/// needs, holds no entry of the tree; and that once the entry in use is let go, the next `Mount`
-/// opens the tree. Catches a full budget answered as a pack that does not exist (`UnknownPack`),
-/// or one the provider does not ask again.
+/// Asserts that a tree whose mount needs more descriptors than the budget of the read path's store
+/// holds with nothing else held (one entry's here, where the mount needs its one pack's entry's
+/// and the mount client's two) is answered `UNAVAILABLE` (`store_failed`, a failure that may pass)
+/// at once, with the words of the resource manager's refusal: the resource, its budget, what is
+/// held and the whole mount's need; that it opens no entry of the tree; and that once the budget
+/// holds the mount beside the entry in use, the next `Mount` opens the tree. Catches a mount that
+/// opens its packs until the budget refuses one part way, and one that waits out its deadline for
+/// room no release can give.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_full_open_entry_budget_is_unavailable_with_its_numbers_and_retried() {
+async fn a_mount_beyond_the_descriptor_budget_is_unavailable_with_its_numbers_and_retried() {
     let rig = Rig::with("prov-served-full", TreesConfig::default(), |_| {}).await;
     let served = Served::open_most("prov-served-full-served", 1 << 30, 1 << 40, 1);
     assert!(rig.bench.rig.cache.serve_trees(served.trees.clone()));
@@ -457,23 +460,22 @@ async fn a_full_open_entry_budget_is_unavailable_with_its_numbers_and_retried() 
         },
         size: 1,
     };
-    let in_use = served.store.open(&other).expect("the entry in use");
+    let _in_use = served.store.open(&other).expect("the entry in use");
     let (pack, _) = pack_of(&rig);
     rig.prepared("js.1", 0);
     let Err(ProviderError::Unavailable(why)) = rig.provider.mount(source("js.1", 0)).await else {
-        panic!("a tree whose pack is refused at the budget is mounted");
+        panic!("a tree whose mount is beyond the budget is mounted");
     };
-    assert_eq!(
-        why,
-        format!(
-            "the tree could not be opened: tree pack 0: the server refused open-pack of {pack:?}: \
-             OpenEntriesFull: the open-entry budget of the server's store is full: 1 entries of 1 \
-             held, every one in use, and the request needs 1 more; ask again once holders let go"
-        )
+    let (budget, needed) = (FDS_PER_ENTRY, FDS_PER_ENTRY + 2);
+    let head = format!(
+        "the mount of the tree was not admitted: descriptors: budget {budget}, held {budget} ("
     );
-    assert_eq!(unavailable(&rig, "store_failed"), "1");
+    let tail = format!("in use), needed {needed}: every item that holds it is in use");
+    assert!(why.starts_with(&head) && why.ends_with(&tail), "{why}");
+    assert!(unavailable(&rig, "store_failed").parse::<u64>().unwrap() >= 1);
     assert_eq!(holders(&served, &pack), 0);
-    drop(in_use);
+    let limits = served.store.limits();
+    limits.set_budget(Resource::Descriptors, budget + needed);
     rig.provider
         .mount(source("js.1", 0))
         .await

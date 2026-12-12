@@ -205,6 +205,8 @@ pub(super) fn core_of(
         table,
         &settings.runtime_dir,
     ));
+    // Before the attachments are made again: a fill of one may start a pass of the eviction.
+    core.defer_eviction();
     core.use_limits(crate::server::runtime::limits::manager().clone());
     let saved =
         Attachments::saved(&settings.runtime_dir).map_err(io("reading the attachments file"))?;

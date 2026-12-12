@@ -15,9 +15,12 @@ use super::docs_tests::metrics_in;
 use super::local_cache::ProviderLimits;
 use super::local_cache::large::testing::cache_with_large;
 use super::oci::OciMetrics;
+use super::outbox::files::{DirLaneFiles, LaneFiles};
+use super::outbox::node::{Outbox, OutboxSettings};
 use super::process::Figures;
 use super::testing::Rig;
 use crate::blocking::{BlockingThreads, Slots};
+use crate::{Backend, TokioSleeper};
 use tierstore_limits::{Manager, Resource};
 
 /// The page, as the crate ships it.
@@ -56,10 +59,26 @@ fn drift(page: &str, metricz: &str) -> Vec<String> {
 }
 
 /// The `/metricz` of a server with a proxy, the OCI front and a local cache with its path of large
-/// objects, whose mount provider has said its bounds, started from a file (so it shows the file's
-/// digest), with the lanes of the blocking calls of a process and the manager of its resources.
+/// objects and an outbox, whose mount provider has said its bounds, started from a file (so it
+/// shows the file's digest), with the lanes of the blocking calls of a process and the manager of
+/// its resources.
 async fn every_block() -> String {
     let cache = cache_with_large("tscache-metrics-page");
+    let path = cache.dir.path().join("outbox");
+    let files: Arc<dyn LaneFiles> = Arc::new(DirLaneFiles::new(path.clone()));
+    let upstream: Arc<dyn Backend> = Arc::new(cache.cache.clone());
+    let clock = cache.clock.clone();
+    let settings = OutboxSettings::at(path, 1 << 30);
+    let sleeper = Arc::new(TokioSleeper);
+    let outbox = Outbox::open(
+        files,
+        &settings,
+        upstream,
+        clock,
+        sleeper,
+        Manager::unlimited(),
+    );
+    assert!(cache.cache.attach_outbox(Arc::new(outbox.unwrap())));
     cache.cache.queued_reads().set_limit(256 << 20);
     cache
         .cache

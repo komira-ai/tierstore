@@ -112,9 +112,13 @@ impl<T: ?Sized> Committed<T> {
     }
 }
 
-impl<T: EntryStore + ?Sized> EntryStore for Committed<T> {
-    fn open(&self, spec: &EntrySpec) -> Result<Arc<dyn Entry>, EntryError> {
-        let opened = self.inner.open(spec);
+impl<T: ?Sized> Committed<T> {
+    /// The entry `opened` gives, with its publishes told; a refusal at the store's budget is
+    /// counted and said at each power of two.
+    fn opened(
+        &self,
+        opened: Result<Arc<dyn Entry>, EntryError>,
+    ) -> Result<Arc<dyn Entry>, EntryError> {
         if let Err(error @ EntryError::Budget { .. }) = &opened {
             let refused = self.refused.fetch_add(1, Ordering::Relaxed) + 1;
             if refused.is_power_of_two() {
@@ -122,6 +126,16 @@ impl<T: EntryStore + ?Sized> EntryStore for Committed<T> {
             }
         }
         Ok(self.entry(opened?))
+    }
+}
+
+impl<T: EntryStore + ?Sized> EntryStore for Committed<T> {
+    fn open(&self, spec: &EntrySpec) -> Result<Arc<dyn Entry>, EntryError> {
+        self.opened(self.inner.open(spec))
+    }
+
+    fn open_as(&self, spec: &EntrySpec, holder: HolderId) -> Result<Arc<dyn Entry>, EntryError> {
+        self.opened(self.inner.open_as(spec, holder))
     }
 
     fn get(&self, pack: &PackId) -> Option<Arc<dyn Entry>> {

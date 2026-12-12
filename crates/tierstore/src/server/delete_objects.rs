@@ -25,10 +25,10 @@ use crate::outbox_copier::{Scope, Seq};
 use super::Server;
 use super::detached::detached;
 use super::digests::Algorithm;
-use super::ops::ack::{Barrier, WriteBehind, barrier_of, behind_of};
+use super::ops::ack::{AckLevel, Barrier, WriteBehind, barrier_of, behind_of, counting};
 use super::ops::behind::{gave_up, not_owner};
 use super::ops::placed::read_only;
-use super::outbox::node::{Reserve, Slot, held_back};
+use super::outbox::node::{Outbox, Reserve, Slot, held_back};
 use super::reply::{Answer, S3Error, xml_answer};
 use super::request::{BoxError, Check, Reader};
 use super::xml::{self, Outcome};
@@ -65,7 +65,20 @@ enum Way {
 }
 
 /// The outcome of the delete of one key.
-async fn delete_one(backend: &dyn crate::Backend, key: &str, way: Way) -> Outcome {
+///
+/// A delete that lands counts as an answer in the outbox of `acks`, the node's outbox and the
+/// level its writes reach: at the level of the policy that writes the key behind, and at the
+/// node's level for a delete that goes through.
+async fn delete_one(
+    backend: &dyn crate::Backend,
+    key: &str,
+    way: Way,
+    acks: Option<&(Arc<Outbox>, AckLevel)>,
+) -> Outcome {
+    let behind = match &way {
+        Way::Behind(write, _) => Some(AckLevel::from(write.behind.level)),
+        _ => None,
+    };
     let deleted = match way {
         Way::Through => backend.delete(key).await,
         Way::Behind(write, slot) => {
@@ -85,7 +98,12 @@ async fn delete_one(backend: &dyn crate::Backend, key: &str, way: Way) -> Outcom
         Way::NotOwner(prefix) => Err(not_owner(key, &prefix)),
     };
     match deleted {
-        Ok(()) => Outcome::Deleted,
+        Ok(()) => {
+            if let Some((outbox, reached)) = acks {
+                outbox.acked(behind.unwrap_or(*reached));
+            }
+            Outcome::Deleted
+        }
         Err(error) => told(&S3Error::from(error)),
     }
 }
@@ -173,12 +191,14 @@ impl Server {
             .collect();
         let slot = self.detached_slot()?;
         let backend = Arc::clone(&self.backend);
+        let acks = counting(&self.config);
         let width = self.config.delete_concurrency.max(1);
         let done = detached(slot, async move {
             let deletes = doomed.into_iter().map(|(key, way)| {
                 let backend = Arc::clone(&backend);
+                let acks = &acks;
                 async move {
-                    let outcome = delete_one(backend.as_ref(), &key, way).await;
+                    let outcome = delete_one(backend.as_ref(), &key, way, acks.as_ref()).await;
                     (key, outcome)
                 }
             });

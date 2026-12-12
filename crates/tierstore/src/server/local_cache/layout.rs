@@ -19,7 +19,7 @@
 //! first two pairs of digits. The data file is created last, by a create-only link, so a name
 //! that has a data file has its `.meta`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -214,9 +214,6 @@ pub(super) struct Scanned {
     pub found: Vec<Found>,
     /// The files that were not part of a whole object and were deleted.
     pub discarded: u64,
-    /// The entries of the previous release's fill keys that were given the name of their digest:
-    /// the old name, and the new one (a pins file of that release names the old).
-    pub renamed: HashMap<String, String>,
     /// The directories of objects (`obj/<aa>/<bb>`) that were read.
     pub dirs: usize,
 }
@@ -434,16 +431,14 @@ fn rename_fill_entries(
             continue;
         };
         let moved = if taken.contains(&digest) || elsewhere(&digest) {
-            // The digest entry holds the same bytes: the pins of the old name go to it.
-            scanned.renamed.insert(entry.hex.clone(), digest.clone());
+            // The digest entry holds the same bytes: the old one goes.
             None
         } else {
             rename_entry(root, &entry, (&content.object_key(&digest), &digest))
         };
         match moved {
             Some(moved) => {
-                taken.insert(digest.clone());
-                scanned.renamed.insert(entry.hex, digest);
+                taken.insert(digest);
                 scanned.found.push(moved);
             }
             None => {

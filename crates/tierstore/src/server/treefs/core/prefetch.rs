@@ -26,7 +26,7 @@ use super::{Core, Loaded, locked};
 
 /// The most blobs one pin request names (a request line is limited, and so is the work of one
 /// pin).
-const BATCH: usize = 512;
+pub(super) const BATCH: usize = 512;
 
 /// The most prefetch threads that run at once. Each holds a thread of about 80 KB resident and
 /// the blobs of its last batch; there is one for each attached tree that asked for `prefetch =

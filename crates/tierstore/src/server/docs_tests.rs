@@ -106,6 +106,7 @@ const FOREIGN_FLAGS: &[&str] = &[
     "--hot-credential-source",
     "--hot-credential-profile",
     "--cold",
+    "--conflicts",
     "--s3-request-timeout",
 ];
 
