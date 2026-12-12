@@ -23,7 +23,9 @@ the documentation site of `crates/tierstore/docs.toml`, through buildrules' `doc
 site, `dist`, is made only once every block of its pages that runs passed (the TOML blocks loaded by
 `crates/tierstore-docs`, the `sh` blocks run with the `tierstore` built from this commit), every link resolved and
 every example file of `crates/tierstore/config-examples` matched its expected file, and `docsite check-dist` passed on
-it; `dist` stays in `buck-out` and is published by no build. The summary line must read
+it. Its command reference, `/reference/cli/` and `reference/cli.md`, is written by buildrules' cli_reference from the
+`--help` of that `tierstore` (docs.toml's `[api] cli`), and `//crates/tierstore:cli_reference` checks that each command's
+help on it is the one the binary prints. `dist` stays in `buck-out` and is published by no build. The summary line must read
 `Commands: N (cached: N, remote: N, local: 0)`: no action ran on the runner. `farm.yml` first runs
 `cargo xtask farm-check` (`crates/xtask/src/farm.rs`), which refuses to go on without the farm's
 worker property set, then the build through komira's buck2-farm action (below), which fails a

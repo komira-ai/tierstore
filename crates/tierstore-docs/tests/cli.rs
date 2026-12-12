@@ -80,7 +80,7 @@ fn a_changed_flag_help_changes_the_page() {
 
 /// Asserts that a page cli_reference does not write is refused with status 1 and one line that
 /// names the page and what is wrong with it: a first line that is not the H1, a heading of
-/// another program, a heading followed by no fence, a fence of two backticks, a fence of tildes,
+/// another program, a heading followed by no fence, one followed by a line that is not blank, a fence of two backticks, a fence of tildes,
 /// a fence that is not closed, and a page of no command. Catches a page read as fewer commands
 /// than it lists, which would check less than the site shows.
 #[test]
@@ -102,6 +102,10 @@ fn a_page_not_written_by_cli_reference_is_refused() {
         ),
         (
             format!("{TOP}\n## tierstore-docs-cli\n\n{HELP}"),
+            "`## tierstore-docs-cli` is not followed by a blank line and a text fence",
+        ),
+        (
+            format!("{TOP}\n## tierstore-docs-cli\nnot blank\n```text\n{HELP}```\n"),
             "`## tierstore-docs-cli` is not followed by a blank line and a text fence",
         ),
         (

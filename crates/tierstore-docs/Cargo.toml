@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-description = "The programs the build of the documentation runs over the configuration files it shows: the runner of the TOML blocks of the pages and the test of the example files, each through tierstore's own loader."
+description = "The programs the build of the documentation runs over what it shows: the runner of the TOML blocks of the pages and the test of the example files, each through tierstore's own loader, and the check of the command reference written from tierstore's --help."
 
 # Three programs of `crates/tierstore/docs.toml`'s site (crates/tierstore/BUCK): `tierstore-docs-config`,
 # the runner the build binds to the TOML blocks of the pages (`[code.runner] toml`),

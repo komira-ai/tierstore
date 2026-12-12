@@ -106,7 +106,9 @@ fn sections(page: &str) -> Result<(String, Vec<Section>), String> {
             .filter(|rest| rest.is_empty() || rest.starts_with(' '))
             .ok_or_else(|| format!("`## {heading}` is not a command of `{name}`"))?;
         let fence = lines
-            .nth(1)
+            .next()
+            .filter(|line| line.is_empty())
+            .and_then(|_| lines.next())
             .and_then(|line| line.strip_suffix("text"))
             .filter(|fence| fence.len() >= 3 && fence.bytes().all(|b| b == b'`'))
             .ok_or_else(|| {
@@ -132,8 +134,9 @@ fn sections(page: &str) -> Result<(String, Vec<Section>), String> {
     Ok((name.to_owned(), sections))
 }
 
-/// What `exe <words> --help` prints on stdout, run as cli_reference runs it, with a newline at its
-/// end as the page has; or why it printed no help.
+/// What `exe <words> --help` prints on stdout, run as cli_reference runs it (in the scratch
+/// directory, so that nothing it writes lands beside the page), with a newline at its end as the
+/// page has; or why it printed no help.
 fn help(exe: &Path, words: &[String]) -> Result<String, String> {
     let run = Command::new(exe)
         .args(words)
@@ -141,6 +144,7 @@ fn help(exe: &Path, words: &[String]) -> Result<String, String> {
         .env_clear()
         .env("LC_ALL", "C")
         .env("NO_COLOR", "1")
+        .current_dir(std::env::temp_dir())
         .stdin(Stdio::null())
         .output()
         .map_err(|why| format!("cannot run {}: {why}", exe.display()))?;
