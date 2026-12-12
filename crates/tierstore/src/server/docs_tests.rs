@@ -10,9 +10,11 @@
 //! holds. The other way round, every flag of the binary and every key of the table must be named
 //! by some page. A command a page names must be a verb of the binary (`docs_commands.rs`), and the
 //! files, functions and protocol declarations of the pages that describe the code itself must be
-//! in the repository (`docs_claims_tests.rs`). Every fence line of the pages and of the README
-//! says what the build does with its block (`docs_fences_tests.rs`); a block's language is the
-//! first word of its fence line.
+//! in the repository (`docs_claims_tests.rs`). What the pages and the site's demo say the binary
+//! does and does not do is held to its source (`docs_site_claims_tests.rs`), and the sidebar of
+//! `docs.toml` to the pages (`docs_sidebar_tests.rs`). Every fence line of the pages and of the
+//! README says what the build does with its block (`docs_fences_tests.rs`); a block's language is
+//! the first word of its fence line.
 //!
 //! A section titled exactly `Not in a release yet` (a heading of any level; it runs to the next
 //! heading of the same or a higher level) is skipped by the exists-in-code checks: it is where a
@@ -55,6 +57,10 @@ mod keys;
 mod links;
 #[path = "docs_linux_only.rs"]
 mod linux_only;
+#[path = "docs_sidebar_tests.rs"]
+mod sidebar;
+#[path = "docs_site_claims_tests.rs"]
+mod site_claims;
 
 /// The title of the sections that the exists-in-code checks leave out.
 const NOT_YET: &str = "Not in a release yet";
