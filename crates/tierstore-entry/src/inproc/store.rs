@@ -54,7 +54,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use tierstore_fetch_api::entry::{
     Entry, EntryError, EntryInfo, EntrySpec, EntryStore, HolderCounters,
 };
-use tierstore_fetch_api::holds::check_groups;
+use tierstore_fetch_api::holds::{Released, groups_bytes};
 use tierstore_fetch_api::ids::{HolderId, PackId, PackKey, PackRoot};
 use tierstore_fetch_api::page::{CounterRegion, StatePageLayout};
 use tierstore_journal::{BootId, DirFiles, EntryFiles, FileKind};
@@ -72,8 +72,12 @@ use super::{InProcEntry, lock};
 use crate::layout::{StoreError, entry_dir, packs_dir, region_end, unlink};
 
 // The holds of whole packs and the removal of closed entries that keeps what a hold names.
+#[path = "store_charged.rs"]
+mod charged;
 #[path = "store_holds.rs"]
 mod holds;
+
+pub use charged::PackHold;
 
 /// The stem of the file [`punches_inside_a_file`] tries a punch on, in the entries' directory.
 /// It is not 64 hex digits, so it never names an entry.
@@ -224,6 +228,8 @@ pub struct InProcStore {
     beyond_pool: AtomicU64,
     /// What the entries are charged on ([`InProcStore::with_limits`]).
     limits: Limits,
+    /// The charge of the held groups, and the turn of the holds (`store_charged.rs`).
+    charged: Mutex<Option<Reservation>>,
     #[cfg(test)]
     hooks: FoldHooks,
 }
@@ -256,6 +262,7 @@ impl InProcStore {
             refused: AtomicU64::new(0),
             beyond_pool: AtomicU64::new(0),
             limits,
+            charged: Mutex::new(None),
             #[cfg(test)]
             hooks: FoldHooks::default(),
         })
@@ -274,6 +281,7 @@ impl InProcStore {
     pub fn with_limits(mut self, manager: Manager) -> Self {
         lock(&self.map.entries).closed.charge_on(manager.clone());
         self.limits = Limits::new(manager, &self.map);
+        *lock(&self.charged) = None;
         self
     }
 
@@ -586,11 +594,14 @@ impl InProcStore {
     }
 
     /// Forgets `holder` on the entry `e`, which a drop of the holder visits; whether the entry
-    /// had a region or a hold of it.
-    fn forget(&self, e: &InProcEntry, holder: HolderId) -> bool {
+    /// had a region or a hold of it. Adds to `freed` the bytes of the groups whose last holder it
+    /// was.
+    fn forget(&self, e: &InProcEntry, holder: HolderId, freed: &mut u64) -> bool {
         #[cfg(test)]
         self.hooks.saw(Step::Forgets(e.pack().clone()));
-        e.forget_holder(holder)
+        let (had, groups) = e.release_holder(holder);
+        *freed = freed.saturating_add(groups_bytes(e.size(), &groups));
+        had
     }
 
     /// The test hooks of the let-go.
@@ -909,13 +920,23 @@ impl EntryStore for InProcStore {
     /// are not open (of groups, and of whole packs).
     fn drop_holder(&self, holder: HolderId) -> u32 {
         lock(&self.holders).remove(&holder);
-        let (entries, not_open) = {
+        let mut ledger = lock(&self.charged);
+        let (entries, not_open, mut freed) = {
             let mut map = lock(&self.map.entries);
-            let not_open = map.held.forget(holder);
-            (map.open.values().cloned().collect::<Vec<_>>(), not_open)
+            let (not_open, freed) = map.held.release(holder);
+            (
+                map.open.values().cloned().collect::<Vec<_>>(),
+                not_open,
+                freed,
+            )
         };
         // One entry per pack; a store does not hold 2^32 of them.
-        let open = entries.iter().filter(|e| self.forget(e, holder)).count() as u32;
+        let open = entries
+            .iter()
+            .filter(|e| self.forget(e, holder, &mut freed))
+            .count() as u32;
+        Self::release_held(&mut ledger, freed);
+        drop(ledger);
         // An entry the holder let go of may be what a mount that waits for room lacks.
         self.limits.manager.0.note_unused();
         open.saturating_add(not_open)
@@ -930,17 +951,21 @@ impl EntryStore for InProcStore {
     /// use of its charge, nothing on disk.
     fn drop_holder_on(&self, holder: HolderId, packs: &[PackId]) -> u32 {
         lock(&self.holders).remove(&holder);
+        let mut ledger = lock(&self.charged);
         let released = {
             let mut map = lock(&self.map.entries);
-            let not_open = map.held.named.forget_on(holder, packs);
+            let by_name = map.held.named.release_on(holder, packs);
+            let mut freed = by_name.iter().map(Released::bytes).sum::<u64>();
             let released = packs
                 .iter()
                 .filter_map(|pack| map.open.get(pack))
-                .filter(|e| self.forget(e, holder))
+                .filter(|e| self.forget(e, holder, &mut freed))
                 .count();
+            Self::release_held(&mut ledger, freed);
             // At most one entry per pack named; a mount does not open 2^32 packs.
-            (released as u32).saturating_add(not_open)
+            (released as u32).saturating_add(by_name.len() as u32)
         };
+        drop(ledger);
         // An entry the holder let go of may be what a mount that waits for room lacks.
         self.limits.manager.0.note_unused();
         released
@@ -954,19 +979,7 @@ impl EntryStore for InProcStore {
         spec: &EntrySpec,
         groups: &[u32],
     ) -> Result<u32, EntryError> {
-        let mut map = lock(&self.map.entries);
-        let Entries { open, held, .. } = &mut *map;
-        let Some(entry) = open.get(&spec.pack) else {
-            return held.named.hold(holder, &spec.pack, spec.size, groups);
-        };
-        if entry.size() != spec.size {
-            return Err(EntryError::SizeMismatch {
-                pack: spec.pack.clone(),
-                size: spec.size,
-                existing: entry.size(),
-            });
-        }
-        check_groups(&spec.pack, spec.size, groups)?;
-        Ok(entry.hold_groups(holder, groups))
+        let (spec, groups) = (spec.clone(), groups.to_vec());
+        self.hold_groups_charged(holder, spec, groups)
     }
 }

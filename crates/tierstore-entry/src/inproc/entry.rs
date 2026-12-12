@@ -311,14 +311,20 @@ impl InProcEntry {
     }
 
     /// The lifeline of `holder` hung up: forgets its region and every hold of it, those of groups
-    /// included. Whether it had any.
-    pub(crate) fn forget_holder(&self, holder: HolderId) -> bool {
+    /// included. Whether it had any, and the groups whose last holder it was.
+    pub(crate) fn release_holder(&self, holder: HolderId) -> (bool, Vec<u32>) {
         let region = lock(&self.attached).remove(&holder).is_some();
         let mut holders = lock(&self.holders);
         let held = holders.remove(&holder).is_some();
-        let groups = self.groups.forget(holder);
+        let groups = self.groups.release(holder);
         self.mark_held(&holders);
-        region || held || groups
+        let had = region || held || groups.is_some();
+        (had, groups.unwrap_or_default())
+    }
+
+    /// Which of `groups` no holder holds now.
+    pub(crate) fn unheld(&self, groups: &[u32]) -> Vec<u32> {
+        self.groups.unheld(groups)
     }
 
     /// Holds `groups` (checked by the store) for `holder`: how many no holder held before.

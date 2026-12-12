@@ -61,6 +61,8 @@
 
 mod account;
 mod charge;
+mod holds;
+mod job;
 mod kind;
 mod lease;
 mod lru;
@@ -74,6 +76,7 @@ mod snapshot;
 mod sweep;
 
 pub use charge::{Charge, MAX_PARTS};
+pub use job::Job;
 pub use kind::{ItemId, ItemRef, Kind, KindId, LetGo};
 pub use lease::Lease;
 pub use manager::{Builder, Manager, Peak, Pressure, Reservation, Source};

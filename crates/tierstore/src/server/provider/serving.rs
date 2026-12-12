@@ -116,7 +116,7 @@ pub(super) async fn serve(
     if lazy {
         return Ok(Some(list));
     }
-    match served.open(&job.digest).await {
+    match served.open_for(&job.digest, Some(&path)).await {
         Ok(session) => {
             let ensures = served.prepare(&job.digest, &session);
             tracing::info!(
@@ -147,7 +147,7 @@ pub(super) async fn mounted(shared: &Shared, id: &SourceId, lost: &str) -> Mount
     let Some(digest) = served.tree_at(&path) else {
         return Mounted::Ready;
     };
-    match served.open(&digest).await {
+    match served.open_for(&digest, Some(&path)).await {
         Ok(_) => Mounted::Ready,
         Err(why) => mounted_unopened(&why),
     }

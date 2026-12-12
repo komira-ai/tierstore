@@ -28,7 +28,9 @@
 //!   the same device) was asked once for all the device lacked, and again only while an ask made
 //!   the device give more, with no count. An admitted estimate is a [`Reservation`] of that
 //!   account, charged until it is dropped. The cache's own bytes are another account
-//!   (`CacheDisk`), never summed with it.
+//!   (`CacheDisk`), never summed with it. The trees mounted through the FUSE front (Linux) are
+//!   not admitted here: their holds are charged on `CacheDisk`, an account of holds bounded at the
+//!   low mark, and only a refusal of them is counted here ([`Admission::count_refusal`]).
 //! - The **grace window**: [`Evictor::evict`] does nothing for 60 s after the evictor was made at
 //!   process start, so the mounts rebind their holds first ([`EvictError::Grace`]).
 //! - The **evictor lock** [`EvictorLock`]: `flock` on `packs-v2/.lock`, so exactly one process of

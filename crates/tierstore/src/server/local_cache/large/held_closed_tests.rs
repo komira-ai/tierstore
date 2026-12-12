@@ -116,3 +116,42 @@ async fn the_room_of_a_stack_without_the_lock_keeps_an_entry_held_by_name() {
     assert!(!kept(&newer), "the next gives the room");
     drop(first);
 }
+
+/// Asserts that the closed entries a pass does not need to remove lower nothing of the held
+/// limit: under its target, the pass leaves them, and holds up to the low mark (80% of the cache's
+/// budget, less the 1 MiB group already held) are admitted. A pass that wants room and cannot
+/// take all of it, because the entry it would take is held by name, lowers the limit by what it
+/// lacked, and no more than that.
+///
+/// Catches: every closed entry left after a pass counted as what cannot go, so a cache that keeps
+/// many entries no one holds refuses every mount.
+#[tokio::test]
+async fn closed_entries_a_pass_leaves_lower_the_held_limit_only_when_it_wanted_them_gone() {
+    use tierstore_limits::{Charge, Resource::CacheDisk};
+    let dir = TestDir::under(std::env::temp_dir(), "held-closed-limit");
+    let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
+    let space = disk(100 * MIB, 10 * MIB);
+    let mut stack_parts = parts(&root, 64 * MIB, &legacy, &holding(&[]));
+    stack_parts.disk = space.clone();
+    let stack = stack::start(stack_parts).unwrap();
+    let (older, newer) = older_held(&stack);
+    assert!(stack.pass().is_some());
+    assert!(
+        kept(&older) && kept(&newer),
+        "under its target, the pass removes nothing"
+    );
+    let limits = stack.store().limits();
+    let low = limits.row(CacheDisk).budget * 800 / 1000;
+    let all = limits.try_reserve(&Charge::of(CacheDisk, low - MIB));
+    assert!(all.is_ok(), "{all:?}");
+    drop(all);
+    // 2 MiB short of the floor: the newer entry goes, and the older one, held by name, stays.
+    space.set_space(100 * MIB, 8 * MIB);
+    assert!(stack.pass().is_some());
+    assert!(kept(&older) && !kept(&newer));
+    let low = limits.row(CacheDisk).budget * 800 / 1000;
+    let over = limits.try_reserve(&Charge::of(CacheDisk, low - MIB));
+    assert!(over.is_err(), "{over:?}");
+    let fits = limits.try_reserve(&Charge::of(CacheDisk, low - 2 * MIB));
+    assert!(fits.is_ok(), "{fits:?}");
+}

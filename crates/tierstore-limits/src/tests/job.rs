@@ -218,5 +218,8 @@ fn a_dropped_admission_leaves_its_queue_and_its_job_grows_no_more() {
     assert_eq!(m.waiting(Descriptors), (0, 0));
     drop(hold);
     let ten = d(10);
-    assert_eq!(Task::new(m.admit(&ten, never())).ready().unwrap().charge(), ten);
+    assert_eq!(
+        Task::new(m.admit(&ten, never())).ready().unwrap().charge(),
+        ten
+    );
 }

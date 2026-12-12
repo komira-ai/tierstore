@@ -7,9 +7,11 @@
 //! bytes ([`Resource::CacheDisk`]): the cells and closed entries the cache keeps count only as
 //! room the device can give, and a cache above its high mark still admits a job, whose cells the
 //! evictor makes room for as they are fetched. A job admitted whole on the manager with other
-//! resources (a mount: its bytes, descriptors and memory, `Manager::admit`) takes its bytes'
-//! charge from [`Admission::charge`] and gives the manager's reservation to
-//! [`Admission::adopt`], which checks the device as [`Admission::reserve`] does.
+//! resources takes its bytes' charge from [`Admission::charge`] and gives the manager's
+//! reservation to [`Admission::adopt`], which checks the device as [`Admission::reserve`] does.
+//! The trees mounted through the FUSE front reserve nothing here: their holds are charged on
+//! [`Resource::CacheDisk`] itself, an account of holds, and a refusal of them is counted here
+//! ([`Admission::count_refusal`]).
 
 use std::io;
 use std::mem;
@@ -290,12 +292,16 @@ impl Admission {
         self.counted(r)
     }
 
-    /// Counts `refusal`, the manager's refusal of a request whose charge held a job's bytes
-    /// ([`Admission::charge`]), as a refusal of the admission for `budget` when it was for want of
-    /// [`Resource::CacheReserved`], as [`Admission::reserve`] counts one; the manager counts it on
-    /// the account of its resource already.
+    /// Counts `refusal`, the manager's refusal of a request whose charge held a job's bytes (its
+    /// holds on [`Resource::CacheDisk`], or a reservation of [`Resource::CacheReserved`],
+    /// [`Admission::charge`]), as a refusal of the admission for `budget` when it was for want of
+    /// either, as [`Admission::reserve`] counts one; the manager counts it on the account of its
+    /// resource already.
     pub fn count_refusal(&self, refusal: &Refusal) {
-        if refusal.resource == Resource::CacheReserved {
+        if matches!(
+            refusal.resource,
+            Resource::CacheDisk | Resource::CacheReserved
+        ) {
             self.inner
                 .metrics
                 .admission_refusals_total

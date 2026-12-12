@@ -97,9 +97,10 @@ fn what_cannot_go_lowers_the_limit_and_its_fall_admits_a_waiting_hold() {
 /// fixed lease keeps in use.
 #[test]
 fn only_reservations_are_in_use_on_an_account_of_holds() {
-    let builder = Manager::builder()
-        .budget(CacheDisk, 1000, "test")
-        .budget(Descriptors, 1000, "test");
+    let builder =
+        Manager::builder()
+            .budget(CacheDisk, 1000, "test")
+            .budget(Descriptors, 1000, "test");
     let (m, store, kind) = with(builder, 4);
     m.count_holds(CacheDisk);
     let id = store.add(&m, kind, disk(40).and(Descriptors, 4), 1);

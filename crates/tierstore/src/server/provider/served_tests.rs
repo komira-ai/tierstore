@@ -174,7 +174,8 @@ async fn a_tree_over_the_held_limit_is_refused_budget_with_the_cache_disk_number
     let rig = Rig::new("prov-served-held").await;
     let size = pack_size(&rig);
     drop(rig);
-    let (rig, served) = served_rig("prov-served-held-2", TreesConfig::default(), size, 1 << 40).await;
+    let (rig, served) =
+        served_rig("prov-served-held-2", TreesConfig::default(), size, 1 << 40).await;
     rig.prepared("js.1", 0);
     let refusal = Refusal {
         resource: Resource::CacheDisk,

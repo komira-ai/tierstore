@@ -31,7 +31,9 @@ pub(crate) fn process() -> Manager {
 
 /// The entry store of the read path at `root`, in the boot `boot`, with no bound of its own on the
 /// count of open entries ([`OPEN_MOST`]), charging its entries on `limits`, which adopts each of
-/// [`RESOURCES`]: an open is bounded by the budgets of descriptors and memory of `limits`.
+/// [`RESOURCES`]: an open is bounded by the budgets of descriptors and memory of `limits`, and the
+/// holds of the mounts by that of `cache_disk`, an account of holds (`Manager::count_holds`: its in
+/// use is the groups held, its limit the low mark of its budget less what cannot go).
 ///
 /// # Errors
 /// The store's own, named: `packs-v2/` could not be made.
@@ -41,6 +43,7 @@ pub(super) fn store(
     limits: &Manager,
 ) -> Result<InProcStore, String> {
     let store = InProcStore::new(root, boot).map_err(|error| format!("the new cache: {error}"))?;
+    limits.count_holds(Resource::CacheDisk);
     for resource in RESOURCES {
         limits.adopt(resource);
     }
@@ -76,8 +79,8 @@ fn holds_a_file(dir: &Path) -> bool {
 /// `local_cache.budget` when the two share it), then, at each pass of the evictor, the target the
 /// pass keeps the store under: that budget, less what the local cache beside holds when the two
 /// share it, less what the file system lacks of its free floor. A move of more than one percent of
-/// the budget last said is said on stderr. The bytes reserved for whole trees are another account
-/// (`CacheReserved`, which the admission charges): the two are never summed.
+/// the budget last said is said on stderr. What the mounts hold of it is admitted against its low
+/// mark less what a pass finds cannot be let go of and no hold covers ([`DiskBudget::cannot_go`]).
 pub(super) struct DiskBudget {
     limits: Manager,
     /// The budget of `packs-v2/` at the start.
@@ -116,6 +119,17 @@ impl DiskBudget {
             );
         }
         target
+    }
+}
+
+impl DiskBudget {
+    /// Says what a pass found of the cache's bytes that cannot be let go of and no hold covers,
+    /// `bytes`: the closed entries it wanted to remove and could not (another process has them
+    /// open, or a hold keeps them), and the cells being fetched or rechecked. What a hold covers
+    /// is counted here too, so the held limit errs low. The held limit is lowered by it
+    /// (`Manager::set_cannot_go`).
+    pub(super) fn cannot_go(&self, bytes: u64) {
+        self.limits.set_cannot_go(Resource::CacheDisk, bytes);
     }
 }
 

@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 
+use crate::account::How;
 use crate::charge::{Charge, Published};
 use crate::manager::{Manager, Reservation, Shared};
 use crate::refusal::{Over, Refusal, Why};
@@ -59,14 +60,14 @@ impl Blocking for Inline {
 
 /// What a room-making job got, shared by the job and the request: if the request gives up first,
 /// a reservation the job makes after is dropped with the last of them, and so released.
-type Got = Arc<Mutex<Option<Result<Reservation, Short>>>>;
+pub(crate) type Got = Arc<Mutex<Option<Result<Reservation, Short>>>>;
 
 /// The most requests one queue holds unless the builder sets another limit.
 pub(crate) const QUEUE_LIMIT: usize = 1024;
 
 /// Locks `mutex`, whether or not a holder panicked (what it guards is left whole by every
 /// holder).
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -99,7 +100,7 @@ impl Line {
     /// Counts `waiter` in.
     fn enter(&self, waiter: &Waiter) {
         self.queued[waiter.queue.index()].fetch_add(1, Ordering::SeqCst);
-        for (r, n) in waiter.charge.parts() {
+        for (r, n) in waiter.charge().parts() {
             self.claimed[r.index()].fetch_add(n, Ordering::SeqCst);
         }
         self.waiting.fetch_add(1, Ordering::SeqCst);
@@ -108,10 +109,20 @@ impl Line {
     /// Counts `waiter` out.
     fn leave(&self, waiter: &Waiter) {
         self.queued[waiter.queue.index()].fetch_sub(1, Ordering::SeqCst);
-        for (r, n) in waiter.charge.parts() {
+        for (r, n) in waiter.charge().parts() {
             self.claimed[r.index()].fetch_sub(n, Ordering::SeqCst);
         }
         self.waiting.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Claims `to` of each resource for a waiting request that claimed `from`.
+    fn reclaim(&self, from: &Charge, to: &Charge) {
+        for (r, n) in to.parts() {
+            self.claimed[r.index()].fetch_add(n, Ordering::SeqCst);
+        }
+        for (r, n) in from.parts() {
+            self.claimed[r.index()].fetch_sub(n, Ordering::SeqCst);
+        }
     }
 
     /// Whether any request waits (after a fence, so that a release and a request that joins a
@@ -133,7 +144,10 @@ impl Line {
 
 /// A waiting request.
 pub(crate) struct Waiter {
-    charge: Charge,
+    /// What it needs: set when it joins, and grown in place only under the manager's lock while
+    /// it is not granted ([`Shared::regrow`]), so it is read whole under that lock or once it is
+    /// granted.
+    charge: Mutex<Charge>,
     /// The resource whose queue it is in.
     queue: Resource,
     /// Its place in the order of arrival, across every queue.
@@ -153,6 +167,16 @@ struct State {
 }
 
 impl Waiter {
+    /// What it needs.
+    fn charge(&self) -> Charge {
+        *lock(&self.charge)
+    }
+
+    /// Whether its charge was granted.
+    pub(crate) fn granted(&self) -> bool {
+        lock(&self.state).granted
+    }
+
     /// Asks the request to try again to make room, and gives back how to wake it.
     fn retry(&self) -> Option<Waker> {
         let mut state = lock(&self.state);
@@ -192,6 +216,7 @@ impl Queues {
 
 /// What a pass of granting under the manager's lock leaves to do once the lock is dropped.
 #[derive(Default)]
+#[must_use = "a pass is finished once the manager's lock is dropped"]
 pub(crate) struct Pass {
     /// The charges granted (their peaks and pressure are seen to after the lock).
     granted: Vec<Charge>,
@@ -203,7 +228,7 @@ pub(crate) struct Pass {
 }
 
 impl Pass {
-    fn finish(self, shared: &Shared) {
+    pub(crate) fn finish(self, shared: &Shared) {
         for charge in &self.granted {
             shared.charged(charge);
         }
@@ -326,7 +351,7 @@ impl Shared {
         while let Some(queue) = queues.oldest(&done) {
             let at = queue.index();
             let fifo = &mut queues.fifo[at];
-            let next = fifo.front().map_or(Charge::EMPTY, |head| head.charge);
+            let next = fifo.front().map_or(Charge::EMPTY, |head| head.charge());
             self.line.heads[at].publish(&next);
             let Some(head) = fifo.pop_front() else {
                 self.line.blocked[at].store(false, Ordering::SeqCst);
@@ -334,11 +359,12 @@ impl Shared {
                 done[at] = true;
                 continue;
             };
-            let blocked = head.charge.parts().any(|(r, _)| needed[r.index()]);
+            let charge = head.charge();
+            let blocked = charge.parts().any(|(r, _)| needed[r.index()]);
             self.line.blocked[at].store(blocked, Ordering::SeqCst);
             fence(Ordering::SeqCst);
             if !blocked {
-                match self.charge_within(&head.charge) {
+                match self.charge_within(&charge) {
                     // Charged before its claim is dropped, so that no request takes the room
                     // between; a take that reads both meanwhile counts the head twice and is told
                     // `Claimed` once, a few instructions' wide window it shares with any race of
@@ -349,14 +375,14 @@ impl Shared {
                         state.granted = true;
                         pass.wakers.extend(state.waker.take());
                         drop(state);
-                        pass.granted.push(head.charge);
+                        pass.granted.push(charge);
                         granted[at] = true;
                         continue;
                     }
                     Err((_, back)) => pass.rolled_back |= !back.is_empty(),
                 }
             }
-            for (r, _) in head.charge.parts() {
+            for (r, _) in charge.parts() {
                 needed[r.index()] = true;
             }
             if granted[at] {
@@ -390,8 +416,24 @@ impl Shared {
     /// Puts a request for `charge` at the back of the queue of `queue`, or refuses it when the
     /// queue is full. It may be granted at once, if room came since it last tried.
     fn join(self: &Arc<Self>, charge: Charge, queue: Resource) -> Result<Ticket, Refusal> {
+        self.join_with(queue, || charge, |_| {}, None)
+    }
+
+    /// [`Shared::join`] of the charge `charge` gives, asked under the manager's lock, and
+    /// `seated` told of the waiter under it before any grant, and `leaving` called when the ticket
+    /// is dropped ungranted, before the request leaves its queue: a request whose charge may grow
+    /// while it waits ([`crate::Job`]) joins with what it needs then, knows where it waits, and
+    /// stops growing before it is no longer there.
+    pub(crate) fn join_with(
+        self: &Arc<Self>,
+        queue: Resource,
+        charge: impl FnOnce() -> Charge,
+        seated: impl FnOnce(&Arc<Waiter>),
+        leaving: Option<Leaving>,
+    ) -> Result<Ticket, Refusal> {
         let (pass, waiter) = {
             let mut inner = self.inner();
+            let charge = charge();
             let queues = &mut inner.queues;
             let waiting = queues.fifo[queue.index()].len() as u64;
             if waiting >= self.queue_limit {
@@ -402,7 +444,7 @@ impl Shared {
                 return Err(self.refuse(queue, &charge, full));
             }
             let waiter = Arc::new(Waiter {
-                charge,
+                charge: Mutex::new(charge),
                 queue,
                 seq: queues.next,
                 state: Mutex::default(),
@@ -411,6 +453,7 @@ impl Shared {
             queues.fifo[queue.index()].push_back(Arc::clone(&waiter));
             self.line.enter(&waiter);
             self.account(queue).wait();
+            seated(&waiter);
             (self.grant(queues), waiter)
         };
         // The ticket first: should a callback of `finish` panic, its drop takes the request out
@@ -419,6 +462,7 @@ impl Shared {
             shared: Arc::clone(self),
             waiter,
             settled: false,
+            leaving,
         };
         pass.finish(self);
         Ok(ticket)
@@ -434,7 +478,7 @@ impl Shared {
             let fifo = &mut queues.fifo[waiter.queue.index()];
             let was_head = fifo.front().is_some_and(|head| Arc::ptr_eq(head, waiter));
             let back = if granted {
-                waiter.charge
+                waiter.charge()
             } else {
                 fifo.retain(|other| !Arc::ptr_eq(other, waiter));
                 self.line.leave(waiter);
@@ -449,8 +493,31 @@ impl Shared {
             (pass, back)
         };
         // The grant given back first, so that a callback of `finish` that panics does not leak it.
-        self.release_all(&back, false);
+        self.release_all(&back, How::Reserved);
         pass.finish(self);
+    }
+
+    /// Grows the charge of `waiter`, which waits in its queue and is not granted, to `charge`,
+    /// in place: it keeps its place, its claim grows, and, as the head of its queue, it is tried
+    /// again at once and asked to make room for what it needs now. Runs under the manager's lock
+    /// (`queues`); the pass is finished once it is dropped.
+    pub(crate) fn regrow(&self, queues: &mut Queues, waiter: &Arc<Waiter>, charge: Charge) -> Pass {
+        let from = waiter.charge();
+        *lock(&waiter.charge) = charge;
+        let at = waiter.queue.index();
+        self.line.reclaim(&from, &charge);
+        let head = queues.fifo[at]
+            .front()
+            .is_some_and(|head| Arc::ptr_eq(head, waiter));
+        if head {
+            self.line.heads[at].publish(&charge);
+            fence(Ordering::SeqCst);
+        }
+        let mut pass = self.grant(queues);
+        if head && !waiter.granted() {
+            pass.wakers.extend(waiter.retry());
+        }
+        pass
     }
 
     /// Counts one refusal of a request for `charge` for want of `resource`, and its numbers.
@@ -462,7 +529,7 @@ impl Shared {
 }
 
 /// What woke a waiting request.
-enum Wake {
+pub(crate) enum Wake {
     /// Its charge was granted.
     Granted,
     /// It is the head of its queue and should try again to make room.
@@ -470,15 +537,20 @@ enum Wake {
 }
 
 /// A request's place in a queue: dropped before it is granted and taken, it leaves the queue.
-struct Ticket {
+pub(crate) struct Ticket {
     shared: Arc<Shared>,
     waiter: Arc<Waiter>,
     /// The grant was taken.
     settled: bool,
+    /// Called when the ticket is dropped ungranted, before the request leaves its queue.
+    leaving: Option<Leaving>,
 }
 
+/// What a ticket dropped ungranted calls before its request leaves its queue.
+pub(crate) type Leaving = Box<dyn FnOnce() + Send + Sync>;
+
 impl Ticket {
-    fn poll_wait(&self, cx: &mut Context<'_>) -> Poll<Wake> {
+    pub(crate) fn poll_wait(&self, cx: &mut Context<'_>) -> Poll<Wake> {
         let mut state = lock(&self.waiter.state);
         if state.granted {
             return Poll::Ready(Wake::Granted);
@@ -494,28 +566,31 @@ impl Ticket {
     }
 
     /// The granted charge, as the request's reservation.
-    fn into_reservation(mut self) -> Reservation {
+    pub(crate) fn into_reservation(mut self) -> Reservation {
         self.settled = true;
-        Reservation::new(Arc::clone(&self.shared), self.waiter.charge)
+        Reservation::new(Arc::clone(&self.shared), self.waiter.charge())
     }
 }
 
 impl Drop for Ticket {
     fn drop(&mut self) {
         if !self.settled {
+            if let Some(leaving) = self.leaving.take() {
+                leaving();
+            }
             self.shared.cancel(&self.waiter);
         }
     }
 }
 
 /// How a race of some work against `give_up` ended.
-enum Raced<T> {
+pub(crate) enum Raced<T> {
     Done(T),
     GaveUp,
 }
 
 /// Runs `work` until it is done or `give_up` fires; work done wins a tie.
-async fn race<T>(
+pub(crate) async fn race<T>(
     mut give_up: Pin<&mut impl Future<Output = ()>>,
     work: impl Future<Output = T>,
 ) -> Raced<T> {

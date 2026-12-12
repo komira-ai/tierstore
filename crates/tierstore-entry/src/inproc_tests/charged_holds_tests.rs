@@ -186,7 +186,10 @@ fn a_hold_the_store_refuses_charges_nothing() {
     let s = charged(&dir, &m);
     let _entry = open(&s, "p", GROUP);
     let past = hold(&s, 1, &[part("p", GROUP, &[1])]).unwrap_err();
-    assert!(matches!(past, EntryError::CellOutOfRange { .. }), "{past:?}");
+    assert!(
+        matches!(past, EntryError::CellOutOfRange { .. }),
+        "{past:?}"
+    );
     let other_size = hold(&s, 1, &[part("p", 2 * GROUP, &[0])]).unwrap_err();
     assert!(
         matches!(other_size, EntryError::SizeMismatch { .. }),
@@ -194,7 +197,10 @@ fn a_hold_the_store_refuses_charges_nothing() {
     );
     hold(&s, 2, &[part("q", GROUP, &[0])]).unwrap();
     let named = hold(&s, 1, &[part("q", 2 * GROUP, &[0])]).unwrap_err();
-    assert!(matches!(named, EntryError::SizeMismatch { .. }), "{named:?}");
+    assert!(
+        matches!(named, EntryError::SizeMismatch { .. }),
+        "{named:?}"
+    );
     assert_eq!(in_use(&m), GROUP);
 }
 

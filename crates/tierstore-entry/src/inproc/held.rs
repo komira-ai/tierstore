@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use tierstore_fetch_api::clock::Clock;
-use tierstore_fetch_api::holds::NamedHolds;
+use tierstore_fetch_api::holds::{NamedHolds, Released};
 use tierstore_fetch_api::ids::{HolderId, PackId, PackKey};
 
 /// The keys of the packs one holder holds whole, and when the hold ends.
@@ -90,11 +90,14 @@ impl Held {
         }
     }
 
-    /// Ends every hold of `holder` that names a pack not open: how many packs it held.
-    pub(super) fn forget(&mut self, holder: HolderId) -> u32 {
-        self.named
-            .forget(holder)
-            .saturating_add(self.end_whole(holder))
+    /// Ends every hold of `holder` that names a pack not open: how many packs it held, and the
+    /// bytes of the groups held by name whose last holder it was.
+    pub(super) fn release(&mut self, holder: HolderId) -> (u32, u64) {
+        let by_name = self.named.release(holder);
+        let freed = by_name.iter().map(Released::bytes).sum::<u64>();
+        // At most the packs held by name, far fewer than 2^32.
+        let packs = u32::try_from(by_name.len()).unwrap_or(u32::MAX);
+        (packs.saturating_add(self.end_whole(holder)), freed)
     }
 
     /// Ends the hold of whole packs of `holder`: how many packs it held.

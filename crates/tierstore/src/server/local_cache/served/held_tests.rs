@@ -161,8 +161,12 @@ async fn a_two_tree_job_is_never_admitted_half() {
     assert_eq!(manager.row(Resource::CacheDisk).waits, 1);
     end_at(&served, "job-x/1", second_block);
     let (one, two) = (first.await, second.await);
-    let one = one.expect("the mount ran").expect("the first tree admitted");
-    let two = two.expect("the mount ran").expect("the second tree admitted");
+    let one = one
+        .expect("the mount ran")
+        .expect("the first tree admitted");
+    let two = two
+        .expect("the mount ran")
+        .expect("the second tree admitted");
     assert!(one.tree().is_some() && two.tree().is_some());
     assert_eq!(served.trees.reserved(), 4 * MIB);
 }
@@ -171,6 +175,45 @@ async fn a_two_tree_job_is_never_admitted_half() {
 /// room, and refused at once when there is none: it never waits behind its own job. Catches a
 /// job that holds its first tree while its second waits in the queue (two such jobs wait on each
 /// other).
+/// Asserts that a tree added to a waiting job is told so when the mount that asked for the job
+/// ends before the job is answered, and opens nothing.
+///
+/// Catches: the trees added to a job waiting forever once the mount that asked for it is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tree_added_to_a_job_is_told_when_the_mount_that_asked_for_it_ends() {
+    let (served, manager) = served("served-held-asker");
+    let block = mounted_at(&served, &tree("x", 7, "s", None), "job-x/0").await;
+    let (a, b) = (tree("a", 2, "s", None), tree("b", 2, "s", None));
+    let first = mount_at(&served, &a, "job/0");
+    waited(&manager, 1).await;
+    let second = mount_at(&served, &b, "job/1");
+    let joined = || {
+        served
+            .trees
+            .jobs
+            .charge("job")
+            .is_some_and(|c| c.get(Resource::CacheDisk) == 4 * MIB)
+    };
+    until("the second tree joined its job", joined).await;
+    first.abort();
+    let ended = first.await.map(|opened| opened.map(|_| ()));
+    assert!(
+        ended.is_err_and(|e| e.is_cancelled()),
+        "the mount was ended"
+    );
+    let told = second.await.expect("the mount ran").map(|_| ());
+    let Err(ServeError::Open(text)) = told else {
+        panic!("not told: {told:?}");
+    };
+    assert_eq!(
+        text,
+        "the mount that asked for the tree's job ended before the job was answered"
+    );
+    assert!(none_open(&served, &a) && none_open(&served, &b));
+    assert_eq!(served.trees.reserved(), 7 * MIB);
+    end_at(&served, "job-x/0", block);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_jobs_later_source_is_admitted_or_refused_at_once_never_queued() {
     let (served, manager) = served("served-held-later");
