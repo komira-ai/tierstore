@@ -415,6 +415,42 @@ async fn a_flush_past_its_deadline_answers_503_with_what_waits() {
     node.stop().await;
 }
 
+/// A flush may wait at most the outbox's `barrier_wait`: a `deadline_ms` at it, or of 0, is taken,
+/// and one a millisecond above it is 400 naming both numbers, at once, also while a record it
+/// would wait for is held upstream, so no caller holds a connection longer than the node allows.
+#[tokio::test]
+async fn a_flush_deadline_above_barrier_wait_is_refused_and_one_at_it_is_taken() {
+    let rig = rig("tsbarrier-flush-cap");
+    let gate = rig.tamper.hold_puts();
+    let spec = Spec {
+        barrier_wait: Duration::from_secs(2),
+        ..table()
+    };
+    let node = node_on(&rig, &rig.cache, spec);
+    let refusal = "deadline_ms 2001 is more than this node waits: a flush waits at most the \
+                   outbox's barrier_wait, 2000 ms";
+    for body in [r#"{"deadline_ms":2000}"#, r#"{"deadline_ms":0}"#] {
+        let idle = node.flush(body).await;
+        assert_eq!(idle.status, StatusCode::OK, "{body}: {}", idle.body);
+        assert_eq!(json_of(&idle), json!({"level": "hot", "through": 0}));
+    }
+    let over = node.flush(r#"{"deadline_ms":2001}"#).await;
+    assert_eq!(over.status, StatusCode::BAD_REQUEST, "{}", over.body);
+    assert_eq!(over.code(), "InvalidArgument");
+    assert_eq!(message(&over), refusal);
+
+    let data = node.put("tbl/data/a", &[DISK, CREATE], b"a").await;
+    assert_eq!(data.status, StatusCode::OK, "{}", data.body);
+    wait_until("the copy of a waits upstream", || rig.tamper.at_puts() == 1).await;
+    let held = node.flush(r#"{"group":"t","deadline_ms":2001}"#).await;
+    assert_eq!(held.status, StatusCode::BAD_REQUEST, "{}", held.body);
+    assert_eq!(message(&held), refusal);
+    assert_eq!(node.outbox.barriers(), 0);
+    gate.add_permits(1);
+    node.copied().await;
+    node.stop().await;
+}
+
 /// A flush whose body is not the shape, names a group no policy names or a prefix no policy
 /// holds, gives both a group and a prefix, or names a level that is not one is 400; a level above
 /// the node's own is 501. Each names what is wrong, and none waits.
