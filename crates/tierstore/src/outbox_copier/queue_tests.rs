@@ -7,8 +7,8 @@ use std::time::Duration;
 use super::copy::Attempt;
 use super::queue::Queue;
 use super::{
-    Action, CommitError, Group, Hold, Kept, KeptRecord, Passed, PutRecord, Record, Scope, Seq,
-    Waits, WriteMode,
+    Action, CommitError, DropError, Failure, Group, Hold, Kept, KeptRecord, Passed, PutRecord,
+    Record, Scope, Seq, Waits, WriteMode,
 };
 use crate::{Error, TreeDigest};
 
@@ -347,4 +347,108 @@ fn a_barrier_of_every_record_on_an_empty_queue_is_not_held() {
         queue.waits(&Scope::All, Some("k1"), Seq(1)),
         Waits::default()
     );
+}
+
+/// 5.2: a kept record is dropped: it passes as dropped (counted so, and handed to the outbox that
+/// writes its passing), is out of the kept list and the groups, and the next record of its key
+/// starts. The answer is the record as it was kept.
+#[test]
+fn a_kept_record_is_dropped_and_lets_the_next_record_of_its_key_start() {
+    let mut queue = queue(10);
+    queue.commit(put(1, "k")).unwrap();
+    queue.commit(put(2, "k")).unwrap();
+    assert_eq!(seqs(&queue.start(0, 16)), [1]);
+    let refused = Kept::Refused(Error::Denied("no".to_owned()));
+    queue.finish(Seq(1), Attempt::Kept(refused.clone()), 0, MIN, MAX);
+    assert_eq!(queue.start(0, 16), Vec::new());
+
+    let dropped = queue.drop_kept(Seq(1)).unwrap();
+    let expected = KeptRecord {
+        seq: Seq(1),
+        key: "k".to_owned(),
+        why: refused,
+    };
+    assert_eq!(dropped, expected);
+    assert_eq!(queue.kept(), Vec::new());
+    assert_eq!(queue.take_passed(), vec![(Seq(1), Passed::Dropped)]);
+    assert_eq!(queue.counts().dropped, 1);
+    assert_eq!(queue.unpassed(), 1);
+    assert_eq!(queue.hold(&scope("g"), None, Seq(1)), None);
+    assert_eq!(seqs(&queue.start(0, 16)), [2]);
+}
+
+/// Only a kept record is dropped: a record waiting or in flight is refused as not kept and stays
+/// as it was, and a number the queue does not hold, or one that passed, is refused as not held.
+#[test]
+fn only_a_kept_record_is_dropped() {
+    let mut queue = queue(10);
+    queue.commit(put(1, "a")).unwrap();
+    queue.commit(put(2, "a")).unwrap();
+    assert_eq!(queue.drop_kept(Seq(2)), Err(DropError::NotKept));
+    assert_eq!(seqs(&queue.start(0, 16)), [1]);
+    assert_eq!(queue.drop_kept(Seq(1)), Err(DropError::NotKept));
+    assert_eq!(queue.drop_kept(Seq(9)), Err(DropError::NotHeld));
+    queue.finish(Seq(1), Attempt::Passed(Passed::Created), 0, MIN, MAX);
+    assert_eq!(queue.drop_kept(Seq(1)), Err(DropError::NotHeld));
+    assert_eq!(queue.unpassed(), 1);
+    assert_eq!(queue.counts().dropped, 0);
+    assert_eq!(
+        DropError::NotHeld.to_string(),
+        "no record of that number that has not passed"
+    );
+    assert_eq!(
+        DropError::NotKept.to_string(),
+        "the record is not kept: only a kept record is dropped"
+    );
+}
+
+/// 7.2: each attempt that does not pass its record is counted once by why: the answers that are
+/// tried again by their own reasons, and the three ways a record is kept.
+#[test]
+fn each_failed_attempt_is_counted_once_by_its_reason() {
+    let mut queue = queue(20);
+    let attempts = [
+        (
+            Attempt::Retry(Error::Unavailable("a".to_owned())),
+            Failure::Unavailable,
+        ),
+        (
+            Attempt::Retry(Error::SlowDown("a".to_owned())),
+            Failure::SlowDown,
+        ),
+        (
+            Attempt::Retry(Error::Conflict("a".to_owned())),
+            Failure::UpstreamConflict,
+        ),
+        (Attempt::Retry(Error::Full("a".to_owned())), Failure::Full),
+        (
+            Attempt::Retry(Error::NotFound("a".to_owned())),
+            Failure::NotFound,
+        ),
+        (
+            Attempt::Kept(Kept::Refused(Error::Denied("a".to_owned()))),
+            Failure::Refused,
+        ),
+        (
+            Attempt::Kept(Kept::ReadBack(Error::Other("a".to_owned()))),
+            Failure::ReadBack,
+        ),
+        (Attempt::Kept(Kept::Conflict), Failure::Exists),
+    ];
+    for (at, (attempt, _)) in attempts.iter().enumerate() {
+        let seq = at as u64 + 1;
+        queue.commit(put(seq, &format!("k{seq}"))).unwrap();
+        assert_eq!(seqs(&queue.start(0, 16)), [seq]);
+        queue.finish(Seq(seq), attempt.clone(), 0, MIN, MAX);
+    }
+    queue.commit(put(9, "ok")).unwrap();
+    assert_eq!(seqs(&queue.start(0, 16)), [9]);
+    queue.finish(Seq(9), Attempt::Passed(Passed::Created), 0, MIN, MAX);
+    let counts = queue.counts();
+    assert_eq!(counts.failures, [1; 8]);
+    for (_, why) in attempts {
+        assert_eq!(counts.failures[why as usize], 1, "{}", why.label());
+    }
+    assert_eq!(counts.failed_attempts, 5);
+    assert_eq!(counts.created, 1);
 }

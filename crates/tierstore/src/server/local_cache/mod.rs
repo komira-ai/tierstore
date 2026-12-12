@@ -167,6 +167,7 @@ mod listing;
 mod loaded;
 mod metrics;
 pub(super) mod opens;
+mod outbox_metrics;
 mod outbox_slot;
 mod pin_set;
 mod pins;

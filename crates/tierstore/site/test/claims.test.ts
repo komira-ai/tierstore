@@ -80,6 +80,7 @@ const EXPORTERS = new Set([
   'server/local_cache/list_refusals.rs',
   'server/local_cache/metrics.rs',
   'server/local_cache/opens.rs',
+  'server/local_cache/outbox_metrics.rs',
   'server/local_cache/preparations.rs',
   'server/local_cache/prepare_times.rs',
   'server/local_cache/provider_unavailable.rs',

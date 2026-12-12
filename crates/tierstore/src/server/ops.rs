@@ -51,6 +51,8 @@ mod copy_tests;
 #[path = "flush.rs"]
 pub(super) mod flush;
 mod landed;
+#[path = "outbox_calls.rs"]
+pub(super) mod outbox_calls;
 #[cfg(test)]
 mod pins_keys_tests;
 pub(super) mod placed;

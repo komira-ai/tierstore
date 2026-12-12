@@ -376,49 +376,99 @@ pub(crate) fn sign_on(
     payload: &str,
     body: &[u8],
 ) -> hyper::Request<http_body_util::Full<bytes::Bytes>> {
-    use bytes::Bytes;
-    use http_body_util::Full;
-    use hyper::Request;
-
-    use super::time::amz_date;
-
-    let (id, secret) = key;
-    let stamp = amz_date(config.clock.now());
-    let mut builder = Request::builder()
-        .method(method)
-        .uri(uri)
-        .header("host", host)
-        .header("x-amz-content-sha256", payload)
-        .header("x-amz-date", &stamp);
-    for (name, value) in extra {
-        builder = builder.header(*name, *value);
-    }
-    let (mut parts, ()) = builder.body(()).expect("a request").into_parts();
-    let mut names: Vec<String> = parts
-        .headers
-        .keys()
-        .map(|key| key.as_str().to_owned())
-        .collect();
-    names.sort();
-    let auth = Authorization {
-        key_id: id,
-        date: &stamp[..8],
+    let signer = Signer {
+        host,
         region: &config.region,
-        signed: names.iter().map(String::as_str).collect(),
-        signature: "",
+        key,
     };
-    let request = canonical_request(&parts, &auth, payload).expect("a canonical request");
-    let key = signing_key(secret, auth.date, auth.region);
-    let to_sign = string_to_sign(&stamp, &auth, &request);
-    let signature = hex::encode(hmac(&key, to_sign.as_bytes()));
-    let (key_id, date, region) = (auth.key_id, auth.date, auth.region);
-    let signed = names.join(";");
-    let scope = format!("{key_id}/{date}/{region}/s3/aws4_request");
-    let value = format!(
-        "AWS4-HMAC-SHA256 Credential={scope}, SignedHeaders={signed}, Signature={signature}"
-    );
-    parts
-        .headers
-        .insert("authorization", value.parse().expect("a header value"));
-    Request::from_parts(parts, Full::new(Bytes::copy_from_slice(body)))
+    let now = config.clock.now();
+    let request = signer.request(now, (method, uri), extra, payload, body);
+    request.expect("a request")
+}
+
+/// Why a request could not be signed.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SignError {
+    /// The method, the target or a header is not one a request can have.
+    #[error("not a request: {0}")]
+    Request(#[from] hyper::http::Error),
+    /// The path or the query of the target cannot be put in the canonical form SigV4 signs.
+    #[error("the path or the query of the target cannot be signed")]
+    Target,
+}
+
+/// The key and the place a request is signed for, as a client of the front signs it: the verbs of
+/// the operator that call a node's own front sign with it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Signer<'a> {
+    /// The host the request goes to, which the signature covers.
+    pub(crate) host: &'a str,
+    /// The region of the credential scope.
+    pub(crate) region: &'a str,
+    /// The access key id and the secret access key.
+    pub(crate) key: (&'a str, &'a str),
+}
+
+impl Signer<'_> {
+    /// The request `(method, uri)` made at the time `now` (milliseconds), with the headers
+    /// `extra`, that claims `payload` as the hash of its body (the value of
+    /// `x-amz-content-sha256`; the hex of the SHA-256 of `body` for a request that tells the
+    /// truth), signed with the header form of SigV4 over every header it has.
+    ///
+    /// # Errors
+    /// [`SignError`] for a method, a target or a header that makes no request, or a target that
+    /// has no canonical form.
+    pub(crate) fn request(
+        &self,
+        now: u64,
+        (method, uri): (&str, &str),
+        extra: &[(&str, &str)],
+        payload: &str,
+        body: &[u8],
+    ) -> Result<hyper::Request<http_body_util::Full<bytes::Bytes>>, SignError> {
+        use hyper::Request;
+        use hyper::header::HeaderValue;
+
+        use super::time::amz_date;
+
+        let (id, secret) = self.key;
+        let stamp = amz_date(now);
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", self.host)
+            .header("x-amz-content-sha256", payload)
+            .header("x-amz-date", &stamp);
+        for (name, value) in extra {
+            builder = builder.header(*name, *value);
+        }
+        let (mut parts, ()) = builder.body(())?.into_parts();
+        let mut names: Vec<String> = parts
+            .headers
+            .keys()
+            .map(|key| key.as_str().to_owned())
+            .collect();
+        names.sort();
+        let auth = Authorization {
+            key_id: id,
+            date: &stamp[..8],
+            region: self.region,
+            signed: names.iter().map(String::as_str).collect(),
+            signature: "",
+        };
+        let request = canonical_request(&parts, &auth, payload).ok_or(SignError::Target)?;
+        let key = signing_key(secret, auth.date, auth.region);
+        let to_sign = string_to_sign(&stamp, &auth, &request);
+        let signature = hex::encode(hmac(&key, to_sign.as_bytes()));
+        let (key_id, date, region) = (auth.key_id, auth.date, auth.region);
+        let signed = names.join(";");
+        let scope = format!("{key_id}/{date}/{region}/s3/aws4_request");
+        let value = format!(
+            "AWS4-HMAC-SHA256 Credential={scope}, SignedHeaders={signed}, Signature={signature}"
+        );
+        let value = HeaderValue::from_str(&value).map_err(hyper::http::Error::from)?;
+        parts.headers.insert("authorization", value);
+        let body = http_body_util::Full::new(bytes::Bytes::copy_from_slice(body));
+        Ok(Request::from_parts(parts, body))
+    }
 }

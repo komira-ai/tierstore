@@ -308,7 +308,7 @@ The process tries the lock every `local_cache.lock_interval` (one second unless 
 
 ### The outbox at a hand-over, and going back to a release without it
 
-`[local_cache.outbox]` (see [configuration](configuration.md)) is the outbox of the writes a cache node answers before its upstream has them (`docs/design/ack-levels.md`). No prefix is open to it in this release (`writers = "node"` is refused at load), so nothing is written into it and nothing below changes what a node does; it says what the outbox does at a hand-over once prefixes can be opened.
+`[local_cache.outbox]` (see [configuration](configuration.md)) is the outbox of the writes a cache node answers before its upstream has them (`docs/design/ack-levels.md`). No prefix is open to it in this release: `writers = "node"` is refused at load until the claims of `docs/design/write-behind-ownership.md` are built, so a node writes nothing behind and nothing below that is about a hand-over changes what a node does; it says what the outbox does at a hand-over once prefixes can be opened. What this release does add, with a `state_prefix`, is the node's report and the verbs that list and drop the records it keeps (see [the report, and a node that is lost](operations.md#the-outboxs-report-and-a-node-that-is-lost) and [tierstore outbox](operations.md#tierstore-outbox)); they work today and show an outbox with nothing in it.
 
 Only the process that holds the cache lock orders the outbox. A process that holds the lock at start opens the outbox and replays its directory; one that waits read-only opens it when it takes the lock, at its one-second try or at its predecessor's `written`, and replays what the predecessor left. Until then, and in a process that handed the lock over or lost it, every write of a key under an open prefix (a put at any level or none, a delete, a copy to the key, the completion of a multipart upload of it, a key of a DeleteObjects) is answered `503 SlowDown` and stores nothing: the outbox's owner may hold a record of the key that a write through would go around. A read of such a key goes to the cache and the upstream as in any read-only process. A key under no open prefix is written as before.
 
@@ -321,6 +321,61 @@ A release before the outbox warns about `[local_cache.outbox]` and the policy ke
 1. remove `ack` from the policies and restart or hand over on the current release: writes behind stop;
 2. wait until every record has passed, and check it once the old process has ended, since the new process is the one that prints it: stderr says `tierstore: outbox: every record has passed` when the last record passes, a hand-over of the current release says it left 0 records, and a start of it that finds records to copy says `tierstore: outbox: replayed` (one that says nothing of the outbox found none);
 3. only then start the older release.
+
+A release that has the outbox but not the report warns of `local_cache.outbox.state_prefix`, `local_cache.outbox.report_interval` and `local_cache.outbox.report_keys` as keys it does not know and starts without them: it writes no report and deletes none, and it ignores the reports that are left, which a later release reads again. The reports are new objects under new names; no older release reads or writes them.
+
+### The outbox's report, and a node that is lost
+
+A node that answered a write at `page` or `disk` holds the only copy of it until the upstream has it. If its disk is lost, the upstream cannot tell a write that was never made from one that was acknowledged and lost, so the node says what it holds: it publishes a report to its upstream, and a person reads it. The report is on when `local_cache.outbox.state_prefix` is set (a prefix of keys of the upstream that ends in `/`, such as `spill-state/`); without it the node writes no report, as before. Until the node claims of `docs/design/write-behind-ownership.md` land, the report is under `nodes/unclaimed/` (below), so a `state_prefix` must be one node's own: two nodes with the same `state_prefix` would write the same objects. A later release moves the report under the node's id.
+
+```toml fragment ignore (a fragment of a file; only its keys are checked)
+[local_cache.outbox]
+path = "/var/lib/tierstore-outbox"
+budget = "20GiB"
+state_prefix = "spill-state/"
+report_interval = "10s"
+report_keys = 10000
+```
+
+With a `state_prefix` the node does two things the outbox did not do before.
+
+- **The report.** The node writes the object `<state_prefix>nodes/unclaimed/report/<n>` to its upstream (`unclaimed` is a placeholder until the node claims of `docs/design/write-behind-ownership.md` exist, which put the node's id there), `<n>` its number in 20 digits (so that a listing is in number order), as a create-only write: it never replaces an object. The body is JSON, `format` 1: `n`, `time_ms`, how many records have not passed with their bytes and the age of the oldest (`unpassed`), the sequence numbers and keys of the oldest records that have not passed (`oldest`, at most `report_keys`) and how many more there are (`more_unpassed`), and the records the node has lost (`lost`, each with its `why`, at most `report_keys`) and how many more (`more_lost`). A report is written at the start and then at most once every `report_interval`, and only when what it shows has changed: the number and age of the records, the keys listed or the losses; the time, its number and the age of the oldest record do not count as a change, so an idle node writes one report and no more. When a report has landed, the one before it is deleted; a delete that fails is logged as a warning and the object is left (the reader takes the highest number, so a left one does no harm). A put that fails is logged and tried again at the next tick; one that finds the number taken (another process wrote it, or an earlier put whose answer was lost did) goes on to the next number. A process that has lost the cache lock writes no report, and one that is handing it over writes none from its loop; the process that holds it does. A hand-over writes a last report after it has settled, so the process that takes the cache lock names every loss of the old one once. A field of the report that this release does not know, written by a later release, is read, ignored and written again in the next report. The format is in `docs/stored-formats.md`, "Outbox report object".
+- **The check of the last report.** Before it writes anything, the node reads its last report (the highest number under its report prefix; a failed list or read is logged and tried again after a wait of one second, doubling to a minute, and the node serves all the while). Each record it lists as not passed, whose sequence number is not below the floor of the outbox that the start replayed and that the replay did not find, is lost: the disk is older than the report (a restored copy, or `page` records a power cut took). The node logs each as an error, `record <seq> of <key> is lost: the last report lists it and the outbox at start does not have it`, counts it in `tierstore_outbox_lost_records_total{why="missing_at_start"}`, and names it in its next report as lost. The losses the last report named are named again in the next one and are not counted again, so a restart does not forget a loss; a loss the last report names for a reason this release does not know, and the losses it counted without naming (`more_lost`), are carried as a count into the next report's `more_lost`, never into the metric. A report that does not read as one, or is larger than 64 KiB plus 2 KiB for each `report_keys`, is logged as an error and checks nothing; the next report goes on after its number. A field of a later release over 64 KiB is logged and not carried. When a put finds its number taken, the report it found is left, and only reports this node wrote are deleted.
+
+A report is at most `report_interval` out of date: a write acknowledged in the last interval is in no report. It names keys only up to `report_keys` in each list and counts the rest in `more_unpassed` and `more_lost`; with more records than that, a lost node can lose writes whose keys no report names (see [limits](limits.md)). The report costs the upstream a list, a get at the start, and then one put and one delete when something changed, at most every `report_interval`.
+
+#### Losses
+
+A record is **lost** when the node acknowledged it and will not copy it. There are five reasons, which are the labels of `tierstore_outbox_lost_records_total` (see [metrics](metrics.md)):
+
+| `why` | the record |
+|---|---|
+| `sync_failed` | was in a lane file whose sync failed (`fsync` returned an error) and does not read back from it, so its answer at `disk` could not be kept |
+| `read_back` | does not read back from its lane file when the copier reads it for the upstream: the bytes on the disk do not check against the checksum the record was written with |
+| `missing_at_start` | is listed by the last report and is not in the outbox at start (above) |
+| `dropped` | was kept for the operator, and the operator dropped it with `tierstore outbox drop` |
+| `fenced` | would be fenced by a higher claim of its prefix; this release has no claims, so it stays at 0 |
+
+A loss is named in four places: an error line in the node's log, the metric, the report (up to `report_keys` keys, and the count of the rest in `more_lost`), and `tierstore outbox list`, which shows the node's own list of the losses it has named since its start (and those of its last report it read at the start). The keys a lost node's report names are read from the upstream: a key the upstream does not have is a write that is lost. A reader learns of a loss only through these; a read of the lost key is a 404 or the older object, as for any key never written.
+
+### `tierstore outbox`
+
+`tierstore outbox` is the operator's verb for the records the outbox keeps for a person to decide. It has two commands. Each takes `--config <path>`, the node's file (by default `/etc/tierstore/config.toml` on Linux and `/usr/local/tierstore/etc/tierstore.toml` on macOS), and `--help`.
+
+`tierstore outbox list [--conflicts]` asks the running node, over the control call `GET /_tierstore/v1/outbox` on the first address of its `s3` interface (a wildcard address is called on loopback), signed with the node's own key (`server.access_key_file`, which the user running the verb must be able to read; no other key is answered). It prints, on standard output, one line for each record the node keeps and for each loss it has named, the fields separated by tabs (a backslash, tab, newline, carriage return or other control character in a key or in the node's words is written as `\\`, `\t`, `\n`, `\r` or `\u{..}`, so a key cannot make a line or a field of its own):
+
+```text
+kept	<seq>	<conflict, refused or read_back>	<key>	<what happened>
+lost	<seq>	<sync_failed, read_back, missing_at_start or dropped>	<key>
+```
+
+A **kept** record is one the copier will never complete by itself, and so it holds the barriers behind it (a write at `hot`, `cold` or no level of its order group answers `503 SlowDown` naming its key, and so does a flush; see [the configuration](configuration.md#the-levels-of-acknowledgement-of-a-write)): a `conflict` is a create-only copy that found other bytes under its key upstream (the key was written by someone else), `refused` is a copy the upstream refused with an answer no retry changes, and `read_back` is a record whose bytes no longer read from the lane, which the node then loses. `--conflicts` prints only the conflicts, and no losses. One line on standard error ends it: `outbox: <n> records not passed, <k> kept, <l> lost named`, with `, <m> more kept not named` and `, <m> more lost not named` when the node cut a list at its `report_keys`. A node without an outbox lists nothing.
+
+`tierstore outbox drop <seq>` drops the kept record numbered `<seq>` in that list. The node never copies it; it counts it lost with `why="dropped"`, logs it as an error naming the sequence number and the key, names it in its next report, and lets the records of its key and the barriers of its group go on. It prints `dropped record <seq> of <key> (kept as <why>); it is counted lost`. A number that is no record that has not passed is answered `404 NoSuchRecord`, and a record that is not kept (still to be copied) `409 NotKept`: only a kept record is dropped, so a record that would still be copied is never lost by a mistyped number. The verb prints the answer's status and its words. A drop gives up that write: the bytes under the key upstream stay as they are, which for a conflict are the other writer's.
+
+The exit status of each command is 0 when it did what it says, 2 for a command line or a node file it cannot use (a file whose `s3` interface serves HTTPS, since the call is plain HTTP on the same host), and 1 for every other failure, with one line on standard error: a node that cannot be reached or answers an error (`503 SlowDown` from a process that does not hold the cache lock: the process that does has the outbox; `403` for a key that is not the full one), or an answer that is not the call's.
+
+What to watch: `tierstore_outbox_oldest_unpassed_seconds` (how far the copies lag), `tierstore_outbox_kept_records` (a kept record holds writes: it needs an operator), `tierstore_outbox_lost_records_total` (it should stay at 0; an increase is an acknowledged write that is gone, and the log line names its key), `tierstore_outbox_copy_failures_total{reason}` (why the upstream does not take the copies) and `tierstore_outbox_written_through_total{reason}` (writes that did not go behind; `not_open` counts the writes that asked for `page` or `disk` on a key under no open prefix, which is every such write in this release). See [metrics](metrics.md).
 
 ### Removing the old layout: gc legacy
 

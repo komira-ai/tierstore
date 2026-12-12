@@ -25,6 +25,9 @@ use crate::{Backend as _, Sleeper};
 /// The path of the flush call.
 const FLUSH: &str = "/_tierstore/v1/flush";
 
+/// The path of the call that drops a kept record.
+const DROP: &str = "/_tierstore/v1/outbox/drop";
+
 /// A sleeper whose sleeps end only when the test ticks it, and that counts them.
 #[derive(Default)]
 struct Ticks {
@@ -107,6 +110,14 @@ impl Node {
             .await
             .unwrap()
     }
+
+    /// A drop of the kept record `seq`, answered.
+    async fn drop_kept(&self, seq: u64) -> Reply {
+        let body = format!(r#"{{"seq": {seq}}}"#);
+        self.later("POST", DROP, &[], body.as_bytes())
+            .await
+            .unwrap()
+    }
 }
 
 /// Waits, a bounded number of turns of the scheduler, until the upstream no longer holds `key`.
@@ -183,6 +194,9 @@ async fn a_commit_at_hot_is_not_sent_until_earlier_records_of_its_group_pass() {
 /// With a data record of the group kept as a conflict, a commit at no level, a DeleteObjects of a
 /// commit and a flush of the group are each refused at once, naming the kept key and the count
 /// they waited for; nothing of them is stored or deleted. A write of another group goes through.
+/// Once the operator drops the kept record (`outbox drop`), the next commit passes and is stored,
+/// the DeleteObjects deletes its commit, the flush is answered, the drop is counted lost as
+/// dropped, and the key keeps the bytes the upstream had.
 #[tokio::test]
 async fn a_barrier_behind_a_kept_record_is_503_naming_it() {
     let rig = rig("tsbarrier-kept");
@@ -242,6 +256,37 @@ async fn a_barrier_behind_a_kept_record_is_503_naming_it() {
     let other = node.put("other/x", &[], b"x").await;
     assert_eq!(other.status, StatusCode::OK, "{}", other.body);
     assert_eq!(node.outbox.barriers(), 0);
+
+    let seq = node.outbox.copier().kept()[0].seq.0;
+    let dropped = node.drop_kept(seq).await;
+    assert_eq!(dropped.status, StatusCode::OK, "{}", dropped.body);
+    let entry = json!({
+        "seq": seq,
+        "key": "tbl/data/k",
+        "why": "conflict",
+        "detail": "a create-only copy found other bytes under its key upstream",
+    });
+    assert_eq!(json_of(&dropped), json!({"dropped": entry}));
+    assert_eq!(node.outbox.metrics().lost, [0, 0, 0, 1, 0]);
+    assert_eq!(node.outbox.unpassed(), 0);
+
+    let commit = node.put("tbl/_v/1", &[], b"commit").await;
+    assert_eq!(commit.status, StatusCode::OK, "{}", commit.body);
+    let landed = rig.tamper.memory.get("tbl/_v/1", None).await.unwrap();
+    assert_eq!(landed, "commit");
+    let deleted = node
+        .call("POST", "?delete", &[("content-md5", &md5)], doc.as_bytes())
+        .await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.body);
+    assert_eq!(texts(&deleted.body, "Code"), Vec::<String>::new());
+    assert_eq!(texts(&deleted.body, "Key"), ["tbl/_v/0"]);
+    assert!(rig.tamper.memory.head("tbl/_v/0").await.is_err());
+    let flush = node.flush(r#"{"group":"t"}"#).await;
+    assert_eq!(flush.status, StatusCode::OK, "{}", flush.body);
+    assert_eq!(json_of(&flush), json!({"level": "hot", "through": seq}));
+    let theirs = rig.tamper.memory.get("tbl/data/k", None).await.unwrap();
+    assert_eq!(theirs, "other bytes");
+    assert_eq!(node.outbox.metrics().lost, [0, 0, 0, 1, 0]);
     node.stop().await;
 }
 

@@ -19,6 +19,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use super::counted::Waited;
 use super::{Ordered, Outbox, order_group};
 use crate::outbox_copier::{Group, Hold, Scope, Seq, Waits};
 
@@ -149,7 +150,10 @@ impl Outbox {
         loop {
             moved.borrow_and_update();
             let why = match self.copier.hold(scope, key, upto) {
-                None => return Ok(upto),
+                None => {
+                    self.shared.counted.waited(Waited::Passed);
+                    return Ok(upto);
+                }
                 Some(Hold::Kept) => Why::Kept,
                 Some(Hold::Waiting) => {
                     let now = self.shared.clock.now();
@@ -165,6 +169,10 @@ impl Outbox {
                 }
             };
             let waits = self.copier.waits(scope, key, upto);
+            self.shared.counted.waited(match why {
+                Why::Kept => Waited::Kept,
+                Why::Deadline => Waited::Deadline,
+            });
             return Err(GaveUp {
                 through: upto,
                 waits,

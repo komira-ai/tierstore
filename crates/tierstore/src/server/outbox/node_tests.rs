@@ -27,7 +27,11 @@ use crate::{Backend, Error, MemoryBackend, TestClock, TokioSleeper};
 
 /// An outbox over `files` whose keys under `wb/` may be written behind, copying to `upstream`: at
 /// most `max_records` records, lanes of one byte.
-fn outbox(files: Arc<dyn LaneFiles>, upstream: &Arc<MemoryBackend>, max_records: usize) -> Outbox {
+pub(super) fn outbox(
+    files: Arc<dyn LaneFiles>,
+    upstream: &Arc<MemoryBackend>,
+    max_records: usize,
+) -> Outbox {
     opened(files, upstream, max_records).unwrap()
 }
 
@@ -48,7 +52,24 @@ fn opened_with(
     upstream: &Arc<MemoryBackend>,
     change: impl FnOnce(&mut OutboxSettings),
 ) -> Result<Outbox, LaneError> {
-    let mut settings = OutboxSettings {
+    let mut settings = settings();
+    change(&mut settings);
+    let upstream: Arc<dyn Backend> = upstream.clone();
+    let clock = Arc::new(TestClock::new());
+    Outbox::open(
+        files,
+        &settings,
+        upstream,
+        clock,
+        Arc::new(TokioSleeper),
+        Manager::unlimited(),
+    )
+}
+
+/// The settings the tests open outboxes with: `wb/` open, at most 10 records, lanes of one byte,
+/// one copy at a time and retries after a millisecond.
+pub(super) fn settings() -> OutboxSettings {
+    OutboxSettings {
         path: "/unused".into(),
         lanes: LaneConfig {
             lanes: NonZeroUsize::MIN,
@@ -65,21 +86,10 @@ fn opened_with(
             order: None,
         }],
         ..OutboxSettings::at("/unused".into(), 1 << 30)
-    };
-    change(&mut settings);
-    let upstream: Arc<dyn Backend> = upstream.clone();
-    let clock = Arc::new(TestClock::new());
-    Outbox::open(
-        files,
-        &settings,
-        upstream,
-        clock,
-        Arc::new(TokioSleeper),
-        Manager::unlimited(),
-    )
+    }
 }
 
-fn behind() -> Behind {
+pub(super) fn behind() -> Behind {
     ordered(None)
 }
 
@@ -94,7 +104,7 @@ fn ordered(order: Option<&str>) -> Behind {
     }
 }
 
-fn slot(outbox: &Outbox, key: &str) -> Slot {
+pub(super) fn slot(outbox: &Outbox, key: &str) -> Slot {
     match outbox.reserve(&behind(), key) {
         Reserve::Behind(slot) => slot,
         Reserve::Through => panic!("{key} goes through"),
@@ -113,7 +123,7 @@ fn goes_through(outbox: &Outbox, key: &str, why: Through) {
     assert_eq!(outbox.written_through(why), before + 1, "{key}: {why:?}");
 }
 
-async fn put(outbox: &Outbox, key: &str, bytes: &'static [u8]) {
+pub(super) async fn put(outbox: &Outbox, key: &str, bytes: &'static [u8]) {
     put_as(outbox, &behind(), key, bytes).await;
 }
 

@@ -23,7 +23,6 @@
 //!   not yet passed.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use tierstore_limits::{Charge, Lease, Manager, Over, Resource, Why};
 
@@ -33,7 +32,7 @@ use crate::server::outbox::format::{
 };
 
 /// Why a write went through rather than behind (`tierstore_outbox_written_through_total`'s
-/// `reason`, which slice 8 exports).
+/// `reason`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Through {
     /// The lane files hold more than `high_water` percent of the budget (`bytes`).
@@ -45,22 +44,35 @@ pub(crate) enum Through {
     /// A sync of the lane files failed: no write goes behind until the process restarts
     /// (`sync_failed`).
     SyncFailed,
-    /// The outbox holds a record this release cannot read and must keep.
+    /// A write that asked for `page` or `disk` of a key under no open prefix (`not_open`).
+    NotOpen,
+    /// The outbox holds a record this release cannot read and must keep (`unreadable`: the design
+    /// has no reason for it).
     Unreadable,
 }
 
 impl Through {
-    /// The number of reasons.
-    const COUNT: usize = Through::Unreadable as usize + 1;
-}
+    /// Every reason, in the order of `Through as usize`.
+    pub(crate) const ALL: [Through; 6] = [
+        Through::Bytes,
+        Through::Records,
+        Through::Age,
+        Through::SyncFailed,
+        Through::NotOpen,
+        Through::Unreadable,
+    ];
 
-/// What the outbox counts of its bounds and its losses.
-#[derive(Debug, Default)]
-pub(super) struct Counted {
-    /// The writes that went through, by [`Through`].
-    through: [AtomicU64; Through::COUNT],
-    /// The records lost on this live node (`tierstore_outbox_lost_records_total`).
-    pub(super) lost: AtomicU64,
+    /// The word of the reason, as the metric's `reason` label spells it.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Bytes => "bytes",
+            Self::Records => "records",
+            Self::Age => "age",
+            Self::SyncFailed => "sync_failed",
+            Self::NotOpen => "not_open",
+            Self::Unreadable => "unreadable",
+        }
+    }
 }
 
 /// The bytes a record of `key` in the order group `group` takes besides its body's chunks: its
@@ -175,7 +187,7 @@ impl Outbox {
 
     /// Counts a write that goes through for `why`.
     fn through(&self, why: Through) -> Reserve {
-        self.shared.counted.through[why as usize].fetch_add(1, Ordering::Relaxed);
+        self.shared.counted.through(why);
         Reserve::Through
     }
 
@@ -210,26 +222,19 @@ impl Outbox {
     }
 
     /// The writes that went through for `why`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the metrics of slice 8 of docs/design/ack-levels.md read it; only its tests do before then"
-        )
-    )]
     pub(crate) fn written_through(&self, why: Through) -> u64 {
-        self.shared.counted.through[why as usize].load(Ordering::Relaxed)
+        self.shared.counted.through_count(why)
     }
 
-    /// The records lost on this live node.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the metrics and the report of slice 8 of docs/design/ack-levels.md read it; only its tests do before then"
-        )
-    )]
+    /// Counts a write that asked for `page` or `disk` of a key under no open prefix: it went
+    /// through, as any write of a node whose outbox is closed to the key.
+    pub(crate) fn not_open(&self) {
+        self.shared.counted.through(Through::NotOpen);
+    }
+
+    /// The records lost on this live node, by every reason.
+    #[cfg(test)]
     pub(crate) fn lost(&self) -> u64 {
-        self.shared.counted.lost.load(Ordering::Relaxed)
+        self.shared.ledger.counts().iter().sum()
     }
 }

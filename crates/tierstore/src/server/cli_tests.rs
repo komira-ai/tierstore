@@ -249,6 +249,7 @@ fn the_commands_are_the_start_and_then_the_verbs_clap_parses() {
             "tierstore gc",
             "tierstore stub-backfill",
             "tierstore tree",
+            "tierstore outbox",
         ]
     );
     for command in all {
