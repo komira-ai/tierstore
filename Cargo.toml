@@ -153,7 +153,7 @@ rustls-native-certs = "0.8.4"
 # Directory-relative, no-follow file access, the effective uid and the free space of a file system;
 # memfds, seals, hole punching, `flock` and `poll` of the Linux entry store (tierstore-entry).
 rustix = "1.1.5"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.11.0"
 # Counts the heap allocations of the tests that check reads take their buffers from a pool
