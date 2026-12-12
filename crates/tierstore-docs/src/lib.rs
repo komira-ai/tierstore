@@ -1,7 +1,8 @@
-//! The programs the build of the documentation runs over the configuration files it shows
-//! (`crates/tierstore/docs.toml`, built by `crates/tierstore/BUCK`'s `docs_site`). Each loads a
-//! file as a start loads it, through [`Cli::check_config_text`], and reads none of the files it
-//! names, so a page's file may name key files and directories of a real host.
+//! The programs the build of the documentation runs over the files it shows
+//! (`crates/tierstore/docs.toml`, built by `crates/tierstore/BUCK`'s `docs_site`). The first two load
+//! a file as a start loads it, through [`Cli::check_config_text`], and read none of the files it
+//! names, so a page's file may name key files and directories of a real host; the third runs the
+//! programs of the cookbook against a `tierstore` it starts.
 //!
 //! - [`config_block`] (`tierstore-docs-config FILE DIR`) is the runner the build binds to the
 //!   TOML blocks of the pages (`[code.runner] toml = "tierstore-config"`): docblocks writes a
@@ -13,6 +14,10 @@
 //!   (`crates/tierstore/config-examples`, the `doc_examples` target `examples`): each `FILE` is a
 //!   `tierstore.toml`, and its [`verdict`] must equal the `expected.txt` beside it, written by
 //!   hand. It prints each difference on stderr and exits 1 if there is one.
+//! - [`cookbook()`] (`tierstore-docs-cookbook NODE PAGE DIR`) is the test of one example of the
+//!   cookbook (`crates/tierstore/examples/cookbook`, the `doc_examples` targets `cookbook_*`): the
+//!   node `NODE` started on the node file of the page `PAGE`, the program of the page run against
+//!   it, and what it printed compared with the `expected.txt` of `DIR`, written by hand.
 //!
 //! The real `tierstore --config FILE --check-config`, which also reads the key files, runs in a
 //! block of `docs/configure.md`, on a file whose key file the block before it writes.
@@ -23,7 +28,11 @@ use std::path::Path;
 
 use tierstore::server::cli::Cli;
 
-/// The name of the expected file beside each example's `tierstore.toml`.
+mod cookbook;
+
+pub use cookbook::cookbook;
+
+/// The name of the expected file of each example, beside its `tierstore.toml` or its program.
 pub const EXPECTED: &str = "expected.txt";
 
 /// What the loader says of the file `text`, as an expected file holds it: `exit 0` and the
