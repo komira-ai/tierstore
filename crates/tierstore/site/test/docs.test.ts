@@ -113,7 +113,7 @@ test('a link is read from the directory of its page: an example names another as
   assert.match(from('examples/a', '[f](../../config-examples/node/expected.txt)'), /blob\/main\/crates\/tierstore\/config-examples\/node\/expected\.txt">f/);
   // Read from docs/, an example's sibling is no page of the guide; a .md outside docs/, a file outside the crate and a
   // file of the crate with an anchor are not read.
-  assert.match(from('operations', '[b](b.md)'), /<p>b<\/p>/);
+  assert.match(from('operations', '[b](b.md)'), /<p class="lede">b<\/p>/);
   assert.throws(() => from('operations', '[r](../README.md)'), /only https links/);
   assert.throws(() => from('operations', '[r](../../README.md)'), /only https links/);
   assert.throws(() => from('operations', '[f](../config-examples/node/tierstore.toml#x)'), /only https links/);

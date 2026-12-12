@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::Command;
 
 use tierstore_docs::{EXPECTED, config_block, examples, verdict};
-use tierstore_testkit::TestDir;
+use tierstore_testkit::dir::TestDir;
 
 /// A storage node's file over two directories, of keys this release knows. The key file it
 /// names is not there, and is not read.
