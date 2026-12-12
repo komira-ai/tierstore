@@ -1,0 +1,23 @@
+# A storage node with two directories as its tiers: a hot one for new objects and a cold one where every object ends up
+# (docs/index.md). Make the key file and the two directories, then check the file with `tierstore --config FILE --check-config`.
+[[interface]]
+type   = "s3"
+params = { addresses = ["127.0.0.1:9000"] }
+
+[server]
+proxy_id        = "tierstore-1"
+bucket          = "tierstore"
+access_key_file = "/srv/tierstore/access.key"
+
+[hot_store]
+kind   = "dir"
+path   = "/srv/tierstore/hot"
+budget = "1GiB"
+
+[cold_store]
+kind = "dir"
+path = "/srv/tierstore/cold"
+
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"

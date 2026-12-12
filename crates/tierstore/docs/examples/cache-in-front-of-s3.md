@@ -20,7 +20,7 @@ edge store cache "keep copy"
 
 ## The file
 
-```toml run group=node
+```toml group=node
 [[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:9400"] }
@@ -53,7 +53,7 @@ prefix = ".tierstore/"
 cache  = true
 ```
 
-`[local_cache]` is the directory and the byte budget of the cache. `[cold_store]` is the remote store, reached over `http://` or `https://`; give it a key that can only read (on Amazon S3, in place of the key file, `credential_source = "auto"` takes the credentials of an IAM role that can only read: see [AWS credentials](configuration.md#aws-credentials)). The store is an S3-compatible store (MinIO, RustFS, or Amazon S3 at `s3.<region>.amazonaws.com` over `https://`, which takes the bucket in the host name; any other store takes it in the path); an `https://` store's certificate is verified against the system's CA certificates. `[[policy]]` names which keys are cached: here those under `data/`, and at least one policy must say `cache = true`.
+`[local_cache]` is the directory and the byte budget of the cache. `[cold_store]` is the remote store, reached over `http://` or `https://`; give it a key that can only read (on Amazon S3, in place of the key file, `credential_source = "auto"` takes the credentials of an IAM role that can only read: see [AWS credentials](../configuration.md#aws-credentials)). The store is an S3-compatible store (MinIO, RustFS, or Amazon S3 at `s3.<region>.amazonaws.com` over `https://`, which takes the bucket in the host name; any other store takes it in the path); an `https://` store's certificate is verified against the system's CA certificates. `[[policy]]` names which keys are cached: here those under `data/`, and at least one policy must say `cache = true`.
 
 ## Commands
 
@@ -80,4 +80,4 @@ aws --endpoint-url http://127.0.0.1:9400 s3api head-object --bucket tierstore --
 ## Limits
 
 - The remote store must be an S3-compatible store reached over `http://` or `https://`: a MinIO, RustFS or Amazon S3 bucket, say. An `https://` store's certificate must be trusted by the system's CA certificates.
-- The store must give the strong read-after-write that [operations](operations.md#what-tierstore-requires-of-a-store) lists; tierstore does not test it.
+- The store must give the strong read-after-write that [operations](../operations.md#what-tierstore-requires-of-a-store) lists; tierstore does not test it.

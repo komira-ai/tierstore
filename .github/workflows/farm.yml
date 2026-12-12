@@ -1,10 +1,12 @@
-# The farm lane: `buck2 build //:ci //:mojo`, the Cargo workspace through buildrules (BUCK,
+# The farm lane: `buck2 build //:ci //:mojo //:docs`, the Cargo workspace through buildrules (BUCK,
 # buildrules.bzl, .buckconfig) and the Mojo packages of src/ through komira's rules, with every
 # action run on the build farm or taken from its cache (docs/farm.md). `//:ci` is every member's
 # `:fmt` (rustfmt), `:lint` (clippy with `-D warnings`) and `:test` (each test target run as a build
 # action), but for the members whose `[package.metadata.buildrules]` keeps their tests in ci.yml
 # (among them every member with FUSE tests); docs/farm.md says which and why. `//:mojo` is every
-# Mojo package, each built only once its tests and its README's examples passed.
+# Mojo package, each built only once its tests and its README's examples passed. `//:docs` is the
+# documentation site of crates/tierstore/docs.toml, made only once each block of its pages that runs,
+# its links and its example files passed, and `docsite check-dist` on it.
 #
 # It is additive and advisory. ci.yml stays the pull-request gate: its tests run under coverage,
 # the 99% gate is there, and so are the tests the farm cannot run (FUSE mounts, the tests that read
@@ -131,11 +133,11 @@ jobs:
       # buck2's progress goes to this log as it comes; a run cut or hung on the farm's connection
       # is run again (at most three runs), and the step fails unless every summary line says
       # `local: 0` (every action ran on the farm or came from its cache).
-      - name: buck2 build //:ci //:mojo on the farm, local 0
+      - name: buck2 build //:ci //:mojo //:docs on the farm, local 0
         uses: komira-ai/komira/.github/actions/buck2-farm@b2080fe989248adf9b47d4bd14c0ecefa0802f79
         timeout-minutes: 120
         with:
-          args: build //:ci //:mojo
+          args: build //:ci //:mojo //:docs
           assert-remote: ${{ runner.temp }}/bin/assert_remote
           buck2: ${{ runner.temp }}/bin/buck2
       # When the build failed, buildrules' `:sync_patch` runs `buildrules sync` on the farm (no
