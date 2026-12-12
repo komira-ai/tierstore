@@ -12,7 +12,7 @@ use tierstore_fetch_api::ids::{CellRun, HolderId, PackId, PackKey, PackRoot};
 use tierstore_fetch_api::page::CounterRegion;
 use tierstore_format::ids::Generation;
 use tierstore_journal::{CommitPolicy, Committer};
-use tierstore_limits::{Refusal, Resource, Why};
+use tierstore_limits::{Manager, Refusal, Resource, Why};
 use tierstore_testkit::dir::TestDir;
 
 use super::committed::{Committed, Wake, Woken};
@@ -187,6 +187,17 @@ fn a_stop_stays_told_and_a_round_is_taken_once() {
     assert_eq!(wake.wait(Duration::ZERO), stopped);
 }
 
+/// A manager whose budget of descriptors holds `entries` open entries.
+fn entries_budget(entries: u64) -> Manager {
+    Manager::builder()
+        .budget(
+            Resource::Descriptors,
+            entries * FDS_PER_ENTRY,
+            "open entries",
+        )
+        .build()
+}
+
 /// Asserts that an open the store refuses at its budget of open entries (one entry's descriptors,
 /// held) is given as the store gives it, with the budget's numbers, each time (the first is
 /// logged, then those whose count is a power of two), and that the entry held opens as ever.
@@ -196,7 +207,7 @@ fn an_open_the_store_refuses_at_its_bound_is_given_as_the_store_gives_it() {
     let inner = Arc::new(
         InProcStore::new(dir.path(), None)
             .unwrap()
-            .with_open_most(1),
+            .with_limits(entries_budget(1)),
     );
     let committer = Arc::new(Committer::new(CommitPolicy::default()));
     let store = Committed::new(inner.clone(), committer, Arc::new(Wake::default()));
@@ -256,7 +267,7 @@ fn an_open_as_a_holder_reaches_the_wrapped_store_with_its_holder() {
     let inner = Arc::new(
         InProcStore::new(dir.path(), None)
             .unwrap()
-            .with_open_most(2),
+            .with_limits(entries_budget(2)),
     );
     let committer = Arc::new(Committer::new(CommitPolicy::default()));
     let store = Committed::new(inner.clone(), committer.clone(), Arc::new(Wake::default()));

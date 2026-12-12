@@ -6,7 +6,7 @@ use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::fs::FileExt as _;
 use std::path::Path;
-use std::sync::atomic::{AtomicU8, AtomicU32};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex, Weak};
 
 use rustix::fs::FlockOperation;
@@ -26,6 +26,7 @@ use tierstore_limits::{Charge, Lease};
 use super::cells::Cells;
 use super::charge::{Charged, charge_of, counts_as_use, use_delta};
 use super::holes::{cells_in, holes};
+use super::kind::{IDLE_FOLD_MS, JOURNAL_FOLD_BYTES};
 use super::{SEQ, lock};
 use crate::layout::flock_err;
 
@@ -87,6 +88,9 @@ pub struct InProcEntry {
     /// Whether the volume releases a punched run inside the file; when it does not,
     /// [`Entry::punch`] refuses and eviction takes whole entries only (5.6 (b)).
     punch: bool,
+    /// The last use the entry's snapshot records: the one its open restored, then the one each
+    /// fold of [`InProcEntry::close`] was asked to write (whether or not the fold succeeded).
+    folded: AtomicU64,
     /// The entry's charge and the stamp of its last use. The last field, so it is released after
     /// every other is dropped: the files, the state memfd and the read-only descriptor first.
     charged: Charged,
@@ -248,6 +252,7 @@ impl InProcEntry {
             groups: GroupHolds::new(groups),
             attached: Mutex::new(BTreeMap::new()),
             punch,
+            folded: AtomicU64::new(recovery.last_use),
             charged: Charged::new(register(me, charge, recovery.last_use), used),
         }))
     }
@@ -295,7 +300,20 @@ impl InProcEntry {
             c.folds += 1;
             c.syncs += 1;
         });
-        self.journal.fold(Entry::last_use(self))
+        let last = Entry::last_use(self);
+        // Recorded before the fold: a fold that fails is not due again until the entry is used.
+        self.folded.store(last, SEQ);
+        self.journal.fold(last)
+    }
+
+    /// Whether the store's background fold is due for the entry (`kind.rs`): it has been idle
+    /// for [`IDLE_FOLD_MS`] at `now_ms` since a use its snapshot does not record, or its journal
+    /// reached [`JOURNAL_FOLD_BYTES`]. The caller checks first that nothing else holds the entry,
+    /// so no commit holds its journal's lock.
+    pub(crate) fn fold_due(&self, now_ms: u64) -> bool {
+        let last = Entry::last_use(self);
+        let idle = last > self.folded.load(SEQ) && now_ms.saturating_sub(last) >= IDLE_FOLD_MS;
+        idle || self.journal.bytes() >= JOURNAL_FOLD_BYTES
     }
 
     /// Retires the entry's journal, before its store unlinks its files: a reference that outlives

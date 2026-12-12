@@ -10,6 +10,8 @@ use std::os::fd::BorrowedFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(target_os = "linux")]
+use tierstore_entry::inproc::FDS_PER_ENTRY;
 use tierstore_entry::inproc::InProcStore;
 use tierstore_evict::{Admission, CacheDevice, EvictConfig};
 use tierstore_fetch::timer::ManualTimer;
@@ -23,6 +25,8 @@ use tierstore_fetch_api::ids::CellRun;
 use tierstore_fetch_api::list::NodeIndex;
 use tierstore_journal::{CommitPolicy, Committer};
 use tierstore_limits::Manager;
+#[cfg(target_os = "linux")]
+use tierstore_limits::Resource::Descriptors;
 #[cfg(target_os = "linux")]
 use tierstore_metrics::FirstTouch;
 #[cfg(target_os = "linux")]
@@ -40,7 +44,7 @@ enum Limits {
     Own,
     /// A manager of its own whose budget of descriptors holds this many entries.
     #[cfg(target_os = "linux")]
-    Most(usize),
+    Most(u64),
     /// This manager.
     On(Manager),
 }
@@ -85,13 +89,16 @@ impl Served {
     /// of the caller.
     #[cfg(target_os = "linux")]
     pub(in crate::server) fn new(name: &str, budget: u64, free: u64) -> Self {
-        Self::open_most(name, budget, free, usize::MAX)
+        let dir = Arc::new(TestDir::under(std::env::temp_dir(), name));
+        Self::with(dir, (budget, free), Limits::Own, |parts| {
+            ServedTrees::new(parts).expect("served trees")
+        })
     }
 
-    /// Trees served as [`Served::new`] makes them, over a store whose budget of descriptors holds
-    /// `most` entries (`InProcStore::with_open_most`).
+    /// Trees served as [`Served::new`] makes them, over a store whose manager's budget of
+    /// descriptors holds `most` entries.
     #[cfg(target_os = "linux")]
-    pub(in crate::server) fn open_most(name: &str, budget: u64, free: u64, most: usize) -> Self {
+    pub(in crate::server) fn entries_most(name: &str, budget: u64, free: u64, most: u64) -> Self {
         let dir = Arc::new(TestDir::under(std::env::temp_dir(), name));
         Self::with(dir, (budget, free), Limits::Most(most), |parts| {
             ServedTrees::new(parts).expect("served trees")
@@ -162,7 +169,11 @@ impl Served {
         let store = Arc::new(match limits {
             Limits::Own => store,
             #[cfg(target_os = "linux")]
-            Limits::Most(most) => store.with_open_most(most),
+            Limits::Most(most) => store.with_limits(
+                Manager::builder()
+                    .budget(Descriptors, most * FDS_PER_ENTRY, "open entries")
+                    .build(),
+            ),
             Limits::On(manager) => store.with_limits(manager),
         });
         let engine = Arc::new(FakeEngine::new());

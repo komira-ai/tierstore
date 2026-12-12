@@ -417,9 +417,13 @@ mount holds the entry of every pack of its tree for as long as it is mounted. Th
 charged on the process's budgets of descriptors and memory instead ([the budgets of the
 resources](metrics.md#the-budgets-of-the-resources)): an open whose entry does not fit lets go of the least
 recently used entries nothing uses and waits for a close in flight, and is refused only when every
-entry holding the budget is in use. The limit shows 18446744073709551615 (`usize::MAX`); a cache
-with no read path shows the families at 0, with the limit. The evictor's pass keeps 1024 entries
-open when nothing uses them, and lets go of the least recently used past those, at most 64 a pass.
+entry holding the budget is in use. The limit shows the entries the budget of descriptors holds:
+the budget over the descriptors of an entry (three on Linux, one on macOS); a cache with no read
+path shows the families at 0, with the limit its budget would give. An entry nothing uses stays
+open until the budget of descriptors or memory passes its high mark (90%), where the manager's
+sweep lets go of the least recently used down to 80%; the evictor's pass folds in place, and keeps
+open, the entries nothing uses that have been idle for 10 minutes or whose journal is long, at most
+64 a pass.
 A refused open is logged as a warning, the first and each after it whose count is a power of two
 (`a pack's entry was not opened: <pack>: not opened: descriptors: budget <n>, held <n> (<n> in
 use), needed <n>: every item that holds it is in use`, with the count, `refused`, as a field).
@@ -427,7 +431,7 @@ use), needed <n>: every item that holds it is in use`, with the count, `refused`
 | name | type | labels | value |
 |---|---|---|---|
 | `tierstore_cache_entries_open` | gauge | none | the entries whose data file is open now, those a let-go is still closing included |
-| `tierstore_cache_entries_open_limit` | gauge | none | the bound of those, 18446744073709551615 (none) |
+| `tierstore_cache_entries_open_limit` | gauge | none | the entries the budget of descriptors holds: the budget over the descriptors of an open entry (three on Linux, one on macOS); the store has no bound of the count of its own |
 | `tierstore_cache_entries_open_refused_total` | counter | none | the opens refused at the budget because every open entry holding it was in use |
 
 ```promql ignore (queries need a live Prometheus)

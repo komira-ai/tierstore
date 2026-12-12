@@ -736,8 +736,8 @@ async fn object_session_is_refused_with_the_descriptor_numbers_at_the_budget() {
 
 /// Asserts that an object whose bytes fit the budget alone but not beside the bytes a kept file
 /// holds is refused by the one request of the manager for want of the bytes: as the admission's
-/// refusal for its budget (`ReserveError::Budget`, with the numbers of `CacheReserved`), counted
-/// once, before any part of it is asked, with no entry opened and nothing more reserved.
+/// refusal for its budget (`ReserveError::Budget`, with the numbers of `CacheReserved`), before
+/// any part of it is asked, with no entry opened and nothing more reserved.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_object_whose_bytes_do_not_fit_beside_a_kept_file_is_refused_for_its_bytes() {
     use tierstore_evict::ReserveError;

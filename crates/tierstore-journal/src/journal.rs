@@ -717,7 +717,7 @@ impl<F: EntryFiles> EntryJournal<F> {
     /// A fold resets it to the header alone.
     #[must_use]
     pub fn bytes(&self) -> u64 {
-        0
+        lock(&self.log).len
     }
 
     /// The cells published and not yet committed.

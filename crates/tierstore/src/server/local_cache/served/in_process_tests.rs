@@ -393,10 +393,10 @@ fn entries_budget(entries: u64) -> Manager {
         .build()
 }
 
-/// The tree of a pack of its own, `cas/<name>/main`, and `extra` more packs of 1 MiB, with its
-/// source `<name>` recorded in `served`: its digest and its manifest.
+/// The tree of a pack of its own, `cas/<name>/main`, and `extra` more packs of one file each,
+/// with its source `<name>` recorded in `served`: its digest and its manifest.
 fn tree_of(served: &Served, name: &str, extra: usize) -> (TreeDigest, Arc<TreeListL2<Vec<u8>>>) {
-    let main = Pack::new(&format!("cas/{name}/main"), &[10]);
+    let main = Pack::new(&format!("cas/{name}/main"), &[10, 20, 30]);
     let files: Vec<(String, String)> = (0..extra)
         .map(|i| (format!("f{i}"), format!("cas/{name}/{i}")))
         .collect();

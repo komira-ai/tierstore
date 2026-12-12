@@ -20,6 +20,13 @@
 //!
 //! - A record ([`ObjectSession::record`]) is read whole, at most [`RECORD_LIMIT`] bytes, held
 //!   only while it is read: the reader of the tree keeps the records it read in memory.
+//! - An object's entry is admitted with its bytes, as one request of the process's resource
+//!   manager: the bytes reserved from the evictor's admission, and the descriptors and memory of
+//!   the entry's open, which the open then draws on ([`EntryStore::open_as`]). A request that does
+//!   not fit once unused entries were let go of is refused at once with the manager's numbers
+//!   ([`ObjectError::Admit`], or [`ObjectError::Refused`] for want of the bytes), before any part
+//!   of the object is asked of the cold store. One object of a session is admitted and opened at
+//!   a time: the pool is the session's holder's.
 //! - A file ([`ObjectSession::file`]) is read whole at its open, every cell demanded at once, and
 //!   checked; the [`ObjectFile`] then reads its bytes from the entry, held (and its bytes
 //!   reserved from the evictor's admission) while the file is open or among the
@@ -27,12 +34,14 @@
 //!   evictor took meanwhile is read again from the cold store on demand, as any served read is.
 //! - An object the cold store does not have is [`ObjectError::Absent`]; a file whose object is
 //!   not of the size its record says is [`ObjectError::Size`], before any byte is read.
+//!
+//! [`EntryStore::open_as`]: tierstore_fetch_api::entry::EntryStore::open_as
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use sha2::{Digest as _, Sha256};
-use tierstore_entry::inproc::{self, InProcEntry, InProcStore};
+use tierstore_entry::inproc::{self, InProcEntry, InProcStore, open_charge};
 use tierstore_evict::{Admission, Reservation, ReserveError};
 use tierstore_fetch_api::clock::Clock;
 use tierstore_fetch_api::engine::{Engine, PackSpec, WaitOutcome};
@@ -42,6 +51,7 @@ use tierstore_fetch_api::ids::{
 };
 use tierstore_fetch_api::page::CELL_SHIFT;
 use tierstore_fetch_api::upstream::{Located, Upstream};
+use tierstore_limits::{Refusal, Resource};
 
 /// The most bytes a folder record may have: what the node's cache kept whole of an object
 /// before (`local_cache.whole_fill_limit`'s default).
@@ -97,15 +107,11 @@ pub(in crate::server) enum ObjectError {
     /// The resource manager did not admit the object's entry with its bytes for want of a
     /// resource other than the bytes: the descriptors or the memory of its open.
     #[error("the object {key} was not admitted: {why}")]
-    #[expect(
-        dead_code,
-        reason = "made by the admission of the object's entry, the next commit"
-    )]
     Admit {
         /// The object's key.
         key: String,
         /// The manager's refusal: the resource, its budget, what is held and what was needed.
-        why: tierstore_limits::Refusal,
+        why: Refusal,
     },
     /// The object's entry could not be opened, filled or read.
     #[error("the object {key}: {why}")]
@@ -151,6 +157,9 @@ pub(in crate::server) struct ObjectSession {
     files: Mutex<VecDeque<Arc<ObjectFile>>>,
     /// The most files kept checked: [`FILES_KEPT`], or a test's.
     most: usize,
+    /// Held while an object is admitted and its entry opened: the pool its open draws on is the
+    /// session's holder's, one object's at a time.
+    opening: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for ObjectSession {
@@ -182,6 +191,14 @@ impl std::fmt::Debug for ObjectFile {
     }
 }
 
+/// The admission of an object while its entry is opened: the session's opening lock and the
+/// pool of its holder, released together when it is dropped.
+struct Opening<'a> {
+    /// Dropped first: what the pool still holds goes back before another object is admitted.
+    _pool: super::reserve::Pooled,
+    _lock: tokio::sync::MutexGuard<'a, ()>,
+}
+
 /// An entry held, the spec its waits name and the reservation of its bytes.
 struct Held {
     entry: Arc<InProcEntry>,
@@ -210,6 +227,7 @@ impl ObjectSession {
             client,
             files: Mutex::new(VecDeque::new()),
             most: FILES_KEPT,
+            opening: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -371,8 +389,9 @@ impl ObjectSession {
         Ok((PackId { key: pack, root }, size))
     }
 
-    /// The entry `id` of the object `key`, `size` bytes, held and its bytes reserved, once the
-    /// engine has filled every cell of it (with no demand when the store held it `whole`: a cell
+    /// The entry `id` of the object `key`, `size` bytes, held and its bytes reserved (admitted
+    /// with the entry's descriptors and memory, see the module), once the engine has filled every
+    /// cell of it (with no demand when the store held it `whole`: a cell
     /// the evictor takes meanwhile is read again on demand by the read of it); none for an object
     /// of no bytes, which has no entry.
     async fn fetch(
@@ -388,23 +407,17 @@ impl ObjectSession {
             key: key.to_owned(),
             why,
         };
-        // On a thread of the wait lane: a reservation the device is short of asks the room beside
-        // it, a pass of the local cache's eviction (`ServedTrees::reserve`).
-        let admission = self.parts.admission.clone();
-        let reserved = crate::blocking::wait(move || admission.reserve(size))
-            .await
-            .map_err(|error| failed(error.to_string()))?
-            .map_err(|why| ObjectError::Refused {
-                key: key.to_owned(),
-                why,
-            })?;
+        let (reserved, pool) = self.admit(key, size).await?;
         let (store, holder) = (Arc::clone(&self.parts.store), self.holder);
         let spec_id = id.clone();
         let entry = crate::blocking::work(move || {
-            store.open(&EntrySpec {
-                pack: spec_id.clone(),
-                size,
-            })?;
+            store.open_as(
+                &EntrySpec {
+                    pack: spec_id.clone(),
+                    size,
+                },
+                holder,
+            )?;
             let entry = store.entry(&spec_id);
             if let Some(entry) = &entry {
                 entry.hold(holder);
@@ -415,6 +428,8 @@ impl ObjectSession {
         .map_err(|error| failed(error.to_string()))?
         .map_err(|error| failed(error.to_string()))?
         .ok_or_else(|| failed("the store has no entry of it".to_owned()))?;
+        // What the pool holds past the open (all of it for an entry open already) goes back.
+        drop(pool);
         let held = Held {
             entry,
             spec: PackSpec {
@@ -443,6 +458,67 @@ impl ObjectSession {
             WaitOutcome::Ready => Ok(Some(held)),
             WaitOutcome::Eio { cell } => Err(failed(format!("cell {cell} failed"))),
             WaitOutcome::Lost => Err(failed("no copy of it could be read".to_owned())),
+        }
+    }
+
+    /// The object `key` of `size` bytes admitted as one request of the manager (see the module):
+    /// its bytes reserved, and checked against the cache device (`Admission::adopt`), and the
+    /// charge of its entry's open in the pool of the session's holder until the guard is dropped,
+    /// with the session's opening lock held until then. Each step that may block runs on a
+    /// thread of the wait lane.
+    ///
+    /// # Errors
+    /// [`ObjectError::Refused`] for want of the bytes (or the device's room);
+    /// [`ObjectError::Admit`] for want of the entry's descriptors or memory; [`ObjectError::Read`]
+    /// when a thread gave no answer.
+    async fn admit(&self, key: &str, size: u64) -> Result<(Reservation, Opening<'_>), ObjectError> {
+        let refused = |why| ObjectError::Refused {
+            key: key.to_owned(),
+            why,
+        };
+        let failed = |why: String| ObjectError::Read {
+            key: key.to_owned(),
+            why,
+        };
+        let admission = self.parts.admission.clone();
+        let charge = admission.charge(size).map_err(refused)?;
+        let charge = charge.saturating_add(&open_charge(size));
+        let opening = self.opening.lock().await;
+        let manager = self.parts.store.limits().clone();
+        let reserve = manager.clone();
+        let mut admitted = crate::blocking::wait(move || reserve.reserve(&charge))
+            .await
+            .map_err(|error| failed(error.to_string()))?
+            .map_err(|refusal| self.refusal(key, refusal))?;
+        let bytes = admitted.take(Resource::CacheReserved);
+        let pool = super::reserve::Pooled::of(manager, self.holder, admitted);
+        // The device check may ask the room beside it, which removes files and waits for its pass.
+        let reserved = crate::blocking::wait(move || admission.adopt(bytes))
+            .await
+            .map_err(|error| failed(error.to_string()))?
+            .map_err(refused)?;
+        Ok((
+            reserved,
+            Opening {
+                _pool: pool,
+                _lock: opening,
+            },
+        ))
+    }
+
+    /// The error of the object `key` the manager refused for `refusal`, counted by the admission:
+    /// a refusal of the bytes is the admission's (`budget`), as a reservation of them alone is
+    /// refused; any other is the manager's own.
+    fn refusal(&self, key: &str, refusal: Refusal) -> ObjectError {
+        self.parts.admission.count_refusal(&refusal);
+        let key = key.to_owned();
+        if refusal.resource == Resource::CacheReserved {
+            ObjectError::Refused {
+                key,
+                why: ReserveError::Budget(refusal),
+            }
+        } else {
+            ObjectError::Admit { key, why: refusal }
         }
     }
 

@@ -729,10 +729,9 @@ impl ServedTrees {
             }
             #[cfg(any(target_os = "macos", test))]
             Reads::InProcess { store, clock } => {
-                // The reads in this process count no first touches: nothing is timed from it, and
-                // their mounts are not admitted as a whole.
-                let _ = (prepared_ms, deadline);
-                self.in_process_tree(list, (store, clock), (holder, client))
+                // The reads in this process count no first touches: nothing is timed from it.
+                let _ = prepared_ms;
+                self.in_process_tree(list, (store, clock), (holder, client), deadline)
                     .await?
             }
         };
@@ -776,7 +775,8 @@ impl ServedTrees {
         let image =
             Image::open(file, list.tree_id(), ImageOptions::default()).map_err(image_error)?;
         let sizes: Vec<u64> = image.packs().iter().map(|pack| pack.size).collect();
-        let (reserved, pool) = self.admit_mount(&sizes, holder, deadline).await?;
+        let client_fds = (holder, reserve::CLIENT_FDS_PER_PACK);
+        let (reserved, pool) = self.admit_tree(&sizes, client_fds, deadline).await?;
         let pack_client = PackClient::start(
             holder,
             Arc::new(connect::InProcess {
@@ -813,20 +813,22 @@ impl ServedTrees {
     }
 
     /// The tree of `list` with every pack's entry opened in the store and held by `holder`, read
-    /// for `client` at `clock`, and its bytes reserved. The entries are opened in the work lane of
-    /// the blocking calls.
+    /// for `client` at `clock`, once it is admitted as a whole, waiting until `deadline` at most
+    /// (`reserve.rs`): its bytes, and the descriptors and memory of every pack's entry, which its
+    /// opens draw on. The entries are opened in the work lane of the blocking calls.
     #[cfg(any(target_os = "macos", test))]
     async fn in_process_tree(
         &self,
         list: &Arc<TreeListL2<Vec<u8>>>,
         (store, clock): (&Arc<InProcStore>, &Arc<dyn Clock>),
         (holder, client): (HolderId, ClientId),
+        deadline: u64,
     ) -> Result<(Reader, reserve::Held), ServeError> {
-        let held: u64 = (0..list.pack_count())
+        let sizes: Vec<u64> = (0..list.pack_count())
             .filter_map(|pack| list.pack_record(pack))
             .map(|record| record.pack_size)
-            .sum();
-        let reserved = self.reserve(held).await?;
+            .collect();
+        let (reserved, pool) = self.admit_tree(&sizes, (holder, 0), deadline).await?;
         let parts = in_process::TreeParts {
             list: list.clone(),
             store: store.clone(),
@@ -835,12 +837,13 @@ impl ServedTrees {
             holder,
             client,
         };
-        let tree = crate::blocking::work(move || InProcTree::open(parts))
-            .await
+        let opened = crate::blocking::work(move || InProcTree::open(parts)).await;
+        // What the pool holds past the opens goes back to the budgets.
+        drop(pool);
+        let tree = opened
             .map_err(|error| ServeError::Open(error.to_string()))?
             .map_err(ServeError::Open)?;
-        let held = reserve::Held::bytes(reserved);
-        Ok((Reader::InProcess(Arc::new(tree)), held))
+        Ok((Reader::InProcess(Arc::new(tree)), reserved))
     }
 
     /// Prepare of the tree `digest` through `session` (6): the planner over the list's ranges,

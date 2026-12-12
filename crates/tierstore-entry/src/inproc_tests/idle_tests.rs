@@ -148,10 +148,11 @@ fn a_call_folds_at_most_its_cap_the_longest_idle_first() {
 }
 
 /// Asserts that an entry whose fold fails (a directory where its new snapshot would be written)
-/// is counted as none, its error given after the other entries were folded, and left open; and
-/// that it is not tried again at the next call, as no use came since.
+/// is counted as none, its error given after the other entries were folded, and let go of with no
+/// fold, its journal refusing every write after the failure; that the next call has nothing to
+/// fold; and that the next open of its pack replays its files into an entry whose commits work.
 #[test]
-fn a_fold_that_fails_is_counted_as_none_and_not_tried_again_until_a_use() {
+fn a_fold_that_fails_lets_go_of_its_entry_so_its_next_open_replays() {
     let (s, _dir) = fresh("idle-fails");
     used(&s, "a", T);
     used(&s, "b", T + 1);
@@ -162,16 +163,19 @@ fn a_fold_that_fails_is_counted_as_none_and_not_tried_again_until_a_use() {
     let failed = s.fold_idle(far, 64).unwrap_err();
     assert!(failed.to_string().contains("snapshot"), "{failed}");
     assert_eq!(snapshot(&s, "b").epoch, 1, "the other entry folded");
-    assert_eq!(s.open_counts().open, 2, "left open");
-    assert_eq!(s.fold_idle(far, 64).unwrap(), 0, "not tried again");
+    assert_eq!(s.packs(), vec![pack("b")], "the failed one let go of");
+    assert_eq!(s.fold_idle(far, 64).unwrap(), 0, "nothing more to fold");
     std::fs::remove_dir_all(&blocker).unwrap();
+    let again = open(&s, "a", MIB);
+    publish(&again, 0, 1);
+    again.commit_batch().unwrap();
 }
 
-/// Asserts that an entry whose journal reached the bound and whose fold fails is not tried again
-/// at the next call: the journal its failed fold left unusable is not due however long it is,
-/// so a pass does not fold the same broken entry each second.
+/// Asserts that an entry whose journal reached the bound and whose fold fails is let go of, so a
+/// pass does not fold the same broken entry each second, and that the next open of its pack
+/// replays its journal: every cell committed before the failure is in its snapshot.
 #[test]
-fn a_long_journal_whose_fold_fails_is_not_tried_again() {
+fn a_long_journal_whose_fold_fails_is_let_go_of_and_replayed_at_its_next_open() {
     let (s, _dir) = fresh("idle-journal-fails");
     let records = (JOURNAL_FOLD_BYTES - HEADER_LEN as u64) / RECORD_LEN as u64;
     let cells = u32::try_from(records).unwrap();
@@ -187,9 +191,11 @@ fn a_long_journal_whose_fold_fails_is_not_tried_again() {
     std::fs::write(blocker.join("x"), b"x").unwrap();
     let failed = s.fold_idle(T, 64).unwrap_err();
     assert!(failed.to_string().contains("snapshot"), "{failed}");
-    assert_eq!(s.fold_idle(T, 64).unwrap(), 0, "not tried again");
-    assert_eq!(s.packs(), vec![pack("j")], "left open");
+    assert_eq!(s.packs(), Vec::new(), "let go of");
+    assert_eq!(s.fold_idle(T, 64).unwrap(), 0, "nothing more to fold");
     std::fs::remove_dir_all(&blocker).unwrap();
+    drop(open(&s, "j", u64::from(cells) * MIB));
+    assert_eq!(snapshot(&s, "j").present.len(), cells, "replayed");
 }
 
 /// Asserts that a drop of the unused entries takes them out of the map a batch of

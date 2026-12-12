@@ -87,28 +87,28 @@ fn commit_cell(entry: &Arc<dyn Entry>, cell: u32) {
     entry.commit_batch().unwrap();
 }
 
-/// Asserts that entries nothing uses stay open, past what the pass used to keep (1024), while
-/// their descriptors are under the budget's high mark (90%), and that once they pass it a pass
-/// lets go of the least recently used until they are under its low mark (80%), keeping the most
-/// recently used.
+/// Asserts that entries nothing uses stay open while their descriptors are under the budget's
+/// high mark (90%), and that once they pass it a pass lets go of the least recently used until
+/// they are at its low mark (80%) at most, keeping the most recently used. (That they stay open
+/// past the 1024 the pass used to keep is `open_bound_tests.rs`'s.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_entries_are_kept_open_until_90_percent_of_the_budget() {
     let limits = Manager::builder()
-        .budget(Resource::Descriptors, 1_500 * FDS_PER_ENTRY, "test")
+        .budget(Resource::Descriptors, 150 * FDS_PER_ENTRY, "test")
         .build();
     let clock = ManualClock::new();
     let (stack, _dir) = started("tsidle-kept", 8 * MIB, &limits, &clock).await;
     let use_of = |n: u64| open(&stack, &nth(n), MIB).touch(1_000 + n, 0);
-    for n in 0..1_300 {
+    for n in 0..130 {
         use_of(n);
     }
     assert!(stack.pass().is_some());
     assert_eq!(
         stack.store().packs().len(),
-        1_300,
+        130,
         "none let go under the high mark"
     );
-    for n in 1_300..1_400 {
+    for n in 130..140 {
         use_of(n);
     }
     assert!(stack.pass().is_some());
@@ -117,11 +117,12 @@ async fn idle_entries_are_kept_open_until_90_percent_of_the_budget() {
     let budget = limits.row(Resource::Descriptors).budget;
     let low = budget * 8 / 10;
     assert!(
-        (kept.len() as u64) * FDS_PER_ENTRY < low,
+        (kept.len() as u64) * FDS_PER_ENTRY <= low,
         "{} entries kept, the low mark {low} descriptors",
         kept.len()
     );
-    let expected: Vec<PackId> = (1_400 - kept.len() as u64..1_400).map(nth).collect();
+    assert!(kept.len() < 130, "some let go: {}", kept.len());
+    let expected: Vec<PackId> = (140 - kept.len() as u64..140).map(nth).collect();
     assert_eq!(kept, expected, "the most recently used kept");
 }
 
@@ -178,9 +179,10 @@ async fn an_entry_with_a_long_journal_is_folded_without_pressure() {
 }
 
 /// Asserts that a pass whose idle fold fails (a directory where the entry's new snapshot would be
-/// written) leaves the entry open, unfolded, and goes on to its eviction, as the next pass does.
+/// written) lets go of the entry, unfolded, and goes on to its eviction; and that the next open of
+/// the pack replays it into an entry whose commits work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_pass_whose_idle_fold_fails_leaves_the_entry_open_and_goes_on() {
+async fn a_pass_whose_idle_fold_fails_lets_go_of_the_entry_and_goes_on() {
     let clock = ManualClock::new();
     let (stack, _dir) = started("tsidle-fails", 8 * MIB, &Manager::unlimited(), &clock).await;
     clock.advance(T);
@@ -195,11 +197,10 @@ async fn a_pass_whose_idle_fold_fails_leaves_the_entry_open_and_goes_on() {
     std::fs::write(blocker.join("x"), b"x").unwrap();
     clock.advance(IDLE_FOLD_MS);
     assert!(stack.pass().is_some(), "the pass went on to its eviction");
-    assert_eq!(snapshot(&stack, &pack).epoch, 0);
-    assert_eq!(stack.store().packs(), vec![pack.clone()]);
+    assert_eq!(stack.store().packs(), Vec::new(), "let go of");
     std::fs::remove_dir_all(&blocker).unwrap();
-    assert!(stack.pass().is_some());
-    assert_eq!(stack.store().packs(), vec![pack]);
+    let again = open(&stack, &pack, MIB);
+    commit_cell(&again, 0);
 }
 
 /// Asserts that after the hand-over a pass still lets go of every entry nothing uses any more,

@@ -12,13 +12,20 @@
 //!   does no file work but the closing of its descriptors and a look at the sizes of its files. Its
 //!   files stay, and it is counted closed. An entry taken into use between the sweep's look and the
 //!   let-go is kept, and answered busy.
+//! - **Idle.** Apart from any pressure, the store's background fold ([`fold_idle`]) folds in place,
+//!   and keeps open, an entry nothing uses that has been idle for [`IDLE_FOLD_MS`] since a use its
+//!   snapshot does not record, or whose journal reached [`JOURNAL_FOLD_BYTES`] (one whose fold
+//!   fails is let go of, with no fold, so its next open replays its files): an entry is kept
+//!   open until the budget passes its high mark, so this keeps journals short, the hand-over's drop
+//!   with no fold cheap to replay, and a restart after a crash quick.
 //! - **Census.** What the entries in use and held by no holder hold: of descriptors and memory, the
 //!   entries in use only through a reference; of any other resource, every such entry, as `in use`
 //!   says. An entry a holder holds is counted in use exactly, as it is held, and not here.
 
 use std::sync::{Arc, Weak};
 
-use tierstore_fetch_api::entry::Entry as _;
+use tierstore_fetch_api::entry::{Entry as _, EntryError};
+use tierstore_fetch_api::ids::PackId;
 use tierstore_journal::FOLD_EVERY;
 use tierstore_journal::format::{HEADER_LEN, RECORD_LEN};
 use tierstore_limits::{Charge, ItemRef, Kind, LetGo, Resource};
@@ -117,6 +124,63 @@ impl Kind for OpenEntries {
     fn max_per_pass(&self) -> usize {
         LET_GO_BATCH
     }
+}
+
+/// The background fold of the open entries of `map` ([`InProcStore::fold_idle`]): the entries
+/// nothing uses whose fold is due ([`InProcEntry::fold_due`]), chosen under one hold of the map's
+/// lock, the longest idle first (then in the order of their packs), at most `most`; each folded
+/// after the lock is released, with a reference of its own, so an open of its pack meanwhile
+/// takes it as it is, and a let-go meanwhile finds it busy. How many were folded.
+///
+/// An entry nothing but the map holds has no commit, punch or fold running (each of those holds
+/// a reference to it), so the look at its journal under the map's lock waits for no I/O.
+///
+/// # Errors
+/// The first error of a fold, after every chosen entry was tried. A fold that fails leaves its
+/// journal refusing every later write, so its entry is then let go of, with no fold, if it is
+/// still the one open and nothing took it up meanwhile: its files stay as the failed fold left
+/// them, and the next open of its pack replays them. An entry taken up meanwhile is let go of by
+/// the manager or the hand-over once its use ends.
+///
+/// [`InProcStore::fold_idle`]: super::InProcStore::fold_idle
+pub(super) fn fold_idle(map: &Arc<Map>, now_ms: u64, most: usize) -> Result<usize, EntryError> {
+    let mut due: Vec<(u64, Arc<InProcEntry>)> = map
+        .lock()
+        .open
+        .values()
+        .filter(|e| unused(e) && e.fold_due(now_ms))
+        .map(|e| (e.last_use(), Arc::clone(e)))
+        .collect();
+    due.sort_by_key(|(last, _)| *last);
+    due.truncate(most);
+    let folds: Vec<Result<(), EntryError>> = due.iter().map(|(_, e)| e.close()).collect();
+    let folded = folds.iter().filter(|fold| fold.is_ok()).count();
+    let failed: Vec<(PackId, Weak<InProcEntry>)> = due
+        .iter()
+        .zip(&folds)
+        .filter(|(_, fold)| fold.is_err())
+        .map(|((_, e), _)| (e.pack().clone(), Arc::downgrade(e)))
+        .collect();
+    // The references of the fold are dropped first, so the entries are unused again.
+    drop(due);
+    let taken: Vec<_> = {
+        let mut entries = map.lock();
+        failed
+            .iter()
+            .filter_map(|(pack, mine)| {
+                take_if(map, &mut entries, pack, &|open| {
+                    std::ptr::eq(mine.as_ptr(), Arc::as_ptr(open))
+                })
+            })
+            .collect()
+    };
+    for taken in taken {
+        close_taken(map, taken);
+    }
+    folds
+        .into_iter()
+        .find_map(Result::err)
+        .map_or(Ok(folded), Err)
 }
 
 /// Takes every entry of `items` that is still open and unused out of `map` under one hold of its
