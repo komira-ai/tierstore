@@ -87,10 +87,15 @@ export_file(
 # in examples/cookbook/<page>.
 _COOKBOOK = [
     "ci-cache",
+    "content-addressed-cache",
     "create-only-puts",
+    "disk-in-front-of-a-bucket",
+    "metrics-scrape",
     "multipart-upload",
+    "presigned-urls",
     "put-and-get",
     "range-reads",
+    "read-through-cache",
 ]
 
 # The documentation site (docs.toml, which says why it is in this package): the checks of the pages of docs/ and the site built behind

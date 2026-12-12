@@ -52,10 +52,15 @@ pages = [
     "crates/tierstore/docs/examples/cache-in-front-of-s3.md",
     "crates/tierstore/docs/examples/cache-hot-cold.md",
     "crates/tierstore/docs/cookbook/ci-cache.md",
+    "crates/tierstore/docs/cookbook/content-addressed-cache.md",
     "crates/tierstore/docs/cookbook/create-only-puts.md",
+    "crates/tierstore/docs/cookbook/disk-in-front-of-a-bucket.md",
+    "crates/tierstore/docs/cookbook/metrics-scrape.md",
     "crates/tierstore/docs/cookbook/multipart-upload.md",
+    "crates/tierstore/docs/cookbook/presigned-urls.md",
     "crates/tierstore/docs/cookbook/put-and-get.md",
     "crates/tierstore/docs/cookbook/range-reads.md",
+    "crates/tierstore/docs/cookbook/read-through-cache.md",
 ]
 blocks = "run"
 
