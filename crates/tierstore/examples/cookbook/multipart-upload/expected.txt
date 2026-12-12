@@ -1,0 +1,12 @@
+create: an upload id was given
+upload part 1: 5242880 bytes
+upload part 2: 1000000 bytes
+list parts: part 1 is 5242880 bytes
+list parts: part 2 is 1000000 bytes
+complete: done
+head big/archive.bin: 6242880 bytes
+head big/archive.bin: ETag is the completion's: true
+get big/archive.bin: bytes match: true
+uploads open before abort: 1
+abort: done; uploads open after: 0
+head big/abandoned.bin: not found

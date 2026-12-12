@@ -1,11 +1,11 @@
 //! The examples of the operator guide run through the real configuration loader.
 //!
 //! Every ```` ```toml ```` block that is not a fragment, on the landing page of the docs
-//! (`docs/index.md`), each example (`docs/examples/*.md`) and the configuring guide
-//! (`docs/configure.md`), is a whole file, and must load as the start loads it, into the shape the
-//! page says it is. `docs_tests` holds the same pages to the code for flags, keys and
-//! links; this holds the files themselves, so an example cannot go stale when a rule of the loader
-//! changes.
+//! (`docs/index.md`), each example (`docs/examples/*.md`), each page of the cookbook
+//! (`docs/cookbook/*.md`) and the configuring guide (`docs/configure.md`), is a whole file, and
+//! must load as the start loads it, into the shape the page says it is. `docs_tests` holds the
+//! same pages to the code for flags, keys and links; this holds the files themselves, so an
+//! example cannot go stale when a rule of the loader changes.
 
 use std::path::Path;
 
@@ -28,6 +28,11 @@ const PAGES: &[(&str, &[Shape])] = &[
     ("examples/directory-as-bucket.md", &[Shape::Storage]),
     ("examples/cache-in-front-of-s3.md", &[Shape::Cache]),
     ("examples/cache-hot-cold.md", &[Shape::Combined]),
+    ("cookbook/ci-cache.md", &[Shape::Storage]),
+    ("cookbook/create-only-puts.md", &[Shape::Storage]),
+    ("cookbook/multipart-upload.md", &[Shape::Storage]),
+    ("cookbook/put-and-get.md", &[Shape::Storage]),
+    ("cookbook/range-reads.md", &[Shape::Storage]),
     (
         "configure.md",
         &[
@@ -144,13 +149,13 @@ fn a_whole_toml_file_is_told_by_its_fence_line() {
     }
 }
 
-/// Asserts that every example page has the parts the site promises: what it is for, a diagram, the
-/// file, the commands, what to expect and the limits.
+/// Asserts that every example page and every page of the cookbook has the parts the site promises:
+/// what it is for, a diagram, the file, the commands, what to expect and the limits.
 #[test]
 fn every_example_has_a_diagram_a_file_commands_and_limits() {
     let examples = PAGES
         .iter()
-        .filter(|(page, _)| page.starts_with("examples/"));
+        .filter(|(page, _)| page.starts_with("examples/") || page.starts_with("cookbook/"));
     for (page, _) in examples {
         let text = read(page);
         for heading in [
