@@ -607,9 +607,9 @@ whatever its clients do: a Mac whose upstream has five endpoints holds at most 3
 in all. An upstream
 that is not an S3 store shows each family with no endpoint and every value 0.
 
-The pools also time the requests of both clients, on the process's clock, in three histograms:
-each request's wait for a connection (none for one that found one free; a request refused is not
-in it), its time from just before it is signed until its answer's headers arrived or it failed, by
+The pools also time the requests of both clients, on the process's clock, in four histograms:
+each request's wait for a connection, in all and by its class (none for one that found one free; a
+request refused is not in it), its time from just before it is signed until its answer's headers arrived or it failed, by
 operation and outcome, and how long it held its connection, by operation, counted when the
 connection is let go: when the request failed, or when its answer was dropped, body and all. So a
 wait that grows says the connections are all taken, and a held time far past the request's time

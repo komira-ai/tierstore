@@ -201,12 +201,13 @@ impl fmt::Debug for Connections {
     }
 }
 
-/// The times of the requests of the pools: each one's wait for its place, the time from its
-/// signing to its answer's headers by operation and outcome, and how long it held its place by
-/// operation.
+/// The times of the requests of the pools: each one's wait for its place by its class, the time
+/// from its signing to its answer's headers by operation and outcome, and how long it held its
+/// place by operation.
 #[derive(Debug, Default)]
 struct Recorded {
-    waits: Series,
+    /// The waits of each class, in the order of [`RequestClass::ALL`].
+    waits: [Series; RequestClass::ALL.len()],
     answers: [Times; Outcome::ALL.len()],
     held: Times,
 }
@@ -486,7 +487,7 @@ impl Connections {
         let asked = Instant::now();
         let free = |at: usize| {
             let permit = shared.endpoints[at].1.free()?;
-            Some((at, self.place(at, permit, asked)))
+            Some((at, self.place(at, permit, class, asked)))
         };
         if let Some(taken) = free(index) {
             return Ok(taken);
@@ -517,7 +518,7 @@ impl Connections {
         let pool = Arc::clone(&shared.endpoints[index].1);
         // A place of its endpoint let go while it looked at the others is free again: it takes it.
         let (id, handed) = match pool.free_or_wait(class) {
-            Ok(permit) => return Ok((index, self.place(index, permit, asked))),
+            Ok(permit) => return Ok((index, self.place(index, permit, class, asked))),
             Err(queued) => queued,
         };
         let queued = Queued {
@@ -533,7 +534,7 @@ impl Connections {
         drop(queued);
         drop(waiting);
         match waited {
-            Ok(permit) => Ok((index, self.place(index, permit, asked))),
+            Ok(permit) => Ok((index, self.place(index, permit, class, asked))),
             Err(_) => {
                 let out = NoConnection::WaitedOut {
                     class,
@@ -547,12 +548,18 @@ impl Connections {
         }
     }
 
-    /// The place of `permit` of endpoint `at`, taken now by a request that asked for one at
-    /// `asked`: its wait is counted.
-    fn place(&self, at: usize, permit: OwnedSemaphorePermit, asked: Instant) -> Place {
+    /// The place of `permit` of endpoint `at`, taken now by a request of `class` that asked for
+    /// one at `asked`: its wait is counted under its class.
+    fn place(
+        &self,
+        at: usize,
+        permit: OwnedSemaphorePermit,
+        class: RequestClass,
+        asked: Instant,
+    ) -> Place {
         let since = Instant::now();
         let recorded = Arc::clone(&self.shared.recorded);
-        recorded.waits.record(since - asked);
+        recorded.waits[class.rank()].record(since - asked);
         let taken = Taken {
             permit: Some(permit),
             pool: Arc::clone(&self.shared.endpoints[at].1),
@@ -577,14 +584,23 @@ impl Connections {
     /// ([`ConnectionCounts::queue_full`], [`ConnectionCounts::waited_out`]).
     #[must_use]
     pub fn wait_times(&self) -> OpTimes {
-        self.shared.recorded.waits.times()
+        let mut all = OpTimes::default();
+        for class in RequestClass::ALL {
+            let times = self.class_wait_times(class);
+            for (at_most, of_class) in all.at_most.iter_mut().zip(times.at_most) {
+                *at_most += of_class;
+            }
+            all.count += times.count;
+            all.sum += times.sum;
+        }
+        all
     }
 
     /// The waits for a place of the requests of `class` that took one, as
-    /// [`Connections::wait_times`] counts them for every class.
+    /// [`Connections::wait_times`] counts them for every class: those of the classes add up to it.
     #[must_use]
-    pub fn class_wait_times(&self, _class: RequestClass) -> OpTimes {
-        OpTimes::default()
+    pub fn class_wait_times(&self, class: RequestClass) -> OpTimes {
+        self.shared.recorded.waits[class.rank()].times()
     }
 
     /// The times of the requests of `op` that ended with `outcome`, from just before each was
