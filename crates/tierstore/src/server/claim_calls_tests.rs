@@ -5,6 +5,7 @@
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -18,10 +19,11 @@ use super::super::testing::{CREATE, DISK, Node, READER};
 use super::{CLAIM, RELEASE, RENEW};
 use crate::faulty::{FaultyBackend, Op};
 use crate::server::auth::sign;
+use crate::server::local_cache::AckLevel;
 use crate::server::local_cache::testing::{Rig, wait_until};
 use crate::server::outbox::claims::claim_key;
 use crate::server::outbox::node::Through;
-use crate::server::testing::{BUCKET, Never, Reply, texts};
+use crate::server::testing::{BUCKET, Never, Reply, checksum, texts};
 use crate::{Backend, Clock, MemoryBackend, Mono};
 
 const MINUTE: u64 = 60_000;
@@ -162,12 +164,12 @@ async fn a_put_on_a_node_without_the_claim_is_answered_hot() {
 }
 
 /// A PUT of `key` at `disk` whose body comes through `chunks`, signed for `body`.
-fn streamed_put(
+fn streamed_put<S: futures::Stream<Item = Bytes> + Send + 'static>(
     node: &Node,
     key: &str,
     body: &[u8],
-    chunks: futures::channel::mpsc::UnboundedReceiver<Bytes>,
-) -> Request<StreamBody<impl futures::Stream<Item = Result<Frame<Bytes>, std::io::Error>> + use<>>>
+    chunks: S,
+) -> Request<StreamBody<impl futures::Stream<Item = Result<Frame<Bytes>, std::io::Error>> + use<S>>>
 {
     let uri = format!("/{BUCKET}/{key}");
     let (parts, _) = sign(&node.config, "PUT", &uri, &[DISK], body).into_parts();
@@ -418,5 +420,161 @@ async fn a_node_without_an_outbox_or_a_state_prefix_takes_no_claim() {
         message(&reply),
         "this node has no outbox.state_prefix to keep its claims under"
     );
+    node.stop().await;
+}
+
+/// A claiming node (as [`claiming`]) whose policy sets `disk` for the keys under `wb/`, so that a
+/// delete that names no level, as each of a bulk delete's does, goes behind under the claim.
+fn claiming_at_disk(name: &str, store: &Arc<FaultyBackend>, boot: &Arc<Mono>) -> Arc<Node> {
+    let rig = Rig::with(name, |config| {
+        config.write_through = true;
+        config.acks = vec![("wb/".to_owned(), Some(AckLevel::Disk))];
+    });
+    Arc::new(claiming_rig(rig, store, boot))
+}
+
+/// Two puts under `wb/t1/` whose bodies stay open, each past the start of its record: they hold
+/// both lanes of the node (it has two), so a delete behind that comes next holds its slot and
+/// waits for a lane, and its trailer is written only once [`Held::end`] has let the puts end.
+struct Held {
+    sends: Vec<futures::channel::mpsc::UnboundedSender<Bytes>>,
+    answering: Vec<tokio::task::JoinHandle<Reply>>,
+}
+
+impl Held {
+    async fn lanes(node: &Arc<Node>) -> Self {
+        let taken = Arc::new(AtomicUsize::new(0));
+        let (mut sends, mut answering) = (Vec::new(), Vec::new());
+        for key in ["wb/t1/p0", "wb/t1/p1"] {
+            let (send, chunks) = futures::channel::mpsc::unbounded();
+            let counted = Arc::clone(&taken);
+            let chunks = chunks.inspect(move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+            });
+            let request = streamed_put(node, key, b"held body", chunks);
+            let node = Arc::clone(node);
+            answering.push(tokio::spawn(async move { node.answer(request).await }));
+            send.unbounded_send(Bytes::from_static(b"held ")).unwrap();
+            sends.push(send);
+        }
+        // A put reads its body only once it has begun its record on a lane.
+        wait_until("both puts hold a lane", || {
+            taken.load(Ordering::SeqCst) == 2
+        })
+        .await;
+        Self { sends, answering }
+    }
+
+    /// Ends the puts' bodies, and asserts that each, whose claim is gone by then, is written
+    /// through and answered at `hot`.
+    async fn end(self, node: &Node) {
+        for send in self.sends {
+            send.unbounded_send(Bytes::from_static(b"body")).unwrap();
+        }
+        for answering in self.answering {
+            let reply = answering.await.unwrap();
+            assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+            assert_eq!(reply.header("x-tierstore-ack"), "hot");
+        }
+        for key in ["wb/t1/p0", "wb/t1/p1"] {
+            let held = node.rig.tamper.memory.get(key, None).await.unwrap();
+            assert_eq!(held, "held body", "{key}");
+        }
+    }
+}
+
+/// Releases the node's claim of `wb/t1/` at generation 1.
+async fn release(node: &Node) {
+    let body = json!({"prefix": "wb/t1/", "generation": 1});
+    let released = post(node, RELEASE, &body).await;
+    assert_eq!(released.status, StatusCode::OK, "{}", released.body);
+}
+
+/// Asserts that a `DELETE` that took its slot behind while the claim was live, and whose trailer
+/// is written after the claim was released, is written through: the key is gone from the
+/// upstream, the outbox holds no record of it, and the answer is `204` at `hot`, counted at `hot`
+/// and never at `disk`.
+#[tokio::test]
+async fn a_void_delete_is_written_through() {
+    let (store, boot) = (store(), Arc::new(Mono::new()));
+    let node = claiming_at_disk("claim-calls-void-delete", &store, &boot);
+    let old = Bytes::from_static(b"old");
+    node.rig.tamper.memory.put("wb/t1/d", old).await.unwrap();
+    claim(&node, "wb/t1/", json!(1)).await;
+    let held = Held::lanes(&node).await;
+    let uri = format!("/{BUCKET}/wb/t1/d");
+    let request = sign(&node.config, "DELETE", &uri, &[DISK], b"");
+    let deleting = tokio::spawn({
+        let node = Arc::clone(&node);
+        async move { node.answer(request).await }
+    });
+    wait_until("the delete holds its slot", || node.outbox.reserved() == 3).await;
+    release(&node).await;
+    held.end(&node).await;
+    let deleted = deleting.await.unwrap();
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{}", deleted.body);
+    assert_eq!(deleted.header("x-tierstore-ack"), "hot");
+    assert!(node.rig.tamper.memory.get("wb/t1/d", None).await.is_err());
+    assert!(node.outbox.lookup("wb/t1/d").is_none());
+    assert_eq!((node.outbox.unpassed(), node.outbox.reserved()), (0, 0));
+    let acks = node.outbox.metrics().acks;
+    assert_eq!(
+        (acks[AckLevel::Disk as usize], acks[AckLevel::Hot as usize]),
+        (0, 3),
+        "the two puts and the delete, at hot"
+    );
+    let node = Arc::into_inner(node).expect("the one node");
+    node.stop().await;
+}
+
+/// Asserts the same of a bulk delete (`POST ?delete`): each of its keys took its slot behind
+/// while the claim was live, and each, whose trailer is written after the release, is deleted in
+/// the upstream, reported deleted, left out of the outbox, and counted at `hot`.
+#[tokio::test]
+async fn a_void_delete_of_a_bulk_delete_is_written_through() {
+    let (store, boot) = (store(), Arc::new(Mono::new()));
+    let node = claiming_at_disk("claim-calls-void-deletes", &store, &boot);
+    for key in ["wb/t1/d", "wb/t1/e"] {
+        let old = Bytes::from_static(b"old");
+        node.rig.tamper.memory.put(key, old).await.unwrap();
+    }
+    claim(&node, "wb/t1/", json!(1)).await;
+    let held = Held::lanes(&node).await;
+    let doc =
+        "<Delete><Object><Key>wb/t1/d</Key></Object><Object><Key>wb/t1/e</Key></Object></Delete>";
+    let sum = checksum("content-md5", doc.as_bytes());
+    let uri = format!("/{BUCKET}?delete");
+    let md5 = [("content-md5", sum.as_str())];
+    let request = sign(&node.config, "POST", &uri, &md5, doc.as_bytes());
+    let deleting = tokio::spawn({
+        let node = Arc::clone(&node);
+        async move { node.answer(request).await }
+    });
+    wait_until("both deletes hold their slots", || {
+        node.outbox.reserved() == 4
+    })
+    .await;
+    release(&node).await;
+    held.end(&node).await;
+    let deleted = deleting.await.unwrap();
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.body);
+    for key in ["wb/t1/d", "wb/t1/e"] {
+        let reported = format!("<Deleted><Key>{key}</Key></Deleted>");
+        assert!(deleted.body.contains(&reported), "{key}: {}", deleted.body);
+        assert!(
+            node.rig.tamper.memory.get(key, None).await.is_err(),
+            "{key}"
+        );
+        assert!(node.outbox.lookup(key).is_none(), "{key}");
+    }
+    assert!(!deleted.body.contains("<Error>"), "{}", deleted.body);
+    assert_eq!((node.outbox.unpassed(), node.outbox.reserved()), (0, 0));
+    let acks = node.outbox.metrics().acks;
+    assert_eq!(
+        (acks[AckLevel::Disk as usize], acks[AckLevel::Hot as usize]),
+        (0, 4),
+        "the two puts and the two deletes, at hot"
+    );
+    let node = Arc::into_inner(node).expect("the one node");
     node.stop().await;
 }
