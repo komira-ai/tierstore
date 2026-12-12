@@ -29,7 +29,8 @@ fn fixture(name: &str) -> OsString {
 /// The page `text` written as `name` in `dir`, by its path.
 fn write(dir: &Path, name: &str, text: &str) -> OsString {
     let path = dir.join(name);
-    std::fs::write(&path, text).unwrap();
+    std::fs::write(&path, text)
+        .unwrap_or_else(|why| panic!("cannot write {}: {why}", path.display()));
     path.into_os_string()
 }
 
@@ -39,8 +40,8 @@ fn checked(args: &[OsString]) -> (u8, String, String) {
     let status = cli_reference(args, &mut out, &mut err);
     (
         status,
-        String::from_utf8(out).unwrap(),
-        String::from_utf8(err).unwrap(),
+        String::from_utf8_lossy(&out).into_owned(),
+        String::from_utf8_lossy(&err).into_owned(),
     )
 }
 

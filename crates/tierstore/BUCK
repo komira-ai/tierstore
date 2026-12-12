@@ -106,6 +106,7 @@ doc_examples(
     run = ":cli_check",
     args = ["$(location :docs_cli_reference)", "$(location :tierstore_bin)"],
     exec_compatible_with = ["buildrules//platforms:linux", "buildrules//platforms:x86_64"],
+    visibility = ["PUBLIC"],
 )
 
 # The programs the site binds, each one binary with RunInfo (program.bzl): the node (crates/tierstore-node, the `tierstore` binary with
