@@ -107,6 +107,7 @@ fn each_operation_and_outcome_with_requests_has_its_series() {
             (RequestOp::Head, Outcome::ClientError, times(&[3])),
         ],
         held: vec![(RequestOp::Get, times(&[40_000]))],
+        ..Shown::default()
     };
     let text = text(&shown);
     for line in [
