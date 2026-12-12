@@ -125,6 +125,12 @@ pub struct CacheConfig {
     /// (`[local_cache.outbox]`), if the file has one: opened once the cache holds its lock
     /// (`server::outbox::node`).
     pub(in crate::server) outbox: Option<OutboxSettings>,
+    /// Whether [`LocalCache::open_locked`], when it takes the lock and finds a saved index that a
+    /// fill left behind (the process that held the directory was stopped before it wrote the file
+    /// again: after a crash), opens read-only on that file and leaves the read of the directory
+    /// to the first tick ([`LocalCache::hold`]), instead of reading it before it returns. Only a
+    /// caller that runs `hold` sets it (the binary's start); false by default.
+    pub(in crate::server) defer_take: bool,
 }
 
 impl CacheConfig {
@@ -164,6 +170,7 @@ impl CacheConfig {
             content_addressed: ContentAddressed::default(),
             head_before_put: None,
             outbox: None,
+            defer_take: false,
         }
     }
 

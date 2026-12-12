@@ -165,6 +165,7 @@ async fn a_live_hand_over_keeps_the_index_and_the_count_and_answers_every_read()
     let old = open();
     assert_eq!(old.mode(), Mode::ReadWrite);
     let old_stack = stack::start(node_parts(node, &old, &upstream)).unwrap();
+    old_stack.first_take().await;
     stack::attach(&old, &old_stack, true);
     assert!(old_stack.is_evictor());
     let mut small = Vec::new();
@@ -183,6 +184,7 @@ async fn a_live_hand_over_keeps_the_index_and_the_count_and_answers_every_read()
     let new = open();
     assert_eq!(new.mode(), Mode::ReadOnly);
     let new_stack = stack::start(node_parts(node, &new, &upstream)).unwrap();
+    new_stack.first_take().await;
     stack::attach(&new, &new_stack, true);
     assert!(!new_stack.is_evictor());
     let (path, fd) = old.lock_to_hand().unwrap().unwrap();

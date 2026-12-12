@@ -197,6 +197,10 @@ mod write;
 mod content_addressed_tests;
 #[cfg(test)]
 mod copy_through_tests;
+// The gate of these tests is a FIFO, which rustix makes on Linux alone.
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod crash_open_tests;
 #[cfg(test)]
 mod evict_tests;
 #[cfg(test)]
@@ -553,6 +557,13 @@ impl LocalCache {
             None => Standing::Waiting,
         };
         Self::start(config, upstream, disk, clock, standing, None)
+    }
+
+    /// Whether the cache holds a lock it took at its open and left for its first tick
+    /// (`CacheConfig::defer_take`): it is read-only until that tick, and no other process holds
+    /// the directory.
+    pub(in crate::server) fn holds_deferred(&self) -> bool {
+        locked(&self.inner.hold.deferred).is_some()
     }
 
     /// The cache over `config.path` as `standing` says it may treat it.

@@ -251,6 +251,10 @@ pub(super) struct Hold {
     /// What the read-only open saw of each directory of objects, for the first take of the write
     /// role, which reads again only the directories that changed since (`rescan`); taken by it.
     snapshot: Mutex<Option<Snapshot>>,
+    /// The lock a cache took at its open and left for its first tick, which takes the write role
+    /// with it (`CacheConfig::defer_take`): the cache is read-only until then, and no other
+    /// process takes the directory meanwhile.
+    pub(super) deferred: Mutex<Option<LockFile>>,
     /// What [`Inner::promote`] calls once the cache holds the directory and before it says
     /// read-write on `mode` ([`LocalCache::before_read_write`]): one for each tree store opened
     /// over the cache; a call that answers false (its store is gone) is let go.
@@ -318,6 +322,7 @@ impl Hold {
         Self {
             standing: Mutex::new(standing),
             snapshot: Mutex::new(snapshot),
+            deferred: Mutex::new(None),
             read_write: AtomicBool::new(read_write),
             generation: AtomicU64::new(0),
             forgotten: Mutex::new(Forgotten::default()),
@@ -402,8 +407,14 @@ impl Inner {
             Standing::Handed(_) => return Ok(Tick::Waiting),
             Standing::Waiting | Standing::Holding(_) => {}
         }
-        let Some(file) = lock::try_take(&self.lock_path())? else {
-            return Ok(Tick::Waiting);
+        // A lock taken at the open is used if its file is still the one at the path.
+        let deferred = locked(&self.hold.deferred).take();
+        let file = match deferred.filter(LockFile::is_current) {
+            Some(file) => file,
+            None => match lock::try_take(&self.lock_path())? {
+                Some(file) => file,
+                None => return Ok(Tick::Waiting),
+            },
         };
         // The lock is held from here, and dropped with `file` if the directory cannot be made
         // ready: the next tick tries again.

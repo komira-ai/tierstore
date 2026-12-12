@@ -40,6 +40,7 @@ async fn node(dir: &TestDir, name: &str, image: bool) -> (Rig, Stack, TreeStore,
         placed(name, Some(MINUTE)).await
     };
     let stack = stack::start(node_parts(&root, MIB, &legacy, &holding(&[]))).unwrap();
+    stack.first_take().await;
     let trees = trees_of(&rig, &stack);
     (rig, stack, trees, placement)
 }

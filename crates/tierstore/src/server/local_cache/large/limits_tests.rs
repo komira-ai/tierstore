@@ -100,6 +100,7 @@ async fn a_stack_charges_its_entries_on_the_manager_it_is_given() {
     let bytes = object(3 * MIB, 2);
     let m = Manager::unlimited();
     let stack = stack_on(&dir, &m, &[("cas/big", &bytes)]);
+    stack.first_take().await;
     let front = Front::over("tslimits-charged-front", &stack);
     front.holds(&[("cas/big", &bytes)]).await;
     assert_eq!(front.get("cas/big").await, (StatusCode::OK, bytes.to_vec()));
@@ -127,6 +128,7 @@ async fn the_pass_takes_one_entries_snapshot() {
     let dir = TestDir::under(std::env::temp_dir(), "tslimits-one-scan");
     let held = EvictorLock::acquire(&dir.path().join("new")).unwrap();
     let stack = stack_on(&dir, &Manager::unlimited(), &[]);
+    stack.first_take().await;
     assert!(!stack.is_evictor());
     drop(held);
     let before = stack.scans();
@@ -170,6 +172,7 @@ async fn cache_disk_held_equals_published_cells_plus_closed_bytes() {
     let dir = TestDir::under(std::env::temp_dir(), "tslimits-disk-held");
     let m = Manager::unlimited();
     let stack = stack_on(&dir, &m, &[]);
+    stack.first_take().await;
     written(&stack, "cas/closed", 3);
     assert_eq!(stack.store().let_go_unused().unwrap(), 1);
     written(&stack, "cas/open", 2);
@@ -194,6 +197,7 @@ async fn a_fill_is_charged_when_it_publishes_not_at_the_next_pass() {
     let dir = TestDir::under(std::env::temp_dir(), "tslimits-disk-publish");
     let m = Manager::unlimited();
     let stack = stack_on(&dir, &m, &[]);
+    stack.first_take().await;
     let scans = stack.scans();
     let spec = EntrySpec {
         pack: pack_id("cas/filled", generation(1)),
@@ -227,12 +231,14 @@ async fn a_fill_is_charged_when_it_publishes_not_at_the_next_pass() {
 async fn left_closed_entries_are_charged_at_start() {
     let dir = TestDir::under(std::env::temp_dir(), "tslimits-disk-left");
     let before = stack_on(&dir, &Manager::unlimited(), &[]);
+    before.first_take().await;
     written(&before, "cas/left", 3);
     let store = Arc::downgrade(before.store());
     drop(before);
     gone(store).await;
     let m = Manager::unlimited();
     let after = stack_on(&dir, &m, &[]);
+    after.first_take().await;
     assert!(after.is_evictor());
     let left = after.store().closed_bytes();
     assert!(left >= 3 * MIB, "{left}");
@@ -251,6 +257,7 @@ async fn cache_disk_and_cache_reserved_rows_render_beside_the_823_families_witho
     let dir = TestDir::under(std::env::temp_dir(), "tslimits-rows");
     let m = Manager::unlimited();
     let stack = stack_on(&dir, &m, &[]);
+    stack.first_take().await;
     let rig = Rig::with("tslimits-rows-front", |_| {});
     assert!(rig.cache.route_large(stack.large()));
     let mut config = ServerConfig::new(BUCKET, KEY_ID, SECRET, rig.clock.clone());
@@ -319,6 +326,7 @@ async fn the_free_floor_moves_the_budget_of_the_cache_bytes() {
     stack_parts.disk = volume.clone();
     stack_parts.limits = m.clone();
     let stack = stack::start(stack_parts).unwrap();
+    stack.first_take().await;
     written(&stack, "cas/open", 3);
     let lines = said(|| assert!(stack.pass().is_some()));
     assert_eq!(m.row(CacheDisk).budget, 0);

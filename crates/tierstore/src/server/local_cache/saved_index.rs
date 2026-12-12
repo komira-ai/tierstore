@@ -468,6 +468,14 @@ pub(super) fn load_held(root: &Path, stage: Option<DirStamp>) -> Result<Vec<Save
     }
 }
 
+/// Whether the directory at `root` has a saved index that reads but that [`load_held`] does not
+/// load, as a fill ran since it was written: what a cache whose holder was stopped without its
+/// last write of the file finds. A read-only open loads such a file ([`read`]).
+pub(super) fn behind(root: &Path) -> bool {
+    let stage = stage_stamp(root);
+    matches!(read(root), Loaded::Read(file) if file.stage.is_none() || file.stage != stage)
+}
+
 /// When the file was last written and what the index was then, for [`Inner::save_index`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Written {
