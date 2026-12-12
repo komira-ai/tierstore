@@ -1,6 +1,7 @@
-//! The times the pools count: each request's wait for a place, its answer's time by operation and
-//! outcome, and how long it held its place by operation. Tokio's clock is paused and moved by the
-//! tests (`tokio::time::advance`), so every time asserted is the clock's, never a machine's.
+//! The times the pools count: each request's wait for a place, by its class and in all, its
+//! answer's time by operation and outcome, and how long it held its place by operation. Tokio's
+//! clock is paused and moved by the tests (`tokio::time::advance`), so every time asserted is the
+//! clock's, never a machine's.
 
 use std::time::Duration;
 
@@ -49,6 +50,122 @@ async fn a_free_place_waits_nothing_and_a_queued_request_counts_its_wait() {
     assert_eq!((times.at_most[one], times.at_most[two_and_a_half]), (1, 2));
 }
 
+/// A request of `class` to endpoint 0 of `pools`, every other endpoint set aside, sent on a task
+/// of its own; it is given back once it waits in the queue of its class.
+async fn queued(
+    pools: &Connections,
+    class: RequestClass,
+) -> tokio::task::JoinHandle<Result<(usize, Place), ObjectStoreError>> {
+    let before = pools.counts().waiting_by_class[class.rank()];
+    let task = {
+        let pools = pools.clone();
+        tokio::spawn(async move {
+            pools
+                .take(0, class, only(0), Duration::from_secs(3600))
+                .await
+        })
+    };
+    while pools.counts().waiting_by_class[class.rank()] == before {
+        tokio::task::yield_now().await;
+    }
+    task
+}
+
+/// Asserts that requests of two classes queued behind a full pool each count their wait under
+/// their own class, and are counted waiting under it while they wait: a background read queued
+/// at 0 s and a metadata read queued at 1 s, the place let go at 3 s (to the metadata read, which
+/// waited 2 s) and again at 7 s (to the background read, which waited 7 s: in the bucket of 10 s,
+/// not in that of 5 s). The request that found the place free counts a wait of nothing under
+/// demand, the class no request waited in counts nothing, and the waits of every class add up to
+/// the total. Catches a wait counted under another class than its request's, or under none, and
+/// a request waiting counted under another class.
+#[tokio::test(start_paused = true)]
+async fn each_class_counts_its_wait_and_its_waiting_under_its_own_class() {
+    use RequestClass::{Background, Demand, Metadata, Prepare};
+    let pools = pools(1, 4);
+    let (_, held) = pools
+        .take(0, Demand, only(0), Duration::ZERO)
+        .await
+        .unwrap();
+    let background = queued(&pools, Background).await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let metadata = queued(&pools, Metadata).await;
+    let counts = pools.counts();
+    assert_eq!((counts.waiting, counts.waiting_by_class), (2, [1, 0, 0, 1]));
+    tokio::time::advance(Duration::from_secs(2)).await;
+    drop(held);
+    let (_, metadata_place) = metadata.await.unwrap().unwrap();
+    let counts = pools.counts();
+    assert_eq!((counts.waiting, counts.waiting_by_class), (1, [0, 0, 0, 1]));
+    let metadata_times = pools.class_wait_times(Metadata);
+    assert_eq!(
+        (metadata_times.count, metadata_times.sum),
+        (1, Duration::from_secs(2))
+    );
+    assert_eq!(pools.class_wait_times(Background), OpTimes::default());
+    tokio::time::advance(Duration::from_secs(4)).await;
+    drop(metadata_place);
+    let _background_place = background.await.unwrap().unwrap();
+    assert_eq!(pools.counts().waiting_by_class, [0; 4]);
+    let background_times = pools.class_wait_times(Background);
+    assert_eq!(
+        (background_times.count, background_times.sum),
+        (1, Duration::from_secs(7))
+    );
+    let (five, ten) = (
+        bucket(Duration::from_secs(5)),
+        bucket(Duration::from_secs(10)),
+    );
+    assert_eq!(
+        (
+            background_times.at_most[five],
+            background_times.at_most[ten]
+        ),
+        (0, 1)
+    );
+    let demand = pools.class_wait_times(Demand);
+    assert_eq!(
+        (demand.count, demand.sum, demand.at_most[0]),
+        (1, Duration::ZERO, 1)
+    );
+    assert_eq!(pools.class_wait_times(Prepare), OpTimes::default());
+    let total = pools.wait_times();
+    assert_eq!((total.count, total.sum), (3, Duration::from_secs(9)));
+    assert_eq!(
+        (
+            total.at_most[0],
+            total.at_most[bucket(Duration::from_millis(2_500))]
+        ),
+        (1, 2)
+    );
+    assert_eq!(total.at_most[ten], 3);
+}
+
+/// Asserts that a request that finds every place of its endpoint taken and takes a free place of
+/// another endpoint counts its wait of nothing under its own class.
+#[tokio::test(start_paused = true)]
+async fn a_request_sent_to_another_endpoint_counts_its_wait_under_its_class() {
+    let pools = pools(1, 4);
+    let _held = pools
+        .take(0, RequestClass::Demand, only(0), Duration::ZERO)
+        .await
+        .unwrap();
+    let (at, _place) = pools
+        .take(
+            0,
+            RequestClass::Prepare,
+            || vec![false, false],
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    assert_eq!(at, 1);
+    let prepare = pools.class_wait_times(RequestClass::Prepare);
+    assert_eq!((prepare.count, prepare.sum), (1, Duration::ZERO));
+    assert_eq!(pools.class_wait_times(RequestClass::Demand).count, 1);
+    assert_eq!(pools.wait_times().count, 2);
+}
+
 /// Asserts that a request refused for a full queue, and one that waited its limit, take no place
 /// and count no wait: only the request that holds the place is counted.
 #[tokio::test(start_paused = true)]
@@ -63,6 +180,8 @@ async fn a_refused_request_counts_no_wait() {
         .await;
     assert!(refused.is_err());
     assert_eq!(full.wait_times().count, 1);
+    assert_eq!(full.class_wait_times(RequestClass::Demand).count, 1);
+    assert_eq!(full.counts().waiting_by_class, [0; 4]);
     let short = pools(1, 4);
     let _held = short
         .take(0, RequestClass::Demand, only(0), Duration::ZERO)
@@ -78,6 +197,8 @@ async fn a_refused_request_counts_no_wait() {
         .await;
     assert!(waited_out.is_err());
     assert_eq!(short.wait_times().count, 1);
+    assert_eq!(short.class_wait_times(RequestClass::Demand).count, 1);
+    assert_eq!(short.counts().waiting_by_class, [0; 4]);
 }
 
 /// Asserts that a place counts the time it was held under the operation it was first told, once

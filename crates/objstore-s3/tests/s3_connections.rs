@@ -4,9 +4,9 @@
 //! queue and are served as places come free, and the connections close once idle; a request past
 //! the queue is refused at once, and one that waits its limit fails, neither sent; an answer whose
 //! body is held holds its connection, and lets it go when dropped; the pools count each read's
-//! wait, its answer by outcome and the time it held its place; a request whose endpoint has no
-//! place free is sent to another endpoint that has one; a metadata read queued behind reads of a
-//! worse class is sent before them.
+//! wait, under the class of its scope and in all, its answer by outcome and the time it held its
+//! place; a request whose endpoint has no place free is sent to another endpoint that has one; a
+//! metadata read queued behind reads of a worse class is sent before them.
 //!
 //! No test reads a clock to pass or fail: each waits for the services' counts and the store's
 //! own, which change at events (a request read, a place taken, a connection closed).
@@ -286,6 +286,45 @@ async fn a_read_counts_its_wait_its_answer_and_the_time_it_held_its_place() {
     assert!(missing.is_err());
     let not_found = pools.answer_times(RequestOp::Get, Outcome::ClientError);
     assert_eq!(not_found.count, 1);
+}
+
+/// Asserts that the pools count each read's wait under the class of the scope it was sent in: a
+/// put and a read sent outside any scope under demand, a read sent in a metadata scope under
+/// metadata, and nothing under prepare or background; and that the waits of the classes add up to
+/// the wait of every request. Counts only, never a time. Catches a wait counted under demand
+/// whatever the request's class.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_counts_its_wait_under_the_class_of_its_scope() {
+    let fake = FakeS3::start().await;
+    let store = S3Store::new_tuned(fake.config(caps()), S3Tuning::default()).unwrap();
+    let pools = store.connections();
+    let object = key(0);
+    store
+        .put_new(&object, Bytes::from_static(b"bytes"), None)
+        .await
+        .unwrap();
+    let demand = pools.class_wait_times(RequestClass::Demand).count;
+    assert!(demand >= 1, "the put took a place as demand");
+    let read = RequestClass::Metadata
+        .scope(store.get_range(&object, range()))
+        .await
+        .unwrap();
+    assert_eq!(&read[..], b"byte");
+    assert_eq!(pools.class_wait_times(RequestClass::Metadata).count, 1);
+    assert_eq!(pools.class_wait_times(RequestClass::Demand).count, demand);
+    store.get_range(&object, range()).await.unwrap();
+    assert_eq!(
+        pools.class_wait_times(RequestClass::Demand).count,
+        demand + 1
+    );
+    for class in [RequestClass::Prepare, RequestClass::Background] {
+        assert_eq!(pools.class_wait_times(class).count, 0, "{class}");
+    }
+    let classes: u64 = RequestClass::ALL
+        .iter()
+        .map(|class| pools.class_wait_times(*class).count)
+        .sum();
+    assert_eq!(pools.wait_times().count, classes);
 }
 
 /// Asserts that two stores sharing their connections take them from one pool: with one place, an

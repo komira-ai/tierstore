@@ -616,10 +616,24 @@ wait that grows says the connections are all taken, and a held time far past the
 says the answers' bodies are slow to come or to be read. The held time and the request time show
 their `_bucket`, `_sum` and `_count` series for each operation (and outcome) only once it has had a
 request, so a node that has sent none shows only their `# TYPE` lines; an upstream that is not an
-S3 store shows the three `# TYPE` lines and the wait's series at 0.
+S3 store shows the four `# TYPE` lines and the series of the waits at 0.
+
+The wait is also shown by the class of the request, the order in which waiting requests take the
+connections let go (`metadata`, a read of what a tree is, first; then `demand`, `prepare`,
+`background`): `tierstore_upstream_class_connection_wait_seconds{class}`, with every class always
+shown, its classes adding up to `tierstore_upstream_connection_wait_seconds`, which stays
+unlabelled as before. Beside it, `tierstore_upstream_class_requests_waiting{class}` is the number
+of each class waiting now, adding up to `tierstore_upstream_requests_waiting`. So the wait of a
+tree's metadata reads behind pack fills is read from the `metadata` class alone: a metadata read
+waits only for a connection to be let go, never behind a queued read of another class.
 
 | name | type | labels | value |
 |---|---|---|---|
+| `tierstore_upstream_class_connection_wait_seconds` | histogram | `class`: `metadata`, `demand`, `prepare`, `background`; `le` on `_bucket` as below | one sample per request that took a connection, under the class of the request: the seconds from asking for one to taking it |
+| `tierstore_upstream_class_connection_wait_seconds_bucket` | counter | `class`, `le` | the requests of that class that waited at most `le` seconds |
+| `tierstore_upstream_class_connection_wait_seconds_sum` | counter | `class` | their seconds |
+| `tierstore_upstream_class_connection_wait_seconds_count` | counter | `class` | the requests of that class |
+| `tierstore_upstream_class_requests_waiting` | gauge | `class` as above | the requests of that class that wait for a connection now, every endpoint together |
 | `tierstore_upstream_connection_held_seconds` | histogram | `op`: `get`, `head`, `put`, `copy`, `delete`, `list`, `multipart`, `session`; `le` on `_bucket`: 0.001, 0.002, 0.003, 0.005, 0.007, 0.01, 0.015, 0.02, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, `+Inf` | one sample per request that took a connection, when the connection is let go: the seconds it held it |
 | `tierstore_upstream_connection_wait_seconds` | histogram | `le` on `_bucket`: 0.001, 0.002, 0.003, 0.005, 0.007, 0.01, 0.015, 0.02, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, `+Inf` | one sample per request that took a connection: the seconds from asking for one to taking it |
 | `tierstore_upstream_connection_wait_seconds_bucket` | counter | `le` | the requests that waited at most `le` seconds |
@@ -647,6 +661,12 @@ tierstore_upstream_connections_in_use >= on() group_left tierstore_upstream_conn
 increase(tierstore_upstream_requests_refused_total[5m]) > 0
 # The 99th percentile of the wait for a connection.
 histogram_quantile(0.99, sum by (le) (rate(tierstore_upstream_connection_wait_seconds_bucket[5m])))
+# The 99th percentile of the wait of a tree's metadata reads, and their mean wait.
+histogram_quantile(0.99, sum by (le) (rate(tierstore_upstream_class_connection_wait_seconds_bucket{class="metadata"}[5m])))
+sum(rate(tierstore_upstream_class_connection_wait_seconds_sum{class="metadata"}[5m]))
+  / sum(rate(tierstore_upstream_class_connection_wait_seconds_count{class="metadata"}[5m]))
+# The requests of each class that wait now.
+tierstore_upstream_class_requests_waiting
 ```
 
 ### The bounds of the S3 front
