@@ -3,7 +3,8 @@
 //! signature of a request and hashes its body, over a cache whose outbox has one prefix open to
 //! write-behind, [`OPEN_PREFIX`].
 //!
-//! No configuration file can open a prefix in this release: `writers = "node"` is refused at load
+//! It is a measurement's node, not a way to run one: nothing of the `tierstore` binary or its
+//! configuration reaches it. No configuration file can open a prefix in this release: `writers = "node"` is refused at load
 //! until the claim slices land. The node here opens the prefix in code, with no claim, as the
 //! tests of the front do. It serves no socket: only the requests of its caller reach it, one
 //! [`AckBench::send`] at a time, so the time a call takes is the time of the front, the cache and
@@ -198,8 +199,8 @@ impl AckBench {
     }
 
     /// A put of the key [`OPEN_PREFIX`] + `name` asking for `level`, create-only (`if-none-match:
-    /// *`) when `create_only`, of `body`, signed with the node's key as a client signs it: the
-    /// hash of the payload is the hex of the SHA-256 of `body`.
+    /// *`) when `create_only`, of `body`, with its `content-length`, signed with the node's key as a
+    /// client signs it: the hash of the payload is the hex of the SHA-256 of `body`.
     ///
     /// # Errors
     /// [`AckBenchError::Request`] when the key makes no request path.
@@ -211,8 +212,12 @@ impl AckBench {
         body: &[u8],
     ) -> Result<PreparedPut, AckBenchError> {
         let uri = format!("/{BUCKET}/{OPEN_PREFIX}{name}");
+        let length = body.len().to_string();
         let create = [("if-none-match", "*")];
-        let mut extra = vec![(HEADER, level.as_str())];
+        let mut extra = vec![
+            (HEADER, level.as_str()),
+            ("content-length", length.as_str()),
+        ];
         extra.extend_from_slice(&create[..usize::from(create_only)]);
         self.signed("PUT", &uri, &extra, body)
     }

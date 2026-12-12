@@ -369,7 +369,7 @@ fn measure_all(
 }
 
 /// Measures `cells` on a node whose outbox copies to `upstream`, with its files under
-/// `<scratch>/ack-run`, which is removed afterwards whether the measurement succeeded or not
+/// `<scratch>/ack-run`, which is removed first and afterwards whether the measurement succeeded or not
 /// (a directory that cannot be removed is left: the rows are still what was measured).
 ///
 /// # Errors
@@ -381,6 +381,8 @@ pub fn run(
     clock: &dyn Clock,
 ) -> Result<Vec<Row>, Error> {
     let work = scratch.join("ack-run");
+    // What an earlier run left (one that was killed) is not replayed into this one.
+    let _ = std::fs::remove_dir_all(&work);
     let rows = measure_all(cells, upstream, &work, clock);
     let _ = std::fs::remove_dir_all(&work);
     rows

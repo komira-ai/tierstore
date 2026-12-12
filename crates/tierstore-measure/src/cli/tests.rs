@@ -497,9 +497,10 @@ fn ack_measures_the_five_cells_and_leaves_no_scratch_behind() {
 fn ack_with_an_s3_endpoint_and_nothing_else_names_the_missing_flags() {
     let d = tierstore_testkit::dir::TestDir::under(std::env::temp_dir(), "cli-ack");
     let line = format!(
-        "ack --out {} --scratch {} --s3-endpoint http://127.0.0.1:1",
+        "ack --out {} --scratch {} --s3-endpoint http://{}",
         d.path().join("out").display(),
-        d.path().join("scratch").display()
+        d.path().join("scratch").display(),
+        tierstore_testkit::port::dead_addr()
     );
     let (code, _, err) = cli(&args(&line), &Script::default());
     assert_eq!(code, 1);
@@ -508,4 +509,28 @@ fn ack_with_an_s3_endpoint_and_nothing_else_names_the_missing_flags() {
         "ts-measure: an S3 upstream takes --s3-endpoint, --s3-bucket and --credentials together; missing --s3-bucket, --credentials\n"
     );
     assert!(!d.path().join("scratch").exists());
+}
+
+#[test]
+fn ack_with_an_out_that_is_a_file_fails_before_measuring() {
+    let d = tierstore_testkit::dir::TestDir::under(std::env::temp_dir(), "cli-ack");
+    let out = d.path().join("out");
+    std::fs::write(&out, "x").unwrap();
+    let scratch = d.path().join("scratch");
+    let line = format!(
+        "ack --out {} --scratch {} --count 1 --warmup 0 --large-count 0 --large-warmup 0",
+        out.display(),
+        scratch.display()
+    );
+    let (code, stdout, err) = cli(&args(&line), &Script::default());
+    assert_eq!(code, 1);
+    assert_eq!(stdout, "");
+    assert_eq!(
+        err,
+        format!(
+            "ts-measure: mkdir {}: File exists (os error 17)\n",
+            out.display()
+        )
+    );
+    assert!(!scratch.join("ack-run").exists());
 }

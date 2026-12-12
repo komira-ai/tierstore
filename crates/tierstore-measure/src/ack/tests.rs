@@ -1,6 +1,7 @@
 use super::*;
 use crate::clock::StepClock;
 use clap::Parser as _;
+use objstore_s3::ObjectStore as _;
 use objstore_s3::s3::fake::FakeS3;
 use tierstore_testkit::dir::TestDir;
 
@@ -253,7 +254,7 @@ fn s3_flags_with_an_unreadable_credentials_file_are_refused_by_name() {
 #[test]
 fn upstreams_are_named_dir_and_s3() {
     let c = s3_config(
-        "http://127.0.0.1:1",
+        &format!("http://{}", tierstore_testkit::port::dead_addr()),
         "bkt",
         "eu-west-1",
         Credentials::new("a", "b"),
@@ -415,4 +416,62 @@ fn a_node_directory_that_cannot_be_made_fails_the_run_naming_the_cache_and_remov
         "{err}"
     );
     assert!(!work.exists());
+}
+
+#[test]
+fn a_cell_whose_key_is_no_request_fails_the_run_naming_it() {
+    let d = dir("ack-no-request");
+    let cells = [cell("a b", AckLevel::Page, false, 0, 1)];
+    let err = run(&cells, Upstream::Dir, d.path(), &clock()).unwrap_err();
+    // The signer's own text after "not a request: " is the text of the `http` crate's error for a
+    // space in a uri; it is not pinned here, only that the message goes on past the prefix.
+    let prefix = "a put of /bench/wb/a b/0 is no request: not a request: ";
+    let message = err.to_string();
+    assert!(message.starts_with(prefix), "{message}");
+    assert!(message.len() > prefix.len(), "{message}");
+    assert!(!d.path().join("ack-run").exists());
+}
+
+#[test]
+fn a_cell_whose_flush_gives_up_fails_the_run_naming_the_flush() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let fake = rt.block_on(FakeS3::start());
+    // The key of the cell's one put already holds other bytes upstream, so the copier keeps the
+    // create-only record as a conflict and the flush is answered 503 at once.
+    let store = fake.store(objstore_s3::Capabilities::default());
+    rt.block_on(store.put_new(
+        &objstore_s3::ObjectKey::new("wb/kept/0").unwrap(),
+        bytes::Bytes::from_static(b"other bytes"),
+        None,
+    ))
+    .unwrap();
+    let d = dir("ack-kept");
+    let config = s3_config(
+        fake.endpoint(),
+        "tierstore-fake",
+        "us-east-1",
+        Credentials::new("k", "s"),
+    );
+    let kept = Cell {
+        name: "kept",
+        level: AckLevel::Disk,
+        bytes: 16,
+        create_only: true,
+        warmup: 0,
+        count: 1,
+    };
+    let err = run(&[kept], Upstream::S3(config), d.path(), &clock()).unwrap_err();
+    let message = err.to_string();
+    let prefix = "/_tierstore/v1/flush was answered 503: ";
+    assert!(message.starts_with(prefix), "{message}");
+    assert!(
+        message[prefix.len()..].contains(r#""kept":["wb/kept/0"]"#),
+        "{message}"
+    );
+    assert_eq!(fake.keys(), vec!["wb/kept/0"]);
+    assert!(!d.path().join("ack-run").exists());
 }
