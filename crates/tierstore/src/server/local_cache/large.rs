@@ -83,6 +83,8 @@ mod committed_tests;
 #[cfg(test)]
 mod fetch_budget_tests;
 #[cfg(test)]
+mod first_take_tests;
+#[cfg(test)]
 mod front_tests;
 #[cfg(test)]
 mod hand_over_tests;

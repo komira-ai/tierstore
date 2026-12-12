@@ -62,6 +62,7 @@ async fn the_pass_of_the_evictor_keeps_an_entry_held_by_name() {
     let mut stack_parts = parts(&root, 64 * MIB, &legacy, &holding(&[]));
     stack_parts.disk = space.clone();
     let stack = stack::start(stack_parts).unwrap();
+    stack.first_take().await;
     assert!(stack.is_evictor());
     let (older, newer) = older_held(&stack);
     space.set_space(100 * MIB, 9 * MIB);
@@ -82,10 +83,12 @@ async fn the_take_of_the_evictor_lock_keeps_an_entry_held_by_name() {
     let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
     let upstream = holding(&[]);
     let first = stack::start(parts(&root, 64 * MIB, &legacy, &upstream)).unwrap();
+    first.first_take().await;
     let space = disk(100 * MIB, 10 * MIB);
     let mut second_parts = parts(&root, 64 * MIB, &legacy, &upstream);
     second_parts.disk = space.clone();
     let second = stack::start(second_parts).unwrap();
+    second.first_take().await;
     assert!(!second.is_evictor());
     let (older, newer) = older_held(&second);
     space.set_space(100 * MIB, 9 * MIB);
@@ -104,11 +107,13 @@ async fn the_room_of_a_stack_without_the_lock_keeps_an_entry_held_by_name() {
     let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
     let upstream = holding(&[]);
     let first = stack::start(parts(&root, 64 * MIB, &legacy, &upstream)).unwrap();
+    first.first_take().await;
     assert!(first.is_evictor());
     let space = disk(100 * MIB, 10 * MIB);
     let mut second_parts = parts(&root, 64 * MIB, &legacy, &upstream);
     second_parts.disk = space.clone();
     let second = stack::start(second_parts).unwrap();
+    second.first_take().await;
     let (older, newer) = older_held(&second);
     space.set_space(100 * MIB, 9 * MIB);
     assert!(second.pass().is_none(), "not the evictor");

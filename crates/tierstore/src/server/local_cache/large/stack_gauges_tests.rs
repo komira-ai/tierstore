@@ -60,6 +60,8 @@ async fn the_budget_and_the_free_floor_are_on_the_metrics_page_and_said_at_the_s
         let stack = with_default(LineLog::new(lines.clone(), Level::INFO), || {
             stack::start(parts(&root, 64 * MIB, &legacy, &holding(&[]))).unwrap()
         });
+        // The line is said by the evictor's thread, to the subscriber the start ran under.
+        stack.first_take().await;
         let said: Vec<String> = (lines.all().into_iter())
             .filter(|line| line.contains("budget"))
             .collect();
@@ -99,6 +101,7 @@ async fn the_budget_gauges_show_the_connections_and_the_reason_steady() {
         .budget(Resource::S3Connections, 64, "test")
         .build();
     let stack = stack::start(stack_parts).unwrap();
+    stack.first_take().await;
     let front = Front::over("tsstack-gauges-steady-front", &stack);
     for _ in 0..2 {
         let page = front.page();

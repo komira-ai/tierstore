@@ -89,6 +89,7 @@ async fn beside(name: &str, shared: bool) -> (Rig, Stack, TestDir) {
         held,
     });
     let stack = stack::start(stack_parts).unwrap();
+    stack.first_take().await;
     stack::attach(&rig.cache, &stack, shared);
     (rig, stack, dir)
 }
