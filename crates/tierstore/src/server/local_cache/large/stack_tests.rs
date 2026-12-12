@@ -139,6 +139,7 @@ pub(super) fn parts(
         read_buffers: super::READ_BUFFERS,
         limits: tierstore_limits::Manager::unlimited(),
         keep_until_named: false,
+        before_count: None,
     }
 }
 
@@ -255,6 +256,7 @@ async fn the_first_pass_evicts_down_to_the_halved_budget() {
         let upstream = holding(&[("cas/a", &a, generation(2)), ("cas/b", &b, generation(3))]);
         let stack_parts = parts(&dir.path().join("new"), 8 * MIB, &legacy, &upstream);
         let stack = stack::start(stack_parts).unwrap();
+        stack.first_take().await;
         assert_eq!(stack.budget(), budget);
         let front = Front::over(&format!("{name}-front"), &stack);
         front.holds(&[("cas/a", &a), ("cas/b", &b)]).await;
@@ -292,6 +294,7 @@ async fn a_shared_budget_leaves_packs_v2_what_the_local_cache_does_not_hold() {
     stack_parts.beside = Some(beside);
     stack_parts.disk = space.clone();
     let stack = stack::start(stack_parts).unwrap();
+    stack.first_take().await;
     assert_eq!(stack.budget(), 8 * MIB);
     assert_eq!(stack.target(), 8 * MIB);
     let front = Front::over("tsstack-shared-front", &stack);
@@ -363,9 +366,11 @@ async fn a_second_process_cannot_become_the_evictor() {
     let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
     let upstream = holding(&[]);
     let first = stack::start(parts(&root, 8 * MIB, &legacy, &upstream)).unwrap();
+    first.first_take().await;
     assert!(first.is_evictor());
     assert!(root.join("packs-v2/.lock").is_file());
     let second = stack::start(parts(&root, 8 * MIB, &legacy, &upstream)).unwrap();
+    second.first_take().await;
     assert!(!second.is_evictor());
     assert!(second.pass().is_none());
     assert!(!second.is_evictor());
@@ -389,6 +394,7 @@ async fn a_pass_keeps_the_free_floor_of_the_file_system() {
     let mut stack_parts = parts(&dir.path().join("new"), 64 * MIB, dir.path(), &upstream);
     stack_parts.disk = full.clone();
     let stack = stack::start(stack_parts).unwrap();
+    stack.first_take().await;
     let front = Front::over("tsstack-floor-front", &stack);
     front.holds(&[("cas/a", &a), ("cas/b", &b)]).await;
     assert_eq!(front.get("cas/a").await, (StatusCode::OK, a.to_vec()));
@@ -524,6 +530,8 @@ async fn entries_left_by_an_earlier_process_are_removed_oldest_first_past_the_bu
     let mode = |m| std::fs::Permissions::from_mode(m);
     std::fs::set_permissions(&unreadable, mode(0o000)).unwrap();
     let stack = stack::start(parts(&root, 4 * MIB, &dir.path().join("cache"), &upstream)).unwrap();
+    // The unreadable directory stays so until the evictor's first take has swept.
+    stack.first_take().await;
     std::fs::set_permissions(&unreadable, mode(0o755)).unwrap();
     assert!(stack.is_evictor());
     let stem = |path: &PathBuf, suffix: &str| {
@@ -569,6 +577,7 @@ async fn entries_let_go_count_against_the_budget_and_the_oldest_are_removed() {
     let dir = TestDir::under(std::env::temp_dir(), "tsstack-closed");
     let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
     let stack = stack::start(parts(&root, 8 * MIB, &legacy, &holding(&[]))).unwrap();
+    stack.first_take().await;
     let front = Front::over("tsstack-closed-front", &stack);
     let mut data = Vec::new();
     for key in ["cas/a", "cas/b", "cas/c"] {
@@ -599,6 +608,7 @@ async fn at_the_floor_a_pass_removes_a_closed_entry_before_an_open_one() {
     let mut stack_parts = parts(&root, 64 * MIB, &legacy, &holding(&[]));
     stack_parts.disk = disk(100 * MIB, 7 * MIB);
     let stack = stack::start(stack_parts).unwrap();
+    stack.first_take().await;
     let closed = written(&stack, "cas/closed", 3);
     assert_eq!(stack.store().let_go_unused().unwrap(), 1);
     let open = written(&stack, "cas/open", 3);
@@ -669,6 +679,7 @@ async fn after_the_hand_over_a_pass_lets_go_of_an_entry_once_it_is_not_in_use() 
     let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
     let upstream = holding(&[]);
     let first = stack::start(parts(&root, 8 * MIB, &legacy, &upstream)).unwrap();
+    first.first_take().await;
     let spec = EntrySpec {
         pack: pack_id("k", generation(1)),
         size: MIB,
@@ -685,6 +696,7 @@ async fn after_the_hand_over_a_pass_lets_go_of_an_entry_once_it_is_not_in_use() 
         "kept while in use"
     );
     let second = stack::start(parts(&root, 8 * MIB, &legacy, &upstream)).unwrap();
+    second.first_take().await;
     let locked = second.store().open(&spec).err().unwrap();
     assert!(
         matches!(
@@ -713,6 +725,7 @@ async fn the_store_holds_the_entries_of_a_tree_of_two_thousand_packs_at_once() {
     let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
     let upstream = holding(&[]);
     let stack = stack::start(parts(&root, 8 * MIB, &legacy, &upstream)).unwrap();
+    stack.first_take().await;
     let held: Vec<_> = (0..2_000)
         .map(|n| {
             let spec = EntrySpec {
@@ -749,6 +762,7 @@ async fn a_pass_lets_go_of_the_least_recently_used_entries_past_the_bound() {
     let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
     let upstream = holding(&[]);
     let stack = stack::start(parts(&root, 8 * MIB, &legacy, &upstream)).unwrap();
+    stack.first_take().await;
     let opened = KEEP_OPEN + 100;
     let packs: Vec<_> = (0..=opened)
         .map(|n| pack_id(&format!("k{n:05}"), generation(1)))
@@ -811,6 +825,7 @@ async fn the_let_go_past_the_bound_counts_and_lets_go_an_entry_whose_close_fails
     let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
     let upstream = holding(&[]);
     let stack = stack::start(parts(&root, 8 * MIB, &legacy, &upstream)).unwrap();
+    stack.first_take().await;
     let spec = |key: &str| EntrySpec {
         pack: pack_id(key, generation(1)),
         size: MIB,
@@ -876,6 +891,7 @@ async fn a_pass_short_of_the_floor_removes_the_entries_no_process_has_open_oldes
     let space = disk(100 * MIB, 10 * MIB);
     stack_parts.disk = space.clone();
     let stack = stack::start(stack_parts).unwrap();
+    stack.first_take().await;
     let older = closed(&stack, "cas/a", 1, 10);
     let newer = closed(&stack, "cas/b", 1, 20);
     assert!(stack.store().packs().is_empty());
@@ -902,6 +918,7 @@ async fn the_room_a_writer_asks_of_the_cache_is_made_by_the_read_path_too() {
     let mut stack_parts = parts(&root, 64 * MIB, &legacy, &holding(&[]));
     stack_parts.disk = disk(100 * MIB, 10 * MIB);
     let stack = stack::start(stack_parts).unwrap();
+    stack.first_take().await;
     let front = Front::over("tsstack-room-front", &stack);
     let left = closed(&stack, "cas/a", 3, 10);
     let cache = &front.rig.cache;
@@ -924,6 +941,7 @@ async fn the_room_of_a_read_path_does_nothing_once_its_stack_is_gone() {
     let mut stack_parts = parts(&root, 8 * MIB, &legacy, &holding(&[]));
     stack_parts.disk = disk(100 * MIB, 10 * MIB);
     let stack = stack::start(stack_parts).unwrap();
+    stack.first_take().await;
     let closed = |key: &str| {
         let spec = EntrySpec {
             pack: pack_id(key, generation(1)),

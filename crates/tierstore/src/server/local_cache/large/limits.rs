@@ -138,8 +138,17 @@ fn moved(from: u64, to: u64) -> bool {
     u128::from(from.abs_diff(to)) * 100 > u128::from(from)
 }
 
+/// Sets the gauges of the budget of `packs-v2/` and of the free floor its evictor keeps
+/// (`cache_budget_bytes`, `cache_free_floor_ratio`): the start's, before the evictor's first take.
+pub(super) fn gauges_at_start(cache: &Cache, (budget, floor): (u64, u8)) {
+    cache.cache_budget_bytes.set((), budget as f64);
+    cache
+        .cache_free_floor_ratio
+        .set((), f64::from(floor) / 100.0);
+}
+
 /// Sets the gauges of the budget of `packs-v2/` at `dir` and of the free floor its evictor keeps
-/// (`cache_budget_bytes`, `cache_free_floor_ratio`), and says both at the start on stderr, with
+/// ([`gauges_at_start`]), and says both at the start on stderr, with
 /// the floor in bytes of the volume `space` (what the file system of the root says: its size and
 /// its free bytes, or why it could not be read) and whether this process is the evictor.
 pub(super) fn said_at_start(
@@ -149,10 +158,7 @@ pub(super) fn said_at_start(
     space: io::Result<Space>,
     is_evictor: bool,
 ) {
-    cache.cache_budget_bytes.set((), budget as f64);
-    cache
-        .cache_free_floor_ratio
-        .set((), f64::from(floor) / 100.0);
+    gauges_at_start(cache, (budget, floor));
     tracing::info!(
         "tierstore: new cache at {}: budget {budget} bytes, free floor {floor} percent of the \
          file system ({}), evictor: {is_evictor}",

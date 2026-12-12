@@ -41,6 +41,7 @@ async fn two_mounts_of_trees_of_a_thousand_packs_each_are_both_admitted() {
     let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
     let upstream = holding(&[]);
     let stack = stack::start(parts(&root, 8 * MIB, &legacy, &upstream)).unwrap();
+    stack.first_take().await;
     let first = mount(&stack, "first");
     let second = mount(&stack, "second");
     let refused: Vec<String> = first
@@ -77,6 +78,7 @@ async fn the_entries_of_two_ended_mounts_are_let_go_down_to_the_bound() {
     let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
     let upstream = holding(&[]);
     let stack = stack::start(parts(&root, 8 * MIB, &legacy, &upstream)).unwrap();
+    stack.first_take().await;
     let mut held = mount(&stack, "first");
     held.extend(mount(&stack, "second"));
     let mut packs = Vec::with_capacity(held.len());

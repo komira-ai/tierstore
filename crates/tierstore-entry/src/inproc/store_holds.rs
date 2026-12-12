@@ -8,9 +8,9 @@ use std::sync::Arc;
 use tierstore_fetch_api::clock::Clock;
 use tierstore_fetch_api::ids::{HolderId, PackKey};
 
+use super::super::closed;
 #[cfg(test)]
 use super::super::fold_hooks::Step;
-use super::super::{closed, lock};
 use super::{ClosedEntries, InProcStore};
 
 impl InProcStore {
@@ -22,29 +22,27 @@ impl InProcStore {
     ///
     /// [`EntryStore::drop_holder`]: tierstore_fetch_api::entry::EntryStore::drop_holder
     pub fn hold_packs(&self, holder: HolderId, keys: BTreeSet<PackKey>, until_ms: Option<u64>) {
-        lock(&self.map.entries)
-            .held
-            .hold_whole(holder, keys, until_ms);
+        self.map.lock().held.hold_whole(holder, keys, until_ms);
     }
 
     /// Has the hold of whole packs of `holder` ([`Self::hold_packs`]), if it has one, end at
     /// `until_ms` (none: when the holder ends): a placement whose lease was renewed, or that a
     /// mount or a read holds past it.
     pub fn hold_packs_until(&self, holder: HolderId, until_ms: Option<u64>) {
-        lock(&self.map.entries).held.hold_until(holder, until_ms);
+        self.map.lock().held.hold_until(holder, until_ms);
     }
 
     /// Says the holds are not known (the node's tree store has not read its placements yet, or is
     /// gone): from now on, until [`Self::holds_known`], a removal of closed entries removes none.
     pub fn await_holds(&self) {
-        lock(&self.map.entries).held.wait();
+        self.map.lock().held.wait();
     }
 
     /// Says the holds are known, and that the ends of the holds of whole packs are read on
     /// `clock` ([`Self::hold_packs`]): a removal of closed entries removes again what no hold
     /// keeps. A store never told [`Self::await_holds`] knows its holds from the start.
     pub fn holds_known(&self, clock: Arc<dyn Clock>) {
-        lock(&self.map.entries).held.known(clock);
+        self.map.lock().held.known(clock);
     }
 
     /// Removes closed entries, the first of the order first (those an earlier process left, the
@@ -66,7 +64,7 @@ impl InProcStore {
         let mut removed = ClosedEntries::default();
         let mut cursor = None;
         while removed.bytes < excess {
-            let mut map = lock(&self.map.entries);
+            let mut map = self.map.lock();
             if map.held.unknown() {
                 break;
             }
@@ -81,7 +79,7 @@ impl InProcStore {
                 #[cfg(test)]
                 self.hooks.saw(Step::ReadsPack(place.1.clone()));
                 pack = closed::pack_of(&place.1);
-                map = lock(&self.map.entries);
+                map = self.map.lock();
                 if !map.closed.counts(&place.1) {
                     cursor = Some(place);
                     continue;
@@ -96,7 +94,7 @@ impl InProcStore {
             if !pack.is_some_and(|pack| map.held.keeps(&pack)) {
                 // Its files may have grown since it was counted (another process opened it
                 // meanwhile).
-                let freed = bytes.max(closed::files_bytes(&place.1));
+                let freed = bytes.max(self.map.files_bytes(&place.1));
                 if closed::remove_files(&place.1) {
                     map.closed.forget(&place.1);
                     removed.entries += 1;

@@ -37,6 +37,8 @@ mod let_go_tests;
 mod pooled_tests;
 mod read_tests;
 mod removed_tests;
+#[cfg(target_os = "linux")]
+mod scale_tests;
 mod store_tests;
 
 pub(crate) const MIB: u64 = 1 << 20;

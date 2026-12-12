@@ -21,11 +21,11 @@ use std::sync::{Arc, Weak};
 use tierstore_fetch_api::entry::Entry as _;
 use tierstore_limits::{Charge, ItemRef, Kind, LetGo, Resource};
 
+use super::InProcEntry;
 use super::store::{Map, close_taken, take_if, unused};
-use super::{InProcEntry, lock};
 
 /// The most entries one batch of the sweep takes.
-pub(super) const LET_GO_BATCH: usize = 64;
+pub(crate) const LET_GO_BATCH: usize = 64;
 
 /// A callback a test runs at the start of each let-go.
 #[cfg(test)]
@@ -51,7 +51,7 @@ impl OpenEntries {
     /// Runs `f` at the start of each let-go, before the map is locked.
     #[cfg(test)]
     pub(crate) fn before_let_go(&self, f: impl Fn() + Send + Sync + 'static) {
-        *lock(&self.before_let_go) = Some(Box::new(f));
+        *super::lock(&self.before_let_go) = Some(Box::new(f));
     }
 }
 
@@ -79,7 +79,7 @@ impl Kind for OpenEntries {
     /// of its lock, then counts each closed and drops it, with no fold.
     fn let_go(&self, items: &[ItemRef], _resource: Resource) -> Vec<LetGo> {
         #[cfg(test)]
-        lock(&self.before_let_go).iter().for_each(|f| f());
+        super::lock(&self.before_let_go).iter().for_each(|f| f());
         self.map
             .upgrade()
             .map_or_else(Vec::new, |map| let_go_of(&map, items))
@@ -87,7 +87,7 @@ impl Kind for OpenEntries {
 
     fn census(&self, resource: Resource) -> Charge {
         let in_use = self.map.upgrade().map_or(0, |map| {
-            lock(&map.entries)
+            map.lock()
                 .open
                 .values()
                 .filter(|e| (!frees(resource) || !unused(e)) && e.holders() == 0)
@@ -105,7 +105,7 @@ impl Kind for OpenEntries {
 /// lock, then counts each closed and drops it, with no fold; what became of each.
 fn let_go_of(map: &Arc<Map>, items: &[ItemRef]) -> Vec<LetGo> {
     let taken: Vec<_> = {
-        let mut entries = lock(&map.entries);
+        let mut entries = map.lock();
         items
             .iter()
             .map(|item| {

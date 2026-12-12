@@ -19,7 +19,7 @@ use crate::queue::{Blocking, Inline, Line, QUEUE_LIMIT, Queues};
 use crate::refusal::Over;
 use crate::resource::Resource;
 use crate::snapshot::{Row, Snapshot};
-use crate::sweep::HIGH_PERMILLE;
+use crate::sweep::{HIGH_PERMILLE, LOW_PERMILLE};
 
 /// An external gauge of a resource, read when the accounts are exported: what is held of the
 /// resource and what of that is in use, as `(held, in_use)`. For a resource whose holders already
@@ -134,6 +134,7 @@ impl Shared {
         account.release(n, how);
         account.unstick();
         account.rearm(HIGH_PERMILLE);
+        account.undrain(LOW_PERMILLE);
         self.wake();
     }
 

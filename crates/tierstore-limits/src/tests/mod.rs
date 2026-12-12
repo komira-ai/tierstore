@@ -15,6 +15,7 @@ mod reserve;
 mod reserved_item;
 mod resource;
 mod room;
+mod scale;
 mod store;
 mod sweep;
 mod task;

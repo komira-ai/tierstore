@@ -29,7 +29,7 @@ impl InProcStore {
     /// ([`InProcStore::hold_tree`] charges what is new when it holds). A pack named twice is
     /// counted once, with the groups of both.
     pub fn unheld_bytes(&self, packs: &[PackHold]) -> u64 {
-        let map = lock(&self.map.entries);
+        let map = self.map.lock();
         merged(packs).iter().fold(0u64, |sum, (spec, groups)| {
             sum.saturating_add(groups_bytes(spec.size, &unheld(&map, spec, groups)))
         })
@@ -81,7 +81,7 @@ impl InProcStore {
             return Ok((paid, 0));
         };
         let mut ledger = lock(&self.charged);
-        let mut map = lock(&self.map.entries);
+        let mut map = self.map.lock();
         let mut new = 0u64;
         for (at, (spec, groups)) in packs.iter().enumerate() {
             // `merged` puts a pack named at two sizes side by side.

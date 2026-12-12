@@ -190,6 +190,8 @@ impl InProcEntry {
             // state of the one before; or it was never sized) or was cut short: the journal and
             // snapshot beside it name cells of another file, which would be read from its hole.
             // Made durable before the file is sized: a sized file is never left beside them.
+            #[cfg(test)]
+            super::cost::count(|c| c.syncs += 1);
             remove_journal_state(&files)
                 .and_then(|()| files.sync_dir())
                 .map_err(io_err(
@@ -201,10 +203,14 @@ impl InProcEntry {
                 .map_err(io_err(pack, "size data file"))?;
         }
         if created {
+            #[cfg(test)]
+            super::cost::count(|c| c.syncs += 1);
             files
                 .sync_dir()
                 .map_err(io_err(pack, "fsync entry directory"))?;
         }
+        #[cfg(test)]
+        super::cost::count(|c| c.syncs += 1);
         let (journal, mut recovery) = EntryJournal::open(files.clone(), spec, boot)?;
         if recovery.count(CellState::Present) > 0 {
             // A cell committed in this boot over a hole of the data file (a data file made again
@@ -284,6 +290,11 @@ impl InProcEntry {
     /// Folds the journal into a new snapshot with the last use (section 8: at entry close), so the
     /// next open in this boot replays nothing.
     pub fn close(&self) -> Result<(), EntryError> {
+        #[cfg(test)]
+        super::cost::count(|c| {
+            c.folds += 1;
+            c.syncs += 1;
+        });
         self.journal.fold(Entry::last_use(self))
     }
 
@@ -527,6 +538,8 @@ impl Entry for InProcEntry {
     /// effect: the evictor aborts the cells back to `present` and evicts whole entries instead.
     fn punch(&self, runs: &[CellRun]) -> Result<PunchReport, EntryError> {
         if self.punch {
+            #[cfg(test)]
+            super::cost::count(|c| c.syncs += 1);
             return self.journal.punch(self, runs);
         }
         for cell in runs.iter().flat_map(|r| r.cells()) {
@@ -675,6 +688,8 @@ impl Entry for InProcEntry {
     /// `fdatasync` (Linux) of the data file for the cells published since the last commit, the
     /// `durable` bit on each still `present`, one `ADD` record per run and one journal sync.
     fn commit_batch(&self) -> Result<CommitReport, EntryError> {
+        #[cfg(test)]
+        super::cost::count(|c| c.syncs += 1);
         self.journal.commit_batch(self)
     }
 }

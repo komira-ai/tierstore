@@ -112,7 +112,7 @@ and linted on the farm, and each says so in its `[package.metadata.buildrules.ac
 | `tierstore-mount-client` | its lifecycle test binds a Unix socket under `TMPDIR` (#170) |
 | `tierstore-compat` | `tests/s3.rs` builds the previous release's S3 client on reqwest's defaults, which (with the rustls this release's client turns on) read the system's CA certificates and refuse to build where there are none, as in a farm action; this release's client reads them only for an `https` endpoint |
 | `tierstore-model` | `tests/matrix.rs` holds two `#[ignore]`d runs of the whole model, run by hand |
-| `tierstore-measure` | its one integration test is for systems other than Linux, so on Linux its target lists no test; and its measurements read block devices, `/proc` and `/sys` |
+| `tierstore-measure` | its one integration test is for systems other than Linux, so on Linux its target lists no test; and its measurements but `ack` read block devices, `/proc` and `/sys` (`ack` runs on the farm by its own target, below) |
 | `tierstore-list` | `tests/golden.rs` holds the `#[ignore]`d `regenerate`, which rewrites the golden fixtures when run by hand |
 | `xtask` | its tests read the git checkout (the workflows, `AGENTS.md`, every tracked file) and run git, cargo, sh, bash, jq and tar |
 
@@ -143,6 +143,15 @@ buck2 log what-failed                         # the failing actions and their co
 ```
 
 Read the summary line: `local` must be 0.
+
+A measurement can run as a farm action too. `//crates/tierstore-measure:ack_levels` runs
+`ts-measure ack` (`crates/tierstore-measure/measure.bzl`) and its output is the report; it is in
+no aggregate, so `//:ci` never builds it. A farm answers an action it has run from its cache, so
+give it a value not used before, which goes into the action's environment and nowhere else:
+
+```sh
+buck2 build -c ts_measure.nonce=<n> //crates/tierstore-measure:ack_levels --out <dir>
+```
 
 ## How the job reaches the farm
 

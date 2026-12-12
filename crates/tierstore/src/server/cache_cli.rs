@@ -24,7 +24,9 @@
 //! does not make the probe of the file system (the probe writes to the directory), `/readyz`
 //! says `ready read-only`, and a task tries the lock every second, so that it becomes
 //! read-write when the holder has exited. A start that is alone holds the lock before it binds
-//! the address, so it is read-write from its first answer.
+//! the address, so it is read-write from its first answer, except after a crash: then it keeps
+//! the lock, makes the probe, serves read-only on the saved index, and its first try of the lock
+//! reads the directory and makes it read-write.
 //!
 //! With `server.handoff_socket` the start gets its listening sockets as a storage node's does
 //! (see [`bind_fronts`]): after the cache is open it takes the S3 sockets, the loopback ones
@@ -244,6 +246,10 @@ pub(super) async fn open(
 ) -> Result<LocalCache, Error> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let (upstream, disk) = (Arc::clone(upstream), Arc::clone(disk));
+    // The serving runs `hold`, whose first tick reads the directory of a cache whose holder was
+    // stopped before its last write of the saved index: the open does not wait for that read.
+    let mut config = config.clone();
+    config.defer_take = true;
     let opened = LocalCache::open_locked(config.clone(), upstream, Arc::clone(&disk), clock);
     let cache = opened.map_err(|why| {
         format!(
@@ -251,10 +257,12 @@ pub(super) async fn open(
             config.path.display()
         )
     })?;
-    // The probe writes under `.stage/` and `obj/`: only the process that holds the lock may. A
-    // read-only one is on the directory, and the file system, that the holder's check passed.
+    // The probe writes under `.stage/` and `obj/`: only the process that holds the lock may (one
+    // that left it for its first tick holds it too). A read-only one is on the directory, and the
+    // file system, that the holder's check passed.
     match cache.mode() {
         Mode::ReadWrite => check_local(&*disk, cache.path(), run)?,
+        Mode::ReadOnly if cache.holds_deferred() => check_local(&*disk, cache.path(), run)?,
         Mode::ReadOnly => tracing::warn!(
             "tierstore: local cache at {}: another process holds the lock; read-only, and the \
              file system check is left to it",
