@@ -9,10 +9,11 @@
 //! Catches: a let-go of the read path that deletes the files of a pack a running job will read
 //! because no process has it open (after a restart or a hand-over, or once a let-go closed it).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tierstore_fetch_api::entry::{EntrySpec, EntryStore as _};
 use tierstore_fetch_api::ids::HolderId;
+use tierstore_journal::FileKind;
 use tierstore_testkit::dir::TestDir;
 
 use super::stack::{self, Stack};
@@ -32,7 +33,7 @@ fn spec_of(key: &str) -> EntrySpec {
 
 /// Two entries of 1 MiB in the store of `stack` that no process has open, `cas/a` the older and
 /// held by name, `cas/b` the newer: their data files.
-fn older_held(stack: &Stack) -> (std::path::PathBuf, std::path::PathBuf) {
+fn older_held(stack: &Stack) -> (PathBuf, PathBuf) {
     let older = closed(stack, "cas/a", 1, 10);
     let newer = closed(stack, "cas/b", 1, 20);
     assert_eq!(
@@ -44,6 +45,27 @@ fn older_held(stack: &Stack) -> (std::path::PathBuf, std::path::PathBuf) {
     );
     assert!(stack.store().packs().is_empty(), "the hold opens nothing");
     (older, newer)
+}
+
+/// Makes an entry of `mib` MiB of `key` in the store of `stack` that no process has open, and
+/// returns its data file. The data is written whole while the entry is open, so the let-go counts
+/// the entry closed by the blocks of its data, journal and snapshot. ([`closed`] writes the data
+/// after the let-go, so its entry is counted by its journal and snapshot alone.)
+fn closed_whole(stack: &Stack, key: &str, mib: u64) -> PathBuf {
+    let spec = EntrySpec {
+        pack: pack_id(key, generation(1)),
+        size: mib * MIB,
+    };
+    let entry = stack.store().open(&spec).unwrap();
+    let data = stack
+        .store()
+        .entry(&spec.pack)
+        .unwrap()
+        .path(FileKind::Data);
+    std::fs::write(&data, vec![1_u8; usize::try_from(mib * MIB).unwrap()]).unwrap();
+    drop(entry);
+    assert_eq!(stack.served().let_go_past(0, usize::MAX), 1);
+    data
 }
 
 /// Whether the entry whose data file is `data` has a file left.
@@ -120,4 +142,104 @@ async fn the_room_of_a_stack_without_the_lock_keeps_an_entry_held_by_name() {
     assert!(kept(&older), "held by name");
     assert!(!kept(&newer), "the next gives the room");
     drop(first);
+}
+
+/// Asserts that the closed entries a pass does not need to remove lower nothing of the held
+/// limit: under its target, the pass leaves them, and holds up to the low mark (80% of the cache's
+/// budget, less the 1 MiB group already held) are admitted, and one byte more is not.
+///
+/// Catches: every closed entry left after a pass counted as what cannot go, so a cache that keeps
+/// many entries no one holds refuses every mount.
+#[tokio::test]
+async fn closed_entries_a_pass_leaves_lower_nothing_of_the_held_limit() {
+    use tierstore_limits::{Charge, Resource::CacheDisk};
+    let dir = TestDir::under(std::env::temp_dir(), "held-closed-limit");
+    let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
+    let mut stack_parts = parts(&root, 64 * MIB, &legacy, &holding(&[]));
+    stack_parts.disk = disk(100 * MIB, 10 * MIB);
+    let stack = stack::start(stack_parts).unwrap();
+    let (older, newer) = older_held(&stack);
+    assert!(stack.pass().is_some());
+    assert!(
+        kept(&older) && kept(&newer),
+        "under its target, the pass removes nothing"
+    );
+    let limits = stack.store().limits();
+    let low = limits.row(CacheDisk).budget * 800 / 1000;
+    let over = limits.try_reserve(&Charge::of(CacheDisk, low - MIB + 1));
+    assert!(over.is_err(), "{over:?}");
+    let all = limits.try_reserve(&Charge::of(CacheDisk, low - MIB));
+    assert!(all.is_ok(), "{all:?}");
+}
+
+/// Asserts that what a pass wants and cannot remove lowers the held limit by that much: the one
+/// closed entry, its 17 MiB of data written before the let-go, is counted closed by the blocks its
+/// files take (the data, its journal and its snapshot: at least 17 MiB) in a cache of 16 MiB, and a
+/// holder holds it by name (its second group, its last MiB), so the pass wants removed what the
+/// store takes past the budget (the closed bytes less 16 MiB), removes none of it, and measures
+/// all of it as what cannot go; holds are then admitted up to the low mark (80% of the budget)
+/// less those bytes and less the group held, a byte more refused with those numbers. Once the
+/// holder ends, the next pass removes the entry and the whole low mark is admitted again.
+///
+/// Catches: a pass that measures nothing that cannot go, so holds are admitted past what the
+/// cache can let go of, and a measure that stays once the entry can go.
+#[tokio::test]
+async fn what_a_pass_cannot_remove_lowers_the_held_limit_until_it_can() {
+    use tierstore_limits::{Charge, Over, Resource::CacheDisk};
+    let dir = TestDir::under(std::env::temp_dir(), "held-closed-stuck");
+    let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
+    let budget = 16 * MIB;
+    let stack = stack::start(parts(&root, budget, &legacy, &holding(&[]))).unwrap();
+    let older = closed_whole(&stack, "cas/a", 17);
+    let closed_bytes = stack.store().closed_bytes();
+    assert!(
+        closed_bytes >= 17 * MIB,
+        "counted by the blocks of its data, journal and snapshot: {closed_bytes}"
+    );
+    let spec = EntrySpec {
+        pack: pack_id("cas/a", generation(1)),
+        size: 17 * MIB,
+    };
+    assert_eq!(stack.store().hold_groups(HOLDER, &spec, &[1]).unwrap(), 1);
+    let limits = stack.store().limits();
+    let in_use = limits.row(CacheDisk).in_use;
+    assert_eq!(
+        in_use, MIB,
+        "the group held, the entry's last MiB, is in use"
+    );
+    assert!(stack.pass().is_some());
+    assert!(kept(&older), "held by name");
+    assert_eq!(
+        stack.store().closed_bytes(),
+        closed_bytes,
+        "nothing removed"
+    );
+
+    // What the pass wanted removed: what the store takes past the budget, no entry open.
+    let stuck = closed_bytes.checked_sub(budget).unwrap();
+    assert!(stuck >= MIB, "at least the 17th MiB: {stuck}");
+    let row = limits.row(CacheDisk);
+    assert_eq!(row.budget, budget);
+    let low = row.budget * 800 / 1000;
+    let lowered = low.checked_sub(stuck).unwrap();
+    let all = lowered.checked_sub(in_use).unwrap();
+    let over = limits
+        .try_reserve(&Charge::of(CacheDisk, all + 1))
+        .unwrap_err();
+    let want = Over {
+        resource: CacheDisk,
+        budget: lowered,
+        held: row.held,
+        needed: all + 1,
+        in_use,
+    };
+    assert_eq!(over, want);
+    drop(limits.try_reserve(&Charge::of(CacheDisk, all)).unwrap());
+
+    assert_eq!(stack.store().drop_holder(HOLDER), 1);
+    assert!(stack.pass().is_some());
+    assert!(!kept(&older), "removed once its holder ended");
+    assert_eq!(stack.store().closed_bytes(), 0);
+    assert!(limits.try_reserve(&Charge::of(CacheDisk, low + 1)).is_err());
+    drop(limits.try_reserve(&Charge::of(CacheDisk, low)).unwrap());
 }

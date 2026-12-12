@@ -243,10 +243,11 @@ impl InProcess {
         let served = Arc::clone(self.cache.served().ok_or_else(unknown)?);
         let digest = served.tree_at(location).ok_or_else(unknown)?;
         let fetch_timeout = self.fetch_timeout;
+        let source = location.to_owned();
         let opened = self.call(fetch_timeout, async move {
             let last = Instant::now() + fetch_timeout.saturating_sub(PAUSE);
             loop {
-                match served.open(&digest).await {
+                match served.open_for(&digest, Some(&source)).await {
                     Err(ServeError::Open(_)) if Instant::now() + PAUSE <= last => {
                         tokio::time::sleep(PAUSE).await;
                     }

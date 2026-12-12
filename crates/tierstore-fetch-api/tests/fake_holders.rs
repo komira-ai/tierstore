@@ -19,7 +19,10 @@
 //!   no entry, or keeps the holder's counters; one that keeps the holder's hold by name of a named
 //!   pack that is not open, or ends one of a pack not named or of another holder; a default that
 //!   does not drop the holder everywhere;
-//! - fake counters that read past their mapping, remap without growing, or ignore their limit.
+//! - fake counters that read past their mapping, remap without growing, or ignore their limit;
+//! - in the counting of held groups a store charges by (`holds`): a last group charged at a whole
+//!   group's size, a group freed while another holder still holds it, a group asked for twice
+//!   counted twice as unheld.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -33,6 +36,7 @@ use tierstore_fetch_api::entry::{
     Entry, EntryError, EntryFds, EntryInfo, EntrySpec, EntryStore, HolderCounters, ReaderCounters,
 };
 use tierstore_fetch_api::fake::{DEFAULT_LIMIT, MemCounters, MemEntryStore};
+use tierstore_fetch_api::holds::{GroupHolds, NamedHolds, Released, group_bytes, groups_bytes};
 use tierstore_fetch_api::ids::{HolderId, PackId, PackKey, PackRoot};
 use tierstore_fetch_api::page::CounterRegion;
 
@@ -457,4 +461,73 @@ fn entry_fds_are_two_borrowed_descriptors_that_can_be_copied() {
     };
     let copy = fds;
     assert!(format!("{copy:?}").contains("data"));
+}
+
+const GROUP: u64 = 16 * MIB;
+
+/// Whole groups at 16 MiB, the last at what is left, nothing past the end.
+#[test]
+fn a_group_is_charged_whole_but_the_last_by_what_is_left() {
+    let size = GROUP + 5 * MIB;
+    assert_eq!(group_bytes(size, 0), GROUP);
+    assert_eq!(group_bytes(size, 1), 5 * MIB);
+    assert_eq!(group_bytes(size, 2), 0);
+    assert_eq!(group_bytes(GROUP, 0), GROUP);
+    assert_eq!(group_bytes(GROUP, 1), 0);
+    assert_eq!(group_bytes(0, 0), 0);
+    assert_eq!(group_bytes(u64::MAX, u32::MAX), GROUP);
+    assert_eq!(groups_bytes(size, &[0, 1, 2]), GROUP + 5 * MIB);
+    assert_eq!(groups_bytes(size, &[]), 0);
+}
+
+/// Two holders share group 1 of an open entry: it is unheld before the first holds it, and is
+/// freed by the end of the second holder only. A holder that held nothing releases nothing.
+#[test]
+fn a_shared_group_of_an_entry_is_freed_by_its_last_holder() {
+    let holds = GroupHolds::new(3);
+    assert_eq!(holds.unheld(&[1, 0, 1, 7]), vec![0, 1]);
+    assert_eq!(holds.hold(HolderId(1), &[0, 1]), 2);
+    assert_eq!(holds.unheld(&[1, 2]), vec![2]);
+    assert_eq!(holds.hold(HolderId(2), &[1, 2]), 1);
+    assert_eq!(holds.release(HolderId(1)), Some(vec![0]));
+    assert!(holds.is_held(1));
+    assert_eq!(holds.release(HolderId(1)), None);
+    assert_eq!(holds.release(HolderId(2)), Some(vec![1, 2]));
+    assert!(!holds.forget(HolderId(2)));
+    assert_eq!(holds.unheld(&[0, 1, 2]), vec![0, 1, 2]);
+}
+
+/// The same by name: a pack not held is all unheld; a shared group is freed by its last holder;
+/// `release_on` releases only the packs named, each once, and says the pack's size.
+#[test]
+fn a_shared_group_held_by_name_is_freed_by_its_last_holder() {
+    let size = 3 * GROUP;
+    let (p, q) = (pack("p"), pack("q"));
+    let mut named = NamedHolds::default();
+    assert_eq!(named.unheld(&p, &[2, 0, 2]), vec![0, 2]);
+    named.hold(HolderId(1), &p, size, &[0, 1]).unwrap();
+    named.hold(HolderId(2), &p, size, &[1, 2]).unwrap();
+    named.hold(HolderId(1), &q, GROUP, &[0]).unwrap();
+    assert_eq!(named.unheld(&p, &[0, 1, 2]), Vec::<u32>::new());
+    let on_p = named.release_on(HolderId(1), &[p.clone(), p.clone()]);
+    assert_eq!(
+        on_p,
+        vec![Released {
+            size,
+            freed: vec![0]
+        }]
+    );
+    assert_eq!(on_p[0].bytes(), GROUP);
+    assert!(named.is_held(&q));
+    let rest = named.release(HolderId(2));
+    assert_eq!(
+        rest,
+        vec![Released {
+            size,
+            freed: vec![1, 2]
+        }]
+    );
+    assert_eq!(named.release(HolderId(2)), Vec::new());
+    assert_eq!(named.forget(HolderId(1)), 1);
+    assert!(named.is_empty());
 }

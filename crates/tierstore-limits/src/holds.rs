@@ -1,0 +1,53 @@
+//! Accounts of holds: a resource whose in use is what holders said they will use, held as
+//! reservations, and whose admission limit bounds that in use, not what is held (section 5a.4 of
+//! `docs/design/resource-budgets.md`).
+//!
+//! The disk of the cache is one: what is held of it is the cells and files the cache keeps, which
+//! its own shedder (the evictor) lets go of from 90% of the budget down to 80%; what is in use is
+//! the held groups of cells, charged by the store that keeps the holds as one reservation and
+//! released as the last holder of a group ends. So the holds are admitted against the low mark,
+//! less what the shedder cannot let go of and no hold covers ([`Manager::set_cannot_go`]): the
+//! holds and that together stay under the low mark, and a sweep from the high mark can always
+//! reach it by letting go of what nobody holds. A request refused for want of it is told
+//! `cache_disk: budget N, held N (N in use), needed N`: the limit, all that is held, the holds, and
+//! what the request needed.
+
+use crate::charge::Charge;
+use crate::manager::{Manager, Reservation};
+use crate::resource::Resource;
+use crate::sweep::LOW_PERMILLE;
+
+impl Manager {
+    /// Makes `resource` an account of holds: from now on what is in use of it is what
+    /// reservations hold of it ([`Manager::try_reserve`], [`Manager::admit`], a pool and a draw),
+    /// and only that, since a fixed lease, a listed lease marked in use and a census add to what
+    /// is held alone; and its admission limit is [`LOW_PERMILLE`] of its budget used, less what
+    /// [`Manager::set_cannot_go`] says, and bounds what is in use, not what is held. Call it before
+    /// anything is charged against `resource`. A later [`Manager::set_bound`] may set another
+    /// admission limit.
+    pub fn count_holds(&self, resource: Resource) {
+        self.shared.account(resource).count_holds(LOW_PERMILLE);
+        self.shared.kick();
+    }
+
+    /// A reservation of nothing on this manager: what a holder that gathers reservations of the
+    /// manager into one ([`Reservation::absorb`]) starts from.
+    pub fn empty_reservation(&self) -> Reservation {
+        self.reservation(Charge::EMPTY)
+    }
+
+    /// Whether `resource` is an account of holds ([`Manager::count_holds`]).
+    pub fn counts_holds(&self, resource: Resource) -> bool {
+        self.shared.account(resource).is_holds()
+    }
+
+    /// Sets what of `resource` cannot be let go of and no reservation holds (for the disk of the
+    /// cache: cells being fetched for no holder, files another process has open), read like a
+    /// budget whenever it is measured: the admission limit of `resource` is lowered by it, so that
+    /// what is held in use and it stay within the limit. A raise of the limit is granted to the
+    /// waiting requests it lets fit, as [`Manager::set_budget`] grants it.
+    pub fn set_cannot_go(&self, resource: Resource, n: u64) {
+        self.shared.account(resource).set_cannot_go(n);
+        self.shared.kick();
+    }
+}

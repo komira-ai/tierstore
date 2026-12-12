@@ -24,6 +24,7 @@ use tierstore_fetch_api::list::NodeIndex;
 use tierstore_journal::{CommitPolicy, Committer};
 #[cfg(target_os = "linux")]
 use tierstore_limits::Manager;
+use tierstore_limits::Resource;
 #[cfg(target_os = "linux")]
 use tierstore_metrics::FirstTouch;
 #[cfg(target_os = "linux")]
@@ -75,8 +76,6 @@ pub(in crate::server) struct Served {
     pub clock: ManualClock,
     /// The timer of the trees' mounts: a mount waits for its turn until it passes its deadline.
     pub waits: ManualTimer,
-    /// The cache device of the admission, whose free bytes the test sets.
-    pub free: Arc<Free>,
     /// The directory of the read path, shared with every [`Served::beside`] of these trees.
     dir: Arc<TestDir>,
 }
@@ -155,6 +154,10 @@ impl Served {
             #[cfg(target_os = "linux")]
             Limits::On(manager) => store.with_limits(manager),
         });
+        // The cache's bytes as the read path's process charges them (`large/limits.rs`): an
+        // account of the mounts' holds, whose budget is the cache's.
+        store.limits().count_holds(Resource::CacheDisk);
+        store.limits().set_budget(Resource::CacheDisk, budget);
         let engine = Arc::new(FakeEngine::new());
         let committer = Arc::new(Committer::new(CommitPolicy::default()));
         let registry = Metrics::new("test");
@@ -165,7 +168,6 @@ impl Served {
         #[cfg(target_os = "linux")]
         let touches = registry.first_touch();
         let clock = ManualClock::new();
-        let free = Arc::new(Free(AtomicU64::new(free)));
         let trees = make(ServedParts {
             entries: store.clone(),
             store: store.clone(),
@@ -174,7 +176,7 @@ impl Served {
             upstream: Arc::new(FakeUpstream::new()),
             admission: Admission::new(
                 store.clone(),
-                free.clone(),
+                Arc::new(Free(AtomicU64::new(free))),
                 EvictConfig::new(budget),
                 cache.clone(),
                 store.limits().clone(),
@@ -198,7 +200,6 @@ impl Served {
             touches,
             clock,
             waits,
-            free,
             dir,
         }
     }

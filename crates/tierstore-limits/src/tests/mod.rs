@@ -2,6 +2,8 @@
 //! covered by one binary.
 
 mod charge;
+mod holds;
+mod job;
 mod lease;
 mod list;
 mod noted;

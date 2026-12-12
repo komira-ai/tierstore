@@ -17,12 +17,31 @@ const PROBING: u8 = 1;
 /// The last pass freed nothing: the sweep does not scan again until [`FREE`] is set.
 const STUCK: u8 = 2;
 
+/// How a charge is held: what decides whether it counts in use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum How {
+    /// The charge of an item on the list: held, and in use only as a census or its owner says.
+    Listed,
+    /// A fixed lease, or a listed lease its owner marks in use: in use, except on an account of
+    /// holds ([`Account::count_holds`]), where it is held alone.
+    Fixed,
+    /// What a reservation holds (and a pool, and a grant): in use on every account; on an account
+    /// of holds, a hold.
+    Reserved,
+}
+
 /// The account of one resource.
 ///
 /// `held` is everything charged; `in_use` the part of it that cannot be let go, counted exactly as
 /// reservations and fixed leases come and go; `sampled` the in-use part a census last measured
 /// (items on the list, in use only while something holds them), set whole by
 /// [`Account::set_sampled`]. A charge of an item on the list adds to `held` alone.
+///
+/// An account of holds ([`Account::count_holds`]) counts in use what reservations hold of it, and
+/// nothing else (its fixed leases, marked leases and census add to `held` alone), and its
+/// admission limit bounds that, not `held`: the holds of the disk cache, where what is held is the
+/// cache's cells and files, which its own shedder lets go of, and what is in use is what holders
+/// said they will read.
 pub(crate) struct Account {
     /// The budget as read at start or set since, before the share and the carve-outs.
     budget: AtomicU64,
@@ -32,6 +51,11 @@ pub(crate) struct Account {
     admit: AtomicU32,
     /// The sum of the carve-outs taken from the budget.
     carved: AtomicU64,
+    /// What of the resource the sweep cannot let go of and no reservation holds: taken from the
+    /// admission limit ([`Account::set_cannot_go`]).
+    cannot_go: AtomicU64,
+    /// Whether this is an account of holds.
+    holds: AtomicBool,
     held: AtomicU64,
     in_use: AtomicU64,
     sampled: AtomicU64,
@@ -83,6 +107,8 @@ impl Account {
             share: AtomicU32::new(WHOLE),
             admit: AtomicU32::new(admit.min(WHOLE)),
             carved: AtomicU64::new(0),
+            cannot_go: AtomicU64::new(0),
+            holds: AtomicBool::new(false),
             held: AtomicU64::new(0),
             in_use: AtomicU64::new(0),
             sampled: AtomicU64::new(0),
@@ -119,6 +145,44 @@ impl Account {
         self.unstick();
     }
 
+    /// Makes this an account of holds, whose admission limit is `admit` thousandths of the budget
+    /// used (see the type). Called before anything is charged.
+    pub(crate) fn count_holds(&self, admit: u32) {
+        self.holds.store(true, Ordering::Release);
+        self.set_admit(admit);
+    }
+
+    /// Whether this is an account of holds.
+    pub(crate) fn is_holds(&self) -> bool {
+        self.holds.load(Ordering::Acquire)
+    }
+
+    /// Sets what of the resource cannot be let go of and no reservation holds: the admission limit
+    /// is lowered by it.
+    pub(crate) fn set_cannot_go(&self, n: u64) {
+        self.cannot_go.store(n, Ordering::Release);
+        self.unstick();
+    }
+
+    /// What the admission limit bounds: what is held, or, on an account of holds, what
+    /// reservations hold.
+    fn bounded(&self) -> u64 {
+        if self.is_holds() {
+            self.in_use.load(Ordering::Acquire)
+        } else {
+            self.held()
+        }
+    }
+
+    /// Whether a charge held so counts in use on this account.
+    fn counts_in_use(&self, how: How) -> bool {
+        match how {
+            How::Listed => false,
+            How::Fixed => !self.is_holds(),
+            How::Reserved => true,
+        }
+    }
+
     /// The budget used: the share of the budget, less the carve-outs.
     pub(crate) fn effective(&self) -> u64 {
         let budget = self.budget.load(Ordering::Acquire);
@@ -126,16 +190,25 @@ impl Account {
         permille(budget, share).saturating_sub(self.carved.load(Ordering::Acquire))
     }
 
-    /// The most a reservation may bring `held` to.
+    /// The most a reservation may bring `held` to (on an account of holds, what reservations
+    /// hold): the admission limit's thousandths of the budget used, less what cannot go.
     pub(crate) fn limit(&self) -> u64 {
         permille(self.effective(), self.admit.load(Ordering::Acquire))
+            .saturating_sub(self.cannot_go.load(Ordering::Acquire))
     }
 
-    /// Whether `n` more would keep `held` within the admission limit now.
+    /// Whether `n` more would keep what the limit bounds within it now.
     pub(crate) fn fits(&self, n: u64) -> bool {
-        self.held()
+        self.bounded()
             .checked_add(n)
             .is_some_and(|total| total <= self.limit())
+    }
+
+    /// How much `n` more would take what the limit bounds past it now (0 when it fits).
+    pub(crate) fn short(&self, n: u64) -> u64 {
+        self.bounded()
+            .saturating_add(n)
+            .saturating_sub(self.limit())
     }
 
     /// The numbers of a request for `n` of `resource` that does not fit, as they are now.
@@ -151,6 +224,18 @@ impl Account {
             held,
             needed: n,
             in_use: self.in_use(),
+        }
+    }
+
+    /// The numbers of a request for `n` of an account of holds that did not fit when its
+    /// reservations held `in_use`.
+    fn over_holds(&self, resource: Resource, in_use: u64, n: u64) -> Over {
+        Over {
+            resource,
+            budget: self.limit(),
+            held: self.held(),
+            needed: n,
+            in_use,
         }
     }
 
@@ -188,6 +273,19 @@ impl Account {
         self.mark();
         let limit = self.limit();
         let fit = |held: u64| held.checked_add(n).filter(|&total| total <= limit);
+        if self.is_holds() {
+            // The holds are bounded: they are charged first, then held.
+            return match self
+                .in_use
+                .try_update(Ordering::AcqRel, Ordering::Acquire, fit)
+            {
+                Ok(_) => {
+                    self.held.fetch_add(n, Ordering::AcqRel);
+                    Ok(())
+                }
+                Err(in_use) => Err(self.over_holds(resource, in_use, n)),
+            };
+        }
         match self
             .held
             .try_update(Ordering::AcqRel, Ordering::Acquire, fit)
@@ -202,26 +300,34 @@ impl Account {
         }
     }
 
-    /// Charges `n` whatever the budget: as in use (what a process must keep: an adopted item),
-    /// or, for an item on the list (`listed`), to `held` alone, which also ends a sweep's back-off
-    /// (there is more that could be let go).
-    pub(crate) fn charge(&self, n: u64, listed: bool) {
+    /// Charges `n` whatever the budget, held `how`: as in use (what a process must keep: an
+    /// adopted item), or, when it does not count in use ([`How`]), to `held` alone, which also
+    /// ends a sweep's back-off (there is more that could be let go).
+    pub(crate) fn charge(&self, n: u64, how: How) {
         self.mark();
         self.held.fetch_add(n, Ordering::AcqRel);
-        if listed {
-            self.unstick();
-        } else {
+        if self.counts_in_use(how) {
             self.add_in_use(n);
+        } else {
+            self.unstick();
         }
     }
 
     /// Releases `n` that was charged the same way, without ending a sweep's back-off (a charge
     /// rolled back frees nothing that was held).
-    pub(crate) fn release(&self, n: u64, listed: bool) {
-        if !listed {
+    pub(crate) fn release(&self, n: u64, how: How) {
+        if self.counts_in_use(how) {
             self.in_use.fetch_sub(n, Ordering::AcqRel);
         }
         self.held.fetch_sub(n, Ordering::AcqRel);
+    }
+
+    /// Counts `n` that a reservation held as a fixed lease's from now on: on an account of holds
+    /// it is held alone, no longer in use; on any other it stays in use.
+    pub(crate) fn fix_reserved(&self, n: u64) {
+        if self.is_holds() {
+            self.in_use.fetch_sub(n, Ordering::AcqRel);
+        }
     }
 
     /// What is held now.
@@ -319,8 +425,17 @@ impl Account {
             && freed_nothing
     }
 
-    /// Counts `n` that is held already as in use exactly (`true`), or no longer (`false`): a
-    /// listed lease its owner marks in use, or unmarks.
+    /// Counts `n` of a listed lease its owner marks in use (`true`) or unmarks as in use exactly,
+    /// or no longer, as [`Account::set_exact`] does; on an account of holds, which counts only its
+    /// reservations in use, it changes nothing.
+    pub(crate) fn mark_in_use(&self, n: u64, in_use: bool) {
+        if !self.is_holds() {
+            self.set_exact(n, in_use);
+        }
+    }
+
+    /// Counts `n` that is held already as in use exactly (`true`), or no longer (`false`): what a
+    /// reservation held, made the charge of an item on the list.
     pub(crate) fn set_exact(&self, n: u64, in_use: bool) {
         if in_use {
             self.add_in_use(n);
@@ -334,10 +449,13 @@ impl Account {
         self.peak(exact.saturating_add(self.sampled.load(Ordering::Acquire)));
     }
 
-    /// Sets the sampled in-use part, as a census measured it.
+    /// Sets the sampled in-use part, as a census measured it; on an account of holds, which
+    /// counts only its reservations in use, it stays 0.
     pub(crate) fn set_sampled(&self, n: u64) {
         self.mark();
-        self.sampled.store(n, Ordering::Release);
+        if !self.is_holds() {
+            self.sampled.store(n, Ordering::Release);
+        }
         self.note_peak();
     }
 

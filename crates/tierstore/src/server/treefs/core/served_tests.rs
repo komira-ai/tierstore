@@ -95,7 +95,9 @@ async fn the_first_open_of_a_file_of_a_tree_with_no_session_is_parked_and_opens_
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_open_of_a_tree_the_admission_refuses_is_eio_and_the_tree_stays_known() {
-    let (live, served, _) = known("core-served-refused", Served::new, 0).await;
+    // A cache of 1 byte, whose held limit (0.8 of it) holds no tree.
+    let tiny = |name: &str, _: u64, free: u64| Served::new(name, 1, free);
+    let (live, served, _) = known("core-served-refused", tiny, 1 << 40).await;
     let core = Arc::clone(&live.core);
     let opened = live
         .on_core(move |core_ref| {

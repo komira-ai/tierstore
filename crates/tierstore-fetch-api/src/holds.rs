@@ -14,7 +14,10 @@
 //!
 //! A group is counted once however many holders hold it: a hold says how many of its groups no
 //! holder held before it ([`GroupHolds::hold`], [`NamedHolds::hold`]), and a group stays held
-//! until its last holder ends.
+//! until its last holder ends. A store that charges what is held (section 5a.4) charges each group
+//! at its size ([`group_bytes`]) when its first holder holds it, asking first which groups no
+//! holder holds ([`GroupHolds::unheld`], [`NamedHolds::unheld`]), and releases it when its last
+//! holder ends ([`GroupHolds::release`], [`NamedHolds::release`], [`NamedHolds::release_on`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -22,7 +25,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::entry::EntryError;
 use crate::ids::{HolderId, PackId};
-use crate::page::{GROUP_CELLS, StatePageLayout};
+use crate::page::{CELL_SHIFT, GROUP_CELLS, StatePageLayout};
 
 /// The groups each holder holds.
 type ByHolder = BTreeMap<HolderId, BTreeSet<u32>>;
@@ -31,6 +34,23 @@ type ByHolder = BTreeMap<HolderId, BTreeSet<u32>>;
 /// section is a plain update of a map and its counts).
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The bytes of group `group` of a pack of `size` bytes: a whole group of 16 cells, or what is
+/// left of the pack in its last group; 0 for a group past the pack's end.
+#[must_use]
+pub fn group_bytes(size: u64, group: u32) -> u64 {
+    let whole = u64::from(GROUP_CELLS) << CELL_SHIFT;
+    size.saturating_sub(u64::from(group).saturating_mul(whole))
+        .min(whole)
+}
+
+/// The bytes of `groups` of a pack of `size` bytes, each at [`group_bytes`].
+#[must_use]
+pub fn groups_bytes(size: u64, groups: &[u32]) -> u64 {
+    groups
+        .iter()
+        .fold(0u64, |sum, &g| sum.saturating_add(group_bytes(size, g)))
 }
 
 /// Checks that each of `groups` is a group of `pack`, a pack of `size` bytes: a group past the
@@ -97,14 +117,37 @@ impl GroupHolds {
 
     /// Ends every hold of `holder`: each of its groups has one holder less. Whether it held any.
     pub fn forget(&self, holder: HolderId) -> bool {
-        let Some(groups) = lock(&self.by_holder).remove(&holder) else {
-            return false;
-        };
+        self.release(holder).is_some()
+    }
+
+    /// Ends every hold of `holder`, as [`GroupHolds::forget`] does: the groups it held whose last
+    /// holder it was, which no holder holds now, or `None` when it held none.
+    pub fn release(&self, holder: HolderId) -> Option<Vec<u32>> {
+        let groups = lock(&self.by_holder).remove(&holder)?;
         // Only a group of the entry is ever held, and it was counted when it was.
-        for count in groups.iter().filter_map(|&g| self.counts.get(g as usize)) {
-            count.fetch_sub(1, Ordering::SeqCst);
-        }
-        true
+        let counted = groups
+            .iter()
+            .filter_map(|&g| self.counts.get(g as usize).map(|count| (g, count)));
+        let freed = counted
+            .filter(|(_, count)| count.fetch_sub(1, Ordering::SeqCst) == 1)
+            .map(|(g, _)| g)
+            .collect();
+        Some(freed)
+    }
+
+    /// Which of `groups` (each once, in order) no holder holds now: what a hold of them would hold
+    /// first. A group outside the entry is left out.
+    #[must_use]
+    pub fn unheld(&self, groups: &[u32]) -> Vec<u32> {
+        let wanted: BTreeSet<u32> = groups.iter().copied().collect();
+        wanted
+            .into_iter()
+            .filter(|&g| {
+                self.counts
+                    .get(g as usize)
+                    .is_some_and(|c| c.load(Ordering::SeqCst) == 0)
+            })
+            .collect()
     }
 
     /// Whether a holder holds `group` (`SeqCst`). A group outside the entry is not held.
@@ -179,6 +222,20 @@ impl NamedHolds {
         Ok(u32::try_from(new.len()).unwrap_or(u32::MAX))
     }
 
+    /// Which of `groups` of `pack` (each once, in order) no holder holds by name now: what a
+    /// hold of them would hold first.
+    #[must_use]
+    pub fn unheld(&self, pack: &PackId, groups: &[u32]) -> Vec<u32> {
+        let wanted: BTreeSet<u32> = groups.iter().copied().collect();
+        match self.packs.get(pack) {
+            None => wanted.into_iter().collect(),
+            Some(named) => wanted
+                .into_iter()
+                .filter(|g| !named.by_holder.values().any(|held| held.contains(g)))
+                .collect(),
+        }
+    }
+
     /// Whether a holder holds a group of `pack`.
     #[must_use]
     pub fn is_held(&self, pack: &PackId) -> bool {
@@ -224,13 +281,24 @@ impl NamedHolds {
     /// Ends the holds of `holder` by name of `packs` alone. The number of those packs it held; a
     /// pack named a second time releases nothing.
     pub fn forget_on(&mut self, holder: HolderId, packs: &[PackId]) -> u32 {
-        let mut released = 0;
+        count(&self.release_on(holder, packs))
+    }
+
+    /// Ends every hold of `holder` by name. The number of packs it held.
+    pub fn forget(&mut self, holder: HolderId) -> u32 {
+        count(&self.release(holder))
+    }
+
+    /// Ends the holds of `holder` by name of `packs` alone, as [`NamedHolds::forget_on`] does:
+    /// for each of those packs it held, the pack's size and the groups whose last holder it was.
+    pub fn release_on(&mut self, holder: HolderId, packs: &[PackId]) -> Vec<Released> {
+        let mut released = Vec::new();
         for pack in packs {
             let Some(named) = self.packs.get_mut(pack) else {
                 continue;
             };
-            if named.by_holder.remove(&holder).is_some() {
-                released += 1;
+            if let Some(freed) = named.release(holder) {
+                released.push(freed);
             }
             if named.by_holder.is_empty() {
                 self.packs.remove(pack);
@@ -239,15 +307,53 @@ impl NamedHolds {
         released
     }
 
-    /// Ends every hold of `holder` by name. The number of packs it held.
-    pub fn forget(&mut self, holder: HolderId) -> u32 {
-        let mut released = 0;
+    /// Ends every hold of `holder` by name, as [`NamedHolds::forget`] does: for each pack it held,
+    /// the pack's size and the groups whose last holder it was.
+    pub fn release(&mut self, holder: HolderId) -> Vec<Released> {
+        let mut released = Vec::new();
         self.packs.retain(|_, named| {
-            if named.by_holder.remove(&holder).is_some() {
-                released += 1;
-            }
+            released.extend(named.release(holder));
             !named.by_holder.is_empty()
         });
         released
+    }
+}
+
+/// What a holder's end released of one pack held by name: the pack's size and the groups no
+/// holder holds now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Released {
+    /// The pack's size.
+    pub size: u64,
+    /// The groups whose last holder it was.
+    pub freed: Vec<u32>,
+}
+
+impl Released {
+    /// The bytes of the groups freed ([`groups_bytes`]).
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        groups_bytes(self.size, &self.freed)
+    }
+}
+
+/// How many packs a holder's end released: at most the packs held by name, far fewer than 2^32.
+fn count(released: &[Released]) -> u32 {
+    u32::try_from(released.len()).unwrap_or(u32::MAX)
+}
+
+impl Named {
+    /// Ends the holds of `holder` on this pack: the pack's size and the groups whose last holder
+    /// it was, or `None` when it held none.
+    fn release(&mut self, holder: HolderId) -> Option<Released> {
+        let groups = self.by_holder.remove(&holder)?;
+        let freed = groups
+            .into_iter()
+            .filter(|g| !self.by_holder.values().any(|held| held.contains(g)))
+            .collect();
+        Some(Released {
+            size: self.size,
+            freed,
+        })
     }
 }
