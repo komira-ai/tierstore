@@ -10,9 +10,6 @@ use std::num::NonZeroU32;
 /// that ends it. None when `key` is not under `policy`, has no more than `segments` segments below
 /// it, or one of those segments is empty (`a//b`): such a key is never claimed.
 pub(crate) fn claimable<'k>(policy: &str, segments: NonZeroU32, key: &'k str) -> Option<&'k str> {
-    if !super::CLAIMS {
-        return None;
-    }
     let mut rest = key.strip_prefix(policy)?;
     let mut end = policy.len();
     for _ in 0..segments.get() {

@@ -63,9 +63,6 @@ impl ClaimObject {
     /// The claim object `bytes` hold, checked to be the claim of `prefix` in this release's
     /// format.
     pub(crate) fn read(bytes: &[u8], prefix: &str) -> Result<Self, Unreadable> {
-        if !super::CLAIMS {
-            return Err(Unreadable::Prefix(prefix.to_owned()));
-        }
         let object: Self =
             serde_json::from_slice(bytes).map_err(|why| Unreadable::Json(why.to_string()))?;
         if object.format != FORMAT {

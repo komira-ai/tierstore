@@ -50,10 +50,6 @@ pub(crate) const MAX_CLAIMS: usize = 65_536;
 /// changed.
 pub(crate) const ROUNDS: usize = 8;
 
-/// Whether the claims are taken: not before the change that makes them, which this commit, the
-/// tests first, precedes; every call answers as slice 8 did.
-pub(crate) const CLAIMS: bool = false;
-
 /// The generation a claim asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Asked {
@@ -268,9 +264,6 @@ impl Claims {
 
     /// The generation of the live claim this node holds on `prefix`, if it holds one.
     pub(crate) fn live(&self, prefix: &str) -> Option<u64> {
-        if !CLAIMS {
-            return None;
-        }
         let now = self.boot.now();
         let held = lock(&self.held);
         held.get(prefix)
@@ -305,13 +298,6 @@ impl Claims {
         generation: u64,
         valid_for_ms: u64,
     ) -> Result<(), ClaimError> {
-        if !CLAIMS {
-            return Err(ClaimError::NotHeld {
-                prefix: prefix.to_owned(),
-                generation,
-                held: None,
-            });
-        }
         if self.renewed(prefix, generation, valid_for_ms) {
             self.count(Answered::Renewed);
             return Ok(());
@@ -341,9 +327,6 @@ impl Claims {
         asked: Asked,
         valid_for_ms: u64,
     ) -> Result<u64, ClaimError> {
-        if !CLAIMS {
-            return Err(ClaimError::Unsettled(prefix.to_owned()));
-        }
         let claimed = self.claim_once(prefix, asked, valid_for_ms).await;
         if let Err(ClaimError::Conflict { .. } | ClaimError::Unreadable { .. }) = &claimed {
             self.count(Answered::Refused);

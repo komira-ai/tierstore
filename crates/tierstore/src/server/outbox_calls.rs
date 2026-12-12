@@ -30,8 +30,9 @@
 //! `400 InvalidRequest` for a body that is not the shape. A server that does not know the paths (a
 //! release before this one) answers a signed request to them `404 NoSuchBucket`.
 //!
-//! The claim calls of the node (`claim`, `renew`, `release` and `claims/<prefix>`) are on the same
-//! listener, under the same rules: see `claim_calls`.
+//! The claim calls of the node (`claim`, `claim/renew`, `claim/release` and `claims/<prefix>`) are
+//! on the same listener, under the same rules: see `claim_calls`. They are not
+//! `/_tierstore/v1/release`, the path of a call of earlier releases, which stays a path of no call.
 
 use std::sync::Arc;
 

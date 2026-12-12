@@ -118,9 +118,6 @@ pub(in crate::server) struct OutboxTable {
 /// writes behind has a claimable prefix of the same depth. They are checked before the policies'
 /// levels, so a file's `claim_segments` is judged while `writers = "node"` is still refused.
 pub(in crate::server) fn check_claim_segments(policies: &[Policy]) -> Result<(), ConfigError> {
-    if !crate::server::outbox::claims::CLAIMS {
-        return Ok(());
-    }
     for (at, policy) in policies.iter().enumerate() {
         if policy.claim_segments == Some(0) {
             let why = "must be at least 1: a claimable prefix is the policy's prefix and that many more segments of a key";

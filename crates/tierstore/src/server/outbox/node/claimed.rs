@@ -128,9 +128,6 @@ impl Outbox {
     /// no claim segments (or under none), the live claim on its claimable prefix under one with
     /// them; none when the node holds no live claim on it, or the key has no claimable prefix.
     pub(crate) fn gate_for(&self, key: &str) -> Option<Gate> {
-        if !super::super::claims::CLAIMS {
-            return Some(Gate::Free);
-        }
         let Some(open) = self.open_for(key) else {
             return Some(Gate::Free);
         };

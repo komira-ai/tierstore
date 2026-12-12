@@ -41,9 +41,6 @@ pub(super) fn claim_frame(claim: &HandedClaim) -> Vec<String> {
 
 /// The claim a frame of `lines` passes on: none for a frame that is not a claim frame.
 pub(super) fn handed_claim(lines: &[String]) -> Option<HandedClaim> {
-    if !crate::server::outbox::claims::CLAIMS {
-        return None;
-    }
     let [first, prefix, generation, until] = lines else {
         return None;
     };

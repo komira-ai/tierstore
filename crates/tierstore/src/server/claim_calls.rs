@@ -15,11 +15,11 @@
 //!   generation and the node of the stored claim, which is a higher generation or the same one of
 //!   another node; `409 ClaimUnreadable` when the claim object does not read (it is left as it
 //!   is).
-//! - `POST /_tierstore/v1/renew` with `{"prefix", "generation", "valid_for_ms"}`: moves the
+//! - `POST /_tierstore/v1/claim/renew` with `{"prefix", "generation", "valid_for_ms"}`: moves the
 //!   deadline of the live claim the node holds at that generation, with no request to the
 //!   upstream: `200 {"prefix", "generation"}`, or `409 NotClaimed` when the node does not hold it
 //!   live (a lapsed claim is claimed again).
-//! - `POST /_tierstore/v1/release` with `{"prefix", "generation"}`: ends the claim at once, with no
+//! - `POST /_tierstore/v1/claim/release` with `{"prefix", "generation"}`: ends the claim at once, with no
 //!   request to the upstream; from its answer no write under `p` is answered at `page` or `disk`
 //!   by this node. `200 {"prefix", "generation", "unpassed"}`, `unpassed` the records of this node
 //!   under `p` that have not passed (the next holder waits for them; slice C2 of the design hands
@@ -57,10 +57,10 @@ use crate::server::request::{BoxError, Check, Reader};
 pub(crate) const CLAIM: &str = "/_tierstore/v1/claim";
 
 /// The path of the renewal.
-pub(crate) const RENEW: &str = "/_tierstore/v1/renew";
+pub(crate) const RENEW: &str = "/_tierstore/v1/claim/renew";
 
 /// The path of the release.
-pub(crate) const RELEASE: &str = "/_tierstore/v1/release";
+pub(crate) const RELEASE: &str = "/_tierstore/v1/claim/release";
 
 /// The paths of the claims of the node, each followed by a percent-encoded prefix.
 pub(crate) const CLAIMS: &str = "/_tierstore/v1/claims/";

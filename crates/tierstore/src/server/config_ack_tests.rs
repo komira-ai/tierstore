@@ -148,7 +148,8 @@ fn writers_node_is_refused_while_no_prefix_is_open_to_write_behind() {
 /// `writers = "node"` policy gives the same value (none against a value is a difference), a
 /// difference refused naming both policies, both values and the group; a group that writes
 /// nothing behind may differ. A file whose group agrees is still refused for `writers = "node"`,
-/// as in slice 8: this release opens no prefix from the file.
+/// as in slice 8: this release opens no prefix from the file. A value that is not a count is a
+/// syntax error naming the key.
 #[test]
 fn claim_segments_rules_are_checked_at_load() {
     for (shape, text, at) in shapes() {
@@ -163,6 +164,11 @@ fn claim_segments_rules_are_checked_at_load() {
                 "policy[{at}].claim_segments: must be at least 1: a claimable prefix is the policy's prefix and that many more segments of a key"
             ),
             "{shape}"
+        );
+        let why = refusal(&with_policy(&text, "claim_segments = -1"));
+        assert!(
+            why.contains("claim_segments: not a value this key takes"),
+            "{shape}: {why}"
         );
     }
     let group = |first: &str, second: &str, writers: bool| {

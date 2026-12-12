@@ -176,8 +176,11 @@ impl OutboxIndex {
     /// claimable prefix (`docs/design/write-behind-ownership.md` 4.2 and 7): the records it still
     /// has to copy there. It walks the keys under `prefix`, and keeps no count of its own.
     pub fn records_under(&self, prefix: &str) -> usize {
-        let _ = (&self.keys, prefix);
-        0
+        self.keys
+            .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+            .take_while(|(key, _)| key.starts_with(prefix))
+            .map(|(_, seqs)| seqs.len())
+            .sum()
     }
 
     /// The record `seq`, if it has not passed.
