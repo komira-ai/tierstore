@@ -75,7 +75,6 @@ const ROUTES: &[&str] = &["/healthz", "/metricz", "/readyz", "/usagez"];
 /// The pages that make the statements, from the crate's directory.
 const PAGES: &[&str] = &[
     "docs/configuration.md",
-    "docs/index.md",
     "docs/metrics.md",
     "docs/operations.md",
 ];
@@ -377,8 +376,10 @@ fn page_statements(pages: &Files) -> Vec<String> {
     if !cache_node {
         out.push("docs/configuration.md no longer gives the file of a cache node".into());
     }
-    if !page("docs/index.md").contains("a local cache and a cold tier") {
-        out.push("docs/index.md no longer gives the shape of a local cache and a cold tier".into());
+    if !page("docs/operations.md").contains("A cache node (the file has `[local_cache]`") {
+        out.push(
+            "docs/operations.md no longer says a cache node is a file with [local_cache]".into(),
+        );
     }
     for name in [
         "tierstore_build_info",
@@ -503,9 +504,9 @@ fn claims_page_statements_fails_on_wrong_page() {
             "docs/configuration.md no longer gives",
         ),
         (
-            "docs/index.md",
-            "a local cache and a cold tier",
-            "docs/index.md no longer gives",
+            "docs/operations.md",
+            "A cache node (the file has",
+            "no longer says a cache node is a file with [local_cache]",
         ),
         (
             "docs/metrics.md",

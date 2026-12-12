@@ -78,7 +78,7 @@ npm run held -- site --account <account> --profile <profile> --repo komira-ai/ti
 # 5. the GitHub variables: checks the two environments, prints six `gh variable set` commands; run them
 npm run held -- vars --account <account> --profile <profile> --repo komira-ai/tierstore
 
-# 6. turn publishing on (the workflow's deploy job is skipped until this is `true`)
+# 6. turn publishing on (no workflow reads this variable now: the publish workflow was removed with the TypeScript site)
 gh variable set TIERSTORE_SITE_PUBLISH --body true --repo komira-ai/tierstore
 ```
 
@@ -96,7 +96,8 @@ workflow lint must allow `id-token: write` for that job; until then the releases
 ## Undo
 
 - Stop publishing at once: `gh variable set TIERSTORE_SITE_PUBLISH --body false --repo komira-ai/tierstore`
-  (or delete the variable). The site stays as it is.
+  (or delete the variable). The site stays as it is. No workflow publishes the site now, so the variable changes nothing
+  until a publisher reads it again.
 - Stop the roles being assumed: delete the six variables, or deploy the site stack again after removing a role here.
 - Remove the site stack: `aws cloudformation delete-stack --stack-name tierstore-prod-site --region us-east-1 --profile <profile>`.
   The bucket is **retained** (it holds the releases, which are never deleted by CI); the distribution, certificate, records
