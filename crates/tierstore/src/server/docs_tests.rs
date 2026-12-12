@@ -3,15 +3,16 @@
 //! Every page of `crates/tierstore/docs/` is read, not only the guide's: a flag it names must be
 //! one of the binary's (read from clap, `Args::command().get_arguments()`), a `section.key` it
 //! names must be in the config file's key table, a TOML block must load through the real loader
-//! (or be marked `toml fragment`, which has only its keys checked, or `toml linux`, which must load
-//! on Linux and be refused for the put directory elsewhere: see `docs_linux_only.rs`), a metric
+//! (or be a fragment, ignored with the reason `fences::FRAGMENT`, which has only its keys checked;
+//! a file that turns on the put directory loads on Linux alone and is refused for it elsewhere: see
+//! `docs_linux_only.rs`), a metric
 //! name must occur in the source, and a block marked `message` must quote text that the source
 //! holds. The other way round, every flag of the binary and every key of the table must be named
 //! by some page. A command a page names must be a verb of the binary (`docs_commands.rs`), and the
 //! files, functions and protocol declarations of the pages that describe the code itself must be
 //! in the repository (`docs_claims_tests.rs`). Every fence line of the pages and of the README
 //! says what the build does with its block (`docs_fences_tests.rs`); a block's language is the
-//! first word of its fence line, and its marks (`fragment`, `linux`) are bare words after it.
+//! first word of its fence line.
 //!
 //! A section titled exactly `Not in a release yet` (a heading of any level; it runs to the next
 //! heading of the same or a higher level) is skipped by the exists-in-code checks: it is where a
@@ -39,7 +40,8 @@ use super::config_testing::{DEFAULTS, loads};
 use super::config_unknown::fields_of;
 use super::treefs::FsTable;
 use keys::FLAGLESS_KEYS;
-use linux_only::judged;
+use links::link;
+use linux_only::{judged, turns_put_on};
 
 #[path = "docs_claims_tests.rs"]
 mod claims;
@@ -49,6 +51,8 @@ mod commands;
 pub(super) mod fences;
 #[path = "docs_keys_testing.rs"]
 mod keys;
+#[path = "docs_links.rs"]
+mod links;
 #[path = "docs_linux_only.rs"]
 mod linux_only;
 
@@ -157,20 +161,20 @@ struct Block {
 }
 
 impl Block {
-    /// The language of the fence line: its first word (`toml` of `toml fragment`).
+    /// The language of the fence line: its first word (`toml` of `toml file=tierstore.toml`).
     fn lang(&self) -> &str {
         self.info.split_whitespace().next().unwrap_or_default()
     }
 
-    /// Whether the block is TOML with the mark `word` on its fence line, read as `fences` reads
-    /// it: a word of the reason of an `ignore` is not a mark.
-    fn toml_marked(&self, word: &str) -> bool {
-        self.lang() == "toml" && fences::read_info(&self.info).is_ok_and(|info| info.has(word))
+    /// Whether the block is a TOML fragment, read as `fences` reads its fence line.
+    fn fragment(&self) -> bool {
+        fences::read_info(&self.info).is_ok_and(|info| info.is_fragment())
     }
 
-    /// Whether the block is the file marked `toml linux`.
+    /// Whether the block is a TOML file that turns the put directory on, which loads on Linux
+    /// alone (`docs_linux_only.rs`).
     fn linux_only(&self) -> bool {
-        self.toml_marked("linux")
+        self.lang() == "toml" && turns_put_on(&self.body)
     }
 }
 
@@ -371,7 +375,7 @@ fn check(docs: &[Doc], code: &Code) -> Vec<String> {
         for block in &page.blocks {
             let at = format!("{name}:{}", block.line);
             let linux_only = block.linux_only();
-            let fragment = block.toml_marked("fragment");
+            let fragment = block.fragment();
             if block.lang() == "toml" {
                 match toml::from_str::<toml::Table>(&block.body) {
                     Err(why) => {
@@ -414,7 +418,7 @@ fn check(docs: &[Doc], code: &Code) -> Vec<String> {
         }
         for (line, text) in &page.prose {
             for target in links_in(text) {
-                link(&format!("{name}:{line}"), &target, &parsed, &mut problems);
+                link(name, *line, &target, &parsed, &mut problems);
             }
         }
     }
@@ -480,30 +484,6 @@ fn quoted(at: &str, line: &str, code: &Code, problems: &mut Vec<String>) {
         if !code.source.contains(part) {
             problems.push(format!("{at}: the message {part:?} is not in the source"));
         }
-    }
-}
-
-/// A link of a page: another page of the docs, with an anchor that its headings make, or an
-/// address on the web (not checked here).
-fn link(at: &str, target: &str, parsed: &[(&Doc, Parsed)], problems: &mut Vec<String>) {
-    if target.contains("://") {
-        return;
-    }
-    let (file, anchor) = target
-        .split_once('#')
-        .map_or((target, None), |(f, a)| (f, Some(a)));
-    let Some((_, page)) = parsed.iter().find(|(doc, _)| doc.name == file) else {
-        if !PENDING_PAGES.contains(&file) {
-            problems.push(format!("{at}: the link {target} names no page of docs/"));
-        }
-        return;
-    };
-    if let Some(anchor) = anchor
-        && !page.slugs.iter().any(|s| s == anchor)
-    {
-        problems.push(format!(
-            "{at}: the link {target} names no heading of {file}"
-        ));
     }
 }
 
@@ -798,7 +778,7 @@ fn a_key_that_is_not_in_the_table_is_found() {
     );
     let block = with_appended(
         "configuration.md",
-        "\n```toml fragment\n[hot_store]\nbudgett = 1\n```\n",
+        "\n```toml ignore (a fragment of a file; only its keys are checked)\n[hot_store]\nbudgett = 1\n```\n",
     );
     assert!(said(
         &check(&block, &code()),
@@ -834,7 +814,10 @@ fn a_toml_file_that_does_not_load_is_found() {
         said(&problems, "the loader refuses the file"),
         "{problems:?}"
     );
-    let fragment = file.replace("```toml\n", "```toml fragment\n");
+    let fragment = file.replace(
+        "```toml\n",
+        "```toml ignore (a fragment of a file; only its keys are checked)\n",
+    );
     let problems = check(&with_appended("configuration.md", &fragment), &code());
     assert!(!said(&problems, "the loader refuses"), "{problems:?}");
 }
@@ -875,6 +858,19 @@ fn a_link_that_names_nothing_is_found() {
     let pending = with_appended("overview.md", "\nSee [x](a-page-no-change-adds.md).\n");
     let problems = check(&pending, &code());
     assert!(!said(&problems, "a-page-no-change-adds.md"), "{problems:?}");
+    // A link is read from its page's directory: from an example, `configure.md` is no page.
+    let below = with_appended("examples/cache-hot-cold.md", "\nSee [x](configure.md).\n");
+    assert!(said(&check(&below, &code()), "configure.md names no page"));
+    let file = "\nSee [x](../../config-examples/none/tierstore.toml) and [y](../../config-examples/storage-node/tierstore.toml).\n";
+    let problems = check(&with_appended("examples/cache-hot-cold.md", file), &code());
+    assert!(
+        said(
+            &problems,
+            "the link ../../config-examples/none/tierstore.toml names no file"
+        ),
+        "{problems:?}"
+    );
+    assert!(!said(&problems, "storage-node"), "{problems:?}");
 }
 
 /// Asserts that a metric name that is only the start of a real one is found.

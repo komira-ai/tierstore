@@ -14,6 +14,7 @@ cargo_workspace(
         "crates/tierstore",
         "crates/tierstore-blackbox",
         "crates/tierstore-budget",
+        "crates/tierstore-docs",
         "crates/tierstore-entry",
         "crates/tierstore-evict",
         "crates/tierstore-examples",
@@ -76,5 +77,16 @@ filegroup(
     srcs = [
         "//src/tierstore_cache:tierstore_cache",
         "//src/tierstore_config:tierstore_config",
+    ],
+)
+
+# The documentation site (crates/tierstore/docs.toml), which the farm lane builds beside `:ci` and `:mojo`
+# (.github/workflows/farm.yml): `dist`, made only once every check of the pages passed (each block that runs, the links,
+# the manifest, the example files), and the marker that `docsite check-dist` passed on it.
+filegroup(
+    name = "docs",
+    srcs = [
+        "//crates/tierstore:docs",
+        "//crates/tierstore:docs_check_dist",
     ],
 )

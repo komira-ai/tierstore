@@ -1,0 +1,4 @@
+load("//:buildrules.bzl", "cargo_package")
+
+# The programs of the documentation's build (Cargo.toml); crates/tierstore/BUCK picks each from `:bin` by its name.
+cargo_package(path = ".")

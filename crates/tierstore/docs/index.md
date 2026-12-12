@@ -17,7 +17,7 @@ Tiers today are directories or S3-compatible stores (MinIO, RustFS, Ceph, AWS S3
 
 The smallest working file has two directories as tiers: a hot one for new objects and a cold one where every object ends up. Save it as `/srv/tierstore/tierstore.toml`:
 
-```toml run group=start
+```toml group=start
 [[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:9000"] }

@@ -1,0 +1,32 @@
+[package]
+name = "tierstore-docs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "The programs the build of the documentation runs over the configuration files it shows: the runner of the TOML blocks of the pages and the test of the example files, each through tierstore's own loader."
+
+# Two programs of `crates/tierstore/docs.toml`'s site (crates/tierstore/BUCK): `tierstore-docs-config`,
+# the runner the build binds to the TOML blocks of the pages (`[code.runner] toml`), and
+# `tierstore-docs-examples`, the test of the files under `crates/tierstore/config-examples` (the
+# `doc_examples` target `examples`). Each forwards to this library, which loads a file as a start
+# loads it (`tierstore::server::cli::Cli::check_config_text`). Neither is released.
+
+[[bin]]
+name = "tierstore-docs-config"
+path = "src/bin/config.rs"
+
+[[bin]]
+name = "tierstore-docs-examples"
+path = "src/bin/examples.rs"
+
+[dependencies]
+tierstore = { workspace = true, features = ["server"] }
+
+[dev-dependencies]
+tierstore-testkit.workspace = true
+
+[lints]
+workspace = true

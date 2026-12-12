@@ -21,7 +21,7 @@ edge hot cold "copy" dashed
 
 ## The file
 
-```toml run group=node
+```toml group=node
 [[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:9300"] }
@@ -88,4 +88,4 @@ aws --endpoint-url http://127.0.0.1:9300 s3api get-object --bucket tierstore --k
 - The cold store must be an S3-compatible store reached over `http://` or `https://` (a MinIO, RustFS or Amazon S3 bucket, say) or a directory. An `https://` store's certificate must be trusted by the system's CA certificates.
 - The cache path may not be the directory of a `dir` tier, nor inside one.
 - A hot tier that is a directory uses tierstore's own flat layout and cannot serve an existing tree of files.
-- The tiers are not tested at the start; the requirements of [operations](operations.md#what-tierstore-requires-of-a-store) are documented, not checked.
+- The tiers are not tested at the start; the requirements of [operations](../operations.md#what-tierstore-requires-of-a-store) are documented, not checked.
