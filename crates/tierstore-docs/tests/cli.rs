@@ -136,8 +136,8 @@ fn a_page_not_written_by_cli_reference_is_refused() {
 
 /// Asserts that a command whose help the program does not print fails the check with status 1,
 /// naming the command: one whose `--help` exits other than 0 (`tierstore-docs-cli extra --help` is
-/// a usage error of the check, status 2), beside one whose help is the page's; and a program that
-/// cannot be run. Catches a page passed while its program prints no help for one of its commands.
+/// a usage error of the check, status 2), beside one whose help is the page's; a program that
+/// cannot be run; and an empty path for it, which has no absolute path. Catches a page passed while its program prints no help for one of its commands.
 #[test]
 fn a_command_whose_help_cannot_be_had_fails() {
     let dir = TestDir::under(env!("CARGO_TARGET_TMPDIR"), "cli-reference-runs");
@@ -165,6 +165,13 @@ fn a_command_whose_help_cannot_be_had_fails() {
             )
         )
     );
+    let (status, out, err) = checked(&[fixture("page.md"), OsString::new()]);
+    assert_eq!((status, out.as_str()), (1, ""));
+    assert!(
+        err.starts_with("tierstore-docs-cli: cannot run : "),
+        "{err}"
+    );
+    assert_eq!(err.lines().count(), 1, "{err}");
 }
 
 /// Asserts the arguments: `--help` alone prints the help on stdout with status 0; no argument,

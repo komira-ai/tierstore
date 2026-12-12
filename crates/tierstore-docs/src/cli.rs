@@ -138,7 +138,9 @@ fn sections(page: &str) -> Result<(String, Vec<Section>), String> {
 /// directory, so that nothing it writes lands beside the page), with a newline at its end as the
 /// page has; or why it printed no help.
 fn help(exe: &Path, words: &[String]) -> Result<String, String> {
-    let run = Command::new(exe)
+    let cannot = |why: std::io::Error| format!("cannot run {}: {why}", exe.display());
+    // Absolute, as the build gives the program by a path from the working directory of the check.
+    let run = Command::new(std::path::absolute(exe).map_err(cannot)?)
         .args(words)
         .arg("--help")
         .env_clear()
@@ -147,7 +149,7 @@ fn help(exe: &Path, words: &[String]) -> Result<String, String> {
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::null())
         .output()
-        .map_err(|why| format!("cannot run {}: {why}", exe.display()))?;
+        .map_err(cannot)?;
     if !run.status.success() {
         return Err(format!("--help ended with {}", run.status));
     }
