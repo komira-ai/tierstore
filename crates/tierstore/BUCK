@@ -5,7 +5,8 @@ load("//:skill_in_dist.bzl", "skill_in_dist")
 
 # What this package reads beyond src/, tests/ and build.rs, which a Buck2 action sees only when
 # declared (a unit sees its own src/, tests/ or build.rs alone). The library's tests include the
-# stored-format fixtures of tests/ and read the crate's docs, the example files the docs link to, the
+# stored-format fixtures of tests/ and read the crate's docs, the sidebar of docs.toml, the site's page
+# copy (site/content) whose statements they hold to the code, the example files the docs link to, the
 # repository's README, the handover design, the packaging and the mount provider's `.proto` they are held to, and the skill's text
 # and the example files it links (skills/, config-examples/), and include the farm's
 # host configurations of tests/live_configs; the integration tests include the benchmarks of
@@ -15,7 +16,9 @@ cargo_package(
     extra_srcs = [
         "config-examples",
         "docs",
+        "docs.toml",
         "examples",
+        "site/content",
         "skills",
         "tests/live_configs",
         "tests/stored_formats/fixtures",
@@ -27,6 +30,20 @@ cargo_package(
 )
 
 # Read by other members (their extra_srcs); exported by reference, so it stays at its path.
+export_file(
+    name = "docs/cookbook",
+    src = "docs/cookbook",
+    mode = "reference",
+    visibility = ["PUBLIC"],
+)
+
+export_file(
+    name = "examples/cookbook",
+    src = "examples/cookbook",
+    mode = "reference",
+    visibility = ["PUBLIC"],
+)
+
 export_file(
     name = "src/server/provider/check",
     src = "src/server/provider/check",
@@ -69,6 +86,16 @@ export_file(
     visibility = ["PUBLIC"],
 )
 
+# The pages of the cookbook (docs.toml, section Examples), one line each, sorted: each page's program, key files and expected output are
+# in examples/cookbook/<page>.
+_COOKBOOK = [
+    "ci-cache",
+    "create-only-puts",
+    "multipart-upload",
+    "put-and-get",
+    "range-reads",
+]
+
 # The documentation site (docs.toml, which says why it is in this package): the checks of the pages of docs/ and of the skill's text
 # (skills/tierstore/skill.md, docs.toml's `[skill]`), the bundle of the skill (`:docs_skill`, `skillbundle assemble`) and the site built
 # behind them with the bundle under skills/, `:docs` (buildrules' rules/docs/README.md, "docs_site"). The tool `tierstore` on the PATH of
@@ -81,15 +108,15 @@ docs_site(
     tools = {"tierstore": ":tierstore_bin"},
     runners = {"tierstore-config": ":check_config"},
     interpreters = {"sh": "buildrules//rules/pins:busybox"},
-    examples = [":examples"],
-    example_roots = ["config-examples"],
+    examples = [":examples"] + [":cookbook_" + page.replace("-", "_") for page in _COOKBOOK],
+    example_roots = ["config-examples", "examples/cookbook"],
     pages = glob(["docs/**/*.md", "skills/**/*.md"]),
     skill = True,
     visibility = ["PUBLIC"],
 )
 
 # The example files of the docs: each example's `check.sh` run by buildrules' busybox `sh` in a copy of its directory, with the node
-# built from this commit as the `tierstore` on its PATH, and what it prints and then its exit status compared with the `expected` file
+# built from this commit as the `tierstore` on its PATH, and what it prints and then its exit status compared with the `expected.txt` file
 # beside it, written by hand (crates/tierstore-docs). The marker exists only when every example matched.
 doc_examples(
     name = "examples",
@@ -114,8 +141,26 @@ skill_in_dist(
     visibility = ["PUBLIC"],
 )
 
+# The examples of the cookbook, one target each, `cookbook_<page>`: the node built from this commit started on the node file of the page, the
+# page's program run against it and what it printed compared with the `expected.txt` beside the program, written by hand (crates/tierstore-docs,
+# `tierstore-docs-cookbook`). The marker exists only when the program printed it.
+[
+    doc_examples(
+        name = "cookbook_" + page.replace("-", "_"),
+        srcs = glob(["examples/cookbook/{}/**".format(page)]) + ["docs/cookbook/{}.md".format(page)],
+        run = ":cookbook_test",
+        args = [
+            "$(location :tierstore_bin)",
+            "crates/tierstore/docs/cookbook/{}.md".format(page),
+            "crates/tierstore/examples/cookbook/" + page,
+        ],
+        exec_compatible_with = ["buildrules//platforms:linux", "buildrules//platforms:x86_64"],
+    )
+    for page in _COOKBOOK
+]
+
 # The programs the site binds, each one binary with RunInfo (program.bzl): the node (crates/tierstore-node, the `tierstore` binary with
-# the `server` feature), the runner of the TOML blocks and the test of the example files (crates/tierstore-docs).
+# the `server` feature), the runner of the TOML blocks, the test of the example files and the test of the cookbook (crates/tierstore-docs).
 program(
     name = "tierstore_bin",
     bins = "//crates/tierstore-node:bin",
@@ -126,6 +171,12 @@ program(
     name = "check_config",
     bins = "//crates/tierstore-docs:bin",
     main = "tierstore-docs-config",
+)
+
+program(
+    name = "cookbook_test",
+    bins = "//crates/tierstore-docs:bin",
+    main = "tierstore-docs-cookbook",
 )
 
 program(

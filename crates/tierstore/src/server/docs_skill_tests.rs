@@ -19,7 +19,7 @@ const SKILL: &str = "skills/tierstore/skill.md";
 const ROOTS: &[&str] = &["docs", "config-examples"];
 
 /// The files of each example, which `crates/tierstore/BUCK`'s `examples` runs by its `check.sh`.
-const EXAMPLE_FILES: &[&str] = &["check.sh", "expected", "tierstore.toml"];
+const EXAMPLE_FILES: &[&str] = &["check.sh", "expected.txt", "tierstore.toml"];
 
 fn crate_dir() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -100,7 +100,7 @@ fn skill_text_links_resolve_in_repo() {
         example_files,
         [
             "config-examples/storage-node/check.sh",
-            "config-examples/storage-node/expected",
+            "config-examples/storage-node/expected.txt",
             "config-examples/storage-node/tierstore.toml",
         ]
     );
@@ -133,7 +133,7 @@ fn every_config_example_has_its_check_and_expected_file() {
             .collect();
         names.sort();
         assert_eq!(names, EXAMPLE_FILES, "{}", dir.display());
-        let expected = read(&dir.join("expected"));
+        let expected = read(&dir.join("expected.txt"));
         assert!(
             expected
                 .lines()
@@ -156,7 +156,7 @@ fn every_config_example_has_its_check_and_expected_file() {
 fn skill_example_bad_key_fails() {
     let dir = crate_dir().join("config-examples/storage-node");
     let text = read(&dir.join("tierstore.toml"));
-    assert_eq!(read(&dir.join("expected")), "exit status: 0\n");
+    assert_eq!(read(&dir.join("expected.txt")), "exit status: 0\n");
     assert_eq!(
         Cli::check_config_text(&text).map_err(|why| why.to_string()),
         Ok(Vec::new())

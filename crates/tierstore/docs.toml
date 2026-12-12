@@ -8,7 +8,9 @@
 # Each TOML block of a page that runs is a whole file, loaded by the runner `tierstore-config` (crates/tierstore-docs) as a start loads
 # it, and refused if it has a key this release does not know; `docs/configure.md` runs `tierstore --config FILE --check-config` itself,
 # with the tool `tierstore`. The files under config-examples/ are tested by the doc_examples target `examples`: each example's check.sh
-# runs that command with the `tierstore` of this commit, and what it prints must be the `expected` file beside it, written by hand.
+# runs that command with the `tierstore` of this commit, and what it prints must be the `expected.txt` file beside it, written by hand.
+# Each example of the cookbook under examples/cookbook/ (its program, its key files and its expected output) is tested by its own
+# doc_examples target, `cookbook_<page>`, which runs the program against the node of the same commit started on the node file of its page.
 #
 # The skill (`[skill]`) is the page skills/tierstore/skill.md of this package, written by hand; `skillbundle assemble` makes the bundle
 # an agent installs from it (`:docs_skill`), and the site carries that bundle under skills/. Its links name pages of docs/ and the files
@@ -47,13 +49,18 @@ pages = [
     "crates/tierstore/docs/update-hook.md",
 ]
 
-# Each example page holds the whole file of its node, which the runner loads.
+# Each example page holds the whole file of its node, which the runner loads. The pages of the cookbook link the program they run.
 [[section]]
 name = "Examples"
 pages = [
     "crates/tierstore/docs/examples/directory-as-bucket.md",
     "crates/tierstore/docs/examples/cache-in-front-of-s3.md",
     "crates/tierstore/docs/examples/cache-hot-cold.md",
+    "crates/tierstore/docs/cookbook/ci-cache.md",
+    "crates/tierstore/docs/cookbook/create-only-puts.md",
+    "crates/tierstore/docs/cookbook/multipart-upload.md",
+    "crates/tierstore/docs/cookbook/put-and-get.md",
+    "crates/tierstore/docs/cookbook/range-reads.md",
 ]
 blocks = "run"
 
@@ -86,7 +93,7 @@ rust = "A client snippet: it needs a crate of its own and the network."
 yaml = "A Prometheus scrape configuration: it needs a live Prometheus."
 
 [examples]
-roots = ["crates/tierstore/config-examples"]
+roots = ["crates/tierstore/config-examples", "crates/tierstore/examples/cookbook"]
 
 [skill]
 name = "tierstore"

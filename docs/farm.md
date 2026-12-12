@@ -23,9 +23,11 @@ the documentation site of `crates/tierstore/docs.toml`, through buildrules' `doc
 site, `dist`, is made only once every block of its pages that runs passed (the TOML blocks loaded by
 `crates/tierstore-docs`, the `sh` blocks run with the `tierstore` built from this commit), every link resolved and
 the `check.sh` of every example of `crates/tierstore/config-examples`, run with that `tierstore`, printed its expected
-file, with the bundle of the skill (`crates/tierstore/skills/tierstore/skill.md`) under `skills/`; `docsite check-dist`
-passed on it, and its `skills/` is the bundle `skillbundle assemble` wrote, byte for byte
-(`:bundle_in_dist_equals_assembled_tree`); `dist` stays in `buck-out` and is published by no build. The summary line must read
+file, each program of the cookbook (`crates/tierstore/examples/cookbook`, one `doc_examples` target `cookbook_<page>`
+each) printed its expected file against the `tierstore` built from this commit, with the bundle of the skill
+(`crates/tierstore/skills/tierstore/skill.md`) under `skills/`; `docsite check-dist` passed on it, and its `skills/` is
+the bundle `skillbundle assemble` wrote, byte for byte (`:bundle_in_dist_equals_assembled_tree`); `dist` stays in
+`buck-out` and is published by no build. The summary line must read
 `Commands: N (cached: N, remote: N, local: 0)`: no action ran on the runner. `farm.yml` first runs
 `cargo xtask farm-check` (`crates/xtask/src/farm.rs`), which refuses to go on without the farm's
 worker property set, then the build through komira's buck2-farm action (below), which fails a

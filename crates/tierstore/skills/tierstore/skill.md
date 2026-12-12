@@ -129,7 +129,7 @@ Exit statuses: 0 clean, 2 a flag or a file it refuses; the others, and every mes
 directory with a budget, and a cold directory, each path relative to the directory tierstore runs in. [check.sh](../../config-examples/storage-node/check.sh)
 writes the key file the file names and runs `tierstore --config tierstore.toml --check-config` on it. Run it with `sh check.sh` in a
 directory that holds both files and a `tierstore` on PATH: what it prints, and then its exit status, are
-[expected](../../config-examples/storage-node/expected). The build of these docs runs that script with the `tierstore` of the same
+[expected.txt](../../config-examples/storage-node/expected.txt). The build of these docs runs that script with the `tierstore` of the same
 commit and fails when its output is not that file, so it is a file the release takes. Replace the paths and the key with yours, and
 check the file again before you start it.
 

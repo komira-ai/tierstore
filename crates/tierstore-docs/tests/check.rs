@@ -135,7 +135,7 @@ fn flags() -> Vec<OsString> {
 }
 
 /// An example directory `name` in `dir`: a `tierstore.toml`, its `check.sh`, and the expected
-/// file `expected` when there is one; the path of its `check.sh`.
+/// file [`EXPECTED`] when there is one; the path of its `check.sh`.
 fn example(dir: &Path, name: &str, expected: Option<&str>) -> OsString {
     write(dir, &format!("{name}/tierstore.toml"), GOOD);
     if let Some(expected) = expected {

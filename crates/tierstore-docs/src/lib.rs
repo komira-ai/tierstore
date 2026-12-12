@@ -1,4 +1,4 @@
-//! The programs the build of the documentation runs over the configuration files it shows
+//! The programs the build of the documentation runs over the files it shows
 //! (`crates/tierstore/docs.toml`, built by `crates/tierstore/BUCK`'s `docs_site`).
 //!
 //! - [`config_block`] (`tierstore-docs-config FILE DIR`) loads a file as a start loads it,
@@ -15,6 +15,10 @@
 //!   the node `TIERSTORE` as the one `tierstore` on its `PATH`, and what it prints (stdout and
 //!   stderr as they came) and then its exit status must equal the [`EXPECTED`] file beside it,
 //!   written by hand. It prints each difference on stderr and exits 1 if there is one.
+//! - [`cookbook()`] (`tierstore-docs-cookbook NODE PAGE DIR`) is the test of one example of the
+//!   cookbook (`crates/tierstore/examples/cookbook`, the `doc_examples` targets `cookbook_*`): the
+//!   node `NODE` started on the node file of the page `PAGE`, the program of the page run against
+//!   it, and what it printed compared with the [`EXPECTED`] file of `DIR`, written by hand.
 //!
 //! The `check.sh` of an example runs the real `tierstore --config FILE --check-config`, which also
 //! reads the key files, as a block of `docs/configure.md` does.
@@ -25,9 +29,14 @@ use std::path::Path;
 
 use tierstore::server::cli::Cli;
 
-/// The name of the file beside each example's [`CHECK`] that holds what it prints and then its
-/// exit status, written by hand.
-pub const EXPECTED: &str = "expected";
+mod cookbook;
+
+pub use cookbook::cookbook;
+
+/// The name of the expected file of each example, written by hand: beside a configuration
+/// example's [`CHECK`], what the script prints and then its exit status; beside a program of the
+/// cookbook, what the program prints.
+pub const EXPECTED: &str = "expected.txt";
 
 /// The name of each example's script: it checks the example's file with the real `tierstore`.
 pub const CHECK: &str = "check.sh";
