@@ -121,6 +121,7 @@ async fn after_a_restart_the_closed_entries_of_a_placed_tree_are_kept_and_the_ot
     let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
     let upstream = holding(&[]);
     let before = stack::start(parts(&root, 64 * MIB, &legacy, &upstream)).unwrap();
+    before.first_take().await;
     let named = written(&before, PACK, 2);
     let other = written(&before, OTHER, 2);
     // A restart starts once the earlier process is gone, whose exit unlocks its entries' data
@@ -133,6 +134,7 @@ async fn after_a_restart_the_closed_entries_of_a_placed_tree_are_kept_and_the_ot
     .await;
     let (rig, _placement) = placed("tsnamed-restart-cache", None).await;
     let after = stack::start(node_parts(&root, MIB, &legacy, &upstream)).unwrap();
+    after.first_take().await;
     assert!(
         whole(&named) && whole(&other),
         "the start removes no closed entry before the placements are read"
@@ -159,6 +161,7 @@ async fn at_a_restart_the_entries_the_earlier_store_still_has_open_are_kept() {
     let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
     let upstream = holding(&[]);
     let before = stack::start(parts(&root, 64 * MIB, &legacy, &upstream)).unwrap();
+    before.first_take().await;
     let named = written(&before, PACK, 2);
     let other = written(&before, OTHER, 2);
     // Held until the end: the earlier store's entries stay open, their data files locked.
@@ -166,6 +169,7 @@ async fn at_a_restart_the_entries_the_earlier_store_still_has_open_are_kept() {
     drop(before);
     let (rig, _placement) = placed("tsnamed-open-cache", None).await;
     let after = stack::start(node_parts(&root, MIB, &legacy, &upstream)).unwrap();
+    after.first_take().await;
     let _trees = trees_of(&rig, &after);
     assert!(after.pass().is_some(), "the restarted node is the evictor");
     assert!(whole(&named), "the entry of a placed tree's pack is kept");
@@ -190,6 +194,7 @@ async fn after_the_hand_over_the_closed_entries_of_a_placed_tree_are_kept_and_th
     let upstream = holding(&[]);
     let (rig, _placement) = placed("tsnamed-hand-cache", None).await;
     let first = stack::start(node_parts(&root, MIB, &legacy, &upstream)).unwrap();
+    first.first_take().await;
     let _trees = trees_of(&rig, &first);
     let named = written(&first, PACK, 2);
     let other = written(&first, OTHER, 2);
@@ -218,6 +223,7 @@ async fn the_packs_of_a_tree_held_by_digest_are_kept_while_its_holder_is_placed(
     let upstream = holding(&[]);
     let (rig, child) = placed("tsnamed-child-cache", None).await;
     let first = stack::start(node_parts(&root, MIB, &legacy, &upstream)).unwrap();
+    first.first_take().await;
     let trees = trees_of(&rig, &first);
     let tree = trees.placement(&child).unwrap().tree;
     trees
@@ -252,6 +258,7 @@ async fn the_packs_of_a_released_or_ended_placement_are_removed() {
         let ttl = Duration::from_secs(60);
         let (rig, placement) = placed("tsnamed-ended-cache", Some(ttl)).await;
         let first = stack::start(node_parts(&root, MIB, &legacy, &upstream)).unwrap();
+        first.first_take().await;
         let trees = trees_of(&rig, &first);
         if ended {
             rig.clock.advance(2 * 60_000);
@@ -278,6 +285,7 @@ async fn once_the_tree_store_is_dropped_every_closed_entry_is_kept() {
     let upstream = holding(&[]);
     let (rig, _placement) = placed("tsnamed-dropped-cache", None).await;
     let first = stack::start(node_parts(&root, MIB, &legacy, &upstream)).unwrap();
+    first.first_take().await;
     drop(trees_of(&rig, &first));
     let named = written(&first, PACK, 2);
     let other = written(&first, OTHER, 2);

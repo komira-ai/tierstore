@@ -48,6 +48,14 @@
 //! there, and a loaded entry that no use checked yet is checked. A release that does not know the
 //! file reads the directory as it always did and leaves the file where it is.
 //!
+//! A start that takes the lock and finds a file that reads but whose stamp `.stage/` no longer
+//! has ([`behind`]: the holder was stopped before it wrote the file again, after a crash) reads
+//! the directory before it returns, unless its caller runs [`LocalCache::hold`] and set
+//! `CacheConfig::defer_take`: then it keeps the lock, opens read-only on the file as a cache
+//! that waits for the lock does, and its first tick takes the write role with that lock, reading
+//! the directory then. Nothing is written to the directory before that read, so no fill meets a
+//! file that a fill of the crashed process left and the file does not hold.
+//!
 //! [`LocalCache::hold`]: super::LocalCache::hold
 
 use std::io::{self, Write as _};
@@ -466,6 +474,14 @@ pub(super) fn load_held(root: &Path, stage: Option<DirStamp>) -> Result<Vec<Save
         Loaded::Read(file) if file.stage.is_some() && file.stage == stage => Ok(file.entries),
         Loaded::Read(_) => Err("a fill ran since it was written".to_owned()),
     }
+}
+
+/// Whether the directory at `root` has a saved index that reads but that [`load_held`] does not
+/// load, as a fill ran since it was written: what a cache whose holder was stopped without its
+/// last write of the file finds. A read-only open loads such a file ([`read`]).
+pub(super) fn behind(root: &Path) -> bool {
+    let stage = stage_stamp(root);
+    matches!(read(root), Loaded::Read(file) if file.stage.is_none() || file.stage != stage)
 }
 
 /// When the file was last written and what the index was then, for [`Inner::save_index`].

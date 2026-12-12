@@ -95,7 +95,7 @@ use std::time::Duration;
 
 use tierstore_entry::PACKS_DIR;
 use tierstore_entry::inproc::InProcStore;
-use tierstore_evict::{Admission, EvictConfig, EvictReport, Evictor, EvictorLock, SleepPause};
+use tierstore_evict::{Admission, EvictConfig, EvictReport, Evictor};
 use tierstore_fetch::timer::TokioTimer;
 use tierstore_fetch::{EngineConfig, EngineParts, FetchEngine, GetKind, Stats};
 use tierstore_fetch_api::clock::{Clock, MonotonicClock};
@@ -216,7 +216,16 @@ pub(crate) struct StackParts {
     /// placements on their packs (a cache node's, whose tree store is opened after the read path:
     /// `trees/named.rs`).
     pub keep_until_named: bool,
+    /// Called by the evictor's first take of the lock, before it counts the entries an earlier
+    /// process left: the tests' gate on that count.
+    #[cfg(test)]
+    pub before_count: Option<BeforeCount>,
 }
+
+/// The tests' gate on the evictor's count of the entries an earlier process left
+/// ([`StackParts::before_count`]).
+#[cfg(test)]
+pub(crate) type BeforeCount = Arc<dyn Fn() + Send + Sync>;
 
 /// The read path, running (see the module).
 pub(crate) struct Stack {
@@ -301,6 +310,8 @@ pub(in crate::server) fn for_cache_node(
         read_buffers: settings.cache.read_buffers,
         limits: super::limits::process(),
         keep_until_named: true,
+        #[cfg(test)]
+        before_count: None,
     })?;
     let shared = device(nearest(&read.root)) == device(nearest(&settings.cache.path));
     attach(cache, &stack, shared);
@@ -567,6 +578,10 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         evictor: Mutex::new(None),
         served: served.clone(),
         leftovers: leftovers.clone(),
+        #[cfg(test)]
+        before_count: parts.before_count,
+        #[cfg(test)]
+        first_take: tokio::sync::watch::Sender::new(false),
     });
     let room: Room = {
         // Weak: the cache that holds the room must not keep the store open past the stack.
@@ -577,10 +592,11 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
             }
         })
     };
-    let is_evictor = evicting.take_lock(&mut None);
-    let space = evicting.disk.space(&evicting.root);
+    // The lock is taken by the evictor's loop, not here: its take counts every entry an earlier
+    // process left in `packs-v2/`, a walk as long as the volume holds entries, and nothing the
+    // start serves waits for it (see `Evicting::first_take`).
     let at_start = (budget, parts.free_floor);
-    super::limits::said_at_start(&cache, store.dir(), at_start, space, is_evictor);
+    super::limits::gauges_at_start(&cache, at_start);
     let passes = Arc::new(Wake::default());
     let committing = {
         let (committer, wake, clock) = (committer.clone(), commits.clone(), parts.clock);
@@ -588,7 +604,14 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
     };
     let passing = {
         let (evicting, wake, every) = (evicting.clone(), passes.clone(), parts.evict_every);
-        move || evict_loop(&evicting, &wake, every)
+        // The loop's lines go where the start's go.
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        move || {
+            tracing::dispatcher::with_default(&dispatch, || {
+                evicting.first_take(at_start);
+                evict_loop(&evicting, &wake, every);
+            });
+        }
     };
     let mut stack = Stack {
         large,
@@ -646,6 +669,9 @@ fn evict_loop(evicting: &Evicting, wake: &Wake, every: Duration) {
         let _ = evicting.pass();
     }
 }
+
+#[path = "evictor_take.rs"]
+mod evictor_take;
 
 impl Stack {
     /// The S3 front's path for large objects over this read path.
@@ -759,6 +785,12 @@ struct Evicting {
     served: Arc<ServedTrees>,
     /// The entries no process has open, which a pass that cannot take the lock still removes.
     leftovers: Arc<Leftovers>,
+    /// The tests' gate on the count of the first take ([`StackParts::before_count`]).
+    #[cfg(test)]
+    before_count: Option<BeforeCount>,
+    /// Whether the first take of the lock has ended ([`Stack::first_take`]).
+    #[cfg(test)]
+    first_take: tokio::sync::watch::Sender<bool>,
 }
 
 impl Evicting {
@@ -802,44 +834,6 @@ impl Evicting {
             let floor = percent_of(space.total, self.free_floor).max(free);
             floor.saturating_sub(space.free)
         })
-    }
-
-    /// Takes the evictor lock if this process does not hold it yet, removing what the entries
-    /// left by an earlier process take past the target when it does: whether it holds it now.
-    /// The listing of the store's entries it takes to count the use is left in `infos`.
-    fn take_lock(&self, infos: &mut Option<Vec<EntryInfo>>) -> bool {
-        let mut evictor = locked(&self.evictor);
-        if evictor.is_some() {
-            return true;
-        }
-        let Ok(lock) = EvictorLock::acquire(&self.root) else {
-            return false;
-        };
-        let left = self.packs.count_left();
-        let used = self.used_of(infos.get_or_insert_with(|| self.store.entries()));
-        let target = self.target_of(used, self.lacking(0));
-        let removed = self.packs.remove_closed(used.saturating_sub(target));
-        tracing::info!(
-            "tierstore: new cache: the evictor, after removing {} entries no process had open \
-             ({} bytes), of {} more an earlier process left that it counted ({} bytes)",
-            removed.entries,
-            removed.bytes,
-            left.entries,
-            left.bytes
-        );
-        *evictor = Some(Evictor::new(
-            self.store.clone(),
-            lock,
-            self.clock.clone(),
-            Arc::new(SleepPause),
-            // No grace window (see the module).
-            EvictConfig {
-                grace_ms: 0,
-                ..EvictConfig::new(self.budget.full())
-            },
-            self.cache.clone(),
-        ));
-        true
     }
 
     /// One pass: the let-go of the entries nothing uses any more, every one once the served trees

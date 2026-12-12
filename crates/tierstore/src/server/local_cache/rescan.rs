@@ -135,25 +135,36 @@ pub(super) fn open_index(
     let started = clock.now();
     if writable {
         // Looked at before `.stage/` is emptied, which changes it.
+        let mut parts = Parts::new(clock, started);
         let stage = saved_index::stage_stamp(root);
         let loaded = saved_index::load_held(root, stage);
+        parts.done("the saved index");
         saved_index::remove_leftovers(root, false);
         pins::remove_earlier_file(root);
         let removed = layout::clear_stage(root)?;
         layout::make_dirs(root, &layout::objects_dir(root))?;
         add(&counters.discarded_at_start, removed);
+        parts.done(".stage/");
         let (index, loaded) = match loaded {
-            Ok(entries) => (saved_index::index_of(entries, true), Ok(())),
+            Ok(entries) => {
+                let index = saved_index::index_of(entries, true);
+                parts.done("the index");
+                (index, Ok(()))
+            }
             Err(why) => {
                 let scanned = layout::scan(root, &config.content_addressed)?;
                 add(&counters.discarded_at_start, scanned.discarded);
+                parts.done("obj/");
                 let found: Vec<Whole> = scanned.found.into_iter().map(Into::into).collect();
                 let partials = extents::scan(config, counters, &found, true);
+                parts.done("extents-v1/");
                 let index = extents::build_index(root, found, partials, &|_| false);
+                parts.done("the index");
                 (index, Err(why))
             }
         };
-        say_opened(root, &index, &loaded, clock.now().saturating_sub(started));
+        let ms = clock.now().saturating_sub(started);
+        say_opened(root, &index, &loaded, ms, &parts.said());
         let written = written_after(&index, loaded.is_ok().then_some(stage), clock.now());
         return Ok(Opened {
             index,
@@ -214,20 +225,61 @@ pub(super) fn written_after(index: &Index, loaded: Option<Option<DirStamp>>, now
 
 /// Says on stderr how a cache that holds its directory read it: the saved index loaded, or the
 /// directory read, and why the saved index was not loaded.
-pub(super) fn say_opened(root: &Path, index: &Index, loaded: &Result<(), String>, ms: u64) {
+pub(super) fn say_opened(
+    root: &Path,
+    index: &Index,
+    loaded: &Result<(), String>,
+    ms: u64,
+    parts: &str,
+) {
     let (objects, extents) = (index.len(), index.partials.len());
     match loaded {
         Ok(()) => tracing::info!(
             "tierstore: local cache at {}: loaded the saved index: {objects} objects and \
-             {extents} entries by extents in {ms} ms; their files are checked at their first use \
-             and behind the serving",
+             {extents} entries by extents in {ms} ms ({parts}); their files are checked at their \
+             first use and behind the serving",
             root.display(),
         ),
         Err(why) => tracing::info!(
             "tierstore: local cache at {}: read the directory: {objects} objects and {extents} \
-             entries by extents in {ms} ms; the saved index was not loaded: {why}",
+             entries by extents in {ms} ms ({parts}); the saved index was not loaded: {why}",
             root.display(),
         ),
+    }
+}
+
+/// The parts of the open of a cache that holds its directory, each with the milliseconds it took
+/// on the clock of the open: what its line on stderr says of where the open's time went.
+struct Parts<'a> {
+    clock: &'a dyn Clock,
+    /// When the part before ended.
+    last: u64,
+    took: Vec<(&'static str, u64)>,
+}
+
+impl<'a> Parts<'a> {
+    /// The parts of an open that began at `started` on `clock`.
+    fn new(clock: &'a dyn Clock, started: u64) -> Self {
+        Self {
+            clock,
+            last: started,
+            took: Vec::new(),
+        }
+    }
+
+    /// Notes that `part` ended now.
+    fn done(&mut self, part: &'static str) {
+        let now = self.clock.now();
+        self.took.push((part, now.saturating_sub(self.last)));
+        self.last = now;
+    }
+
+    /// The parts as the line says them: `<part> <n> ms`, in order, comma separated.
+    fn said(&self) -> String {
+        let each: Vec<String> = (self.took.iter())
+            .map(|(part, ms)| format!("{part} {ms} ms"))
+            .collect();
+        each.join(", ")
     }
 }
 

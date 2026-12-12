@@ -133,6 +133,7 @@ fn parts(root: &Path, legacy: &Path, disk: Arc<dyn Disk>) -> StackParts {
         read_buffers: super::READ_BUFFERS,
         limits: tierstore_limits::Manager::unlimited(),
         keep_until_named: false,
+        before_count: None,
     }
 }
 
@@ -147,7 +148,7 @@ struct Node {
 }
 
 impl Node {
-    fn at_its_floor(name: &str) -> Self {
+    async fn at_its_floor(name: &str) -> Self {
         let mut rig = Rig::with(name, |cache| cache.free_floor = 10);
         let root = rig.config.path.clone();
         let left = left(&root, LEFT);
@@ -160,6 +161,7 @@ impl Node {
         rig.cache = LocalCache::open(config, upstream, volume.clone(), clock).unwrap();
         let legacy = rig.dir.path().join("legacy");
         let stack = stack::start(parts(&root, &legacy, volume.clone())).unwrap();
+        stack.first_take().await;
         assert!(stack.is_evictor());
         assert!(
             left.iter().all(|data| data.exists()),
@@ -189,7 +191,7 @@ impl Node {
 /// while the entries nobody had open took the room.
 #[tokio::test]
 async fn a_fill_refused_for_the_floor_first_removes_the_oldest_entries_an_earlier_process_left() {
-    let node = Node::at_its_floor("leftovers-fill");
+    let node = Node::at_its_floor("leftovers-fill").await;
     let key = "cas/b/kept";
     node.rig.put(key, &pattern(OBJECT)).await;
     assert_eq!(node.rig.get(key).await.unwrap().len(), OBJECT);
@@ -215,7 +217,7 @@ async fn a_fill_refused_for_the_floor_first_removes_the_oldest_entries_an_earlie
 /// holds those it uses), the fill finds the volume short, removes none of them, and is not kept.
 #[tokio::test]
 async fn a_fill_is_refused_when_every_entry_left_is_open_in_another_process() {
-    let node = Node::at_its_floor("leftovers-held");
+    let node = Node::at_its_floor("leftovers-held").await;
     let other = InProcStore::new(&node.rig.config.path, Some(BOOT)).unwrap();
     let held: Vec<_> = (0..LEFT)
         .map(|n| {
@@ -264,6 +266,7 @@ async fn the_leftovers_of_a_read_path_are_removed_only_while_its_stack_runs() {
     let space = Arc::new(FakeDisk::new());
     space.set_space(100 * MIB, 10 * MIB);
     let stack = stack::start(parts(&root, &dir.path().join("legacy"), space.clone())).unwrap();
+    stack.first_take().await;
     let room = stack.leftovers();
     let store = Arc::downgrade(stack.store());
     drop(stack);
@@ -272,6 +275,7 @@ async fn the_leftovers_of_a_read_path_are_removed_only_while_its_stack_runs() {
     room(11 * MIB);
     assert!(data[0].exists(), "kept once the stack is gone");
     let stack = stack::start(parts(&root, &dir.path().join("legacy"), space)).unwrap();
+    stack.first_take().await;
     // The evictor counted it at its start, within its budget and its floor.
     assert!(data[0].exists());
     stack.leftovers()(11 * MIB);
@@ -364,10 +368,12 @@ async fn a_pass_without_the_evictor_lock_removes_entries_no_process_has_open_for
     let roomy = Arc::new(FakeDisk::new());
     roomy.set_space(100 * MIB, 50 * MIB);
     let first = stack::start(parts(&root, &legacy, roomy)).unwrap();
+    first.first_take().await;
     assert!(first.is_evictor());
     let space = Arc::new(FakeDisk::new());
     space.set_space(100 * MIB, 10 * MIB);
     let second = stack::start(parts(&root, &legacy, space.clone())).unwrap();
+    second.first_take().await;
     assert!(!second.is_evictor());
     let data = left(&root, 3);
     assert!(second.pass().is_none());

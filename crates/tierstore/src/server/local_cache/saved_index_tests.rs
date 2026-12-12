@@ -5,8 +5,8 @@ use super::super::extents::table::Object;
 use super::super::layout::{Origin, Whole, stage_dir};
 use super::super::testing::{Rig, until};
 use super::{
-    DirStamp, File, INDEX, Loaded, SAVE_EVERY_MS, Saved, decode, encode, entries_of, in_order,
-    index_of, load_held, read, remove_leftovers, stage_stamp, write,
+    DirStamp, File, INDEX, Loaded, SAVE_EVERY_MS, Saved, behind, decode, encode, entries_of,
+    in_order, index_of, load_held, read, remove_leftovers, stage_stamp, write,
 };
 
 /// A 64-digit name that starts with `first`.
@@ -270,6 +270,26 @@ fn a_holder_loads_the_file_only_with_the_stamp_of_the_stage() {
     );
     assert_eq!(stage_stamp(&rig.dir.path().join("none")), None);
     assert!(stage_dir(root).is_dir());
+}
+
+/// Asserts which directories have a saved index that a fill left behind: none with no file or
+/// with one that does not read, none with one whose stamp `.stage/` still has, and one with a file
+/// of another stamp or of none (it reads, and a holder would not load it).
+#[test]
+fn a_file_is_behind_only_if_it_reads_and_the_stage_moved() {
+    let rig = Rig::new("tscache-index-behind");
+    let root = &rig.config.path;
+    let now = stage_stamp(root);
+    assert!(!behind(root));
+    std::fs::write(root.join(INDEX), b"x").unwrap();
+    assert!(!behind(root));
+    let entries = vec![whole("aa", 1)];
+    write(root, "p", &encode(now, &entries).unwrap(), &|| true).unwrap();
+    assert!(!behind(root));
+    write(root, "p", &encode(Some(STAMP), &entries).unwrap(), &|| true).unwrap();
+    assert!(behind(root));
+    write(root, "p", &encode(None, &entries).unwrap(), &|| true).unwrap();
+    assert!(behind(root));
 }
 
 /// Asserts that the index of a file keeps the order of the file, marks every entry unverified,
