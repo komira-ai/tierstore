@@ -143,7 +143,7 @@ neither. Then:
 
 ```sh
 buck2 build //crates/tierstore-format:test    # one crate's tests
-buck2 build //:ci //:mojo //:docs                     # what farm.yml builds
+buck2 build //:ci //:mojo //:docs             # what farm.yml builds
 buck2 log what-failed                         # the failing actions and their commands
 ```
 
