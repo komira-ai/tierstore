@@ -45,6 +45,11 @@ pub(crate) struct Account {
     adopted: AtomicBool,
     /// Whether a sweep is letting go of items of this resource now (one at a time).
     sweeping: AtomicBool,
+    /// Whether the last pass of the sweep left the resource above the low mark (it stopped at its
+    /// scan cap, or found the rest in use): the next sweep goes on down to the low mark, though
+    /// the resource is under the high mark by then. Ended once a sweep finds it at or below the
+    /// low mark.
+    draining: AtomicBool,
     /// The back-off of the sweep: [`FREE`], [`PROBING`] or [`STUCK`].
     stuck: AtomicU8,
     /// Whether the next crossing of the high mark calls the pressure callback.
@@ -87,6 +92,7 @@ impl Account {
             charged: AtomicBool::new(false),
             adopted: AtomicBool::new(false),
             sweeping: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
             stuck: AtomicU8::new(FREE),
             armed: AtomicBool::new(true),
         }
@@ -267,6 +273,25 @@ impl Account {
     /// Gives the resource back after a sweep.
     pub(crate) fn end_sweep(&self) {
         self.sweeping.store(false, Ordering::Release);
+    }
+
+    /// Whether a sweep lets go of items of this resource: it is above `high` thousandths of the
+    /// budget used, or above `low` while the last pass left it so ([`Account::drained`]). Found
+    /// at or below `low`, the mark the last pass left is ended.
+    pub(crate) fn wants_sweep(&self, high: u32, low: u32) -> bool {
+        if self.above(high) {
+            return true;
+        }
+        if !self.above(low) {
+            self.draining.store(false, Ordering::Release);
+            return false;
+        }
+        self.draining.load(Ordering::Acquire)
+    }
+
+    /// Notes, at the end of a pass of the sweep, whether it left the resource above `low`.
+    pub(crate) fn drained(&self, low: u32) {
+        self.draining.store(self.above(low), Ordering::Release);
     }
 
     /// Notes that a pass begins, so that a trigger during the pass is not lost.

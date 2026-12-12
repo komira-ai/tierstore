@@ -478,7 +478,7 @@ impl InProcStore {
     /// Drops every entry nothing but the store holds (the entries [`Self::let_go_unused`] lets
     /// go), without closing them: no journal is folded, so the call does no file work but the
     /// closing of each entry's descriptors, which unlocks its data file, and a look at the sizes
-    /// of its files (under the map), to count it closed. It is what a crash leaves: the next open
+    /// of its files, to count it closed. It is what a crash leaves: the next open
     /// of a pack replays its journal, whose committed cells come back, and folds it then. The
     /// process an update takes over from calls it while its successor waits for the node's writes
     /// to end, and at each pass of its evictor after that, for the entries in use then; a fold per
@@ -486,24 +486,29 @@ impl InProcStore {
     /// have recorded and the journal does not is lost: the entry's last use since its last fold,
     /// and a failed recheck, which is checked again. How many were dropped.
     ///
-    /// Under the map of entries, so no [`EntryStore::get`] or [`EntryStore::open`] takes a
-    /// reference to an entry between the look and its removal; taken once no let-go (the
-    /// evictor's pass) is closing an entry, so every entry nothing uses is unlocked when it
-    /// returns.
+    /// The entries are taken out of the map under one hold of its lock, once no let-go (the
+    /// evictor's pass) is closing an entry, so no [`EntryStore::get`] or [`EntryStore::open`]
+    /// takes a reference to an entry between the look and its removal; each is then counted
+    /// closed and dropped as a let-go's is, its files looked at with the map unlocked and its pack
+    /// marked closing until then (an open of it waits), so every entry nothing uses is unlocked
+    /// when it returns, and no open or read of another pack waits for the looks.
     pub fn drop_unused(&self) -> usize {
-        let mut map = self.lock_no_closing();
-        let mut dropped = Vec::new();
-        map.open.retain(|_, e| {
-            let keep = !unused(e);
-            if !keep {
-                dropped.push(closed::stem_of(&e.path(FileKind::Data)));
-            }
-            keep
-        });
-        let count = dropped.len();
-        for stem in dropped {
-            let bytes = self.map.files_bytes(&stem);
-            map.closed.close(stem, bytes);
+        let taken: Vec<Taken> = {
+            let mut map = self.lock_no_closing();
+            let packs: Vec<PackId> = map
+                .open
+                .iter()
+                .filter(|(_, e)| unused(e))
+                .map(|(pack, _)| pack.clone())
+                .collect();
+            packs
+                .iter()
+                .filter_map(|pack| take_if(&self.map, &mut map, pack, &|_| true))
+                .collect()
+        };
+        let count = taken.len();
+        for taken in taken {
+            close_taken(&self.map, taken);
         }
         count
     }

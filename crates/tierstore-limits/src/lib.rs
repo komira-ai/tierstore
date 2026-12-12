@@ -19,7 +19,8 @@
 //!   resource above [`HIGH_PERMILLE`] of its budget, down to [`LOW_PERMILLE`]; it never lets go of
 //!   an item in use, moves an item only to the stamp of a later touch (an item it finds in use
 //!   keeps its place), examines at most [`SCAN_CAP`]
-//!   items a pass, and backs off from a resource whose pass freed nothing.
+//!   items a pass (a pass that stops there leaves the resource to the next call, which goes on
+//!   down to the low mark), and backs off from a resource whose pass freed nothing.
 //! - A request that may block is admitted whole: [`Manager::make_room`] lets go of the least
 //!   recently used unused items that hold what it lacks, just enough and [`INLINE_BATCH`] items
 //!   more; [`Manager::reserve`] makes room and charges the whole request, or refuses it with the
