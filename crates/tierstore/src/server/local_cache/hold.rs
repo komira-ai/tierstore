@@ -46,7 +46,7 @@
 //! names are its own). What is left of the window is a whole, valid object that is on the disk
 //! for the moments until that removal, and the staging file of a fill, which is its own.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -193,7 +193,8 @@ impl Read {
     }
 
     /// The index the take makes of what it read, without what `distrust` says no to (the files of
-    /// such an entry by extents are removed), with the pins of the pins file; and what it says.
+    /// such an entry by extents are removed); and what it says. It has no pins: the take carries
+    /// the cache's own into it (`pins::carry`).
     fn index(self, inner: &Inner, removed: u64, distrust: &dyn Fn(&str) -> bool) -> (Index, Said) {
         let root = &inner.config.path;
         match self {
@@ -205,9 +206,7 @@ impl Read {
                     extents::files::remove(root, saved_index::name_of(&saved));
                 }
                 add(&inner.counters.discarded_at_start, removed);
-                let mut index = saved_index::index_of(entries, true);
-                pins::restore(&inner.config, &mut index, &HashMap::new());
-                (index, Ok(()))
+                (saved_index::index_of(entries, true), Ok(()))
             }
             Read::Listed(listed) => {
                 let (listing, found, partials, why) = *listed;
@@ -215,8 +214,7 @@ impl Read {
                     &inner.counters.discarded_at_start,
                     listing.discarded + removed,
                 );
-                let mut index = extents::build_index(root, found, partials, distrust);
-                pins::restore(&inner.config, &mut index, &listing.renamed);
+                let index = extents::build_index(root, found, partials, distrust);
                 (index, Err((listing, why)))
             }
         }
@@ -371,12 +369,11 @@ impl Inner {
         self.config.path.join(LOCK)
     }
 
-    /// One try of the lock, and the writes of the pins file and of the saved index if the cache
-    /// holds the lock and they are due; see [`LocalCache::tick`].
+    /// One try of the lock, and the write of the saved index if the cache holds the lock and it is
+    /// due; see [`LocalCache::tick`].
     pub(super) fn tick(&self) -> io::Result<Tick> {
         let outcome = self.try_lock();
         if matches!(outcome, Ok(Tick::Held | Tick::Took)) {
-            self.save_pins(false);
             self.save_index(false);
         }
         outcome
@@ -452,6 +449,7 @@ impl Inner {
         let stage = saved_index::stage_stamp(root);
         let saved = saved_index::load_held(root, stage);
         saved_index::remove_leftovers(root, false);
+        pins::remove_earlier_file(root);
         let removed = layout::clear_stage(root)?;
         let snapshot = locked(&self.hold.snapshot).take();
         let mut read = match saved {
@@ -488,7 +486,7 @@ impl Inner {
                 let loaded = said.is_ok();
                 let stood = loaded.then_some(stage);
                 *locked(&self.saved) = rescan::written_after(&index, stood, self.clock.now());
-                *locked(&self.index) = index;
+                pins::carry(&mut locked(&self.index), index);
                 *forgotten = Forgotten::default();
                 let _ = self.hold.read_write.swap(true, Ordering::SeqCst);
                 self.reconcile_due.store(loaded, Ordering::SeqCst);
@@ -674,13 +672,14 @@ impl LocalCache {
         }
     }
 
-    /// One try of the lock, and the writes of the pins file and of the saved index when they are
-    /// due, which blocks the thread for as long as the scan it may run, or those writes, take:
+    /// One try of the lock, and the write of the saved index when it is due, which blocks the
+    /// thread for as long as the scan it may run, or that write, takes:
     /// call it from a thread that may block. A cache that holds the lock checks that the lock
     /// file is still the one at the path ([`Tick::Held`], or [`Tick::Lost`] if it is not); a
     /// read-only one tries to take the lock without waiting ([`Tick::Waiting`], or [`Tick::Took`]
     /// after it emptied `.stage/`, read `obj/` again (the directories that changed since its
-    /// open, at its first take) and replaced its index). A cache opened
+    /// open, at its first take) and replaced its index, which keeps the pins it held of the
+    /// objects it still has). A cache opened
     /// with [`open`](Self::open) takes no lock and is always [`Tick::Held`].
     ///
     /// # Errors
@@ -691,7 +690,7 @@ impl LocalCache {
     }
 
     /// Calls [`tick`](Self::tick) every `interval` until `halt` is notified, and then writes the
-    /// pins file, as the cache gives up the lock. A tick runs on a thread of the blocking pool
+    /// saved index, as the cache gives up the lock. A tick runs on a thread of the blocking pool
     /// (the work lane), so nothing waits on the lock inside a request or on the runtime.
     /// What a tick changed, and what went wrong, is said on stderr.
     pub async fn hold(&self, interval: Duration, halt: Arc<Notify>) {
@@ -720,8 +719,7 @@ impl LocalCache {
             #[cfg(test)]
             self.inner.trace_after_tick();
         }
-        // Halted: the cache gives up the lock, and the next holder reads the pins and the index.
-        self.inner.save_pins(true);
+        // Halted: the cache gives up the lock, and the next holder reads the index.
         self.inner.save_index(true);
     }
 }

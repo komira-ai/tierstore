@@ -55,7 +55,7 @@ use crate::server::local_cache::layout::is_digest;
 use crate::server::local_cache::trees::{
     FileSpan, FlatError, MappedLists, MountPlace, MountTree, ReadError, TreeStore, placement_id,
 };
-use crate::server::local_cache::{Blob, FillError, LocalCache, Mode, PinError};
+use crate::server::local_cache::{Blob, FillError, LocalCache, Mode, PinError, Repinning};
 
 #[cfg(any(target_os = "linux", test))]
 use crate::server::local_cache::large::stack::engine_config;
@@ -192,6 +192,12 @@ impl InProcess {
             fetch_timeout,
             pause,
         }
+    }
+
+    /// Defers the cache's eviction until what is given is dropped
+    /// ([`LocalCache::defer_eviction`]).
+    pub(super) fn defer_eviction(&self) -> Repinning {
+        self.cache.defer_eviction()
     }
 
     /// The session of the tree placed at `location` that the cache serves from its read path, if
