@@ -38,12 +38,15 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 mod cells;
 mod charge;
 mod closed;
+#[cfg(test)]
+pub(crate) mod cost;
 mod entry;
 #[cfg(test)]
 pub(crate) mod fold_hooks;
 mod held;
 mod holes;
 pub(crate) mod kind;
+mod map_lock;
 mod pooled;
 mod read;
 mod store;

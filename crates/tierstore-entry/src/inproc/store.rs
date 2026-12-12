@@ -49,7 +49,7 @@ use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 
 use tierstore_fetch_api::entry::{
     Entry, EntryError, EntryInfo, EntrySpec, EntryStore, HolderCounters,
@@ -272,7 +272,7 @@ impl InProcStore {
     /// memory do not fit the manager's budgets makes room or is refused (module docs).
     #[must_use]
     pub fn with_limits(mut self, manager: Manager) -> Self {
-        lock(&self.map.entries).closed.charge_on(manager.clone());
+        self.map.lock().closed.charge_on(manager.clone());
         self.limits = Limits::new(manager, &self.map);
         self
     }
@@ -308,7 +308,7 @@ impl InProcStore {
     /// The entries open now against the store's bound, and the opens refused at it.
     #[must_use]
     pub fn open_counts(&self) -> OpenCounts {
-        let map = lock(&self.map.entries);
+        let map = self.map.lock();
         OpenCounts {
             open: map.open.len() + map.closing.len(),
             limit: self.open_most,
@@ -340,7 +340,7 @@ impl InProcStore {
     /// The entry of `pack` as its concrete type, for the read path ([`InProcEntry::read_at`]).
     #[must_use]
     pub fn entry(&self, pack: &PackId) -> Option<Arc<InProcEntry>> {
-        lock(&self.map.entries).open.get(pack).cloned()
+        self.map.lock().open.get(pack).cloned()
     }
 
     /// The open entries of the object `key`, whatever their roots, in the order of their roots:
@@ -352,7 +352,8 @@ impl InProcStore {
             key: key.clone(),
             root: PackRoot::Digest([0; 32]),
         };
-        lock(&self.map.entries)
+        self.map
+            .lock()
             .open
             .range(first..)
             .take_while(|(pack, _)| pack.key == *key)
@@ -363,7 +364,7 @@ impl InProcStore {
     /// The lock of the map of entries, taken once no let-go is closing an entry: every entry a
     /// let-go took out of the map is closed and its data file unlocked.
     fn lock_no_closing(&self) -> MutexGuard<'_, Entries> {
-        let mut map = lock(&self.map.entries);
+        let mut map = self.map.lock();
         while !map.closing.is_empty() {
             #[cfg(test)]
             self.hooks.saw(Step::AwaitsCloses);
@@ -374,10 +375,7 @@ impl InProcStore {
 
     /// Waits on [`Map::closed`] with `entries`, the lock of the map of entries.
     fn wait_closed<'a>(&self, entries: MutexGuard<'a, Entries>) -> MutexGuard<'a, Entries> {
-        self.map
-            .closed
-            .wait(entries)
-            .unwrap_or_else(PoisonError::into_inner)
+        self.map.wait(entries)
     }
 
     /// Closes every open entry ([`InProcEntry::close`]: a fold of its journal), as the process
@@ -440,7 +438,7 @@ impl InProcStore {
     /// The first error of a close, as [`Self::let_go_unused`].
     pub fn let_go_unused_past(&self, keep: usize, most: usize) -> Result<usize, EntryError> {
         let chosen: Vec<PackId> = {
-            let map = lock(&self.map.entries);
+            let map = self.map.lock();
             let past = map.open.len().saturating_sub(keep);
             let mut chosen: Vec<(u64, PackId)> = map
                 .open
@@ -474,7 +472,7 @@ impl InProcStore {
     /// (no removal came first) and unused: the one reference to the entry is then the one
     /// returned.
     fn take_unused(&self, pack: &PackId) -> Option<Taken> {
-        take_if(&self.map, &mut lock(&self.map.entries), pack, &|_| true)
+        take_if(&self.map, &mut self.map.lock(), pack, &|_| true)
     }
 
     /// Drops every entry nothing but the store holds (the entries [`Self::let_go_unused`] lets
@@ -504,7 +502,7 @@ impl InProcStore {
         });
         let count = dropped.len();
         for stem in dropped {
-            let bytes = closed::files_bytes(&stem);
+            let bytes = self.map.files_bytes(&stem);
             map.closed.close(stem, bytes);
         }
         count
@@ -517,7 +515,7 @@ impl InProcStore {
     /// ([`Self::remove_closed`]).
     #[must_use]
     pub fn closed_bytes(&self) -> u64 {
-        lock(&self.map.entries).closed.bytes()
+        self.map.lock().closed.bytes()
     }
 
     /// Counts closed the entries another process left in the store's directory: each entry whose
@@ -535,7 +533,7 @@ impl InProcStore {
         let _counting = lock(&self.counting);
         let own = self.own();
         let found = closed::unlocked_in(&self.dir, &own);
-        let mut map = lock(&self.map.entries);
+        let mut map = self.map.lock();
         let own = Self::own_in(&map);
         let before: BTreeSet<PathBuf> = map.closed.left_stems().cloned().collect();
         let mut seen = BTreeSet::new();
@@ -556,7 +554,7 @@ impl InProcStore {
 
     /// The stems of the entries the store has open or closed itself.
     fn own(&self) -> BTreeSet<PathBuf> {
-        Self::own_in(&lock(&self.map.entries))
+        Self::own_in(&self.map.lock())
     }
 
     /// The stems of the entries `map` has open or counts closed by this store.
@@ -651,9 +649,9 @@ pub(super) fn take_if(
 /// leaves `closing`, so an open that waits for the pack finds it counted.
 pub(super) fn close_taken(map: &Map, taken: Taken) {
     let stem = closed::stem_of(&taken.entry.path(FileKind::Data));
-    let bytes = closed::files_bytes(&stem);
+    let bytes = map.files_bytes(&stem);
     taken.entry.release_cache_bytes();
-    lock(&map.entries).closed.close(stem, bytes);
+    map.lock().closed.close(stem, bytes);
     drop(taken);
 }
 
@@ -675,7 +673,7 @@ struct Closing {
 
 impl Drop for Closing {
     fn drop(&mut self) {
-        lock(&self.map.entries).closing.remove(&self.pack);
+        self.map.lock().closing.remove(&self.pack);
         self.map.closed.notify_all();
     }
 }
@@ -693,7 +691,7 @@ impl InProcStore {
         let manager = &self.limits.manager.0;
         // The reservation a round of room-making gave, and whether one ran.
         let (mut reserved, mut made_room) = (None, false);
-        let mut map = lock(&self.map.entries);
+        let mut map = self.map.lock();
         let (reservation, layout) = loop {
             while map.closing.contains(&spec.pack) {
                 #[cfg(test)]
@@ -754,7 +752,7 @@ impl InProcStore {
             self.hooks.saw(Step::MakesRoom(spec.pack.clone()));
             reserved = manager.reserve_uncounted(&cost).ok();
             made_room = true;
-            map = lock(&self.map.entries);
+            map = self.map.lock();
         };
         let (dir, stem) = entry_dir(&self.dir, &spec.pack);
         let closed = dir.join(&stem);
@@ -789,7 +787,8 @@ impl EntryStore for InProcStore {
     }
 
     fn get(&self, pack: &PackId) -> Option<Arc<dyn Entry>> {
-        lock(&self.map.entries)
+        self.map
+            .lock()
             .open
             .get(pack)
             .map(|e| e.clone() as Arc<dyn Entry>)
@@ -811,7 +810,7 @@ impl EntryStore for InProcStore {
     /// made durable, and is fetched again after a restart.
     fn remove(&self, pack: &PackId) -> Result<bool, EntryError> {
         let entry = {
-            let mut map = lock(&self.map.entries);
+            let mut map = self.map.lock();
             let btree_map::Entry::Occupied(slot) = map.open.entry(pack.clone()) else {
                 return Ok(false);
             };
@@ -829,7 +828,7 @@ impl EntryStore for InProcStore {
         entry.retire();
         for file in REMOVAL_ORDER {
             if let Err(source) = unlink(&entry.path(file)) {
-                Self::put_open(&mut lock(&self.map.entries), pack.clone(), entry);
+                Self::put_open(&mut self.map.lock(), pack.clone(), entry);
                 return Err(EntryError::Io {
                     pack: pack.clone(),
                     op: "unlink entry file",
@@ -841,15 +840,16 @@ impl EntryStore for InProcStore {
     }
 
     fn packs(&self) -> Vec<PackId> {
-        lock(&self.map.entries).open.keys().cloned().collect()
+        self.map.lock().open.keys().cloned().collect()
     }
 
     fn closed_bytes(&self) -> u64 {
-        lock(&self.map.entries).closed.bytes()
+        self.map.lock().closed.bytes()
     }
 
     fn entries(&self) -> Vec<EntryInfo> {
-        lock(&self.map.entries)
+        self.map
+            .lock()
             .open
             .values()
             .map(|e| EntryInfo {
@@ -880,7 +880,7 @@ impl EntryStore for InProcStore {
         holder: HolderId,
         region: CounterRegion,
     ) -> Result<(), EntryError> {
-        let map = lock(&self.map.entries);
+        let map = self.map.lock();
         let entry = map
             .open
             .get(pack)
@@ -910,7 +910,7 @@ impl EntryStore for InProcStore {
     fn drop_holder(&self, holder: HolderId) -> u32 {
         lock(&self.holders).remove(&holder);
         let (entries, not_open) = {
-            let mut map = lock(&self.map.entries);
+            let mut map = self.map.lock();
             let not_open = map.held.forget(holder);
             (map.open.values().cloned().collect::<Vec<_>>(), not_open)
         };
@@ -931,7 +931,7 @@ impl EntryStore for InProcStore {
     fn drop_holder_on(&self, holder: HolderId, packs: &[PackId]) -> u32 {
         lock(&self.holders).remove(&holder);
         let released = {
-            let mut map = lock(&self.map.entries);
+            let mut map = self.map.lock();
             let not_open = map.held.named.forget_on(holder, packs);
             let released = packs
                 .iter()
@@ -954,7 +954,7 @@ impl EntryStore for InProcStore {
         spec: &EntrySpec,
         groups: &[u32],
     ) -> Result<u32, EntryError> {
-        let mut map = lock(&self.map.entries);
+        let mut map = self.map.lock();
         let Entries { open, held, .. } = &mut *map;
         let Some(entry) = open.get(&spec.pack) else {
             return held.named.hold(holder, &spec.pack, spec.size, groups);
