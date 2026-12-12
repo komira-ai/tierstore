@@ -1,7 +1,8 @@
-//! The programs the build of the documentation runs over the configuration files it shows
-//! (`crates/tierstore/docs.toml`, built by `crates/tierstore/BUCK`'s `docs_site`). Each loads a
-//! file as a start loads it, through [`Cli::check_config_text`], and reads none of the files it
-//! names, so a page's file may name key files and directories of a real host.
+//! The programs the build of the documentation runs over what it shows
+//! (`crates/tierstore/docs.toml`, built by `crates/tierstore/BUCK`'s `docs_site`). The two over
+//! configuration files load a file as a start loads it, through [`Cli::check_config_text`], and
+//! read none of the files it names, so a page's file may name key files and directories of a real
+//! host.
 //!
 //! - [`config_block`] (`tierstore-docs-config FILE DIR`) is the runner the build binds to the
 //!   TOML blocks of the pages (`[code.runner] toml = "tierstore-config"`): docblocks writes a
@@ -13,6 +14,9 @@
 //!   (`crates/tierstore/config-examples`, the `doc_examples` target `examples`): each `FILE` is a
 //!   `tierstore.toml`, and its [`verdict`] must equal the `expected.txt` beside it, written by
 //!   hand. It prints each difference on stderr and exits 1 if there is one.
+//! - [`cli::cli_reference`] (`tierstore-docs-cli PAGE EXE`) is the check of the command reference
+//!   the build writes from the `--help` of `tierstore` (the `doc_examples` target
+//!   `cli_reference`): the help of each command of the page must be the one the program prints.
 //!
 //! The real `tierstore --config FILE --check-config`, which also reads the key files, runs in a
 //! block of `docs/configure.md`, on a file whose key file the block before it writes.
@@ -22,6 +26,8 @@ use std::io::Write;
 use std::path::Path;
 
 use tierstore::server::cli::Cli;
+
+pub mod cli;
 
 /// The name of the expected file beside each example's `tierstore.toml`.
 pub const EXPECTED: &str = "expected.txt";

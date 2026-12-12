@@ -83,6 +83,12 @@ yaml = "A Prometheus scrape configuration: it needs a live Prometheus."
 [examples]
 roots = ["crates/tierstore/config-examples"]
 
+# The command reference, /reference/cli/ and its raw twin reference/cli.md: written by the build from the `--help` of the tool
+# `tierstore`, the program itself and each command its help's `Commands:` block lists, and theirs (buildrules' cli_reference). It is an
+# output of the build, never a file of the tree; a changed help is a changed page.
+[api]
+cli = "tierstore"
+
 [[binding]]
 name = "tierstore"
 kind = "command"

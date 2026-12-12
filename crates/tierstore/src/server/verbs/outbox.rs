@@ -87,7 +87,7 @@ enum Command {
 // The arguments of `outbox list` (a plain comment: the variant's doc is the subcommand's help).
 #[derive(Debug, clap::Args)]
 struct ListArgs {
-    /// The node's configuration file, whose `s3` interface and key the call uses; by default /etc/tierstore/config.toml on Linux and /usr/local/tierstore/etc/tierstore.toml on macOS.
+    /// The node's configuration file, whose `s3` interface and key the call uses; by default the package's node file (on Linux etc/tierstore/config.toml, on macOS usr/local/tierstore/etc/tierstore.toml, each from the root directory).
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
     /// Only the kept records that are conflicts: a create-only copy found other bytes under its key upstream.
@@ -98,7 +98,7 @@ struct ListArgs {
 // The arguments of `outbox drop`.
 #[derive(Debug, clap::Args)]
 struct DropArgs {
-    /// The node's configuration file, whose `s3` interface and key the call uses; by default /etc/tierstore/config.toml on Linux and /usr/local/tierstore/etc/tierstore.toml on macOS.
+    /// The node's configuration file, whose `s3` interface and key the call uses; by default the package's node file (on Linux etc/tierstore/config.toml, on macOS usr/local/tierstore/etc/tierstore.toml, each from the root directory).
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
     /// The sequence number of the record, as `outbox list` shows it.

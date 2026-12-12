@@ -82,10 +82,12 @@ filegroup(
 
 # The documentation site (crates/tierstore/docs.toml), which the farm lane builds beside `:ci` and `:mojo`
 # (.github/workflows/farm.yml): `dist`, made only once every check of the pages passed (each block that runs, the links,
-# the manifest, the example files), and the marker that `docsite check-dist` passed on it.
+# the manifest, the example files), the marker that `docsite check-dist` passed on it, and the marker that the command
+# reference in it is the help of the binary built beside it.
 filegroup(
     name = "docs",
     srcs = [
+        "//crates/tierstore:cli_reference",
         "//crates/tierstore:docs",
         "//crates/tierstore:docs_check_dist",
     ],
