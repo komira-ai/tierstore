@@ -31,16 +31,21 @@ pub const EXPECTED: &str = "expected.txt";
 /// start prints (`tierstore: <message>`); each line ends in a newline.
 #[must_use]
 pub fn verdict(text: &str) -> String {
+    let (status, said) = checked(text);
+    format!("exit {status}\n{said}")
+}
+
+/// The status of a start's check of `text` (0 when it loads, 2 when it is refused) and what the
+/// start prints for it, one line each, each ending in a newline.
+fn checked(text: &str) -> (u8, String) {
     let (status, lines) = match Cli::check_config_text(text) {
         Ok(warnings) => (0, warnings),
         Err(why) => (2, vec![format!("tierstore: {why}")]),
     };
-    let mut out = format!("exit {status}\n");
-    for line in lines {
-        out.push_str(&line);
-        out.push('\n');
-    }
-    out
+    (
+        status,
+        lines.iter().map(|line| format!("{line}\n")).collect(),
+    )
 }
 
 /// `tierstore-docs-config FILE DIR`: the runner of a TOML block, whose text docblocks wrote to
@@ -59,12 +64,11 @@ pub fn config_block(args: &[OsString], stderr: &mut dyn Write) -> u8 {
             return 2;
         }
     };
-    let verdict = verdict(&text);
-    let (status, said) = verdict.split_once('\n').unwrap_or_default();
-    say(stderr, said);
+    let (status, said) = checked(&text);
+    say(stderr, &said);
     match status {
-        "exit 0" if said.is_empty() => 0,
-        "exit 0" => 1,
+        0 if said.is_empty() => 0,
+        0 => 1,
         _ => 2,
     }
 }

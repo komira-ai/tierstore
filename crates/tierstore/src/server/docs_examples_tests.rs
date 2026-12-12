@@ -1,9 +1,9 @@
 //! The examples of the operator guide run through the real configuration loader.
 //!
-//! Every ```` ```toml ```` block of the landing page of the docs (`docs/index.md`), of each
-//! example (`docs/examples/*.md`) and of the configuring guide (`docs/configure.md`) but a
-//! fragment is a whole file, and must load as the start loads it, into the
-//! shape the page says it is. `docs_tests` holds the same pages to the code for flags, keys and
+//! Every ```` ```toml ```` block that is not a fragment, on the landing page of the docs
+//! (`docs/index.md`), each example (`docs/examples/*.md`) and the configuring guide
+//! (`docs/configure.md`), is a whole file, and must load as the start loads it, into the shape the
+//! page says it is. `docs_tests` holds the same pages to the code for flags, keys and
 //! links; this holds the files themselves, so an example cannot go stale when a rule of the loader
 //! changes.
 

@@ -83,9 +83,8 @@ impl Cli {
     /// # Errors
     /// The refusal of a file that is not one of this format, as a start gives it.
     pub fn check_config_text(text: &str) -> Result<Vec<String>, ConfigError> {
+        let table: toml::Table = toml::from_str(text).map_err(|e| syntax(text, &e))?;
         settings_from_text(text, PerRun::default())?;
-        // The loader read the text as a table already, so this reading cannot fail.
-        let table = toml::from_str::<toml::Table>(text).unwrap_or_default();
         Ok(unknown_key_warnings(&table))
     }
 }

@@ -14,7 +14,7 @@ cargo_workspace(
         "crates/tierstore",
         "crates/tierstore-blackbox",
         "crates/tierstore-budget",
-    "crates/tierstore-docs",
+        "crates/tierstore-docs",
         "crates/tierstore-entry",
         "crates/tierstore-evict",
         "crates/tierstore-examples",
