@@ -2,6 +2,7 @@
 //! successor is gone, and the successor's wait for `written` and its take of the write role.
 
 use std::io::{self, Write};
+use std::num::NonZeroU32;
 use std::os::unix::net::UnixStream as StdStream;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -17,7 +18,10 @@ use crate::server::build_info::stderr_log::LineLog;
 use crate::server::local_cache::testing::{Rig, wait_until};
 use crate::server::local_cache::{LocalCache, Mode};
 use crate::server::lock::{Received, try_take};
-use crate::server::outbox::claims::HandedClaim;
+use crate::server::outbox::claims::{Asked, HandedClaim};
+use crate::server::outbox::files::DirLaneFiles;
+use crate::server::outbox::node::{OpenPrefix, Outbox, OutboxSettings};
+use crate::{Backend, Clock, MemoryBackend, Mono, TestClock, TokioSleeper};
 
 /// The length of a predecessor's drain no test reaches.
 const LONG: Duration = Duration::from_secs(3600);
@@ -42,6 +46,43 @@ fn handed(rig: &Rig) -> (LocalCache, Received) {
     old.hand_writes();
     (old, received)
 }
+
+/// The old instance's cache, holding the claim of `wb/t1/` at generation 1 for a minute of a
+/// stepped boot clock at 0 (its outbox, attached while the cache writes, claims a segment below
+/// `wb/`), handed at `ready`, and the descriptor its successor received.
+async fn handed_claiming(rig: &Rig) -> (LocalCache, Received) {
+    let old = rig.locked();
+    let mut settings = OutboxSettings::at(rig.dir.path().join("outbox"), 1 << 20);
+    settings.open = vec![OpenPrefix {
+        prefix: "wb/".to_owned(),
+        order: None,
+        claim_segments: NonZeroU32::new(1),
+    }];
+    settings.state_prefix = Some("state/".to_owned());
+    settings.node = "node-a".to_owned();
+    let store: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+    let files = Arc::new(DirLaneFiles::new(settings.path.clone()));
+    let opened = Outbox::open(
+        files,
+        &settings,
+        Arc::clone(&store),
+        Arc::new(TestClock::new()),
+        Arc::new(TokioSleeper),
+        tierstore_limits::Manager::unlimited(),
+    );
+    let boot: Arc<dyn Clock> = Arc::new(Mono::new());
+    let outbox = opened.unwrap().with_claims(store, boot);
+    let claimed = outbox.claims().claim("wb/t1/", Asked::At(1), MINUTE).await;
+    assert_eq!(claimed.unwrap(), 1);
+    assert!(old.attach_outbox(Arc::new(outbox)));
+    let (path, fd) = old.lock_to_hand().unwrap().unwrap();
+    let received = Received::of(fd, &path).unwrap();
+    old.hand_writes();
+    (old, received)
+}
+
+/// A minute, in milliseconds.
+const MINUTE: u64 = 60_000;
 
 /// Asserts the successor's wait: frames that are not `written` are skipped, `written` ends it,
 /// and a connection that ends instead ends it too, as the end of the instance; the wait for the
@@ -351,6 +392,64 @@ async fn a_written_that_cannot_be_sent_keeps_the_lock_until_the_successor_is_gon
     assert!(!running.is_finished(), "the successor's end is open");
     assert!(try_take(&lock).unwrap().is_none(), "kept for the successor");
     // The successor dies: its descriptor of the lock and its end of the connection close.
+    drop((b, received));
+    within("the unlock", running).await.unwrap();
+    assert!(try_take(&lock).unwrap().is_some(), "free for the next");
+    drop(old);
+}
+
+/// Asserts that the running instance passes on its live claims before `written`: one `claim`
+/// frame for each, with its prefix, generation and deadline, then `written`, and the unlock once
+/// the successor is gone. It would catch an instance whose claims a hand-over drops, or one that
+/// sends them after `written`, when the successor no longer reads them.
+#[tokio::test]
+async fn the_claims_go_to_the_successor_before_written() {
+    let rig = Rig::new("handoff-written-claims");
+    let lock = rig.config.path.join(".lock");
+    let (old, received) = handed_claiming(&rig).await;
+    let (near, far) = pair();
+    let running = tokio::spawn(after_ready(near, old.clone()));
+    let frame = within("the claim", wire::recv(&far)).await.unwrap();
+    let claim = HandedClaim {
+        prefix: "wb/t1/".to_owned(),
+        generation: 1,
+        until: MINUTE,
+    };
+    assert_eq!(frame.lines, claim_frame(&claim));
+    assert_eq!(handed_claim(&frame.lines), Some(claim));
+    let frame = within("written", wire::recv(&far)).await.unwrap();
+    assert_eq!(frame.lines, ["written"]);
+    drop((far, received));
+    within("the unlock", running).await.unwrap();
+    assert!(try_take(&lock).unwrap().is_some(), "free for the next");
+}
+
+/// Asserts that a claim that cannot be sent is said on stderr and the rest are not tried: the
+/// connection's write side is shut, so the claim's send fails, then `written`'s, and the lock is
+/// still kept until the successor is gone. The whole of stderr is asserted.
+#[tokio::test]
+async fn a_claim_that_cannot_be_sent_is_said_and_the_hand_over_goes_on() {
+    let rig = Rig::new("handoff-claim-unsent");
+    let lock = rig.config.path.join(".lock");
+    let (old, received) = handed_claiming(&rig).await;
+    let (a, b) = StdStream::pair().unwrap();
+    a.shutdown(std::net::Shutdown::Write).unwrap();
+    a.set_nonblocking(true).unwrap();
+    let near = UnixStream::from_std(a).unwrap();
+    let stderr = Stderr::default();
+    let _log = set_default(LineLog::new(stderr.clone(), Level::WARN));
+    let running = tokio::spawn(after_ready(near, old.clone()));
+    wait_until("the instance said that written was not sent", || {
+        stderr.text().contains("written was not sent")
+    })
+    .await;
+    assert_eq!(
+        stderr.text(),
+        "tierstore: hand-off: a claim was not passed on (Broken pipe (os error 32))\n\
+         tierstore: hand-off: written was not sent (Broken pipe (os error 32)); the lock is \
+         unlocked once the successor is gone\n"
+    );
+    assert!(try_take(&lock).unwrap().is_none(), "kept for the successor");
     drop((b, received));
     within("the unlock", running).await.unwrap();
     assert!(try_take(&lock).unwrap().is_some(), "free for the next");
