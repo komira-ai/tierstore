@@ -164,63 +164,35 @@ async fn a_second_job_on_the_same_tree_shares_the_pack_holds() {
     assert_eq!(served.trees.reserved(), 0);
 }
 
-/// Asserts that a tree larger than the whole budget is refused `oversize`: the `Mount` answers
-/// `UNAVAILABLE` with the admission's reason, and nothing is held.
+/// Asserts that a tree whose holds need more than the held limit (the low mark, 0.8 of the
+/// cache's budget, with nothing that cannot go) is refused `budget` at once, with the resource
+/// manager's refusal of the bytes of its holds (`cache_disk`): the limit, what is held and in use,
+/// and what was needed; the `Mount` answers `UNAVAILABLE` with it, and nothing is held. Catches a
+/// tree admitted past the low mark, which a sweep could never bring back under it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn reserve_refuses_a_tree_over_the_budget_as_oversize() {
-    let rig = Rig::new("prov-served-oversize").await;
+async fn a_tree_over_the_held_limit_is_refused_budget_with_the_cache_disk_numbers() {
+    let rig = Rig::new("prov-served-held").await;
     let size = pack_size(&rig);
     drop(rig);
-    let (rig, served) = served_rig(
-        "prov-served-oversize-2",
-        TreesConfig::default(),
-        size - 1,
-        1 << 40,
-    )
-    .await;
+    let (rig, served) = served_rig("prov-served-held-2", TreesConfig::default(), size, 1 << 40).await;
     rig.prepared("js.1", 0);
-    let why = ReserveError::Oversize {
-        estimate: size,
-        budget: size - 1,
-    };
-    assert_eq!(rig.provider.mount(source("js.1", 0)).await, refused(&why));
-    // A `Mount` that found the preparation refused begins it again: one refusal or two.
-    assert!(
-        served
-            .cache
-            .admission_refusals_total
-            .with(AdmissionReason::Oversize)
-            .get()
-            >= 1
-    );
-    assert!(served.trees.at(&Rig::place_of("js.1", 0)).is_none());
-    assert_eq!(served.trees.reserved(), 0);
-}
-
-/// Asserts that a tree that fits the budget but not 0.9 of it is refused `budget`, with the resource
-/// manager's refusal of the bytes reserved (`cache_reserved`): its budget, what is held and what
-/// was needed.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn reserve_refuses_a_tree_over_nine_tenths_of_the_budget_as_budget() {
-    let rig = Rig::new("prov-served-budget").await;
-    let size = pack_size(&rig);
-    drop(rig);
-    let (rig, served) = served_rig(
-        "prov-served-budget-2",
-        TreesConfig::default(),
-        size,
-        1 << 40,
-    )
-    .await;
-    rig.prepared("js.1", 0);
-    let why = ReserveError::Budget(Refusal {
-        resource: Resource::CacheReserved,
-        budget: size * 900 / 1000,
+    let refusal = Refusal {
+        resource: Resource::CacheDisk,
+        budget: size * 800 / 1000,
         held: 0,
         needed: size,
         in_use: 0,
         why: Why::Full,
-    });
+    };
+    assert_eq!(
+        refusal.to_string(),
+        format!(
+            "cache_disk: budget {}, held 0 (0 in use), needed {size}: every item that holds it \
+             is in use",
+            size * 800 / 1000
+        )
+    );
+    let why = ReserveError::Budget(refusal);
     assert_eq!(rig.provider.mount(source("js.1", 0)).await, refused(&why));
     // A `Mount` that found the preparation refused begins it again: one refusal or two.
     assert!(
@@ -231,28 +203,8 @@ async fn reserve_refuses_a_tree_over_nine_tenths_of_the_budget_as_budget() {
             .get()
             >= 1
     );
-}
-
-/// Asserts that a tree the cache device cannot give the room for is refused `enospc`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn reserve_refuses_a_tree_the_device_cannot_hold_as_enospc() {
-    let (rig, served) = served_rig("prov-served-enospc", TreesConfig::default(), 1 << 30, 0).await;
-    rig.prepared("js.1", 0);
-    let why = ReserveError::Enospc {
-        estimate: pack_size(&rig),
-        held: 0,
-        available: 0,
-    };
-    assert_eq!(rig.provider.mount(source("js.1", 0)).await, refused(&why));
-    // A `Mount` that found the preparation refused begins it again: one refusal or two.
-    assert!(
-        served
-            .cache
-            .admission_refusals_total
-            .with(AdmissionReason::Enospc)
-            .get()
-            >= 1
-    );
+    assert!(served.trees.at(&Rig::place_of("js.1", 0)).is_none());
+    assert_eq!(served.trees.reserved(), 0);
 }
 
 /// Asserts that a read of the tree that parks while the cells Prepare ensured are not all present

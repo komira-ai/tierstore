@@ -39,10 +39,10 @@ const PER_PACK: u64 = FDS_PER_ENTRY + CLIENT_FDS_PER_PACK;
 const MIB: usize = 1 << 20;
 
 /// A tree as a source holds it: its digest, its manifest and the path of the source.
-struct Listed {
-    digest: TreeDigest,
-    list: Arc<TreeListL2<Vec<u8>>>,
-    path: String,
+pub(super) struct Listed {
+    pub(super) digest: TreeDigest,
+    pub(super) list: Arc<TreeListL2<Vec<u8>>>,
+    pub(super) path: String,
 }
 
 impl Listed {
@@ -60,7 +60,7 @@ impl Listed {
 /// The tree of `packs` files of 10 bytes, each at the start of a pack of its own, `cas/<name>/<i>`,
 /// with a directory `dir` that makes trees of the same packs differ, held by the source
 /// `<name>-<dir>`. Its packs are 1 MiB each, but the pack of `big`, which is its bytes.
-fn tree(name: &str, packs: usize, dir: &str, big: Option<&Pack>) -> Listed {
+pub(super) fn tree(name: &str, packs: usize, dir: &str, big: Option<&Pack>) -> Listed {
     let mode = Mode::new(0o644).expect("a mode");
     let mut entries: Vec<ListEntry> = (0..packs)
         .map(|i| ListEntry {
@@ -125,7 +125,7 @@ async fn mounted(served: &Served, tree: &Listed) -> Arc<Session> {
 }
 
 /// Why a mount failed.
-async fn failed(mounting: JoinHandle<Result<Arc<Session>, ServeError>>) -> ServeError {
+pub(super) async fn failed(mounting: JoinHandle<Result<Arc<Session>, ServeError>>) -> ServeError {
     match mounting.await.expect("the mount ran") {
         Ok(_) => panic!("the tree was mounted"),
         Err(error) => error,
@@ -157,7 +157,7 @@ fn descriptors(manager: &Manager) -> u64 {
 }
 
 /// Whether no entry of any pack of `tree` is open.
-fn none_open(served: &Served, tree: &Listed) -> bool {
+pub(super) fn none_open(served: &Served, tree: &Listed) -> bool {
     tree.packs().iter().all(|p| served.store.entry(p).is_none())
 }
 
@@ -170,7 +170,7 @@ fn holders(served: &Served, tree: &Listed) -> Vec<u32> {
 }
 
 /// Ends the session of `tree`: its source released and the last handle of it dropped.
-fn end(served: &Served, tree: &Listed, session: Arc<Session>) {
+pub(super) fn end(served: &Served, tree: &Listed, session: Arc<Session>) {
     assert!(served.trees.release(&tree.path));
     drop(session);
 }

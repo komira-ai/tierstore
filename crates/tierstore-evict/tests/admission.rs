@@ -24,7 +24,7 @@ use tierstore_evict::{Admission, CacheDevice, EvictConfig, ReserveError, Room, S
 use tierstore_fetch_api::cell::CellState::{Absent, Present};
 use tierstore_fetch_api::entry::{Entry, EntryStore};
 use tierstore_fetch_api::ids::HolderId;
-use tierstore_limits::Resource::{CacheDisk, CacheReserved};
+use tierstore_limits::Resource::{CacheDisk, CacheReserved, Descriptors};
 use tierstore_limits::{Charge, Manager, Refusal, Why};
 use tierstore_metrics::Cache;
 use tierstore_metrics::labels::AdmissionReason;
@@ -870,9 +870,10 @@ fn adopt_refuses_enospc_and_releases_the_reservation() {
     assert_eq!(failing.held_bytes(), 0);
 }
 
-/// Asserts that `count_refusal` counts the manager's refusal of a request for want of
-/// `cache_reserved` as an admission refusal for `budget`, and that of another resource not at all.
-/// Catches mounts refused for the bytes they would hold that the admission's refusals never show.
+/// Asserts that `count_refusal` counts the manager's refusal of a request for want of the bytes it
+/// would hold (`cache_disk`, the holds of a mount, or `cache_reserved`) as an admission refusal for
+/// `budget`, and that of another resource not at all. Catches mounts refused for the bytes they
+/// would hold that the admission's refusals never show.
 #[test]
 fn count_refusal_counts_only_a_refusal_of_the_bytes_as_budget() {
     let (a, m) = admission(TestStore::new(), BUDGET);
@@ -884,8 +885,10 @@ fn count_refusal_counts_only_a_refusal_of_the_bytes_as_budget() {
         in_use: 10,
         why: Why::WaitedOut,
     };
-    a.count_refusal(&refusal(CacheDisk));
+    a.count_refusal(&refusal(Descriptors));
     assert_eq!(refusals(&m, AdmissionReason::Budget), 0);
-    a.count_refusal(&refusal(CacheReserved));
+    a.count_refusal(&refusal(CacheDisk));
     assert_eq!(refusals(&m, AdmissionReason::Budget), 1);
+    a.count_refusal(&refusal(CacheReserved));
+    assert_eq!(refusals(&m, AdmissionReason::Budget), 2);
 }

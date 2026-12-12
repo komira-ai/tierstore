@@ -24,6 +24,7 @@ use tierstore_fetch_api::list::NodeIndex;
 use tierstore_journal::{CommitPolicy, Committer};
 #[cfg(target_os = "linux")]
 use tierstore_limits::Manager;
+use tierstore_limits::Resource;
 #[cfg(target_os = "linux")]
 use tierstore_metrics::FirstTouch;
 #[cfg(target_os = "linux")]
@@ -155,6 +156,10 @@ impl Served {
             #[cfg(target_os = "linux")]
             Limits::On(manager) => store.with_limits(manager),
         });
+        // The cache's bytes as the read path's process charges them (`large/limits.rs`): an
+        // account of the mounts' holds, whose budget is the cache's.
+        store.limits().count_holds(Resource::CacheDisk);
+        store.limits().set_budget(Resource::CacheDisk, budget);
         let engine = Arc::new(FakeEngine::new());
         let committer = Arc::new(Committer::new(CommitPolicy::default()));
         let registry = Metrics::new("test");
