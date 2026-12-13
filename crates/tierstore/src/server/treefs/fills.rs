@@ -8,10 +8,9 @@ use std::time::Duration;
 use tokio::runtime::Handle;
 
 use crate::server::local_cache::LocalCache;
-use crate::server::local_cache::TreeFilled;
+use crate::server::local_cache::attaches::Attach;
 use crate::server::local_cache::attaches::commits::PutCommit;
 use crate::server::local_cache::attaches::runs::{RunAttach, RunDetach};
-use crate::server::local_cache::attaches::{Attach, Fetches, Levels};
 use crate::server::local_cache::descriptors::Descriptors;
 use crate::server::local_cache::fs_bounds::FsBounds;
 use crate::server::local_cache::fs_holders::HolderReport;
@@ -57,7 +56,7 @@ pub(super) fn lacks_descriptors(error: &std::io::Error) -> Option<i32> {
         .then(|| errno.raw_os_error())
 }
 
-/// When a request is to be answered by, on a clock: what the fills of one tree's manifests share.
+/// When a request is to be answered by, on a clock.
 #[derive(Clone, Copy)]
 pub(super) struct Until<'a> {
     /// The clock the end is on.
@@ -73,10 +72,6 @@ impl Until<'_> {
     }
 }
 
-/// The answer to a fill that did not put the blob in the cache: the words of the cache
-/// (`upstream 404`, `mismatch`, `no space`, ...), or that it gave no answer.
-pub(super) type FillFailure = String;
-
 /// Where the mount reads the tree of a placement from.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum PlacedTree {
@@ -87,7 +82,7 @@ pub(super) enum PlacedTree {
         /// The fs locations of the placement.
         paths: Vec<String>,
     },
-    /// The tree, flattened.
+    /// The tree, flattened by the tree store.
     Flat(FlatTree),
 }
 
@@ -142,10 +137,6 @@ pub(super) enum Report {
     Started(String),
     /// A lookup attached a tree, or could not (`local_cache/attaches.rs`).
     Attached(Attach),
-    /// Where the manifests of a read of a tree came from (`local_cache/attaches.rs`).
-    Fetched(Fetches),
-    /// The levels of a read of a tree and its rounds of fills (`local_cache/attaches.rs`).
-    Levels(Levels),
     /// The sizes of the maps and permits the core bounds (`local_cache/fs_bounds.rs`).
     Bounds(FsBounds),
     /// The cache files the mount holds open (`local_cache/descriptors.rs`).
@@ -166,13 +157,4 @@ pub(super) enum Report {
     RunDetached(RunDetach),
     /// A commit of the put directory, and its parts (`local_cache/commits.rs`).
     PutCommitted(PutCommit),
-}
-
-/// What the cache answered to a fill of a tree's new manifests (`local_cache/tree_fill.rs`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum TreeAnswer {
-    /// It filled them: what it did, on its clock.
-    Filled(TreeFilled),
-    /// It did not fill them all: why, in the cache's words or the request's.
-    Failed(String),
 }

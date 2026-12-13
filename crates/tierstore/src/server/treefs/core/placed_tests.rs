@@ -10,7 +10,7 @@ use super::{dir_ino, key_of};
 use crate::server::local_cache::trees::testing::Bench;
 use crate::server::local_cache::trees::testing::{built, fs_at};
 use crate::server::local_cache::trees::{CreateRequest, Created};
-use crate::server::local_cache::{Mode, Tick, blob_path};
+use crate::server::local_cache::{Mode, Tick, entry_path};
 use crate::server::treefs::backing::{FILE, Saved};
 use crate::server::treefs::core::{AttachError, Core, Entry, Errno, Kind, Looked, Opened};
 use crate::server::treefs::ino;
@@ -126,7 +126,7 @@ async fn fs_core_reads_created_tree_without_manifest() {
     let manifest = format!("cas/l/{}", created.tree);
     assert_eq!(live.bench.rig.upstream.calls_on(Op::Get, &manifest), 0);
     for (sha, _, _) in &live.bench.pack.blobs {
-        assert!(!blob_path(&live.bench.rig.config.path, sha).exists());
+        assert!(!entry_path(&live.bench.rig.config.path, &format!("cas/l/{sha}")).exists());
     }
 }
 
@@ -378,7 +378,9 @@ async fn a_placed_file_that_cannot_be_filled_fails_its_open() {
 
 /// Asserts that, for a core that calls the cache in process, while the cache stays read-only
 /// (another process holds the lock of its directory) for the whole of `fs.fetch_timeout`, a lookup
-/// of a name that could be a location is `EIO`, while the names of the mount are `ENOENT`.
+/// of a name that could be a location is `EIO`, while the names of the mount, and a name that
+/// cannot be a location (one with a newline, `..`), are `ENOENT`: those are answered with no ask
+/// of the node, which would have been `EIO`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lookup_while_the_cache_stays_read_only_is_an_io_error_except_for_names_of_the_mount() {
     let read_only = |bench: &Bench| {
@@ -391,6 +393,8 @@ async fn a_lookup_while_the_cache_stays_read_only_is_an_io_error_except_for_name
         assert_eq!(core.lookup(ino::ROOT, "jobs"), Err(Errno::Io));
         assert_eq!(core.lookup(ino::ROOT, "views"), Err(Errno::NoEnt));
         assert_eq!(core.lookup(ino::ROOT, "put"), Err(Errno::NoEnt));
+        assert_eq!(core.lookup(ino::ROOT, "a\nb"), Err(Errno::NoEnt));
+        assert_eq!(core.lookup(ino::ROOT, ".."), Err(Errno::NoEnt));
     })
     .await;
 }

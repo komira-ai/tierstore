@@ -76,7 +76,7 @@ fn each_open_is_counted_by_outcome_and_source_in_the_bucket_of_its_span() {
     wire.rig.clock.advance(Duration::from_millis(7_000));
     wire.rig.upstream.permit_verb("fill", 1);
     until(|| wire.fs.parked() == 0);
-    // `bin/tool` is in the cache now, and pinned for the tree: answered on the reader.
+    // `bin/tool` is in the cache now: answered on the reader.
     assert_eq!(hand(&wire, op::OPEN, node(TOOL), &device), Handled::Done);
     let errors: Vec<i32> = locked(&device.0).iter().map(|reply| reply.error).collect();
     assert_eq!(errors, [0, reads(rustix::io::Errno::IO), 0]);
@@ -96,8 +96,8 @@ fn each_open_is_counted_by_outcome_and_source_in_the_bucket_of_its_span() {
 
 /// Asserts that the opens parked behind fills the node holds are counted as waiting from their
 /// arrival, more of them than the fetches have threads, and that the count falls to zero once
-/// the node answers and every one of them is answered: those that asked the node are `filled`,
-/// and those that waited in the queue until the file was in the cache are `cached`.
+/// the node answers and every one of them is answered, each `filled`: every one of them asked the
+/// node for its file's span.
 #[test]
 fn opens_waiting_rise_with_parked_opens_and_fall_to_zero_when_they_are_answered() {
     let wire = Wire::new("nodefs-opens-waiting");
@@ -116,8 +116,7 @@ fn opens_waiting_rise_with_parked_opens_and_fall_to_zero_when_they_are_answered(
     wire.rig.upstream.permit_verb("fill", parked);
     until(|| wire.fs.parked() == 0);
     assert_eq!(opens(&wire).waiting, 0);
-    let filled = FETCHERS.get() as u64;
-    assert_eq!(counts(&wire), [4, filled, 0, 0]);
+    assert_eq!(counts(&wire), [0, parked as u64, 0, 0]);
     assert!(locked(&device.0).iter().all(|reply| reply.error == 0));
 }
 
@@ -162,7 +161,7 @@ fn a_thousand_opens_from_sixteen_threads_are_each_counted_once_and_reported() {
     const THREADS: u64 = 16;
     const OPENS: u64 = 1000;
     let wire = Wire::new("nodefs-opens-lockfree");
-    // `bin/cc` is filled and pinned for the tree: its opens are answered on the reader.
+    // `bin/cc` is filled: its opens are answered on the reader.
     let first = open_out(&wire.ask(op::OPEN, node(CC), &open_in(0))).fh;
     let _ = wire.ask(op::RELEASE, node(CC), &release_in(first));
     let before = counts(&wire);

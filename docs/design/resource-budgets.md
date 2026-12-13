@@ -75,7 +75,7 @@ One process-wide `Manager` (a cheap `Clone` over an `Arc`). Its parts:
   `OutboxRecords`,
   `PutDirs`,
   `StagedFiles`, `CommittedNames`, `S3Connections`, `FrontConnections`, `Placements`, `Sources`,
-  `Attachments`, `TreeSpans`, `TreePins`, `KnownDirs`, `LetGoRecord`, `TreeReads`,
+  `Attachments`, `TreeSpans`, `KnownDirs`, `LetGoRecord`, `TreeReads`,
   `DetachedSlots`, `RecordBytes`, `IdleTreeBytes`, `ConcurrentReadBytes`, `FetchBufferBytes`, and
   `TreeLists`, added last when the mount provider's count of preparations was retired. Its label is
   the `resource` label on `/metricz`.
@@ -452,7 +452,6 @@ stores.
 | `TreeLists` | bytes of the tree lists the mount provider's preparations hold | an eighth of the `Memory` budget, and never under the largest list (256 MiB); or `trees.tree_lists_bytes` (256 MiB to 1 TiB) when the file sets it | a preparation's list whole, by the size the store's answer gives before any of it is read; once admitted, from that admission until its tree is made or refused | always | never | the preparation waits first in, first out, holding nothing of its list, then is refused with the numbers past the queue's bound | per process |
 | `Sources`, `Attachments` | prepared sources (16,384, `trees.max_sources`); attachments of runs to trees (65,536) | as the constants | 1 at `prepare` or `Attachments::add`; start-up charges without a refusal; fixed leases | always | never | the existing errors carry the refusal | per process |
 | `TreeSpans` | spans of one tree | 65,536 for each tree; the account is the highest over the trees | at the existing insert and remove points | as their items | the spans of closed files (`spans.retain(strong_count > 0)` is the kind's let-go) | as today, with the numbers | per process |
-| `TreePins` | pins of one tree | 262,144 for each tree | at the existing insert and remove points | as their items | never | as today, with the numbers | per process |
 | `KnownDirs` | folders the kernel knows | 65,536 | at the existing insert and remove points | as their items | cleared whole at the bound, kept (step 20: the map is a cache of paths found again from the locations, one call to the node's tree store and a hash per directory above a location, no data read, and the live need is a few hundred directories against 65,536); each clear is counted in `tierstore_fs_known_dirs_cleared_total` | as today, with the numbers | per process |
 | `LetGoRecord` | records of folders let go of | 524,288 | at the existing insert and remove points | as their items | as today | as today, with the numbers | per process |
 | `TreeReads` | reads of trees | 32 permits | at the existing acquire and release points | while the read runs | never | as today, with the numbers | per process |

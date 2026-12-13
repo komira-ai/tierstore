@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use super::super::{Core, Errno, Looked};
 use super::{SLOW_READ_MS, STOPPED, said};
-use crate::server::local_cache::manifest_path;
 use crate::server::treefs::core::placed::Unread;
 use crate::server::treefs::core::said::SAY_EVERY_MS;
 use crate::server::treefs::ino;
@@ -43,24 +42,11 @@ fn found(core: &Core, parent: u64, name: &str) -> u64 {
 }
 
 /// Takes the tree of `attached` out of memory, counted exactly: the run detached and the one
-/// lookup of `bin` forgotten. The manifests are taken out of the cache too, so that the next read
-/// has the cache fill each, and the test can hold it there.
+/// lookup of `bin` forgotten. The next read asks the upstream for the manifests again.
 fn out_of_memory(rig: &Rig, bin: u64) {
     assert!(rig.core.detach(RUN).is_some());
     rig.core.forget(bin, 1);
     assert_eq!(rig.core.trees_in_memory(), 0);
-    let manifests: Vec<String> = rig
-        .upstream
-        .built
-        .lock()
-        .unwrap()
-        .manifests
-        .keys()
-        .cloned()
-        .collect();
-    for sha in manifests {
-        std::fs::remove_file(manifest_path(&rig.cache, &sha)).unwrap();
-    }
 }
 
 /// Asks for the attributes of `ino` from `threads` threads at once.
@@ -109,9 +95,8 @@ fn requests_at_once_for_a_tree_out_of_memory_read_it_once() {
         assert_eq!(asked.join().unwrap(), Ok(bin));
     }
     assert_eq!(root_fills(&rig), before + 1);
-    // The one read has the cache fill the two directories below the root, `bin` and `include`,
-    // at once (a level of the tree at a time); four reads would have had four roots in flight.
-    assert!(rig.upstream.most_manifest_fills() <= 2);
+    // The one read asks for the root once; four reads would have had four roots in flight.
+    assert_eq!(rig.upstream.most_manifest_fills(), 1);
     assert_eq!(rig.core.waiting_for_reads(), 0);
     // Read at the attach and once again now.
     assert_eq!(rig.core.times_read(1), 2);
@@ -140,14 +125,13 @@ fn requests_that_waited_for_a_failed_read_fail_with_it_and_the_next_reads_again(
     for asked in asking {
         assert_eq!(asked.join().unwrap(), Err(Errno::Io));
     }
-    // One read, which asked for the root twice: the cache's fill of the tree, which failed, and
-    // the read's own fill of the root, which failed in the same words. Three reads would have
-    // asked six times.
-    assert_eq!(root_fills(&rig), before + 2);
+    // One read, which asked for the root once and failed. Three reads would have asked three
+    // times.
+    assert_eq!(root_fills(&rig), before + 1);
     assert_eq!(rig.core.trees_in_memory(), 0);
     rig.upstream.failing.lock().unwrap().clear();
     assert_eq!(rig.core.getattr(bin).unwrap().attr.ino, bin);
-    assert_eq!(root_fills(&rig), before + 3);
+    assert_eq!(root_fills(&rig), before + 2);
 }
 
 /// Asserts that a lookup counted on a tree that left memory after the caller took it puts the
@@ -360,11 +344,10 @@ fn read_line(rig: &Rig, times: u64, how: &str, why: &str) -> String {
 }
 
 /// A core that has not read the tree numbered 1 in its process (the successor of the rig's, over
-/// the same table), over a cache that has no manifest of it, and where the upstream answers the
-/// root manifest of the tree with `answer`: none for a 404, as for a tree the upstream does not
-/// have.
+/// the same table), where the upstream answers the root manifest of the tree with `answer`: none
+/// for a 404, as for a tree the upstream does not have.
 fn unread_tree(name: &str, answer: Option<&str>) -> (Rig, Arc<Core>) {
-    // With a read path, which a tree whose root manifest is not there is looked for in as a tree
+    // With a read path, which a tree whose root manifest is not there is read through as a tree
     // of folder records (`core/lazy.rs`).
     let (rig, bin) = attached_on(Rig::reading(name, sample()));
     out_of_memory(&rig, bin);
@@ -410,16 +393,13 @@ fn a_tree_that_cannot_be_read_now_is_an_io_error_and_its_first_read_is_said() {
 /// Asserts that a tree that is gone (its root manifest is not upstream) answers `ENOENT` to a
 /// `getattr`, a lookup below its root, an `open` of a file inode of it and a `readdir`, reading it
 /// again for each, and that its first read in the process is said at warn as gone, with the whole
-/// reason (the upstream has neither its root manifest nor a folder record of its digest,
-/// `core/lazy.rs`), and the three after it, at the same time, are not.
+/// reason (the upstream has no folder record of its digest, `core/lazy.rs`), and the three after
+/// it, at the same time, are not.
 #[test]
 fn a_tree_that_is_gone_is_no_entry_everywhere_and_its_first_read_is_said() {
     let (rig, core) = unread_tree("tfs-memory-gone", None);
     let root = rig.upstream.built.lock().unwrap().root.clone();
-    let why = format!(
-        "cannot fetch manifest {root}: upstream 404, and the upstream has no folder record \
-         trees/{root}"
-    );
+    let why = format!("the upstream has no folder record trees/{root}");
     let log = Logged::default();
     let guard = logged(&log, tracing::Level::WARN);
     assert_eq!(core.getattr(root_ino()), Err(Errno::NoEnt));

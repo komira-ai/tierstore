@@ -48,10 +48,12 @@ fn spans(ms: u64, bucket: usize, count: u64) -> Spans {
 }
 
 /// Asserts each kind of open in its exact bucket: the first open of a file the cache does not
-/// hold fills it (`ok`, `filled`, 30 ms: the bucket up to 0.05 s); the next opens of it and of an
-/// empty file find it (`ok`, `cached`, 2 ms and none: the buckets up to 0.002 s and 0.001 s); a
-/// file whose fill fails is `error` and `filled` (7 s: up to 10 s); a directory, refused without
-/// asking the node, is `error` and `cached` (just over 300 s: above the last bound).
+/// hold fills it (`ok`, `filled`, 30 ms: the bucket up to 0.05 s); the next open of it asks the
+/// node again, as no handle of it is open, and is `ok` and `filled` too (2 ms: the bucket up to
+/// 0.002 s); an empty file, answered without asking the node, is `ok` and `cached` (none: the
+/// bucket up to 0.001 s); a file whose fill fails is `error` and `filled` (7 s: up to 10 s); a
+/// directory, refused without asking the node, is `error` and `cached` (just over 300 s: above
+/// the last bound).
 #[test]
 fn each_open_is_counted_by_outcome_and_source_in_the_bucket_of_its_span() {
     let rig = attached("tfs-opens-kinds");
@@ -66,15 +68,15 @@ fn each_open_is_counted_by_outcome_and_source_in_the_bucket_of_its_span() {
     assert!(timed(&rig, EMPTY, 0));
     assert!(!timed(&rig, A_H, 7_000));
     assert!(!timed(&rig, BIN, 300_001));
-    let mut cached = spans(2, 1, 1);
-    cached.buckets[0] = 1;
+    let mut filled = spans(32, 1, 1);
+    filled.buckets[5] = 1;
     let want = Opens {
         mount: "mount-1".to_owned(),
         process: u64::from(std::process::id()),
         waiting: 0,
         spans: [
-            cached,
-            spans(30, 5, 1),
+            spans(0, 0, 1),
+            filled,
             spans(300_001, BUCKETS - 1, 1),
             spans(7_000, 12, 1),
         ],

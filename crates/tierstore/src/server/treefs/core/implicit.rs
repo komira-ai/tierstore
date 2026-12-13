@@ -1,24 +1,21 @@
 //! Trees that resolve on lookup: a lookup of `trees/<digest>` that no run has attached reads the
-//! tree's manifests (the root `<prefix>l/<digest>` through the cache's fill of a manifest, which
-//! checks the bytes against the digest and takes at most 64 MiB, where the cache does not hold
-//! them; the new manifests of a new tree by one fill of the tree first, `core/placed.rs`),
-//! flattens it, and attaches it with no run: an implicit attachment. A root that is a version 2
-//! tree list (its first bytes are `TSTREE\0\0`) is the whole tree, named by the list's own digest:
-//! it is read as the list, mapped and walked for its shape, and nothing below it is read
-//! (`core/placed.rs`). It is detached when no
+//! tree as a tree of folder records (`core/lazy.rs`: the record `trees/<digest>` of the cold
+//! store, which the read path fetches and checks against the digest) and attaches it with no run:
+//! an implicit attachment. A tree of manifests, or a version 2 tree list, named by its digest is
+//! not looked for: the lookup is what the read of the record answers. It is detached when no
 //! request has named the tree or one of its inodes for `fs.tree_idle_secs`, by a thread that looks
 //! every quarter of that time (at least a second, at most a minute apart).
 //!
-//! A lookup of a digest whose root manifest the upstream does not have is `ENOENT`; any other
-//! tree that cannot be read (a manifest below the root missing or refused, the cache not answering)
-//! is `EIO`, said on stderr. The read ends 30 s after it began, all the tree's fills together
+//! A lookup of a digest whose folder record the cold store does not have is `ENOENT`, as is one on
+//! a node with no read path; any other tree that cannot be read (the cache not answering, a record
+//! that does not hash to the digest) is `EIO`, said on stderr. The read ends 30 s after it began
 //! (`core/placed.rs`, `TREE_READ`), so a lookup is answered while the job agent that made it still
 //! waits for it. A digest that cannot be read gets no tree number, so lookups of digests that are
 //! not trees do not fill the table of tree numbers.
 //!
 //! A placement's tree at its fs location is attached the same way (`core/placed.rs`), by its key;
-//! its idle end gives back the tree store's hold of the placement instead of unpinning it, and a
-//! key is not a name of `trees/`.
+//! its idle end gives back the tree store's hold of the placement, and a key is not a name of
+//! `trees/`.
 //!
 //! The implicit attachments are in memory only. While a successor takes over (`Core::hold`) no
 //! tree is attached and none detached: a lookup of a tree that has a tree number is answered with
@@ -34,7 +31,6 @@ use crate::tree_manifest::TreeDigest;
 
 use super::super::attach::Failure;
 use super::super::fills::Report;
-use super::fetched::Fetched;
 use super::placed::{Unread, placement_of};
 use super::said::Failing;
 use super::{Core, Errno, locked};
@@ -82,28 +78,21 @@ impl Core {
     /// request that asks for it at the same time (`core/memory.rs`), and is in memory when this
     /// returns; one that has none yet is read here and given back, to be kept under its number
     /// (only the request that attaches a digest can name it: the kernel makes one lookup of a
-    /// name at a time, and the control socket one attach). The manifests this request fetches
-    /// itself are counted in `fetched`.
-    pub(super) fn read_ahead(
-        &self,
-        digest: &TreeDigest,
-        fetched: &Fetched,
-    ) -> Result<Option<super::Tree>, Unread> {
+    /// name at a time, and the control socket one attach).
+    pub(super) fn read_ahead(&self, digest: &TreeDigest) -> Result<Option<super::Tree>, Unread> {
         match self.table.find(digest) {
             Some(number) => self.load(number, *digest).map(|_| None),
-            None => self.read_tree(digest, fetched).map(Some),
+            None => self.read_tree(digest).map(Some),
         }
     }
 
     /// Reads the tree `digest`, unless it is in memory, and attaches it with no run; its number.
     /// The time from the start of the lookup to its answer, on the core's clock, is reported to the
     /// node with the outcome (`attached`, for `tierstore_fs_tree_attach_seconds`) and said on
-    /// stderr with the manifests the read fetched, by level, and its `fill-tree`
-    /// (`Fetched::by_level`).
+    /// stderr.
     fn attach_implicitly(&self, digest: TreeDigest) -> Result<u64, Errno> {
         let start = self.now();
-        let fetched = Fetched::default();
-        let attached = self.attach_read(digest, &fetched);
+        let attached = self.attach_read(digest);
         let ms = self.now().saturating_sub(start);
         let outcome = match attached {
             Ok(_) => Outcome::Ok,
@@ -111,26 +100,18 @@ impl Core {
             Err(_) => Outcome::Failed,
         };
         self.fills.report(Report::Attached(Attach { outcome, ms }));
-        let counts = fetched.counts();
         tracing::info!(
-            "tierstore fs: lookup of {digest}: {} in {ms} ms; {} manifests: {} from the cache, \
-             {} filled, {} not had{}{}",
+            "tierstore fs: lookup of {digest}: {} in {ms} ms{}",
             outcome.word(),
-            counts.manifests(),
-            counts.cache,
-            counts.filled,
-            counts.failed,
-            fetched.by_level(),
             self.list_said(&attached),
         );
         attached
     }
 
-    /// [`Core::attach_implicitly`] but for its report: reads the tree, counting the manifests in
-    /// `fetched`, and attaches it.
-    fn attach_read(&self, digest: TreeDigest, fetched: &Fetched) -> Result<u64, Errno> {
+    /// [`Core::attach_implicitly`] but for its report: reads the tree and attaches it.
+    fn attach_read(&self, digest: TreeDigest) -> Result<u64, Errno> {
         let tree = self
-            .read_ahead(&digest, fetched)
+            .read_ahead(&digest)
             .map_err(|why| self.refusal(&digest, why))?;
         let _lifecycle = locked(&self.lifecycle);
         let held = self.is_held();
@@ -168,6 +149,11 @@ impl Core {
         Ok(number)
     }
 
+    /// Whether any run has the tree `number`, or a lookup attached it.
+    pub(super) fn attached(&self, number: u64) -> bool {
+        self.state().attachments.is_attached(number)
+    }
+
     /// Whether the tree `number` is attached, by a run or a lookup; if it is, it is used now. One
     /// look under the state lock, which a sweep decides under too, so that a tree found attached
     /// here is not found idle by a sweep that follows.
@@ -183,13 +169,13 @@ impl Core {
     }
 
     /// Ends the implicit attachment of every tree no request has named for `fs.tree_idle_secs`;
-    /// how many ended. A tree no run has is then unpinned, with no lock of the core held but that
-    /// of its pins (`Core::free_tree`), and leaves memory when the kernel holds none of its
+    /// how many ended. A tree no run has is then given back, with no lock of the core held but that
+    /// of its set (`Core::free_tree`), and leaves memory when the kernel holds none of its
     /// inodes, as at the detach of its last run. Nothing ends from the start of a hand-over's
-    /// settle, and the unpins stop there (`core/handing.rs`). Then
+    /// settle, and the ends stop there (`core/handing.rs`). Then
     /// every tree that nothing has attached and no request has named for that long leaves memory,
     /// whatever lookups of it the kernel holds (`Core::drop_idle`, `core/memory.rs`), once the
-    /// unpins are made and a hold no longer waits for them. The opens
+    /// holds are given back and a hold no longer waits for them. The opens
     /// that failed under an implicit attachment that ends are said on stderr, one line for the
     /// tree ([`ended_with`]).
     pub(in crate::server::treefs) fn detach_idle(&self) -> usize {
@@ -229,8 +215,9 @@ impl Core {
             tracing::warn!("{}", ended_with((digest, *number), failures));
         }
         self.free_trees(&freed);
-        // The unpins are made, or left to the announcement: a hold waits no more. The guard goes before the drop of idle trees
-        // takes the lifecycle lock, which a hold keeps while it waits for this guard (`Core::hold`).
+        // The holds are given back, or left to the announcement: a hold waits no more. The guard
+        // goes before the drop of idle trees takes the lifecycle lock, which a hold keeps while it
+        // waits for this guard (`Core::hold`).
         drop(freeing);
         let _ = self.drop_idle(idle);
         freed.len()

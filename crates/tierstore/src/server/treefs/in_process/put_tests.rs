@@ -14,7 +14,8 @@ use tracing::subscriber::{DefaultGuard, set_default};
 
 use super::{answer, send};
 use crate::server::build_info::stderr_log::LineLog;
-use crate::server::local_cache::blob_path;
+use crate::server::local_cache::RangeWant;
+use crate::server::local_cache::entry_path;
 use crate::server::local_cache::pack_testing::Pack;
 use crate::server::local_cache::testing::{Quirk, Rig, until};
 use crate::server::put_ingest::chunks::chunks;
@@ -293,7 +294,7 @@ async fn a_link_that_fails_or_is_dropped_leaves_no_stage_file() {
 
 /// Asserts that a tree read on the node that wrote it is served from the pack its job put: the
 /// pack goes through the put of a staged file (a job's commit), and each file of the tree, a span
-/// of that pack, is then filled by the cache's fill of a blob, with exactly its bytes and no GET
+/// of that pack, is then filled by the cache's fill of a range, with exactly its bytes and no GET
 /// or HEAD at the upstream. Catches a fill that fetches the span from the upstream again although
 /// the cache kept the pack.
 #[tokio::test]
@@ -303,10 +304,18 @@ async fn a_tree_over_the_pack_a_put_kept_is_filled_with_no_upstream_read() {
     let file = staged(&rig, "pack.part", pack.bytes());
     assert_eq!(put(&rig, &pack.key, &file, pack.bytes()).await, CREATED);
     let before = (rig.calls(Op::Get), rig.calls(Op::Head));
-    for i in 0..3 {
-        rig.cache.fill_blob(&pack.blob(i)).await.unwrap();
-        let kept = blob_path(&rig.config.path, &pack.blobs[i].0);
-        assert_eq!(std::fs::read(kept).unwrap(), pack.content(i));
+    let kept = std::fs::read(entry_path(&rig.config.path, &pack.key)).unwrap();
+    for (i, (sha256, offset, len)) in pack.blobs.iter().enumerate() {
+        let want = RangeWant {
+            pack: &pack.key,
+            known: None,
+            offset: *offset,
+            len: *len,
+            sha256,
+        };
+        rig.cache.fill_range(&want).await.unwrap();
+        let at = *offset as usize;
+        assert_eq!(&kept[at..at + *len as usize], pack.content(i));
     }
     assert_eq!((rig.calls(Op::Get), rig.calls(Op::Head)), before);
 }

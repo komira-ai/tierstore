@@ -119,18 +119,15 @@ These are gauges, measured when `/metricz` is read.
 
 ### Fills and extents
 
-The fills that the file system and the S3 front share, and the entries by extents (see [fills for the file system](operations.md#fills-for-the-file-system)). The hydrate and release calls, the holds and the prefetch queue were removed with their series (see [operations](operations.md#the-hydrate-and-release-calls-were-removed)).
+The fills that the file system and the S3 front share, and the entries by extents (see [fills for the file system](operations.md#fills-for-the-file-system)). The hydrate and release calls, the holds and the prefetch queue were removed with their series (see [operations](operations.md#the-hydrate-and-release-calls-were-removed)), and so were the series of the fills of manifests and trees by the file system and of the reads that the mount provider's `Prepare` queued.
 
 | name | type | labels | increments when |
 |---|---|---|---|
 | `tierstore_cache_fill_joins_total` | counter | `path`: `mount`, `s3` | a fill the file system asked of the cache (`mount`) or a read of the S3 front joined a fill that was running instead of starting one |
-| `tierstore_cache_fill_socket_waiting` | gauge | none | fills the file system asks of the cache (blob, manifest and range fills) waiting now for a permit of `fill_socket_concurrency`; counts down when the request gets a permit, is answered `busy` or is dropped |
+| `tierstore_cache_fill_socket_waiting` | gauge | none | fills the file system asks of the cache (range fills) waiting now for a permit of `fill_socket_concurrency`; counts down when the request gets a permit, is answered `busy` or is dropped |
 | `tierstore_cache_fill_socket_running` | gauge | none | fills that hold a permit of `fill_socket_concurrency` now (the size of the pool less its free permits) |
 | `tierstore_cache_upstream_reads_in_flight` | gauge | none | HEADs and GETs the cache has sent the upstream and not had answered: a GET counts until its body has been read; a call that is dropped counts down. Requests waiting in `tierstore_cache_fill_socket_waiting` while this is 0 for a long time are a stall of the cache itself (see [fills for the file system](operations.md#fills-for-the-file-system)) |
 | `tierstore_cache_fill_socket_busy_total` | counter | none | fills the file system asked of the cache answered `busy` because no permit of `fill_socket_concurrency` came free within `fill_socket_wait` |
-| `tierstore_cache_tree_fills_running` | gauge | none | descents of a tree's new manifests (`fill-tree`) that hold one of the node's slots now |
-| `tierstore_cache_tree_fills_waiting` | gauge | none | descents waiting for a slot now; a descent whose request runs out of time while it waits ends `spent`, and the file system reads the tree and fills its manifests one at a time |
-| `tierstore_cache_tree_fills_limit` | gauge | none | the most descents that run at once: 8, each holding at most 1 GiB of manifests (16 manifests of 64 MiB), 8 GiB in all |
 | `tierstore_cache_extent_entries` | gauge | none | the packs the cache holds only some ranges of (entries by extents, in `extents-v1/` beside `obj/`); `tierstore_cache_objects` does not count them |
 | `tierstore_cache_extent_bytes` | gauge | none | the bytes those entries have filled, each counted once; they are in `tierstore_cache_bytes`, in the budget and in the marks |
 | `tierstore_cache_extent_flights` | gauge | none | fills of ranges running now (each a task, whether it waits for a permit of `fill_socket_concurrency` or reads), at most 8,192 |
@@ -444,7 +441,7 @@ increase(tierstore_cache_entries_open_refused_total[5m]) > 0
 The series of "The cache-node cache (v1)" above change as follows, and the cache gains the series
 of the sections after this one. They all start with `tierstore_cache_`.
 
-- Each family gets one `# TYPE` line, before its samples: a counter, or a gauge for `tierstore_cache_bytes`, `tierstore_cache_objects`, `tierstore_cache_objects_limit`, `tierstore_cache_evict_names_most`, `tierstore_cache_scrub_names_most`, `tierstore_cache_fs_free_bytes`, `tierstore_cache_staging_files`, `tierstore_cache_pin_edges`, `tierstore_cache_pin_edges_limit`, `tierstore_cache_fill_socket_waiting`, `tierstore_cache_fill_socket_running`, `tierstore_cache_tree_fills_running`, `tierstore_cache_tree_fills_waiting`, `tierstore_cache_tree_fills_limit`, `tierstore_cache_upstream_reads_in_flight` and `tierstore_cache_mode`. `tierstore_cache_discarded_at_start_total` is declared a counter that is set once, when the cache is opened.
+- Each family gets one `# TYPE` line, before its samples: a counter, or a gauge for `tierstore_cache_bytes`, `tierstore_cache_objects`, `tierstore_cache_objects_limit`, `tierstore_cache_evict_names_most`, `tierstore_cache_scrub_names_most`, `tierstore_cache_fs_free_bytes`, `tierstore_cache_staging_files`, `tierstore_cache_pin_edges`, `tierstore_cache_pin_edges_limit`, `tierstore_cache_fill_socket_waiting`, `tierstore_cache_fill_socket_running`, `tierstore_cache_upstream_reads_in_flight` and `tierstore_cache_mode`. `tierstore_cache_discarded_at_start_total` is declared a counter that is set once, when the cache is opened.
 - A read of a kept key that the cache does not serve is one miss on every path, counted right after the lookup and before any call the read itself makes to the upstream (only the HEAD that checks an old hit, with a `revalidate_after` for the key, comes before the lookup): a ranged GET whose size HEAD to the upstream then fails, a ranged GET of an object over the whole-object limit, a fill that then fails, and every miss of a read-only cache. So a ranged GET whose HEAD fails now counts a miss. A range past the end of a held object is still neither a hit nor a miss.
 - The bytes the cache fetched from the upstream are `tierstore_cache_upstream_bytes_read_total`, in the next section.
 
@@ -541,29 +538,6 @@ next answers a request (after a pass that failed, the next waits 1 s, doubling t
 A `tierstore_cache_upstream_failed_aborts` that stays above 0 says the store answers other requests
 but refuses the aborts.
 
-### Cache node: the reads the mount provider queues
-
-The mount provider's `Prepare` queues a read of every file of a source's tree (unless
-`trees.prepare_prefetch = "none"`), and the queue drains only as fast as the node's
-`trees.fill_concurrency` reads go. A queued read holds about a hundred bytes of heap for each file until it is made or dropped.
-While the upstream does not answer, the reads drain at a few a minute, so the queues of every
-source prepared meanwhile stay in memory. The reads of every source together are held under a
-bound of 256 MiB: a source whose reads do not fit queues none, and its files are read when they
-are first opened, as with `"none"`. A release of a source drops its queued reads at once.
-
-| name | type | labels | value |
-|---|---|---|---|
-| `tierstore_provider_prefetch_queued_bytes` | gauge | none | the bytes of heap the reads queued by every source's `Prepare` hold now (the reads and their spans; not the pack names they share) |
-| `tierstore_provider_prefetch_queued_bytes_limit` | gauge | none | the bound those bytes are held under, 268435456 (256 MiB); shown once the node's mount provider has started (a node with no `[trees]` table has none) |
-| `tierstore_provider_prefetch_skipped_total` | counter | none | the sources whose reads were not queued because they did not fit under the bound |
-
-```promql ignore (queries need a live Prometheus)
-# The queued reads near their bound: the upstream is slow to answer the node's reads.
-tierstore_provider_prefetch_queued_bytes > 0.8 * tierstore_provider_prefetch_queued_bytes_limit
-# Sources prepared with no read queued: their files are read when first opened.
-increase(tierstore_provider_prefetch_skipped_total[10m]) > 0
-```
-
 ### Cache node: the sources and preparations of the mount provider
 
 The mount provider holds a source from its `Prepare` to its `Release` or a `Sweep`, at most
@@ -581,8 +555,8 @@ them as for any preparation.
 | `tierstore_provider_preparing` | gauge | none | the preparations admitted that read their list or make their tree now |
 | `tierstore_provider_prepare_refused_total` | counter | none | the `Prepare` calls of a new source refused because the provider held `trees.max_sources` |
 
-The limit is shown once the node's mount provider has started, as is the limit of the queued reads
-above; a node with no `[trees]` table has neither. The preparations have no limit of their number,
+The limit is shown once the node's mount provider has started; a node with no `[trees]` table
+has none. The preparations have no limit of their number,
 so no gauge of one is shown: what bounds them is the budget of `tree_lists` above.
 
 ```promql ignore (queries need a live Prometheus)
@@ -801,12 +775,11 @@ and as many again for an OCI front): the slots taken, a call refused for want of
 The bytes of the S3 front's GETs (`concurrent_read_bytes`): the budget is
 `server.max_concurrent_reads` times 16 MiB, two 8 MiB chunks of a cache's fill, and what is held
 the permits taken times the same, an estimate from above rather than a count; a GET refused is a
-refusal. The fs core's spans and pins of a tree (`tree_spans`, 65,536, and `tree_pins`, 262,144,
-each the bound of one tree): what the fullest tree in memory holds; the spans of a closed pack
-file are the unused part, which the bound drops first, and a span or a pin not kept at the bound is
-a refusal. The directories the fs core knows (`known_dirs`, 65,536): the map is cleared whole at
+refusal. The fs core's spans of a tree (`tree_spans`, 65,536, the bound of one tree): what the fullest
+tree in memory holds; the spans of a closed pack file are the unused part, which the bound drops
+first, and a span not kept at the bound is a refusal. The directories the fs core knows (`known_dirs`, 65,536): the map is cleared whole at
 its bound, which is no refusal (`tierstore_fs_known_dirs_cleared_total` counts it). The reads of
-trees of manifests (`tree_reads`, 32 permits): a read that waits for a permit is a wait. The bytes
+placed trees of records (`tree_reads`, 32 permits): a read that waits for a permit is a wait. The bytes
 of the trees nothing holds (`idle_tree_bytes`, 4 GiB): what the fs core last summed, all unused;
 a tree taken out for the bound is not a refusal (`tierstore_fs_holder_refused_total` counts it).
 The put directory's record of the directories let go of (`let_go_record`, 524,288). The tree
@@ -854,7 +827,7 @@ tree past that is refused with the manager's refusal,
 
 | name | type | labels | value |
 |---|---|---|---|
-| `tierstore_resource_budget` | gauge | `resource` (`descriptors`, `memory`, and the charged or reported `cache_disk`, `cache_reserved`, `s3_connections`, `front_connections`, `placements`, `sources`, `attachments`, `tree_lists`, `tree_spans`, `tree_pins`, `known_dirs`, `let_go_record`, `tree_reads`, `detached_slots`, `record_bytes`, `idle_tree_bytes`, `concurrent_read_bytes`, `fetch_buffer_bytes`) | the budget of the resource: what is left of the limit read at start after the carve-outs and the headroom (descriptors), half the lower of RAM and the cgroup's limit (memory, bytes); the budget of `packs-v2/` the evictor's last pass set (`cache_disk`, bytes); the bound the settings give (connections); `trees.max_placements`, `trees.max_sources` and 65,536 for the placements, the sources and the attachments; an eighth of the memory budget, and never under 256 MiB, or `trees.tree_lists_bytes` when set, for the tree lists; the holder's own bound for the rest (above) |
+| `tierstore_resource_budget` | gauge | `resource` (`descriptors`, `memory`, and the charged or reported `cache_disk`, `cache_reserved`, `s3_connections`, `front_connections`, `placements`, `sources`, `attachments`, `tree_lists`, `tree_spans`, `known_dirs`, `let_go_record`, `tree_reads`, `detached_slots`, `record_bytes`, `idle_tree_bytes`, `concurrent_read_bytes`, `fetch_buffer_bytes`) | the budget of the resource: what is left of the limit read at start after the carve-outs and the headroom (descriptors), half the lower of RAM and the cgroup's limit (memory, bytes); the budget of `packs-v2/` the evictor's last pass set (`cache_disk`, bytes); the bound the settings give (connections); `trees.max_placements`, `trees.max_sources` and 65,536 for the placements, the sources and the attachments; an eighth of the memory budget, and never under 256 MiB, or `trees.tree_lists_bytes` when set, for the tree lists; the holder's own bound for the rest (above) |
 | `tierstore_resource_carved` | gauge | `resource` (`descriptors`), `user` (`s3`, `front`, `oci_front`, `handoff`, `staged_files`, `fs_core`) | what is taken out of the budget for the user; a user the process does not have has no series; `fs_core` is what the fs core holds open at its last look around |
 | `tierstore_resource_held` | gauge | `resource` (every resource but `descriptors` and `memory`, and those two on a node with a read path) | what is charged against the budget, or read from its holders at this scrape: the read path's pack entries (descriptors, memory and `cache_disk` in bytes, on a node with a read path), the bytes the trees it admitted reserve (`cache_reserved`), the places of the S3 pools taken, the fronts' open connections, the placements the tree store holds, the sources of the provider's table, the attachments of runs, and the rest as above |
 | `tierstore_resource_in_use` | gauge | `resource` | what of `held` cannot be let go: for the pack entries' descriptors and memory, exact for the closed ones and those a mount holds, sampled at the last census for those held through a reference; for `cache_disk`, the bytes of the groups the mounts hold, each counted once (an account of holds); all of it for the connections, these three and the rest, but the spans of closed pack files and the idle tree bytes |
@@ -862,7 +835,7 @@ tree past that is refused with the manager's refusal,
 | `tierstore_resource_refusals_total` | counter | `resource` | the requests refused for want of the resource: an S3 request not sent for want of a connection (`queue_full` and `waited_out` together), a create of a placement, a `Prepare` of a new source, an attach of a run, a detached call, a GET for want of a read permit, a span or a pin not kept, a create of a tree of records, a job whose holds do not fit under the held limit of `packs-v2/` (`cache_disk`), a tree's reservation past 900 thousandths of the budget of `packs-v2/` (`cache_reserved`), an open of a pack entry whose descriptors or memory do not fit while every entry that holds them is in use (`descriptors` or `memory`); the fronts refuse none |
 | `tierstore_resource_sweep_stuck` | gauge | `resource` | 1 while the sweep of the resource backs off, having let go of nothing; always 0 for the resources read from their holders and these three, which have no sweep, and for the pack entries' resources, whose sweep nothing runs yet |
 | `tierstore_resource_unused` | gauge | `resource` | `held` less `in_use` |
-| `tierstore_resource_waits_total` | counter | `resource` | the requests that waited for room: an S3 request that waited for a place of its endpoint, a front's accept loop that waited for room, a read of a tree of manifests that waited for a permit, a preparation that waited for the admission of its tree's list; none waits for the three charged tables, which are refused at once, nor for a pack entry, which nothing bounds yet |
+| `tierstore_resource_waits_total` | counter | `resource` | the requests that waited for room: an S3 request that waited for a place of its endpoint, a front's accept loop that waited for room, a read of a placed tree of records that waited for a permit, a preparation that waited for the admission of its tree's list; none waits for the three charged tables, which are refused at once, nor for a pack entry, which nothing bounds yet |
 
 The descriptors the process really has open, `process_open_fds`, stay under the soft
 limit; what the budget's account holds may be above or below that count, since a reservation is
@@ -1150,12 +1123,11 @@ sum by (instance) (increase(tierstore_provider_unavailable_total{reason="no_fs"}
 
 ### Cache node: tree attach on a lookup
 
-A lookup of `trees/<digest>` that no run has attached reads the tree's manifests (or the one tree
-list it is) and attaches it
-(see [the virtual build file system](operations.md#the-virtual-build-file-system)). the file system of the node's `fs` interface
-reports to the node's cache how long each such attach took, where the manifests of
-each read of a tree came from and how many levels and rounds of fills each read took, and the node's
-cache counts the reports in its block; the node also times each fill of a manifest it makes itself.
+A lookup of `trees/<digest>` that no run has attached reads the tree (the folder records of a tree
+mounted lazily) and attaches it
+(see [the virtual build file system](operations.md#the-virtual-build-file-system)). The file system of the node's `fs` interface
+reports to the node's cache how long each such attach took, and the node's
+cache counts the reports in its block.
 The families are on every process with a cache, with a `# TYPE` line, and stay at zero on a node
 whose mount reports nothing. The buckets of the histograms are `0.001`, `0.002`, `0.005`, `0.01`, `0.025`,
 `0.05`, `0.1`, `0.25`, `0.5`, `1`, `2.5`, `5`, `10`, `30`, `60`, `300` and `+Inf` seconds.
@@ -1166,60 +1138,15 @@ whose mount reports nothing. The buckets of the histograms are `0.001`, `0.002`,
 | `tierstore_fs_tree_attach_seconds_bucket` | counter | `outcome`, `le` | the attaches of that outcome at or under `le` seconds |
 | `tierstore_fs_tree_attach_seconds_sum` | counter | `outcome` | their seconds |
 | `tierstore_fs_tree_attach_seconds_count` | counter | `outcome` | the attaches of that outcome |
-| `tierstore_fs_manifest_fetch_total` | counter | `result`: `cache`, `fill`, `error` | a manifest a read of a tree fetched: read from the cache directory, filled through the cache and then read, or not had (the fill failed, or the file was not there after it). A read of a tree attached for a run, or read again into memory, counts too |
-| `tierstore_fs_manifest_fill_seconds` | histogram | `le` on `_bucket` | one sample per manifest a read asked the cache for, whatever the answer: the seconds of the call on the mount's clock, to the millisecond |
-| `tierstore_fs_manifest_fill_seconds_bucket` | counter | `le` | the fills at or under `le` seconds |
-| `tierstore_fs_manifest_fill_seconds_sum` | counter | none | their seconds |
-| `tierstore_fs_manifest_fill_seconds_count` | counter | none | the fills |
-| `tierstore_fs_tree_levels_total` | counter | none | the levels of the trees read from their manifests (a tree that is a root alone has 1), summed over the reads; one `levels` report per read |
-| `tierstore_fs_tree_fill_rounds_total` | counter | none | the rounds of fills those reads waited for one after another: one for each level in which a read filled a manifest, and one for each fill of a tree it asked, summed |
-| `tierstore_cache_manifest_fill_seconds` | histogram | `via`: `fill`, `tree`; `le` on `_bucket` | one sample per fill of a manifest this node made: the seconds from the request to its answer on the node's own clock (a permit of the file system's fill pool, the upstream's answers, the write into the cache), to the millisecond. `fill` is a fill of a manifest asked by the file system or by a read of the S3 front; `tree` is a manifest filled for a fill of a tree |
-| `tierstore_cache_manifest_fill_seconds_bucket` | counter | `via`, `le` | those fills at or under `le` seconds |
-| `tierstore_cache_manifest_fill_seconds_sum` | counter | `via` | their seconds |
-| `tierstore_cache_manifest_fill_seconds_count` | counter | `via` | those fills |
-
-A read of a tree whose root manifest the cache does not hold first asks the node to fill the tree's
-new manifests itself (a fill of a tree, see [fills for the file system](operations.md#fills-for-the-file-system)): the node
-goes down the tree in its cache, a level at a time, and answers once, so the call is made once
-for the tree. The read then fetches the manifests of a level of the tree at once, up to 16, before
-the level below, filling through the cache what it does not find there, so the attach of a tree whose manifests
-the cache does not hold takes about one fill for each level, not one for each directory. The fills of a level
-overlap, so their seconds add up to more than the attach took.
 
 What they do not count: a report that was lost, as a `started` is lost (above); a lookup of a tree
 that was attached already; a placement's tree, which is read whole with no manifest. Each attach is
-also said on stderr, with the levels of the read, the fills of each and the slowest of them, and
-the `fill-tree` if the read asked one:
-`tierstore fs: lookup of <digest>: ok in 12 ms; 40 manifests: 40 from the cache, 0 filled, 0 not had; 4 levels; fills by level: 0 0 0 0, slowest ms by level: 0 0 0 0; fill-tree ok in 9 ms, 8 ms at the node, fills by level: 1 1 1 0`.
-Any other answer
-is said as `fill-tree failed in <ms> ms: <words>`.
-
-The share of the manifests read that needed a fill of the read's own, over an hour (a manifest the
-node filled for a fill of a tree is read from the cache, and counts as `cache`):
-
-```promql ignore (queries need a live Prometheus)
-sum(increase(tierstore_fs_manifest_fetch_total{result="fill"}[1h])) / sum(increase(tierstore_fs_manifest_fetch_total[1h]))
-```
+also said on stderr: `tierstore fs: lookup of <digest>: ok in 12 ms`.
 
 The median attach, over an hour:
 
 ```promql ignore (queries need a live Prometheus)
 histogram_quantile(0.5, sum by (le) (rate(tierstore_fs_tree_attach_seconds_bucket{outcome="ok"}[1h])))
-```
-
-The rounds of fills an attach waited for, on average, over an hour: one for each
-level with a new manifest where the node fills them one at a time, about one where it fills the
-tree's new manifests itself:
-
-```promql ignore (queries need a live Prometheus)
-sum(increase(tierstore_fs_tree_fill_rounds_total[1h])) / sum(increase(tierstore_fs_tree_attach_seconds_count[1h]))
-```
-
-What the file system's call adds to a fill of a manifest, over an hour: the mount's mean time for its
-fills, less the node's for the same fills.
-
-```promql ignore (queries need a live Prometheus)
-sum(increase(tierstore_fs_manifest_fill_seconds_sum[1h])) / sum(increase(tierstore_fs_manifest_fill_seconds_count[1h])) - sum(increase(tierstore_cache_manifest_fill_seconds_sum{via="fill"}[1h])) / sum(increase(tierstore_cache_manifest_fill_seconds_count{via="fill"}[1h]))
 ```
 
 ### Cache node: the mount's descriptors
@@ -1272,7 +1199,7 @@ above. The node keeps at most 64 mounts, as for the descriptors.
 
 | name | type | labels | what it says |
 |---|---|---|---|
-| `tierstore_fs_open_seconds` | histogram | `outcome`: `ok`, `error`; `source`: `cached`, `filled`; `le` on `_bucket` | one sample per open of a file of a tree: the seconds from its request's arrival to its answer. `ok` is an open answered with a handle, `error` one answered with an error (`EIO` for a fill that failed, `EISDIR`, `EROFS` and the like). `filled` is an open that asked the node for the file's bytes (a fill of its blob, or the span of a pack) and waited for the answer; `cached` is one that had them without asking the node |
+| `tierstore_fs_open_seconds` | histogram | `outcome`: `ok`, `error`; `source`: `cached`, `filled`; `le` on `_bucket` | one sample per open of a file of a tree: the seconds from its request's arrival to its answer. `ok` is an open answered with a handle, `error` one answered with an error (`EIO` for a fill that failed, `EISDIR`, `EROFS` and the like). `filled` is an open that asked the node for the file's bytes (the span of a pack, or the object of a file of a tree of folder records) and waited for the answer; `cached` is one that had them without asking the node |
 | `tierstore_fs_open_seconds_bucket` | counter | `outcome`, `source`, `le` | the opens of that outcome and source at or under `le` seconds |
 | `tierstore_fs_open_seconds_sum` | counter | `outcome`, `source` | their seconds |
 | `tierstore_fs_open_seconds_count` | counter | `outcome`, `source` | the opens of that outcome and source |
@@ -1338,7 +1265,7 @@ increase(tierstore_fs_tree_list_over_cap_total[1h]) > 0
 
 `tierstore fs` bounds more of what it keeps by construction: the directories above the fs
 locations that lookups found, the buffers it reads the replies to READ into, the counts of the
-reads of each tree that its log line says, and the reads of trees of manifests that run at once. The mount reports them at each look for idle trees,
+reads of each tree that its log line says, and the reads of placed trees of records that run at once. The mount reports them at each look for idle trees,
 with a `# TYPE` line on every process with a cache and no series until a mount reports; the node
 adds what each process's totals grew by since its previous report, as for the tree lists, and keeps
 at most 64 mounts. A report that was lost makes a gauge up to a minute old.
@@ -1351,10 +1278,10 @@ at most 64 mounts. A report that was lost makes a gauge up to a minute old.
 | `tierstore_fs_read_buffers_in_use` | gauge | `mount` | the buffers of the pool held now by READs, from the read of the file to the reply, at most `fs.read_buffers` |
 | `tierstore_fs_tree_read_counts` | gauge | `mount` | the trees the core counts the reads of, at most 65536 |
 | `tierstore_fs_tree_read_counts_cleared_total` | counter | `mount` | the times the map of read counts was cleared at its bound; a tree whose count was cleared is said to be read for the first time |
-| `tierstore_fs_tree_reads_running` | gauge | `mount` | the reads of trees of manifests, and of placed trees of records (version 1) that the node flattens and the core copies, that run now, at most 32 |
-| `tierstore_fs_tree_reads_waiting` | gauge | `mount` | the reads of those kinds waiting now for one of the 32 permits; a read that finds none free waits for one and is never refused; a read of a placed image takes none |
+| `tierstore_fs_tree_reads_running` | gauge | `mount` | the reads of placed trees of records (version 1), which the node flattens and the core copies, that run now, at most 32 |
+| `tierstore_fs_tree_reads_waiting` | gauge | `mount` | the reads waiting now for one of the 32 permits; a read that finds none free waits for one and is never refused; a read of a placed image, or of a tree of folder records, takes none |
 
-A mount whose reads of trees of manifests have been at the 32 permits for ten minutes:
+A mount whose reads of placed trees of records have been at the 32 permits for ten minutes:
 
 ```promql ignore (queries need a live Prometheus)
 min_over_time(tierstore_fs_tree_reads_running[10m]) >= 32
@@ -1366,9 +1293,9 @@ gauge of its own.
 
 ### Cache node: the trees in memory
 
-`tierstore fs` keeps the trees it has read in memory, and bounds three of what they hold: the
-heap bytes of the trees that no run holds (those only a lookup attached included), the spans a tree
-keeps of the files it opened, and the blobs it records as pinned. It also reports the trees in
+`tierstore fs` keeps the trees it has read in memory, and bounds two of what they hold: the
+heap bytes of the trees that no run holds (those only a lookup attached included) and the spans a tree
+keeps of the files it opened. It also reports the trees in
 memory, their bytes and the tree numbers given, which are not bounded. The mount reports them at
 each look for idle trees, in the three
 families it reports every holder it bounds by a count in, `tierstore_fs_holder_held` and
@@ -1378,11 +1305,10 @@ node keeps at most 64 mounts.
 
 | `holder` | `held` | `limit` | `refused_total` |
 |---|---|---|---|
-| `idle_tree_bytes` | the bytes of the trees in memory that no run has attached and no request is on, with the spans and pins they record (those only a lookup attached included) | the bound of the idle trees, 4 GiB | the trees taken out of memory for the bound, the one named longest ago first |
+| `idle_tree_bytes` | the bytes of the trees in memory that no run has attached and no request is on, with the spans they record (those only a lookup attached included) | the bound of the idle trees, 4 GiB | the trees taken out of memory for the bound, the one named longest ago first |
 | `implicit_tree_bytes` | the part of `idle_tree_bytes` held by trees that only a lookup attached | the bound of the idle trees, 4 GiB | the trees only a lookup attached that were taken out of memory for the bound, their attachment ended (a subset of `idle_tree_bytes`' count) |
 | `tree_heap_bytes` | the bytes of every tree in memory, a run's included, as `idle_tree_bytes` counts them | 0: no limit, what runs attach is bounded by the `attachments` limit | always 0 |
 | `tree_numbers` | the tree numbers the table has given (an attach or a lookup of a tree new to the mount gives one) | 549755813887 (2^39 - 1), the numbers there are | always 0: no number is taken back |
-| `tree_pins` | the most blobs recorded as pinned by one tree in memory | 262144 | the pins not recorded because a tree's set was full (the pin is asked again at the next open of the blob) |
 | `tree_spans` | the most spans kept by one tree in memory | 65536 | the spans not kept because a tree's map was full (the next open of the file asks the node for the span again) |
 | `trees_in_memory` | the trees in memory | 0: no limit | always 0 |
 
@@ -1414,7 +1340,6 @@ its count or its refusals change (`attach_failures`, whose count falls at a deta
 | `attach_failures` | the most failures any one tree holds for its attachments, of runs and of a lookup, which keep them once between them | 1000 | the failures not kept because the tree held the limit already, once for each attachment of the tree (a failure of a path it holds is replaced, not counted) |
 | `attachments` | the attachments of runs, a tree each | 65536 | the attaches refused because the limit was reached (the control socket answers `ok: false` with the reason; an attach of a tree the run has is never refused) |
 | `control_connections` | the connections of the control socket served now, a thread each | 256 | always 0: at the limit the socket accepts no more until a connection closes, and the next waits in the backlog |
-| `prefetch_threads` | the prefetch threads that run now | 256 | the attaches with `prefetch all` whose tree was not prefetched because the limit ran (the attach was answered) |
 | `put_commits` | the commits of renames counted now, which run on a thread of their own | 256 | always 0: a rename past the limit runs on the thread of its request |
 | `put_committed` | the committed names the put directory's store shows until their TTL | 262144 | the committed names evicted, oldest first: for a commit at the limit (one and up to 16 more, never below 80 % of the limit), and at a sweep that finds more than 90 % of the limit (down to 80 %) (a commit is never refused; an evicted name is answered as an expired one) |
 | `put_dirs` | the directories the put directory has told the kernel of and neither the kernel forgot nor the put directory let go of | 65536 | the lookups of a new directory answered "not there" (`ENOENT`) and the `mkdir`s answered `EDQUOT` because the limit was held and none could go |
@@ -1510,13 +1435,13 @@ The file system of the `fs` interface times each `attach <digest> for <run>` and
 socket, from the request to its answer on the mount's clock, to the millisecond, and splits each
 attach into three parts that add up to it, the `attach_ms` and `detach_ms` of the Q-B measurement
 (`docs/design/virtual-build-fs.md`, section 11): the **fetch**, to the end of the last manifest
-the attach's read of the tree fetched from the cache directory or filled through the cache
-(its `fill-tree` included); the **flatten**, from there to the end of the read (the entries made
-of the manifests, or the tree list mapped); and the **append**, from there to the answer (the
+the attach's read of the tree, whole; the **flatten**, always 0 (a tree is read from its folder
+records, not flattened from manifests, and the part stays so that the families keep their series);
+and the **append**, from there to the answer (the
 tree's number in the table of tree numbers, the tree kept in memory, the attachments file
 written). A tree in memory already, or one another request is reading, or one read again into
 memory under the number it has, has its whole read under the fetch; an attach refused before its
-read (a digest or a run that is not one, a process being replaced) has no fetch and no flatten.
+read (a digest or a run that is not one, a process being replaced) has no fetch.
 The mount reports each to the node's cache, by a call in the process, when it ends; the families are on
 every process with a cache, with a `# TYPE` line, and stay at zero on a node whose mount reports
 nothing. The buckets are those of the attach histogram above.
@@ -1531,7 +1456,7 @@ nothing. The buckets are those of the attach histogram above.
 | `tierstore_fs_run_attach_part_seconds_bucket` | counter | `part`, `outcome`, `le` | those parts at or under `le` seconds |
 | `tierstore_fs_run_attach_part_seconds_sum` | counter | `part`, `outcome` | their seconds |
 | `tierstore_fs_run_attach_part_seconds_count` | counter | `part`, `outcome` | those parts: the attaches of that outcome |
-| `tierstore_fs_run_detach_seconds` | histogram | `outcome`: `ok`, `failed`; `le` on `_bucket` | one sample per detach of a run (and per run that `detach-all-except` detaches): the seconds from the request to its answer, the unpins of the trees it freed included. `ok` is a detach that ended the run's attachments, `failed` one of a run that attached nothing, or refused while the process is being replaced |
+| `tierstore_fs_run_detach_seconds` | histogram | `outcome`: `ok`, `failed`; `le` on `_bucket` | one sample per detach of a run (and per run that `detach-all-except` detaches): the seconds from the request to its answer, the holds it gave back for the trees it freed included. `ok` is a detach that ended the run's attachments, `failed` one of a run that attached nothing, or refused while the process is being replaced |
 | `tierstore_fs_run_detach_seconds_bucket` | counter | `outcome`, `le` | the detaches of that outcome at or under `le` seconds |
 | `tierstore_fs_run_detach_seconds_sum` | counter | `outcome` | their seconds |
 | `tierstore_fs_run_detach_seconds_count` | counter | `outcome` | the detaches of that outcome |

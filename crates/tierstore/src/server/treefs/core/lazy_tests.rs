@@ -12,7 +12,6 @@ use crate::server::treefs::ino;
 use crate::server::treefs::testing::{
     Built, Logged, Rig, TREE_IDLE, logged, open_cached, sample, sha,
 };
-use crate::server::treefs::testing_image::image_bytes;
 use crate::server::treefs::testing_records::{
     self, C, ONE, Sample, asked_for, file, folder, put, record,
 };
@@ -83,12 +82,11 @@ fn listed(core: &Core, ino: u64, offset: u64, wanted: usize) -> Vec<(u64, DirIte
     items
 }
 
-/// Asserts that a lookup of `trees/<digest>` of a tree of folder records is answered once the
-/// upstream has said it has no root manifest (`fill <digest>`) and then the root's record: the
-/// tree is attached with no run as tree 1, its root has the record's mode (0750, where a tree of
-/// manifests shows 0755) and a link count of 1, and a stat of the root asks nothing more. One
-/// record is asked for, and no file's bytes. Catches a mount that reads a folder or a file before a
-/// request names it.
+/// Asserts that a lookup of `trees/<digest>` of a tree of folder records is answered from the
+/// root's record, with no ask for a manifest: the tree is attached with no run as tree 1, its root
+/// has the record's mode (0750, where a tree of manifests shows 0755) and a link count of 1, and a
+/// stat of the root asks nothing more. One record is asked for, and no file's bytes. Catches a
+/// mount that reads a folder or a file before a request names it.
 #[test]
 fn mounting_a_tstr_tree_reads_no_file_and_no_other_folder() {
     let (rig, tree) = rig("tfs-lazy-mount");
@@ -102,13 +100,7 @@ fn mounting_a_tstr_tree_reads_no_file_and_no_other_folder() {
         (stat.attr.perm, stat.attr.nlink, stat.ttl),
         (0o750, 1, TREE_TTL)
     );
-    let probed = manifest_fills(&rig);
-    assert!(!probed.is_empty());
-    assert!(
-        probed
-            .iter()
-            .all(|line| *line == format!("fill {}", tree.root))
-    );
+    assert!(manifest_fills(&rig).is_empty());
     assert_eq!(rig.upstream.records(), asked(&[&tree.root]));
     assert!(blob_fills(&rig).is_empty());
     assert_eq!(rig.core.implicit(), vec![1]);
@@ -233,39 +225,70 @@ fn a_second_tree_sharing_a_subtree_reads_its_records_from_the_node_cache() {
     assert_eq!(mounted(&rig.core, &second), ino::of(2, 0));
 }
 
-/// Asserts that a lookup of the root manifest of a tree of manifests, and of a version 2 tree
-/// list, asks for no folder record: the probe of `trees/<digest>` comes only after the upstream
-/// said it has neither. Catches a lookup that asks for the record first.
+/// Asserts that a lookup of the digest of a tree of manifests (the node reads no such tree any
+/// more) is `ENOENT` and asks the upstream for no manifest: the only ask is the record
+/// `trees/<digest>`, which the upstream has not, so no tree is numbered or attached.
 #[test]
-fn tstree_digest_lookup_makes_no_record_probe() {
+fn a_lookup_of_a_tree_of_manifests_is_enoent_and_asks_no_manifest() {
     let rig = Rig::reading("tfs-lazy-old", sample());
     let manifest = rig.upstream.built.lock().unwrap().root.clone();
-    assert!(matches!(
-        rig.core.lookup(ino::TREES, &manifest),
-        Ok(Looked::Found(_))
-    ));
-    let list = image_bytes();
-    let digest = sha(&list);
-    let _ = rig
-        .upstream
-        .built
-        .lock()
-        .unwrap()
-        .manifests
-        .insert(digest.clone(), list);
-    assert!(matches!(
-        rig.core.lookup(ino::TREES, &digest),
-        Ok(Looked::Found(_))
-    ));
-    assert!(rig.upstream.records().is_empty());
-    let loaded = rig.core.trees.get(2).unwrap();
-    assert!(loaded.tree.list().is_some());
-    assert!(loaded.tree.lazily().is_none());
+    rig.core
+        .hooks
+        .plain
+        .store(true, std::sync::atomic::Ordering::Release);
+    assert_eq!(rig.core.lookup(ino::TREES, &manifest), Err(Errno::NoEnt));
+    assert!(manifest_fills(&rig).is_empty());
+    let digest = TreeDigest::from_hex(&manifest).unwrap();
+    assert_eq!(rig.upstream.records(), vec![asked_for(&digest)]);
+    assert!(rig.core.implicit().is_empty());
+    assert!(
+        !rig.node
+            .metrics()
+            .contains("tierstore_fs_manifest_fetch_total")
+    );
 }
 
-/// Asserts that a digest the upstream has neither as a root manifest nor as a folder record is
-/// `ENOENT`, takes no tree number (the next tree attached is tree 1), and costs one more request
-/// than before the lazy mount: the ask of `trees/<digest>`, made once at each lookup.
+/// Asserts that an attachments file an earlier release wrote with the digest of a tree of
+/// manifests is restored as a tree that cannot be read: no manifest is asked, the tree is not
+/// served or attached, and its line stays in the file until its run detaches, which drops it.
+#[test]
+fn a_restored_attachment_of_a_tree_of_manifests_is_kept_in_the_file_and_not_served() {
+    let rig = Rig::reading("tfs-lazy-restore-old", sample());
+    let manifest = rig.upstream.built.lock().unwrap().root.clone();
+    rig.core
+        .hooks
+        .plain
+        .store(true, std::sync::atomic::Ordering::Release);
+    let digest = TreeDigest::from_hex(&manifest).unwrap();
+    rig.core.restore(vec![(digest, "run-0".to_owned())], 4);
+    assert!(manifest_fills(&rig).is_empty());
+    assert_eq!(rig.upstream.records(), vec![asked_for(&digest)]);
+    assert!(rig.core.attachments().is_empty());
+    assert_eq!(rig.core.lookup(ino::TREES, &manifest), Err(Errno::NoEnt));
+    let text = std::fs::read_to_string(rig.runtime.join("attachments")).unwrap();
+    assert_eq!(text, format!("{manifest} run-0\n"));
+    assert_eq!(
+        rig.core.detach("run-0").map(|got| got.failures),
+        Some(Vec::new())
+    );
+    let text = std::fs::read_to_string(rig.runtime.join("attachments")).unwrap();
+    assert_eq!(text, "");
+}
+
+/// Asserts that a lookup of the digest of a tree of folder records asks the upstream for no
+/// manifest first: no `cas/l/<digest>` is asked of it, the record `trees/<digest>` is the first
+/// ask.
+#[test]
+fn a_lookup_of_a_lazy_tree_asks_no_manifest_first() {
+    let (rig, tree) = rig("tfs-lazy-no-probe");
+    assert_eq!(mounted(&rig.core, &tree.root), ROOT);
+    assert!(manifest_fills(&rig).is_empty());
+    assert_eq!(rig.upstream.records()[0], asked_for(&tree.root));
+}
+
+/// Asserts that a digest the upstream has no folder record of is `ENOENT`, takes no tree number
+/// (the next tree attached is tree 1), and asks the upstream for its record `trees/<digest>`
+/// alone, once at each lookup.
 #[test]
 fn unknown_digest_is_enoent() {
     let (rig, tree) = rig("tfs-lazy-unknown");

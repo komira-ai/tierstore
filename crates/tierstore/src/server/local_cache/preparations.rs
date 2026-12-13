@@ -1,5 +1,5 @@
 //! The counts of the mount provider's sources and preparations, which the cache shows on
-//! `/metricz` (`metrics.rs`) beside the reads they queue (`queued_reads.rs`).
+//! `/metricz` (`metrics.rs`).
 //!
 //! The provider holds a source in a table from its `Prepare` until its `Release` or a `Sweep`,
 //! and holds at most `trees.max_sources` of them: a `Prepare` of a new source past that is

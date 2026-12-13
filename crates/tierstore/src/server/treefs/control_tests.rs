@@ -160,7 +160,7 @@ fn a_detach_answers_the_failures_the_run_recorded() {
     let answer = client.ask("detach run-1");
     assert_eq!(
         answer["failures"],
-        json!([{"path": "/bin/cc", "digest": cc, "reason": "mismatch"}])
+        json!([{"path": "/bin/cc", "digest": cc, "reason": "fill: mismatch"}])
     );
 }
 
@@ -226,30 +226,34 @@ fn a_request_that_is_refused_is_answered_in_words_and_the_connection_goes_on() {
         client.ask(&missing)["error"]
             .as_str()
             .unwrap()
-            .contains("upstream 404")
+            .contains("this node reads no tree of folder records")
     );
     assert_eq!(client.ask("attachments")["ok"], json!(true));
 }
 
-/// Asserts that an attach with `prefetch all` is answered with the path and has the tree filled
-/// and pinned in the background, and that the plain attach of another tree fills nothing.
+/// Asserts that an attach with `prefetch all` (a request older clients make) is answered as the
+/// plain attach of the same tree is, with the same answer and the same attachment, and that
+/// neither fills any file of the tree: no span is read from the upstream.
 #[test]
-fn an_attach_that_asks_for_prefetch_has_the_tree_filled() {
+fn an_attach_that_asks_for_prefetch_all_is_answered_as_a_plain_attach() {
     let (rig, _control) = served("tfs-control-prefetch");
     let mut client = Client::connect(&rig.dir.path().join("control.sock"));
     let root = root(&rig);
-    let answer = client.ask(&format!("attach {root} for run-1 prefetch all"));
-    assert_eq!(answer["ok"], json!(true));
-    let total: u64 = {
-        let built = rig.upstream.built.lock().unwrap();
-        built.blobs.values().map(|blob| blob.len() as u64).sum()
-    };
-    crate::server::treefs::testing::until(|| rig.node.pinned_bytes() == total);
-    crate::server::treefs::testing::until(|| rig.core.prefetching() == 0);
-    let blobs = rig.upstream.asked("fill");
+    let plain = client.ask(&format!("attach {root} for run-1"));
+    let asked = client.ask(&format!("attach {root} for run-2 prefetch all"));
+    assert_eq!(plain["ok"], json!(true));
+    assert_eq!(asked, plain);
+    let runs: Vec<String> = rig
+        .core
+        .attachments()
+        .into_iter()
+        .map(|(_, run)| run)
+        .collect();
+    assert_eq!(runs, ["run-1", "run-2"]);
+    let fills = rig.upstream.asked("fill");
     assert_eq!(
-        blobs.iter().filter(|line| line.contains(" from ")).count(),
-        4
+        fills.iter().filter(|line| line.contains(" from ")).count(),
+        0
     );
 }
 
@@ -668,7 +672,7 @@ fn an_open_whose_fill_failed_adds_its_wait_and_its_failure() {
         client.ask("detach r1"),
         json!({
             "ok": true,
-            "failures": [{"path": "/bin/cc", "digest": cc, "reason": "upstream 404"}],
+            "failures": [{"path": "/bin/cc", "digest": cc, "reason": "fill: upstream 404"}],
             "stall_ms": 60,
         })
     );

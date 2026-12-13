@@ -2,7 +2,6 @@
 //! exact message.
 
 use std::path::PathBuf;
-use std::time::Duration;
 
 use super::super::config::settings_from_text;
 use super::super::config_interface::NO_FS;
@@ -127,28 +126,27 @@ fn refusal(node: &str, entries: &[String]) -> String {
 
 /// Asserts that a node with no `mount-provider` interface has no provider, and that one that gives
 /// its socket alone answers under `/run/tierstore/fs`, the mount of the file's `fs` interface,
-/// which serves it, with reads bounded at a minute.
+/// which serves it.
 #[test]
 fn a_mount_provider_interface_with_its_socket_alone_takes_the_defaults() {
     assert_eq!(provider_of(&[s3()]), None);
     let wanted = ProviderFlags {
         socket: PathBuf::from(SOCKET),
         mountpoint: PathBuf::from("/run/tierstore/fs"),
-        fetch_timeout: Duration::from_secs(60),
         served: true,
     };
     assert_eq!(provider_of(&[s3(), with_socket("")]), Some(wanted));
 }
 
-/// Asserts the mount and the bound an interface gives are the provider's, wherever the entry is
-/// in the list; the mount it gives is the `fs` interface's, as the file must say.
+/// Asserts the mount an interface gives is the provider's, wherever the entry is in the list; the
+/// mount it gives is the `fs` interface's, as the file must say, and a `fetch_timeout` it gives is
+/// accepted and changes nothing of the provider.
 #[test]
 fn the_params_of_a_mount_provider_interface_are_the_provider() {
     let given = with_socket(", mountpoint = \"/mnt/tierstore\", fetch_timeout = \"5s\"");
     let wanted = ProviderFlags {
         socket: PathBuf::from(SOCKET),
         mountpoint: PathBuf::from("/mnt/tierstore"),
-        fetch_timeout: Duration::from_secs(5),
         served: true,
     };
     let mounted = "mountpoint = \"/mnt/tierstore\"";

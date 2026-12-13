@@ -23,8 +23,8 @@
 //!    made can show) is detached when its connection is dead, and left when it may be live
 //!    (`run.rs`).
 //!
-//! None of these waits for the announcement of the mount's pins and placements to the node's
-//! cache: a thread of the core tells it the pins once the cache takes the write role
+//! None of these waits for the announcement of the mount's placements to the node's
+//! cache: a thread of the core tells it the placements once the cache takes the write role
 //! (`core/live.rs`). What a start still asks of the cache before it is ready is the trees of the
 //! attachments file, which it makes again (`start.rs`): none after a boot, when the runtime
 //! directory is new. Each step's time is

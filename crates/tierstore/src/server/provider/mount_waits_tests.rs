@@ -10,8 +10,8 @@ use tierstore_limits::{Resource, Row};
 use tracing::Level;
 use tracing::subscriber::set_default;
 
+use super::ProviderError;
 use super::testing::{READ_ONLY, Rig, node_bounds, sidecar_key_of, sidecar_of, source};
-use super::{ProviderError, sources::PREFETCH_QUEUE_BYTES};
 use crate::server::build_info::stderr_log::LineLog;
 use crate::server::local_cache::testing::until;
 use crate::server::local_cache::trees::TreesConfig;
@@ -226,7 +226,6 @@ async fn a_mount_whose_wait_is_shorter_than_a_few_seconds_logs_only_its_answer()
         "prov-waits-short",
         TreesConfig::default(),
         Duration::from_secs(1),
-        PREFETCH_QUEUE_BYTES,
     )
     .await;
     let lines = Lines::default();

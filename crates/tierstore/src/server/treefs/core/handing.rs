@@ -26,14 +26,13 @@
 //! numbers now (`core/implicit.rs`). An answer this process writes before the successor's ask is
 //! the request's; one after it, the kernel refuses.
 //!
-//! From the settle's start no sweep of idle trees ends an attachment, and one that is unpinning
-//! the trees it ended stops ([`Core::free_trees`]): the hand-over waits for the unpins under way
-//! (`Core::wait_freeing`), and the unpins of thousands of trees would hold it for minutes. The
-//! pins and holds left are ended by the next announcement (`core/live.rs`): the successor's, or
-//! this process's own if it serves on, which is owed from then ([`Core::leave_errors`]). Owed
-//! during the settle, it would be sent by the next request that changes what the node holds, and
-//! the lookups of placements, which wait for it, would wait for the pins of every tree in memory
-//! to be told again.
+//! From the settle's start no sweep of idle trees ends an attachment, and one that is giving back
+//! the holds of the trees it ended stops ([`Core::free_trees`]): the hand-over waits for the ends
+//! under way (`Core::wait_freeing`), and the ends of thousands of trees would hold it for minutes.
+//! The holds left are ended by the next announcement (`core/live.rs`): the successor's, or this
+//! process's own if it serves on, which is owed from then ([`Core::leave_errors`]). Owed during
+//! the settle, it would be sent by the next request that changes what the node holds, and the
+//! lookups of placements, which wait for it, would wait for the placements to be told again.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -53,7 +52,8 @@ pub(in crate::server::treefs) struct Handing {
     leaving: AtomicBool,
     /// The requests left so since the errors were last left to a successor.
     left: AtomicU64,
-    /// Whether the settle cut unpins short, which the announcement ends if the process serves on.
+    /// Whether the settle cut the ends of holds short, which the announcement ends if the process
+    /// serves on.
     cut: AtomicBool,
 }
 
@@ -92,28 +92,16 @@ impl Core {
         self.handing.from.load(Ordering::SeqCst) != NONE
     }
 
-    /// Unpins the trees of `freed`, which a detach found that nothing attaches
+    /// Gives back the holds on the trees of `freed`, which a detach found that nothing attaches
     /// ([`Core::free_tree`]), one after the other, until a hand-over begins: those left are then
-    /// the next announcement's, owed again if the process serves on (module docs), and each that
-    /// is still not attached forgets the blobs it pinned, so that an attach after it pins them
-    /// again.
+    /// the next announcement's, owed again if the process serves on (module docs).
     pub(super) fn free_trees(&self, freed: &[(u64, TreeDigest)]) {
-        let mut left = freed.iter();
-        for (number, digest) in left.by_ref() {
+        for (number, digest) in freed {
             if self.handing_over() {
                 self.handing.cut.store(true, Ordering::SeqCst);
-                self.forget_pins(*number);
                 break;
             }
             self.free_tree(*number, digest);
-        }
-        left.for_each(|(number, _)| self.forget_pins(*number));
-    }
-
-    /// Forgets the blobs the tree `number` pinned, if it is in memory and not attached.
-    fn forget_pins(&self, number: u64) {
-        if let Some(loaded) = self.trees.get(number).filter(|_| !self.attached(number)) {
-            loaded.pinned.clear();
         }
     }
 
@@ -129,7 +117,7 @@ impl Core {
     /// Leaves to the successor (`on`) the errors parked requests would be answered with, or writes
     /// them again: on at the hold of a hand-over whose successor asks the kernel to send the
     /// requests again; off, with the settle ended, when the process serves on (`Running::resume`),
-    /// which owes the announcement again if the settle cut unpins short (module docs).
+    /// which owes the announcement again if the settle cut the ends of holds short (module docs).
     pub(in crate::server::treefs) fn leave_errors(&self, on: bool) {
         if on {
             self.handing.left.store(0, Ordering::SeqCst);

@@ -51,7 +51,7 @@
 //! # Pins
 //!
 //! A tree pins each pack it reads files from, once however many files it has in it, as the owner
-//! `("tree", <T>)` of the cache's pin table ([`LocalCache::pin`]'s, with a mount id of the cache's
+//! `("tree", <T>)` of the cache's pin table (with a mount id of the cache's
 //! own): the pins are in memory, as every pin of the cache is, and the store takes them again
 //! when it reads the directory. A pack the cache does not hold is not pinned; [`TreeStore::pin`]
 //! pins what the cache holds now, and [`TreeStore::mark_ready`] says that every range is held.

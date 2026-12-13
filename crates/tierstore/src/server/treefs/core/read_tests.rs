@@ -78,8 +78,7 @@ fn read_ino_of_a_link_is_inval() {
 }
 
 /// Asserts that a blob the cache lacks is filled once through the cache, from the source the
-/// manifest names or from `cas/l/<sha256>` where it names none, and then read from the cache; and
-/// that the blob is pinned in the cache for the tree.
+/// manifest names, and then read from the cache.
 #[test]
 fn read_ino_fills_a_missing_blob_through_the_cache() {
     let rig = attached("tfs-read-fill");
@@ -90,12 +89,11 @@ fn read_ino_fills_a_missing_blob_through_the_cache() {
     let fills = rig.upstream.asked("fill");
     assert_eq!(fills.len(), manifests + 1, "{fills:?}");
     assert!(
-        fills.last().unwrap().contains(" 10 from cas/l/"),
+        fills.last().unwrap().contains(" 10 from cas/pack/one @ "),
         "{fills:?}"
     );
     assert_eq!(core.read_ino(ino::of(1, 4), 2, 3).unwrap(), tool[2..5]);
     assert_eq!(rig.upstream.asked("fill").len(), manifests + 1);
-    assert_eq!(rig.node.pinned_bytes(), 10);
     let big = blob_with_length(&rig, 300_000);
     assert_eq!(core.read_ino(ino::of(1, 1), 4, 4).unwrap(), big[4..8]);
     let at = {
@@ -113,7 +111,7 @@ fn read_ino_fills_a_missing_blob_through_the_cache() {
             .asked("fill")
             .last()
             .unwrap()
-            .contains(&format!("from packs/one @ {at}"))
+            .contains(&format!("from cas/pack/one @ {at}"))
     );
 }
 
@@ -143,7 +141,7 @@ fn read_ino_of_a_fill_failure_is_eio() {
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0].path, "/bin/cc");
     assert_eq!(failures[0].digest, cc);
-    assert_eq!(failures[0].reason, "mismatch");
+    assert_eq!(failures[0].reason, "fill: mismatch");
 }
 
 /// Asserts that a read at the end of a file, and past it, is empty and fills nothing for a blob
@@ -172,53 +170,14 @@ fn read_ino_past_the_end_is_empty() {
 }
 
 /// Asserts that a cache file that the system cannot read is `EIO`: here a directory in the place
-/// of the blob's file.
+/// of the file of the pack.
 #[test]
 fn read_ino_of_a_cache_file_that_cannot_be_read_is_eio() {
     let rig = attached("tfs-read-io");
-    let tool = {
-        let built = rig.upstream.built.lock().unwrap();
-        built
-            .blobs
-            .iter()
-            .find(|(_, bytes)| bytes.len() == 10)
-            .map(|(sha, _)| sha.clone())
-            .unwrap()
-    };
-    let path = crate::server::local_cache::blob_path(&rig.cache, &tool);
+    let path =
+        crate::server::local_cache::ranged_path(&rig.cache, crate::server::treefs::testing::PACK);
     std::fs::create_dir_all(&path).unwrap();
     assert_eq!(rig.core.read_ino(ino::of(1, 4), 0, 10), Err(Errno::Io));
-}
-
-/// Asserts that a cache file shorter than its blob is `EIO`, never the bytes it has: with the
-/// cache file of a 10-byte blob cut to 4 bytes after it was filled whole, a read inside the blob
-/// that the file ends before (4 of 10 bytes), and one past the file's end (none of 4 at 6), are
-/// each `EIO`, and a read of the bytes the file still has gives them. A short answer inside the
-/// file's size would be taken by the kernel as the end of the file.
-#[test]
-fn read_ino_of_a_cache_file_shorter_than_its_blob_is_eio() {
-    use std::os::unix::fs::PermissionsExt as _;
-    let rig = attached("tfs-read-short");
-    let core = &rig.core;
-    let tool = blob_with_length(&rig, 10);
-    let ino = ino::of(1, 4);
-    assert_eq!(core.read_ino(ino, 0, 10).unwrap(), tool);
-    let sha = {
-        let built = rig.upstream.built.lock().unwrap();
-        let found = built.blobs.iter().find(|(_, bytes)| **bytes == tool);
-        found.map(|(sha, _)| sha.clone()).unwrap()
-    };
-    let path = crate::server::local_cache::blob_path(&rig.cache, &sha);
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .set_len(4)
-        .unwrap();
-    assert_eq!(core.read_ino(ino, 0, 10), Err(Errno::Io));
-    assert_eq!(core.read_ino(ino, 6, 4), Err(Errno::Io));
-    assert_eq!(core.read_ino(ino, 0, 4).unwrap(), tool[..4]);
 }
 
 fn bin_of(core: &Core, root: &str) -> u64 {
@@ -293,7 +252,7 @@ fn blob_file_gives_the_cache_file_and_the_length_of_a_file() {
         .unwrap();
     assert_eq!(length, 10);
     let mut bytes = [0u8; 10];
-    file.file.read_exact_at(&mut bytes, 0).unwrap();
+    file.file.read_exact_at(&mut bytes, file.base).unwrap();
     assert_eq!(bytes.to_vec(), blob_with_length(&rig, 10));
     assert!(
         core.blob_file(ino::of(1, 5), &mut core.open_begins())

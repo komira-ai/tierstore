@@ -4,12 +4,10 @@
 //! (`local_cache/runs.rs`).
 //!
 //! An attach is timed on the core's clock from its start to its answer, whatever the answer, and
-//! split at two marks into three parts that add up to it: the end of the last manifest its read
-//! fetched (`Fetched::last_fetch`), which ends the fetch, and the end of the read, which ends the
-//! flatten; the append is the rest, to the answer. A read that fetched nothing of its own (the
-//! tree is in memory, another request is reading it, or it is read again into memory under the
-//! number it has) puts the whole read under the fetch, and an attach refused before its read has
-//! no fetch and no flatten. A detach is timed from its start to its answer. Each is sent to the
+//! split at the end of its read into three parts that add up to it: the read is the fetch (the
+//! tree is read as a record, so no manifest is flattened after it: the flatten is 0), and the
+//! append is the rest, to the answer. An attach refused before its read has no fetch and no
+//! flatten. A detach is timed from its start to its answer. Each is sent to the
 //! node when it ends, as a lookup's attach is (`core/implicit.rs`).
 
 use std::path::PathBuf;
@@ -21,22 +19,20 @@ use crate::tree_manifest::TreeDigest;
 use super::super::attach::{Detached, is_run};
 use super::super::fills::Report;
 use super::super::locked;
-use super::fetched::Fetched;
 use super::{AttachError, Core, placed};
 
 /// The parts of an attach that started at `start` and ended at `end`, by the end of its read
-/// (`read`, none for an attach refused before it) and the end of the last fetch of its read
-/// (`fetched`, none for a read that fetched nothing of its own): fetch, flatten and append, in
+/// (`read`, none for an attach refused before it): fetch, flatten (always 0) and append, in
 /// milliseconds, which add up to `end - start`.
-fn parts(start: u64, end: u64, read: Option<u64>, fetched: Option<u64>) -> [u64; 3] {
+fn parts(start: u64, end: u64, read: Option<u64>) -> [u64; 3] {
     let read = read.unwrap_or(start).clamp(start, end);
-    let fetched = fetched.unwrap_or(read).clamp(start, read);
-    [fetched - start, read - fetched, end - read]
+    [read - start, 0, end - read]
 }
 
 impl Core {
-    /// Makes `run` use the tree `digest` (sixty-four hex digits): reads and flattens it, records
-    /// the attachment, and gives the path the job is to be given.
+    /// Makes `run` use the tree `digest` (sixty-four hex digits): reads it, records the
+    /// attachment, and gives the path the job is to be given. The node is told how long it took,
+    /// and its parts (module docs).
     ///
     /// # Errors
     /// [`AttachError`]: why nothing was attached.
@@ -45,22 +41,9 @@ impl Core {
         digest: &str,
         run: &str,
     ) -> Result<PathBuf, AttachError> {
-        self.attach_asking(digest, run, false)
-    }
-
-    /// [`Core::attach`], and, with `prefetch` (`prefetch = "all"`), every blob of the tree is
-    /// filled in the background, in manifest order, without delaying the answer. The node is told
-    /// how long it took, and its parts (module docs).
-    pub(in crate::server::treefs) fn attach_asking(
-        self: &Arc<Self>,
-        digest: &str,
-        run: &str,
-        prefetch: bool,
-    ) -> Result<PathBuf, AttachError> {
         let start = self.now();
-        let fetched = Fetched::default();
         let mut read = None;
-        let attached = self.attach_timed(digest, run, prefetch, &fetched, &mut read);
+        let attached = self.attach_timed(digest, run, &mut read);
         let end = self.now().max(start);
         let outcome = match attached {
             Ok(_) => RunOutcome::Ok,
@@ -69,19 +52,16 @@ impl Core {
         self.fills.report(Report::RunAttached(RunAttach {
             outcome,
             ms: end - start,
-            parts: parts(start, end, read, fetched.last_fetch()),
+            parts: parts(start, end, read),
         }));
         attached
     }
 
-    /// [`Core::attach_asking`] but for its report: the manifests its read fetches are counted in
-    /// `fetched`, and the end of its read is set in `read`.
+    /// [`Core::attach`] but for its report: the end of its read is set in `read`.
     fn attach_timed(
         self: &Arc<Self>,
         digest: &str,
         run: &str,
-        prefetch: bool,
-        fetched: &Fetched,
         read: &mut Option<u64>,
     ) -> Result<PathBuf, AttachError> {
         let digest = TreeDigest::from_hex(digest)
@@ -97,7 +77,7 @@ impl Core {
         }
         // Read before the lifecycle lock, as a lookup that attaches a tree reads it: a slow fill
         // holds up no attach, no detach and no lookup.
-        let tree = self.read_ahead(&digest, fetched);
+        let tree = self.read_ahead(&digest);
         *read = Some(self.now());
         let tree = tree.map_err(|why| AttachError::Tree(why.to_string()))?;
         let _lifecycle = locked(&self.lifecycle);
@@ -126,9 +106,6 @@ impl Core {
             }
             return Err(error.into());
         }
-        if prefetch {
-            self.start_prefetch(number);
-        }
         Ok(self
             .settings
             .mountpoint
@@ -137,11 +114,11 @@ impl Core {
     }
 
     /// Ends every attachment of `run`: what its attachments recorded (`Detached`), or none if it
-    /// attached nothing. A tree no run has now and no lookup attached is unpinned, with no lock of
-    /// the core's held but that of its pins (`Core::free_tree`), unless a hand-over began
-    /// (`Core::free_trees`), and leaves memory when the kernel
-    /// forgets its inodes, or at the sweep once no request has named it for `fs.tree_idle_secs`.
-    /// The node is told how long it took, and whether it ended any.
+    /// attached nothing. A tree no run has now and no lookup attached is given back, with no lock
+    /// of the core's held but that of its set (`Core::free_tree`), unless a hand-over began
+    /// (`Core::free_trees`), and leaves memory when the kernel forgets its inodes, or at the sweep
+    /// once no request has named it for `fs.tree_idle_secs`. The node is told how long it took, and
+    /// whether it ended any.
     pub(in crate::server::treefs) fn detach(&self, run: &str) -> Option<Detached> {
         let start = self.now();
         let detached = self.detach_run(run);
@@ -180,9 +157,6 @@ impl Core {
                 (freed, detached, state.attachments.snapshot())
             };
             let _ = self.write_attachments(&snapshot);
-            for (number, _) in &freed {
-                let _ = locked(&self.prefetching).remove(number);
-            }
             (freed, detached, freeing)
         };
         self.free_trees(&freed);
