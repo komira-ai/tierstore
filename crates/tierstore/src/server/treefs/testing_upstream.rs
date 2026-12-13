@@ -35,6 +35,9 @@ pub(in crate::server) struct Upstream {
     store: MemoryBackend,
     /// What of the built objects is in `store`, by key.
     published: Mutex<HashMap<String, Bytes>>,
+    /// Held across a publish: two reads that publish at once would both put an object that is not
+    /// in the store yet, and the store refuses the second put.
+    publishing: tokio::sync::Mutex<()>,
     /// Whether the fills of blobs wait (see [`Upstream::hold_fills`]).
     holding: Mutex<bool>,
     released: Condvar,
@@ -93,6 +96,7 @@ impl Upstream {
             gets: Mutex::new(Vec::new()),
             store: MemoryBackend::new(),
             published: Mutex::new(HashMap::new()),
+            publishing: tokio::sync::Mutex::new(()),
             holding: Mutex::new(false),
             released: Condvar::new(),
             gate: Mutex::new(Gate::default()),
@@ -104,6 +108,7 @@ impl Upstream {
     /// Puts what `built` holds now in the store, where it is not there as it is, and takes out of
     /// it what `built` held before and holds no more.
     async fn publish(&self) {
+        let _publishing = self.publishing.lock().await;
         let objects: Vec<(String, Bytes)> = locked(&self.built)
             .objects()
             .into_iter()
