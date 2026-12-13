@@ -4,8 +4,8 @@ load("//:program.bzl", "program")
 
 # What this package reads beyond src/, tests/ and build.rs, which a Buck2 action sees only when
 # declared (a unit sees its own src/, tests/ or build.rs alone). The library's tests include the
-# stored-format fixtures of tests/ and read the crate's docs, the sidebar of docs.toml, the site's page
-# copy (site/content) whose statements they hold to the code, the example files the docs link to, the
+# stored-format fixtures of tests/ and read the crate's docs, the sidebar of docs.toml, site/ (which they
+# hold to having no TypeScript file), the example files the docs link to, the
 # repository's README, the handover design, the packaging and the mount provider's `.proto` they are held to, and include the farm's
 # host configurations of tests/live_configs; the integration tests include the benchmarks of
 # examples/ and read the packaging.
@@ -16,7 +16,7 @@ cargo_package(
         "docs",
         "docs.toml",
         "examples",
-        "site/content",
+        "site",
         "tests/live_configs",
         "tests/stored_formats/fixtures",
         "//:README.md",

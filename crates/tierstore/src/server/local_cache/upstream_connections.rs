@@ -1,17 +1,19 @@
 //! The connections of the S3 upstream's client, for the cache's `/metricz` (`objstore-s3`'s
 //! `s3/slots.rs`): for each endpoint, the connections that carry a request now, a gauge with an
 //! `endpoint` label, beside the most that may, a gauge; the requests waiting for a connection,
-//! a gauge, beside the most that may wait, a gauge; and the requests that got no connection and
-//! were not sent, a counter with a `reason` label: `queue_full` (the queue was at its bound) or
-//! `waited_out` (no connection came free in the upstream's request timeout). The client keeps as
-//! many idle connections of an endpoint as the limit at most besides, each closed once idle for
+//! a gauge, and those of each class, a gauge with a `class` label (`metadata`, `demand`,
+//! `prepare`, `background`, every class always shown), beside the most of one class that may
+//! wait, a gauge; and the requests that got no connection and were not sent, a counter with a
+//! `reason` label: `queue_full` (the queue was at its bound) or `waited_out` (no connection came
+//! free in the upstream's request timeout). The client keeps as many idle connections of an
+//! endpoint as the limit at most besides, each closed once idle for
 //! `server.s3_pool_idle_timeout`. An upstream that is not an S3 store shows each family with its
 //! limits and counts at 0 and no endpoint. The times of the same requests are in
 //! `upstream_times.rs`.
 
 use std::fmt::Write as _;
 
-use objstore_s3::s3::ConnectionCounts;
+use objstore_s3::s3::{ConnectionCounts, RequestClass};
 
 #[path = "upstream_times.rs"]
 mod times;
@@ -21,6 +23,7 @@ pub(super) use times::render as render_times;
 const IN_USE: &str = "tierstore_upstream_connections_in_use";
 const LIMIT: &str = "tierstore_upstream_connections_limit";
 const WAITING: &str = "tierstore_upstream_requests_waiting";
+const CLASS_WAITING: &str = "tierstore_upstream_class_requests_waiting";
 const WAITING_LIMIT: &str = "tierstore_upstream_requests_waiting_limit";
 const REFUSED: &str = "tierstore_upstream_requests_refused_total";
 
@@ -30,6 +33,8 @@ struct Shown {
     per_endpoint: usize,
     in_use: Vec<(String, usize)>,
     waiting: usize,
+    /// The requests of each class waiting, in the order of [`RequestClass::ALL`].
+    waiting_by_class: [usize; RequestClass::ALL.len()],
     waiting_limit: usize,
     queue_full: u64,
     waited_out: u64,
@@ -41,6 +46,7 @@ impl From<ConnectionCounts> for Shown {
             per_endpoint: counts.per_endpoint,
             in_use: counts.in_use,
             waiting: counts.waiting,
+            waiting_by_class: counts.waiting_by_class,
             waiting_limit: counts.waiting_limit,
             queue_full: counts.queue_full,
             waited_out: counts.waited_out,
@@ -63,11 +69,23 @@ fn text(shown: &Shown) -> String {
         text,
         "# TYPE {LIMIT} gauge\n{LIMIT} {}\n\
          # TYPE {WAITING} gauge\n{WAITING} {}\n\
-         # TYPE {WAITING_LIMIT} gauge\n{WAITING_LIMIT} {}\n\
+         # TYPE {CLASS_WAITING} gauge\n",
+        shown.per_endpoint, shown.waiting
+    );
+    for (class, waiting) in RequestClass::ALL.iter().zip(shown.waiting_by_class) {
+        let _ = writeln!(
+            text,
+            "{CLASS_WAITING}{{class=\"{}\"}} {waiting}",
+            class.name()
+        );
+    }
+    let _ = write!(
+        text,
+        "# TYPE {WAITING_LIMIT} gauge\n{WAITING_LIMIT} {}\n\
          # TYPE {REFUSED} counter\n\
          {REFUSED}{{reason=\"queue_full\"}} {}\n\
          {REFUSED}{{reason=\"waited_out\"}} {}\n",
-        shown.per_endpoint, shown.waiting, shown.waiting_limit, shown.queue_full, shown.waited_out
+        shown.waiting_limit, shown.queue_full, shown.waited_out
     );
     text
 }
@@ -77,7 +95,8 @@ mod tests {
     use super::*;
 
     /// Asserts the text in full for an S3 upstream of two endpoints: the connections in use of
-    /// each, the limit, the requests waiting and their limit, and the refusals by reason.
+    /// each, the limit, the requests waiting in all and of each class, their limit, and the
+    /// refusals by reason.
     #[test]
     fn each_endpoint_shows_its_connections_in_use_beside_the_limits_and_refusals() {
         let shown = Shown {
@@ -87,6 +106,7 @@ mod tests {
                 ("http://192.0.2.2:9300".to_owned(), 3),
             ],
             waiting: 17,
+            waiting_by_class: [1, 0, 12, 4],
             waiting_limit: 4096,
             queue_full: 2,
             waited_out: 5,
@@ -100,6 +120,11 @@ mod tests {
              tierstore_upstream_connections_limit 64\n\
              # TYPE tierstore_upstream_requests_waiting gauge\n\
              tierstore_upstream_requests_waiting 17\n\
+             # TYPE tierstore_upstream_class_requests_waiting gauge\n\
+             tierstore_upstream_class_requests_waiting{class=\"metadata\"} 1\n\
+             tierstore_upstream_class_requests_waiting{class=\"demand\"} 0\n\
+             tierstore_upstream_class_requests_waiting{class=\"prepare\"} 12\n\
+             tierstore_upstream_class_requests_waiting{class=\"background\"} 4\n\
              # TYPE tierstore_upstream_requests_waiting_limit gauge\n\
              tierstore_upstream_requests_waiting_limit 4096\n\
              # TYPE tierstore_upstream_requests_refused_total counter\n\
@@ -108,16 +133,21 @@ mod tests {
         );
     }
 
-    /// Asserts that an upstream that is not an S3 store shows every family, no endpoint, and
-    /// every value 0.
+    /// Asserts that an upstream that is not an S3 store shows every family, no endpoint, every
+    /// class waiting, and every value 0.
     #[test]
     fn an_upstream_that_is_not_s3_shows_every_family_at_0() {
         let text = render(None);
         assert_eq!(
             text.lines().filter(|l| l.starts_with("# TYPE")).count(),
-            5,
+            6,
             "{text}"
         );
+        for class in ["metadata", "demand", "prepare", "background"] {
+            let line =
+                format!("tierstore_upstream_class_requests_waiting{{class=\"{class}\"}} 0\n");
+            assert!(text.contains(&line), "{line} in {text}");
+        }
         assert!(
             text.lines()
                 .filter(|line| !line.starts_with('#'))
@@ -155,6 +185,10 @@ mod tests {
         );
         assert!(
             text.contains("tierstore_upstream_requests_waiting_limit 4096\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("tierstore_upstream_class_requests_waiting{class=\"background\"} 0\n"),
             "{text}"
         );
     }

@@ -16,7 +16,7 @@
 //!   grants it under another `if:` than
 //!   the one the table gives. So `id-token` and `attestations` (the scopes that sign) are
 //!   written by the one `attest` job of `artifacts.yml`, on a push to `main` alone, `id-token`
-//!   also by the site's deploy job, by the `set-desired` job of `hostkeeper-desired.yml`
+//!   also by the `set-desired` job of `hostkeeper-desired.yml`
 //!   (the token the hostkeeper coordinator admits, and the tailnet's federated identity
 //!   exchanges for a node), and by the release's `farm` job (the same token
 //!   for the farm), and by the release's `testing-upload` and `promote-latest` jobs (the
@@ -55,10 +55,6 @@ pub struct Allowed {
 /// A push to `main` and nothing else (attest adds that `sums` passed: `macos_farm::ATTEST_IF`).
 pub const SIGN_IF: &str = "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}";
 
-/// The site's deploy runs for a push to `main` or a manual run of `main`, once the repository
-/// variable that turns publishing on is set.
-pub const SITE_IF: &str = "${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && vars.TIERSTORE_SITE_PUBLISH == 'true' }}";
-
 /// A manual run of `main`.
 pub const MAIN_ONLY: &str = "${{ github.ref == 'refs/heads/main' }}";
 
@@ -74,12 +70,6 @@ pub const WRITE_ALLOWED: &[Allowed] = &[
         job: "attest",
         scope: "attestations",
         condition: macos_farm::ATTEST_IF,
-    },
-    Allowed {
-        file: "tierstore-site-publish.yml",
-        job: "deploy",
-        scope: "id-token",
-        condition: SITE_IF,
     },
     Allowed {
         file: "hostkeeper-desired.yml",
