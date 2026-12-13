@@ -818,6 +818,7 @@ impl Inner {
                     modified: self.clock.now(),
                     write_token: None,
                     stub: None,
+                    generation: None,
                 };
                 (*from, *offset, meta, Some(*sha256))
             }

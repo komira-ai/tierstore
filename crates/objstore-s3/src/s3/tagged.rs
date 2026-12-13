@@ -45,10 +45,20 @@ pub struct ObjectHead {
     /// What the object stands for if it is a stub ([`S3Store::put_stub`]): its metadata
     /// `x-amz-meta-tierstore-stub`, as the store gives it; none for any other object.
     pub stub: Option<String>,
+    /// The generation the object was written at
+    /// ([`S3Store::put_stream_generation`]): its metadata `x-amz-meta-tierstore-generation`
+    /// read as a decimal number; none for an object written without one, and for one whose
+    /// metadata is not a number.
+    pub generation: Option<u64>,
 }
 
 /// The metadata of a stub ([`S3Store::put_stub`]).
 const STUB_META: &str = "x-amz-meta-tierstore-stub";
+
+/// The metadata that records the generation an object was written at
+/// ([`S3Store::put_stream_generation`]), as a decimal number: sent with a PUT and a
+/// CreateMultipartUpload, and read back by a HEAD.
+pub(super) const GENERATION_META: &str = "x-amz-meta-tierstore-generation";
 
 /// One object of [`S3Store::list_stamped`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -337,6 +347,7 @@ impl S3Store {
             modified_millis,
             write_token: header(&resp, cut_put::TOKEN_META).map(str::to_owned),
             stub: header(&resp, STUB_META).map(str::to_owned),
+            generation: header(&resp, GENERATION_META).and_then(|text| text.parse().ok()),
         })
     }
 

@@ -46,6 +46,7 @@ impl Entry {
             modified: self.modified,
             write_token: None,
             stub: None,
+            generation: None,
         }
     }
 }

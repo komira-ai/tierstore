@@ -73,3 +73,18 @@ fn a_ledger_of_no_names_counts_every_loss_as_not_named() {
     assert_eq!(ledger.counts(), [0, 1, 0, 0, 0]);
     assert_eq!(ledger.named(), (Vec::new(), 1));
 }
+
+/// Asserts that a record is named once for each reason, though a loss of it is counted each time
+/// it is found: a record whose loss the last report carried, and that a restart fences again, is
+/// counted again and not named twice; the same record lost for another reason is named too.
+#[test]
+fn a_record_is_named_once_for_each_reason() {
+    let ledger = Ledger::new(8);
+    ledger.carry(record(4, LostWhy::Fenced));
+    ledger.lose(record(4, LostWhy::Fenced));
+    ledger.lose(record(4, LostWhy::Fenced));
+    ledger.lose(record(4, LostWhy::Dropped));
+    assert_eq!(ledger.counts(), [0, 0, 0, 1, 2]);
+    let named = vec![record(4, LostWhy::Fenced), record(4, LostWhy::Dropped)];
+    assert_eq!(ledger.named(), (named, 0));
+}

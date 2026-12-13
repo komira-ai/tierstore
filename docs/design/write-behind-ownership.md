@@ -1,6 +1,6 @@
 # Write-behind ownership: an application claims a prefix at a generation, and tierstore fences older generations
 
-Status: **proposed, not built.** This page brings no code, format or configuration change. It replaces the static claims of [ack-levels.md](ack-levels.md) section 4.3, where a node's configuration named the prefixes it owned. Here an application tells tierstore at run time which node owns which prefix, and at which generation. tierstore refuses older generations.
+Status: **proposed, built in part.** Slices C1 (the claims) and C3 (the generations in records and the fence) are built; `writers = "node"` is still refused, so no prefix is open to write-behind from a node file. It replaces the static claims of [ack-levels.md](ack-levels.md) section 4.3, where a node's configuration named the prefixes it owned. Here an application tells tierstore at run time which node owns which prefix, and at which generation. tierstore refuses older generations.
 
 The page is worked backwards from komira's message broker (the public komira repository: `src/broker`, `src/broker_coordinator`, `src/kafka_broker`, and `docs/design/storage_stack.md` section 3). The broker is the first user of write-behind ownership, and every option is judged by what the broker needs. tierstore stays agnostic of it: the primitive is generic, and nothing in tierstore names the broker.
 
@@ -178,6 +178,8 @@ For the broker this is required, not merely allowed. A segment the old owner com
 
 The one residual: a key the newer history **deleted** while the old record was not yet copied comes back when the copy lands. For the broker that needs retention or the log cleaner to delete a segment that has not been copied yet. Both delete committed segments by key: retention those older than the log start, the cleaner a compacted original after its grace. Both act far later than `max_age` unless the writer was away. If it happens, the key comes back as an unreferenced object, like the orphans of komira-ai/komira#488, and no reader sees it. It is named in the tests.
 
+As built in slice C3, a create-only record of a claim's generation `G` is sent with `put_stream_generation` under `If-None-Match: *`, which keeps `G` as the object's metadata. It sends no `HEAD` and is not fenced, whatever the node's claim; an answer that the key has an object is judged by size and SHA-256 as above.
+
 ### 5.2 Overwrites and deletes are fenced by generation
 
 The broker does not use these. They are kept from the earlier draft for the generic primitive. A plain put or a delete record is copied as a compare-and-set:
@@ -193,7 +195,18 @@ So a lower generation's write never replaces a higher generation's object, whate
 
 The exception is the same as in 5.1: if the higher generation deleted the key, nothing is left to compare. Closing it would need a delete to leave a marker, which would change what a listing shows.
 
-What the upstream must offer: `If-Match` and `If-None-Match` on `PUT`, `If-Match` on `DELETE`, and user metadata. Amazon S3 offers all of these (AWS conditional-write and conditional-delete guides). The S3 backend sends a conditional `DELETE` only with the tier's `conditional_delete` set (`crates/tierstore/src/s3.rs`). The two-tier proxy refuses `If-Match` on `PUT` (`crates/tierstore/src/tiered.rs`, `Proxy::put_if_match`). A node checks this once, at start, and refuses a policy with `writers = "node"` whose upstream lacks the conditions, naming them. The claim objects need `If-Match` on `PUT` in every case, so the two-tier proxy cannot serve `writers = "node"` until it offers it (Q7).
+A second exception: the tag names the bytes, not the write (S3's tag of a whole put is the MD5 of its bytes, the memory backend's a hash of them). If a higher generation rewrites the key with the very bytes a lower generation's `HEAD` saw, the tag is unchanged, and the lower generation's conditional put or delete still matches it. That is a named residual. Closing it would need object versions, which not every upstream offers.
+
+What the upstream must offer: `If-Match` and `If-None-Match` on `PUT`, `If-Match` on `DELETE`, and user metadata. Amazon S3 offers all of these (AWS conditional-write and conditional-delete guides). The S3 backend sends a conditional `DELETE` only with the tier's `conditional_delete` set (`crates/tierstore/src/s3/conditional.rs`). The two-tier proxy refuses `If-Match` on `PUT` (`crates/tierstore/src/tiered.rs`, `Proxy::put_if_match`). A node checks this once, at start, and refuses a policy with `writers = "node"` whose upstream lacks the conditions, naming them. The claim objects need `If-Match` on `PUT` in every case, so the two-tier proxy cannot serve `writers = "node"` until it offers it (Q7).
+
+As built in slice C3:
+- The `HEAD` of a copy goes to the raw upstream, not to a cache in front of it, which could answer from its own copy without the generation. An object whose metadata does not parse as a number counts as generation 0.
+- A copy takes up to 8 rounds of `HEAD` and write. A round whose write answers `412`, `404` or `409` (or `AlreadyExists` for a put of an absent key) goes on to the next, and a copy that has no end after 8 rounds is retried later, with the usual backoff. A delete whose `HEAD` finds the key absent has nothing to delete and has passed. A record of generation 0 is copied as before, with no `HEAD`.
+- The S3 backend sends `DELETE` with `If-Match` only with the tier's `conditional_delete`, so the start probe asks the backend whether it deletes conditionally, and then sends a `DELETE` naming another tag, which must be refused and leave the object.
+- The probe is one object, `<state_prefix>probe/<node>`, deleted when the probe ends. It runs when the outbox opens, over the store of the claim objects, for any open prefix with `claim_segments`. It checks in turn the claim objects' own calls (a create-only `PUT`, and `If-Match` on `PUT` naming another tag, refused), a create-only put of a generation (refused over an object), a put of a generation on a tag and a `HEAD` that gives the generation back, and the conditional `DELETE`. The two-tier proxy refuses `If-Match` on `PUT`, and has no put of a generation, so its probe names `If-Match` on `PUT`.
+- A claimant's write-through at `hot`, `cold` or no level carries the generation too. A create-only put is sent with `If-None-Match: *`. A plain put sends one `HEAD` of the raw upstream and one conditional put; it is answered `503 SlowDown` when the `HEAD` shows a higher generation (the claim then ends, as in 5.3) or the key changed before the put, since its body has been streamed once and cannot be sent twice. A swap (a put with the client's `If-Match`) sends the same `HEAD` and is answered `503 SlowDown` on a higher generation; otherwise its put carries the client's tag, and a key that changed is answered as any swap is, `412` or `404`. A delete, single or in a bulk delete, takes up to 8 rounds as a copy does, and is answered `503 SlowDown` when a higher generation is there or the 8 rounds do not end.
+- A presigned put, a multipart upload and a copy inside the store by a claimant carry no generation: the same residual as a write of a node without a claim. A copy inside the store keeps the metadata of its source.
+- The S3 front leaves the field out of its answers, and a void record's write-through, which has no live claim, carries none.
 
 Cost: one `HEAD` per copied overwrite or delete. Create-only copies (every broker segment) pay none beyond ack-levels.md's.
 
@@ -204,7 +217,11 @@ A node learns that its claim was superseded in one of three ways:
 - a `HEAD` showing a higher generation;
 - at its first copy after its claim lapsed, when it reads the claim object once.
 
-Its **fenced** records (overwrites and deletes of a lower generation only) are kept on disk, never copied and never served. They are named in its report and counted in `tierstore_outbox_lost_records_total{why="fenced"}`. `tierstore outbox list --fenced` shows them, and `outbox drop` drops them. This is Kafka's rule for a leader that failed with `acks=1`: a write acknowledged by one node is lost with that node's authority.
+As built in slice C3, the node's claim for that prefix then ends at once, whichever way it learned: it answers no write at `page` or `disk` under the prefix (such a write is answered `hot` by write-through), a renewal is answered `NotClaimed`, and `GET /_tierstore/v1/claims/<prefix>` shows `superseded` with the higher generation. A claim object read at the first copy after a lapse is read once for that lapse, and a failed read is not repeated for it. A later claim of a higher generation replaces the entry as usual.
+
+Its **fenced** records (overwrites and deletes of a lower generation only) are kept on disk, never copied and never served. They are named in its report and counted in `tierstore_outbox_lost_records_total{why="fenced"}`. `tierstore outbox list --fenced` shows them, and `outbox drop` drops them.
+
+As built in slice C3, a fenced record stays in the outbox and in the index, which skips it, so the floor stays below it: a restart replays it and the copier fences it again, which the node counts again and does not name again. It does not hold back the records of its key or its order group behind it. `drop` passes it out without counting it a second time, since the fence counted it. A key whose records are all fenced reads as if the node had no record. This is Kafka's rule for a leader that failed with `acks=1`: a write acknowledged by one node is lost with that node's authority.
 
 ## 6. Failover
 
@@ -320,21 +337,21 @@ These are Rust tests in the crates their slice touches. Nodes are in-process ove
 | `claim_next_twice_on_two_nodes_gives_both_a_claim` | 4.2 | the documented limit of `"next"`; a numeric generation 0 is `400` |
 | `a_void_body_is_written_through_from_its_lane` | 4.2, B16 | the write-through reads the lane once; the body is never held whole |
 | `earlier_is_bounded_and_drained` | 4.4 | a release with nothing unpassed removes the node; a claim past `earlier_max` is `409`; a node re-claiming is not listed in `earlier` |
-| `each_record_carries_its_claims_generation` | 4.2, 13 | a lane record read back holds `G` |
+| `each_record_carries_its_claims_generation` | 4.2, 13 | a put, a create-only put and a delete under a claim at 7 read back from a lane replay and from the index with 7; a record of a key under no open prefix reads 0 |
 | `a_suspended_node_finds_its_claim_expired` | 4.2 | the boottime clock advances while the monotonic one does not; the claim has lapsed |
 | `a_create_only_record_is_copied_after_its_claim_moved` | 5.1 | N writes a segment at `disk`, M claims `G + 1`, and N's copy lands |
 | `a_returning_node_copies_its_committed_create_only_records` | 5.1 | N stops with records, M claims, N restarts, and every create-only record lands |
 | `a_late_create_only_copy_of_a_deleted_key_brings_it_back` | 5.1 | the named residual: M deletes K while N's record of K is uncopied, and N's copy creates K |
-| `a_lower_generation_overwrite_never_replaces_a_higher_one` | 5.2 | N's `If-Match` put is held in the store while M copies `G + 1`; on release it is `412`, its `HEAD` shows `G + 1`, the record is fenced, and the store holds M's bytes |
-| `a_lower_generation_head_after_the_higher_write_sends_nothing` | 5.2 | N's `HEAD` follows M's copy: no `PUT` is sent |
+| `a_lower_generation_overwrite_never_replaces_a_higher_one` | 5.2 | N's `If-Match` put is held in the store while M copies `G + 1`; on release the calls of N are `HEAD`, the put, and `HEAD` again, the record is fenced as `G + 1`, and the store holds M's bytes at that generation |
+| `a_lower_generation_head_after_the_higher_write_sends_nothing` | 5.2 | N's `HEAD` follows M's copy: N's only call on the key is the `HEAD`, and the record is fenced |
 | `a_lower_generation_write_that_lands_first_is_replaced` | 5.2 | M's `HEAD` shows `G`, and M's copy replaces it |
-| `a_late_delete_of_a_lower_generation_deletes_nothing_newer` | 5.2 | as above, for `DELETE` with `If-Match` |
-| `the_generation_metadata_is_written_and_not_shown` | 5.2 | the store has it; a `HEAD` through the S3 front does not show it; an object without it counts as 0 |
-| `an_upstream_without_the_conditions_refuses_the_policy_at_start` | 5.2 | the start names the missing condition; over the two-tier proxy, which refuses `If-Match` on `PUT`, a policy of create-only puts is refused too, for the claim objects |
-| `a_claimants_write_through_carries_the_generation_and_is_fenced` | 5.2 | a `hot` plain put by the claimant carries `G + 1`; N's later copy of `G` sees it and is fenced |
+| `a_late_delete_of_a_lower_generation_deletes_nothing_newer` | 5.2 | as above, for `DELETE` with `If-Match`: its calls are `HEAD`, the delete, and `HEAD` again, the record is fenced, and M's object stays |
+| `the_generation_metadata_is_written_and_not_shown` | 5.2 | a claimant's copy and write-through leave the generation on the upstream object; a `HEAD` and a `GET` through the S3 front show no header of it; an object without it is replaced by a copy at generation 1 |
+| `an_upstream_without_the_conditions_refuses_the_policy_at_start` | 5.2 | over a store that fails each condition in turn, the probe names exactly that condition (`If-Match` on `PUT`, `If-None-Match` on `PUT`, the generation metadata, `If-Match` on `DELETE`) and leaves no probe object; opening the outbox over such a store fails and attaches none; over the two-tier proxy, which refuses `If-Match` on `PUT`, it names that condition, for the claim objects |
+| `a_claimants_write_through_carries_the_generation_and_is_fenced` | 5.2 | M claims `G + 1` while N's copier `HEAD` is held, and M's `hot` plain put carries `G + 1`; on release N's record is fenced as `G` below `G + 1`, stays unpassed and unserved, and the upstream keeps M's bytes |
 | `a_write_by_a_node_without_a_claim_can_be_replaced_by_a_lower_generation` | 5.2 | the named residual: the unclaimed write carries no generation, and N's copy of `G` replaces it |
 | `a_create_only_copy_after_a_move_that_finds_other_bytes_is_a_kept_conflict` | 5.1 | the copy is not retried, is named by `outbox list --conflicts`, and the store keeps the other bytes |
-| `a_superseded_nodes_fenced_records_are_named` | 5.3 | not copied, not served, named in the report, counted `fenced`; `drop` removes them |
+| `a_superseded_nodes_fenced_records_are_named` | 5.3 | not copied, not served, named lost as `fenced` and counted once, listed by `outbox list` and `list --fenced`; the claims call shows `superseded`, a renewal is `409`, and a put asking `disk` is answered `hot`; `drop` counts nothing twice and moves the floor |
 | `a_release_then_claim_moves_a_prefix_with_no_drain` | 7 | N releases and M claims `G + 1`: M answers at `disk` at once; N's create-only records land later; `earlier` lists N until they have, then not |
 | `release_reports_the_unpassed_count` | 7 | the count equals the records of P not passed |
 | `a_hand_over_keeps_the_claims_and_their_deadlines` | 14.1 (ack-levels.md 6.5) | the new process answers at `disk` under the claim, and the deadline is the old one's |
@@ -400,8 +417,9 @@ Everything here is new and additive, and no default comes from a measurement.
 | `/_tierstore/v1/claim`, `/claim/renew`, `/claim/release`, `GET /claims/<prefix>` | the S3 front | 4.2, 7; not `/_tierstore/v1/release`, a call path of earlier releases that stays retired |
 | `tierstore outbox claim`, `renew`, `release`, `list --fenced` | CLI verbs | 4.2, 5.3 |
 | `<state_prefix>claims/<sha256>` | in the upstream | the claim JSON, format 1 (4.4) |
-| the generation in a lane record | lane file | a new optional field of the record header |
-| `x-amz-meta-tierstore-generation` | metadata of each overwrite or delete copied under a claimed prefix | 5.2; not shown by the S3 front |
+| the generation in a lane record | lane file | a new optional field of the record header: a u64 after the group, written only when not 0 |
+| `x-amz-meta-tierstore-generation` | metadata of each object a claimant writes upstream under a claimed prefix, by a copy or by a write-through | 5.2; not shown by the S3 front |
+| `superseded` | a field of the answer of `GET /claims/<prefix>`, present when known | 5.3 |
 | `tierstore_claims{state}` | gauge | `held`, `lapsed`, `released_unpassed` |
 | `tierstore_claim_answers_total{outcome}` | counter | `granted`, `renewed`, `refused` |
 | `tierstore_outbox_written_through_total{reason="unclaimed"}` | a new value of ack-levels.md's counter | 4.2 |
@@ -409,7 +427,7 @@ Everything here is new and additive, and no default comes from a measurement.
 | `tierstore_outbox_lost_records_total{why="fenced"}` | a new value of ack-levels.md's counter | 5.3 |
 
 Compatibility:
-- **The lane record** gains the generation as an optional header field. Slice 1's records (`crates/tierstore/tests/stored_formats/fixtures/outbox_lane_v1.bin`) read as generation 0, and none was written under a claim. A release that predates the field skips it, under the lane format's rule for unknown fields. New fixtures are described in `docs/stored-formats.md`.
+- **The lane record** gains the generation as an optional header field. Records without it (`crates/tierstore/tests/stored_formats/fixtures/outbox_lane_v1.bin`) read as generation 0, and a record of generation 0 is written with the bytes it had before, so only a record written under a claim differs. A release that predates the field skips it, under the lane format's rule for header bytes after the fields it knows. The new fixture, `outbox_lane_v1_generation.bin`, is described in `docs/stored-formats.md`.
 - **The claim object** is JSON whose unknown fields are kept. ack-levels.md's claim object of 4.3 never shipped.
 - **Mixed releases.** A node of a release without claims warns about `claim_segments` and `writers` and writes through (ack-levels.md 6.6). The test that runs the previous release on the new configuration is ack-levels.md's `the_previous_release_starts_over_a_config_with_the_new_keys`, whose key list now includes `claim_segments`.
 - **The previous release on new data**: `the_previous_release_reads_a_lane_with_generations` runs the last release over an outbox directory whose lane records carry the generation field, and asserts that it replays and copies them as it does records without the field; `the_previous_release_ignores_claim_objects` starts it with claim objects under `state_prefix` and asserts it neither reads nor changes them. **The new release on old data**: `a_lane_record_without_a_generation_reads_as_0` (12.1).

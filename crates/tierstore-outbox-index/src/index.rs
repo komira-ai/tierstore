@@ -14,6 +14,7 @@ struct Slot {
     key: Arc<str>,
     kind: Kind,
     location: Location,
+    generation: u64,
     state: State,
 }
 
@@ -113,6 +114,7 @@ impl OutboxIndex {
             seq,
             kind,
             location,
+            generation,
         } = record;
         if self.records.contains_key(&seq) {
             return Err(IndexError::DuplicateSeq { seq });
@@ -132,24 +134,36 @@ impl OutboxIndex {
                 key,
                 kind,
                 location,
+                generation,
                 state: State::Waiting,
             },
         );
         Ok(())
     }
 
-    /// The newest record of `key` that has not passed, or `None` when the outbox holds nothing of
-    /// it (the read goes on to the cache and the upstream, 8.1).
+    /// The newest of a key's records, given as its `seqs`, that is not fenced: a fenced record is
+    /// never served, so a key reads as its newest record before it, or as none.
+    fn newest(&self, seqs: &BTreeSet<Seq>) -> Option<Lookup> {
+        seqs.iter().rev().find_map(|seq| {
+            self.records
+                .get(seq)
+                .filter(|slot| slot.state != State::Fenced)
+                .map(|slot| slot.lookup(*seq))
+        })
+    }
+
+    /// The newest record of `key` that has not passed and is not fenced, or `None` when the outbox
+    /// holds nothing of it to serve (the read goes on to the cache and the upstream, 8.1). A key
+    /// whose newest record is fenced reads as its newest record before it that is not, and a key
+    /// whose records are all fenced as none.
     pub fn lookup(&self, key: &str) -> Option<Lookup> {
-        self.keys
-            .get(key)
-            .and_then(|seqs| seqs.last())
-            .and_then(|seq| self.records.get(seq).map(|slot| slot.lookup(*seq)))
+        self.keys.get(key).and_then(|seqs| self.newest(seqs))
     }
 
     /// The keys under `prefix` in key order, after `start_after` when given, each with its
-    /// newest record: what a listing on this node merges into the upstream's pages (8.1), adding
-    /// the live keys and taking out the tombstoned ones.
+    /// newest record that is not fenced: what a listing on this node merges into the upstream's
+    /// pages (8.1), adding the live keys and taking out the tombstoned ones. A key whose records
+    /// are all fenced is not listed.
     pub fn range<'a>(
         &'a self,
         prefix: &'a str,
@@ -162,19 +176,13 @@ impl OutboxIndex {
         self.keys
             .range::<str, _>((start, Bound::Unbounded))
             .take_while(move |(key, _)| key.starts_with(prefix))
-            .filter_map(move |(key, seqs)| {
-                seqs.last().and_then(|seq| {
-                    self.records
-                        .get(seq)
-                        .map(|slot| (&**key, slot.lookup(*seq)))
-                })
-            })
+            .filter_map(move |(key, seqs)| self.newest(seqs).map(|found| (&**key, found)))
     }
 
     /// How many records of the keys under `prefix` have not passed: every put and delete of each
-    /// key, not only its newest, kept ones included. What a node that writes behind says of a
-    /// claimable prefix (`docs/design/write-behind-ownership.md` 4.2 and 7): the records it still
-    /// has to copy there. It walks the keys under `prefix`, and keeps no count of its own.
+    /// key, not only its newest, kept and fenced ones included. What a node that writes behind says
+    /// of a claimable prefix (`docs/design/write-behind-ownership.md` 4.2 and 7): the records it
+    /// still has to copy there. It walks the keys under `prefix`, and keeps no count of its own.
     pub fn records_under(&self, prefix: &str) -> usize {
         self.keys
             .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
@@ -190,6 +198,7 @@ impl OutboxIndex {
             seq,
             kind: slot.kind,
             location: slot.location,
+            generation: slot.generation,
             state: slot.state,
         })
     }
@@ -213,6 +222,29 @@ impl OutboxIndex {
         self.change(seq, State::Copying, State::Kept).map(drop)
     }
 
+    /// A HEAD of the key of `seq` showed an object written at a higher generation than the
+    /// record's, so its copy was not sent (`docs/design/write-behind-ownership.md` 5.2): it is
+    /// [`State::Fenced`] until the operator drops it, which passes it. It is no longer served, and
+    /// no longer holds back the records of its key behind it. Refused unless it is
+    /// [`State::Waiting`] or [`State::Copying`], with `wanted` [`State::Waiting`].
+    pub fn fence(&mut self, seq: Seq) -> Result<(), IndexError> {
+        let slot = self
+            .records
+            .get_mut(&seq)
+            .ok_or(IndexError::UnknownSeq { seq })?;
+        match slot.state {
+            State::Waiting | State::Copying => {
+                slot.state = State::Fenced;
+                Ok(())
+            }
+            state => Err(IndexError::WrongState {
+                seq,
+                state,
+                wanted: State::Waiting,
+            }),
+        }
+    }
+
     fn change(&mut self, seq: Seq, from: State, to: State) -> Result<Location, IndexError> {
         let slot = self
             .records
@@ -230,24 +262,30 @@ impl OutboxIndex {
     }
 
     /// `seq` passed (5.2: its copy was created or found the same, a delete cancelled it, its
-    /// upstream delete was acknowledged, or the operator dropped it), in any state: it leaves the
-    /// index, and a tombstone with it. Returns its lane when that frees the lane: sealed, and
-    /// holding no other live record, so the caller deletes the lane's file. A lane being compacted
-    /// is freed by [`OutboxIndex::finish_compaction`] instead, since the compaction reads it.
+    /// upstream delete was acknowledged, or the operator dropped it, a fenced record included), in
+    /// any state: it leaves the index, and a tombstone with it. Returns its lane when that frees
+    /// the lane: sealed, and holding no other live record, so the caller deletes the lane's file.
+    /// A lane being compacted is freed by [`OutboxIndex::finish_compaction`] instead, since the
+    /// compaction reads it.
     ///
-    /// Refused with [`IndexError::OutOfKeyOrder`] while an older record of the same key has not
-    /// passed: one key's records land upstream in sequence order (7.1), and a key's lookup must
-    /// never fall back to an older record.
+    /// Refused with [`IndexError::OutOfKeyOrder`] while an older record of the same key that is
+    /// not fenced has not passed: one key's records land upstream in sequence order (7.1), and a
+    /// key's lookup must never fall back to an older record. A fenced older record does not hold
+    /// it: it is never copied, so the records of its key behind it would wait for it for ever.
     pub fn pass(&mut self, seq: Seq) -> Result<Option<LaneId>, IndexError> {
         let slot = self
             .records
             .get(&seq)
             .ok_or(IndexError::UnknownSeq { seq })?;
-        let older = self
-            .keys
-            .get(&slot.key)
-            .and_then(|seqs| seqs.first().copied())
-            .filter(|oldest| *oldest != seq);
+        let older = self.keys.get(&slot.key).and_then(|seqs| {
+            seqs.range(..seq)
+                .find(|older| {
+                    self.records
+                        .get(*older)
+                        .is_some_and(|slot| slot.state != State::Fenced)
+                })
+                .copied()
+        });
         if let Some(older) = older {
             return Err(IndexError::OutOfKeyOrder {
                 seq,
@@ -298,7 +336,7 @@ impl OutboxIndex {
     }
 
     /// The next lane to compact, oldest first, when none is being compacted (7.3): a sealed lane
-    /// whose live records are only kept ones or take at most a
+    /// whose live records are only kept or fenced ones or take at most a
     /// [`crate::COMPACT_LIVE_DIVISOR`]th of its file, and none of which is being copied. From now
     /// until [`OutboxIndex::finish_compaction`], the lane is not freed, even if every record in it
     /// passes, so its file can be read.
@@ -328,7 +366,7 @@ impl OutboxIndex {
             .filter_map(|seq| self.records.get(seq))
             .fold(Live::default(), |live, slot| Live {
                 records: live.records + 1,
-                kept: live.kept + usize::from(slot.state == State::Kept),
+                kept: live.kept + usize::from(matches!(slot.state, State::Kept | State::Fenced)),
                 copying: live.copying || slot.state == State::Copying,
                 bytes: live.bytes.saturating_add(slot.location.len),
             })

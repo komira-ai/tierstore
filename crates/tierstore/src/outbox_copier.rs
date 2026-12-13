@@ -32,6 +32,15 @@
 //!   that are waiting, neither in flight nor kept (they pass as [`Passed::Cancelled`] and are never sent), and is sent
 //!   after a copy of the key that is in flight. A record whose attempt fails while a delete of its
 //!   key waits behind it is cancelled the same way, since the delete is sent next.
+//! - **Generations** (`docs/design/write-behind-ownership.md` 5.1, 5.2). A record of a claimed
+//!   prefix carries the generation of the claim it was written under ([`Record::generation`]; 0
+//!   for none, which is copied as before). A create-only put is copied with the generation as the
+//!   object's metadata, whatever the node's claim is now. A plain put and a delete first send
+//!   `HEAD` of the key to [`Copier::set_heads`]' store: an object of a higher generation passes
+//!   the record as [`Passed::Fenced`], with nothing sent; else the write is sent only in place of
+//!   the object the `HEAD` showed, and if the key changed the `HEAD` is sent again, up to eight
+//!   rounds, after which the attempt is retried. Before it sends any such record an attempt tells
+//!   [`Claimed`] ([`Copier::set_claimed`]).
 //! - **The body** is read back from the outbox ([`Bodies`]) for each attempt and checked against
 //!   the record's length and SHA-256 as it is sent; a body that is not them ends the upstream put
 //!   with an error before it completes, so nothing of it is stored, and the record is kept
@@ -78,10 +87,13 @@ mod copy_tests;
 mod failure;
 #[cfg(test)]
 mod failure_tests;
+#[cfg(test)]
+mod fence_tests;
 mod queue;
 #[cfg(test)]
 mod queue_tests;
 
+use copy::lock;
 pub(crate) use failure::Failure;
 use queue::Queue;
 
@@ -140,6 +152,8 @@ pub(crate) struct Record {
     pub(crate) group: Group,
     /// What it does.
     pub(crate) action: Action,
+    /// The generation of the claim it was written under (0: none).
+    pub(crate) generation: u64,
 }
 
 /// Where the copier reads a put record's body back from for each attempt: the outbox's lane
@@ -151,6 +165,15 @@ pub(crate) trait Bodies: Send + Sync {
     /// # Errors
     /// The read's own error; the record is then kept as [`Kept::ReadBack`].
     async fn open(&self, record: &Record) -> Result<PartBody<'static>, Error>;
+}
+
+/// Tells the node that a record of a claimed prefix is about to be sent, so that it can find out
+/// whether its claim was superseded (`docs/design/write-behind-ownership.md` 5.3).
+#[async_trait]
+pub(crate) trait Claimed: Send + Sync {
+    /// Called by each attempt, before it sends a record of the key `key` whose generation is
+    /// `generation`, which is above 0.
+    async fn before_copy(&self, key: &str, generation: u64);
 }
 
 /// How a record passed: it no longer needs copying.
@@ -168,6 +191,8 @@ pub(crate) enum Passed {
     Lost,
     /// It was kept, and the operator dropped it: it was never sent (5.2).
     Dropped,
+    /// Its overwrite or delete was not sent: a `HEAD` showed an object of this higher generation.
+    Fenced(u64),
 }
 
 /// Why a record is kept for the operator: it holds its key and its group until it is dropped.
@@ -180,6 +205,15 @@ pub(crate) enum Kept {
     /// The body read back from the outbox could not be read, or is not the record's length and
     /// SHA-256.
     ReadBack(Error),
+    /// A `HEAD` showed an object of a higher generation than the record's. The copier does not
+    /// keep a record for this: it passes it as [`Passed::Fenced`], and the outbox lists the record
+    /// with the kept ones.
+    Fenced {
+        /// The generation of the record.
+        generation: u64,
+        /// The higher generation the `HEAD` showed.
+        higher: u64,
+    },
 }
 
 /// The records a barrier waits for, besides those of its own key: those of one order group (a
@@ -247,6 +281,8 @@ pub(crate) struct Counts {
     pub(crate) lost: u64,
     /// Records passed as [`Passed::Dropped`].
     pub(crate) dropped: u64,
+    /// Records passed as [`Passed::Fenced`].
+    pub(crate) fenced: u64,
     /// Attempts that failed and are tried again.
     pub(crate) failed_attempts: u64,
     /// Every attempt that failed, those kept for the operator included, by why: the place of a
@@ -320,6 +356,11 @@ pub(crate) enum CommitError {
 /// The copier: the records not yet passed, and the loop that copies them ([`Copier::run`]).
 pub(crate) struct Copier {
     upstream: Arc<dyn Backend>,
+    /// The store the `HEAD` of a record with a generation goes to: the upstream until
+    /// [`Copier::set_heads`].
+    heads: Mutex<Arc<dyn Backend>>,
+    /// What an attempt tells before it sends a record with a generation, once it is set.
+    claimed: Mutex<Option<Arc<dyn Claimed>>>,
     bodies: Arc<dyn Bodies>,
     clock: Arc<dyn Clock>,
     sleeper: Arc<dyn Sleeper>,
@@ -357,6 +398,8 @@ impl Copier {
         config: CopierConfig,
     ) -> Self {
         Self {
+            heads: Mutex::new(Arc::clone(&upstream)),
+            claimed: Mutex::new(None),
             upstream,
             bodies,
             clock,
@@ -368,6 +411,18 @@ impl Copier {
             stopping: AtomicBool::new(false),
             running: AtomicBool::new(false),
         }
+    }
+
+    /// Sends the `HEAD` of a record with a generation to `heads` from now on. The outbox gives the
+    /// raw upstream: a cache in front of it could answer from its own copy, which has no
+    /// generation.
+    pub(crate) fn set_heads(&self, heads: Arc<dyn Backend>) {
+        *lock(&self.heads) = heads;
+    }
+
+    /// Has each attempt tell `claimed` before it sends a record with a generation.
+    pub(crate) fn set_claimed(&self, claimed: Arc<dyn Claimed>) {
+        *lock(&self.claimed) = Some(claimed);
     }
 
     /// Takes a record that was committed to the outbox, after every record committed before it. A
@@ -525,9 +580,12 @@ impl Copier {
             };
             for record in jobs {
                 let upstream = &*self.upstream;
+                let heads = lock(&self.heads).clone();
+                let claimed = lock(&self.claimed).clone();
                 let bodies = &*self.bodies;
                 copies.push(async move {
-                    let attempt = copy::attempt(upstream, bodies, &record).await;
+                    let claimed = claimed.as_deref();
+                    let attempt = copy::attempt(upstream, &*heads, claimed, bodies, &record).await;
                     (record.seq, attempt)
                 });
             }

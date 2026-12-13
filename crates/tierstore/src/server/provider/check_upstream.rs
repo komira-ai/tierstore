@@ -24,8 +24,8 @@ use sha2::{Digest, Sha256};
 use super::{TREES, pack, pack_key};
 use crate::{
     Backend, BodyDigests, ByteRange, ContentAddressed, Error, Listed, Meta, OpenUpload, Opened,
-    PartBody, PutAnswer, PutClaim, PutKind, ReadBody, Sha256Put, ShortObjects, Span, StoreCopy,
-    Stub, TreeDigest, UploadedPart, UploadsAfter, Window,
+    PartBody, PutAnswer, PutClaim, PutCondition, PutKind, ReadBody, Sha256Put, ShortObjects, Span,
+    StoreCopy, Stub, TreeDigest, UploadedPart, UploadsAfter, Window,
 };
 
 /// An upstream with the update check's objects in front of it.
@@ -78,6 +78,7 @@ fn meta_of(body: &Bytes) -> Meta {
         modified: 0,
         write_token: None,
         stub: None,
+        generation: None,
     }
 }
 
@@ -101,6 +102,10 @@ impl Backend for CheckUpstream {
 
     fn single_put_max(&self) -> Option<u64> {
         self.inner.single_put_max()
+    }
+
+    fn deletes_conditionally(&self) -> bool {
+        self.inner.deletes_conditionally()
     }
 
     async fn put(&self, key: &str, body: Bytes) -> Result<(), Error> {
@@ -280,6 +285,20 @@ impl Backend for CheckUpstream {
         if_match: Option<&str>,
     ) -> Result<String, Error> {
         self.inner.put_stub(key, stub, if_match).await
+    }
+
+    async fn put_stream_generation(
+        &self,
+        key: &str,
+        len: Option<u64>,
+        body: PartBody<'_>,
+        condition: PutCondition<'_>,
+        generation: u64,
+    ) -> Result<String, Error> {
+        let put = self
+            .inner
+            .put_stream_generation(key, len, body, condition, generation);
+        put.await
     }
 
     async fn delete_if_match(&self, key: &str, etag: &str) -> Result<(), Error> {

@@ -7,7 +7,10 @@
 //!   2 `disk`), the write mode (u8: 0 plain, 1 create-only), whether the request declared the
 //!   body's length (u8: 0 or 1) and that length (u64, 0 when it did not), the key (u16 length,
 //!   UTF-8 bytes) and the order group (u16 length, UTF-8 bytes; empty for the policy's own
-//!   group). A reader passes over bytes after the fields it knows, so a field is added at the end.
+//!   group). Then, only when it is not 0, the generation of the claim the record was written
+//!   under (u64, `docs/design/write-behind-ownership.md` 13): a record that ends at the group has
+//!   generation 0, and one written under no claim ends there. A reader passes over bytes after
+//!   the fields it knows, so a field is added at the end.
 //! - **Body**: chunks, each its length (u32, 1 to [`CHUNK_BYTES`]), the CRC32C of its bytes
 //!   (u32) and the bytes; an empty chunk (length 0, CRC 0) ends it. A delete's body is that empty
 //!   chunk alone.
@@ -105,6 +108,9 @@ pub(crate) struct Header {
     pub(crate) group: String,
     /// The body's length, when the request declared it.
     pub(crate) declared_len: Option<u64>,
+    /// The generation of the claim the record was written under (at least 1), or 0 for a record
+    /// written under none.
+    pub(crate) generation: u64,
 }
 
 impl Header {
@@ -120,7 +126,7 @@ impl Header {
         if self.group.len() > MAX_NAME_BYTES {
             return Err(LaneError::GroupTooLong(self.group.len()));
         }
-        let mut b = Vec::with_capacity(32 + self.key.len() + self.group.len());
+        let mut b = Vec::with_capacity(40 + self.key.len() + self.group.len());
         b.extend_from_slice(&RECORD_MAGIC);
         b.extend_from_slice(&[0; 4]);
         b.push(VERSION);
@@ -143,6 +149,9 @@ impl Header {
             // Both are at most MAX_NAME_BYTES, checked above.
             b.extend_from_slice(&(name.len() as u16).to_le_bytes());
             b.extend_from_slice(name.as_bytes());
+        }
+        if crate::GENERATIONS && self.generation != 0 {
+            b.extend_from_slice(&self.generation.to_le_bytes());
         }
         let rest = (b.len() - HEADER_PREFIX_BYTES) as u32;
         b[4..8].copy_from_slice(&rest.to_le_bytes());
@@ -209,6 +218,13 @@ fn fields_v1(kind: u8, r: &mut Reader<'_>) -> Option<Header> {
     };
     let key = r.name()?;
     let group = r.name()?;
+    // A record written before the field, or under no claim, ends at the group: fewer than 8 bytes
+    // after it read as no generation, and never fail the header.
+    let generation = if crate::GENERATIONS {
+        r.u64().unwrap_or(0)
+    } else {
+        0
+    };
     Some(Header {
         kind: if kind == KIND_PUT {
             Kind::Put
@@ -220,6 +236,7 @@ fn fields_v1(kind: u8, r: &mut Reader<'_>) -> Option<Header> {
         key,
         group,
         declared_len,
+        generation,
     })
 }
 

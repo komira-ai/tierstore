@@ -22,8 +22,8 @@
 //!   writers; the records of the lane files whose sync failed are read back and checked, and
 //!   those that do not check are lost: named in the log, counted, taken out of the index and
 //!   never copied. The outbox takes no write behind after it, until the process restarts.
-//! - **Reads.** [`Outbox::lookup`] gives a key's newest record: a put is read from its lane, whole
-//!   or by range ([`Outbox::body`]); a delete is a tombstone. A listing merges the records into
+//! - **Reads.** [`Outbox::lookup`] gives a key's newest record that is not fenced: a put is read
+//!   from its lane, whole or by range ([`Outbox::body`]); a delete is a tombstone. A listing merges the records into
 //!   the upstream's pages ([`Outbox::listed`], [`Outbox::unrecorded`]).
 //! - **Passing.** [`Outbox::run`] runs the copier and, after each step of it, takes the records
 //!   that passed out of the index, writes the floor below which every record has passed
@@ -44,7 +44,7 @@
 //!   committed before them ([`barrier`]).
 //! - **Losses and the view** (9, [`ledger`], [`view`]). Each record the node loses (a failed sync, a
 //!   body that does not read back, a record the last report lists that the replay lacks, a kept
-//!   record the operator drops) is counted by why and named, up to `report_keys` names. The kept
+//!   record the operator drops, a record fenced by a higher generation) is counted by why and named, up to `report_keys` names. The kept
 //!   records, the records not passed and the counts of section 10 are read through [`view`].
 //! - **The report.** With a `state_prefix`, [`Outbox::run`] writes the node's report under it as
 //!   it changes ([`super::report`]).
@@ -52,13 +52,20 @@
 //!   prefix with claim segments a write goes behind only while the node holds a live claim on the
 //!   key's claimable prefix ([`super::claims`]): the claim is looked at when the write takes its
 //!   slot, and again as its trailer is written; a record whose trailer finds it gone ends void, and
-//!   its body is read back from its lane once to be written through ([`Wrote::Void`]).
+//!   its body is read back from its lane once to be written through ([`Wrote::Void`]). Each record
+//!   carries the generation of the claim it was taken under (slice C3).
+//! - **The fence** (5.2 and 5.3; [`fenced`]). A record the copier passes as fenced, because a
+//!   `HEAD` showed an object of a higher generation, does not leave: it stays in the index, as
+//!   fenced, and is never copied or served. It is counted and named lost `fenced` once, the
+//!   claim it was written under ends, and the operator lists it with the kept records and drops
+//!   it. The floor stays below it, so a restart fences it again.
 
 mod bodies;
 mod bounds;
 mod claimed;
 mod counted;
 mod disk;
+mod fenced;
 mod ledger;
 mod lost;
 mod settings;
@@ -195,6 +202,10 @@ struct Held {
     level: Level,
     stored: Stored,
     modified: u64,
+    /// The generation of the claim it was written under (0: none).
+    generation: u64,
+    /// The higher generation a `HEAD` showed under its key, once the copier fenced it.
+    fenced: Option<u64>,
 }
 
 /// What the outbox knows of a lane file.
@@ -434,6 +445,7 @@ fn index_record(header: &Header, stored: &Stored) -> IndexRecord {
             offset: stored.at.offset,
             len: stored.at.len,
         },
+        generation: header.generation,
     }
 }
 
@@ -443,6 +455,8 @@ fn held(header: &Header, stored: &Stored, modified: u64) -> Held {
         level: header.level,
         stored: *stored,
         modified,
+        generation: header.generation,
+        fenced: None,
     }
 }
 
@@ -464,6 +478,7 @@ fn copy_record(header: &Header, group: Group, stored: &Stored) -> Record {
         key: header.key.clone(),
         group,
         action,
+        generation: header.generation,
     }
 }
 
@@ -623,12 +638,13 @@ impl Outbox {
                 replay.below_floor
             );
         }
-        let claims = Claims::new(
+        let claims = Arc::new(Claims::new(
             settings.node.clone(),
             settings.state_prefix.clone(),
             Arc::clone(&upstream),
             Arc::new(BootClock),
-        );
+        ));
+        copier.set_claimed(fenced::Fencing::of(&claims, &open));
         let replayed = settings.state_prefix.as_ref().map(|_| Replayed {
             floor: replay.floor,
             seqs: replay
@@ -653,7 +669,7 @@ impl Outbox {
             retry: (settings.copier.retry_min, settings.copier.retry_max),
             replayed: Mutex::new(replayed),
             writer: tokio::sync::Mutex::new(None),
-            claims: Arc::new(claims),
+            claims,
         })
     }
 
@@ -662,8 +678,8 @@ impl Outbox {
         under(&self.open, key)
     }
 
-    /// Whether `key` has a record that has not passed: a write of it through the upstream would
-    /// go around that record.
+    /// Whether `key` has a record that has not passed and is not fenced: a write of it through
+    /// the upstream would go around that record.
     pub(crate) fn has_record(&self, key: &str) -> bool {
         self.shared.state().index.lookup(key).is_some()
     }
@@ -699,6 +715,11 @@ impl Outbox {
             key: key.to_owned(),
             group: behind.header_group(),
             declared_len: len,
+            generation: if crate::GENERATIONS {
+                slot.gate.generation()
+            } else {
+                0
+            },
         };
         let lanes = self.lanes().await?;
         let begun = Arc::clone(&lanes);
@@ -738,6 +759,11 @@ impl Outbox {
             key: key.to_owned(),
             group: behind.header_group(),
             declared_len: None,
+            generation: if crate::GENERATIONS {
+                slot.gate.generation()
+            } else {
+                0
+            },
         };
         let lanes = self.lanes().await?;
         let begin = header.clone();
@@ -801,8 +827,8 @@ impl Outbox {
         self.shared.state().index.lookup(key)
     }
 
-    /// The newest record of `key` not yet passed, if it has one: a live put holds its lane file
-    /// until it is dropped.
+    /// The newest record of `key` not yet passed and not fenced, if it has one: a live put holds
+    /// its lane file until it is dropped.
     pub(crate) fn lookup(&self, key: &str) -> Option<Found> {
         let mut state = self.shared.state();
         let seq = match state.index.lookup(key)? {
@@ -903,7 +929,7 @@ impl Outbox {
     /// because their bodies do not read back are lost (7.2).
     pub(crate) async fn settle(&self) {
         self.lose_read_back();
-        let passed = self.copier.take_passed();
+        let passed = self.fence(self.copier.take_passed());
         let left = self
             .shared
             .lanes_now()
@@ -943,6 +969,7 @@ fn meta_of(record: &Held) -> Meta {
         modified: record.modified,
         write_token: None,
         stub: None,
+        generation: None,
     }
 }
 

@@ -21,7 +21,7 @@ use crate::faulty::{FaultyBackend, Op};
 use crate::server::auth::sign;
 use crate::server::local_cache::AckLevel;
 use crate::server::local_cache::testing::{Rig, wait_until};
-use crate::server::outbox::claims::claim_key;
+use crate::server::outbox::claims::{Asked, Claims, claim_key};
 use crate::server::outbox::node::Through;
 use crate::server::testing::{BUCKET, Never, Reply, checksum, texts};
 use crate::{Backend, Clock, MemoryBackend, Mono};
@@ -576,5 +576,57 @@ async fn a_void_delete_of_a_bulk_delete_is_written_through() {
         "the two puts and the two deletes, at hot"
     );
     let node = Arc::into_inner(node).expect("the one node");
+    node.stop().await;
+}
+
+/// A claim refused because the stored claim is of a higher generation than the node's own is the
+/// first way the node learns that its claim was superseded (5.3 of
+/// `docs/design/write-behind-ownership.md`): a renewal is answered from memory and cannot tell.
+/// From the refusal the claim is ended: the claims call shows the generation that superseded it,
+/// a renewal is `409 NotClaimed`, and a put asking `disk` is answered `hot`; a claim at a higher
+/// generation replaces it, and the claims call no longer shows it.
+#[tokio::test]
+async fn a_claim_refused_at_a_higher_generation_ends_the_nodes_claim() {
+    let (store, boot) = (store(), Arc::new(Mono::new()));
+    let node = claiming("claim-calls-superseded", &store, &boot);
+    claim(&node, "wb/t1/", json!(2)).await;
+    let (shared, clock): (Arc<dyn Backend>, Arc<dyn Clock>) = (store.clone(), boot.clone());
+    let other = Claims::new(
+        "node-b".to_owned(),
+        Some("state/".to_owned()),
+        shared,
+        clock,
+    );
+    assert_eq!(
+        other.claim("wb/t1/", Asked::At(3), MINUTE).await.unwrap(),
+        3
+    );
+    claim(&node, "wb/t1/", json!(2)).await;
+    assert_eq!(
+        claimed(&node, "wb/t1/").await["state"],
+        "held",
+        "a renewal cannot tell"
+    );
+
+    boot.advance(Duration::from_millis(MINUTE));
+    let body = json!({"prefix": "wb/t1/", "generation": 2, "valid_for_ms": MINUTE});
+    let refused = post(&node, CLAIM, &body).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert_eq!(
+        message(&refused),
+        "the claim of wb/t1/ is at generation 3 on node node-b"
+    );
+    let shown = json!({
+        "prefix": "wb/t1/", "state": "released", "generation": 2, "unpassed": 0, "superseded": 3,
+    });
+    assert_eq!(claimed(&node, "wb/t1/").await, shown);
+    let renewed = post(&node, RENEW, &body).await;
+    assert_eq!(renewed.status, StatusCode::CONFLICT, "{}", renewed.body);
+    let reply = node.put("wb/t1/a", &[DISK], b"through").await;
+    assert_eq!(reply.header("x-tierstore-ack"), "hot");
+
+    claim(&node, "wb/t1/", json!(4)).await;
+    let held = json!({"prefix": "wb/t1/", "state": "held", "generation": 4, "unpassed": 0});
+    assert_eq!(claimed(&node, "wb/t1/").await, held);
     node.stop().await;
 }

@@ -2316,10 +2316,35 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "thiserror",
- "tierstore-limits",
+ "tierstore-limits 0.1.0",
  "tierstore-testkit",
  "tokio",
  "tokio-rustls",
+ "tracing",
+]
+
+[[package]]
+name = "objstore-s3"
+version = "0.1.0"
+source = "git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1#521877ebf51cf364ed32e3d99fe188c8e019b6a1"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "futures",
+ "hex",
+ "hmac",
+ "http-body",
+ "md-5",
+ "reqwest",
+ "roxmltree",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "thiserror",
+ "tierstore-limits 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tokio",
  "tracing",
 ]
 
@@ -3449,21 +3474,21 @@ dependencies = [
  "sysctl",
  "thiserror",
  "tierstore 0.3.0",
- "tierstore-entry",
- "tierstore-evict",
+ "tierstore-entry 0.1.0",
+ "tierstore-evict 0.1.0",
  "tierstore-examples",
- "tierstore-fetch",
+ "tierstore-fetch 0.1.0",
  "tierstore-fetch-api 0.1.0",
  "tierstore-format 0.1.0",
- "tierstore-hashpool",
- "tierstore-journal",
- "tierstore-limits",
+ "tierstore-hashpool 0.1.0",
+ "tierstore-journal 0.1.0",
+ "tierstore-limits 0.1.0",
  "tierstore-list 0.1.0",
- "tierstore-metrics",
+ "tierstore-metrics 0.1.0",
  "tierstore-mount-client 0.1.0",
- "tierstore-mount-server",
- "tierstore-outbox-index",
- "tierstore-plan",
+ "tierstore-mount-server 0.1.0",
+ "tierstore-outbox-index 0.1.0",
+ "tierstore-plan 0.1.0",
  "tierstore-testkit",
  "tierstore-tree 0.1.0",
  "tierstore-trees-api 0.1.0",
@@ -3473,6 +3498,69 @@ dependencies = [
  "tonic",
  "tracing",
  "tsfuse 0.1.0",
+ "vm-memory",
+ "x509-parser",
+]
+
+[[package]]
+name = "tierstore"
+version = "0.3.0"
+source = "git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1#521877ebf51cf364ed32e3d99fe188c8e019b6a1"
+dependencies = [
+ "arc-swap",
+ "async-trait",
+ "base64 0.23.1",
+ "bytes",
+ "clap",
+ "crc",
+ "crc32c",
+ "crc32fast",
+ "fsevent",
+ "futures",
+ "hex",
+ "hmac",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "md-5",
+ "mimalloc",
+ "nfsserve",
+ "nix",
+ "objstore-s3 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "percent-encoding",
+ "ring",
+ "roxmltree",
+ "rustix",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "sysctl",
+ "thiserror",
+ "tierstore-entry 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tierstore-evict 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tierstore-fetch 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tierstore-fetch-api 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tierstore-format 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tierstore-hashpool 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tierstore-journal 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tierstore-limits 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tierstore-list 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tierstore-metrics 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tierstore-mount-client 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tierstore-mount-server 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tierstore-outbox-index 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tierstore-plan 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tierstore-tree 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tierstore-trees-api 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+ "tonic",
+ "tracing",
+ "tsfuse 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
  "vm-memory",
  "x509-parser",
 ]
@@ -3593,10 +3681,10 @@ dependencies = [
  "async-trait",
  "futures",
  "thiserror",
- "tierstore-fetch",
+ "tierstore-fetch 0.1.0",
  "tierstore-fetch-api 0.1.0",
  "tierstore-format 0.1.0",
- "tierstore-metrics",
+ "tierstore-metrics 0.1.0",
  "tokio",
 ]
 
@@ -3612,12 +3700,13 @@ dependencies = [
  "rcgen",
  "rustls",
  "tierstore 0.3.0",
+ "tierstore 0.3.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
  "tierstore 0.3.0 (git+https://github.com/komira-ai/tierstore?rev=6b60319efd148fba3d7fc0f7e6217d64b097642e)",
  "tierstore 0.3.0 (git+https://github.com/komira-ai/tierstore?rev=967ae437288a1dc52e442883e3887b6e3ad0fa69)",
- "tierstore-entry",
+ "tierstore-entry 0.1.0",
  "tierstore-fetch-api 0.1.0",
  "tierstore-format 0.1.0",
- "tierstore-journal",
+ "tierstore-journal 0.1.0",
  "tierstore-testkit",
  "tokio",
 ]
@@ -3649,9 +3738,25 @@ dependencies = [
  "tierstore-fetch-api 0.1.0",
  "tierstore-format 0.1.0",
  "tierstore-harness",
- "tierstore-journal",
- "tierstore-limits",
+ "tierstore-journal 0.1.0",
+ "tierstore-limits 0.1.0",
  "tierstore-testkit",
+ "vm-memory",
+]
+
+[[package]]
+name = "tierstore-entry"
+version = "0.1.0"
+source = "git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1#521877ebf51cf364ed32e3d99fe188c8e019b6a1"
+dependencies = [
+ "crc32c",
+ "libc",
+ "rustix",
+ "sha2 0.11.0",
+ "thiserror",
+ "tierstore-fetch-api 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tierstore-journal 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tierstore-limits 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
  "vm-memory",
 ]
 
@@ -3662,12 +3767,24 @@ dependencies = [
  "loom",
  "rustix",
  "thiserror",
- "tierstore-entry",
+ "tierstore-entry 0.1.0",
  "tierstore-fetch-api 0.1.0",
- "tierstore-journal",
- "tierstore-limits",
- "tierstore-metrics",
+ "tierstore-journal 0.1.0",
+ "tierstore-limits 0.1.0",
+ "tierstore-metrics 0.1.0",
  "tierstore-testkit",
+]
+
+[[package]]
+name = "tierstore-evict"
+version = "0.1.0"
+source = "git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1#521877ebf51cf364ed32e3d99fe188c8e019b6a1"
+dependencies = [
+ "rustix",
+ "thiserror",
+ "tierstore-fetch-api 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tierstore-limits 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tierstore-metrics 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
 ]
 
 [[package]]
@@ -3695,7 +3812,21 @@ dependencies = [
  "ring",
  "tierstore-fetch-api 0.1.0",
  "tierstore-format 0.1.0",
- "tierstore-metrics",
+ "tierstore-metrics 0.1.0",
+ "tokio",
+]
+
+[[package]]
+name = "tierstore-fetch"
+version = "0.1.0"
+source = "git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1#521877ebf51cf364ed32e3d99fe188c8e019b6a1"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures",
+ "tierstore-fetch-api 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tierstore-format 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tierstore-metrics 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
  "tokio",
 ]
 
@@ -3708,8 +3839,21 @@ dependencies = [
  "futures",
  "thiserror",
  "tierstore-format 0.1.0",
- "tierstore-limits",
+ "tierstore-limits 0.1.0",
  "tokio",
+]
+
+[[package]]
+name = "tierstore-fetch-api"
+version = "0.1.0"
+source = "git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1#521877ebf51cf364ed32e3d99fe188c8e019b6a1"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures",
+ "thiserror",
+ "tierstore-format 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tierstore-limits 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
 ]
 
 [[package]]
@@ -3738,6 +3882,17 @@ dependencies = [
 [[package]]
 name = "tierstore-format"
 version = "0.1.0"
+source = "git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1#521877ebf51cf364ed32e3d99fe188c8e019b6a1"
+dependencies = [
+ "blake3",
+ "crc32c",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "tierstore-format"
+version = "0.1.0"
 source = "git+https://github.com/komira-ai/tierstore?rev=967ae437288a1dc52e442883e3887b6e3ad0fa69#967ae437288a1dc52e442883e3887b6e3ad0fa69"
 dependencies = [
  "blake3",
@@ -3759,7 +3914,7 @@ dependencies = [
  "tierstore-fetch-api 0.1.0",
  "tierstore-format 0.1.0",
  "tierstore-model",
- "tierstore-store-api",
+ "tierstore-store-api 0.1.0",
  "tokio",
 ]
 
@@ -3778,6 +3933,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tierstore-hashpool"
+version = "0.1.0"
+source = "git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1#521877ebf51cf364ed32e3d99fe188c8e019b6a1"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures",
+ "ring",
+ "thiserror",
+ "tierstore-fetch-api 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+]
+
+[[package]]
 name = "tierstore-index"
 version = "0.1.0"
 dependencies = [
@@ -3785,7 +3953,7 @@ dependencies = [
  "redb",
  "thiserror",
  "tierstore-format 0.1.0",
- "tierstore-store-api",
+ "tierstore-store-api 0.1.0",
  "tierstore-testkit",
 ]
 
@@ -3803,8 +3971,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "tierstore-journal"
+version = "0.1.0"
+source = "git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1#521877ebf51cf364ed32e3d99fe188c8e019b6a1"
+dependencies = [
+ "crc32c",
+ "rustix",
+ "thiserror",
+ "tierstore-fetch-api 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tierstore-format 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+]
+
+[[package]]
 name = "tierstore-limits"
 version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
+name = "tierstore-limits"
+version = "0.1.0"
+source = "git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1#521877ebf51cf364ed32e3d99fe188c8e019b6a1"
 dependencies = [
  "thiserror",
 ]
@@ -3820,6 +4008,17 @@ dependencies = [
  "tierstore 0.3.0",
  "tierstore-fetch-api 0.1.0",
  "tierstore-testkit",
+]
+
+[[package]]
+name = "tierstore-list"
+version = "0.1.0"
+source = "git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1#521877ebf51cf364ed32e3d99fe188c8e019b6a1"
+dependencies = [
+ "crc32c",
+ "ring",
+ "thiserror",
+ "tierstore-fetch-api 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
 ]
 
 [[package]]
@@ -3861,9 +4060,22 @@ dependencies = [
  "thiserror",
  "tierstore-fetch-api 0.1.0",
  "tierstore-format 0.1.0",
- "tierstore-store-api",
+ "tierstore-store-api 0.1.0",
  "tracing",
  "tsfuse 0.1.0",
+]
+
+[[package]]
+name = "tierstore-metrics"
+version = "0.1.0"
+source = "git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1#521877ebf51cf364ed32e3d99fe188c8e019b6a1"
+dependencies = [
+ "thiserror",
+ "tierstore-fetch-api 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tierstore-format 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tierstore-store-api 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tracing",
+ "tsfuse 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
 ]
 
 [[package]]
@@ -3880,10 +4092,27 @@ dependencies = [
  "libc",
  "rustix",
  "thiserror",
- "tierstore-entry",
+ "tierstore-entry 0.1.0",
  "tierstore-fetch-api 0.1.0",
- "tierstore-mount-server",
+ "tierstore-mount-server 0.1.0",
  "tierstore-testkit",
+ "tokio",
+ "tracing",
+ "vm-memory",
+]
+
+[[package]]
+name = "tierstore-mount-client"
+version = "0.1.0"
+source = "git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1#521877ebf51cf364ed32e3d99fe188c8e019b6a1"
+dependencies = [
+ "arc-swap",
+ "async-trait",
+ "futures",
+ "libc",
+ "rustix",
+ "thiserror",
+ "tierstore-fetch-api 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
  "tokio",
  "tracing",
  "vm-memory",
@@ -3914,8 +4143,21 @@ dependencies = [
  "rustix",
  "thiserror",
  "tierstore-fetch-api 0.1.0",
- "tierstore-limits",
+ "tierstore-limits 0.1.0",
  "tierstore-testkit",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "tierstore-mount-server"
+version = "0.1.0"
+source = "git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1#521877ebf51cf364ed32e3d99fe188c8e019b6a1"
+dependencies = [
+ "async-trait",
+ "rustix",
+ "thiserror",
+ "tierstore-fetch-api 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
  "tokio",
  "tracing",
 ]
@@ -3935,12 +4177,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "tierstore-outbox-index"
+version = "0.1.0"
+source = "git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1#521877ebf51cf364ed32e3d99fe188c8e019b6a1"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "tierstore-plan"
 version = "0.1.0"
 dependencies = [
  "thiserror",
  "tierstore-fetch-api 0.1.0",
  "tierstore-format 0.1.0",
+]
+
+[[package]]
+name = "tierstore-plan"
+version = "0.1.0"
+source = "git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1#521877ebf51cf364ed32e3d99fe188c8e019b6a1"
+dependencies = [
+ "thiserror",
+ "tierstore-fetch-api 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
 ]
 
 [[package]]
@@ -3957,6 +4216,22 @@ dependencies = [
  "tierstore-fetch-api 0.1.0",
  "tierstore-format 0.1.0",
  "tokio",
+]
+
+[[package]]
+name = "tierstore-store-api"
+version = "0.1.0"
+source = "git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1#521877ebf51cf364ed32e3d99fe188c8e019b6a1"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures",
+ "hex",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tierstore-fetch-api 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tierstore-format 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
 ]
 
 [[package]]
@@ -3980,14 +4255,31 @@ dependencies = [
  "sha2 0.11.0",
  "thiserror",
  "tierstore 0.3.0",
- "tierstore-entry",
+ "tierstore-entry 0.1.0",
  "tierstore-fetch-api 0.1.0",
  "tierstore-list 0.1.0",
- "tierstore-metrics",
+ "tierstore-metrics 0.1.0",
  "tierstore-mount-client 0.1.0",
- "tierstore-mount-server",
+ "tierstore-mount-server 0.1.0",
  "tierstore-testkit",
  "tierstore-tree 0.1.0",
+ "tokio",
+ "vm-memory",
+]
+
+[[package]]
+name = "tierstore-tree"
+version = "0.1.0"
+source = "git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1#521877ebf51cf364ed32e3d99fe188c8e019b6a1"
+dependencies = [
+ "futures",
+ "libc",
+ "rustix",
+ "thiserror",
+ "tierstore-fetch-api 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tierstore-list 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tierstore-metrics 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
+ "tierstore-mount-client 0.1.0 (git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1)",
  "tokio",
  "vm-memory",
 ]
@@ -4011,6 +4303,18 @@ dependencies = [
 [[package]]
 name = "tierstore-trees-api"
 version = "0.1.0"
+dependencies = [
+ "prost",
+ "protox",
+ "tonic",
+ "tonic-prost",
+ "tonic-prost-build",
+]
+
+[[package]]
+name = "tierstore-trees-api"
+version = "0.1.0"
+source = "git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1#521877ebf51cf364ed32e3d99fe188c8e019b6a1"
 dependencies = [
  "prost",
  "protox",
@@ -4368,6 +4672,18 @@ dependencies = [
  "sha2 0.11.0",
  "thiserror",
  "tierstore-testkit",
+ "tokio",
+ "zerocopy",
+]
+
+[[package]]
+name = "tsfuse"
+version = "0.1.0"
+source = "git+https://github.com/komira-ai/tierstore?rev=521877ebf51cf364ed32e3d99fe188c8e019b6a1#521877ebf51cf364ed32e3d99fe188c8e019b6a1"
+dependencies = [
+ "futures",
+ "rustix",
+ "thiserror",
  "tokio",
  "zerocopy",
 ]

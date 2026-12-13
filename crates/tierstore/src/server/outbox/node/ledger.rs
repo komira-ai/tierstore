@@ -3,14 +3,17 @@
 //! A record is **lost** when the node knows an acknowledged write will not reach the upstream from
 //! it: its lane file failed a sync and it does not read back (`sync_failed`), its body in a lane
 //! does not read back for the copier (`read_back`), the last report lists it and the replay of a
-//! start lacks it (`missing_at_start`), or the operator dropped it (`dropped`). `fenced` is in the
-//! list because the design has it; nothing fences a record in this release, so it stays 0.
+//! start lacks it (`missing_at_start`), the operator dropped it (`dropped`), or a `HEAD` showed an
+//! object of a higher generation than its own (`fenced`, `docs/design/write-behind-ownership.md`
+//! 5.3).
 //!
 //! The ledger counts every loss by its reason, and names the first `report_keys` of them (the
-//! limit of the report's list); the rest are only counted, and [`Ledger::named`] says how many. A count of losses the last report did not name is carried
-//! the same way.
+//! limit of the report's list); the rest are only counted, and [`Ledger::named`] says how many. A
+//! count of losses the last report did not name is carried the same way.
 //! A loss a restart finds in the last report is carried: named again, not counted again, so the
-//! counts are of this process's own findings and the names outlive a restart.
+//! counts are of this process's own findings and the names outlive a restart. A record is named
+//! once for each reason: a fenced record that a restart fences again is counted again and not
+//! named again.
 
 use std::sync::Mutex;
 
@@ -27,7 +30,7 @@ pub(crate) enum LostWhy {
     MissingAtStart,
     /// The operator dropped it while it was kept (5.2).
     Dropped,
-    /// A higher generation of its prefix wrote its key: never counted in this release.
+    /// A `HEAD` showed an object of a higher generation under its key: it is never copied (5.3).
     Fenced,
 }
 
@@ -97,11 +100,16 @@ impl Ledger {
         }
     }
 
-    /// Counts a loss this process found, and names it if the list has room.
+    /// Counts a loss this process found, and names it if the list has room and does not name it
+    /// already (a loss of the same record for the same reason, found by an earlier process or
+    /// this one).
     pub(super) fn lose(&self, record: LostRecord) {
         let mut state = lock(&self.state);
         state.counts[record.why as usize] += 1;
-        state.name(record, self.limit);
+        let same = |named: &LostRecord| named.seq == record.seq && named.why == record.why;
+        if !state.named.iter().any(same) {
+            state.name(record, self.limit);
+        }
     }
 
     /// Names a loss an earlier process found (the last report's), without counting it.

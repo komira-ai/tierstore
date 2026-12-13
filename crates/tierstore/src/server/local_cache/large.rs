@@ -562,6 +562,7 @@ impl Known {
             modified: self.modified,
             write_token: None,
             stub: None,
+            generation: None,
         }
     }
 }

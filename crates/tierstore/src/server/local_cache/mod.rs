@@ -215,6 +215,8 @@ mod forget_tests;
 #[cfg(test)]
 mod front_tests;
 #[cfg(test)]
+mod generation_tests;
+#[cfg(test)]
 mod hit_tests;
 #[cfg(test)]
 mod hold_tests;
@@ -285,6 +287,8 @@ mod swap_tests;
 #[cfg(test)]
 pub(in crate::server) mod testing;
 #[cfg(test)]
+mod testing_disk;
+#[cfg(test)]
 mod testing_gate;
 #[cfg(test)]
 mod tiered_tests;
@@ -312,8 +316,8 @@ use crate::journal::is_reserved;
 use crate::server::lock;
 use crate::{
     Backend, BodyDigests, ByteRange, Clock, Error, Listed, Meta, OpenUpload, Opened, PartBody,
-    PutAnswer, PutClaim, PutKind, ReadBody, Sha256Put, StoreCopy, TreeDigest, UploadedPart,
-    UploadsAfter,
+    PutAnswer, PutClaim, PutCondition, PutKind, ReadBody, Sha256Put, StoreCopy, TreeDigest,
+    UploadedPart, UploadsAfter,
 };
 
 pub use crate::server::ops::ack::AckLevel;
@@ -798,6 +802,33 @@ impl Backend for LocalCache {
         etag: &str,
     ) -> Result<String, Error> {
         self.inner.swap_through(key, len, body, etag).await
+    }
+
+    /// Sent to the upstream's own call; the cache forgets the key (see `generation_through`, in
+    /// `write`).
+    async fn put_stream_generation(
+        &self,
+        key: &str,
+        len: Option<u64>,
+        body: PartBody<'_>,
+        condition: PutCondition<'_>,
+        generation: u64,
+    ) -> Result<String, Error> {
+        let put = self
+            .inner
+            .generation_through(key, len, body, condition, generation);
+        put.await
+    }
+
+    /// The upstream's own conditional delete; the cache forgets the key (see
+    /// `delete_if_match_through`, in `write`).
+    async fn delete_if_match(&self, key: &str, etag: &str) -> Result<(), Error> {
+        self.inner.delete_if_match_through(key, etag).await
+    }
+
+    /// The upstream's: it is the upstream that judges the tag.
+    fn deletes_conditionally(&self) -> bool {
+        self.inner.upstream.deletes_conditionally()
     }
 
     async fn delete(&self, key: &str) -> Result<(), Error> {

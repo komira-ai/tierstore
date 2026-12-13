@@ -12,9 +12,9 @@
 //! how many of its records have not passed and the keys of the kept ones ([`GaveUp`]); nothing of
 //! it is stored. The time is read from the outbox's clock and waited for through its sleeper.
 //!
-//! Order holds within one claimable prefix of a group (write-behind-ownership.md 4.1). This
-//! release has no claims yet, so a barrier waits for every record of its group on the node: a
-//! superset of those of its claimable prefix, which never lets it pass sooner.
+//! Order holds within one claimable prefix of a group (write-behind-ownership.md 4.1). A barrier
+//! waits for every record of its group on the node, not only those of one claimable prefix: a
+//! superset, which never lets it pass sooner.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;

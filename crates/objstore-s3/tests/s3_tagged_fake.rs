@@ -142,6 +142,7 @@ async fn a_head_gives_the_size_the_tag_of_the_bytes_and_the_time_of_last_write()
         modified_millis: 1_255_369_830_000,
         write_token: None,
         stub: None,
+        generation: None,
     };
     assert_eq!(a, want);
     assert_eq!(store.head(&key("b")).await.unwrap(), a);

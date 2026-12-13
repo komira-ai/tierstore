@@ -18,6 +18,12 @@
 //! - **The deadline** is on [`boot::BootClock`] (`CLOCK_BOOTTIME`), which counts the time the
 //!   machine was suspended: a node that wakes finds its claims lapsed.
 //! - **The release** ([`Claims::release`]) ends the claim at once; it makes no request.
+//! - **Supersession** (5.3). A node learns that a higher generation took its claim in three ways:
+//!   a claim of its own refused with `409` naming a higher stored generation, a record of its own
+//!   fenced by a `HEAD` ([`Claims::note_superseded`]), and, at its first copy after its claim
+//!   lapsed, one read of the claim object ([`Claims::read_after_lapse`]). From then the claim is
+//!   ended at once, a renewal is `NotHeld`, and [`Claims::superseded`] names the higher generation,
+//!   until a later claim at a higher generation replaces the entry.
 //! - **The bound**: a node holds at most [`MAX_CLAIMS`] claims in memory. A new one past it first
 //!   drops the lapsed and the released ones, and is refused if that is not room enough.
 //! - **A hand-over** ([`Claims::handed`], [`Claims::adopt`]): the process that takes the cache
@@ -177,11 +183,15 @@ impl Answered {
     }
 }
 
-/// A claim in memory: its generation, and its deadline, none once released.
+/// A claim in memory: its generation, its deadline (none once released or superseded), the higher
+/// generation that superseded it if one did, and whether the claim object was read since the
+/// claim lapsed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Entry {
     generation: u64,
     until: Option<u64>,
+    superseded: Option<u64>,
+    read: bool,
 }
 
 /// What a claim decides of the object it read.
@@ -331,6 +341,14 @@ impl Claims {
         if let Err(ClaimError::Conflict { .. } | ClaimError::Unreadable { .. }) = &claimed {
             self.count(Answered::Refused);
         }
+        if let Err(ClaimError::Conflict { generation, .. }) = &claimed {
+            // A refusal that names a higher generation than the node's own claim is the first way
+            // to learn that the claim was superseded (5.3).
+            let held = lock(&self.held).get(prefix).map(|entry| entry.generation);
+            if let Some(held) = held {
+                self.note_superseded(prefix, held, *generation);
+            }
+        }
         claimed
     }
 
@@ -432,7 +450,13 @@ impl Claims {
     /// the call: the generation.
     fn grant(&self, prefix: &str, generation: u64, now: u64, valid_for_ms: u64) -> u64 {
         let until = Some(now.saturating_add(valid_for_ms));
-        lock(&self.held).insert(prefix.to_owned(), Entry { generation, until });
+        let entry = Entry {
+            generation,
+            until,
+            superseded: None,
+            read: false,
+        };
+        lock(&self.held).insert(prefix.to_owned(), entry);
         self.count(Answered::Granted);
         generation
     }
@@ -458,6 +482,102 @@ impl Claims {
             }
             None => Ok(()),
         }
+    }
+
+    /// Notes that an object of the generation `higher` was found under `prefix`, above the
+    /// generation `generation` of a record of this node (a `HEAD` that fenced it, a claim refused,
+    /// or a read of the claim object): if `higher` is above `generation` and this node's claim of
+    /// `prefix` is at `generation` or lower, or it has none in memory, the claim ends at once and
+    /// names `higher` ([`Claims::superseded`]). A claim of a higher generation of this node's own
+    /// is left as it is. A node with no room for the entry (at [`MAX_CLAIMS`]) notes nothing.
+    pub(crate) fn note_superseded(&self, prefix: &str, generation: u64, higher: u64) {
+        if higher <= generation {
+            return;
+        }
+        let mut held = lock(&self.held);
+        let room = held.len() < MAX_CLAIMS;
+        match held.get_mut(prefix) {
+            Some(entry) if entry.generation <= generation => {
+                entry.until = None;
+                entry.superseded = entry.superseded.max(Some(higher));
+                entry.read = true;
+            }
+            Some(_) => {}
+            None if room => {
+                let entry = Entry {
+                    generation,
+                    until: None,
+                    superseded: Some(higher),
+                    read: true,
+                };
+                held.insert(prefix.to_owned(), entry);
+            }
+            None => {}
+        }
+    }
+
+    /// At the first copy of a record of `generation` under `prefix` after the claim lapsed (5.3):
+    /// when this node holds no live claim on `prefix` and has not read the claim object since its
+    /// claim lapsed (or holds no entry), reads it once; a stored generation above `generation`
+    /// supersedes the claim ([`Claims::note_superseded`]). A read that fails is logged and not
+    /// repeated for that lapse. It never takes the lock of the claim calls.
+    pub(crate) async fn read_after_lapse(&self, prefix: &str, generation: u64) {
+        let Some(state_prefix) = &self.state_prefix else {
+            return;
+        };
+        if !self.first_after_lapse(prefix, generation) {
+            return;
+        }
+        let key = claim_key(state_prefix, prefix);
+        match self.read(&key, prefix).await {
+            Ok(Some((object, _))) => self.note_superseded(prefix, generation, object.generation),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(
+                    "tierstore: outbox: reading the claim of {prefix} after it lapsed: {error}"
+                );
+            }
+        }
+    }
+
+    /// Whether this is the first look since the claim of `prefix` lapsed, which then counts as
+    /// read: false for a live claim and for one read already. A prefix with no entry gets one, for
+    /// `generation`, with no deadline, if there is room.
+    fn first_after_lapse(&self, prefix: &str, generation: u64) -> bool {
+        let now = self.boot.now();
+        let mut held = lock(&self.held);
+        let room = held.len() < MAX_CLAIMS;
+        match held.get_mut(prefix) {
+            Some(entry) if entry.read || entry.until.is_some_and(|until| now < until) => false,
+            Some(entry) => {
+                entry.read = true;
+                true
+            }
+            None => {
+                let entry = Entry {
+                    generation,
+                    until: None,
+                    superseded: None,
+                    read: true,
+                };
+                if room {
+                    held.insert(prefix.to_owned(), entry);
+                }
+                true
+            }
+        }
+    }
+
+    /// The generation that superseded this node's claim of `prefix`, if it was superseded.
+    pub(crate) fn superseded(&self, prefix: &str) -> Option<u64> {
+        lock(&self.held)
+            .get(prefix)
+            .and_then(|entry| entry.superseded)
+    }
+
+    /// The store the claim objects are in: the raw upstream.
+    pub(crate) fn store(&self) -> &Arc<dyn Backend> {
+        &self.store
     }
 
     /// What this node knows of `prefix`: its state, and the generation it holds or held.
@@ -520,6 +640,8 @@ impl Claims {
             let entry = Entry {
                 generation: claim.generation,
                 until: Some(claim.until),
+                superseded: None,
+                read: false,
             };
             held.insert(claim.prefix, entry);
         }
@@ -529,3 +651,7 @@ impl Claims {
 #[cfg(test)]
 #[path = "claims_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "fence_tests.rs"]
+mod fence_tests;

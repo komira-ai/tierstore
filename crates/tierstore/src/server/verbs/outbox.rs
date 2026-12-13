@@ -2,7 +2,7 @@
 //! (`docs/design/ack-levels.md` 5.2, 7.2, 7.4 and 9).
 //!
 //! ```text
-//! tierstore outbox list [--conflicts] [--config <node file>]
+//! tierstore outbox list [--conflicts | --fenced] [--config <node file>]
 //! tierstore outbox drop <seq> [--config <node file>]
 //! tierstore outbox claim <prefix> <generation | next> --valid-for-ms <ms> [--config <node file>]
 //! tierstore outbox renew <prefix> <generation> --valid-for-ms <ms> [--config <node file>]
@@ -16,17 +16,19 @@
 //! `/etc/tierstore/config.toml` on Linux, `/usr/local/tierstore/etc/tierstore.toml` on macOS.
 //!
 //! `list` prints the records the node keeps for the operator, each a line of tab-separated
-//! fields on standard output, `kept`, the sequence number, why (`conflict`, `refused` or
-//! `read_back`), the key and the words that say why; then the losses the node has named, each
-//! `lost`, the sequence number, why (`sync_failed`, `read_back`, `missing_at_start` or `dropped`)
-//! and the key. `--conflicts` prints only the kept records that are conflicts (a create-only copy
-//! that found other bytes under its key upstream). One line on standard error says how many
-//! records have not passed, how many are kept and how many lost are named, and how many
-//! more the node cut from its lists.
+//! fields on standard output, `kept`, the sequence number, why (`conflict`, `refused`,
+//! `read_back` or `fenced`), the key and the words that say why; then the losses the node has
+//! named, each `lost`, the sequence number, why (`sync_failed`, `read_back`, `missing_at_start`,
+//! `dropped` or `fenced`) and the key. `--conflicts` prints only the kept records that are
+//! conflicts (a create-only copy that found other bytes under its key upstream), and `--fenced`
+//! only those that are fenced (an overwrite or a delete that a `HEAD` showed an object of a higher
+//! generation for, which the node never copies); neither prints the losses, and the two are not
+//! given together. One line on standard error says how many records have not passed, how many are
+//! kept and how many lost are named, and how many more the node cut from its lists.
 //!
 //! `drop <seq>` drops the record the node keeps for the operator, as `list` numbers it: it is
-//! never copied, it is counted and named lost, and the records of its key and the barriers of its
-//! group go on. It says so on standard output.
+//! never copied, it is counted and named lost (a fenced record was counted when it was fenced),
+//! and the records of its key and the barriers of its group go on. It says so on standard output.
 //!
 //! `claim`, `renew` and `release` make the claim calls of the node
 //! (`docs/design/write-behind-ownership.md` 4.2): see `outbox_claims`.
@@ -106,6 +108,40 @@ struct ListArgs {
     /// Only the kept records that are conflicts: a create-only copy found other bytes under its key upstream.
     #[arg(long)]
     conflicts: bool,
+    /// Only the kept records that are fenced: an overwrite or a delete of a generation below the one a HEAD showed under its key, which the node never copies.
+    #[arg(long, conflicts_with = "conflicts")]
+    fenced: bool,
+}
+
+/// Which kept records `outbox list` prints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Only {
+    /// Every kept record, and the losses.
+    All,
+    /// The conflicts, and no losses.
+    Conflicts,
+    /// The fenced records, and no losses.
+    Fenced,
+}
+
+impl Only {
+    /// The records the flags of `list` ask for.
+    fn of(args: &ListArgs) -> Self {
+        match (args.conflicts, args.fenced) {
+            (true, _) => Self::Conflicts,
+            (false, true) => Self::Fenced,
+            (false, false) => Self::All,
+        }
+    }
+
+    /// Whether a kept record that is kept as `why` is printed.
+    fn prints(self, why: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Conflicts => why == "conflict",
+            Self::Fenced => why == "fenced",
+        }
+    }
 }
 
 // The arguments of `outbox drop`.
@@ -343,13 +379,10 @@ fn say(out: &mut dyn Write, line: &str) -> Result<(), VerbError> {
 }
 
 /// What the list call answers, as the verb prints it: the lines of standard output (the kept
-/// records, only the conflicts with `conflicts`, then the lost ones) and the line of standard
-/// error.
-fn lines(listing: &Listing, conflicts: bool) -> (Vec<String>, String) {
-    let kept = listing
-        .kept
-        .iter()
-        .filter(|entry| !conflicts || entry.why == "conflict");
+/// records, only the conflicts or only the fenced ones as `only` says, then the lost ones unless
+/// it does) and the line of standard error.
+fn lines(listing: &Listing, only: Only) -> (Vec<String>, String) {
+    let kept = listing.kept.iter().filter(|entry| only.prints(&entry.why));
     let mut out: Vec<String> = kept
         .map(|entry| {
             let KeptEntry {
@@ -362,7 +395,7 @@ fn lines(listing: &Listing, conflicts: bool) -> (Vec<String>, String) {
             format!("kept\t{seq}\t{why}\t{key}\t{detail}")
         })
         .collect();
-    if !conflicts {
+    if only == Only::All {
         let lost = listing.lost.iter();
         out.extend(lost.map(|entry| {
             let LostEntry { seq, key, why } = entry;
@@ -388,13 +421,13 @@ fn lines(listing: &Listing, conflicts: bool) -> (Vec<String>, String) {
 /// The list the arguments ask for: what it says on `out` and `err`, or why it failed.
 async fn list(
     front: &Front,
-    conflicts: bool,
+    only: Only,
     out: &mut dyn Write,
     err: &mut dyn Write,
     knobs: &Knobs<'_>,
 ) -> Result<(), VerbError> {
     let listing: Listing = front.ask(knobs, "GET", LIST, b"").await?;
-    let (stdout, summary) = lines(&listing, conflicts);
+    let (stdout, summary) = lines(&listing, only);
     for line in &stdout {
         say(out, line)?;
     }
@@ -412,7 +445,12 @@ async fn drop_record(
     let answer: Dropped = front.ask(knobs, "POST", DROP, body.as_bytes()).await?;
     let KeptEntry { seq, key, why, .. } = answer.dropped;
     let key = escaped(&key);
-    let line = format!("dropped record {seq} of {key} (kept as {why}); it is counted lost");
+    let counted = if why == "fenced" {
+        "it was counted lost when it was fenced"
+    } else {
+        "it is counted lost"
+    };
+    let line = format!("dropped record {seq} of {key} (kept as {why}); {counted}");
     say(out, &line)
 }
 
@@ -447,9 +485,10 @@ pub(super) fn run_with(
         Err(status) => return status,
     };
     match args.command {
-        Command::List(ListArgs { config, conflicts }) => {
+        Command::List(list_args) => {
+            let (only, config) = (Only::of(&list_args), list_args.config);
             with_front("outbox list", config, err, |front, err| {
-                block_on(list(front, conflicts, out, err, knobs))
+                block_on(list(front, only, out, err, knobs))
             })
         }
         Command::Drop(DropArgs { config, seq }) => {

@@ -303,6 +303,7 @@ pub(super) fn put(key: &str, level: Level) -> Header {
         key: key.to_owned(),
         group: String::new(),
         declared_len: None,
+        generation: 0,
     }
 }
 

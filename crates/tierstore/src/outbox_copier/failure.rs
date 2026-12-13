@@ -70,7 +70,7 @@ impl Failure {
     pub(super) fn of_kept(why: &Kept) -> Self {
         match why {
             Kept::Conflict => Self::Exists,
-            Kept::Refused(_) => Self::Refused,
+            Kept::Refused(_) | Kept::Fenced { .. } => Self::Refused,
             Kept::ReadBack(_) => Self::ReadBack,
         }
     }
