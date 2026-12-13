@@ -64,9 +64,10 @@ fn every_case_has_its_name() {
     assert_eq!(Case::of("t4"), None);
 }
 
-/// Asserts that every case passes against a healthy node, at the plan's numbers, with what it
-/// saw noted: T1's cycles, T2's refusals of the whole burst, T3's held requests and its idle
-/// preparations, the restart's two kills, the waits of the case of errors, the refusals of a full disk.
+/// Asserts that every case passes against a healthy node, at the plan's numbers, with what it saw
+/// noted: T1's cycles, T2's refusals of the whole burst, T3's held requests and its idle
+/// preparations, the restart's two kills, the waits of the case of errors, the refusals of a full
+/// disk.
 #[tokio::test]
 async fn every_case_passes_against_a_healthy_node() {
     for case in Case::ALL

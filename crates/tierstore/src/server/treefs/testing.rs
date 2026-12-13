@@ -453,6 +453,7 @@ impl Rig {
             Duration::from_secs(30),
             Arc::new(|_| {}),
         ));
+        read_manifests(&node, &upstream, work.handle());
         let core = Arc::new(Core::new(
             Settings {
                 owner,
@@ -470,7 +471,6 @@ impl Rig {
             TreeTable::create(&runtime).unwrap(),
             &runtime,
         ));
-        read_manifests(&node, &upstream, work.handle());
         Self {
             core,
             upstream,
@@ -543,41 +543,20 @@ fn tree_of_manifests(upstream: &Upstream, digest: &TreeDigest) -> Result<Tree, U
     }
 }
 
-/// What reads the tree of a digest for the cores over a node's cache.
+/// What reads the tree of a digest that is no placement's, for the cores of a test.
 pub(in crate::server::treefs) type Reader =
     Arc<dyn Fn(&Core, &TreeDigest) -> Result<Tree, Unread> + Send + Sync>;
 
-/// The readers of the nodes' caches of the rigs, each with the means to tell that its cache is
-/// still alive: a cache that is gone has its entry passed over.
-static READERS: Mutex<Vec<Registered>> = Mutex::new(Vec::new());
-
-/// A reader, with the key of its cache and the means to tell that the cache is alive.
-type Registered = (
-    usize,
-    std::sync::Weak<dyn std::any::Any + Send + Sync>,
-    Reader,
-);
-
-/// The reader of the cores over the cache of `core`, if a rig made one ([`read_manifests`]).
-pub(in crate::server::treefs) fn reader_of(core: &Core) -> Option<Reader> {
-    let (key, _) = core.node_key();
-    let readers = locked(&READERS);
-    let found = readers
-        .iter()
-        .find(|(at, alive, _)| *at == key && alive.strong_count() > 0);
-    found.map(|(_, _, reader)| Arc::clone(reader))
-}
-
-/// Has every core over the cache `node` read the trees that are no placement's through
-/// `upstream`: the tests' trees are trees of manifests, which the production read no longer
-/// reads, and none is attached by its digest but through this reader. As the cache's fill of a
-/// tree's root manifest was, the read asks the upstream (on `runtime`) for `cas/l/<digest>`, which
-/// a test may gate or fail ([`Upstream::asked`]); it then makes the tree of the manifests the
-/// upstream's [`Built`] holds. A root the upstream has no manifest of is the digest of a tree of
-/// folder records, read lazily (`Core::read_lazy`) as the production read does it, as is every
-/// tree of an upstream that holds no manifest; any other failure of the upstream is a failure to
-/// read (`EIO`). A test that wants the production read alone says so on its core
-/// (`hooks.plain`).
+/// Has every core over the cache `node` read, through `upstream`, the trees that are no placement's
+/// (the reader is kept with the cache, `LocalCache::set_hook`, and goes with it): the tests' trees
+/// are trees of manifests, which the production read no longer reads, and none is attached by its
+/// digest but through this reader. As the cache's fill of a tree's root manifest was, the read asks
+/// the upstream (on `runtime`) for `cas/l/<digest>`, which a test may gate or fail
+/// ([`Upstream::asked`]); it then makes the tree of the manifests the upstream's [`Built`] holds. A
+/// root the upstream has no manifest of is the digest of a tree of folder records, read lazily
+/// (`Core::read_lazy`) as the production read does it, as is every tree of an upstream that holds
+/// no manifest; any other failure of the upstream is a failure to read (`EIO`). A test that wants
+/// the production read alone says so on its core (`hooks.plain`).
 pub(in crate::server::treefs) fn read_manifests(
     node: &LocalCache,
     upstream: &Arc<Upstream>,
@@ -618,10 +597,8 @@ pub(in crate::server::treefs) fn read_manifests(
         }
         tree_of_manifests(&upstream, digest)
     };
-    let (key, alive) = node.node_key();
-    let mut readers = locked(&READERS);
-    readers.retain(|(_, alive, _)| alive.strong_count() > 0);
-    readers.push((key, alive, Arc::new(read)));
+    let reader: Reader = Arc::new(read);
+    node.set_hook(Arc::new(reader));
 }
 
 /// An open of `ino` on `core`: its handle, whether it is cached or answered with an adopted id.

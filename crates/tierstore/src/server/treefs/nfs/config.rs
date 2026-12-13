@@ -186,13 +186,13 @@ fn dead_timeout_of(
 /// Refuses a dead timeout that is not more than the longest time a hand-over to the next image of
 /// the process (SIGUSR2, `run.rs`) leaves the mount unanswered by what the file sets: the old
 /// image's drain of its NFS connections (`drain_wait`) and its hold of the core, which waits for
-/// the mount's placements being told to the cache (an answer of the cache, at most `fetch_timeout`).
-/// The next image serves before it makes the attachments again (`core/restore.rs`), so its start
-/// adds no wait for the cache; what it adds (the exec, opening the cache and the tree store) is
-/// set by nothing in the file, and the margin above this sum is for it. A file that leaves the
-/// dead timeout out gets one above the sum ([`dead_timeout_after`]), so only a dead timeout the
-/// file gives is refused. `place` is where the table's keys are, and `fetch_key` the key of the
-/// fetch timeout.
+/// the mount's placements being told to the cache (an answer of the cache, at most
+/// `fetch_timeout`). The next image serves before it makes the attachments again
+/// (`core/restore.rs`), so its start adds no wait for the cache; what it adds (the exec, opening
+/// the cache and the tree store) is set by nothing in the file, and the margin above this sum is
+/// for it. A file that leaves the dead timeout out gets one above the sum ([`dead_timeout_after`]),
+/// so only a dead timeout the file gives is refused. `place` is where the table's keys are, and
+/// `fetch_key` the key of the fetch timeout.
 fn check_handover(
     (place, fetch_key): (&str, &str),
     dead_timeout: Duration,

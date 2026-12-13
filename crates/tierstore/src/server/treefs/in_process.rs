@@ -11,17 +11,17 @@
 //! update the wait has no such end: from the `ready` of a hand-over to this process until it takes
 //! the write role (at its predecessor's `written`, or at the end of the predecessor's process) a
 //! request waits for the hand-over, and its `fs.fetch_timeout` counts from the hand-over's end, so
-//! no request of the mount fails because the write role has not moved yet ([`write_role`]). The mode says
-//! read-write only after the tree store has read its directory again
+//! no request of the mount fails because the write role has not moved yet ([`write_role`]). The
+//! mode says read-write only after the tree store has read its directory again
 //! (`LocalCache::before_read_write`), so a request that waited finds every placement the process
-//! before this one made, also those made after this process opened its store: a read of a file
-//! the process before opened is answered from it, not with `EIO` (a job that maps the file would
-//! take that as SIGBUS). A read of the directory that fails is said on stderr, and the store's
-//! next pass reads it again. A request still waiting for the write role at the end fails: a
-//! span with the words `read-only`, which the core asks again while its open has time
-//! and then fails with `EIO`; any other with [`AskError::ReadOnly`], or [`AskError::Spent`] where
-//! the request's own end came first. The reports do not wait: they reach the cache's metrics at once, with no queue
-//! and no thread of their own.
+//! before this one made, also those made after this process opened its store: a read of a file the
+//! process before opened is answered from it, not with `EIO` (a job that maps the file would take
+//! that as SIGBUS). A read of the directory that fails is said on stderr, and the store's next pass
+//! reads it again. A request still waiting for the write role at the end fails: a span with the
+//! words `read-only`, which the core asks again while its open has time and then fails with `EIO`;
+//! any other with [`AskError::ReadOnly`], or [`AskError::Spent`] where the request's own end came
+//! first. The reports do not wait: they reach the cache's metrics at once, with no queue and no
+//! thread of their own.
 //!
 //! # Threads
 //!
@@ -171,10 +171,13 @@ pub(super) struct InProcess {
 }
 
 impl InProcess {
-    /// The node's cache this calls.
+    /// What reads the trees that are no placement's for the cores over the node's cache, if a
+    /// test gave the cache one (`testing::read_manifests`).
     #[cfg(test)]
-    pub(super) fn node(&self) -> &LocalCache {
-        &self.cache
+    pub(super) fn reader(&self) -> Option<super::testing::Reader> {
+        self.cache
+            .hook::<super::testing::Reader>()
+            .map(|reader| (*reader).clone())
     }
 
     /// The first part of the key of an object named by its hash, `<prefix>l/`, under the cache's

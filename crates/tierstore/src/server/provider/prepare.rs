@@ -127,7 +127,8 @@ pub(super) struct Job {
 /// The tree a preparation placed, and how long it took.
 struct Made {
     timings: Timings,
-    /// The L2 list of a tree the read path serves (`serving.rs`): nothing of it is read here.
+    /// The parsed manifest of a tree the read path serves (`serving.rs`): nothing of it is read
+    /// here.
     list: Option<Arc<TreeListL2<Vec<u8>>>>,
 }
 
@@ -206,8 +207,8 @@ async fn place(shared: &Shared, job: &Job) -> Result<Made, Stage> {
         shared.store.clone(),
         shared.cache.clone(),
     );
-    // What the work-lane call made, and when the parse ended, on the cache's clock. The L2 list of
-    // a tree read from its sidecar comes last.
+    // What the work-lane call made, and when the parse ended, on the cache's clock. The parsed
+    // manifest of a tree read from its manifest comes last.
     type Placed = (Created, u64, Option<Arc<TreeListL2<Vec<u8>>>>);
     let made = crate::blocking::work(move || -> Result<Placed, Stage> {
         let limits = store.config().limits();

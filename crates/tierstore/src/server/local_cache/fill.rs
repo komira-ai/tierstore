@@ -177,25 +177,12 @@ impl Future for Pending {
 /// The task of a fill.
 pub(super) type Task = JoinHandle<Ended>;
 
-/// What a fill reads, owned, so that the task of the fill holds it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Plan {
-    /// The object of the key, whole, whose size the fill asks the upstream for.
-    Object,
-}
-
-/// The pool of permits a fill starts under. A fill that joins one that runs takes none.
-pub(super) enum Class {
-    /// A miss of the S3 front: a permit of `max_concurrent_fills`, which is not waited for.
-    S3,
-}
-
-/// What starts a fill that has its place in the table: the object it reads, the sender that
-/// gives its task to the readers that wait for it, and the sender of its progress.
+/// What starts a fill that has its place in the table: the object it reads (the object of the
+/// key, whole, whose size the fill asks the upstream for), the sender that gives its task to the
+/// readers that wait for it, and the sender of its progress.
 pub(super) struct Launch {
     pub(super) key: String,
     pub(super) name: Name,
-    pub(super) plan: Plan,
     pub(super) live: watch::Sender<Live>,
     pub(super) sender: oneshot::Sender<Task>,
 }
@@ -458,8 +445,7 @@ impl Inner {
     /// The fill of `key` to wait for (`Ok`), started if none is running; or (`Err`) the answer
     /// that needs no wait. It does not wait, and it holds no lock when it returns. This is the
     /// one way into the table of the fills that run, for every path: the name has one fill
-    /// whoever asks, and `class` says which pool a fill that has to be started takes its permit
-    /// from.
+    /// whoever asks, and a fill that has to be started takes a permit of `max_concurrent_fills`.
     ///
     /// The S3 front does not take an entry of origin `span` for an object of the upstream: it
     /// is answered [`Filled::Skipped`], so its read goes to the upstream.
@@ -473,17 +459,14 @@ impl Inner {
         self: &Arc<Self>,
         key: &str,
         name: &Name,
-        plan: Plan,
-        class: Class,
     ) -> Result<Pending, Filled> {
-        let s3 = matches!(class, Class::S3);
         let (pending, launch) = {
             let mut flights = locked(&self.flights);
             // A fill that ended after the reader missed, and before it got here, left the object
             // in the index (it is put there before the flight is removed): that is not a miss
             // to fill again.
             if let Some(entry) = locked(&self.index).get(&name.hex) {
-                let served = !(s3 && entry.origin == Origin::Span);
+                let served = entry.origin != Origin::Span;
                 return Err(if served {
                     Filled::Kept
                 } else {
@@ -491,19 +474,19 @@ impl Inner {
                 });
             }
             match flights.entry(name.hex.clone()) {
-                Entry::Occupied(running) if s3 && running.get().streamed => {
+                Entry::Occupied(running) if running.get().streamed => {
                     return Err(Filled::Skipped);
                 }
                 Entry::Occupied(running) => {
                     let pending = running.get().clone();
                     if !pending.keeping {
-                        self.counters.joined(s3);
+                        self.counters.joined(true);
                     }
                     (pending, None)
                 }
                 Entry::Vacant(slot) => {
-                    let permit = self.foreground_permit(class)?;
-                    let (pending, launch) = self.place(key, name, plan);
+                    let permit = self.foreground_permit()?;
+                    let (pending, launch) = self.place(key, name);
                     slot.insert(pending.clone());
                     (pending, Some((launch, permit)))
                 }
@@ -515,23 +498,20 @@ impl Inner {
         Ok(pending)
     }
 
-    /// The permit of the pool of `class` for a read that starts a fill: the one it holds, or, for
-    /// the S3 front, one it does not wait for (the read is answered from the upstream if all are
-    /// taken).
-    pub(super) fn foreground_permit(&self, class: Class) -> Result<OwnedSemaphorePermit, Filled> {
-        match class {
-            Class::S3 => Arc::clone(&self.permits).try_acquire_owned().map_err(|_| {
-                bump(&self.counters.fills_skipped);
-                bump(&self.counters.fills_skipped_busy);
-                Filled::Skipped
-            }),
-        }
+    /// The permit of `max_concurrent_fills` for a miss of the S3 front that starts a fill: one it
+    /// does not wait for (the read is answered from the upstream if all are taken).
+    pub(super) fn foreground_permit(&self) -> Result<OwnedSemaphorePermit, Filled> {
+        Arc::clone(&self.permits).try_acquire_owned().map_err(|_| {
+            bump(&self.counters.fills_skipped);
+            bump(&self.counters.fills_skipped_busy);
+            Filled::Skipped
+        })
     }
 
-    /// The place of a fill of `plan` in the table of the fills (to be put there by the caller,
-    /// which holds the table) and what starts it. A reader that waits on the place waits for the
-    /// task that `start` gives it.
-    pub(super) fn place(self: &Arc<Self>, key: &str, name: &Name, plan: Plan) -> (Pending, Launch) {
+    /// The place of a fill of the object `name` in the table of the fills (to be put there by the
+    /// caller, which holds the table) and what starts it. A reader that waits on the place waits
+    /// for the task that `start` gives it.
+    pub(super) fn place(self: &Arc<Self>, key: &str, name: &Name) -> (Pending, Launch) {
         let (sender, receiver) = oneshot::channel();
         let (live, progress) = watch::channel(Live::Starting);
         let pending = Pending {
@@ -544,7 +524,6 @@ impl Inner {
         let launch = Launch {
             key,
             name,
-            plan,
             live,
             sender,
         };
@@ -579,7 +558,6 @@ impl Inner {
         let Launch {
             key,
             name,
-            plan,
             live,
             sender,
         } = launch;
@@ -592,12 +570,10 @@ impl Inner {
         };
         // The fill's requests of the store are of the class of the read that started it (its
         // task is outside the scope of that read's).
-        let class = match &plan {
-            Plan::Object => RequestClass::current(),
-        };
+        let class = RequestClass::current();
         let task = tokio::spawn(class.scope(async move {
             let _flight = flight;
-            let ended = inner.fill(&key, &name, &plan, &live).await;
+            let ended = inner.fill(&key, &name, &live).await;
             drop(permit);
             ended
         }));
@@ -605,16 +581,10 @@ impl Inner {
         let _ = sender.send(task);
     }
 
-    /// Reads what `plan` says into the stage directory and, if it is whole and is what its name
-    /// says, puts it in the cache. A fill that stopped is counted here, once, whoever waits.
-    async fn fill(
-        self: &Arc<Self>,
-        key: &str,
-        name: &Name,
-        plan: &Plan,
-        live: &watch::Sender<Live>,
-    ) -> Ended {
-        let ended = self.carry_out(key, name, plan, live).await;
+    /// Reads the object into the stage directory and, if it is whole and is what its name says,
+    /// puts it in the cache. A fill that stopped is counted here, once, whoever waits.
+    async fn fill(self: &Arc<Self>, key: &str, name: &Name, live: &watch::Sender<Live>) -> Ended {
+        let ended = self.fetch_from(key, name, live).await;
         if let Err(stop) = &ended {
             self.count(stop);
             if let Stop::Upstream(Error::Denied(said)) = stop {
@@ -650,19 +620,6 @@ impl Inner {
                 bump(&self.counters.fills_skipped);
                 bump(&self.counters.fills_skipped_cut);
             }
-        }
-    }
-
-    /// The fetch that `plan` says.
-    async fn carry_out(
-        self: &Arc<Self>,
-        key: &str,
-        name: &Name,
-        plan: &Plan,
-        live: &watch::Sender<Live>,
-    ) -> Ended {
-        match plan {
-            Plan::Object => self.fetch_from(key, name, live).await,
         }
     }
 

@@ -1,16 +1,17 @@
 //! T3: the upstream stalled for `stall` while `prepares` Prepares of new sources of one tree arrive
-//! over `arrival`, evenly. The stall holds every read of a pack (the files' bytes); the tree's list
-//! and sidecar are served, so the node places each tree and reads none of its files, as a burst of
-//! jobs does when the store hangs.
+//! over `arrival`, evenly. The stall holds every read of a pack (the files' bytes); the tree's
+//! manifest is served, so the node places each tree, and what the stall holds are the reads of the
+//! packs of the trees it serves from its read path, which Prepare asks the planner's runs for
+//! (`trees.prepare_prefetch`, in its default), as a burst of jobs does when the store hangs.
 //!
 //! The case judges only bounds the node owns and shows: every `sample`, from the first Prepare to
-//! the stall's end, it reads each gauge of `crate::metrics::BOUNDED` (the sources held, the blocking
-//! threads) and the limit the node shows beside it, and each gauge above its limit, or not shown,
-//! fails the case. It reads no resident memory: what the allocator keeps is not the node's bound.
-//! The stall must have held requests of the node (else the case proved nothing). Within `drain`
-//! of the stall's end the gauge of the preparations under way must be 0, and once every source is
-//! released the node must hold no source and keep no placement. A release that does not show a
-//! gauge or its limit fails, since it cannot be held to it.
+//! the stall's end, it reads each gauge of `crate::metrics::BOUNDED` (the sources held, the
+//! blocking threads) and the limit the node shows beside it, and each gauge above its limit, or not
+//! shown, fails the case. It reads no resident memory: what the allocator keeps is not the node's
+//! bound. The stall must have held requests of the node (else the case proved nothing). Within
+//! `drain` of the stall's end the gauge of the preparations under way must be 0, and once every
+//! source is released the node must hold no source and keep no placement. A release that does not
+//! show a gauge or its limit fails, since it cannot be held to it.
 
 use std::collections::BTreeMap;
 use std::time::Duration;

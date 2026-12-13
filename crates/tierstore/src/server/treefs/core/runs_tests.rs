@@ -1,9 +1,8 @@
 //! What the attaches and detaches of runs tell the node (`core/runs.rs`), as the node's `/metricz`
-//! shows it, on the rig's clock, which
-//! only the test moves: an attach whose root manifest is filled, split into its fetch, its flatten (always 0)
-//! and its append; an attach of a tree in memory already; an attach whose read fails, and those
-//! refused before any read; a detach, and one of a run that attached nothing; and the split at
-//! marks out of order.
+//! shows it, on the rig's clock, which only the test moves: an attach whose root manifest is
+//! filled, split into its fetch, its flatten (always 0) and its append; an attach of a tree in
+//! memory already; an attach whose read fails, and those refused before any read; a detach, and one
+//! of a run that attached nothing; and the split at marks out of order.
 
 use std::sync::Arc;
 use std::time::Duration;

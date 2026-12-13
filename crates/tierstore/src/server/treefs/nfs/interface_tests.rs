@@ -561,12 +561,12 @@ async fn a_stop_unmounts_after_the_fronts_drain() {
 
 /// Asserts the hand-over to the next image (SIGUSR2): the stop drains and leaves the mount up (no
 /// unmount), and the offer it writes carries the NFS listener and the control socket with the S3
-/// sockets and the lock. A client that connects to the NFS address once the old image is done
-/// waits in the backlog of the handed listener; the next image, started from the offer, serves on
-/// the same S3 address, finds the mount and makes none, and answers that client: a GETATTR of the
-/// handle of the export's root, which the old image gave out. Catches an offer that leaves the NFS listener out (the client's connection would be
-/// refused, and the next image would bind a socket of its own) or the control socket, and a
-/// hand-over that unmounts.
+/// sockets and the lock. A client that connects to the NFS address once the old image is done waits
+/// in the backlog of the handed listener; the next image, started from the offer, serves on the
+/// same S3 address, finds the mount and makes none, and answers that client: a GETATTR of the
+/// handle of the export's root, which the old image gave out. Catches an offer that leaves the NFS
+/// listener out (the client's connection would be refused, and the next image would bind a socket
+/// of its own) or the control socket, and a hand-over that unmounts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_exec_offer_carries_the_nfs_listener_and_the_next_image_serves_on_it() {
     let node = NfsNode::new("nfs-one-exec");

@@ -1,10 +1,11 @@
 //! The set of pins, in memory: which trees pin which blobs, and how many bytes that is.
 //!
-//! A pin is held by an owner `(mount id, tree)`, the trees the cache's tree store created (the mount is
-//! always [`TREE_MOUNT`]); a blob is pinned while any owner pins it, and its bytes count once however many trees pin it. The set knows nothing
-//! of the objects but their sizes, which the caller gives when it pins; the index calls
-//! [`PinSet::forget`] when it removes an object and [`PinSet::resize`] when it replaces one. The
-//! set is in memory only: no file holds it, and it ends with the process (see `pins`).
+//! A pin is held by an owner `(mount id, tree)`, the trees the cache's tree store created (the
+//! mount is always [`TREE_MOUNT`]); a blob is pinned while any owner pins it, and its bytes count
+//! once however many trees pin it. The set knows nothing of the objects but their sizes, which the
+//! caller gives when it pins; the index calls [`PinSet::forget`] when it removes an object and
+//! [`PinSet::resize`] when it replaces one. The set is in memory only: no file holds it, and it
+//! ends with the process (see `pins`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;

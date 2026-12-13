@@ -5,19 +5,19 @@
 //! A tree is *idle* here when no run has it attached and no request is in flight on it: the map of
 //! the trees and the look hold it, and at most a lookup's attachment (an implicit one,
 //! `core/implicit.rs`) is on it. The bytes of the idle trees (`Tree::heap_bytes`, which counts a
-//! list's keys, not the list mapped, budgeted by `fs.tree_list_ram_bytes`, and the spans
-//! the tree records, `Loaded::held_bytes`) are kept at or under the bound by taking the one that no
-//! request has named for longest out of memory first. A tree that is idle with no attachment is
-//! taken out with the steps of the sweep for idle trees ([`Core::drop_idle`]): marked as removed,
-//! taken out of the map under the lifecycle lock, freed after it. A tree that only a lookup
-//! attached is taken out the way the sweep ends that attachment (`Core::detach_idle`): its
-//! implicit attachment ends under the lifecycle lock and the state lock together with the look at
-//! when it was named, and the tree's hold is given back after the lock is released, under the guard of
-//! `Core::freeing`, so that a lookup that names it again attaches it again. A request that names a
-//! tree taken out reads it again, as after the sweep, so the bound refuses nobody. A tree named
-//! within the last [`RECENT_MS`] is never taken out for the bound, even when it is idle: a read that
-//! was just made (a read-ahead, an implicit attach) finds its tree in memory, and the idle bytes
-//! may pass the bound by the trees of that window.
+//! list's keys, not the list mapped, budgeted by `fs.tree_list_ram_bytes`, and the spans the tree
+//! records, `Loaded::held_bytes`) are kept at or under the bound by taking the one that no request
+//! has named for longest out of memory first. A tree that is idle with no attachment is taken out
+//! with the steps of the sweep for idle trees ([`Core::drop_idle`]): marked as removed, taken out
+//! of the map under the lifecycle lock, freed after it. A tree that only a lookup attached is taken
+//! out the way the sweep ends that attachment (`Core::detach_idle`): its implicit attachment ends
+//! under the lifecycle lock and the state lock together with the look at when it was named, and the
+//! tree's hold is given back after the lock is released, under the guard of `Core::freeing`, so
+//! that a lookup that names it again attaches it again. A request that names a tree taken out reads
+//! it again, as after the sweep, so the bound refuses nobody. A tree named within the last
+//! [`RECENT_MS`] is never taken out for the bound, even when it is idle: a read that was just made
+//! (a read-ahead, an implicit attach) finds its tree in memory, and the idle bytes may pass the
+//! bound by the trees of that window.
 //!
 //! The bound is applied at the sweep, and after a read of a tree that no attach is in the middle
 //! of: a read that finds the lifecycle lock taken (an attach, a detach or the restore of the
@@ -96,8 +96,9 @@ impl Core {
     /// [`RECENT_MS`], until the idle trees hold `most` bytes or fewer; what is to be freed after
     /// every lock is released. The caller holds the lifecycle lock and `all`, the trees as they
     /// were when it took the lock, and gives `freeing` if it may end the attachments of lookups
-    /// (the guard of `Core::freeing`, which this keeps until the holds of the trees are given back): without it
-    /// no tree that a lookup attached is taken out, nor while a successor takes over.
+    /// (the guard of `Core::freeing`, which this keeps until the holds of the trees are given
+    /// back): without it no tree that a lookup attached is taken out, nor while a successor takes
+    /// over.
     fn trim_under<'a>(
         &self,
         _lifecycle: &MutexGuard<'_, ()>,
@@ -164,8 +165,8 @@ impl Core {
     }
 
     /// Counts the trees taken out for the bound, says the opens that failed under the attachments
-    /// that ended, frees the trees and gives back the holds of those a lookup alone had attached, with no lock but
-    /// the guard of `Core::freeing` held; how many trees were taken out.
+    /// that ended, frees the trees and gives back the holds of those a lookup alone had attached,
+    /// with no lock but the guard of `Core::freeing` held; how many trees were taken out.
     fn finish_trim(&self, trimmed: Trimmed<'_>) -> usize {
         let Trimmed {
             gone,

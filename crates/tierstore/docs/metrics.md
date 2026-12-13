@@ -1422,7 +1422,7 @@ nothing. The buckets are those of the attach histogram above.
 | `tierstore_fs_run_attach_part_seconds_bucket` | counter | `part`, `outcome`, `le` | those parts at or under `le` seconds |
 | `tierstore_fs_run_attach_part_seconds_sum` | counter | `part`, `outcome` | their seconds |
 | `tierstore_fs_run_attach_part_seconds_count` | counter | `part`, `outcome` | those parts: the attaches of that outcome |
-| `tierstore_fs_run_detach_seconds` | histogram | `outcome`: `ok`, `failed`; `le` on `_bucket` | one sample per detach of a run (and per run that `detach-all-except` detaches): the seconds from the request to its answer, the unpins of the trees it freed included. `ok` is a detach that ended the run's attachments, `failed` one of a run that attached nothing, or refused while the process is being replaced |
+| `tierstore_fs_run_detach_seconds` | histogram | `outcome`: `ok`, `failed`; `le` on `_bucket` | one sample per detach of a run (and per run that `detach-all-except` detaches): the seconds from the request to its answer, the holds it gave back for the trees it freed included. `ok` is a detach that ended the run's attachments, `failed` one of a run that attached nothing, or refused while the process is being replaced |
 | `tierstore_fs_run_detach_seconds_bucket` | counter | `outcome`, `le` | the detaches of that outcome at or under `le` seconds |
 | `tierstore_fs_run_detach_seconds_sum` | counter | `outcome` | their seconds |
 | `tierstore_fs_run_detach_seconds_count` | counter | `outcome` | the detaches of that outcome |

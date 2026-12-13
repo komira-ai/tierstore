@@ -290,11 +290,11 @@ impl Core {
         Ok(FileBytes { file, base, size })
     }
 
-    /// The bytes of a file: the span of its pack, which the tree store pins. A fill that fails for a reason that can pass
-    /// is asked again while time is left before the one end of the open, `fs.fetch_timeout`
-    /// after `begun` (module docs). The span a placed tree is given is kept with the tree
-    /// (`Loaded::keep_span`), for the opens that follow while its pack is open. `asked` is set to
-    /// [`Source::Filled`] once a try asks the node for the bytes (`core/opens.rs`).
+    /// The bytes of a file: the span of its pack, which the tree store pins. A fill that fails for
+    /// a reason that can pass is asked again while time is left before the one end of the open,
+    /// `fs.fetch_timeout` after `begun` (module docs). The span a placed tree is given is kept with
+    /// the tree (`Loaded::keep_span`), for the opens that follow while its pack is open. `asked` is
+    /// set to [`Source::Filled`] once a try asks the node for the bytes (`core/opens.rs`).
     ///
     /// An open that asked the node for the bytes waited on the fill from `begun` to its answer, or
     /// its failure: that time is added to the stall of every run's attachment of the tree

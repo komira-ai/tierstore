@@ -349,17 +349,11 @@ pub(super) struct Hooks {
     /// copies it, the read's permit held (`core/placed.rs`).
     pub(super) flattened: Mutex<Option<Hook>>,
     /// Whether the core reads every tree as the production read does, and not through the reader
-    /// the test registered for the node's cache (`testing::read_manifests`).
+    /// the test gave the node's cache (`testing::read_manifests`).
     pub(super) plain: AtomicBool,
 }
 
 impl Core {
-    /// What names the node's cache this core is over among the caches of a test process.
-    #[cfg(test)]
-    pub(super) fn node_key(&self) -> (usize, std::sync::Weak<dyn std::any::Any + Send + Sync>) {
-        self.fills.node().node_key()
-    }
-
     /// A core with no tree attached, whose attachments are kept in `runtime_dir`.
     pub(super) fn new(
         settings: Settings,
@@ -533,13 +527,14 @@ impl Core {
         self.drop_if_forgotten(number);
     }
 
-    /// Stops this process from changing the table of tree numbers and the attachments file
-    /// (`on`), or lets it do so again. A successor that takes over reads both once it has taken
-    /// the sockets, and this process must have written its last by then: the call waits for the
-    /// attach or detach that is changing them, writes the runs' stall (`Core::hand_stall_over`),
-    /// waits for the ends of the detaches decided before it, and every later one is refused
+    /// Stops this process from changing the table of tree numbers and the attachments file (`on`),
+    /// or lets it do so again. A successor that takes over reads both once it has taken the
+    /// sockets, and this process must have written its last by then: the call waits for the attach
+    /// or detach that is changing them, writes the runs' stall (`Core::hand_stall_over`), waits for
+    /// the ends of the detaches decided before it, and every later one is refused
     /// (`AttachError::Replaced`; for a detach, none: ask `Core::is_held`). It also waits, the
-    /// lifecycle lock released, for the mount's placements being announced (`core/live.rs`); none after.
+    /// lifecycle lock released, for the mount's placements being announced (`core/live.rs`); none
+    /// after.
     pub(super) fn hold(&self, on: bool) {
         {
             let _lifecycle = locked(&self.lifecycle);
@@ -791,9 +786,9 @@ impl Core {
     }
 
     /// Opens the file `ino` for reading: the span of the pack the file is in the cache, filled
-    /// first if the cache does not hold it (a file with no pack to read it from is `EIO`; a file
-    /// of a tree read lazily is its object, `core/lazy.rs`). A fill that fails fails the open (`Errno::Io`) and is recorded on the
-    /// attachments of the tree.
+    /// first if the cache does not hold it (a file with no pack to read it from is `EIO`; a file of
+    /// a tree read lazily is its object, `core/lazy.rs`). A fill that fails fails the open
+    /// (`Errno::Io`) and is recorded on the attachments of the tree.
     ///
     /// Every open is a cached one, but that of a blob an earlier release registered a backing id
     /// for on this connection (`Core::adopt_backing`), which is answered with that id. No lock the

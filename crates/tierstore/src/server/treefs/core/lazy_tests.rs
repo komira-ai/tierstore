@@ -83,10 +83,10 @@ fn listed(core: &Core, ino: u64, offset: u64, wanted: usize) -> Vec<(u64, DirIte
 }
 
 /// Asserts that a lookup of `trees/<digest>` of a tree of folder records is answered from the
-/// root's record, with no ask for a manifest: the tree is attached with no run as tree 1, its root has the record's mode (0750, where a tree of
-/// manifests shows 0755) and a link count of 1, and a stat of the root asks nothing more. One
-/// record is asked for, and no file's bytes. Catches a mount that reads a folder or a file before a
-/// request names it.
+/// root's record, with no ask for a manifest: the tree is attached with no run as tree 1, its root
+/// has the record's mode (0750, where a tree of manifests shows 0755) and a link count of 1, and a
+/// stat of the root asks nothing more. One record is asked for, and no file's bytes. Catches a
+/// mount that reads a folder or a file before a request names it.
 #[test]
 fn mounting_a_tstr_tree_reads_no_file_and_no_other_folder() {
     let (rig, tree) = rig("tfs-lazy-mount");

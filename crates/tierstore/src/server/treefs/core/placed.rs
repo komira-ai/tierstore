@@ -16,19 +16,22 @@
 //! A tree is numbered under its placement and location, not its digest: one tree placed at two
 //! locations, by two placements or by one, is two trees of the mount, so no directory has two
 //! paths. The key is the placement's sixteen bytes of id, the eight bytes [`PLACED`], and the first
-//! eight bytes of the SHA-256 of the location's path; a digest of a tree of folder records has those
-//! eight bytes in that place with a chance of one in 2^64. A process that reads the tree again
-//! finds the location among the placement's by the hash. A directory above the locations is numbered by the hash of its path
-//! (`ino::placed_dir`); a process that took the mount over and does not know the path of such a
-//! number asks the tree store for the paths of the locations (`mounted`) and finds it there.
+//! eight bytes of the SHA-256 of the location's path; a digest of a tree of folder records has
+//! those eight bytes in that place with a chance of one in 2^64. A process that reads the tree
+//! again finds the location among the placement's by the hash. A directory above the locations is
+//! numbered by the hash of its path (`ino::placed_dir`); a process that took the mount over and
+//! does not know the path of such a number asks the tree store for the paths of the locations
+//! (`mounted`) and finds it there.
 //!
 //! A file of a placed tree is a span of a cached pack: an open asks the node's cache for the span
 //! (`span`), which fills it if the cache does not hold it, and reads the pack's own file at the
 //! span's offset. The cache gives a span only once its process has seen the bytes hash to the
-//! file's digest, which the entry carries: an open answered at once (`span_held`) takes only such
-//! a span, and any other open asks, so the first read of a span the process did not fill waits
-//! for its hash, and a span that does not match is filled again, never read as it was. It is never answered with a backing id an earlier release registered
-//! (`backing.rs`), since the kernel would map the whole pack onto the file, and the core keeps nothing for it: the tree store pins the packs of its trees.
+//! file's digest, which the entry carries: an open answered at once (`span_held`) takes only such a
+//! span, and any other open asks, so the first read of a span the process did not fill waits for
+//! its hash, and a span that does not match is filled again, never read as it was. It is never
+//! answered with a backing id an earlier release registered (`backing.rs`), since the kernel would
+//! map the whole pack onto the file, and the core keeps nothing for it: the tree store pins the
+//! packs of its trees.
 
 use std::io::ErrorKind;
 use std::sync::Arc;
@@ -205,7 +208,7 @@ impl Core {
         let Some((id, hash)) = placement_of(digest) else {
             #[cfg(test)]
             if !self.hooks.plain.load(std::sync::atomic::Ordering::Acquire)
-                && let Some(read) = super::super::testing::reader_of(self)
+                && let Some(read) = self.fills.reader()
             {
                 return read(self, digest);
             }

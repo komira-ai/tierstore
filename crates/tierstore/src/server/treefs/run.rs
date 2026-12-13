@@ -451,13 +451,14 @@ impl Running {
     /// and this process writes no error of the node's requests for them from the hold on. Where it
     /// cannot, the stop waits for each, by its own time, as before (`core/handing.rs`).
     ///
-    /// What asks the node's cache is waited for next, while the readers still serve: the uploads
-    /// of the commits that run now, the ends of the holds of the detaches decided now, and the announcement
-    /// being sent. Each lasts until its deadline while the cache does not answer (it is read-only
-    /// while another process holds the lock of its directory, as at the node's restart), and with
-    /// the readers stopped the mount would answer nothing for that long. A request that takes the lifecycle lock (a lookup that attaches a
-    /// tree) can still wait for those ends, as a detach decided in the meantime waits for them under
-    /// that lock. What begins after this first wait is waited for after the stop, as before.
+    /// What asks the node's cache is waited for next, while the readers still serve: the uploads of
+    /// the commits that run now, the ends of the holds of the detaches decided now, and the
+    /// announcement being sent. Each lasts until its deadline while the cache does not answer (it
+    /// is read-only while another process holds the lock of its directory, as at the node's
+    /// restart), and with the readers stopped the mount would answer nothing for that long. A
+    /// request that takes the lifecycle lock (a lookup that attaches a tree) can still wait for
+    /// those ends, as a detach decided in the meantime waits for them under that lock. What begins
+    /// after this first wait is waited for after the stop, as before.
     ///
     /// Each step says on stderr how long it took: the successor's start waits for all of them.
     pub(super) fn quiesce(&self) {

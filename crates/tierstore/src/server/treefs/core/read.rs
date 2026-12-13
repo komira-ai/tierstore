@@ -165,11 +165,11 @@ impl Core {
             .map_err(|error| self.unreadable(ino, offset, &error.to_string()))
     }
 
-    /// The bytes of the file `ino`, the span of its pack, and its length, filled first through
-    /// the cache if the cache does not hold them; `None` for a file of no bytes, which has no span. A frontend
-    /// that keeps descriptors open reads them with [`FileBytes::read`], and does not come back for
-    /// as long as it keeps the descriptor. The fills are answered by `fs.fetch_timeout` after the
-    /// `begun` of `timing`, whose `source` is set where the node is asked for the bytes
+    /// The bytes of the file `ino`, the span of its pack, and its length, filled first through the
+    /// cache if the cache does not hold them; `None` for a file of no bytes, which has no span. A
+    /// frontend that keeps descriptors open reads them with [`FileBytes::read`], and does not come
+    /// back for as long as it keeps the descriptor. The fills are answered by `fs.fetch_timeout`
+    /// after the `begun` of `timing`, whose `source` is set where the node is asked for the bytes
     /// (`core/opens.rs`).
     ///
     /// # Errors

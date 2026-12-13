@@ -6,6 +6,7 @@
 //! what the cache holds is looked at after. A lock is looked at with a try, so that a test that
 //! finds one held fails and does not wait.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,7 +21,7 @@ use crate::server::treefs::attach::Attachments;
 use crate::server::treefs::ino;
 use crate::server::treefs::live_testing::{Live, MOUNT};
 use crate::server::treefs::locked;
-use crate::server::treefs::testing::{Rig, file, sample, until};
+use crate::server::treefs::testing::{Rig, TREE_IDLE, file, sample, until};
 use crate::tree_manifest::TreeDigest;
 
 const RUN: &str = "run-1";
@@ -93,6 +94,148 @@ fn a_detach_takes_the_set_lock_of_each_tree_it_frees_and_of_no_other() {
     assert_eq!(core.locks.settles_asked(), 1);
     assert!(core.detach(RUN).is_some());
     assert_eq!(core.locks.settles_asked(), 2);
+}
+
+/// Asserts, while the end of a tree is in flight (it waits for the lock of the tree's set, which
+/// the test holds), what no other request waits for: the lifecycle lock is free, and a lookup that
+/// attaches a new tree completes.
+fn nothing_waits(t: &Trees) {
+    let core = &t.core;
+    assert!(
+        core.lifecycle.try_lock().is_ok(),
+        "the lifecycle lock is held across the end of a tree"
+    );
+    std::thread::scope(|scope| {
+        let attach = scope.spawn(|| core.lookup(ino::TREES, &t.fresh));
+        until(|| attach.is_finished());
+        assert!(matches!(attach.join().unwrap(), Ok(Looked::Found(_))));
+    });
+}
+
+/// Asserts that while the sweep of idle trees has the end of a tree in flight, the lifecycle lock
+/// is free and a lookup that attaches a tree implicitly completes; and that the sweep then ends
+/// the tree.
+#[test]
+fn an_idle_detach_holds_no_lock_but_its_trees_while_its_end_is_in_flight() {
+    let t = trees("tfs-life-idle");
+    let core = &t.core;
+    assert!(core.lookup(ino::TREES, &t.other).is_ok());
+    t.rig.clock.advance(TREE_IDLE);
+    let other = TreeDigest::from_hex(&t.other).unwrap();
+    std::thread::scope(|scope| {
+        let lock = core.locks.settle(&other);
+        let asked = core.locks.settles_asked();
+        let sweep = scope.spawn(|| core.detach_idle());
+        until(|| core.locks.settles_asked() == asked + 1);
+        nothing_waits(&t);
+        drop(lock);
+        assert_eq!(sweep.join().unwrap(), 1);
+    });
+    assert!(!core.implicit().contains(&core.table.find(&other).unwrap()));
+}
+
+/// Asserts the same for the detach of a run: the end of its tree in flight holds up neither the
+/// lifecycle lock nor a lookup that attaches a tree.
+#[test]
+fn a_detach_holds_no_lock_but_its_trees_while_its_end_is_in_flight() {
+    let t = trees("tfs-life-detach");
+    let core = &t.core;
+    let _ = core.attach(&t.other, "run-2").unwrap();
+    let other = TreeDigest::from_hex(&t.other).unwrap();
+    std::thread::scope(|scope| {
+        let lock = core.locks.settle(&other);
+        let asked = core.locks.settles_asked();
+        let detach = scope.spawn(|| core.detach("run-2"));
+        until(|| core.locks.settles_asked() == asked + 1);
+        nothing_waits(&t);
+        drop(lock);
+        assert_eq!(detach.join().unwrap().unwrap().failures.len(), 0);
+    });
+}
+
+/// Asserts that a hold waits for the end of a detach decided before it, which runs with the
+/// lifecycle lock released: the hold returns only after that end was let through, so no end of
+/// this process follows the holds of a successor.
+#[test]
+fn a_hold_waits_for_the_end_of_a_detach_decided_before_it() {
+    let t = trees("tfs-life-hold");
+    let core = &t.core;
+    let _ = core.attach(&t.other, "run-2").unwrap();
+    let other = TreeDigest::from_hex(&t.other).unwrap();
+    let let_through = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let lock = core.locks.settle(&other);
+        let asked = core.locks.settles_asked();
+        let detach = scope.spawn(|| core.detach("run-2"));
+        until(|| core.locks.settles_asked() == asked + 1);
+        let hold = scope.spawn(|| {
+            core.hold(true);
+            let_through.load(Ordering::SeqCst)
+        });
+        until(|| core.is_held());
+        let_through.store(true, Ordering::SeqCst);
+        drop(lock);
+        assert!(
+            hold.join().unwrap(),
+            "the hold returned before the end was let through"
+        );
+        assert!(detach.join().unwrap().is_some());
+    });
+    core.hold(false);
+}
+
+/// Asserts that a hold that comes while the sweep of idle trees has the end of a tree in flight
+/// returns once that end is let through, and the sweep ends too: the sweep's drop of idle trees,
+/// which takes the lifecycle lock, does not wait for the hold that holds it while the hold waits
+/// for the sweep's ends. Then, the hold let go, a lookup that attaches a tree is answered, as a
+/// job's is after a hand-over that did not complete.
+#[test]
+fn a_hold_during_the_idle_sweeps_end_returns_and_the_sweep_ends() {
+    let t = trees("tfs-life-hold-idle");
+    let core = &t.core;
+    assert!(core.lookup(ino::TREES, &t.other).is_ok());
+    t.rig.clock.advance(TREE_IDLE);
+    let other = TreeDigest::from_hex(&t.other).unwrap();
+    std::thread::scope(|scope| {
+        let lock = core.locks.settle(&other);
+        let asked = core.locks.settles_asked();
+        let sweep = scope.spawn(|| core.detach_idle());
+        until(|| core.locks.settles_asked() == asked + 1);
+        let hold = scope.spawn(|| core.hold(true));
+        // The hold has the lifecycle lock, and waits for the sweep's end of the tree.
+        until(|| core.is_held());
+        drop(lock);
+        until(|| hold.is_finished() && sweep.is_finished());
+        hold.join().unwrap();
+        assert_eq!(sweep.join().unwrap(), 1);
+    });
+    core.hold(false);
+    assert!(matches!(
+        core.lookup(ino::TREES, &t.fresh),
+        Ok(Looked::Found(_))
+    ));
+}
+
+/// Asserts that a tree attached again between the decision of a detach and its end is not ended:
+/// it stays in memory, attached by the new run.
+#[test]
+fn a_tree_attached_again_before_its_end_is_not_ended() {
+    let t = trees("tfs-life-again");
+    let core = &t.core;
+    let digest = TreeDigest::from_hex(&t.busy).unwrap();
+    // The detach has decided and waits for the lock of the tree's set, which this holds.
+    std::thread::scope(|scope| {
+        let held = core.locks.settle(&digest);
+        let asked = core.locks.settles_asked();
+        let detach = scope.spawn(|| core.detach(RUN));
+        until(|| core.locks.settles_asked() == asked + 1);
+        assert!(core.attachments().is_empty());
+        let _ = core.attach(&t.busy, "run-2").unwrap();
+        drop(held);
+        assert!(detach.join().unwrap().is_some());
+    });
+    assert_eq!(core.attachments(), [(digest, "run-2".to_owned())]);
+    assert_eq!(core.trees_in_memory(), 1);
 }
 
 /// Asserts that an attach that is reading the tree's manifests holds no lock: the lifecycle lock is

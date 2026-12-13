@@ -7,7 +7,6 @@ use bytes::Bytes;
 use futures::{StreamExt as _, stream};
 use objstore_s3::s3::RequestClass;
 
-use super::fill::{Class, Plan};
 use super::layout::{Origin, Sidecar, data_path, meta_path, name_of};
 use super::metrics::{FailedFill, SkippedKeep, read};
 use super::testing::{Quirk, Rig, digest, pattern, settled, until};
@@ -398,10 +397,7 @@ async fn a_fill_that_ended_after_the_miss_is_not_run_again() {
     assert_eq!(rig.get("cas/b/obj").await.unwrap().len(), 100);
     let (heads, gets) = (rig.calls(Op::Head), rig.calls(Op::Get));
     let name = name_of("cas/b/obj");
-    let late = rig
-        .cache
-        .inner
-        .join_or_start("cas/b/obj", &name, Plan::Object, Class::S3);
+    let late = rig.cache.inner.join_or_start("cas/b/obj", &name);
     assert_eq!(late.err(), Some(super::fill::Filled::Kept));
     assert_eq!((rig.calls(Op::Head), rig.calls(Op::Get)), (heads, gets));
     assert_eq!(read(&rig.cache.counters().fills), 1);

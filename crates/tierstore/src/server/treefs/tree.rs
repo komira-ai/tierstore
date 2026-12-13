@@ -3,12 +3,12 @@
 //! placement shows at an fs location also has the mode of each entry, as stored, and the path of
 //! the location.
 //!
-//! A tree that is a version 2 tree list (a placement's) is held as its image ([`ListImage`]), mapped from
-//! the list's file and shared with every other holder of the list in the process (the tree store
-//! among them, `server/local_cache/trees/mapped.rs`), and read in place: an entry's index is its
-//! place in the image, a directory's children are a range of indices sorted by name, and an entry
-//! is made from its record when it is asked for. Nothing is held per entry, and the list's bytes
-//! are not on the heap: they are budgeted apart, under `fs.tree_list_ram_bytes`
+//! A tree that is a version 2 tree list (a placement's) is held as its image ([`ListImage`]),
+//! mapped from the list's file and shared with every other holder of the list in the process (the
+//! tree store among them, `server/local_cache/trees/mapped.rs`), and read in place: an entry's
+//! index is its place in the image, a directory's children are a range of indices sorted by name,
+//! and an entry is made from its record when it is asked for. Nothing is held per entry, and the
+//! list's bytes are not on the heap: they are budgeted apart, under `fs.tree_list_ram_bytes`
 //! (`core/lists.rs`).
 //!
 //! A tree of TSTR folder records is read lazily (`core/lazy.rs`): its root is its one entry here,
@@ -208,7 +208,8 @@ impl Tree {
         }
     }
 
-    /// The stored mode of the entry `index` of a placed tree; none for a tree that is no placement's.
+    /// The stored mode of the entry `index` of a placed tree; none for a tree that is no
+    /// placement's.
     pub(super) fn mode(&self, index: u32) -> Option<u16> {
         match &self.body {
             Body::Listed { modes, .. } => modes.get(index as usize).copied(),

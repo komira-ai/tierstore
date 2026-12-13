@@ -6,9 +6,9 @@
 //! `UNAVAILABLE` with the numbers of the account, and a `Release` or a `Sweep` makes room. A
 //! preparation reads and makes its tree once its list is admitted by its bytes, in the account of
 //! the tree lists (module `lists`); the others wait in that account's queue. What a release, a
-//! sweep or a mount needs beyond the table it finds in the tree store by the source's path (module `names`), so that after a restart of
-//! this process, which empties the table, a source the agent prepared before is still mounted and
-//! released.
+//! sweep or a mount needs beyond the table it finds in the tree store by the source's path (module
+//! `names`), so that after a restart of this process, which empties the table, a source the agent
+//! prepared before is still mounted and released.
 //!
 //! The read path of `[cache]` is told of the trees placed before this process when the provider
 //! starts and at each take of the cache's write role (module `serving`, [`resume`]).

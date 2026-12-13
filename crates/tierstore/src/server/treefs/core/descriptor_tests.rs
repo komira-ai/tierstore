@@ -71,7 +71,8 @@ fn rig_with_blob(name: &str, len: usize) -> (Rig, PathBuf, Vec<u8>) {
 
 /// Asserts that three thousand handles of one file, all open at once, hold exactly one real
 /// descriptor of the cache file of its pack (counted in `/proc/self/fd` by where each leads), that
-/// handles read the file's bytes, and that one is held until the last handle is released and none after.
+/// handles read the file's bytes, and that one is held until the last handle is released and none
+/// after.
 #[test]
 fn three_thousand_handles_of_one_cache_file_hold_one_real_descriptor() {
     let (rig, path, bytes) = rig_with_blob("tfs-fds-shared", 3000);

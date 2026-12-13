@@ -15,9 +15,10 @@
 //! `/run/tierstore/fs` if left out, which no process of this release serves: the provider then
 //! answers every `Prepare` and `Mount` `UNAVAILABLE` (see [`provider`](super)).
 //! `params.fetch_timeout`, if given, must be longer than zero, and bounds no read of the provider:
-//! the reads of a preparation (a tree's sidecar or list, and its roots) are bounded by the store's
-//! client and by the release of their source (module `prepare`), and a file of a tree is read by
-//! its first open, which the `fs` interface's own `fetch_timeout` bounds.
+//! the reads of a preparation (a tree's manifest, in the format it has, and its roots) are
+//! bounded by the store's client and by the release of their source (module `prepare`), and a
+//! file of a tree is read by its first open, which the `fs` interface's own `fetch_timeout`
+//! bounds.
 //! The interface listens on no address and takes no other param; a file has at most one, and only
 //! a cache node's file has one, since the provider makes its trees in the node's tree store.
 

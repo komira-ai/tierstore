@@ -468,6 +468,10 @@ pub(super) struct Inner {
     /// Run by a test just before a kept object is put in the index (see `keep`).
     #[cfg(test)]
     before_insert: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// What a test of the file system gave this cache for the cores over it to find
+    /// (`treefs::testing::read_manifests`): kept with the cache it was made for, and gone with it.
+    #[cfg(test)]
+    test_hook: Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
     /// The runs between request and start, and what the mounts report for `/metricz`.
     starts: starts::Starts,
     /// The counts of the mount provider's sources and preparations (`preparations`).
@@ -508,14 +512,18 @@ pub struct LocalCache {
 }
 
 impl LocalCache {
-    /// What names this cache among the caches of a test process, and a handle that tells whether
-    /// it is alive: a clone of a cache has the same key.
+    /// Keeps `hook` with this cache, for the cores of a test over it to find
+    /// ([`LocalCache::hook`]).
     #[cfg(test)]
-    pub(in crate::server) fn node_key(
-        &self,
-    ) -> (usize, std::sync::Weak<dyn std::any::Any + Send + Sync>) {
-        let alive: Arc<dyn std::any::Any + Send + Sync> = self.inner.clone();
-        (Arc::as_ptr(&self.inner) as usize, Arc::downgrade(&alive))
+    pub(in crate::server) fn set_hook(&self, hook: Arc<dyn std::any::Any + Send + Sync>) {
+        *locked(&self.inner.test_hook) = Some(hook);
+    }
+
+    /// The hook a test gave this cache ([`LocalCache::set_hook`]), if it is a `T`.
+    #[cfg(test)]
+    pub(in crate::server) fn hook<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        let hook = locked(&self.inner.test_hook).clone()?;
+        hook.downcast::<T>().ok()
     }
 
     /// The settings the cache was opened with.
@@ -641,6 +649,8 @@ impl LocalCache {
             observer,
             #[cfg(test)]
             before_insert: Mutex::new(None),
+            #[cfg(test)]
+            test_hook: Mutex::new(None),
             starts: starts::Starts::default(),
             preparations: Arc::default(),
             ingest_gauges: Arc::default(),

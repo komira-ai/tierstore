@@ -7,10 +7,10 @@
 //! after the end of a tree it saw attached, and a tree that is attached again before its end is
 //! not ended.
 //!
-//! The set of a tree is the last byte of its digest: uniform for the digest of a tree of
-//! manifests, and for the key of a placed tree, whose last eight bytes are the start of the hash of
-//! its location, so the trees at different locations of one placement are in different sets
-//! (nearly always). Trees of different sets never wait for each other.
+//! The set of a tree is the last byte of its digest: uniform for the digest of a tree, and for the
+//! key of a placed tree, whose last eight bytes are the start of the hash of its location, so the
+//! trees at different locations of one placement are in different sets (nearly always). Trees of
+//! different sets never wait for each other.
 //!
 //! The trees at the locations of one placement share the node's hold of the placement, which the
 //! last of them to be let go gives back (`unplace`). The look at whether another location's tree

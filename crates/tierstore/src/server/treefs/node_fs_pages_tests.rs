@@ -190,10 +190,11 @@ fn a_read_that_cannot_be_answered_whole_is_eio_and_drops_what_the_kernel_kept() 
 }
 
 /// Asserts that the first READ of each file answered `EIO` is said, though its tree has said a
-/// failed read in the same second (the test's clock stands still) and the tree's other failed
-/// reads are not: of two files of one tree whose pack is cut at the 4th byte of the first, the
-/// first READ of `/one` is said, the second is not, and the first of `/two` is said, with its
-/// own file (which the cut left none of), each at the pack offset of its file; and that the kernel is told to drop each file once.
+/// failed read in the same second (the test's clock stands still) and the tree's other failed reads
+/// are not: of two files of one tree whose pack is cut at the 4th byte of the first, the first READ
+/// of `/one` is said, the second is not, and the first of `/two` is said, with its own file (which
+/// the cut left none of), each at the pack offset of its file; and that the kernel is told to drop
+/// each file once.
 #[test]
 fn the_first_read_of_each_file_answered_eio_is_said_whatever_its_tree_said() {
     let wire = Wire::over(

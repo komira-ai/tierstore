@@ -1,8 +1,8 @@
 //! The maps and permits of the core that are bounded by construction: the directories above the fs
-//! locations that lookups found ([`KnownDirs`]), the counts of the reads of each tree that the
-//! log line of a read says ([`ReadCounts`]), and the reads of placed trees that are not an image
-//! that run at once ([`TreeReads`]). What each does at its bound, and the gauges and counters the core reports
-//! (`local_cache/fs_bounds.rs`), are on each.
+//! locations that lookups found ([`KnownDirs`]), the counts of the reads of each tree that the log
+//! line of a read says ([`ReadCounts`]), and the reads of placed trees that are not an image that
+//! run at once ([`TreeReads`]). What each does at its bound, and the gauges and counters the core
+//! reports (`local_cache/fs_bounds.rs`), are on each.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};

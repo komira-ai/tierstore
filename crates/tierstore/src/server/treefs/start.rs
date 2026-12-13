@@ -2,15 +2,16 @@
 //! so that the FUSE frontend (`run.rs`, Linux) and an NFS frontend call the same code. It compiles
 //! on Linux, and on every target in the tests.
 //!
-//! A start, in order: the runtime directory is made, and the mount point for a new mount (the
-//! mount of this boot, which may be up and served by no one until the start serves, is not
-//! touched); the runtime directory
-//! gets a table of tree numbers (afresh, or, for an NFS mount that outlives the server, the one the
-//! mount of this boot left, see [`Identity`]); the backing table an earlier release kept for a mount that is gone is removed; the
-//! core is made, calling the node's cache and tree store it is given (`fills.rs`: `Calls`); the
-//! attachments the file holds are made again (the trees are read again, as at an attach), before the frontend serves or behind it ([`Restore`]); the thread is started that tells
-//! the cache which placements are attached, so that it ends the holds of any other, once the cache
-//! answers (`core/live.rs`: the start does not wait for it); and the control socket is bound.
+//! A start, in order: the runtime directory is made, and the mount point for a new mount (the mount
+//! of this boot, which may be up and served by no one until the start serves, is not touched); the
+//! runtime directory gets a table of tree numbers (afresh, or, for an NFS mount that outlives the
+//! server, the one the mount of this boot left, see [`Identity`]); the backing table an earlier
+//! release kept for a mount that is gone is removed; the core is made, calling the node's cache and
+//! tree store it is given (`fills.rs`: `Calls`); the attachments the file holds are made again (the
+//! trees are read again, as at an attach), before the frontend serves or behind it ([`Restore`]);
+//! the thread is started that tells the cache which placements are attached, so that it ends the
+//! holds of any other, once the cache answers (`core/live.rs`: the start does not wait for it); and
+//! the control socket is bound.
 //!
 //! The pieces a process that takes a connection over also needs (the directories, the core over a
 //! table that was read, the control socket's error) are here too: `run.rs` calls them.

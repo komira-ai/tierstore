@@ -6,8 +6,8 @@
 //! request has named the tree or one of its inodes for `fs.tree_idle_secs`, by a thread that looks
 //! every quarter of that time (at least a second, at most a minute apart).
 //!
-//! A lookup of a digest whose folder record the cold store does not have is `ENOENT`, as is one on a
-//! node with no read path; any other tree that cannot be read (the cache not answering, a record
+//! A lookup of a digest whose folder record the cold store does not have is `ENOENT`, as is one on
+//! a node with no read path; any other tree that cannot be read (the cache not answering, a record
 //! that does not hash to the digest) is `EIO`, said on stderr. The read ends 30 s after it began
 //! (`core/placed.rs`, `TREE_READ`), so a lookup is answered while the job agent that made it still
 //! waits for it. A digest that cannot be read gets no tree number, so lookups of digests that are
@@ -215,8 +215,9 @@ impl Core {
             tracing::warn!("{}", ended_with((digest, *number), failures));
         }
         self.free_trees(&freed);
-        // The holds are given back, or left to the announcement: a hold waits no more. The guard goes before the drop of idle trees
-        // takes the lifecycle lock, which a hold keeps while it waits for this guard (`Core::hold`).
+        // The holds are given back, or left to the announcement: a hold waits no more. The guard
+        // goes before the drop of idle trees takes the lifecycle lock, which a hold keeps while it
+        // waits for this guard (`Core::hold`).
         drop(freeing);
         let _ = self.drop_idle(idle);
         freed.len()

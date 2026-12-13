@@ -313,7 +313,7 @@ async fn a_delete_of_the_digest_of_a_pinned_span_leaves_it() {
 /// entry is left as it was.
 #[tokio::test]
 async fn the_s3_class_is_turned_away_from_a_span() {
-    use super::fill::{Class, Filled, Plan};
+    use super::fill::Filled;
     let rig = Rig::new("tnames-origin");
     let pack = Pack::put(&rig, "packs/turned", &[500, 400]).await;
     keep_span(&rig, &pack, 0);
@@ -322,10 +322,7 @@ async fn the_s3_class_is_turned_away_from_a_span() {
     assert!(text.contains(r#""origin":"span""#), "{text}");
 
     let name = name_of(&key);
-    let s3 = rig
-        .cache
-        .inner
-        .join_or_start(&key, &name, Plan::Object, Class::S3);
+    let s3 = rig.cache.inner.join_or_start(&key, &name);
     assert!(matches!(s3, Err(Filled::Skipped)));
     assert_eq!(rig.cache.held(), (500, 1));
 }

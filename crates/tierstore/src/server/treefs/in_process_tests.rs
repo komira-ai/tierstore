@@ -643,9 +643,10 @@ fn sockets_under(dir: &Path) -> Vec<PathBuf> {
 /// Asserts that a core over the node's cache reaches it with no socket anywhere in the process: an
 /// attach reads the tree's root manifest from the upstream; the first open of a file fills its
 /// span, which holds a permit of the pool of the cache's source fills while it runs (the gauge of
-/// the fills running counts it, and no request is answered busy), and reads as its bytes; a put of a staged file answers `created` and the object is at the upstream; a report
-/// reaches the cache's metrics; and no file called `fill.sock` and no Unix socket is under the
-/// rig's directories, the runtime directory of the core included.
+/// the fills running counts it, and no request is answered busy), and reads as its bytes; a put of
+/// a staged file answers `created` and the object is at the upstream; a report reaches the cache's
+/// metrics; and no file called `fill.sock` and no Unix socket is under the rig's directories, the
+/// runtime directory of the core included.
 #[test]
 fn the_core_fills_through_the_cache_with_no_socket_in_the_process() {
     use crate::server::treefs::ino;
