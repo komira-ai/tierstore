@@ -75,7 +75,7 @@ pub(super) struct ReleaseArgs {
 // The arguments of `outbox lost`.
 #[derive(Debug, clap::Args)]
 pub(super) struct LostArgs {
-    /// The node's configuration file, whose `s3` interface and key the call uses; by default /etc/tierstore/config.toml on Linux and /usr/local/tierstore/etc/tierstore.toml on macOS.
+    /// The node's configuration file, whose `s3` interface and key the call uses; by default the package's node file (on Linux etc/tierstore/config.toml, on macOS usr/local/tierstore/etc/tierstore.toml, each from the root directory).
     #[arg(long, value_name = "PATH")]
     pub(super) config: Option<PathBuf>,
     /// The id of the node that is gone for good, as its file `node` in its outbox directory and the claim objects name it.
