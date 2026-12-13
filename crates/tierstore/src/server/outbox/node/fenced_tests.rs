@@ -56,13 +56,12 @@ fn open_prefixes() -> Vec<OpenPrefix> {
     ]
 }
 
-/// An outbox of the node `node-a` over the lane files `files`, copying to `store`, which holds
+/// An outbox over the lane files `files`, copying to `store`, which holds
 /// its claim objects too, with its deadlines on `boot`.
 fn open_over(files: Arc<dyn LaneFiles>, store: &Arc<FaultyBackend>, boot: &Arc<Mono>) -> Outbox {
     let mut settings = settings();
     settings.open = open_prefixes();
     settings.state_prefix = Some("state/".to_owned());
-    settings.node = "node-a".to_owned();
     let upstream: Arc<dyn Backend> = store.clone();
     let opened = Outbox::open(
         files,
@@ -467,6 +466,49 @@ async fn a_restart_fences_a_fenced_record_again_and_names_it_once() {
     assert_eq!(n.view(10).lost, [lost]);
     assert_eq!(n.claims().superseded(PREFIX), Some(3));
     stopped(running).await;
+}
+
+/// The earlier claimants of the claim object of `PREFIX` in `store`.
+async fn earlier(store: &FaultyBackend) -> Vec<String> {
+    let bytes = store.get(&claim_key("state/", PREFIX), None).await.unwrap();
+    let object: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let entries = object["earlier"].as_array().unwrap().iter();
+    entries
+        .map(|entry| entry["node"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A node started again after another node claimed its prefix over it holds nothing of the claim
+/// in memory: the record its copier fences tells it the claim has gone, and it owes the drain of
+/// `earlier` (4.4). The fenced record holds it listed until it is dropped, and then the drain takes
+/// it out of the claim object.
+#[tokio::test]
+async fn a_node_started_again_drains_once_its_fenced_record_is_dropped() {
+    let (store, boot) = (store(), Arc::new(Mono::new()));
+    let (first, fs, seq) = fenced_node(&store, &boot).await;
+    let node = first.claims().node().to_owned();
+    boot.advance(Duration::from_millis(MINUTE));
+    let other = claims_of("node-b", &store, &boot);
+    assert_eq!(other.claim(PREFIX, Asked::At(3), MINUTE).await.unwrap(), 3);
+    assert_eq!(earlier(&store).await, std::slice::from_ref(&node));
+    drop(first);
+
+    let n = Arc::new(open_over(Arc::new(fs), &store, &boot));
+    let running = run(&n);
+    wait_until("the record is fenced", || !n.kept().is_empty()).await;
+    stopped(running).await;
+    assert_eq!(n.claims().due(), [PREFIX.to_owned()]);
+    n.drain_earlier().await;
+    assert_eq!(
+        earlier(&store).await,
+        std::slice::from_ref(&node),
+        "the fenced record is not dropped"
+    );
+
+    n.drop_kept(seq).unwrap();
+    n.drain_earlier().await;
+    assert_eq!(earlier(&store).await, Vec::<String>::new());
+    assert_eq!(n.claims().due(), Vec::<String>::new());
 }
 
 /// The settling of the passed records takes the fenced ones out and gives the rest back; a record

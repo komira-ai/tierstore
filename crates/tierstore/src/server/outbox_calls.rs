@@ -30,7 +30,20 @@
 //! group go on; a fenced record is not counted again, and the floor moves past it. It answers `200 {"dropped": {"seq", "key", "why", "detail"}}` (the entry of the
 //! list); `404 NoSuchRecord` when no record `n` has not passed, or the node has no outbox;
 //! `409 NotKept` when the record has not passed and is not kept: only a kept record is dropped;
-//! `400 InvalidRequest` for a body that is not the shape. A server that does not know the paths (a
+//! `400 InvalidRequest` for a body that is not the shape.
+//!
+//! `POST /_tierstore/v1/outbox/lost` with the JSON body `{"node": id}` takes the node `id`, which
+//! is gone for good, out of the `earlier` list of every claim object under this node's
+//! `state_prefix` that lists it (`docs/design/write-behind-ownership.md` 4.4; slice C2), so it no
+//! longer counts toward `earlier_max`. It answers `200 {"node", "claims", "unreadable"}`, `claims`
+//! the objects it changed and `unreadable` those it left as they are because they do not read;
+//! `400 InvalidRequest` for a body that is not the shape, an empty id, this node's own id, and a
+//! node with no outbox or no `state_prefix`; `503 SlowDown` when the store fails or an object
+//! changes under each of its writes (the call is made again: what it took out stays out). The
+//! other part of `outbox lost` in `docs/design/ack-levels.md` section 9, the keys of the node's
+//! last report that the upstream lacks, is slice 8's.
+//!
+//! A server that does not know the paths (a
 //! release before this one) answers a signed request to them `404 NoSuchBucket`.
 //!
 //! The claim calls of the node (`claim`, `claim/renew`, `claim/release` and `claims/<prefix>`) are
@@ -62,6 +75,9 @@ pub(crate) const LIST: &str = "/_tierstore/v1/outbox";
 /// The path of the drop.
 pub(crate) const DROP: &str = "/_tierstore/v1/outbox/drop";
 
+/// The path of `outbox lost`.
+pub(crate) const LOST: &str = "/_tierstore/v1/outbox/lost";
+
 /// The most bytes of the body of a drop: `{"seq": n}` with room for other fields.
 const BODY_LIMIT: usize = 1024;
 
@@ -83,6 +99,8 @@ pub(in crate::server) enum Call {
     List,
     /// The drop of a kept record.
     Drop,
+    /// The removal of a node that is gone from the earlier claimants of the claim objects.
+    Lost,
     /// A claim, a renewal or a release (`claim_calls`).
     Claims(Asks),
     /// What the node knows of the claim of this claimable prefix (`claim_calls`).
@@ -103,6 +121,7 @@ impl Call {
         match (&parts.method, path) {
             (&Method::GET, LIST) => Some(Self::List),
             (&Method::POST, DROP) => Some(Self::Drop),
+            (&Method::POST, LOST) => Some(Self::Lost),
             (&Method::POST, claim_calls::CLAIM) => Some(Self::Claims(Asks::Claim)),
             (&Method::POST, claim_calls::RENEW) => Some(Self::Claims(Asks::Renew)),
             (&Method::POST, claim_calls::RELEASE) => Some(Self::Claims(Asks::Release)),
@@ -117,6 +136,16 @@ impl Call {
 struct DropRequest {
     seq: u64,
 }
+
+/// The body of `outbox lost`. A field that is not here is ignored.
+#[derive(Deserialize)]
+struct LostRequest {
+    node: String,
+}
+
+/// The shape of the body of `outbox lost`, as a refusal says it.
+const LOST_SHAPE: &str =
+    "The body must be a JSON object with \"node\", a string: the id of the node that is lost.";
 
 /// A JSON answer.
 fn json_answer(status: StatusCode, body: &Value) -> Answer {
@@ -195,6 +224,7 @@ impl Server {
             Call::Flush => self.flush(parts, signed, body).await,
             Call::List => self.outbox_list(signed),
             Call::Drop => self.outbox_drop(parts, signed, body).await,
+            Call::Lost => self.outbox_lost(parts, signed, body).await,
             Call::Claims(asks) => self.claim_call(asks, parts, signed, body).await,
             Call::Claimed(prefix) => self.claims_call(signed, &prefix),
         }
@@ -284,6 +314,46 @@ impl Server {
                 format!("record {seq} is not kept: only a kept record is dropped"),
             )),
         }
+    }
+}
+
+impl Server {
+    /// `outbox lost`: the body is read here, whole, up to [`BODY_LIMIT`], and checked against the
+    /// hash the signature covers. The node named is taken out of `earlier` in every claim object
+    /// under this node's `state_prefix` (`outbox::claims::lost`).
+    async fn outbox_lost<B>(
+        &self,
+        parts: &Parts,
+        signed: &Signed,
+        body: B,
+    ) -> Result<Answer, S3Error>
+    where
+        B: Body + Send,
+        B::Data: Send,
+        B::Error: Into<BoxError>,
+    {
+        let outbox = self.outbox_to_call(signed)?;
+        let check = Check::new(&signed.payload, &parts.headers, false)?;
+        let config = &self.config;
+        let limit = config.max_request_bytes.min(BODY_LIMIT);
+        let reader = Reader::new(body, limit, config.body_idle_timeout);
+        let (bytes, _held) = self.whole_body(reader, check).await?;
+        let request: LostRequest =
+            serde_json::from_slice(&bytes).map_err(|_| S3Error::invalid_request(LOST_SHAPE))?;
+        let Some(outbox) = outbox else {
+            let why = "this node has no outbox: it keeps no claim objects";
+            return Err(S3Error::invalid_request(why));
+        };
+        let done = outbox
+            .lost_node(&request.node)
+            .await
+            .map_err(claim_calls::refused)?;
+        let body = json!({
+            "node": request.node,
+            "claims": done.claims,
+            "unreadable": done.unreadable,
+        });
+        Ok(json_answer(StatusCode::OK, &body))
     }
 }
 

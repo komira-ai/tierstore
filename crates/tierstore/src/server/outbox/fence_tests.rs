@@ -179,7 +179,9 @@ async fn a_lapsed_claim_reads_the_claim_object_once() {
 /// A node that holds nothing of the prefix (a process that started again) reads the claim object
 /// once, and keeps an entry with no deadline for the generation of its record, so that it reads
 /// no more; an object that is not there, and a read that fails, supersede nothing and are not
-/// read again for the lapse; a node with no room for an entry reads each time and keeps none.
+/// read again for the lapse; a node with no room for an entry reads each time and keeps none. An
+/// object that does not list the node owes no drain of `earlier`; one that lists it owes the
+/// drain, as a claim refused over it does (4.4).
 #[tokio::test]
 async fn a_node_that_holds_nothing_reads_the_claim_object_once() {
     let (store, boot) = (store(), Arc::new(Mono::new()));
@@ -211,6 +213,14 @@ async fn a_node_that_holds_nothing_reads_the_claim_object_once() {
         Some(5),
         "a higher generation is stored"
     );
+    assert_eq!(d.due(), Vec::<String>::new(), "node-d is not listed");
+
+    let f = claims_on("node-f", &store, &boot);
+    f.claim(PREFIX, Asked::At(6), MINUTE).await.unwrap();
+    let restarted = claims_on("node-c", &store, &boot);
+    restarted.read_after_lapse(PREFIX, 5).await;
+    assert_eq!(restarted.superseded(PREFIX), Some(6));
+    assert_eq!(restarted.due(), vec![PREFIX.to_owned()], "node-c is listed");
 
     let full = claims_on("node-e", &store, &boot);
     let handed: Vec<HandedClaim> = (0..MAX_CLAIMS)

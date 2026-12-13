@@ -414,7 +414,6 @@ async fn an_upstream_without_the_conditions_refuses_the_policy_at_start() {
                 claim_segments: NonZeroU32::new(1),
             }];
             settings.state_prefix = state.map(str::to_owned);
-            settings.node = "node-a".to_owned();
             config.outbox = Some(settings);
         })
     };
@@ -431,13 +430,37 @@ async fn an_upstream_without_the_conditions_refuses_the_policy_at_start() {
          need: backend error: no If-Match"
     );
     assert!(cache.outbox().is_none());
-    assert!(rig.tamper.memory.head(KEY).await.is_err());
+    let left = rig.tamper.memory.list("state/probe/").await.unwrap();
+    assert!(left.is_empty(), "the probe object is left: {left:?}");
+    // At a first start the probe is named by a nonce, and makes no id in the outbox directory.
+    let outbox = rig.config.path.with_file_name("outbox");
+    assert!(!outbox.join("node").exists(), "a refused start made an id");
 
     let rig = claiming("tsoutbox-conditions-met", Some("state/"));
     let cache = rig.locked();
     cache.open_outbox(Manager::unlimited()).await.unwrap();
     assert!(cache.outbox().is_some());
-    assert!(rig.tamper.memory.head(KEY).await.is_err());
+    let left = rig.tamper.memory.list("state/probe/").await.unwrap();
+    assert!(left.is_empty(), "the probe object is left: {left:?}");
+
+    // A node whose outbox directory keeps its id names the probe object by it.
+    let rig = claiming("tsoutbox-conditions-named", Some("state/"));
+    let id = "0123456789abcdef0123456789abcdef";
+    let outbox = rig.config.path.with_file_name("outbox");
+    std::fs::create_dir_all(&outbox).unwrap();
+    std::fs::write(outbox.join("node"), format!("{id}\n")).unwrap();
+    let cache = rig.locked();
+    cache.open_outbox(Manager::unlimited()).await.unwrap();
+    let probe = format!("state/probe/{id}");
+    let log = rig.upstream.call_log();
+    assert!(log.iter().any(|(_, key)| *key == probe), "{log:?}");
+    assert!(
+        log.iter()
+            .all(|(_, key)| !key.starts_with("state/probe/") || *key == probe),
+        "{log:?}"
+    );
+    let left = rig.tamper.memory.list("state/probe/").await.unwrap();
+    assert!(left.is_empty(), "the probe object is left: {left:?}");
 
     let rig = claiming("tsoutbox-conditions-no-state", None);
     let cache = rig.locked();

@@ -117,6 +117,12 @@ pub(super) enum Name {
     Committed,
 }
 
+/// The `.part` name that declares that the committed `name` must hash to `sha256`:
+/// `<name>.sha256-<64 lower-case hex>.part`, which [`name_of`] reads as [`Name::Declares`].
+pub(super) fn marker_of(name: &str, sha256: TreeDigest) -> String {
+    format!("{name}{DIGEST_MARK}{sha256}{PART}")
+}
+
 /// What the file name `name` says.
 pub(super) fn name_of(name: &str) -> Name {
     let Some(stem) = name.strip_suffix(PART) else {

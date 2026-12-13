@@ -517,7 +517,6 @@ async fn claiming(name: &str) -> (Live, Arc<Mono>) {
     let clock: Arc<dyn Clock> = boot.clone();
     let change = |settings: &mut OutboxSettings| {
         settings.open[0].claim_segments = NonZeroU32::new(1);
-        settings.node = "node-a".to_owned();
     };
     let node = Node::claiming(rig, Arc::new(Never), change, Some((store, clock)));
     let claims = node.outbox.claims();

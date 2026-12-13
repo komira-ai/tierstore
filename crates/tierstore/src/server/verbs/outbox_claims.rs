@@ -1,15 +1,18 @@
-//! `tierstore outbox claim`, `renew` and `release`: the claim calls of the node
-//! (`server::ops::outbox_calls::claim_calls`; `docs/design/write-behind-ownership.md` 4.2), made
-//! on the node's own front as `list` and `drop` are.
+//! `tierstore outbox claim`, `renew`, `release` and `lost`: the claim calls of the node
+//! (`server::ops::outbox_calls::claim_calls`; `docs/design/write-behind-ownership.md` 4.2), and
+//! the call that takes a node that is gone out of the earlier claimants of the claim objects
+//! (`server::ops::outbox_calls`, 4.4), made on the node's own front as `list` and `drop` are.
 //!
 //! ```text
 //! tierstore outbox claim <prefix> <generation | next> --valid-for-ms <ms> [--config <node file>]
 //! tierstore outbox renew <prefix> <generation> --valid-for-ms <ms> [--config <node file>]
 //! tierstore outbox release <prefix> <generation> [--config <node file>]
+//! tierstore outbox lost <node> [--config <node file>]
 //! ```
 //!
 //! Each says on standard output what the node did: the generation it holds the claim of `prefix`
-//! at, and, for a release, how many of its records under `prefix` have not passed.
+//! at, and, for a release, how many of its records under `prefix` have not passed; for `lost`, how
+//! many claim objects listed the node, and how many it left as they were because they do not read.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -18,6 +21,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::{Front, Knobs, VerbError, escaped, say};
+use crate::server::ops::outbox_calls::LOST;
 use crate::server::ops::outbox_calls::claim_calls::{CLAIM, RELEASE, RENEW};
 
 // The arguments of `outbox claim` (a plain comment: the variant's doc is the subcommand's help).
@@ -66,6 +70,17 @@ pub(super) struct ReleaseArgs {
     /// The generation the node holds.
     #[arg(value_name = "GENERATION")]
     pub(super) generation: u64,
+}
+
+// The arguments of `outbox lost`.
+#[derive(Debug, clap::Args)]
+pub(super) struct LostArgs {
+    /// The node's configuration file, whose `s3` interface and key the call uses; by default /etc/tierstore/config.toml on Linux and /usr/local/tierstore/etc/tierstore.toml on macOS.
+    #[arg(long, value_name = "PATH")]
+    pub(super) config: Option<PathBuf>,
+    /// The id of the node that is gone for good, as its file `node` in its outbox directory and the claim objects name it.
+    #[arg(value_name = "NODE")]
+    pub(super) node: String,
 }
 
 /// The generation a claim asks for: a number, or `next`.
@@ -163,6 +178,36 @@ pub(super) async fn release(
     let prefix = escaped(&prefix);
     let line = format!(
         "released {prefix} at generation {generation}; {unpassed} records of this node under it have not passed"
+    );
+    say(out, &line)
+}
+
+/// The answer of `outbox lost`. A field the verb does not know is ignored.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct Lost {
+    node: String,
+    claims: u64,
+    unreadable: u64,
+}
+
+/// The `outbox lost` the arguments ask for: what it says on `out`, or why it failed.
+pub(super) async fn lost(
+    front: &Front,
+    args: &LostArgs,
+    out: &mut dyn Write,
+    knobs: &Knobs<'_>,
+) -> Result<(), VerbError> {
+    let body = json!({"node": args.node}).to_string();
+    let answer: Lost = front.ask(knobs, "POST", LOST, body.as_bytes()).await?;
+    let Lost {
+        node,
+        claims,
+        unreadable,
+    } = answer;
+    let node = escaped(&node);
+    let line = format!(
+        "{node} is no longer an earlier claimant in {claims} claim objects; {unreadable} claim objects do not read and were left as they are"
     );
     say(out, &line)
 }

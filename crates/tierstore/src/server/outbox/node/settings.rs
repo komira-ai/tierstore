@@ -43,10 +43,10 @@ pub(crate) struct OutboxSettings {
     /// How many keys the report names of the records not passed, and of those lost
     /// (`report_keys`, 10,000 by default); it counts the rest.
     pub(crate) report_keys: usize,
-    /// The name of the node in the claims it writes (`docs/design/write-behind-ownership.md`
-    /// 4.4): [`OutboxSettings::NODE`], the name its report is under, until slice C2 of that design
-    /// generates an id; the tests give each node of theirs a name.
-    pub(crate) node: String,
+    /// The most earlier claimants a claim of this node lets a claim object list (`earlier_max`,
+    /// `docs/design/write-behind-ownership.md` 4.4; 8 by default). The node's id is not a setting:
+    /// it is generated into the outbox directory (`super::super::node_id`).
+    pub(crate) earlier_max: usize,
 }
 
 impl OutboxSettings {
@@ -59,10 +59,8 @@ impl OutboxSettings {
     /// How many keys a report names by default.
     pub(crate) const REPORT_KEYS: usize = 10_000;
 
-    /// The name of a node in its claims and its report until slice C2 of
-    /// `docs/design/write-behind-ownership.md` generates an id: a placeholder, so a
-    /// `state_prefix` is one node's own.
-    pub(crate) const NODE: &str = "unclaimed";
+    /// The most earlier claimants a claim object lists by default.
+    pub(crate) const EARLIER_MAX: usize = super::super::claims::EARLIER_MAX;
 
     /// An outbox in `path` of `budget` bytes, with the defaults of the design for the rest, no
     /// prefix open, no policy and no state prefix.
@@ -80,7 +78,7 @@ impl OutboxSettings {
             state_prefix: None,
             report_interval: Self::REPORT_INTERVAL,
             report_keys: Self::REPORT_KEYS,
-            node: Self::NODE.to_owned(),
+            earlier_max: Self::EARLIER_MAX,
         }
     }
 

@@ -11,9 +11,10 @@ pub enum Resource {
     Descriptors,
     /// Bytes of memory the charged items hold.
     Memory,
-    /// Bytes of the cache directory's packs.
+    /// Bytes of the cache directory's packs; on the read path an account of holds
+    /// ([`Manager::count_holds`](crate::Manager::count_holds)), whose in use is the groups held.
     CacheDisk,
-    /// Bytes promised to whole-tree reservations and not yet fetched.
+    /// Bytes promised to whole-tree reservations and not yet fetched (the trees read in process).
     CacheReserved,
     /// Bytes of the lane files of the outbox of a node that writes behind.
     OutboxBytes,

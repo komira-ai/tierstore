@@ -1,7 +1,7 @@
 //! The bench of the put ingest's tests: a cache that takes writes over a tamper upstream, a put
 //! root in its scratch directory, the ingest serving them on a task of its own with a clock the
-//! test sets, and the reports it makes; and the commit of an object as the job's task program makes
-//! it.
+//! test sets, and the reports it makes; and the commit of an object in either protocol a job may
+//! use: the three renames, and the marker that stays.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -181,4 +181,30 @@ pub(super) fn commit(dir: &Path, name: &str, bytes: &[u8], declared: TreeDigest)
     let staged = dir.join(format!("{name}.sha256-{declared}.part"));
     std::fs::rename(&part, &staged).unwrap();
     std::fs::rename(&staged, dir.join(name)).unwrap();
+}
+
+/// Makes the marker that declares the digest of `name` in `dir`, as the job's agent makes it: an
+/// empty `<name>.sha256-<hex of declared>.part`, made with a plain create and left there; and its
+/// path.
+pub(super) fn mark(dir: &Path, name: &str, declared: TreeDigest) -> PathBuf {
+    let marker = dir.join(format!("{name}.sha256-{declared}.part"));
+    let _ = std::fs::File::create_new(&marker).unwrap();
+    marker
+}
+
+/// Writes `bytes` into `dir` as `<name>.part`, unrenamed; and its path.
+pub(super) fn stage(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+    let part = dir.join(format!("{name}.part"));
+    std::fs::write(&part, bytes).unwrap();
+    part
+}
+
+/// Commits `bytes` into `dir` as `name` with the marker that stays: the marker of `declared` is
+/// made ([`mark`]), the bytes are written as `<name>.part`, and that is renamed to `name`. The
+/// marker's path.
+pub(super) fn commit_marked(dir: &Path, name: &str, bytes: &[u8], declared: TreeDigest) -> PathBuf {
+    let marker = mark(dir, name, declared);
+    let part = stage(dir, name, bytes);
+    std::fs::rename(&part, dir.join(name)).unwrap();
+    marker
 }

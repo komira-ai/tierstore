@@ -11,7 +11,7 @@
 | `macos-farm.yml` | called by `artifacts.yml` alone (`workflow_call`) | the macOS job of `artifacts.yml` on a farm Mac: from a hosted Linux runner joined to the farm's network, `cargo xtask mac-farm` runs `cargo xtask release macos-assets` (the hosted job's steps, in order) as one remote action and brings back `dist/` and `pkg/`, which it uploads as the hosted job does. See [docs/mac-farm.md](mac-farm.md). |
 | `mac-check.yml` | called by `release.yml` alone (`workflow_call`, inputs `check`, `tag` and `commit`) | a black-box test of the release on the farm, by `check`: `mac`, the test of the release's macOS build on a farm Mac (the Buck2 target `//crates/tierstore-blackbox:released_macos_arm64`, which `deploy-mac` waits for; see [docs/mac-farm.md](mac-farm.md)), or `examples`, the examples of `examples/` on a clean install of the release (`//crates/tierstore-blackbox:examples_linux_x86_64` and `:examples_macos_arm64`, which `promote-check` waits for; see The examples on a clean install), or `linux`, the black-box suite of the release's `.deb` on the farm's Linux workers (the tests of `crates/tierstore-blackbox` that take the release's package, which `deploy` waits for; see "The release's gate" in [crates/tierstore-blackbox/README.md](../crates/tierstore-blackbox/README.md)). Through komira's buck2-farm action it runs the targets with the release's own files, given by their URLs on the published release, their SHA-256 and sizes (`cargo xtask release mac-check-args`), and the farm's Mac worker properties. |
 | `release.yml` | when `ci`, `artifacts` or `beta` finishes on a push to `main` (automatic, see Releases); by hand | `plan` decides which commit of `main` is released and as which tag (the newest whose build recorded that version); `verify` and `publish` attach the files that commit's push built and signed to a GitHub release, after checking them again; the release then goes through four stages (see The order of a release): `testing-upload`, `formula` and the `testing-apt-*` jobs publish it to testing, `check-apt`, `check-brew` and `check-install-sh` install it from there, `check-examples` runs the examples on a clean install of it on the farm (`mac-check.yml`), `farm-check`, `farm` and `soak` put it on the lab through hostkeeper when the lab is switched on (`TIERSTORE_LAB_INSTALL`) and configured, and `promote-check` then lets `promote-latest`, `tap` and the `stable-apt-*` jobs make it public. The deploy is not among these stages: `deploy-check`, then `deploy` (host group `all-in-one`) and `deploy-mac` (host group `mac-build`), set the release on the hostkeeper coordinator as soon as the suite `testing` lists it, beside the install checks and the lab, and none of them holds it, but that `deploy` also waits for `check-linux`, the black-box suite of the release's `.deb` on the farm, and sets the build nodes only when it passed, and `deploy-mac` for `check-mac`, the black-box test of the macOS build on a farm Mac (both `mac-check.yml`), and sets the Macs only when it passed (see The order of a release). Its last job, `red`, keeps the issue `RELEASE-RED: tierstore release` (see RELEASE-RED issues). Builds nothing of tierstore. |
-| `beta.yml` | main's merge queue, push to `main`; by hand; a pull request skips both jobs | runs every test of the workspace (`cargo test --locked --workspace --features tierstore/s3 --no-fail-fast`) on linux-arm64 (`ubuntu-24.04-arm`, job `beta-linux-arm64`) and macos-arm64 (`macos-15`, job `beta-macos-arm64`; the update hook's launchd steps and the macOS packaging are among the tests). Both jobs are required checks of the merge queue (see Merging into main), so a pull request lands only when they passed on the commit the queue built; a pull request starts the workflow only so that it reports them, as skipped. A release waits for it: the release plan reads `ci.yml`, `artifacts.yml` and the push run of this workflow, so a commit whose run failed is passed over (see Releases); a run by hand is not a push run and counts for nothing. Its last job, `red` (on `main` only), keeps the issue `RELEASE-RED: tierstore beta` (see RELEASE-RED issues). One concurrency group per commit, never cancelled. |
+| `beta.yml` | push to `main`; by hand; main's merge queue (`beta-linux-arm64` alone); a pull request skips both jobs | runs every test of the workspace (`cargo test --locked --workspace --features tierstore/s3 --no-fail-fast`) on linux-arm64 (`ubuntu-24.04-arm`, job `beta-linux-arm64`) and macos-arm64 (`macos-15`, job `beta-macos-arm64`; the update hook's launchd steps and the macOS packaging are among the tests). `beta-linux-arm64` is a required check of the merge queue (see Merging into main), so a pull request lands only when it passed on the commit the queue built; a pull request starts the workflow only so that it reports it, as skipped. `beta-macos-arm64` runs after the merge alone, on a push to `main` and by hand: no check of a pull request or of the merge queue runs on macOS, so a macOS failure is first seen in the push run of the commit that merged, where it holds that commit's release and opens the issue below. A release waits for it: the release plan reads `ci.yml`, `artifacts.yml` and the push run of this workflow, so a commit whose run failed is passed over (see Releases); a run by hand is not a push run and counts for nothing. Its last job, `red` (on `main` only), keeps the issue `RELEASE-RED: tierstore beta` (see RELEASE-RED issues). One concurrency group per commit, never cancelled. |
 | `hostkeeper-desired.yml` | by hand from `main` only (input `version`) | sets the desired version of tierstore on the hostkeeper coordinator to the published release given, a rollback or a set again, by its apt targets (the testing `.deb` of each Linux platform) for the Linux build nodes and by its apt targets plus the signed macOS installer for the Macs (host group `mac-build`), and waits for each fleet to converge on it. No run of `release.yml` starts it: `release.yml` sets each new release itself (the deploy). Skipped while the repository variable `TIERSTORE_SETS_DESIRED` is not `true`. See [Setting the desired version on the hostkeeper coordinator](#setting-the-desired-version-on-the-hostkeeper-coordinator). |
 
 Every workflow is held to the same rules by `crates/xtask/tests/workflows`: every `uses:` is a
@@ -32,11 +32,13 @@ A pull request is merged only when every check of its head commit has passed, bu
 requests through GitHub's merge queue: a ruleset on `main` with a merge queue rule (squash merges,
 up to five pull requests built and merged at once, each group landing only when all of its checks
 are green) and a required status checks rule naming `ci.yml`'s `lint` and `test` and `beta.yml`'s
-`beta-linux-arm64` and `beta-macos-arm64`, the checks of the GitHub Actions app. The queue builds
+`beta-linux-arm64`, the checks of the GitHub Actions app. The queue builds
 each queued pull request merged with the ones ahead of it on a branch of its own
-(`gh-readonly-queue/main/...`) and lands it once those four pass on that commit. So the tests of the
-workspace on linux-arm64 and macOS pass on a commit before it reaches `main`, and a merge cannot
-turn `beta.yml` red there and hold the release. `ci.yml` and `beta.yml` are the workflows with the
+(`gh-readonly-queue/main/...`) and lands it once those three pass on that commit. So the tests of the
+workspace on linux-arm64 pass on a commit before it reaches `main`. The tests on macOS
+(`beta-macos-arm64`) are no check of the queue: they run after the merge, in the push run of
+`beta.yml` on `main`, and a failure there holds the release of that commit until a later commit
+passes (see Releases). `ci.yml` and `beta.yml` are the workflows with the
 `merge_group` trigger; no other workflow runs for the queue, so the queue builds no release file,
 publishes nothing and starts no release (`release.yml` acts on a finished run of a push to `main`
 alone, and a queue's branch is never `main`); `beta.yml`'s `red` runs on `main` alone, so a queue
@@ -48,10 +50,12 @@ the release reads that run. The workflow lint holds this
 each has the trigger and an unfiltered `pull_request`, no other workflow has the trigger, and each
 required job reports under its own name (no `name:` other than its id, no matrix) with no write
 scope. `ci.yml`'s run for every event on a hosted Linux x86_64 runner with no `if:` (a skipped
-required check counts as passed); `beta.yml`'s run on linux-arm64 and macOS under exactly
-`if: ${{ github.event_name != 'pull_request' }}`, so a pull request reports them as skipped (it runs
-on Linux x86_64 alone) and a queue run runs them, and `red` stands beside them only under its
-condition of `main` alone. A job added to `ci.yml` or `beta.yml` is refused until it is listed there
+required check counts as passed); `beta.yml`'s runs on linux-arm64, never on a macOS runner, under
+exactly `if: ${{ github.event_name != 'pull_request' }}`, so a pull request reports it as skipped
+(it runs on Linux x86_64 alone) and a queue run runs it; `beta-macos-arm64` stands beside it only
+under exactly `if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}`,
+which no pull request and no queue run meets, and `red` only under its condition of `main`
+alone. A job added to `ci.yml` or `beta.yml` is refused until it is listed there
 and in `.github/rulesets/main.json`, and the file names exactly the jobs listed there. Without the
 ruleset, GitHub requires no check by name and a pull request is merged by hand.
 
@@ -71,12 +75,13 @@ with the file.
 Pull requests run on Linux x86_64
 alone (`ci.yml`, `farm.yml`, and `artifacts.yml`'s `linux-x86_64`, `version` and `sums` jobs), because those
 hosted runners are plentiful; macOS and linux-arm64 are built in
-`artifacts.yml` on a push to `main`, and their tests run in `beta.yml` in the merge queue and on a push to `main`. The workflow lint fails when a workflow a pull request starts
-names another runner without `if: ${{ github.event_name != 'pull_request' }}`. A rule requiring
+`artifacts.yml` on a push to `main`, and their tests run in `beta.yml` on a push to `main` (linux-arm64's also in the merge queue). The workflow lint fails when a workflow a pull request starts
+names another runner without a condition no pull request meets (`if: ${{ github.event_name != 'pull_request' }}`, or for
+`beta-macos-arm64` `if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}`). A rule requiring
 checks by name must not name `macos-checks`, `macos`, `macos-arm64` or `linux-arm64`: they are
-artifacts.yml's builds, which no pull request and no queue run runs. `beta.yml`'s
-`beta-linux-arm64` and `beta-macos-arm64` are the checks of those platforms that the merge queue
-requires.
+artifacts.yml's builds, which no pull request and no queue run runs; nor `beta-macos-arm64`, which
+no queue run runs. `beta.yml`'s `beta-linux-arm64` is the one check of those platforms that the
+merge queue requires; no check of the queue or of a pull request runs on macOS.
 
 ## The release files
 

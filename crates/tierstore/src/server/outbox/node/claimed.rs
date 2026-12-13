@@ -15,7 +15,9 @@
 use std::sync::Arc;
 
 use super::{Outbox, Pin, Shared, Written};
-use crate::server::outbox::claims::{ClaimError, Claims, HandedClaim, claimable, is_claimable};
+use crate::server::outbox::claims::{
+    ClaimError, Claims, HandedClaim, LostFrom, claimable, is_claimable,
+};
 use crate::server::outbox::lanes::Stored;
 use crate::{Backend, Clock, PartBody};
 
@@ -127,12 +129,15 @@ impl Outbox {
     /// and tells the claims before it sends one ([`super::fenced`]).
     #[must_use]
     pub(crate) fn with_claims(self, store: Arc<dyn Backend>, boot: Arc<dyn Clock>) -> Self {
-        let claims = Arc::new(Claims::new(
-            self.claims.node().to_owned(),
-            self.state_prefix.clone(),
-            Arc::clone(&store),
-            boot,
-        ));
+        let claims = Arc::new(
+            Claims::new(
+                self.claims.node().to_owned(),
+                self.state_prefix.clone(),
+                Arc::clone(&store),
+                boot,
+            )
+            .with_earlier_max(self.claims.earlier_max()),
+        );
         self.copier.set_heads(store);
         self.copier
             .set_claimed(super::fenced::Fencing::of(&claims, &self.open));
@@ -187,6 +192,58 @@ impl Outbox {
     /// Takes the live claims a hand-over passed on, with their deadlines.
     pub(crate) fn adopt_claims(&self, handed: Vec<HandedClaim>) {
         self.claims.adopt(handed);
+    }
+
+    /// One pass of the drain of `earlier` (`docs/design/write-behind-ownership.md` 4.4; see
+    /// `super::super::claims::drain`): each claim this node no longer holds live whose drain is
+    /// due, and whose records of its prefix have all passed, takes this node out of the claim
+    /// object's `earlier`. Nothing while the outbox takes no write (handed over, or its lock lost):
+    /// the claim objects are then another process's to change.
+    pub(crate) async fn drain_earlier(&self) {
+        if !self.takes_writes() {
+            return;
+        }
+        let interval = u64::try_from(self.report_interval.as_millis()).unwrap_or(u64::MAX);
+        // Under the lanes' sequence lock, as a release counts: a trailer written after it finds
+        // the claim gone (it is not live, or it is not due), and none written before it is
+        // missed in the count.
+        let ready = || {
+            let due = self.claims.due().into_iter();
+            due.filter(|prefix| self.unpassed_under(prefix) == 0)
+                .collect::<Vec<_>>()
+        };
+        let lanes = self.shared.lanes_now();
+        let ready = lanes.map_or_else(ready, |lanes| lanes.with_next_seq(|_| ready()));
+        for prefix in ready {
+            self.claims.drain(&prefix, interval).await;
+        }
+    }
+
+    /// The loop of the drain: a pass at once, after a release or a claim refused over an object
+    /// that lists this node, and every `report_interval` while a claim in memory may still owe a
+    /// drain (a live claim owes one once it lapses). With none, it waits for a wake alone, and
+    /// sets no timer. It does not end.
+    pub(super) async fn draining(&self) {
+        loop {
+            self.drain_earlier().await;
+            if self.claims.owes() {
+                tokio::select! {
+                    () = self.claims.woken() => {}
+                    () = self.sleeper.sleep(self.report_interval) => {}
+                }
+            } else {
+                self.claims.woken().await;
+            }
+        }
+    }
+
+    /// Takes the node `node`, gone for good, out of `earlier` in every claim object under this
+    /// node's `state_prefix` (`tierstore outbox lost`; see `super::super::claims::lost`).
+    ///
+    /// # Errors
+    /// As [`Claims::lost`].
+    pub(crate) async fn lost_node(&self, node: &str) -> Result<LostFrom, ClaimError> {
+        self.claims.lost(node).await
     }
 }
 

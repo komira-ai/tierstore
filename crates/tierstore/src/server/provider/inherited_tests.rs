@@ -26,9 +26,10 @@ use crate::server::local_cache::trees::{ImageRequest, TreesConfig};
 use crate::server::lock::Received;
 use crate::{Op, TreeDigest};
 
-/// A read path with a fake engine and room for every tree, or none on the device with `free` 0.
-fn read_path(name: &str, free: u64) -> Served {
-    Served::new(&format!("{name}-served"), 1 << 30, free)
+/// A read path with a fake engine and a cache of `budget` bytes on a device with room for every
+/// tree: a budget of 1 byte holds no tree (its held limit, 0.8 of it, is 0).
+fn read_path(name: &str, budget: u64) -> Served {
+    Served::new(&format!("{name}-served"), budget, 1 << 40)
 }
 
 /// The tree placed at `path` in `bench`'s store.
@@ -46,10 +47,10 @@ fn placed_tree(bench: &Bench, path: &str) -> TreeDigest {
 /// A rig whose provider (the process before) prepared and mounted the source `js.1` from the
 /// tree's sidecar on a cache with no read path, the read path `served` then attached to the cache,
 /// and the provider of the process that took over, which starts over the same tree store.
-async fn taken_over(name: &str, free: u64) -> (Rig, Served, Provider) {
+async fn taken_over(name: &str, budget: u64) -> (Rig, Served, Provider) {
     let rig = Rig::new(name).await;
     rig.mounted("js.1", 0).await;
-    let served = read_path(name, free);
+    let served = read_path(name, budget);
     assert!(rig.bench.rig.cache.serve_trees(served.trees.clone()));
     let next = Provider::with(
         rig.bench.store.clone(),
@@ -118,7 +119,7 @@ async fn a_provider_that_starts_tells_the_read_path_of_the_trees_placed_before_i
 /// (holding its pack, asking no ensure) and answers the source's directory, with no times.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_first_mount_of_a_source_placed_before_opens_its_session() {
-    let (_rig, served, next) = taken_over("prov-inherit-mount", 1 << 40).await;
+    let (_rig, served, next) = taken_over("prov-inherit-mount", 1 << 30).await;
     let path = Rig::place_of("js.1", 0);
     let (dir, timings) = next.mount_timed(source("js.1", 0)).await.expect("mounted");
     assert_eq!(dir, Rig::path_of("js.1", 0));
@@ -132,12 +133,15 @@ async fn the_first_mount_of_a_source_placed_before_opens_its_session() {
 /// is answered `UNAVAILABLE` with the admission's reason, and opens nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mount_of_a_source_placed_before_answers_the_refusal_of_the_admission() {
-    let (_rig, served, next) = taken_over("prov-inherit-refused", 0).await;
+    let (_rig, served, next) = taken_over("prov-inherit-refused", 1).await;
     let answer = next.mount(source("js.1", 0)).await;
     let Err(ProviderError::Unavailable(why)) = answer else {
         panic!("{answer:?}");
     };
-    assert!(why.starts_with("the cache cannot hold the tree: "), "{why}");
+    assert!(
+        why.starts_with("the cache cannot hold the tree: cache_disk: budget 0, held 0 (0 in use)"),
+        "{why}"
+    );
     assert!(served.trees.at(&Rig::place_of("js.1", 0)).is_none());
     assert_eq!(served.trees.reserved(), 0);
 }
@@ -146,7 +150,7 @@ async fn a_mount_of_a_source_placed_before_answers_the_refusal_of_the_admission(
 /// `UNAVAILABLE` with the cause `tree-lost`, and that the next `Mount` opens a new session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lost_tree_placed_before_is_answered_tree_lost_and_opened_again() {
-    let (_rig, served, next) = taken_over("prov-inherit-lost", 1 << 40).await;
+    let (_rig, served, next) = taken_over("prov-inherit-lost", 1 << 30).await;
     let path = Rig::place_of("js.1", 0);
     next.mount(source("js.1", 0)).await.expect("mounted");
     let lost = served.trees.at(&path).expect("served");

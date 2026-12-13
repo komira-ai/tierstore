@@ -91,6 +91,12 @@ pub struct Build {
 /// never for a pull request (those platforms are the beta stage of the release).
 pub const NOT_FOR_A_PULL_REQUEST: &str = "${{ github.event_name != 'pull_request' }}";
 
+/// The `if:` of `beta.yml`'s `beta-macos-arm64`, the tests of the workspace on macOS: only a push
+/// to main or a run by hand, never a pull request or a merge queue run (no check of a pull request
+/// or of the queue runs on macOS; the macOS tests run after the merge, on main).
+pub const PUSH_OR_BY_HAND: &str =
+    "${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}";
+
 /// The `if:` of `sums`: for a pull request the beta jobs (linux-arm64, macos-arm64 and its farm
 /// build, macos-arm64-farm) are skipped and the linux-x86_64 files are summed; for a push or a run
 /// by hand every build job must have succeeded, the macOS files being the hosted job's or the farm

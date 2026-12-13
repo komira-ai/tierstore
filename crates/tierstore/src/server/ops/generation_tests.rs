@@ -36,13 +36,11 @@ const PREFIX: &str = "wb/t1/";
 /// What a refusal of a put or a delete that does not go on says to the client.
 const SLOW_DOWN: &str = "The key is being changed by another request; retry.";
 
-/// A node over the rig `rig`, named `name`, whose keys under `wb/` are claimed a segment below it,
+/// A node over the rig `rig`, whose keys under `wb/` are claimed a segment below it,
 /// with its claim objects in `store` and its deadlines on `boot`.
-fn node_of(rig: Rig, name: &str, store: Arc<dyn Backend>, boot: &Arc<Mono>) -> Node {
-    let name = name.to_owned();
-    let change = move |settings: &mut OutboxSettings| {
+fn node_of(rig: Rig, store: Arc<dyn Backend>, boot: &Arc<Mono>) -> Node {
+    let change = |settings: &mut OutboxSettings| {
         settings.open[0].claim_segments = NonZeroU32::new(1);
-        settings.node = name;
     };
     let boot: Arc<dyn Clock> = boot.clone();
     Node::claiming(rig, Arc::new(Never), change, Some((store, boot)))
@@ -53,7 +51,7 @@ fn lone(dir: &str) -> (Node, Arc<Mono>) {
     let rig = Rig::writing(dir);
     let store: Arc<dyn Backend> = rig.upstream.clone();
     let boot = Arc::new(Mono::new());
-    (node_of(rig, "node-a", store, &boot), boot)
+    (node_of(rig, store, &boot), boot)
 }
 
 /// Claims `prefix` at `generation` on `node` for a minute: the answer must be 200.
@@ -185,8 +183,8 @@ async fn two_nodes(dir: &str, key: &str) -> (Node, Node, crate::Gate, Arc<Mono>)
     // N's `HEAD`s, which are its copier's, go through a wrapper that holds the first of `key`.
     let held = Arc::new(GateBackend::new(upstream.clone()));
     let gate = held.gate(Op::Head, key, Phase::Pre);
-    let n = node_of(n_rig, "node-n", held, &boot);
-    let m = node_of(m_rig, "node-m", upstream, &boot);
+    let n = node_of(n_rig, held, &boot);
+    let m = node_of(m_rig, upstream, &boot);
     claim(&n, PREFIX, 1).await;
     n.put(key, &[DISK], b"from n").await;
     gate.parked().await;

@@ -2,8 +2,9 @@
 //! (`docs/design/write-behind-ownership.md` 5.2): the upstream must do what the claims and the
 //! fence of generations rest on, or the node does not start.
 //!
-//! [`probe_conditions`] writes one probe object, `<state_prefix>probe/<node>`, and asks the store
-//! in turn for:
+//! [`probe_conditions`] writes one probe object, `<state_prefix>probe/<node>` (`<node>` the node's
+//! id, or a fresh nonce at a first start, before the outbox has made the id), and asks the store in
+//! turn for:
 //! - the claim objects' own calls: a create-only put, and a put on a tag (`If-Match`) that is
 //!   refused when the object has another tag ([`MissingCondition::IfMatchOnPut`]; the two-tier
 //!   proxy refuses it, whatever the policy's writes are);
@@ -15,8 +16,8 @@
 //! - a delete on a tag, which a store that sends no `If-Match` with its deletes does not do, and
 //!   one that ignores it does not judge ([`MissingCondition::IfMatchOnDelete`]).
 //!
-//! The probe object is deleted when the probe ends, whatever its answer, and a probe object a
-//! start that did not end left is deleted before it begins.
+//! The probe object is deleted when the probe ends, whatever its answer, and a probe object of
+//! the same name that a start that did not end left is deleted before it begins.
 
 use bytes::Bytes;
 use futures::StreamExt as _;

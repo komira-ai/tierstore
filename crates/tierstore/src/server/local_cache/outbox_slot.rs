@@ -36,6 +36,7 @@ use crate::server::outbox::claims::{BootClock, HandedClaim, MAX_CLAIMS};
 use crate::server::outbox::conditions::probe_conditions;
 use crate::server::outbox::files::{DirLaneFiles, LaneFiles};
 use crate::server::outbox::node::{OpenPrefix, Outbox};
+use crate::server::outbox::node_id::NodeId;
 use crate::{Backend, SystemClock, TokioSleeper, blocking};
 
 /// What is left of a file system of `total` bytes for an outbox beside a cache of `cache_budget`
@@ -124,7 +125,16 @@ impl LocalCache {
             .any(|open| open.claim_segments.is_some())
             && let Some(state) = &settings.state_prefix
         {
-            let key = format!("{state}probe/{}", settings.node);
+            // The probe object is named by the node's id if the outbox directory keeps one, and by
+            // a fresh nonce at a first start, so that the probe makes nothing in the directory.
+            let kept = Arc::clone(&files);
+            let node = blocking::work(move || NodeId::read_in(kept.as_ref()))
+                .await
+                .map_err(|error| LaneError::Dir {
+                    source: std::io::Error::other(error.to_string()),
+                })??;
+            let name = node.map_or_else(crate::lease::new_nonce, |id| id.to_string());
+            let key = format!("{state}probe/{name}");
             probe_conditions(&*store, &key).await?;
         }
         let opened = blocking::work(move || {

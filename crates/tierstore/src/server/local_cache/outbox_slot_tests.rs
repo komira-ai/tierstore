@@ -66,7 +66,7 @@ fn with_outbox(config: &mut CacheConfig) {
         state_prefix: None,
         report_interval: OutboxSettings::REPORT_INTERVAL,
         report_keys: OutboxSettings::REPORT_KEYS,
-        node: OutboxSettings::NODE.to_owned(),
+        earlier_max: OutboxSettings::EARLIER_MAX,
     });
 }
 
@@ -341,7 +341,8 @@ async fn the_claims_a_hand_over_passed_on_are_taken_by_the_outbox_the_cache_open
     assert_eq!(cache.handed_claims(), vec![claim.clone()]);
     let outbox = cache.outbox().unwrap();
     assert_eq!(outbox.claims().live("wb/t1/"), Some(2));
-    assert_eq!(outbox.claims().node(), OutboxSettings::NODE);
+    // No `state_prefix` in this rig: the node writes no claim object, and has no id to put in one.
+    assert_eq!(outbox.claims().node(), "");
 }
 
 /// A cache that loses its lock (its lock file replaced) stops its outbox for the rest of the
@@ -492,6 +493,14 @@ impl LaneFiles for HeldFloor {
             self.after_loss.store(true, Ordering::SeqCst);
         }
         self.dir.write_floor(bytes)
+    }
+
+    fn read_node(&self) -> io::Result<Option<Vec<u8>>> {
+        self.dir.read_node()
+    }
+
+    fn write_node(&self, bytes: &[u8]) -> io::Result<()> {
+        self.dir.write_node(bytes)
     }
 }
 
