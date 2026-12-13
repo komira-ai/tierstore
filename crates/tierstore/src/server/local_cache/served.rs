@@ -23,12 +23,12 @@
 //! Then, whatever the reader:
 //!
 //! - **A tree's session.** The first source of a tree that is mounted opens a [`Session`]: the
-//!   tree's packs held, as above; on the FUSE front the groups of cells it reads held in the store
-//!   and charged as the cache's bytes in use, admitted with all the mount holds, and with the other
-//!   trees of its job, as one request of the resource manager, waited for or refused with its
-//!   numbers (`reserve.rs`, `jobs.rs`); in this process a reservation of the tree's bytes from the
-//!   evictor's admission ([`Admission::reserve`], 7). Every other source of the tree shares the
-//!   session, its holds and its reservation. The
+//!   tree's packs held, as above, and on both fronts the groups of cells it reads and Prepare
+//!   ensures held in the store and charged as the cache's bytes in use, admitted with all the
+//!   tree holds, and with the other trees of its job, as one request of the resource manager,
+//!   waited for or refused with its numbers (`reserve.rs`, `jobs.rs`), before Prepare asks for
+//!   anything. Every other source of the tree shares the session and its holds, so a `Mount` after
+//!   Prepare finds the groups held by the session Prepare opened. The
 //!   session goes with the last source of the tree that is released, unless a file of it is still
 //!   being read, which holds it until it is done: then the holds go (the client's lifeline hangs
 //!   up and the server drops them, or the in-process tree releases them).
@@ -67,7 +67,6 @@ mod connect;
 mod hand;
 #[cfg(any(target_os = "macos", test))]
 mod in_process;
-#[cfg(target_os = "linux")]
 mod jobs;
 #[cfg(target_os = "linux")]
 mod lists;
@@ -92,7 +91,7 @@ use tierstore_fetch_api::engine::{Engine, PackDigests, PackSpec};
 use tierstore_fetch_api::entry::EntryStore;
 #[cfg(target_os = "linux")]
 use tierstore_fetch_api::ids::TreeRef;
-use tierstore_fetch_api::ids::{ByteRange, CellRun, Class, ClientId, HolderId, PackId};
+use tierstore_fetch_api::ids::{CellRun, Class, ClientId, HolderId, PackId};
 use tierstore_fetch_api::list::ListL2;
 #[cfg(any(target_os = "macos", test))]
 use tierstore_fetch_api::list::NodeIndex;
@@ -108,7 +107,6 @@ use tierstore_mount_client::{Config as ClientConfig, PackClient, TokioTimer};
 #[cfg(target_os = "linux")]
 use tierstore_mount_server::{Config as ServerConfig, MountServer, Parts, random_epoch};
 use tierstore_plan::config::PlanConfig;
-use tierstore_plan::plan::{Backlog, Needed, PlanInput, plan};
 #[cfg(target_os = "linux")]
 use tierstore_tree::{Image, ImageOptions, Recency, TouchMetrics, Tree, TreeConfig, TreeError};
 
@@ -234,7 +232,6 @@ pub(in crate::server) struct ServedTrees {
     #[cfg(target_os = "linux")]
     lists: Arc<lists::Lists>,
     /// The jobs whose trees are admitted as one request (`jobs.rs`).
-    #[cfg(target_os = "linux")]
     jobs: jobs::Jobs,
     plan: PlanConfig,
     state: Arc<Mutex<State>>,
@@ -521,7 +518,6 @@ impl ServedTrees {
             runtime: parts.runtime,
             #[cfg(target_os = "linux")]
             lists: Arc::default(),
-            #[cfg(target_os = "linux")]
             jobs: jobs::Jobs::default(),
             plan: PlanConfig::default(),
             state: Arc::new(Mutex::new(State::default())),
@@ -743,19 +739,20 @@ impl ServedTrees {
     ) -> Result<Session, ServeError> {
         let n = self.next.fetch_add(1, Ordering::Relaxed);
         let (holder, client) = (HolderId(FIRST_HOLDER + n), ClientId(TREE_CLIENT | n));
+        let job = path.map(jobs::job_of);
         let (reader, reserved) = match &self.reads {
             #[cfg(target_os = "linux")]
             Reads::Mount(server) => {
                 let times = (prepared_ms, deadline);
-                let job = path.map(jobs::job_of);
                 self.mounted(server, digest, list, (holder, client), times, job)
                     .await?
             }
             #[cfg(any(target_os = "macos", test))]
             Reads::InProcess { store, clock } => {
                 // The reads in this process count no first touches: nothing is timed from it.
-                let _ = (prepared_ms, path);
-                self.in_process_tree(list, (store, clock), (holder, client), deadline)
+                let _ = prepared_ms;
+                let reads = (store, clock);
+                self.in_process_tree(list, reads, (holder, client), (deadline, job))
                     .await?
             }
         };
@@ -799,8 +796,9 @@ impl ServedTrees {
         let file = image_file(list).map_err(|error| ServeError::Image(error.to_string()))?;
         let image =
             Image::open(file, list.tree_id(), ImageOptions::default()).map_err(image_error)?;
-        let holds = reserve::holds_of(list);
-        let (reserved, pool) = self.admit_mount(holds, holder, (deadline, job)).await?;
+        let holds = reserve::holds_of(list, &self.plan);
+        let client_fds = (holder, reserve::CLIENT_FDS_PER_PACK);
+        let (reserved, pool) = self.admit_mount(holds, client_fds, (deadline, job)).await?;
         let pack_client = PackClient::start(
             holder,
             Arc::new(connect::InProcess {
@@ -837,22 +835,22 @@ impl ServedTrees {
     }
 
     /// The tree of `list` with every pack's entry opened in the store and held by `holder`, read
-    /// for `client` at `clock`, once it is admitted as a whole, waiting until `deadline` at most
-    /// (`reserve.rs`): its bytes, and the descriptors and memory of every pack's entry, which its
-    /// opens draw on. The entries are opened in the work lane of the blocking calls.
+    /// for `client` at `clock`, once it is admitted as a whole with the other trees of its job
+    /// `job`, waiting until `deadline` at most (`reserve.rs`): its holds, and the descriptors and
+    /// memory of every pack's entry, which its opens draw on. The entries are opened in the work
+    /// lane of the blocking calls.
     #[cfg(any(target_os = "macos", test))]
     async fn in_process_tree(
         &self,
         list: &Arc<TreeListL2<Vec<u8>>>,
         (store, clock): (&Arc<InProcStore>, &Arc<dyn Clock>),
         (holder, client): (HolderId, ClientId),
-        deadline: u64,
+        (deadline, job): (u64, Option<&str>),
     ) -> Result<(Reader, reserve::Held), ServeError> {
-        let sizes: Vec<u64> = (0..list.pack_count())
-            .filter_map(|pack| list.pack_record(pack))
-            .map(|record| record.pack_size)
-            .collect();
-        let (reserved, pool) = self.admit_tree(&sizes, (holder, 0), deadline).await?;
+        let holds = reserve::holds_of(list, &self.plan);
+        let (reserved, pool) = self
+            .admit_mount(holds, (holder, 0), (deadline, job))
+            .await?;
         let parts = in_process::TreeParts {
             list: list.clone(),
             store: store.clone(),
@@ -884,24 +882,7 @@ impl ServedTrees {
         let Some(list) = lock(&self.state).trees.get(digest).map(|k| k.list.clone()) else {
             return 0;
         };
-        let needed: Vec<Needed> = list
-            .ranges()
-            .map(|range| Needed {
-                pack: range.pack,
-                range: ByteRange {
-                    offset: range.offset,
-                    len: range.len,
-                },
-            })
-            .collect();
-        let media = BTreeMap::new();
-        let input = PlanInput {
-            list: &*list,
-            needed: &needed,
-            media: &media,
-            backlog: Backlog::default(),
-        };
-        let planned = match plan(&input, &self.plan) {
+        let planned = match reserve::plan_of(&list, &self.plan) {
             Ok(planned) => planned,
             Err(error) => {
                 tracing::warn!("tierstore: Prepare of the tree {digest} planned nothing: {error}");

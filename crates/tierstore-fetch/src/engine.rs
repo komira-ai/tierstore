@@ -188,7 +188,8 @@ impl State {
         mask
     }
 
-    /// Forgets fill `seq` when nothing of it is in progress or wanted.
+    /// Forgets fill `seq` when nothing of it is in progress or wanted, and ends its hold of its
+    /// entry.
     pub(crate) fn retire(&mut self, seq: u64) {
         let idle = self
             .fills
@@ -197,6 +198,7 @@ impl State {
         if idle {
             for fs in self.fills.remove(&seq).into_iter() {
                 self.by_pack.remove(&fs.fill.spec.id);
+                fs.fill.set_hold(None);
             }
             for q in &mut self.queues {
                 q.set_fill(seq, &[]);

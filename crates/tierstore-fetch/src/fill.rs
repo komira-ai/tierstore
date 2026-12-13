@@ -2,15 +2,19 @@
 //! scheduling state the engine keeps under its lock ([`FillSched`]): who wants which cells at
 //! which class and rank, the plan, which op owns which claimed cell, the location and the pinned
 //! generation, failures for waiters, and the fill's phase.
+//!
+//! A fill holds its pack's entry ([`FillHold`], `docs/design/resource-budgets.md`, 5a.3) from the
+//! open of the entry until the engine forgets the fill, so no removal of the cache takes the entry
+//! of a pack being filled, though no session holds it.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use futures::future::{BoxFuture, Shared};
 use tierstore_fetch_api::cell::CellState;
 use tierstore_fetch_api::engine::PackSpec;
 use tierstore_fetch_api::entry::{Entry, StateView};
-use tierstore_fetch_api::ids::{Class, ClientId, PackRoot, Rank};
+use tierstore_fetch_api::ids::{Class, ClientId, HolderId, PackRoot, Rank};
 use tierstore_fetch_api::upstream::{Location, Source};
 use tierstore_format::ids::Generation;
 use tokio::sync::watch;
@@ -26,6 +30,29 @@ use crate::wants::WantBook;
 /// without it, the id is a piece index.
 pub(crate) const SUB_ITEM: u64 = 1 << 32;
 
+/// The holder a fill holds its entry under: apart from the holders of the read path, whose
+/// sessions count up from 2^32 and whose S3 front is 1.
+pub(crate) const FILL_HOLDER: HolderId = HolderId(u64::MAX);
+
+/// A fill's hold of its entry under [`FILL_HOLDER`], released when it is dropped. The hold is
+/// counted per holder, so two fills of one pack (one forgotten while its last task ends) each hold
+/// and release once, and every other holder's holds stay.
+pub(crate) struct FillHold(Arc<dyn Entry>);
+
+impl FillHold {
+    /// A hold of `entry`.
+    pub(crate) fn of(entry: Arc<dyn Entry>) -> Self {
+        entry.hold(FILL_HOLDER);
+        Self(entry)
+    }
+}
+
+impl Drop for FillHold {
+    fn drop(&mut self) {
+        self.0.release(FILL_HOLDER);
+    }
+}
+
 /// The part of a fill every task holds.
 pub(crate) struct Fill {
     /// The fill's sequence number: its key in the engine's state.
@@ -36,6 +63,8 @@ pub(crate) struct Fill {
     pub cells: u32,
     /// The entry, once opened.
     pub entry: OnceLock<Arc<dyn Entry>>,
+    /// The fill's hold of its entry, from the open until the engine forgets the fill.
+    hold: Mutex<Option<FillHold>>,
     /// Bumped on every change a waiter may be waiting for.
     pub changed: watch::Sender<u64>,
 }
@@ -47,8 +76,18 @@ impl Fill {
             spec,
             cells,
             entry: OnceLock::new(),
+            hold: Mutex::new(None),
             changed: watch::Sender::new(0),
         }
+    }
+
+    /// Sets the fill's hold of its entry to `hold` (none: released).
+    pub(crate) fn set_hold(&self, hold: Option<FillHold>) {
+        let old = std::mem::replace(
+            &mut *self.hold.lock().unwrap_or_else(PoisonError::into_inner),
+            hold,
+        );
+        drop(old);
     }
 
     /// Wakes the fill's waiters.

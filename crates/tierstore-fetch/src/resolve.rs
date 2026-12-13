@@ -19,7 +19,7 @@ use tierstore_fetch_api::ids::{Class, PackRoot};
 use tierstore_fetch_api::upstream::{Located, Location};
 
 use crate::engine::{Armed, Inner, State};
-use crate::fill::{Fill, FillSched, Phase, Resolved, Resolving};
+use crate::fill::{Fill, FillHold, FillSched, Phase, Resolved, Resolving};
 use crate::plan::{CELL_BYTES, PlanInput, plan};
 use crate::stats::TimerKind;
 
@@ -108,9 +108,12 @@ async fn locate(inner: &Arc<Inner>, fill: &Arc<Fill>, class: Class) -> Found {
             pack: fill.spec.id.clone(),
             size: fill.spec.size,
         };
-        match tokio::task::spawn_blocking(move || store.open(&spec)).await {
-            Ok(Ok(entry)) => {
+        // Held at once, in the open's own task: a removal finds the entry held from then on.
+        let open = move || store.open(&spec).map(|e| (FillHold::of(e.clone()), e));
+        match tokio::task::spawn_blocking(open).await {
+            Ok(Ok((hold, entry))) => {
                 // The entry is set once per fill: only the first resolve gets here.
+                fill.set_hold(Some(hold));
                 let _ = fill.entry.set(entry);
             }
             _ => return Found::Failed,

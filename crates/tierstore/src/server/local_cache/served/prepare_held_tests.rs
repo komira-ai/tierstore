@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use tierstore_evict::{EvictConfig, EvictReport, Evictor, EvictorLock, Pause, ReserveError};
 use tierstore_fetch_api::cell::CellState;
-use tierstore_fetch_api::entry::{Entry as _, EntryStore as _};
+use tierstore_fetch_api::entry::Entry as _;
 use tierstore_fetch_api::ids::{CellRun, PackId};
 use tierstore_fetch_api::list::ListL2 as _;
 use tierstore_limits::{Refusal, Resource, Why};
