@@ -408,10 +408,10 @@ fn the_issuer_and_the_dead_proxy_are_the_values_the_verifier_depends_on() {
 
 #[test]
 fn the_install_pages_give_the_issuer_and_the_predicate_type_the_verifier_checks() {
-    // Catches: the cosign command of the install guide or of the site's install page naming
-    // another OIDC issuer than the one every release's bundles are verified with, or a predicate
-    // type that is not SLSA provenance of the version the bundles hold (cosign refuses the
-    // bundle then, or checks the wrong statement).
+    // Catches: the cosign command of the install guide naming another OIDC issuer than the one
+    // every release's bundles are verified with, or a predicate type that is not SLSA provenance
+    // of the version the bundles hold (cosign refuses the bundle then, or checks the wrong
+    // statement).
     let version = PROVENANCE
         .strip_prefix("https://slsa.dev/provenance/v")
         .expect("SLSA provenance");
