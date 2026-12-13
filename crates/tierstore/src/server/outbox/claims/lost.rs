@@ -54,9 +54,6 @@ impl Claims {
         if node == self.node {
             return Err(ClaimError::LostSelf(node.to_owned()));
         }
-        if !super::super::SLICE_C2 {
-            return Ok(LostFrom::default());
-        }
         let claims = format!("{state_prefix}claims/");
         let mut from = None;
         let mut done = LostFrom::default();

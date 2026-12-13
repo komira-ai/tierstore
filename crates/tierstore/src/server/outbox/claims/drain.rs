@@ -71,9 +71,6 @@ impl Claims {
     /// The drain of `prefix` (see the module), whose records on this node have all passed:
     /// `interval_ms` is `report_interval`, the wait before a read again.
     pub(crate) async fn drain(&self, prefix: &str, interval_ms: u64) -> Drained {
-        if !super::super::SLICE_C2 {
-            return Drained::Skipped;
-        }
         let Some(state_prefix) = &self.state_prefix else {
             return Drained::Skipped;
         };

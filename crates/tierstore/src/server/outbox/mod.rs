@@ -30,11 +30,6 @@
 //! and the volatile bytes apart and can crash, tear or drop what was not synced.
 
 pub(crate) mod claims;
-
-/// Whether slice C2 of `docs/design/write-behind-ownership.md` is on: the generated node id, the
-/// `earlier` list, its drain and `outbox lost`. Off, a node names itself `unclaimed` and a claim
-/// carries `earlier` unchanged, as slice C1 did.
-pub(crate) const SLICE_C2: bool = false;
 pub(crate) mod commit;
 #[cfg(test)]
 mod commit_tests;

@@ -96,17 +96,6 @@ impl ClaimObject {
             Some(s) => (s.earlier, s.extra, Some((s.generation, s.node, s.peer))),
             None => Default::default(),
         };
-        if !super::super::SLICE_C2 {
-            return Self {
-                format: FORMAT,
-                prefix: prefix.to_owned(),
-                generation,
-                node: node.to_owned(),
-                peer: String::new(),
-                earlier,
-                extra,
-            };
-        }
         earlier.retain(|entry| node_of(entry) != Some(node));
         if let Some((was, claimant, peer)) = before.filter(|(_, claimant, _)| claimant != node) {
             match earlier

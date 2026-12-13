@@ -471,10 +471,7 @@ impl Claims {
                     let next = ClaimObject::next(object, prefix, generation, &self.node);
                     // Only a claim that makes the list longer is refused at the bound: one over a
                     // list a node with a higher bound left long, that adds no entry, is not.
-                    if super::SLICE_C2
-                        && next.earlier.len() > self.earlier_max
-                        && next.earlier.len() > listed
-                    {
+                    if next.earlier.len() > self.earlier_max && next.earlier.len() > listed {
                         return Err(self.earlier_full(prefix, &next));
                     }
                     let bytes = Bytes::from(next.bytes());
@@ -549,7 +546,7 @@ impl Claims {
     /// it holds in memory if it no longer holds it live, or else of the generation `earlier`
     /// names, as a lapsed claim (a node started again holds none in memory), if there is room.
     fn learned(&self, prefix: &str, object: &ClaimObject) {
-        if !super::SLICE_C2 || !object.lists(&self.node) {
+        if !object.lists(&self.node) {
             return;
         }
         let now = self.boot.now();

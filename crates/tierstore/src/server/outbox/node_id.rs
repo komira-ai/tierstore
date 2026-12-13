@@ -55,9 +55,6 @@ impl NodeId {
     /// [`NodeIdError::Io`] when the file cannot be read or written; [`NodeIdError::Unreadable`]
     /// when it is there and holds no id.
     pub(crate) fn kept_in(files: &dyn LaneFiles) -> Result<Self, NodeIdError> {
-        if !super::SLICE_C2 {
-            return Ok(Self("unclaimed".to_owned()));
-        }
         if let Some(bytes) = files.read_node()? {
             return Self::parse(&bytes);
         }
