@@ -61,8 +61,9 @@ fn fill_on_task(
 /// Asserts that the gauges of the fill socket count a fill that holds the permit and is parked
 /// at the upstream (running 1, one read in flight), and a second request for another range that
 /// waits for the permit (waiting 1), as `/metricz` shows them; and that every gauge is 0 once the
-/// fills have ended.
-#[tokio::test(start_paused = true)]
+/// fills have ended. The clock is not paused: a paused clock jumps to the permit's wait whenever
+/// the runtime is idle, and would answer the second request busy while the first is held.
+#[tokio::test]
 async fn the_gauges_count_a_waiting_request_a_running_fill_and_a_read_in_flight() {
     let rig = rig_of("tstall-gauges", Duration::from_secs(600));
     let pack = Pack::put(&rig, "cas/pack/gauges", &[400, 500]).await;
