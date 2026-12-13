@@ -19,9 +19,8 @@ export interface SiteStackProps extends Omit<StackProps, 'synthesizer'> {
 
 /**
  * Strict CSP. The site fetches nothing, so there is no connect-src (default-src 'none' covers it). Pages must use
- * external scripts and styles from the same origin: inline <style>/<script> are blocked. This is a copy of
- * crates/tierstore/site/served-policy.ts, which the site's test (csp.test.ts) checks the built pages against;
- * test/site-stack.test.ts fails when the two differ, so a change is made in both in the same pull request.
+ * external scripts and styles from the same origin: inline <style>/<script> are blocked. test/site-stack.test.ts
+ * holds it to the exact text.
  */
 export const CONTENT_SECURITY_POLICY = [
   "default-src 'none'",

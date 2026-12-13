@@ -3,9 +3,11 @@
 //! acquisitions of the lock of a store's map of entries, the looks at the sizes of an entry's files
 //! made while that lock is held, the folds of an entry's journal, and the calls of an entry that
 //! make something durable. A test reads the counts before and after the step it measures
-//! ([`Costs::since`]). Built only into the tests: nothing is counted in a build of the crate.
+//! ([`Costs::since`]), and may run a step of its own at each look at an entry's files
+//! ([`at_look`]). Built only into the tests: nothing is counted in a build of the crate.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::path::Path;
 
 /// The counts of one thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,4 +60,26 @@ pub(crate) fn count(step: impl FnOnce(&mut Costs)) {
         step(&mut now);
         cell.set(now);
     });
+}
+
+/// A step a test runs at a look at the sizes of an entry's files, given the entry's stem.
+type Look = Box<dyn Fn(&Path)>;
+
+thread_local! {
+    static AT_LOOK: RefCell<Option<Look>> = const { RefCell::new(None) };
+}
+
+/// Runs `step` on this thread at each look at the sizes of an entry's files made through the
+/// map of entries ([`Map::files_bytes`](super::store::Map)), before the look.
+pub(crate) fn at_look(step: impl Fn(&Path) + 'static) {
+    AT_LOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(step)));
+}
+
+/// Runs this thread's step of [`at_look`], if one is set, for the entry `stem`. The step is taken
+/// out while it runs, so a look the step makes runs no step.
+pub(crate) fn look(stem: &Path) {
+    if let Some(step) = AT_LOOK.with(RefCell::take) {
+        step(stem);
+        AT_LOOK.with(|cell| *cell.borrow_mut() = Some(step));
+    }
 }
