@@ -114,7 +114,9 @@ async fn reports_add_up_by_outcome() {
 /// Asserts that the cache's `/metricz` text has none of the families of the reads of manifests
 /// that the file system's core no longer makes (the manifests fetched by where they came from, the
 /// fills of a manifest, the levels and rounds of a read, the node's fills of a tree and the
-/// gauges of the fills of trees), and still has the family of the attaches.
+/// gauges of the fills of trees), and still has the family of the attaches, the joins of fills
+/// with the two values of their `path` label (`mount` at 0: no mount fills now) and the counts of
+/// the skips of an eviction by a pin.
 #[tokio::test]
 async fn the_families_of_the_older_manifest_reads_are_not_rendered() {
     let rig = Rig::new("tscache-attaches-gone");
@@ -130,5 +132,18 @@ async fn the_families_of_the_older_manifest_reads_are_not_rendered() {
         assert!(!text.contains(gone), "{gone}");
     }
     assert!(text.contains("# TYPE tierstore_fs_tree_attach_seconds histogram"));
-    assert!(text.contains("# TYPE tierstore_cache_fill_joins_total counter"));
+    let joins: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("tierstore_cache_fill_joins_total"))
+        .collect();
+    assert_eq!(
+        joins,
+        [
+            "# TYPE tierstore_cache_fill_joins_total counter",
+            "tierstore_cache_fill_joins_total{path=\"mount\"} 0",
+            "tierstore_cache_fill_joins_total{path=\"s3\"} 0",
+        ]
+    );
+    assert!(text.contains("tierstore_cache_pin_skips_total 0\n"));
+    assert!(text.contains("tierstore_cache_pinned_skips_total 0\n"));
 }
