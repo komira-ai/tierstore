@@ -47,8 +47,7 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 
 pub(crate) use boot::BootClock;
-pub(crate) use drain::Drained;
-pub(crate) use lost::{LOST_PAGE, LostFrom};
+pub(crate) use lost::LostFrom;
 pub(crate) use object::{ClaimObject, Unreadable, claim_key};
 pub(crate) use prefix::{claimable, is_claimable};
 
@@ -555,10 +554,11 @@ impl Claims {
         }
         let now = self.boot.now();
         let mut held = lock(&self.held);
+        let room = held.len() < MAX_CLAIMS;
         match held.get_mut(prefix) {
             Some(entry) if entry.is_live(now) => return,
             Some(entry) => entry.owed = Owed::NOW,
-            None if held.len() < MAX_CLAIMS => {
+            None if room => {
                 let generation = object.earlier_generation(&self.node).unwrap_or(0);
                 let entry = Entry {
                     generation,

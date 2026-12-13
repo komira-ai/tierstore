@@ -27,7 +27,7 @@
 use bytes::Bytes;
 
 use super::{ClaimError, Claims, Owed, ROUNDS, claim_key, lock};
-use crate::{Clock as _, Error};
+use crate::Error;
 
 /// The most times the wait of a drain that finds the object still naming this node's claim is
 /// doubled: 64 times `report_interval` at most.

@@ -10,10 +10,11 @@ use std::time::Duration;
 use bytes::Bytes;
 use serde_json::{Value, json};
 
+use super::drain::Drained;
+use super::lost::LOST_PAGE;
 use super::tests::Shifting;
 use super::{
-    Asked, ClaimError, ClaimObject, ClaimState, Claims, Drained, HandedClaim, LOST_PAGE, LostFrom,
-    ROUNDS, claim_key,
+    Asked, ClaimError, ClaimObject, ClaimState, Claims, HandedClaim, LostFrom, ROUNDS, claim_key,
 };
 use crate::faulty::{FaultyBackend, Op};
 use crate::{Backend, Clock as _, Error, MemoryBackend, Mono};
