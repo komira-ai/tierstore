@@ -16,7 +16,8 @@ description = "The programs the build of the documentation runs over the files i
 #
 # `tierstore-docs-cookbook`, the test of one example of the cookbook (`crates/tierstore/examples/cookbook`,
 # the `doc_examples` targets `cookbook_*`), forwards to this library too, which starts the `tierstore` it is
-# given and runs the example's program against it; the programs are read in from there as modules.
+# given, and the loopback S3 store of a page whose node reads a bucket, and runs the example's program against
+# it; the programs are read in from there as modules.
 # `tierstore-docs-node` is `tierstore` under another name: the node `tests/cookbook.rs` starts, since a test
 # starts only its own package's binaries. None is released.
 
@@ -37,15 +38,27 @@ name = "tierstore-docs-node"
 path = "src/bin/node.rs"
 
 [dependencies]
-# The AWS SDK, its plain-HTTP client and the runtime the cookbook's programs are written with, and what
-# `ci-cache` reads its key with and makes its cache key with.
+# The AWS SDK, its plain-HTTP client and the runtime the cookbook's programs are written with; what
+# `ci-cache` reads its key with and makes its cache key with; and the checksum `content-addressed-cache`
+# sends in base64. A request the SDK does not send (a presigned URL, `/metricz`) goes over hyper's
+# HTTP/1.1 client, as `metrics-scrape`, `presigned-urls` and `read-through-cache` send theirs.
 aws-sdk-s3.workspace = true
 aws-smithy-http-client.workspace = true
+base64.workspace = true
+bytes.workspace = true
 hex.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+# The S3 store of a page whose node reads a bucket (`cold_store.kind = "s3"`): `s3::fake`, the loopback S3
+# service of the workspace's tests, which the test of the cookbook starts in place of the reader's store.
+objstore-s3 = { workspace = true, features = ["testkit"] }
 serde_json.workspace = true
 sha2.workspace = true
 tierstore = { workspace = true, features = ["server"] }
-tokio = { workspace = true, features = ["net", "rt", "time"] }
+# `rt-multi-thread`: the loopback store answers the node on the runtime's workers while the test waits
+# for the node's start line.
+tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "time"] }
 
 [dev-dependencies]
 tierstore-testkit.workspace = true
