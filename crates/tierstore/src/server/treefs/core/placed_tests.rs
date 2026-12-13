@@ -10,7 +10,7 @@ use super::{dir_ino, key_of};
 use crate::server::local_cache::trees::testing::Bench;
 use crate::server::local_cache::trees::testing::{built, fs_at};
 use crate::server::local_cache::trees::{CreateRequest, Created};
-use crate::server::local_cache::{Mode, Tick, blob_path};
+use crate::server::local_cache::{Mode, Tick, entry_path};
 use crate::server::treefs::backing::{FILE, Saved};
 use crate::server::treefs::core::{AttachError, Core, Entry, Errno, Kind, Looked, Opened};
 use crate::server::treefs::ino;
@@ -126,7 +126,7 @@ async fn fs_core_reads_created_tree_without_manifest() {
     let manifest = format!("cas/l/{}", created.tree);
     assert_eq!(live.bench.rig.upstream.calls_on(Op::Get, &manifest), 0);
     for (sha, _, _) in &live.bench.pack.blobs {
-        assert!(!blob_path(&live.bench.rig.config.path, sha).exists());
+        assert!(!entry_path(&live.bench.rig.config.path, &format!("cas/l/{sha}")).exists());
     }
 }
 

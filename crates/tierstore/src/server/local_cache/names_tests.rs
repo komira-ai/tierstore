@@ -6,67 +6,12 @@ use std::os::unix::fs::PermissionsExt as _;
 
 use super::layout::{Origin, Sidecar, data_path, meta_path, name_of, object_dir};
 use super::metrics::read;
-use super::pack_testing::{Pack, blob_hex};
-use super::source::Blob;
+use super::pack_testing::{Pack, keep_span};
 use super::testing::{Rig, digest, pattern};
 use crate::{Backend as _, Error, Op};
 use bytes::Bytes;
 use futures::StreamExt as _;
 use futures::stream;
-
-/// The blob `bytes` as a mount asks for it when it is the whole upstream object `cas/l/<sha256>`.
-fn whole<'a>(sha: &'a str, key: &'a str, bytes: &[u8]) -> Blob<'a> {
-    Blob {
-        sha256: sha,
-        size: bytes.len() as u64,
-        from: key,
-        offset: 0,
-    }
-}
-
-/// Asserts that the bytes of one digest are one cache entry whichever path fills it: the blob a
-/// mount asks for through the fill socket and the object that an S3 read asks for under
-/// `cas/l/<sha256>` have one name and one file, one charge against the budget, and the upstream
-/// is read once, whichever of the two comes first. (This replaces the pin-down test
-/// `s3_object_and_mount_blob_of_one_digest_are_different_cache_entries`, which asserted the two
-/// entries and the two reads that the design changes on purpose.)
-#[tokio::test]
-async fn one_digest_is_one_entry_whichever_path_fills_it() {
-    let rig = Rig::new("tnames-one");
-    let body = pattern(900);
-    let sha = digest(&body);
-    let key = format!("cas/l/{sha}");
-    rig.put(&key, &body).await;
-
-    rig.cache
-        .fill_blob(&whole(&sha, &key, &body))
-        .await
-        .unwrap();
-    assert_eq!(rig.cache.held(), (900, 1));
-    let reads = rig.calls_on(Op::Get, &key);
-    assert_eq!(rig.get(&key).await.unwrap(), body);
-    assert_eq!(rig.cache.held(), (900, 1));
-    assert_eq!(rig.calls_on(Op::Get, &key), reads);
-    assert_eq!(blob_hex(&sha), name_of(&key).hex);
-    assert_eq!(name_of(&key).hex, sha);
-    assert_eq!(
-        super::source::blob_path(&rig.config.path, &sha),
-        rig.file(&key)
-    );
-    assert!(rig.has_file(&key));
-
-    let other = pattern(700);
-    let (osha, okey) = (digest(&other), format!("cas/l/{}", digest(&other)));
-    rig.put(&okey, &other).await;
-    assert_eq!(rig.get(&okey).await.unwrap(), other);
-    let reads = rig.calls_on(Op::Get, &okey);
-    rig.cache
-        .fill_blob(&whole(&osha, &okey, &other))
-        .await
-        .unwrap();
-    assert_eq!(rig.cache.held(), (1600, 2));
-    assert_eq!(rig.calls_on(Op::Get, &okey), reads);
-}
 
 /// Asserts that an entry is of origin `span` when its bytes were cut out of a pack, and of origin
 /// `object` when they are the whole upstream object of the key; and that an `object` sidecar is
@@ -77,15 +22,12 @@ async fn one_digest_is_one_entry_whichever_path_fills_it() {
 async fn the_sidecar_says_the_origin_and_leaves_it_out_for_an_object() {
     let rig = Rig::new("tnames-origin");
     let pack = Pack::put(&rig, "packs/origin", &[300, 400]).await;
-    rig.cache.fill_blob(&pack.blob(0)).await.unwrap();
+    keep_span(&rig, &pack, 0);
     let body = pattern(500);
     let sha = digest(&body);
     let key = format!("cas/l/{sha}");
     rig.put(&key, &body).await;
-    rig.cache
-        .fill_blob(&whole(&sha, &key, &body))
-        .await
-        .unwrap();
+    assert_eq!(rig.get(&key).await.unwrap(), body);
     let read = |sha: &str| std::fs::read_to_string(meta_path(&rig.config.path, sha)).unwrap();
     let span = read(&pack.blobs[0].0);
     assert!(span.contains(r#""origin":"span""#), "{span}");
@@ -124,7 +66,7 @@ async fn the_sidecar_says_the_origin_and_leaves_it_out_for_an_object() {
 async fn previous_release_runs_on_the_new_directory() {
     let rig = Rig::new("tnames-previous-release");
     let pack = Pack::put(&rig, "packs/previous", &[300, 400]).await;
-    rig.cache.fill_blob(&pack.blob(0)).await.unwrap();
+    keep_span(&rig, &pack, 0);
     let digest = pack.blobs[0].0.clone();
     let key = format!("cas/l/{digest}");
 
@@ -172,7 +114,7 @@ async fn span_entry_is_not_an_s3_object() {
         pack.blobs[0].0.clone(),
         format!("cas/l/{}", pack.blobs[0].0),
     );
-    rig.cache.fill_blob(&pack.blob(0)).await.unwrap();
+    keep_span(&rig, &pack, 0);
     assert_eq!(rig.cache.held(), (900, 1));
 
     let missing = Err(Error::NotFound(key.clone()));
@@ -314,9 +256,9 @@ async fn an_old_entry_is_removed_when_its_digest_name_is_taken_or_cannot_be_made
 }
 
 /// Pins the blob `i` of `pack` as a `span` entry for a tree of a mount, and gives its digest.
-async fn pinned_span(rig: &Rig, pack: &Pack, i: usize) -> String {
+fn pinned_span(rig: &Rig, pack: &Pack, i: usize) -> String {
     let sha = pack.blobs[i].0.clone();
-    rig.cache.fill_blob(&pack.blob(i)).await.unwrap();
+    keep_span(rig, pack, i);
     let answer = rig
         .cache
         .pin("m1", "t1", std::slice::from_ref(&sha))
@@ -335,7 +277,7 @@ async fn a_put_of_the_digest_of_a_pinned_span_keeps_the_pin() {
         config.pin_limit = 1 << 20;
     });
     let pack = Pack::put(&rig, "packs/put", &[900, 700]).await;
-    let sha = pinned_span(&rig, &pack, 0).await;
+    let sha = pinned_span(&rig, &pack, 0);
     let key = format!("cas/l/{sha}");
     let body = Bytes::copy_from_slice(pack.content(0));
     let sent = stream::once(async move { Ok(body) }).boxed();
@@ -359,53 +301,31 @@ async fn a_put_of_the_digest_of_a_pinned_span_keeps_the_pin() {
 async fn a_delete_of_the_digest_of_a_pinned_span_leaves_it() {
     let rig = Rig::with("tnames-del-pinned", |config| config.pin_limit = 1 << 20);
     let pack = Pack::put(&rig, "packs/del", &[900, 700]).await;
-    let sha = pinned_span(&rig, &pack, 0).await;
+    let sha = pinned_span(&rig, &pack, 0);
     rig.cache.inner.forget(&format!("cas/l/{sha}"));
     assert_eq!(rig.cache.held(), (900, 1));
     assert_eq!(rig.cache.pinned_bytes(), 900);
     assert!(rig.has_file(&format!("cas/l/{sha}")));
 }
 
-/// Asserts the origin of a blob by where it lies in its upstream object: the whole object read
-/// from offset 0 is an `object`; a blob at another offset of the object named for it, or at
-/// offset 0 of another object, is a `span`. The S3 class is turned away from a `span` entry that
-/// a fill left in the index (it is no object), the socket class is told the entry is kept.
+/// Asserts that the S3 class is turned away from a `span` entry that is in the index (it is no
+/// object of the upstream): a request to start a fill of its key is answered as skipped, and the
+/// entry is left as it was.
 #[tokio::test]
-async fn the_origin_follows_the_place_of_the_blob_and_the_s3_class_is_turned_away_from_a_span() {
+async fn the_s3_class_is_turned_away_from_a_span() {
     use super::fill::{Class, Filled, Plan};
     let rig = Rig::new("tnames-origin");
-    let body = pattern(500);
-    let tail = &body[100..];
-    let sha = digest(tail);
-    let key = format!("cas/l/{sha}");
-    rig.put(&key, &body).await;
-    let shifted = Blob {
-        sha256: &sha,
-        size: tail.len() as u64,
-        from: &key,
-        offset: 100,
-    };
-    rig.cache.fill_blob(&shifted).await.unwrap();
-    let text = std::fs::read_to_string(meta_path(&rig.config.path, &sha)).unwrap();
+    let pack = Pack::put(&rig, "packs/turned", &[500, 400]).await;
+    keep_span(&rig, &pack, 0);
+    let key = format!("cas/l/{}", pack.blobs[0].0);
+    let text = std::fs::read_to_string(meta_path(&rig.config.path, &pack.blobs[0].0)).unwrap();
     assert!(text.contains(r#""origin":"span""#), "{text}");
 
     let name = name_of(&key);
-    let plan = Plan::Object;
     let s3 = rig
         .cache
         .inner
-        .join_or_start(&key, &name, plan.clone(), Class::S3);
+        .join_or_start(&key, &name, Plan::Object, Class::S3);
     assert!(matches!(s3, Err(Filled::Skipped)));
-    let permit = rig
-        .cache
-        .inner
-        .source_permits
-        .clone()
-        .try_acquire_owned()
-        .unwrap();
-    let mount = rig
-        .cache
-        .inner
-        .join_or_start(&key, &name, plan, Class::Mount(permit));
-    assert!(matches!(mount, Err(Filled::Kept)));
+    assert_eq!(rig.cache.held(), (500, 1));
 }

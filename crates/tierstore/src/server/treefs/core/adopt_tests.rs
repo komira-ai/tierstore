@@ -134,6 +134,8 @@ fn the_opens_of_a_blob_with_an_adopted_id_are_answered_with_it_and_it_is_never_c
     let kernel = FakeKernel::new();
     let next = successor(&rig, &kernel, &[tool_line()]);
     assert_eq!(next.adopted_ids(), 1);
+    // The successor reads the tree's manifest once, for its first request; the opens ask nothing.
+    next.getattr(tool()).unwrap();
     let fills = rig.upstream.asked("fill").len();
     let (one, id) = adopted(next.open(tool(), false).unwrap());
     let (two, again) = adopted(next.open(tool(), false).unwrap());

@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use super::super::{Core, Errno, Looked};
 use super::{look_every, sweep};
-use crate::server::local_cache::manifest_path;
 use crate::server::treefs::ino;
 use crate::server::treefs::testing::{
     Built, Logged, Rig, TREE_IDLE, file, logged, open_cached, sample, sha, until,
@@ -84,8 +83,8 @@ fn manifest_fills(rig: &Rig) -> Vec<String> {
         .collect()
 }
 
-/// Asserts that a lookup of a digest no run has attached has the cache fill the tree's manifests,
-/// the root as `fill <digest>`, once each; answers the tree's root, numbered 1, with no timeout;
+/// Asserts that a lookup of a digest no run has attached has the cache fill the tree's root
+/// manifest as `fill <digest>`, once; answers the tree's root, numbered 1, with no timeout;
 /// and attaches it with no run: listed as implicit, absent from the runs' listing and the
 /// attachments file, and told to the cache as an attached tree by `tell_live`: the pins of the
 /// tree stay, those of a tree that is not attached go. A second lookup reads nothing more.
@@ -98,8 +97,7 @@ fn a_lookup_reads_the_tree_and_attaches_it_with_no_run() {
     };
     assert_eq!((entry.attr.ino, entry.ttl), (ROOT, Duration::ZERO));
     let fills = manifest_fills(&rig);
-    assert_eq!(fills.len(), 3);
-    assert_eq!(fills[0], format!("fill {root}"));
+    assert_eq!(fills, [format!("fill {root}")]);
     assert_eq!(rig.core.implicit(), vec![1]);
     assert!(rig.core.attachments().is_empty());
     assert!(!rig.runtime.join("attachments").exists());
@@ -246,8 +244,8 @@ fn an_implicit_attachment_ends_after_the_idle_time_with_no_use() {
 }
 
 /// Asserts that a tree a lookup attaches while it is still in memory (its run detached, the kernel
-/// holds an inode of it, and it is not idle yet) is not read again: its manifests are gone from
-/// the cache and the upstream answers 404 for each, and the lookup still answers it.
+/// holds an inode of it, and it is not idle yet) is not read again: the upstream
+/// answers 404 for each of its manifests, and the lookup still answers it.
 #[test]
 fn a_tree_in_memory_is_attached_again_without_a_read() {
     let rig = Rig::new("tfs-imp-again", sample());
@@ -258,7 +256,6 @@ fn a_tree_in_memory_is_attached_again_without_a_read() {
     assert_eq!(rig.core.trees_in_memory(), 1);
     let manifests: Vec<String> = root_manifests(&rig);
     for sha in manifests {
-        std::fs::remove_file(manifest_path(&rig.cache, &sha)).unwrap();
         let _ = rig
             .upstream
             .failing
@@ -556,7 +553,7 @@ fn a_failed_open_in_an_implicitly_attached_tree_is_said_when_the_attachment_ends
         said_at_idle_end(&rig),
         format!(
             "tierstore fs: the attachment of the tree {root} (number 1) by a lookup ended with 1 \
-             failed open: /bin/cc ({blob}: mismatch)\n"
+             failed open: /bin/cc ({blob}: fill: mismatch)\n"
         )
     );
     assert!(rig.core.implicit().is_empty());
@@ -604,7 +601,7 @@ fn a_path_that_fails_twice_is_one_failed_open_in_the_line() {
         said_at_idle_end(&rig),
         format!(
             "tierstore fs: the attachment of the tree {root} (number 1) by a lookup ended with 1 \
-             failed open: /bin/tool ({blob}: mismatch)\n\
+             failed open: /bin/tool ({blob}: fill: mismatch)\n\
              tierstore fs: 1 more failed open of the tree {root} (number 1) since the last line, \
              not said\n"
         )
@@ -636,7 +633,7 @@ fn a_line_names_eight_failed_opens_and_counts_the_rest() {
         .iter()
         .zip(&contents)
         .take(8)
-        .map(|(name, content)| format!("/{name} ({}: mismatch)", blob_digest(content)))
+        .map(|(name, content)| format!("/{name} ({}: fill: mismatch)", blob_digest(content)))
         .collect();
     assert_eq!(
         said_at_idle_end(&rig),
@@ -673,7 +670,7 @@ fn a_line_with_eight_failed_opens_names_them_all() {
     let named: Vec<String> = names
         .iter()
         .zip(&contents)
-        .map(|(name, content)| format!("/{name} ({}: mismatch)", blob_digest(content)))
+        .map(|(name, content)| format!("/{name} ({}: fill: mismatch)", blob_digest(content)))
         .collect();
     assert_eq!(
         said_at_idle_end(&rig),
@@ -723,14 +720,14 @@ fn a_runs_detach_answers_a_failure_that_the_implicit_attachment_also_says() {
         (failures[0].path.as_str(), failures[0].digest.as_str()),
         ("/bin/cc", blob.as_str())
     );
-    assert_eq!(failures[0].reason, "mismatch");
+    assert_eq!(failures[0].reason, "fill: mismatch");
     assert_eq!(log.text(), "");
     assert_eq!(rig.core.implicit(), vec![1]);
     assert_eq!(
         said_at_idle_end(&rig),
         format!(
             "tierstore fs: the attachment of the tree {root} (number 1) by a lookup ended with 1 \
-             failed open: /bin/cc ({blob}: mismatch)\n"
+             failed open: /bin/cc ({blob}: fill: mismatch)\n"
         )
     );
 }

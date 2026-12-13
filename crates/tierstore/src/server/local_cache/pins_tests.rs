@@ -496,7 +496,7 @@ async fn a_pins_file_an_earlier_release_left_is_not_read_and_is_removed() {
     assert!(file.is_dir());
 }
 
-/// Asserts that a blob a fill for a tree kept (`fill_blob`, under `_tiering/fill/<sha256>`) is
+/// Asserts that a blob kept as a span (`keep_span`) is
 /// pinned by the SHA-256 of its bytes, which is the name a tree's manifest gives it: a pin by that
 /// name is answered as pinned and not as absent, and the blob survives the pass that would have
 /// taken it. A name that is neither a blob nor an object stays absent.
@@ -506,7 +506,7 @@ async fn a_blob_a_fill_kept_is_pinned_by_the_sha256_of_its_bytes() {
     let rig = small("tscache-pin-blob", 1000);
     let pack = Pack::put(&rig, "packs/pins", &[250, 250, 250]).await;
     for i in 0..3 {
-        rig.cache.fill_blob(&pack.blob(i)).await.unwrap();
+        super::pack_testing::keep_span(&rig, &pack, i);
     }
     let (first, missing) = (pack.blobs[0].0.clone(), digest(b"held by nobody"));
     let answer = rig
@@ -525,8 +525,8 @@ async fn a_blob_a_fill_kept_is_pinned_by_the_sha256_of_its_bytes() {
     // A fill past the high water mark runs the pass, which takes the oldest blob it may: not the
     // pinned one.
     let _ = filled_from(&rig, 0..1, 250).await;
-    assert!(super::blob_path(&rig.config.path, &first).exists());
-    assert!(!super::blob_path(&rig.config.path, &pack.blobs[1].0).exists());
+    assert!(super::layout::data_path(&rig.config.path, &first).exists());
+    assert!(!super::layout::data_path(&rig.config.path, &pack.blobs[1].0).exists());
     assert_eq!(rig.cache.unpin(MOUNT, "tree-a"), Ok(1));
 }
 

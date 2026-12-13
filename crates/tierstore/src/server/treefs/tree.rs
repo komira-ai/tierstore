@@ -103,6 +103,7 @@ impl Kids<'_> {
 
 impl Tree {
     /// The tree of `entries`, which `flatten` made: the root first, a parent before its children.
+    #[cfg(test)]
     pub(super) fn new(entries: Vec<TreeEntry>) -> Self {
         Self::listed(entries, Vec::new(), None)
     }

@@ -1,6 +1,6 @@
 //! Reads by inode (`docs/design/virtual-build-fs.md` section 6): for a frontend whose protocol has
-//! no open and no release, as NFS has none. [`Core::blob_file`] gives a file's blob as the cache
-//! file, filled first if the cache does not hold it, and keeps nothing open: no handle; the
+//! no open and no release, as NFS has none. [`Core::blob_file`] gives a file's bytes as the span of
+//! its pack, filled first if the cache does not hold it, and keeps nothing open: no handle; the
 //! frontend keeps the descriptor as long as it likes and reads it with [`read_file`].
 //! [`Core::readdir_after`] lists a directory from the last inode a client saw. FUSE's opens and
 //! handles stay in `core.rs` and `core/adopt.rs`.
@@ -17,8 +17,8 @@ use crate::tree_manifest::EntryKind;
 use super::opens::Timing;
 use super::{Core, DirItem, Entry, Errno, TREE_TTL, ino};
 
-/// The bytes of a file of a tree: `size` bytes of `file` from `base`. The file is the cache file
-/// of the blob, from 0, or the file of the pack the file is a span of, from the span's offset.
+/// The bytes of a file of a tree: `size` bytes of `file` from `base`, the file of the pack the file
+/// is a span of, from the span's offset.
 #[derive(Debug)]
 pub(in crate::server::treefs) struct FileBytes {
     /// The file that holds the bytes, shared by every handle of it (`core/blob.rs`).
@@ -30,7 +30,8 @@ pub(in crate::server::treefs) struct FileBytes {
 }
 
 impl FileBytes {
-    /// The whole of `file`, the cache file of a blob of `size` bytes.
+    /// The whole of `file`, `size` bytes of it.
+    #[cfg(test)]
     pub(in crate::server::treefs) fn whole(file: Arc<File>, size: u64) -> Self {
         Self {
             file,
@@ -164,8 +165,8 @@ impl Core {
             .map_err(|error| self.unreadable(ino, offset, &error.to_string()))
     }
 
-    /// The bytes of the file `ino` and its length, filled first through the cache if the
-    /// cache does not hold them; `None` for a file of no bytes, which has no blob. A frontend
+    /// The bytes of the file `ino`, the span of its pack, and its length, filled first through
+    /// the cache if the cache does not hold them; `None` for a file of no bytes, which has no span. A frontend
     /// that keeps descriptors open reads them with [`FileBytes::read`], and does not come back for
     /// as long as it keeps the descriptor. The fills are answered by `fs.fetch_timeout` after the
     /// `begun` of `timing`, whose `source` is set where the node is asked for the bytes

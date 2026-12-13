@@ -41,12 +41,12 @@ fn told(wire: &Wire) -> Arc<Told> {
     told
 }
 
-/// A file of `content` that is not packed: its cache file is the blob's alone.
+/// A file of `content`, packed: a span of the cache file of the pack.
 fn whole(content: &[u8]) -> Node {
     Node::File {
         content: content.to_vec(),
         exec: false,
-        packed: false,
+        packed: true,
     }
 }
 
@@ -55,16 +55,21 @@ fn open_flags(wire: &Wire, index: u32) -> u32 {
     open_out(&wire.ask(op::OPEN, node(index), &open_in(0))).open_flags
 }
 
-/// Cuts the cache file of the blob `bytes` to `len` bytes.
+/// Cuts the cache file of the pack to the first `len` bytes of the blob `bytes` in it: the file
+/// ends there, so this blob ends at `len` and every blob after it is gone.
 fn cut(wire: &Wire, bytes: &[u8], len: u64) {
     use std::os::unix::fs::PermissionsExt as _;
-    let path = crate::server::local_cache::blob_path(&wire.rig.cache, &sha(bytes));
+    let at = wire.rig.upstream.built.lock().unwrap().offsets[&sha(bytes)];
+    let path = crate::server::local_cache::ranged_path(
+        &wire.rig.cache,
+        crate::server::treefs::testing::PACK,
+    );
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     std::fs::OpenOptions::new()
         .write(true)
         .open(&path)
         .unwrap()
-        .set_len(len)
+        .set_len(at + len)
         .unwrap();
 }
 
@@ -186,9 +191,9 @@ fn a_read_that_cannot_be_answered_whole_is_eio_and_drops_what_the_kernel_kept() 
 
 /// Asserts that the first READ of each file answered `EIO` is said, though its tree has said a
 /// failed read in the same second (the test's clock stands still) and the tree's other failed
-/// reads are not: of two files of one tree whose cache files are cut to 4 of their 9 bytes, the
+/// reads are not: of two files of one tree whose pack is cut at the 4th byte of the first, the
 /// first READ of `/one` is said, the second is not, and the first of `/two` is said, with its
-/// own file; and that the kernel is told to drop each file once.
+/// own file (which the cut left none of), each at the pack offset of its file; and that the kernel is told to drop each file once.
 #[test]
 fn the_first_read_of_each_file_answered_eio_is_said_whatever_its_tree_said() {
     let wire = Wire::over(
@@ -203,7 +208,6 @@ fn the_first_read_of_each_file_answered_eio_is_said_whatever_its_tree_said() {
     let fhs = [1, 2].map(|index| open_out(&wire.ask(op::OPEN, node(index), &open_in(0))).fh);
     let _ = told.take();
     cut(&wire, b"one bytes", 4);
-    cut(&wire, b"two bytes", 4);
     let log = Logged::default();
     let guard = logged(&log, tracing::Level::WARN);
     for (index, fh) in [(1, fhs[0]), (1, fhs[0]), (2, fhs[1])] {
@@ -217,13 +221,19 @@ fn the_first_read_of_each_file_answered_eio_is_said_whatever_its_tree_said() {
     let text = log.text();
     let said: Vec<&str> = text.lines().collect();
     assert_eq!(said.len(), 2, "{text}");
-    for (line, path) in said.iter().zip(["/one", "/two"]) {
+    let at = |bytes: &[u8]| wire.rig.upstream.built.lock().unwrap().offsets[&sha(bytes)];
+    for (line, path, had, from) in [
+        (said[0], "/one", 4, at(b"one bytes")),
+        (said[1], "/two", 0, at(b"two bytes")),
+    ] {
         assert!(
             line.contains(&format!("tierstore fs: cannot read {path} in the tree ")),
             "{line}"
         );
         assert!(
-            line.ends_with(": the file ended at 4 of the 9 bytes asked for at 0"),
+            line.ends_with(&format!(
+                ": the file ended at {had} of the 9 bytes asked for at {from}"
+            )),
             "{line}"
         );
     }

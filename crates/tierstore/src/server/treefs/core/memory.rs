@@ -64,7 +64,6 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use crate::tree_manifest::TreeDigest;
 
-use super::fetched::Fetched;
 use super::placed::Unread;
 use super::said::Failing;
 use super::{Core, Errno, Loaded, lists, locked};
@@ -232,7 +231,7 @@ impl Core {
         };
         let start = self.now();
         let read = self
-            .read_tree(&digest, &Fetched::default())
+            .read_tree(&digest)
             .map(|tree| self.keep(number, digest, tree));
         #[cfg(test)]
         if self.reads.stop_next.swap(false, Ordering::AcqRel) {

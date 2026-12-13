@@ -23,7 +23,6 @@
 //! digest whose root the upstream has neither as a manifest nor as a tree list but as a TSTR
 //! folder record is a tree read lazily, one directory at a time (`core/lazy.rs`).
 
-use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "linux", test))]
@@ -279,13 +278,6 @@ pub(in crate::server) struct Core {
     /// Whether the node's cache is still to be told the mount's pins and placements, or is being
     /// told them (`core/live.rs`).
     live: live::Announcement,
-    /// The trees a thread is filling now for an attach that asked for `prefetch = "all"`, each
-    /// with the token of its thread: a detach removes the entry, and a thread whose token is no
-    /// longer the tree's has been replaced and stops.
-    prefetching: Mutex<HashMap<u64, Arc<()>>>,
-    /// The prefetch threads that run, and the prefetches refused for want of a slot
-    /// (`core/prefetch.rs`).
-    prefetch_threads: prefetch::Threads,
     /// The reads of trees that run now, which every request for the same tree waits for
     /// (`core/memory.rs`).
     reads: Reads,
@@ -351,13 +343,21 @@ pub(super) struct Hooks {
     pub(super) saving: Mutex<Option<Hook>>,
     /// After a tree is marked as removed and before it is taken out of the map.
     pub(super) marked: Mutex<Option<Hook>>,
-    /// In a read of a tree from its manifests, after its entries are made of them and before the
-    /// read ends, and in a read of a placed tree of records, after the node flattened it and before
-    /// the core copies it, the read's permit held in both (`core/placed.rs`).
+    /// In a read of a placed tree of records, after the node flattened it and before the core
+    /// copies it, the read's permit held (`core/placed.rs`).
     pub(super) flattened: Mutex<Option<Hook>>,
+    /// Whether the core reads every tree as the production read does, and not through the reader
+    /// the test registered for the node's cache (`testing::read_manifests`).
+    pub(super) plain: AtomicBool,
 }
 
 impl Core {
+    /// What names the node's cache this core is over among the caches of a test process.
+    #[cfg(test)]
+    pub(super) fn node_key(&self) -> (usize, std::sync::Weak<dyn std::any::Any + Send + Sync>) {
+        self.fills.node().node_key()
+    }
+
     /// A core with no tree attached, whose attachments are kept in `runtime_dir`.
     pub(super) fn new(
         settings: Settings,
@@ -384,8 +384,6 @@ impl Core {
             held: AtomicBool::new(false),
             restoring: restore::Restoring::default(),
             live: live::Announcement::default(),
-            prefetching: Mutex::new(HashMap::new()),
-            prefetch_threads: prefetch::Threads::new(prefetch::MOST_PREFETCHES),
             reads: Reads::default(),
             sweeper: Mutex::new(None),
             #[cfg(any(target_os = "linux", test))]
@@ -946,7 +944,6 @@ impl Core {
 mod adopt;
 mod blob;
 mod bounded;
-mod fetched;
 mod handing;
 #[cfg(any(target_os = "linux", test))]
 mod handles;
@@ -964,7 +961,6 @@ mod now;
 mod opens;
 mod pins;
 mod placed;
-mod prefetch;
 mod read;
 mod requests;
 mod restore;
@@ -975,6 +971,8 @@ mod served;
 pub(in crate::server::treefs) use served::Found;
 
 pub(super) use implicit::look_every;
+#[cfg(test)]
+pub(super) use placed::Unread;
 pub(super) use read::FileBytes;
 pub(super) use said::Failing;
 

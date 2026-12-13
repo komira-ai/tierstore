@@ -10,16 +10,10 @@ use std::time::Duration;
 
 use super::{AttachError, Attr, Core, DirItem, Entry, Errno, Kind, Looked, TREE_TTL};
 use crate::Backend as _;
-use crate::server::local_cache::Blob;
 use crate::server::treefs::attach::{Detached, Failure};
 use crate::server::treefs::ino;
 use crate::server::treefs::table::TreeTable;
-use crate::server::treefs::testing::{
-    Built, Logged, OWNER, Rig, file, logged, open_cached, sample, sha,
-};
-
-#[path = "core_pins_tests.rs"]
-mod pins;
+use crate::server::treefs::testing::{Logged, OWNER, Rig, file, logged, open_cached, sample, sha};
 
 const RUN: &str = "run-1";
 
@@ -78,28 +72,6 @@ fn blob_at(rig: &Rig, content_len: usize) -> (String, Option<u64>) {
     (sha, at)
 }
 
-/// Puts the blob `sha` of the sample tree in the node's cache, as a fill of it does.
-fn fill_blob(rig: &Rig, sha: &str) {
-    let (size, at) = {
-        let built = rig.upstream.built.lock().unwrap();
-        (
-            built.blobs[sha].len() as u64,
-            built.offsets.get(sha).copied(),
-        )
-    };
-    let from = at.map_or_else(|| format!("cas/l/{sha}"), |_| "packs/one".to_owned());
-    let blob = Blob {
-        sha256: sha,
-        size,
-        from: &from,
-        offset: at.unwrap_or(0),
-    };
-    rig.work
-        .handle()
-        .block_on(rig.node.fill_blob(&blob))
-        .unwrap();
-}
-
 /// Takes the manifests out of the upstream, as an object store that has lost them.
 fn forget_manifests(rig: &Rig) {
     let digests: Vec<String> = {
@@ -133,7 +105,7 @@ fn core_opening(
     )
 }
 
-/// Asserts that an attach reads the manifests of the tree through the node's cache, once each, and
+/// Asserts that an attach reads the root manifest of the tree through the node's cache, once, and
 /// answers the path of the tree below the mount; that a second run attaching it reads nothing
 /// more; and that the tree is numbered 1 and its root's inode number is derived from it.
 #[test]
@@ -142,10 +114,9 @@ fn an_attach_reads_the_manifests_once_and_answers_the_path() {
     let root = rig.upstream.built.lock().unwrap().root.clone();
     let path = rig.core.attach(&root, "run-1").unwrap();
     assert_eq!(path, rig.mountpoint.join("trees").join(&root));
-    assert_eq!(rig.upstream.asked("fill").len(), 3);
-    assert_eq!(rig.upstream.asked("fill")[0], format!("fill {root}"));
+    assert_eq!(rig.upstream.asked("fill"), [format!("fill {root}")]);
     let _ = rig.core.attach(&root, "run-2").unwrap();
-    assert_eq!(rig.upstream.asked("fill").len(), 3);
+    assert_eq!(rig.upstream.asked("fill").len(), 1);
     assert_eq!(found(&rig.core, ino::TREES, &root).attr.ino, root_ino());
     let text = std::fs::read_to_string(rig.runtime.join("attachments")).unwrap();
     assert_eq!(text, format!("{root} run-1\n{root} run-2\n"));
@@ -179,7 +150,10 @@ fn an_attach_is_refused_by_name() {
     );
     let unknown = sha(b"no such manifest");
     let why = core.attach(&unknown, RUN).unwrap_err().to_string();
-    assert!(why.contains("upstream 404"), "{why}");
+    assert!(
+        why.contains("this node reads no tree of folder records"),
+        "{why}"
+    );
     // Bytes that are not a manifest, under their own digest.
     let junk = b"this is not json".to_vec();
     let digest = sha(&junk);
@@ -428,7 +402,7 @@ fn an_open_fills_the_blob_and_reads_its_bytes() {
     let (blob, at) = blob_at(&rig, 300_000);
     assert_eq!(
         rig.upstream.asked("fill").last().unwrap(),
-        &format!("fill {blob} 300000 from packs/one @ {}", at.unwrap())
+        &format!("fill {blob} 300000 from cas/pack/one @ {}", at.unwrap())
     );
     assert_eq!(core.read(fh, 0, 300_000).unwrap(), big);
     assert_eq!(core.read(fh, 1000, 5).unwrap(), big[1000..1005]);
@@ -438,9 +412,10 @@ fn an_open_fills_the_blob_and_reads_its_bytes() {
     assert!(core.read(fh, 0, 0).unwrap().is_empty());
     let tool = blob_of(&rig, 10);
     let fh2 = open_cached(core, ino::of(1, 4), false).unwrap();
+    let (_, tool_at) = blob_at(&rig, 10);
     assert_eq!(
         rig.upstream.asked("fill").last().unwrap(),
-        &format!("fill {tool} 10 from cas/l/{tool} @ 0")
+        &format!("fill {tool} 10 from cas/pack/one @ {}", tool_at.unwrap())
     );
     assert_eq!(core.read(fh2, 0, 100).unwrap(), b"tool bytes");
     let fills = rig.upstream.asked("fill").len();
@@ -492,7 +467,7 @@ fn an_open_is_refused_for_writing_and_for_what_is_not_a_file() {
     assert_eq!(open_cached(core, ino::of(1, 8), false), Err(Errno::Inval));
     assert_eq!(open_cached(core, ino::of(1, 99), false), Err(Errno::NoEnt));
     assert_eq!(core.open_files(), 0);
-    assert!(rig.upstream.asked("fill").len() == 3);
+    assert_eq!(rig.upstream.asked("fill").len(), 1);
     assert_eq!(rig.node.pinned_bytes(), 0);
 }
 
@@ -530,12 +505,12 @@ fn a_failed_fill_fails_the_open_and_is_recorded_for_every_run_of_the_tree() {
         Failure {
             path: "/bin/cc".into(),
             digest: cc.clone(),
-            reason: "mismatch".into(),
+            reason: "fill: mismatch".into(),
         },
         Failure {
             path: "/include/a.h".into(),
             digest: a,
-            reason: "upstream 404".into(),
+            reason: "fill: upstream 404".into(),
         },
     ];
     assert_eq!(core.detach("run-1").unwrap().failures, want);
@@ -568,16 +543,17 @@ fn a_fill_that_leaves_no_file_to_open_is_an_io_failure() {
     );
 }
 
-/// Asserts that an open file keeps being served after the cache file is removed (evicted), and
-/// that a later open fills it again.
+/// Asserts that an open file keeps being served after the cache file of its pack is removed
+/// (evicted), and that a later open fills it again.
 #[test]
 fn an_evicted_blob_that_is_open_is_still_read_and_filled_again_on_the_next_open() {
     let rig = attached("tfs-core-evicted");
     let core = &rig.core;
-    let cc = blob_of(&rig, 3000);
     let fh = open_cached(core, ino::of(1, 3), false).unwrap();
-    let path = crate::server::local_cache::blob_path(&rig.cache, &cc);
-    std::fs::remove_file(&path).unwrap();
+    let path =
+        crate::server::local_cache::ranged_path(&rig.cache, crate::server::treefs::testing::PACK);
+    assert!(rig.node.evict_ranged(crate::server::treefs::testing::PACK));
+    assert!(!path.exists());
     assert_eq!(core.read(fh, 0, 3000).unwrap().len(), 3000);
     let fills = rig.upstream.asked("fill").len();
     let again = open_cached(core, ino::of(1, 3), false).unwrap();
@@ -649,40 +625,6 @@ fn detach_all_except_ends_the_runs_not_named() {
     assert_eq!(left, ["run-2"]);
     assert_eq!(core.detach_all_except(&["run-2".to_owned()]), 0);
     assert_eq!(core.detach_all_except(&[]), 1);
-}
-
-/// Asserts that `tell_live` names the trees attached now, once each, and none when there are none:
-/// what the cache pins for the mount under any other tree is taken away (a blob the cache holds,
-/// pinned under a tree nothing attaches, is let go), and what the attached tree pins stays; with
-/// nothing attached, every pin of the mount goes.
-#[test]
-fn tell_live_names_the_trees_attached_now() {
-    let rig = attached("tfs-core-live");
-    let core = &rig.core;
-    let root = rig.upstream.built.lock().unwrap().root.clone();
-    let _ = core.attach(&root, "run-2").unwrap();
-    let a = blob_of(&rig, 6);
-    fill_blob(&rig, &a);
-    let stale = "cd".repeat(32);
-    let open = open_cached(core, ino::of(1, 3), false).unwrap();
-    assert_eq!(
-        rig.node
-            .pin("mount-1", &stale, std::slice::from_ref(&a))
-            .unwrap()
-            .pinned,
-        1
-    );
-    assert_eq!(rig.node.pinned_bytes(), 3006);
-    core.tell_live().unwrap();
-    assert_eq!(rig.node.pinned_bytes(), 3000);
-    core.release(open);
-    let _ = core.detach("run-1");
-    let _ = core.detach("run-2");
-    assert_eq!(rig.node.pinned_bytes(), 0);
-    assert_eq!(rig.node.pin("mount-1", &stale, &[a]).unwrap().pinned, 1);
-    assert_eq!(rig.node.pinned_bytes(), 6);
-    core.tell_live().unwrap();
-    assert_eq!(rig.node.pinned_bytes(), 0);
 }
 
 /// Asserts that a tree that is not idle stays in memory while the kernel holds an inode of it,
@@ -775,20 +717,6 @@ fn a_tree_that_is_gone_is_no_entry_and_a_table_that_cannot_be_read_is_an_io_erro
          failed to fill whole buffer",
         "{text}"
     );
-}
-
-/// Asserts that a manifest in the cache that is larger than a manifest may be is refused by size
-/// and not read whole into memory past the limit by one byte.
-#[test]
-fn a_manifest_file_is_read_up_to_one_byte_past_the_limit() {
-    let rig = Rig::new("tfs-core-big", Built::default());
-    let path = rig.cache.join("big");
-    let file = std::fs::File::create(&path).unwrap();
-    file.set_len(crate::tree_manifest::MAX_MANIFEST_BYTES as u64 + 10)
-        .unwrap();
-    let bytes = super::placed::read_manifest(&path).unwrap();
-    assert_eq!(bytes.len(), crate::tree_manifest::MAX_MANIFEST_BYTES + 1);
-    assert!(super::placed::read_manifest(&rig.cache.join("none")).is_err());
 }
 
 /// Asserts the path of an entry in its tree: the root is `/`, a deep entry is its names from the

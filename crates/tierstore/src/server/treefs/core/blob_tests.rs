@@ -4,10 +4,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use super::*;
+use crate::server::local_cache::entry_path;
 use crate::server::treefs::core::Settings;
 use crate::server::treefs::core::said::SAY_EVERY_MS;
 use crate::server::treefs::table::TreeTable;
-use crate::server::treefs::testing::{Logged, Rig, file, logged, open_cached, sample};
+use crate::server::treefs::testing::{Built, Logged, Rig, file, logged, open_cached, sample};
 use crate::server::treefs::{ino, testing};
 
 const RUN: &str = "run-1";
@@ -106,13 +107,13 @@ fn files() -> [u64; 4] {
 }
 
 /// Asserts that a hundred cold opens of the files of one tree at once, whose fills wait at the
-/// upstream (the cache runs one fill for each of the blobs, which the opens of it join), kept open
-/// together by a process whose descriptors are just enough for one per blob, all succeed once the
-/// fills are answered and hold one descriptor per blob: the opener is called once per blob. Catches the open that took a descriptor for every handle,
-/// which ran out of them past the budget and failed those opens with `EIO`.
+/// upstream, kept open together by a process whose descriptors are just enough for one, the one
+/// of the pack all four files are in, all succeed once the fills are answered and hold one
+/// descriptor: the opener is called once. Catches the open that took a descriptor for every
+/// handle, which ran out of them past the budget and failed those opens with `EIO`.
 #[test]
 fn a_hundred_opens_of_one_tree_hold_one_descriptor_per_blob() {
-    let budget = files().len();
+    let budget = 1;
     let opened = Arc::new(AtomicUsize::new(0));
     let calls = Arc::new(AtomicUsize::new(0));
     let (ok, seen) = (Arc::clone(&opened), Arc::clone(&calls));
@@ -124,15 +125,15 @@ fn a_hundred_opens_of_one_tree_hold_one_descriptor_per_blob() {
         }
         File::open(path)
     });
-    // Every open is cold: each asks for its fill, and the cache's fills of the blobs wait at the
-    // gate until each has come, then are answered at once.
+    // Every open is cold: each asks for its fill, and the cache's fills wait at the gate until
+    // the first has come, then are answered at once.
     let core = &rig.core;
     rig.upstream.gate_verb("fill");
     let more: Vec<Result<u64, Errno>> = std::thread::scope(|scope| {
         let threads: Vec<_> = (0..100)
-            .map(|i| scope.spawn(move || open_cached(core, files()[i % budget], false)))
+            .map(|i| scope.spawn(move || open_cached(core, files()[i % files().len()], false)))
             .collect();
-        rig.upstream.wait_for_verb("fill", budget);
+        rig.upstream.wait_for_verb("fill", 1);
         assert_eq!(core.open_descriptors(), 0);
         rig.upstream.permit_verb("fill", 100);
         threads.into_iter().map(|t| t.join().unwrap()).collect()
@@ -165,20 +166,22 @@ fn a_shared_descriptor_is_closed_when_the_last_handle_is_released() {
     assert_eq!(core.open_descriptors(), 0);
 }
 
-/// Asserts that a file of the cache replaced at its path (removed and written again with the same
-/// bytes, a new inode) is opened again by the next open, and that the open before it is not
-/// shared with it.
+/// Asserts that the file of the cache of a pack replaced at its path (copied, removed and put back
+/// with the same bytes, a new inode) is opened again by the next open, and that the open before it
+/// is not shared with it.
 #[test]
 fn a_cache_file_replaced_at_its_path_is_opened_again() {
     let (rig, calls) = counted("tfs-blob-replaced");
     let core = &rig.core;
-    let cc = blob_for(&rig, 3000);
     let first = open_cached(core, ino::of(1, 3), false).unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let bytes = core.read(first, 0, 3000).unwrap();
-    let path = blob_path(&rig.cache, &cc);
+    let path = entry_path(&rig.cache, testing::PACK);
+    // The same bytes in a new file at the same path.
+    let copy = path.with_extension("copy");
+    std::fs::copy(&path, &copy).unwrap();
     std::fs::remove_file(&path).unwrap();
-    std::fs::write(&path, &bytes).unwrap();
+    std::fs::rename(&copy, &path).unwrap();
     let second = open_cached(core, ino::of(1, 3), false).unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(core.read(second, 0, 3000).unwrap(), bytes);
@@ -279,12 +282,12 @@ fn a_fill_is_asked_at_most_three_times_and_a_permanent_answer_once() {
         Failure {
             path: "/bin/cc".into(),
             digest: cc,
-            reason: "upstream 503".into(),
+            reason: "fill: upstream 503".into(),
         },
         Failure {
             path: "/bin/tool".into(),
             digest: tool,
-            reason: "mismatch".into(),
+            reason: "fill: mismatch".into(),
         },
     ];
     assert_eq!(core.detach(RUN).unwrap().failures, want);
@@ -307,7 +310,7 @@ fn a_failed_open_is_said_once_in_ten_seconds_for_each_tree() {
     let line = |more: &str| {
         format!(
             "tierstore fs: cannot open /bin/cc in the tree {root} (number 1): the blob {cc} of \
-             3000 bytes from packs/one @ {cc_at}: upstream 503 (after 3 fills){more}"
+             3000 bytes from cas/pack/one @ {cc_at}: fill: upstream 503 (after 3 fills){more}"
         )
     };
     assert_eq!(open_cached(core, ino::of(1, 3), false), Err(Errno::Io));
@@ -347,7 +350,7 @@ fn a_failed_open_is_said_once_in_ten_seconds_for_each_tree() {
         last,
         format!(
             "tierstore fs: cannot open /x in the tree {other} (number 2): the blob {x} of 11 \
-             bytes from packs/one @ {x_at}: upstream 503 (after 3 fills)"
+             bytes from cas/pack/one @ {x_at}: fill: upstream 503 (after 3 fills)"
         )
     );
 }
@@ -422,9 +425,9 @@ fn a_cached_blob_that_cannot_be_opened_for_lack_of_descriptors_is_not_filled_and
 
 /// Asserts that an open whose cache file cannot be opened for another reason (`EACCES`) fails with
 /// `EIO`, recorded as `io: ` and what the system said, after `FILL_TRIES` tries: the file is
-/// opened twice for each (the look at the cache first, then after the fill; none before the first
-/// fill, which finds no file). The cache answers the later fills at once, as it holds the blob
-/// then: only the first reaches the upstream. It is not counted as a lack of descriptors.
+/// opened once for each try, after its fill. The cache answers the later fills at once, as it
+/// holds the span then: only the first reaches the upstream. It is not counted as a lack of
+/// descriptors.
 #[test]
 fn a_cache_file_that_cannot_be_opened_otherwise_is_an_io_failure_tried_three_times() {
     let calls = Arc::new(AtomicUsize::new(0));
@@ -437,7 +440,7 @@ fn a_cache_file_that_cannot_be_opened_otherwise_is_an_io_failure_tried_three_tim
     let cc = blob_for(&rig, 3000);
     assert_eq!(open_cached(core, ino::of(1, 3), false), Err(Errno::Io));
     assert_eq!(blob_fills(&rig, &cc), 1);
-    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert_eq!(core.descriptor_failures(), 0);
     let failures = core.detach(RUN).unwrap().failures;
     assert_eq!(
@@ -448,6 +451,41 @@ fn a_cache_file_that_cannot_be_opened_otherwise_is_an_io_failure_tried_three_tim
             reason: "io: Permission denied (os error 13)".into(),
         }]
     );
+}
+
+/// Asserts that a file of a tree with no pack source (the manifest names none) answers `EIO` at
+/// open, recorded on the tree's attachment with the reason `the file has no source`, and asks the
+/// upstream for nothing and puts nothing in the node's cache: no object is filled for it, whole or
+/// in part.
+#[test]
+fn a_file_with_no_pack_source_is_eio_and_fills_nothing() {
+    let unpacked = testing::Node::File {
+        content: b"no source".to_vec(),
+        exec: false,
+        packed: false,
+    };
+    let rig = Rig::new("tfs-blob-no-source", Built::of(vec![("f", unpacked)]));
+    let core = &rig.core;
+    let root = rig.upstream.built.lock().unwrap().root.clone();
+    let _ = core.attach(&root, RUN).unwrap();
+    let before = rig.node.held();
+    assert_eq!(open_cached(core, ino::of(1, 1), false), Err(Errno::Io));
+    let digest = testing::sha(b"no source");
+    assert_eq!(
+        core.detach(RUN).unwrap().failures,
+        [Failure {
+            path: "/f".into(),
+            digest,
+            reason: "the file has no source".into(),
+        }]
+    );
+    let asked = rig.upstream.asked("fill");
+    assert!(
+        asked.iter().all(|line| !line.contains(" from ")),
+        "{asked:?}"
+    );
+    assert_eq!(rig.upstream.gets(), Vec::<String>::new());
+    assert_eq!(rig.node.held(), before);
 }
 
 /// Asserts that the paths of closed files are dropped from the maps of the shared descriptors once

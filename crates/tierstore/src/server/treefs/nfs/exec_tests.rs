@@ -279,7 +279,7 @@ async fn the_next_image_serves_while_it_makes_its_attachments_again() {
     let mut text = std::fs::read_to_string(&attachments).unwrap();
     text.push_str(&format!("{slow} run-slow\n"));
     std::fs::write(&attachments, text).unwrap();
-    rig.upstream.gate_manifests();
+    rig.upstream.gate_manifests_of(&slow);
     let end = handed_end(handing).await;
     let own = Own {
         control: Some(&settings.control_socket),

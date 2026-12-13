@@ -18,17 +18,16 @@
 //! the process before opened is answered from it, not with `EIO` (a job that maps the file would
 //! take that as SIGBUS). A read of the directory that fails is said on stderr, and the store's
 //! next pass reads it again. A request still waiting for the write role at the end fails: a
-//! fill or a span with the words `read-only`, which the core asks again while its open has time
+//! span with the words `read-only`, which the core asks again while its open has time
 //! and then fails with `EIO`; any other with [`AskError::ReadOnly`], or [`AskError::Spent`] where
-//! the request's own end came first. A touch and the reports do not wait: the cache passes over a
-//! touch while it is read-only, and the reports reach the cache's metrics at once, with no queue
+//! the request's own end came first. The reports do not wait: they reach the cache's metrics at once, with no queue
 //! and no thread of their own.
 //!
 //! # Threads
 //!
 //! The core is called on blocking threads (the FUSE readers, the blocking tasks of the NFS
 //! frontend, which run in the wait lane of `crate::blocking`), never on a thread of the runtime.
-//! A request that awaits the cache (a fill, a span, a put) runs as a task on the runtime of the
+//! A request that awaits the cache (a span, a put) runs as a task on the runtime of the
 //! cache, and its caller waits for the answer on a channel, no longer than the wait above; the
 //! fill or the put is a task of its own, which goes on when its caller stops waiting. The other
 //! requests wait for the write role the same way and then call the cache or the tree store on
@@ -51,22 +50,24 @@ use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
 
 use crate::TreeDigest;
-use crate::server::local_cache::layout::is_digest;
 use crate::server::local_cache::trees::{
     FileSpan, FlatError, MappedLists, MountPlace, MountTree, ReadError, TreeStore, placement_id,
 };
-use crate::server::local_cache::{Blob, FillError, LocalCache, Mode, PinError, Repinning};
+use crate::server::local_cache::{LocalCache, Mode, PinError, Repinning};
 
 #[cfg(any(target_os = "linux", test))]
 use crate::server::local_cache::large::stack::engine_config;
 use crate::server::local_cache::served::{ObjectError, ObjectFile, ObjectSession, ServeError};
 
-use super::fills::{AskError, FillFailure, PAUSE, Place, PlacedTree, Report, TreeAnswer, Until};
+use super::fills::{AskError, PAUSE, Place, PlacedTree, Report, Until};
 use checks::{Refusal, check_blob};
 
 pub(super) mod checks;
 #[cfg(any(target_os = "linux", test))]
 pub(super) mod put;
+
+/// The words of a request the cache did not take the write role for in time.
+const READ_ONLY: &str = "read-only";
 
 /// Why a request got no answer.
 #[derive(Debug, PartialEq, Eq)]
@@ -82,10 +83,10 @@ fn refused(why: &Refusal) -> String {
     format!("refused {why}")
 }
 
-/// The words of a fill or a span that got no answer: `read-only`, or `late`'s.
+/// The words of a span that got no answer: `read-only`, or `late`'s.
 fn unfilled(missed: &Missed, late: AskError) -> String {
     match missed {
-        Missed::ReadOnly => FillError::ReadOnly.to_string(),
+        Missed::ReadOnly => READ_ONLY.to_owned(),
         Missed::Late => late.to_string(),
     }
 }
@@ -170,6 +171,12 @@ pub(super) struct InProcess {
 }
 
 impl InProcess {
+    /// The node's cache this calls.
+    #[cfg(test)]
+    pub(super) fn node(&self) -> &LocalCache {
+        &self.cache
+    }
+
     /// The first part of the key of an object named by its hash, `<prefix>l/`, under the cache's
     /// folder of them (`[content_addressed]`): a file with no pack is the object of its blob there.
     pub(super) fn objects(&self) -> &str {
@@ -256,7 +263,7 @@ impl InProcess {
         });
         match opened {
             Ok(opened) => opened,
-            Err(Missed::ReadOnly) => Err(FillError::ReadOnly.to_string()),
+            Err(Missed::ReadOnly) => Err(READ_ONLY.to_owned()),
             Err(Missed::Late) => Err(format!("no answer of its open in {:?}", self.fetch_timeout)),
         }
         .map_err(|why| format!("the session of the tree at {location} was not opened: {why}"))
@@ -342,37 +349,9 @@ impl InProcess {
         Ok(answer(&self.cache))
     }
 
-    /// Puts a blob in the cache by `fill`, answered by `until` where given; what `fill` gave.
-    fn fill<T: Send + 'static>(
-        &self,
-        fill: impl Future<Output = Result<T, FillError>> + Send + 'static,
-        until: Option<Until<'_>>,
-    ) -> Result<T, FillFailure> {
-        let (wait, late) = self.wait(until).map_err(|spent| spent.to_string())?;
-        match self.call(wait, fill) {
-            Ok(filled) => filled.map_err(|why| why.to_string()),
-            Err(missed) => Err(unfilled(&missed, late)),
-        }
-    }
-
     /// The time an answer is waited for, and the write role of the cache: `fs.fetch_timeout`.
     pub(super) fn answer_timeout(&self) -> Duration {
         self.fetch_timeout
-    }
-
-    /// Puts the whole object `<prefix>l/<sha256>` in the cache, answered by `until`.
-    ///
-    /// # Errors
-    /// The words of the fill's failure, or that it was not answered in time.
-    pub(super) fn fill_manifest(&self, sha256: &str, until: Until<'_>) -> Result<(), FillFailure> {
-        if !is_digest(sha256) {
-            return Err(refused(&Refusal::Digest));
-        }
-        let (cache, sha256) = (self.cache.clone(), sha256.to_owned());
-        self.fill(
-            async move { cache.fill_manifest(&sha256).await },
-            Some(until),
-        )
     }
 
     /// A session of the read path for a tree of folder records mounted lazily (`core/lazy.rs`),
@@ -476,53 +455,6 @@ impl InProcess {
             Ok(Err(why)) => Err(ObjectFailure::Failed(why.to_string())),
             Err(missed) => Err(ObjectFailure::Failed(unfilled(&missed, late))),
         }
-    }
-
-    /// Puts the new manifests of the tree whose root manifest is `root` in the cache, the cache
-    /// going down the tree itself, within the time this request waits. The answer is never an
-    /// error: a cache that did not fill them all leaves the rest to the reader, which fills them
-    /// one at a time.
-    pub(super) fn fill_tree(&self, root: &TreeDigest, until: Until<'_>) -> TreeAnswer {
-        let (wait, late) = match self.wait(Some(until)) {
-            Ok(wait) => wait,
-            Err(spent) => return TreeAnswer::Failed(spent.to_string()),
-        };
-        let (cache, root) = (self.cache.clone(), *root);
-        match self.call(wait, async move { cache.fill_tree(&root, wait).await }) {
-            Ok(Ok(filled)) => TreeAnswer::Filled(filled),
-            Ok(Err(why)) => TreeAnswer::Failed(why.to_string()),
-            Err(missed) => TreeAnswer::Failed(unfilled(&missed, late)),
-        }
-    }
-
-    /// Puts the blob `sha256` of `size` bytes at `offset` of the upstream object `key` in the
-    /// cache, answered by `until` where given.
-    ///
-    /// # Errors
-    /// As [`InProcess::fill_manifest`].
-    pub(super) fn fill_blob(
-        &self,
-        (sha256, size): (&str, u64),
-        (key, offset): (&str, u64),
-        until: Option<Until<'_>>,
-    ) -> Result<(), FillFailure> {
-        check_blob((sha256, size), (key, offset)).map_err(|why| refused(&why))?;
-        let (cache, sha256, from) = (self.cache.clone(), sha256.to_owned(), key.to_owned());
-        let fill = async move {
-            let blob = Blob {
-                sha256: &sha256,
-                size,
-                from: &from,
-                offset,
-            };
-            cache.fill_blob(&blob).await
-        };
-        self.fill(fill, until)
-    }
-
-    /// Counts the blobs as used now, at once: a read-only cache passes over them.
-    pub(super) fn touch(&self, sha256: &[&str]) {
-        self.cache.touch_blobs(sha256.iter().copied());
     }
 
     /// Pins `blobs` for `tree` of `mount`, once the cache is read-write: `ok <pinned> <refused>
@@ -740,8 +672,6 @@ impl InProcess {
                 let _ = self.cache.run_started(&path);
             }
             Report::Attached(attach) => self.cache.tree_attached(attach),
-            Report::Fetched(fetches) => self.cache.manifests_fetched(&fetches),
-            Report::Levels(levels) => self.cache.tree_levels(levels),
             Report::Bounds(bounds) => self.cache.fs_bounds_reported(bounds),
             Report::Descriptors(descriptors) => self.cache.descriptors_reported(descriptors),
             Report::Holder(holder) => self.cache.holder_reported(holder),

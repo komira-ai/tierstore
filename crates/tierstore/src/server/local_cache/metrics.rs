@@ -572,7 +572,6 @@ impl LocalCache {
                 index.pins.edges_refused(),
             ));
         }
-        text.push_str(&inner.tree_fills.render());
         text.push_str(&inner.ingest_gauges.render());
         text.push_str(&inner.record_budget.render());
         text.push_str(&inner.index_bounds.render());

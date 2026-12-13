@@ -36,8 +36,11 @@ use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use crate::tree_manifest::{EntryKind, TreeDigest};
 
 use super::placed::placement_of;
-use super::prefetch::BATCH;
 use super::{Core, Loaded};
+
+/// The most blobs one pin request names (a request line is limited, and so is the work of one
+/// pin).
+pub(super) const BATCH: usize = 512;
 
 /// The locks of the sets of trees.
 pub(super) struct PinLocks {
@@ -170,7 +173,6 @@ impl Core {
             return;
         }
         let sha = digest.to_string();
-        self.fills.touch(&[&sha]);
         let pinned = self.settled().and_then(|()| {
             self.fills
                 .pin(&self.settings.mount_id, &loaded.digest.to_string(), &[&sha])

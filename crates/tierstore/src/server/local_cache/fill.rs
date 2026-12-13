@@ -26,10 +26,7 @@ use super::layout::{
     Name, Origin, Sidecar, data_path, make_dirs, meta_path, object_dir, stage_dir,
 };
 use super::metrics::{FailedFill, bump};
-use super::stream::read_piece;
-use super::{Disk, Inner, WHOLE_FILL_LIMIT, locked, percent_of};
-
-mod held;
+use super::{Disk, Inner, locked, percent_of};
 
 /// How a fill ended, for the readers that waited for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,9 +85,6 @@ pub(super) type Ended = Result<Filled, Stop>;
 pub(super) struct Pending {
     done: Shared<BoxFuture<'static, Ended>>,
     pub(super) live: watch::Receiver<Live>,
-    /// Whether the fill cuts its bytes out of a larger object (see [`Origin::Span`]): the S3
-    /// front does not wait for it, since the name is not an object of the upstream.
-    span: bool,
     /// Whether this is the place a keep of the key holds (see [`Pending::keeping`]).
     pub(super) keeping: bool,
     /// Whether the fill copies the body of a read of the S3 front as it passes (module `tee`):
@@ -108,7 +102,6 @@ impl Pending {
         Self {
             done,
             live,
-            span: false,
             keeping: false,
             streamed: false,
         }
@@ -124,7 +117,6 @@ impl Pending {
         Self {
             done,
             live,
-            span: false,
             keeping: false,
             streamed: false,
         }
@@ -132,32 +124,17 @@ impl Pending {
 
     /// The place a keep of a key holds in the table of the fills that run: [`Pending::finished`]
     /// with no object, so that a reader of the S3 front is answered from the upstream, and a
-    /// sender that the keep's [`Flight`] holds until it leaves the table, which ends the wait of
-    /// [`Pending::released`]: a request of the core waits for the keep to end (it is
-    /// bounded by the keep's deadline) and then fills, since the keep is no reason for it to be
-    /// answered `no space`.
+    /// sender that the keep's [`Flight`] holds until it leaves the table.
     pub(super) fn keeping() -> (Self, watch::Sender<Live>) {
         let done = futures::future::ready(Ok(Filled::Skipped)).boxed().shared();
         let (gate, live) = watch::channel(Live::Starting);
         let place = Self {
             done,
             live,
-            span: false,
             keeping: true,
             streamed: false,
         };
         (place, gate)
-    }
-
-    /// Ends when the keep that holds this place is over and has left the table.
-    pub(super) async fn released(mut self) {
-        // Nothing is ever sent: the call ends in the error of the sender's drop.
-        let _ = self.live.changed().await;
-    }
-
-    /// The end of the fill, as the core's request reads it.
-    pub(super) async fn ended(self) -> Ended {
-        self.done.await
     }
 }
 
@@ -182,10 +159,6 @@ pub(super) fn s3_answer(ended: Ended) -> Result<Filled, Error> {
         Err(Stop::Changed) => Ok(Filled::Changed),
         // The bytes are known to be wrong: they go to nobody.
         Err(Stop::Mismatch) => Err(not_its_name()),
-        Err(Stop::TooLarge) => {
-            let text = "the object is larger than a whole-object fill may be";
-            Err(Error::Unavailable(text.to_owned()))
-        }
         Err(Stop::Aborted) => {
             let text = "the fill of the object did not finish";
             Err(Error::Unavailable(text.to_owned()))
@@ -204,59 +177,17 @@ impl Future for Pending {
 /// The task of a fill.
 pub(super) type Task = JoinHandle<Ended>;
 
-/// What a fill reads from the upstream.
-pub(super) enum Read<'a> {
-    /// The whole object of the key, whose size the fill asks the upstream for.
-    Object,
-    /// The whole object of the key, whose HEAD the caller has made.
-    Headed(Meta),
-    /// `size` bytes from `offset` of the upstream object `from`, which must hash to `sha256`: a
-    /// blob inside a larger object, kept under the key of the fill (see `source`). With `copy`,
-    /// the file of `from` that the cache holds whole, the bytes are read from that file and not
-    /// from the upstream (see `held`).
-    Range {
-        from: &'a str,
-        offset: u64,
-        size: u64,
-        sha256: &'a str,
-        copy: Option<Arc<File>>,
-    },
-}
-
 /// What a fill reads, owned, so that the task of the fill holds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Plan {
     /// The object of the key, whole, whose size the fill asks the upstream for.
     Object,
-    /// The object `<prefix>l/<sha256>`, whole, up to [`WHOLE_FILL_LIMIT`](super::WHOLE_FILL_LIMIT):
-    /// the file a tree's manifest is, which the caller knows by its hash and not its size.
-    Manifest,
-    /// A blob inside another object: `size` bytes from `offset` of the upstream object `from`.
-    Blob {
-        from: String,
-        offset: u64,
-        size: u64,
-    },
-}
-
-impl Plan {
-    /// Where the bytes of the fill of `key` come from: a blob read from the start of the very
-    /// object `key` is that object, any other is cut out of a larger one.
-    fn origin(&self, key: &str) -> Origin {
-        match self {
-            Plan::Blob { from, offset, .. } if from != key || *offset != 0 => Origin::Span,
-            Plan::Blob { .. } | Plan::Object | Plan::Manifest => Origin::Object,
-        }
-    }
 }
 
 /// The pool of permits a fill starts under. A fill that joins one that runs takes none.
 pub(super) enum Class {
     /// A miss of the S3 front: a permit of `max_concurrent_fills`, which is not waited for.
     S3,
-    /// A fill asked for by the core, which has waited for a permit of
-    /// `fill_socket_concurrency`.
-    Mount(OwnedSemaphorePermit),
 }
 
 /// What starts a fill that has its place in the table: the object it reads, the sender that
@@ -274,8 +205,7 @@ pub(super) struct Launch {
 pub(super) enum Stop {
     /// The upstream failed, or has no such object.
     Upstream(Error),
-    /// The upstream gave fewer bytes than it had said the object has, or a read of the cache's
-    /// copy of a pack failed (see `held`).
+    /// The upstream gave fewer bytes than it had said the object has.
     Short,
     /// The cache directory could not be written.
     Local,
@@ -288,8 +218,6 @@ pub(super) enum Stop {
     Changed,
     /// The cache lost the lock of its directory while the fill ran: nothing more is written.
     Lost,
-    /// A whole object is larger than a manifest may be.
-    TooLarge,
     /// The task of the fill panicked or was cancelled.
     Aborted,
     /// The disk fell behind the read whose body a fill copies (module `tee`): the copy was
@@ -563,9 +491,7 @@ impl Inner {
                 });
             }
             match flights.entry(name.hex.clone()) {
-                Entry::Occupied(running)
-                    if s3 && (running.get().span || running.get().streamed) =>
-                {
+                Entry::Occupied(running) if s3 && running.get().streamed => {
                     return Err(Filled::Skipped);
                 }
                 Entry::Occupied(running) => {
@@ -594,7 +520,6 @@ impl Inner {
     /// taken).
     pub(super) fn foreground_permit(&self, class: Class) -> Result<OwnedSemaphorePermit, Filled> {
         match class {
-            Class::Mount(permit) => Ok(permit),
             Class::S3 => Arc::clone(&self.permits).try_acquire_owned().map_err(|_| {
                 bump(&self.counters.fills_skipped);
                 bump(&self.counters.fills_skipped_busy);
@@ -612,7 +537,6 @@ impl Inner {
         let pending = Pending {
             done: self.waiting(receiver),
             live: progress,
-            span: plan.origin(key) == Origin::Span,
             keeping: false,
             streamed: false,
         };
@@ -667,10 +591,9 @@ impl Inner {
             _gate: None,
         };
         // The fill's requests of the store are of the class of the read that started it (its
-        // task is outside the scope of that read's), or `metadata` for a manifest's.
+        // task is outside the scope of that read's).
         let class = match &plan {
-            Plan::Manifest => RequestClass::Metadata,
-            Plan::Object | Plan::Blob { .. } => RequestClass::current(),
+            Plan::Object => RequestClass::current(),
         };
         let task = tokio::spawn(class.scope(async move {
             let _flight = flight;
@@ -697,11 +620,7 @@ impl Inner {
             if let Stop::Upstream(Error::Denied(said)) = stop {
                 // The store's own answer (its code first) is what tells an operator whether the
                 // upstream does not know this node's key or does not let it read the object.
-                let object = match plan {
-                    Plan::Blob { from, .. } => from.as_str(),
-                    Plan::Object | Plan::Manifest => key,
-                };
-                tracing::warn!("tierstore: the upstream refused the read of {object}: {said}");
+                tracing::warn!("tierstore: the upstream refused the read of {key}: {said}");
             }
         }
         ended
@@ -722,7 +641,7 @@ impl Inner {
             Stop::Lost => bump(&self.counters.fills_skipped),
             Stop::Mismatch => self.counters.failed(FailedFill::HashMismatch),
             // Not failures of the upstream; an abort is counted where it is noticed.
-            Stop::TooLarge | Stop::Aborted => {}
+            Stop::Aborted => {}
             Stop::Slow => {
                 bump(&self.counters.fills_skipped);
                 bump(&self.counters.fills_skipped_slow);
@@ -743,40 +662,7 @@ impl Inner {
         live: &watch::Sender<Live>,
     ) -> Ended {
         match plan {
-            Plan::Object => self.fetch_from(key, name, live, &Read::Object).await,
-            Plan::Manifest => {
-                let meta = self.upstream_head(key).await?;
-                tagged(key, &meta)?;
-                if meta.size > WHOLE_FILL_LIMIT {
-                    return Err(Stop::TooLarge);
-                }
-                self.fetch_from(key, name, live, &Read::Headed(meta)).await
-            }
-            Plan::Blob { from, offset, size } => {
-                let read = |copy| Read::Range {
-                    from,
-                    offset: *offset,
-                    size: *size,
-                    sha256: &name.hex,
-                    copy,
-                };
-                if let Some(copy) = self.held_pack(from, *offset, *size).await {
-                    match self.fetch_from(key, name, live, &read(Some(copy))).await {
-                        // The copy could not be read, or its span is not the blob: the
-                        // upstream's bytes are read instead (see `held`). No reader was given
-                        // bytes of the first try: a fill of a span is followed by nobody (an S3
-                        // read that meets it goes to the upstream, see `join_or_start`, and the
-                        // core's request waits for its end).
-                        Err(Stop::Short | Stop::Mismatch) => tracing::warn!(
-                            "tierstore: the copy of {from} in the cache does not give the blob \
-                             {} at {offset}: it is read from the upstream",
-                            name.hex
-                        ),
-                        ended => return ended,
-                    }
-                }
-                self.fetch_from(key, name, live, &read(None)).await
-            }
+            Plan::Object => self.fetch_from(key, name, live).await,
         }
     }
 
@@ -787,45 +673,17 @@ impl Inner {
     /// writes nothing more ([`Stop::Lost`]). The lock is noticed lost by a tick at most once a
     /// second, so the step that is running when the lock file is replaced can still finish.
     ///
-    /// What `read` says is read: the object of `key`, or a range of another
-    /// object kept as `key`. A range is checked against the hash it was asked under, and its
-    /// sidecar takes that hash as its tag, since the bytes are named by their content.
+    /// The object of `key` is read whole, its size asked of the upstream.
     pub(super) async fn fetch_from(
         self: &Arc<Self>,
         key: &str,
         name: &Name,
         live: &watch::Sender<Live>,
-        read: &Read<'_>,
     ) -> Result<Filled, Stop> {
         let generation = self.generation();
-        let (from, start, meta, wanted) = match read {
-            Read::Object => {
-                let meta = self.upstream_head(key).await?;
-                tagged(key, &meta)?;
-                (key, 0, meta, name.content.as_deref())
-            }
-            Read::Headed(meta) => (key, 0, meta.clone(), name.content.as_deref()),
-            Read::Range {
-                from,
-                offset,
-                size,
-                sha256,
-                ..
-            } => {
-                let meta = Meta {
-                    size: *size,
-                    tag: (*sha256).to_owned(),
-                    modified: self.clock.now(),
-                    write_token: None,
-                    stub: None,
-                };
-                (*from, *offset, meta, Some(*sha256))
-            }
-        };
-        let copy = match read {
-            Read::Range { copy, .. } => copy.clone(),
-            Read::Object | Read::Headed(_) => None,
-        };
+        let meta = self.upstream_head(key).await?;
+        tagged(key, &meta)?;
+        let wanted = name.content.as_deref();
         let Some(reservation) = self.reserve(meta.size) else {
             bump(&self.counters.fills_skipped);
             return Ok(Filled::Skipped);
@@ -848,16 +706,8 @@ impl Inner {
         let _ = live.send_replace(progress(0));
         while offset < meta.size {
             let want = self.config.fill_chunk.max(1).min(meta.size - offset);
-            let chunk = match &copy {
-                // A read of the copy that fails gives no bytes: the fill stops as `Short`.
-                Some(file) => read_piece(Arc::clone(file), start + offset, want)
-                    .await
-                    .unwrap_or_default(),
-                None => {
-                    let range = ByteRange::new(start + offset, want);
-                    self.upstream_get(from, range).await?
-                }
-            };
+            let range = ByteRange::new(offset, want);
+            let chunk = self.upstream_get(key, range).await?;
             if chunk.len() as u64 != want {
                 return Err(Stop::Short);
             }
@@ -874,7 +724,7 @@ impl Inner {
         staged.finish().await?;
         // A key named by its content is checked by the hash below. Any other key could have been
         // written over while it was read, and the file would hold bytes of two versions.
-        let rechecked = matches!(read, Read::Object) && name.content.is_none();
+        let rechecked = name.content.is_none();
         if rechecked && !self.same_version(&self.upstream_head(key).await?, &meta) {
             return Err(Stop::Changed);
         }
@@ -888,10 +738,7 @@ impl Inner {
             sha256: digest,
             tag: meta.tag.clone(),
             modified: meta.modified,
-            origin: match read {
-                Read::Range { from, offset, .. } if *from != key || *offset != 0 => Origin::Span,
-                _ => Origin::Object,
-            },
+            origin: Origin::Object,
         };
         self.settle(&staged, name, &sidecar, generation, reservation)
             .await

@@ -9,7 +9,6 @@ use std::time::Duration;
 use tierstore_limits::{Manager, Resource, Row};
 
 use super::FS_CORE;
-use crate::server::treefs::core::fetched::Fetched;
 use crate::server::treefs::core::loaded::Loaded;
 use crate::server::treefs::core::read::FileBytes;
 use crate::server::treefs::ino;
@@ -31,7 +30,7 @@ fn reported(name: &str) -> (Rig, Manager) {
 /// bounds on the spans and the pins at `spans` and `pins`.
 fn kept(rig: &Rig, number: u64, (spans, pins): (usize, usize)) -> Arc<Loaded> {
     let loaded = rig.core.tree(1).unwrap();
-    let tree = rig.core.read_tree(&loaded.digest, &Fetched::default());
+    let tree = rig.core.read_tree(&loaded.digest);
     let fresh = Loaded::new(loaded.digest, tree.unwrap(), 0).with_bounds(spans, pins);
     rig.core.trees.keep(number, fresh)
 }

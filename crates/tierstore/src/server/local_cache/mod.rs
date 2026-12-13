@@ -51,18 +51,6 @@
 //! into `obj/` with a create-only link, so a name appears whole or not at all (layout:
 //! [`layout`]). A fill that fails is counted by reason and removed.
 //!
-//! # Fills for the file system
-//!
-//! The file system's core asks for blobs by calling the cache in this process
-//! (`treefs/in_process.rs`): `source` fills a blob that lies inside a larger
-//! upstream object, ranged, as the entry named by `<sha256>` (the entry of the object
-//! `<prefix>l/<sha256>`, of origin `span`), and a whole `<prefix>l/<sha256>`, with the same fetch
-//! as every fill. Those fills have their own permits (`fill_socket_concurrency`) and wait for one
-//! up to `fill_socket_wait`; they never take one of `max_concurrent_fills`, and the S3 path never
-//! takes theirs. There is one table of running fills for both paths: a request for a digest that
-//! has a fill running, whichever path started it, joins it and takes no permit. A cache that does
-//! not hold the lock fills nothing for the core.
-//!
 //! # A read of `get_stream`
 //!
 //! A reader of the fill is given the bytes as the fill writes them (see `stream.rs`): every read
@@ -339,10 +327,37 @@ use metrics::bump;
 pub(super) use preparations::{Preparations, Preparing, ProviderLimits};
 pub(super) use queued_reads::QueuedReads;
 use revalidate::Verdict;
-pub(super) use source::{Blob, FillError};
-pub(super) use source::{TreeFilled, blob_path, is_list, manifest_path};
 pub(super) use starts::prepare_times::Step as PrepareStep;
 pub(super) use starts::provider_unavailable::Unavailable;
+
+/// The data file the entry by extents of `key` has in the cache directory `root`, there or not.
+#[cfg(test)]
+pub(super) fn ranged_path(root: &Path, key: &str) -> std::path::PathBuf {
+    extents::files::data_of(root, &layout::name_of(key).hex)
+}
+
+#[cfg(test)]
+impl LocalCache {
+    /// Evicts the entry by extents of `key` as the eviction pass does, and says whether it was
+    /// there.
+    pub(super) fn evict_ranged(&self, key: &str) -> bool {
+        self.inner.evict_partial(&layout::name_of(key).hex)
+    }
+}
+
+/// The data file of the entry of `key` in the cache directory `root`: the file a fill of a range
+/// of the object `key` writes the range into (the entry by extents, or the object once it was
+/// filled whole).
+#[cfg(test)]
+pub(super) fn entry_path(root: &Path, key: &str) -> std::path::PathBuf {
+    let hex = layout::name_of(key).hex;
+    let ranged = ranged_path(root, key);
+    if ranged.exists() {
+        ranged
+    } else {
+        layout::data_path(root, &hex)
+    }
+}
 
 /// The most an uncached object may be, for a ranged read of it to fill the whole of it.
 pub const WHOLE_FILL_LIMIT: u64 = 64 << 20;
@@ -465,8 +480,6 @@ pub(super) struct Inner {
     record_budget: Arc<trees::RecordBudget>,
     /// The bounds of the index and what its batches have held (`index_bounds`).
     index_bounds: index_bounds::IndexBounds,
-    /// The slots of the descents of trees the node runs, and what they hold (`source/tree_fill`).
-    tree_fills: source::TreeFills,
     /// Whether a pass of the eviction is running.
     evicting: AtomicBool,
     /// The starts of mounts of this process that have not yet pinned again what the cache holds
@@ -500,6 +513,16 @@ pub struct LocalCache {
 }
 
 impl LocalCache {
+    /// What names this cache among the caches of a test process, and a handle that tells whether
+    /// it is alive: a clone of a cache has the same key.
+    #[cfg(test)]
+    pub(in crate::server) fn node_key(
+        &self,
+    ) -> (usize, std::sync::Weak<dyn std::any::Any + Send + Sync>) {
+        let alive: Arc<dyn std::any::Any + Send + Sync> = self.inner.clone();
+        (Arc::as_ptr(&self.inner) as usize, Arc::downgrade(&alive))
+    }
+
     /// The settings the cache was opened with.
     #[must_use]
     pub fn config(&self) -> &CacheConfig {
@@ -629,7 +652,6 @@ impl LocalCache {
             ingest_gauges: Arc::default(),
             record_budget: Arc::default(),
             index_bounds: index_bounds::IndexBounds::default(),
-            tree_fills: source::TreeFills::default(),
             evicting: AtomicBool::new(false),
             repinning: AtomicUsize::new(0),
             passes: Mutex::new(()),

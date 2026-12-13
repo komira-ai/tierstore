@@ -64,6 +64,8 @@ struct Gate {
     /// Whether the permits go to the fills in the order they were received (the gate of
     /// [`Upstream::gate_verb`]), and not to whichever asks first.
     ordered: bool,
+    /// The one manifest whose fill the gate holds, when it holds that one alone.
+    only: Option<String>,
 }
 
 /// What a read of the upstream is a fill of.
@@ -158,16 +160,27 @@ impl Upstream {
     /// failure the test named for its digest, if any.
     fn take(&self, fill: &Fill, line: String) -> Option<String> {
         locked(&self.requests).push(line);
-        let gate = locked(&self.fills).clone();
+        // The gate of the fills paces the fills of blobs: the reads of manifests are paced by
+        // their own gate (`gate_manifests`).
+        let gate = match fill {
+            Fill::Blob(_) => locked(&self.fills).clone(),
+            Fill::Manifest(_) => None,
+        };
         if let Some(gate) = &gate {
             tokio::task::block_in_place(|| Self::enter(&gate.0, &gate.1));
         }
         let digest = match fill {
             Fill::Manifest(digest) => {
-                tokio::task::block_in_place(|| {
-                    self.enter_manifest();
-                    self.leave_manifest();
-                });
+                let held = locked(&self.gate)
+                    .only
+                    .as_ref()
+                    .is_none_or(|only| only == digest);
+                if held {
+                    tokio::task::block_in_place(|| {
+                        self.enter_manifest();
+                        self.leave_manifest();
+                    });
+                }
                 digest
             }
             Fill::Blob(digest) => {
@@ -194,6 +207,14 @@ impl Upstream {
     /// [`Upstream::permit_manifests`]: for a test that paces the fills by its own events.
     pub(in crate::server) fn gate_manifests(&self) {
         locked(&self.gate).gating = true;
+    }
+
+    /// [`Upstream::gate_manifests`], for the fills of the manifest `digest` alone: the fills of
+    /// the others go on as they come, as those of a manifest the cache holds do.
+    pub(in crate::server) fn gate_manifests_of(&self, digest: &str) {
+        let mut gate = locked(&self.gate);
+        gate.gating = true;
+        gate.only = Some(digest.to_owned());
     }
 
     /// Lets `count` more fills of manifests go on.
