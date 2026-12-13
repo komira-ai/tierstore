@@ -329,7 +329,7 @@ impl Server {
             return Err(S3Error::invalid_request(why));
         };
         let done = outbox
-            .lost(&request.node)
+            .lost_node(&request.node)
             .await
             .map_err(claim_calls::refused)?;
         let body = json!({

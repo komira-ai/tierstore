@@ -211,7 +211,7 @@ impl Outbox {
     ///
     /// # Errors
     /// As [`Claims::lost`].
-    pub(crate) async fn lost(&self, node: &str) -> Result<LostFrom, ClaimError> {
+    pub(crate) async fn lost_node(&self, node: &str) -> Result<LostFrom, ClaimError> {
         self.claims.lost(node).await
     }
 }
