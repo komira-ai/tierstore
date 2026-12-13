@@ -1,8 +1,10 @@
 //! The cookbook (`crates/tierstore/examples/cookbook`): each example run by the test the build runs
 //! it with (`tierstore_docs::cookbook`), against `tierstore-docs-node`, which is `tierstore` under
-//! another name, and the ways an example fails: a program that prints something else or fails, a
-//! node that does not start, a page with no program or no node file, a missing expected file and
-//! bad arguments. Each runs in a scratch directory of its own and binds loopback only.
+//! another name, and the loopback S3 store where a page's node reads a bucket; and the ways an
+//! example fails: a program that prints something else or fails, a node that does not start, a
+//! page with no program, no node file or no command line, a store with no key or a key file that
+//! is not one, a request the store refuses, a missing expected file and bad arguments. Each runs in
+//! a scratch directory of its own and binds loopback only.
 
 #![allow(
     clippy::unwrap_used,
@@ -49,7 +51,12 @@ fn text(path: &Path) -> String {
 /// The status of the test of the cookbook on `node`, `page` and `dir` in a scratch directory of
 /// its own called `name`, and what it wrote.
 fn run(node: &Path, page: &Path, dir: &Path, name: &str) -> (u8, String) {
-    let scratch = scratch(name);
+    run_in(node, page, dir, &scratch(name))
+}
+
+/// The status of the test of the cookbook on `node`, `page` and `dir` in the scratch directory
+/// `scratch`, and what it wrote.
+fn run_in(node: &Path, page: &Path, dir: &Path, scratch: &TestDir) -> (u8, String) {
     let args: Vec<OsString> = [node, page, dir].map(|p| p.as_os_str().to_owned()).into();
     let mut out = Vec::new();
     let status = cookbook(&args, scratch.path(), &mut out);
@@ -102,6 +109,42 @@ fn cookbook_multipart_upload() {
 #[test]
 fn cookbook_ci_cache() {
     passes("ci-cache");
+}
+
+/// Asserts that the blobs of `content-addressed-cache.md` are stored under their digest, that a
+/// second put is 412, that a body that is not its digest is 400 `BadDigest` and stores nothing,
+/// and that a get hashes back to its key.
+#[test]
+fn cookbook_content_addressed_cache() {
+    passes("content-addressed-cache");
+}
+
+/// Asserts that the node of `disk-in-front-of-a-bucket.md` copies a put to the bucket of its cold
+/// tier, the loopback store, with the same bytes, and serves an object only the bucket holds.
+#[test]
+fn cookbook_disk_in_front_of_a_bucket() {
+    passes("disk-in-front-of-a-bucket");
+}
+
+/// Asserts that `/healthz` and `/readyz` answer unsigned and that `/metricz` counts the hits,
+/// misses and bytes of the requests of `metrics-scrape.md` as its expected file says.
+#[test]
+fn cookbook_metrics_scrape() {
+    passes("metrics-scrape");
+}
+
+/// Asserts that the presigned GET and PUT of `presigned-urls.md` work with no key, and that a
+/// repeated, a misplaced and an expired URL are refused with the statuses its expected file shows.
+#[test]
+fn cookbook_presigned_urls() {
+    passes("presigned-urls");
+}
+
+/// Asserts that the node of `read-through-cache.md` reads a miss from the loopback store, keeps a
+/// copy, serves the next read from it, passes an uncached key through and refuses a put.
+#[test]
+fn cookbook_read_through_cache() {
+    passes("read-through-cache");
 }
 
 /// The functions that write a file.
@@ -284,4 +327,112 @@ fn the_binary_refuses_other_than_three_arguments() {
         "usage: tierstore-docs-cookbook NODE PAGE DIR\n"
     );
     assert!(out.stdout.is_empty());
+}
+
+/// A directory of the scratch directory `dir` called `name`, holding the files of the example
+/// `example` with the text of each file of `replaced` in place of its own.
+fn scratch_example(dir: &TestDir, name: &str, example: &str, replaced: &[(&str, &str)]) -> PathBuf {
+    let to = dir.path().join(name);
+    std::fs::create_dir_all(&to).unwrap();
+    for entry in std::fs::read_dir(self::dir(example)).unwrap() {
+        let from = entry.unwrap().path();
+        let file = from.file_name().unwrap().to_string_lossy().into_owned();
+        let found = replaced.iter().find(|(name, _)| *name == file);
+        let body = found.map_or_else(|| text(&from), |(_, body)| (*body).to_owned());
+        std::fs::write(to.join(&file), body).unwrap();
+    }
+    to
+}
+
+/// Asserts that a page whose commands have no line that runs the program with `cargo run -- `
+/// fails the example and says so: the program's arguments are that line's.
+#[test]
+fn a_page_with_no_command_line_fails_the_example() {
+    let pages = scratch("no-command-page");
+    let shown = text(&page("put-and-get"));
+    let none = shown.replace("cargo run -- ", "cargo run ");
+    assert_ne!(none, shown);
+    let page = scratch_page(&pages, "put-and-get", &none);
+    let ran = run(Path::new(NODE), &page, &dir("put-and-get"), "no-command");
+    let said = format!(
+        "{}: the page has no line with `cargo run -- `, the program's command\n",
+        page.display()
+    );
+    assert_eq!(ran, (1, said));
+}
+
+/// Asserts that a node file that reads a bucket of the store at `http://127.0.0.1:9000` but gives
+/// it no `credentials_file` fails the example before the node starts: the loopback store checks
+/// every request against that file's key.
+#[test]
+fn a_store_with_no_credentials_file_fails_the_example() {
+    let pages = scratch("no-key-page");
+    let shown = text(&page("read-through-cache"));
+    let none = shown.replace(
+        "credentials_file = \"/srv/tierstore-example/upstream.key\"\n",
+        "",
+    );
+    assert_ne!(none, shown);
+    let page = scratch_page(&pages, "read-through-cache", &none);
+    let ran = run(Path::new(NODE), &page, &dir("read-through-cache"), "no-key");
+    let said = format!(
+        "{}: the node file gives the store at http://127.0.0.1:9000 no credentials_file\n",
+        page.display()
+    );
+    assert_eq!(ran, (1, said));
+}
+
+/// Asserts that a store key file that is not two lines, and one that is not there, fail the
+/// example and name the file.
+#[test]
+fn a_store_key_file_that_is_not_a_key_fails_the_example() {
+    let examples = scratch("bad-store-keys");
+    let one_line = [("upstream.key", "upstream\n")];
+    let bad = scratch_example(&examples, "one-line", "read-through-cache", &one_line);
+    let page = page("read-through-cache");
+    let ran_in = scratch("one-line");
+    let ran = run_in(Path::new(NODE), &page, &bad, &ran_in);
+    let key = ran_in.path().join("read-through-cache/upstream.key");
+    let said = format!(
+        "{}: {}: not two lines, a key id and a secret\n",
+        page.display(),
+        key.display()
+    );
+    assert_eq!(ran, (1, said));
+
+    let missing = examples.path().join("missing");
+    std::fs::create_dir_all(&missing).unwrap();
+    for file in ["access.key", "expected.txt"] {
+        let from = dir("read-through-cache").join(file);
+        std::fs::write(missing.join(file), text(&from)).unwrap();
+    }
+    let ran_in = scratch("missing");
+    let ran = run_in(Path::new(NODE), &page, &missing, &ran_in);
+    let key = ran_in.path().join("read-through-cache/upstream.key");
+    let said = format!(
+        "{}: cannot read {}: No such file or directory (os error 2)\n",
+        page.display(),
+        key.display()
+    );
+    assert_eq!(ran, (1, said));
+}
+
+/// Asserts that the loopback store refuses a request not signed with the key of the node file's
+/// `credentials_file`: with the node's file pointing the store at `access.key`, the program's
+/// own client of the bucket, which signs with `cold.key`, is refused and the program fails.
+#[test]
+fn the_store_refuses_a_request_signed_with_another_key() {
+    let pages = scratch("other-key-page");
+    let shown = text(&page("disk-in-front-of-a-bucket"));
+    let other = shown.replace(
+        "credentials_file = \"/srv/tierstore-example/cold.key\"",
+        "credentials_file = \"/srv/tierstore-example/access.key\"",
+    );
+    assert_ne!(other, shown);
+    let page = scratch_page(&pages, "disk-in-front-of-a-bucket", &other);
+    let example = dir("disk-in-front-of-a-bucket");
+    let (status, said) = run(Path::new(NODE), &page, &example, "other-key");
+    let start = format!("{}: the program failed: ", page.display());
+    assert_eq!(status, 1);
+    assert!(said.starts_with(&start), "{said}");
 }

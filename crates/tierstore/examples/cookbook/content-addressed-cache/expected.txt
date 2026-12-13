@@ -1,0 +1,7 @@
+put cas/fa117f447281...: stored, 22 bytes
+put cas/30f205cbfc23...: stored, 22 bytes
+put cas/82c8dbe96710...: stored, 18 bytes
+second put cas/fa117f447281...: 412, already there
+bad put cas/48ed4b406b40...: 400 BadDigest
+head cas/48ed4b406b40...: NotFound
+get cas/82c8dbe96710...: 18 bytes, digest matches its key
