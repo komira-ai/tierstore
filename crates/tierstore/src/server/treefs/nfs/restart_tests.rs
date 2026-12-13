@@ -132,7 +132,9 @@ async fn a_handle_of_another_mount_id_is_stale() {
 /// and not before the first start has none: with the attachments file gone, so that nothing
 /// attaches the tree again, the handle of `bin/tool` is still answered, by a tree that is read
 /// from the table's digest the first time something names it. A start of another epoch has no such
-/// table.
+/// table. The first start's restore behind the serving is held until its client is done (a tree of
+/// the file whose fill the upstream holds), and is waited for before it leaves: the file it writes
+/// when it ends is not written after the removal.
 #[tokio::test]
 async fn the_table_of_tree_numbers_is_reopened_not_recreated_when_it_matches() {
     let (rig, digest) = attached("nfs-restart-table");
@@ -142,15 +144,16 @@ async fn the_table_of_tree_numbers_is_reopened_not_recreated_when_it_matches() {
     let tool = tool_of(&mut client, &root, &digest).await;
     assert!(core.is_restoring(), "the first start's restore is held");
     drop(client);
-    first.leave(Leaving::Signal).await.unwrap();
-    closed(address).await;
-    std::fs::remove_file(rig.runtime.join("attachments")).unwrap();
-    // The restore of the first start ends only now, after its leave and the removal.
+    // The first start's restore writes the attachments file when it ends, and a leave does not
+    // wait for it: it is waited for here (the listing of the attachments returns once the restore
+    // behind the serving has ended), so that the file removed below stays removed.
     rig.upstream.permit_manifests(1_000);
-    // The listing of the attachments returns once the restore behind the serving has ended.
     let _ = tokio::task::spawn_blocking(move || core.attachments())
         .await
         .unwrap();
+    first.leave(Leaving::Signal).await.unwrap();
+    closed(address).await;
+    std::fs::remove_file(rig.runtime.join("attachments")).unwrap();
 
     let (second, address, mut again, _, _) = started(&rig, EPOCH).await;
     assert!(second._setup.reopened);
