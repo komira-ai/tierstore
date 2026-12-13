@@ -18,13 +18,8 @@
 //!   tree with no sidecar is placed from the list at the ref, as the release before the sidecar
 //!   placed every tree (version 1, [`parse_tree_list`](crate::parse_tree_list), or version 2,
 //!   [`TreeListV2`](crate::TreeListV2), told apart by their first bytes, each checked to hash to
-//!   the id), and counted. It reads the bytes of every file into the cache (a version 2 list's as
-//!   the walk of the list meets them, before the tree is placed; a version 1 list's once it is
-//!   placed), at most `trees.fill_concurrency` files at once across the node, each with the call
-//!   an open of the mount makes for it (`TreeStore::fetch_span`), so that an open of a file still
-//!   being read waits for that one read instead of starting another. With
-//!   `trees.prepare_prefetch = "none"` it reads no file and pins nothing: each file is read on its
-//!   first open. A tree whose roots (`<prefix>roots/<id>/`) are all times gets the root of its
+//!   the id), and counted. It reads no file of a tree so placed, and pins nothing, whatever
+//!   `trees.prepare_prefetch` says: each file is read on its first open. A tree whose roots (`<prefix>roots/<id>/`) are all times gets the root of its
 //!   placement's lease end before it is answered placed, and one whose every root is past is
 //!   refused, `tree <id> has expired` (module `roots`).
 //! - **`Mount(source)`** answers the tree's directory once it is placed (its files may still be
@@ -63,7 +58,7 @@
 //!
 //! On a cache node with a read path (over an S3 cold store, `[cache]`'s or its local cache's), a
 //! tree placed from its L2 sidecar
-//! is served from it instead of the reads above (module `serving`, `local_cache::served`): its
+//! is served from it (module `serving`, `local_cache::served`): its
 //! packs are held (through the mount protocol on Linux, in this process for the NFS front on
 //! macOS), `Prepare` asks the planner's runs of the fetch engine at class `prepare` (none with
 //! `trees.prepare_prefetch = "none"`, where the first `Mount` opens the tree), its files are read
@@ -96,9 +91,8 @@
 //! condition has one line at most every 30 s on the cache's clock, which says how many of it were
 //! not said since the line before.
 //!
-//! Every call is idempotent by its source. A read of a file's bytes has a bound,
-//! `params.fetch_timeout`; a read that passes it fails that file (an open reads it again). A
-//! preparation's calls of the store (the sidecar or the list, the roots) have none of their own:
+//! Every call is idempotent by its source. A preparation's calls of the store (the sidecar or the
+//! list, the roots) have no bound of their own:
 //! each is bounded by the store's client (its `request_timeout`), and the reads end at once when
 //! their source is released. So a slow store leaves the `Mount`s "not ready" while the agent
 //! asks, and a call the store fails fails the preparation, which the next `Mount` starts again
@@ -108,13 +102,11 @@
 
 pub(in crate::server) mod check;
 pub(super) mod config;
-mod groups;
 mod listener;
 mod lists;
 mod missing;
 mod names;
 mod prepare;
-mod queued;
 mod roots;
 mod service;
 mod serving;
@@ -134,8 +126,6 @@ mod check_tests;
 mod check_upstream_tests;
 #[cfg(test)]
 mod content_addressed_tests;
-#[cfg(test)]
-mod groups_tests;
 #[cfg(test)]
 mod handed_tests;
 #[cfg(all(test, target_os = "linux"))]
@@ -208,7 +198,9 @@ pub(super) use sources::Provider;
 /// The mount of `tierstore fs` when the interface does not say: `fs.mountpoint`'s default.
 pub(super) const DEFAULT_MOUNTPOINT: &str = "/run/tierstore/fs";
 
-/// How long one read of a file's bytes may take when the interface does not say.
+/// The bound of one call of the store that the tests' waits are made against: the 60 s of a
+/// node's `fs.fetch_timeout` when its file does not say.
+#[cfg(test)]
 pub(super) const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long a `Mount` waits for its tree before it answers "not ready": below the 30 s the contract
@@ -243,8 +235,6 @@ pub(super) struct ProviderFlags {
     pub socket: PathBuf,
     /// The mount of the node's file system, under which a source's directory is answered.
     pub mountpoint: PathBuf,
-    /// How long one read of a file's bytes may take.
-    pub fetch_timeout: Duration,
     /// Whether this process serves the file system at `mountpoint`: the node's file has an `fs`
     /// interface, which every file that loads with a provider has (the load refuses one without).
     /// A provider whose flag is clear answers every `Prepare` and `Mount` `UNAVAILABLE`.

@@ -534,29 +534,6 @@ next answers a request (after a pass that failed, the next waits 1 s, doubling t
 A `tierstore_cache_upstream_failed_aborts` that stays above 0 says the store answers other requests
 but refuses the aborts.
 
-### Cache node: the reads the mount provider queues
-
-The mount provider's `Prepare` queues a read of every file of a source's tree (unless
-`trees.prepare_prefetch = "none"`), and the queue drains only as fast as the node's
-`trees.fill_concurrency` reads go. A queued read holds about a hundred bytes of heap for each file until it is made or dropped.
-While the upstream does not answer, the reads drain at a few a minute, so the queues of every
-source prepared meanwhile stay in memory. The reads of every source together are held under a
-bound of 256 MiB: a source whose reads do not fit queues none, and its files are read when they
-are first opened, as with `"none"`. A release of a source drops its queued reads at once.
-
-| name | type | labels | value |
-|---|---|---|---|
-| `tierstore_provider_prefetch_queued_bytes` | gauge | none | the bytes of heap the reads queued by every source's `Prepare` hold now (the reads and their spans; not the pack names they share) |
-| `tierstore_provider_prefetch_queued_bytes_limit` | gauge | none | the bound those bytes are held under, 268435456 (256 MiB); shown once the node's mount provider has started (a node with no `[trees]` table has none) |
-| `tierstore_provider_prefetch_skipped_total` | counter | none | the sources whose reads were not queued because they did not fit under the bound |
-
-```promql ignore (queries need a live Prometheus)
-# The queued reads near their bound: the upstream is slow to answer the node's reads.
-tierstore_provider_prefetch_queued_bytes > 0.8 * tierstore_provider_prefetch_queued_bytes_limit
-# Sources prepared with no read queued: their files are read when first opened.
-increase(tierstore_provider_prefetch_skipped_total[10m]) > 0
-```
-
 ### Cache node: the sources and preparations of the mount provider
 
 The mount provider holds a source from its `Prepare` to its `Release` or a `Sweep`, at most
@@ -574,8 +551,8 @@ them as for any preparation.
 | `tierstore_provider_preparing` | gauge | none | the preparations admitted that read their list or make their tree now |
 | `tierstore_provider_prepare_refused_total` | counter | none | the `Prepare` calls of a new source refused because the provider held `trees.max_sources` |
 
-The limit is shown once the node's mount provider has started, as is the limit of the queued reads
-above; a node with no `[trees]` table has neither. The preparations have no limit of their number,
+The limit is shown once the node's mount provider has started; a node with no `[trees]` table
+has none. The preparations have no limit of their number,
 so no gauge of one is shown: what bounds them is the budget of `tree_lists` above.
 
 ```promql ignore (queries need a live Prometheus)
@@ -1329,7 +1306,6 @@ its count or its refusals change (`attach_failures`, whose count falls at a deta
 | `attach_failures` | the most failures any one tree holds for its attachments, of runs and of a lookup, which keep them once between them | 1000 | the failures not kept because the tree held the limit already, once for each attachment of the tree (a failure of a path it holds is replaced, not counted) |
 | `attachments` | the attachments of runs, a tree each | 65536 | the attaches refused because the limit was reached (the control socket answers `ok: false` with the reason; an attach of a tree the run has is never refused) |
 | `control_connections` | the connections of the control socket served now, a thread each | 256 | always 0: at the limit the socket accepts no more until a connection closes, and the next waits in the backlog |
-| `prefetch_threads` | the prefetch threads that run now | 256 | the attaches with `prefetch all` whose tree was not prefetched because the limit ran (the attach was answered) |
 | `put_commits` | the commits of renames counted now, which run on a thread of their own | 256 | always 0: a rename past the limit runs on the thread of its request |
 | `put_committed` | the committed names the put directory's store shows until their TTL | 262144 | the committed names evicted, oldest first: for a commit at the limit (one and up to 16 more, never below 80 % of the limit), and at a sweep that finds more than 90 % of the limit (down to 80 %) (a commit is never refused; an evicted name is answered as an expired one) |
 | `put_dirs` | the directories the put directory has told the kernel of and neither the kernel forgot nor the put directory let go of | 65536 | the lookups of a new directory answered "not there" (`ENOENT`) and the `mkdir`s answered `EDQUOT` because the limit was held and none could go |

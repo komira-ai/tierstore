@@ -76,7 +76,7 @@ def local_cache_keys() -> List[String]:
 def trees_keys() -> List[String]:
     return _words(
         "enabled ttl ttl_max max_entries max_depth max_dir_entries max_request_bytes max_bytes "
-        "max_placements fill_concurrency prepare_concurrency max_sources prefetch_default "
+        "max_placements prepare_concurrency max_sources prefetch_default "
         "prepare_prefetch create_timeout max_failures"
     )
 

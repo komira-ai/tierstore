@@ -1,4 +1,4 @@
-//! The queue gauges of a `/metricz` text, and the bounded gauges beside their limits.
+//! The preparations gauge of a `/metricz` text, and the bounded gauges beside their limits.
 
 use std::sync::Arc;
 
@@ -13,10 +13,10 @@ use super::*;
 #[test]
 fn each_gauge_is_the_sum_of_its_series() {
     let text = "\
-# HELP tierstore_provider_prefetch_queued_bytes Heap bytes.
-# TYPE tierstore_provider_prefetch_queued_bytes gauge
-tierstore_provider_prefetch_queued_bytes 1048576
-tierstore_provider_prefetch_queued_bytes_total 5
+# HELP tierstore_provider_sources Sources.
+# TYPE tierstore_provider_sources gauge
+tierstore_provider_sources 1048576
+tierstore_provider_sources_total 5
 tierstore_provider_preparing{class=\"a\"} 3
 tierstore_provider_preparing{class=\"b\"} 4
 tierstore_cache_bytes 99
@@ -24,7 +24,6 @@ tierstore_cache_bytes 99
     assert_eq!(
         Gauges::of(text),
         Gauges {
-            queued_bytes: Some(1_048_576),
             preparing: Some(7),
             bounded: [
                 Bounded {
@@ -32,44 +31,41 @@ tierstore_cache_bytes 99
                     limit: None,
                 },
                 Bounded::default(),
-                Bounded::default(),
             ],
         }
     );
     assert_eq!(
         Gauges::of("tierstore_provider_preparing 2.0\nbroken\ntierstore_provider_preparing x\n"),
         Gauges {
-            queued_bytes: None,
             preparing: Some(2),
-            bounded: [Bounded::default(); 3],
+            bounded: [Bounded::default(); 2],
         }
     );
     assert_eq!(Gauges::of(""), Gauges::default());
 }
 
-/// Asserts that the queues are idle when every gauge is 0, and otherwise that each one that is
-/// not, or that the node does not show, is named with its value.
+/// Asserts that the node is idle when the gauge of the preparations is 0, and otherwise that it
+/// is named with its value, or as not shown if the node does not show it.
 #[test]
-fn the_queues_are_idle_when_every_gauge_is_zero() {
+fn the_node_is_idle_when_the_preparations_gauge_is_zero() {
     let idle = Gauges {
-        queued_bytes: Some(0),
         preparing: Some(0),
         ..Gauges::default()
     };
     assert_eq!(idle.idle(), Ok(()));
     let busy = Gauges {
-        queued_bytes: Some(512),
-        preparing: None,
+        preparing: Some(3),
         ..Gauges::default()
     };
+    assert_eq!(busy.idle(), Err(format!("{PREPARING} 3")));
     assert_eq!(
-        busy.idle(),
-        Err(format!("{QUEUED_BYTES} 512, {PREPARING} not shown"))
+        Gauges::default().idle(),
+        Err(format!("{PREPARING} not shown"))
     );
 }
 
 /// Asserts that the `/metricz` page of a cache node's cache, as the node renders it, shows every
-/// gauge the harness reads, each 0 while nothing is queued, so a fresh node is idle. It catches a
+/// gauge the harness reads, each 0 while nothing is under way, so a fresh node is idle. It catches a
 /// harness that waits for a gauge the node no longer shows (it would call such a node busy for
 /// ever, with `<name> not shown`), and a node that stops showing one the harness reads.
 #[tokio::test]
@@ -87,7 +83,7 @@ async fn a_fresh_node_s_own_page_shows_every_gauge_and_is_idle() {
     )
     .expect("the cache opens in its scratch directory");
     let gauges = Gauges::of(&cache.metrics());
-    assert_eq!((gauges.queued_bytes, gauges.preparing), (Some(0), Some(0)));
+    assert_eq!(gauges.preparing, Some(0));
     assert_eq!(gauges.idle(), Ok(()));
 }
 
@@ -98,9 +94,8 @@ async fn a_fresh_node_s_own_page_shows_every_gauge_and_is_idle() {
 #[test]
 fn a_bounded_gauge_is_judged_by_the_limit_the_node_shows() {
     let text = "\
-tierstore_provider_prefetch_queued_bytes 268435456
-tierstore_provider_prefetch_queued_bytes_limit 268435456
 tierstore_provider_preparing 9
+tierstore_provider_sources 16385
 tierstore_provider_sources_limit 16384
 tierstore_blocking_threads 64
 ";
@@ -108,25 +103,23 @@ tierstore_blocking_threads 64
     assert_eq!(
         gauges.bounded[0],
         Bounded {
-            value: Some(268_435_456),
-            limit: Some(268_435_456),
+            value: Some(16_385),
+            limit: Some(16_384),
         }
     );
     assert_eq!(gauges.preparing, Some(9));
     assert_eq!(gauges.bounded(PREPARING), None);
-    assert_eq!(gauges.bounded(SOURCES), None);
+    assert_eq!(gauges.bounded(SOURCES), Some(16_385));
     assert_eq!(gauges.bounded("tierstore_no_such_gauge"), None);
     assert_eq!(
         gauges.over(),
         [
-            format!("{SOURCES} not shown"),
+            format!("{SOURCES} 16385, over its limit 16384"),
             format!("{BLOCKING_THREADS}_limit not shown"),
         ]
     );
     let within = Gauges::of(
-        "tierstore_provider_prefetch_queued_bytes 0\n\
-         tierstore_provider_prefetch_queued_bytes_limit 268435456\n\
-         tierstore_provider_preparing 12\n\
+        "tierstore_provider_preparing 12\n\
          tierstore_provider_sources 3000\n\
          tierstore_provider_sources_limit 16384\n\
          tierstore_blocking_threads 12\n\

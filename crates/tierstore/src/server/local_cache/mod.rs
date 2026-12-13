@@ -162,7 +162,6 @@ mod outbox_slot;
 mod pin_set;
 mod pins;
 mod preparations;
-mod queued_reads;
 mod reconcile;
 mod rescan;
 mod revalidate;
@@ -325,7 +324,6 @@ use keep::Sent;
 use layout::{Name, name_in};
 use metrics::bump;
 pub(super) use preparations::{Preparations, Preparing, ProviderLimits};
-pub(super) use queued_reads::QueuedReads;
 use revalidate::Verdict;
 pub(super) use starts::prepare_times::Step as PrepareStep;
 pub(super) use starts::provider_unavailable::Unavailable;
@@ -470,8 +468,6 @@ pub(super) struct Inner {
     before_insert: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// The runs between request and start, and what the mounts report for `/metricz`.
     starts: starts::Starts,
-    /// The room of the reads the mount provider queues (`queued_reads`).
-    queued_reads: Arc<queued_reads::QueuedReads>,
     /// The counts of the mount provider's sources and preparations (`preparations`).
     preparations: Arc<preparations::Preparations>,
     /// The size of the put ingest's queue (`ingest_gauges`).
@@ -644,7 +640,6 @@ impl LocalCache {
             #[cfg(test)]
             before_insert: Mutex::new(None),
             starts: starts::Starts::default(),
-            queued_reads: Arc::default(),
             preparations: Arc::default(),
             ingest_gauges: Arc::default(),
             record_budget: Arc::default(),

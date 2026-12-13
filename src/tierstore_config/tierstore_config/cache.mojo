@@ -447,7 +447,6 @@ def _trees_rows() -> List[Tunable]:
     rows.append(size("max_request_bytes", 256 * MIB, KIB, GIB))
     rows.append(size("max_bytes", 32 * GIB, MIB, TIB))
     rows.append(count("max_placements", 32, 1024, 1, 1_000_000))
-    rows.append(count("fill_concurrency", 32, 8, 1, 1024))
     rows.append(count("prepare_concurrency", 32, 8, 1, 1024))
     rows.append(count("max_sources", 32, 16384, 1, 1_000_000))
     rows.append(dur("create_timeout", 120 * MS_PER_S, MS_PER_S, MS_PER_H))

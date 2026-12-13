@@ -5,8 +5,8 @@
 //! the sources' account (module `slots`): a `Prepare` of a new source past that is refused
 //! `UNAVAILABLE` with the numbers of the account, and a `Release` or a `Sweep` makes room. A
 //! preparation reads and makes its tree once its list is admitted by its bytes, in the account of
-//! the tree lists (module `lists`); the others wait in that account's queue. What a release, a sweep or a mount needs beyond the table
-//! it finds in the tree store by the source's path (module `names`), so that after a restart of
+//! the tree lists (module `lists`); the others wait in that account's queue. What a release, a
+//! sweep or a mount needs beyond the table it finds in the tree store by the source's path (module `names`), so that after a restart of
 //! this process, which empties the table, a source the agent prepared before is still mounted and
 //! released.
 //!
@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use tierstore_limits::{Lease, Resource};
 use tierstore_trees_api::provider::v1::{KeptAttempt, MountMode, Source};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 
 use super::missing::Missing;
 use super::names::{SourceId, check_name, source_of};
@@ -36,7 +36,7 @@ use super::{
 };
 use super::{lists, slots};
 use crate::server::local_cache::trees::{LifeError, PlacementId, PreparePrefetch, TreeStore};
-use crate::server::local_cache::{LocalCache, Mode, Preparations, QueuedReads, Unavailable};
+use crate::server::local_cache::{LocalCache, Mode, Preparations, Unavailable};
 use crate::{MAX_TREE_LIST_BYTES, Sleeper, TokioSleeper, TreeDigest};
 
 /// What a `Mount` of a source whose tree is lost says after the cause.
@@ -106,8 +106,6 @@ pub(super) struct Settings {
     /// interface, which a file with a provider must have); every `Prepare` and `Mount` is
     /// [`no_fs`] if not.
     pub served: bool,
-    /// The longest read of the bytes of one file.
-    pub fill_timeout: Duration,
     /// The longest a `Mount` waits for its tree.
     pub mount_wait: Duration,
     /// How long a placement lasts from its preparation, or from the last `Mount` that answered
@@ -115,18 +113,9 @@ pub(super) struct Settings {
     pub ttl: Duration,
     /// The largest sidecar read.
     pub max_list_bytes: usize,
-    /// The most bytes of heap the reads queued by every preparation together hold
-    /// ([`PREFETCH_QUEUE_BYTES`]).
-    pub max_queued_bytes: u64,
     /// The most trees remembered with no L2 sidecar ([`MOST_MISSING`](super::missing::MOST_MISSING)).
     pub most_missing: usize,
 }
-
-/// The most bytes of heap the reads queued by the preparations of the node hold together: about a
-/// hundred bytes for each file, so the reads of two or three million files. A preparation whose
-/// reads do not fit queues none, and its files are read when first opened
-/// (`local_cache/queued_reads.rs`).
-pub(super) const PREFETCH_QUEUE_BYTES: u64 = 256 << 20;
 
 /// The reason of every `Prepare` and `Mount` of a provider whose mount `mountpoint` no process of
 /// this release serves: no `fs` interface serves it (a file that loads has one, so this is the
@@ -146,11 +135,6 @@ pub(super) struct Shared {
     /// The node's cache, which the sidecars are read through.
     pub cache: LocalCache,
     pub settings: Settings,
-    /// The reads of files of every source together: `trees.fill_concurrency` at once. Closed when
-    /// the process stops, and the reads not begun are then not made.
-    pub fills: Semaphore,
-    /// The room of the reads queued, the node's (`local_cache/queued_reads.rs`).
-    pub queued: Arc<QueuedReads>,
     /// Set when the process stops: a preparation waiting for the admission of its list then
     /// fails.
     pub stop: watch::Sender<bool>,
@@ -190,8 +174,10 @@ impl Shared {
 /// The line the log has at the start of a provider: the mode of its `Prepare`.
 pub(super) fn mode_line(mode: PreparePrefetch) -> String {
     let what = match mode {
-        PreparePrefetch::Background => "Prepare reads every file of a tree in the background",
-        PreparePrefetch::None => "Prepare reads no file: each is read when first opened",
+        PreparePrefetch::Background => {
+            "Prepare asks the read path for every pack of a tree it serves"
+        }
+        PreparePrefetch::None => "Prepare asks for no pack: the first Mount of a tree opens it",
     };
     format!(
         "tierstore: mount provider: trees.prepare_prefetch = \"{}\": {what}",
@@ -201,8 +187,9 @@ pub(super) fn mode_line(mode: PreparePrefetch) -> String {
 
 impl Provider {
     /// The provider of the node whose trees are `store`, over `cache`, as the interface's `flags`
-    /// say: its placements last `trees.ttl_max`, and it reads at most `trees.fill_concurrency`
-    /// files at once, or none if `trees.prepare_prefetch` is `none`, which the log says once here.
+    /// say: its placements last `trees.ttl_max`, and `trees.prepare_prefetch` says whether
+    /// `Prepare` asks the read path for the packs of a tree it serves, which the log says once
+    /// here.
     pub(in crate::server) fn new(
         store: TreeStore,
         cache: LocalCache,
@@ -212,11 +199,9 @@ impl Provider {
         let settings = Settings {
             mountpoint: flags.mountpoint.clone(),
             served: flags.served,
-            fill_timeout: flags.fetch_timeout,
             mount_wait: MOUNT_WAIT,
             ttl: store.config().ttl_max,
             max_list_bytes: MAX_TREE_LIST_BYTES,
-            max_queued_bytes: PREFETCH_QUEUE_BYTES,
             most_missing: super::missing::MOST_MISSING,
         };
         Self::with(store, cache, settings)
@@ -237,20 +222,16 @@ impl Provider {
         settings: Settings,
         sleeper: Arc<dyn Sleeper>,
     ) -> Self {
-        let fills = Semaphore::new(store.config().fill_concurrency);
-        let (queued, counts) = (cache.queued_reads(), cache.preparations());
+        let counts = cache.preparations();
         counts.set_sources(0);
         counts.set_limits(slots::budget(&store));
         lists::adopt(&store);
-        queued.set_limit(settings.max_queued_bytes);
         let missing = Missing::new(settings.most_missing);
         let provider = Self {
             shared: Arc::new(Shared {
                 store,
                 cache,
                 settings,
-                fills,
-                queued,
                 stop: watch::channel(false).0,
                 places: AtomicU64::new(0),
                 counts,
@@ -334,10 +315,8 @@ impl Provider {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Stops the reads of files and the preparations that have not begun: the process is
-    /// stopping.
+    /// Stops the preparations that have not begun: the process is stopping.
     pub(in crate::server) fn halt(&self) {
-        self.shared.fills.close();
         self.shared.stop.send_replace(true);
     }
 

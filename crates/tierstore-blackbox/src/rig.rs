@@ -98,7 +98,7 @@ pub trait Rig {
     /// The `len` bytes of the object `key` of the upstream, read through the node's S3 front.
     async fn front_read(&mut self, key: &str, len: u64) -> Result<Vec<u8>, String>;
 
-    /// The node's queue gauges.
+    /// The node's gauges of its preparations, sources and blocking threads.
     async fn gauges(&mut self) -> Result<Gauges, String>;
 
     /// The directory the node's mount is at: the root of every directory a Mount answers and of

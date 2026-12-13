@@ -19,7 +19,7 @@
 //! - [`Case::ReleaseBurst`]: `max_placements` mounts held open, by a file of each, and
 //!   released while held: a burst of Prepares and Mounts then gets every one of its trees.
 //! - [`Case::Stall`] (T3): the upstream stalled while Prepares arrive: every bounded gauge the
-//!   node shows stays within the limit it shows, and its queues are idle and it holds no source
+//!   node shows stays within the limit it shows, and its preparations are idle and it holds no source
 //!   soon after.
 //! - [`Case::Restart`]: the node killed between a Prepare and its Mount, and started again: the
 //!   agent, asking again, gets its tree.
@@ -192,7 +192,7 @@ pub(crate) struct Params {
     /// How soon the placements must be gone after the last Release, and the places free after
     /// the Releases of the held sources (T1, T2).
     pub settle: Duration,
-    /// How soon the queues must be idle after the stall ends (T3).
+    /// How soon the preparations must be idle after the stall ends (T3).
     pub drain: Duration,
     /// The agent's budget for a tree: how long it asks again (`--mount-provider-wait`).
     pub tree_wait: Duration,
@@ -256,7 +256,7 @@ pub(crate) struct Params {
 impl Params {
     /// The numbers of the plan of the black-box tests (README.md): T1's 2,100 cycles, T2's burst
     /// of 64 past the default 1,024 placements, T3's 3,000 Prepares of a tree of 16,384 files in
-    /// 60 s over a stall of 300 s, queues idle within 120 s, places free within 60 s, the case of
+    /// 60 s over a stall of 300 s, preparations idle within 120 s, places free within 60 s, the case of
     /// errors' resident memory under idle plus 1 GiB, and the agent's budget for a tree of 120 s
     /// (`--mount-provider-wait`'s default).
     pub(crate) fn defaults() -> Self {

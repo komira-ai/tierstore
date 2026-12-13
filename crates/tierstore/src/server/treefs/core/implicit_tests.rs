@@ -85,7 +85,7 @@ fn a_lookup_reads_the_tree_and_attaches_it_with_no_run() {
     let big = child(&rig.core, ROOT, "big.bin");
     opened(&rig, big);
     assert_eq!(resolved(&rig.core, &root), ROOT);
-    assert_eq!(manifest_fills(&rig).len(), 3);
+    assert_eq!(manifest_fills(&rig), fills);
     assert_eq!(child(&rig.core, ROOT, "big.bin"), ROOT + 1);
 }
 
