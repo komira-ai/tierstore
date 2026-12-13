@@ -62,6 +62,7 @@ mod fetch_budget;
 mod fetch_limits;
 pub(in crate::server) mod leftovers;
 mod limits;
+mod pass;
 pub(crate) mod stack;
 pub(crate) mod upstream;
 mod wants_text;
