@@ -65,6 +65,9 @@ pub(crate) struct Shared {
     pub(crate) blocking: Arc<dyn Blocking>,
     /// The most requests one queue holds.
     pub(crate) queue_limit: u64,
+    /// The shedder of each resource let go of in bulk ([`Manager::shed_with`]), kept weak: a lock
+    /// of its own, so that a sweep or a room looks its resource's up without taking `inner`.
+    shedders: Mutex<BTreeMap<Resource, Weak<dyn Shedder>>>,
     /// How many times `inner` was taken (the tests that prove a path takes no lock).
     #[cfg(test)]
     pub(crate) inner_locks: AtomicU64,
@@ -82,8 +85,6 @@ pub(crate) struct Inner {
     peaks: Vec<(Resource, Peak)>,
     /// The kinds, by [`KindId`].
     kinds: Vec<Registered>,
-    /// The shedder of each resource let go of in bulk ([`Manager::shed_with`]), kept weak.
-    shedders: BTreeMap<Resource, Weak<dyn Shedder>>,
     /// The items that can be let go.
     lru: Lru,
     /// The queues of the requests that wait for room, one per resource.
@@ -185,13 +186,15 @@ impl Shared {
 
     /// Makes `shedder` the one that lets go of `resource` ([`Manager::shed_with`]).
     pub(crate) fn set_shedder(&self, resource: Resource, shedder: Weak<dyn Shedder>) {
-        self.inner().shedders.insert(resource, shedder);
+        let mut shedders = self.shedders.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = shedders.insert(resource, shedder);
     }
 
     /// The shedder of `resource`, while it is alive, copied out so that it is not called with the
     /// lock held.
     pub(crate) fn shedder(&self, resource: Resource) -> Option<Arc<dyn Shedder>> {
-        self.inner().shedders.get(&resource).and_then(Weak::upgrade)
+        let shedders = self.shedders.lock().unwrap_or_else(PoisonError::into_inner);
+        shedders.get(&resource).and_then(Weak::upgrade)
     }
 
     /// Takes dead slots off the list when they are many.
@@ -326,7 +329,6 @@ impl Builder {
                     watches: Vec::new(),
                     peaks: Vec::new(),
                     kinds: Vec::new(),
-                    shedders: BTreeMap::new(),
                     lru: Lru::new(),
                     queues: Queues::new(),
                     pools: BTreeMap::new(),
@@ -336,6 +338,7 @@ impl Builder {
                 line: Line::new(),
                 blocking: self.blocking,
                 queue_limit: self.queue_limit as u64,
+                shedders: Mutex::new(BTreeMap::new()),
                 #[cfg(test)]
                 inner_locks: AtomicU64::new(0),
             }),

@@ -47,7 +47,8 @@
 //!
 //! The manager has one mutex (its `Inner`: the list, the kinds, the budget sources, carve-outs,
 //! gauges, queues and pools; each waiting request has a small lock of its own, taken after it and
-//! under which nothing else is taken). It is always the last lock taken: a caller's locks, then a
+//! under which nothing else is taken; the table of shedders has one too, taken alone, held only
+//! to read or set an entry, and never while a shedder runs). It is always the last lock taken: a caller's locks, then a
 //! kind's locks, then the manager's. No callback runs with it held: [`Kind`]'s methods, a
 //! [`Shedder`], the gauges of [`Manager::watch`] and the [`Pressure`] callback are called after it is
 //! dropped, so each may
@@ -58,8 +59,9 @@
 //! [`Manager::note_refusal`] (the waits and refusals of a holder that bounds its users itself and
 //! reports what it saw, a semaphore or a listening socket) take none at all; so they may run under
 //! any caller's lock.
-//! [`Manager::register`], [`Manager::register_kind`], [`Manager::shed_with`],
-//! [`Manager::note_unused`], the pools and the budget changes take the manager's lock briefly. [`Manager::sweep`],
+//! [`Manager::register`], [`Manager::register_kind`], [`Manager::note_unused`], the pools and the
+//! budget changes take the manager's lock briefly; [`Manager::shed_with`] takes only the table of
+//! shedders. [`Manager::sweep`],
 //! [`Manager::make_room`] and [`Manager::reserve`] run with no lock of a caller or a kind held,
 //! and not on an async runtime's thread; [`Manager::admit`] runs its room-making on the
 //! [`Blocking`] runner it was built with.
