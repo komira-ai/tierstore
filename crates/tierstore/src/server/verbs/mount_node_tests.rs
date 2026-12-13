@@ -173,9 +173,10 @@ fn the_command_lines_and_their_exit_statuses() {
     );
 }
 
-/// Asserts the whole of a run of each verb on a node file, as the binary runs them, each verb on a
-/// runtime of its own beside the provider's: a mount of an unknown id exits 1 with `no tree <id>
-/// in this store`, and an unmount of a path never mounted exits 0.
+/// Asserts the whole of a run of each verb on a node file, as the binary runs them (the system's
+/// mount table and the watch of SIGTERM and SIGINT), each verb on a runtime of its own beside the
+/// provider's: a mount of an unknown id exits 1 with `no tree <id> in this store`, and an unmount
+/// of a path never mounted exits 0; and that the binary's verbs include both (`--help` exits 0).
 #[test]
 fn a_run_of_each_verb_on_a_node_file() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -183,22 +184,15 @@ fn a_run_of_each_verb_on_a_node_file() {
     let file = served.dir.path().join("node.toml");
     let text = node_text(&served.socket, "").replace(".tierstore/", "cas/");
     std::fs::write(&file, text).unwrap();
-    let (fake, steps) = (Fake::default(), Steps::default());
     let at = served.at();
     let config = file.to_str().unwrap();
     let path = at.to_str().unwrap();
     let id = unknown().to_string();
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let knobs = Knobs {
-        mounter: &fake,
-        sleeper: &steps,
-        stop: std::future::pending::<()>(),
-    };
-    let code = run_mount_with(
+    let code = run_mount(
         &line(&["mount", "--config", config, &id, path]),
         &mut out,
         &mut err,
-        knobs,
     );
     assert_eq!(
         format!("{code:?}"),
@@ -209,11 +203,10 @@ fn a_run_of_each_verb_on_a_node_file() {
         format!("tierstore mount: no tree {id} in this store\n")
     );
     let mut err = Vec::new();
-    let code = run_unmount_with(
+    let code = run_unmount(
         &line(&["unmount", "--config", config, path]),
         &mut out,
         &mut err,
-        &fake,
     );
     assert_eq!(
         format!("{code:?}"),
@@ -224,5 +217,72 @@ fn a_run_of_each_verb_on_a_node_file() {
         format!("tierstore unmount: unmounted {path}\n")
     );
     assert_eq!(out, b"");
+    for verb in [MOUNT, UNMOUNT] {
+        let code = super::super::super::answer(&line(&[verb, "--help"]));
+        assert_eq!(
+            format!("{code:?}"),
+            format!("{:?}", Some(std::process::ExitCode::SUCCESS)),
+            "{verb}"
+        );
+    }
     runtime.block_on(served.stop());
+}
+
+/// A writer every write of which fails.
+struct Closed;
+
+impl std::io::Write for Closed {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::Error::other("closed"))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Asserts each failure of `tierstore unmount`, by its words: a mount table that cannot be read,
+/// an unmount the system refuses (the source is then kept), a `Release` with no service to ask, and
+/// standard error closed.
+#[tokio::test]
+async fn each_failure_of_unmount_is_told() {
+    let served = Served::start("unmount-fails").await;
+    let at = served.at();
+    let shown = at.display();
+    let mut err = Vec::new();
+    let fake = Fake::unreadable_at(1);
+    assert_eq!(
+        unmount(&served.service(), &fake, &at, &mut err).await,
+        Err("cannot read the mount table: Input/output error (os error 5)".to_owned())
+    );
+
+    let dir = served.placed(&at).await;
+    let fake = Fake::refusing_unmount(16);
+    fake.mounted_before(&dir, &at);
+    assert_eq!(
+        unmount(&served.service(), &fake, &at, &mut err).await,
+        Err(format!(
+            "cannot unmount {shown}: Device or resource busy (os error 16)"
+        ))
+    );
+    assert_eq!(served.service().mount(&source_of(&at)).await.unwrap(), dir);
+
+    let nobody = Service {
+        socket: served.dir.path().join("nobody.sock"),
+    };
+    assert_eq!(
+        unmount(&nobody, &Fake::default(), &at, &mut err).await,
+        Err(format!(
+            "no mount service at {}: No such file or directory (os error 2)",
+            nobody.socket.display()
+        ))
+    );
+    assert_eq!(err, b"");
+
+    assert_eq!(
+        unmount(&served.service(), &Fake::default(), &at, &mut Closed).await,
+        Err("writing the output: closed".to_owned())
+    );
+    served.assert_released(&at).await;
+    served.stop().await;
 }

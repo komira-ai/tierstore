@@ -76,7 +76,7 @@ use tonic::Code;
 use super::mount_service::{Fault, Service};
 use super::mount_system::Mounter;
 use super::parsed;
-use super::tree::config_path;
+use super::tree::{config_path, runtime};
 use crate::server::config::{Host, PerRun, Settings};
 use crate::server::config_load::content::content_addressed_of;
 use crate::server::config_load::load;
@@ -673,11 +673,7 @@ pub(super) fn run_unmount_with(
 
 /// Runs `work` to its end on a runtime of its own.
 fn block_on<T>(work: impl Future<Output = Result<T, String>>) -> Result<T, String> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|why| format!("starting the runtime: {why}"))?
-        .block_on(work)
+    runtime()?.block_on(work)
 }
 
 /// The exit status of the verb `verb` whose result is `done`: 0, or 1 with the reason on `err`.

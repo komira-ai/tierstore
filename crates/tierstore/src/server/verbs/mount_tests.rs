@@ -24,8 +24,8 @@ use tonic::Code;
 use super::super::mount_service::{Fault, Service};
 use super::super::mount_system::Mounter;
 use super::{
-    AGAIN, AGENT, Knobs, Node, Rig as Verb, WATCH, absolute, mount, refusal, run_mount_with,
-    run_unmount_with, source_of, unmount,
+    AGAIN, AGENT, Knobs, MOUNT, Node, Rig as Verb, UNMOUNT, WATCH, absolute, mount, refusal,
+    run_mount, run_mount_with, run_unmount, run_unmount_with, source_of, unmount,
 };
 use crate::server::config::settings_from_text;
 use crate::server::config_testing::DEFAULTS;
@@ -35,6 +35,8 @@ use crate::{ContentAddressed, ContentHash, Sleeper, TreeDigest};
 
 #[path = "mount_node_tests.rs"]
 mod node;
+#[path = "mount_scripted_tests.rs"]
+mod scripted;
 
 /// A call of the fake mounter.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,8 +46,9 @@ enum Call {
 }
 
 /// What the fake mounter holds: the binds by their path, every call that changed them, the error
-/// number every bind or every unmount is refused with, if one is, and the look at the mount table
-/// (counted from 1) at which every bind is gone, as an unmount from another shell leaves it.
+/// number every bind or every unmount is refused with, if one is, the look at the mount table
+/// (counted from 1) at which every bind is gone, as an unmount from another shell leaves it, and
+/// the look at which the table cannot be read.
 #[derive(Default)]
 struct Mounts {
     at: BTreeMap<PathBuf, PathBuf>,
@@ -54,6 +57,7 @@ struct Mounts {
     refuse_unmount: Option<i32>,
     looks: usize,
     gone_at: Option<usize>,
+    unreadable_at: Option<usize>,
 }
 
 /// A mounter that keeps its binds in a table.
@@ -79,6 +83,13 @@ impl Fake {
     fn gone_at(look: usize) -> Self {
         let fake = Self::default();
         fake.0.lock().unwrap().gone_at = Some(look);
+        fake
+    }
+
+    /// A mounter whose mount table cannot be read at its `look`-th look (`EIO`).
+    fn unreadable_at(look: usize) -> Self {
+        let fake = Self::default();
+        fake.0.lock().unwrap().unreadable_at = Some(look);
         fake
     }
 
@@ -125,6 +136,9 @@ impl Mounter for Fake {
         if mounts.gone_at == Some(mounts.looks) {
             mounts.at.clear();
         }
+        if mounts.unreadable_at == Some(mounts.looks) {
+            return Err(io::Error::from_raw_os_error(5));
+        }
         Ok(mounts.at.contains_key(at))
     }
 }
@@ -133,12 +147,13 @@ impl Mounter for Fake {
 type Step = Box<dyn FnOnce() -> futures::future::BoxFuture<'static, ()> + Send>;
 
 /// A sleeper that returns at once: at its n-th wait of [`WATCH`] (the n-th look at the path), it
-/// first runs the step given for n. It counts its waits of [`AGAIN`].
+/// first runs the step given for n, and at its n-th wait of [`AGAIN`] the step given for that.
 #[derive(Default)]
 struct Steps {
     looks: Mutex<usize>,
     agains: Mutex<usize>,
     at: Mutex<BTreeMap<usize, Step>>,
+    again_at: Mutex<BTreeMap<usize, Step>>,
 }
 
 impl Steps {
@@ -153,8 +168,18 @@ impl Steps {
         self.at.lock().unwrap().insert(look, step);
     }
 
+    /// Runs `step` at the `again`-th wait of [`AGAIN`].
+    fn at_again(&self, again: usize, step: impl FnOnce() + Send + 'static) {
+        let step: Step = Box::new(move || Box::pin(async move { step() }));
+        self.again_at.lock().unwrap().insert(again, step);
+    }
+
     fn looks(&self) -> usize {
         *self.looks.lock().unwrap()
+    }
+
+    fn agains(&self) -> usize {
+        *self.agains.lock().unwrap()
     }
 }
 
@@ -162,7 +187,15 @@ impl Steps {
 impl Sleeper for Steps {
     async fn sleep(&self, duration: Duration) {
         if duration == AGAIN {
-            *self.agains.lock().unwrap() += 1;
+            let again = {
+                let mut agains = self.agains.lock().unwrap();
+                *agains += 1;
+                *agains
+            };
+            let step = self.again_at.lock().unwrap().remove(&again);
+            if let Some(step) = step {
+                step().await;
+            }
         } else {
             assert_eq!(duration, WATCH);
             let look = {
@@ -578,9 +611,12 @@ async fn a_mount_at_a_path_holding_a_tree_is_refused_naming_it() {
     served.stop().await;
 }
 
-/// Asserts that a path that does not exist, a file, a link to a directory, and a directory that
-/// is not empty are each refused naming the path; that the first three ask the service nothing (the
-/// socket here is nobody's); and that the last releases the source it prepared.
+/// Asserts that a path that does not exist, a file, a link to a directory, a path below a file,
+/// and a directory that is not empty are each refused naming the path; that the first four ask the
+/// service nothing (the socket here is nobody's); and that the last releases the source. (The
+/// tree is placed before the verb runs: a release while the provider is still placing it is
+/// finished by that preparation afterwards, so the source would not yet be released when the
+/// verb ends.)
 #[tokio::test]
 async fn a_path_that_is_not_an_empty_directory_is_refused() {
     let served = Served::start("mount-path").await;
@@ -611,9 +647,19 @@ async fn a_path_that_is_not_an_empty_directory_is_refused() {
             link.display()
         ))
     );
+    let below = file.join("inner");
+    let said = mounting(&nobody, id, &below, &fake, &steps, Arc::default()).await;
+    assert_eq!(
+        said.done,
+        Err(format!(
+            "{}: Not a directory (os error 20)",
+            below.display()
+        ))
+    );
 
     let at = served.at();
     std::fs::write(at.join("held"), b"x").unwrap();
+    served.placed(&at).await;
     let node = served.node(Duration::from_secs(3600));
     let said = mounting(&node, id, &at, &fake, &steps, Arc::default()).await;
     assert_eq!(
@@ -622,6 +668,76 @@ async fn a_path_that_is_not_an_empty_directory_is_refused() {
     );
     assert_eq!(fake.calls(), []);
     served.assert_released(&at).await;
+    served.stop().await;
+}
+
+/// A stop at the `look`-th look at the path.
+fn stop_at(steps: &Steps, look: usize) -> Arc<Notify> {
+    let stop = Arc::new(Notify::new());
+    let told = Arc::clone(&stop);
+    steps.at(look, move || told.notify_one());
+    stop
+}
+
+/// Asserts that a directory whose entries cannot be read is refused with the system's error and
+/// the source released. A user who reads a directory of mode 000 anyway (root, or one with
+/// `CAP_DAC_OVERRIDE`) cannot see this refusal, so there the test says so and skips; CI runs the
+/// tests as a user without it. (The tree is placed before the verb runs, as in
+/// `a_path_that_is_not_an_empty_directory_is_refused`.)
+#[tokio::test]
+#[expect(
+    clippy::disallowed_macros,
+    reason = "a skipped test says why on standard error (AGENTS.md T12)"
+)]
+async fn a_directory_that_cannot_be_read_is_refused_and_the_source_released() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let served = Served::start("mount-unreadable").await;
+    let (at, id) = (served.at(), served.id());
+    std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&at).is_ok() {
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("skipped: this user reads a directory of mode 000, so it is never refused");
+        served.stop().await;
+        return;
+    }
+    served.placed(&at).await;
+    let (fake, steps) = (Fake::default(), Steps::default());
+    let stop = stop_at(&steps, 1);
+    let node = served.node(Duration::from_secs(3600));
+    let said = mounting(&node, id, &at, &fake, &steps, stop).await;
+    std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        said.done,
+        Err(format!("{}: Permission denied (os error 13)", at.display()))
+    );
+    assert_eq!(fake.calls(), []);
+    served.assert_released(&at).await;
+    served.stop().await;
+}
+
+/// Asserts that a mount table that cannot be read ends the mount with the system's error: before
+/// anything is prepared, nothing is taken; at a look at the path, and after a renewal that failed,
+/// the bind is removed and the source released.
+#[tokio::test]
+async fn a_mount_table_that_cannot_be_read_ends_the_mount() {
+    let served = Served::start("mount-table").await;
+    let (at, id) = (served.at(), served.id());
+    let node = served.node(3 * WATCH);
+    let unreadable = "cannot read the mount table: Input/output error (os error 5)".to_owned();
+    let mounted = [
+        Call::Bind(dir_of(&at), at.clone()),
+        Call::Unmount(at.clone()),
+    ];
+    // Looks at the table: before the mount, at the first look at the path, after the renewal.
+    for (look, calls) in [(1, &[][..]), (2, &mounted[..]), (3, &mounted[..])] {
+        let (fake, steps) = (Fake::unreadable_at(look), Steps::default());
+        let (service, source) = (served.service(), source_of(&at));
+        steps.at_async(1, async move { service.release(&source).await.unwrap() });
+        let said = mounting(&node, id, &at, &fake, &steps, Arc::default()).await;
+        assert_eq!(said.done, Err(unreadable.clone()), "look {look}");
+        assert_eq!(fake.calls(), calls, "look {look}");
+        served.assert_released(&at).await;
+    }
     served.stop().await;
 }
 

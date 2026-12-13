@@ -1,10 +1,11 @@
 //! The mount table as `tierstore mount` reads it: the mount point of each line, its escapes undone.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 
-use super::mount_points;
 #[cfg(target_os = "linux")]
 use super::{Mounter as _, System};
+use super::{mount_points, read_only_bind};
 
 /// Asserts that the mount point is the fifth field of each line of a `mountinfo` table, with the
 /// kernel's octal escapes of a space, a tab, a new line and a backslash undone, and that a `\` not
@@ -41,4 +42,49 @@ fn the_linux_mounter_finds_no_mount_at_a_plain_directory_and_refuses_what_it_can
     assert!(System.unmount(dir.path()).is_err());
     assert!(System.bind(&dir.path().join("absent"), dir.path()).is_err());
     assert!(!System.mounted(dir.path()).unwrap());
+}
+
+/// Asserts the steps of a read-only bind: a bind refused is the error with nothing more done; a
+/// remount refused removes the bind (detaches it) and is the error, also when the detach fails; a
+/// remount taken is the read-only bind, never detached.
+#[test]
+fn a_bind_whose_remount_is_refused_is_removed_before_the_error_is_given() {
+    let steps = RefCell::new(Vec::new());
+    let step = |name: &'static str, answer: Result<(), &'static str>| {
+        let steps = &steps;
+        move || {
+            steps.borrow_mut().push(name);
+            answer
+        }
+    };
+    let bound = read_only_bind(
+        step("bind", Err("EPERM")),
+        step("remount", Ok(())),
+        step("detach", Ok(())),
+    );
+    assert_eq!((bound, steps.take()), (Err("EPERM"), vec!["bind"]));
+    let bound = read_only_bind(
+        step("bind", Ok(())),
+        step("remount", Err("EINVAL")),
+        step("detach", Ok(())),
+    );
+    assert_eq!(
+        (bound, steps.take()),
+        (Err("EINVAL"), vec!["bind", "remount", "detach"])
+    );
+    let bound = read_only_bind(
+        step("bind", Ok(())),
+        step("remount", Err("EINVAL")),
+        step("detach", Err("EBUSY")),
+    );
+    assert_eq!(
+        (bound, steps.take()),
+        (Err("EINVAL"), vec!["bind", "remount", "detach"])
+    );
+    let bound = read_only_bind(
+        step("bind", Ok(())),
+        step("remount", Ok(())),
+        step("detach", Ok(())),
+    );
+    assert_eq!((bound, steps.take()), (Ok(()), vec!["bind", "remount"]));
 }

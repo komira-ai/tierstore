@@ -75,6 +75,20 @@ fn unescaped(field: &str) -> PathBuf {
     PathBuf::from(std::ffi::OsString::from_vec(out))
 }
 
+/// A bind made with `bind` and then made read-only with `remount`: a bind whose remount fails is
+/// writable, so it does not stay, and is removed with `detach` before the remount's error is given.
+#[cfg(any(target_os = "linux", test))]
+fn read_only_bind<E>(
+    bind: impl FnOnce() -> Result<(), E>,
+    remount: impl FnOnce() -> Result<(), E>,
+    detach: impl FnOnce() -> Result<(), E>,
+) -> Result<(), E> {
+    bind()?;
+    remount().inspect_err(|_| {
+        let _ = detach();
+    })
+}
+
 /// The bind mounts of Linux.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, Default)]
@@ -84,14 +98,11 @@ pub(super) struct System;
 impl Mounter for System {
     fn bind(&self, from: &Path, at: &Path) -> io::Result<()> {
         use rustix::mount::{MountFlags, UnmountFlags, mount_bind, mount_remount, unmount};
-        mount_bind(from, at)?;
         let flags = MountFlags::BIND | MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV;
-        if let Err(why) = mount_remount(at, flags, "") {
-            // The bind is writable until the remount: it does not stay.
-            let _ = unmount(at, UnmountFlags::DETACH);
-            return Err(why.into());
-        }
-        Ok(())
+        let bind = || mount_bind(from, at);
+        let remount = || mount_remount(at, flags, "");
+        let detach = || unmount(at, UnmountFlags::DETACH);
+        Ok(read_only_bind(bind, remount, detach)?)
     }
 
     fn unmount(&self, at: &Path) -> io::Result<()> {
