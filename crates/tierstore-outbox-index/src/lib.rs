@@ -9,7 +9,9 @@
 //!
 //! - **Reads and listings** (8.1): [`OutboxIndex::lookup`] gives a key's newest record, a live put
 //!   or a tombstone; [`OutboxIndex::range`] walks the keys under a prefix in key order, so a listing
-//!   can merge them into the upstream's pages.
+//!   can merge them into the upstream's pages; [`OutboxIndex::records_under`] counts the records
+//!   not passed under a prefix, what a node says of a claimable prefix
+//!   (`docs/design/write-behind-ownership.md` 4.2 and 7).
 //! - **Tombstones** (6.3, 7.5): a delete record stays in the index, and a key's lookup answers
 //!   [`Lookup::Tombstone`], until the delete itself passes (the upstream acknowledged it).
 //! - **The bound** (6.3, 7.3): [`OutboxIndex::insert`], the path of a new write-behind put or

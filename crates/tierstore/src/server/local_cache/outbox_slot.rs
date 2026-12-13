@@ -29,9 +29,10 @@ use std::sync::Arc;
 use tierstore_limits::Manager;
 use tokio::sync::Notify;
 
-use super::{Disk, LocalCache, Mode};
+use super::{Disk, LocalCache, Mode, locked as lock};
 use crate::server::config::fs::volume_of;
 use crate::server::outbox::LaneError;
+use crate::server::outbox::claims::{BootClock, HandedClaim, MAX_CLAIMS};
 use crate::server::outbox::files::{DirLaneFiles, LaneFiles};
 use crate::server::outbox::node::{OpenPrefix, Outbox};
 use crate::{Backend, SystemClock, TokioSleeper, blocking};
@@ -106,17 +107,42 @@ impl LocalCache {
         )?;
         let files: Arc<dyn LaneFiles> = Arc::new(DirLaneFiles::new(settings.path.clone()));
         let upstream: Arc<dyn Backend> = Arc::new(self.clone());
+        // The claim objects are read and written with conditions this cache does not pass on: on
+        // its upstream itself.
+        let store = Arc::clone(&self.inner.upstream);
         let opened = blocking::work(move || {
             let (clock, sleeper) = (Arc::new(SystemClock), Arc::new(TokioSleeper));
             Outbox::open(files, &settings, upstream, clock, sleeper, manager)
+                .map(|outbox| outbox.with_claims(store, Arc::new(BootClock)))
         })
         .await;
         let outbox = opened.map_err(|error| LaneError::Dir {
             source: std::io::Error::other(error.to_string()),
         })??;
+        outbox.adopt_claims(self.take_handed_claims());
         // Refused, and said on stderr, when the cache handed its lock over or lost it meanwhile.
         let _ = self.attach_outbox(Arc::new(outbox));
         Ok(())
+    }
+
+    /// Keeps the claims a hand-over passed on (`handoff::written`) for the outbox this cache opens
+    /// when it takes the lock: at most [`MAX_CLAIMS`].
+    pub(in crate::server) fn keep_handed_claims(&self, handed: Vec<HandedClaim>) {
+        let mut kept = lock(&self.inner.handed_claims);
+        let room = MAX_CLAIMS.saturating_sub(kept.len());
+        kept.extend(handed.into_iter().take(room));
+    }
+
+    /// The claims a hand-over passed on, taken.
+    fn take_handed_claims(&self) -> Vec<HandedClaim> {
+        std::mem::take(&mut *lock(&self.inner.handed_claims))
+    }
+
+    /// The live claims of this cache's outbox, with their deadlines: what a hand-over passes on.
+    pub(in crate::server) fn handed_claims(&self) -> Vec<HandedClaim> {
+        self.outbox()
+            .map(|outbox| outbox.claims().handed())
+            .unwrap_or_default()
     }
 
     /// Runs the outbox of the settings until `halt` is notified: once the cache holds its lock it

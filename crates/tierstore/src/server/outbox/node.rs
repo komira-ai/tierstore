@@ -48,9 +48,15 @@
 //!   records, the records not passed and the counts of section 10 are read through [`view`].
 //! - **The report.** With a `state_prefix`, [`Outbox::run`] writes the node's report under it as
 //!   it changes ([`super::report`]).
+//! - **Claims** (`docs/design/write-behind-ownership.md`, slice C1; [`claimed`]). Under an open
+//!   prefix with claim segments a write goes behind only while the node holds a live claim on the
+//!   key's claimable prefix ([`super::claims`]): the claim is looked at when the write takes its
+//!   slot, and again as its trailer is written; a record whose trailer finds it gone ends void, and
+//!   its body is read back from its lane once to be written through ([`Wrote::Void`]).
 
 mod bodies;
 mod bounds;
+mod claimed;
 mod counted;
 mod disk;
 mod ledger;
@@ -73,9 +79,10 @@ use tierstore_outbox_index::{
 };
 use tokio::sync::Notify;
 
+use super::claims::{BootClock, Claims};
 use super::files::{LaneFiles, LaneName};
 use super::format::{Header, Kind, Level, WriteMode};
-use super::lanes::{LaneConfig, Lanes, Stored};
+use super::lanes::{Ended, LaneConfig, Lanes, Stored};
 use super::replay::Replay;
 use super::{LaneError, lock};
 
@@ -117,6 +124,7 @@ pub(crate) enum Reserve {
 }
 
 pub(crate) use bounds::{Through, held_back};
+pub(crate) use claimed::{Gate, VoidRecord, Wrote};
 
 /// The charge of one write on its way, a record and its framing: given back when it is dropped;
 /// once its record is committed, the record is counted among those not yet passed and its bytes
@@ -125,6 +133,8 @@ pub(crate) struct Slot {
     shared: Arc<Shared>,
     used: bool,
     charge: Option<Lease>,
+    /// The claim the write was taken under, which its trailer looks at again.
+    gate: Gate,
 }
 
 impl Drop for Slot {
@@ -479,6 +489,8 @@ pub(crate) struct Outbox {
     replayed: Mutex<Option<Replayed>>,
     /// The writer of the report, once the loop has read the last report.
     writer: tokio::sync::Mutex<Option<super::report::Writer>>,
+    /// The node's claims (`docs/design/write-behind-ownership.md` 4.2).
+    claims: Arc<Claims>,
 }
 
 impl Outbox {
@@ -611,6 +623,12 @@ impl Outbox {
                 replay.below_floor
             );
         }
+        let claims = Claims::new(
+            settings.node.clone(),
+            settings.state_prefix.clone(),
+            Arc::clone(&upstream),
+            Arc::new(BootClock),
+        );
         let replayed = settings.state_prefix.as_ref().map(|_| Replayed {
             floor: replay.floor,
             seqs: replay
@@ -635,6 +653,7 @@ impl Outbox {
             retry: (settings.copier.retry_min, settings.copier.retry_max),
             replayed: Mutex::new(replayed),
             writer: tokio::sync::Mutex::new(None),
+            claims: Arc::new(claims),
         })
     }
 
@@ -651,12 +670,13 @@ impl Outbox {
 
     /// Writes a put of `key` behind, of the body `body` of `len` bytes if the request declared
     /// it, as `behind` says; create-only for `create_only`. Answered once the record is in its
-    /// lane (`page`) or synced (`disk`).
+    /// lane (`page`) or synced (`disk`); or void, when its trailer finds the claim it was taken
+    /// under gone, with its body in its lane to be written through ([`Wrote::Void`]).
     ///
     /// # Errors
     /// [`Error::AlreadyExists`] for a create-only put of a key with a live record, the body's own
     /// error (the record is then void), or a failure of the lanes.
-    pub(crate) async fn put(
+    pub(crate) async fn put_or_void(
         &self,
         slot: Slot,
         behind: &Behind,
@@ -664,7 +684,7 @@ impl Outbox {
         create_only: bool,
         len: Option<u64>,
         mut body: PartBody<'_>,
-    ) -> Result<Written, Error> {
+    ) -> Result<Wrote, Error> {
         if create_only && matches!(self.lookup_raw(key), Some(Lookup::Live { .. })) {
             return Err(Error::AlreadyExists(key.to_owned()));
         }
@@ -697,24 +717,20 @@ impl Outbox {
             };
             writer = joined(blocking::work(move || writer.write(&bytes).map(|()| writer)).await)?;
         }
-        let stored = self.commit(writer, slot, header, behind).await?;
-        Ok(Written {
-            seq: stored.seq,
-            sha256: hex::encode(stored.sha256),
-        })
+        self.commit(writer, slot, header, behind).await
     }
 
     /// Writes a delete of `key` behind, as `behind` says: the key reads as absent from now on,
-    /// and the copier deletes it upstream after its earlier records.
+    /// and the copier deletes it upstream after its earlier records; or void, as a put is.
     ///
     /// # Errors
     /// A failure of the lanes.
-    pub(crate) async fn delete(
+    pub(crate) async fn delete_or_void(
         &self,
         slot: Slot,
         behind: &Behind,
         key: &str,
-    ) -> Result<Written, Error> {
+    ) -> Result<Wrote, Error> {
         let header = Header {
             kind: Kind::Delete,
             level: behind.level,
@@ -726,11 +742,7 @@ impl Outbox {
         let lanes = self.lanes().await?;
         let begin = header.clone();
         let writer = joined(blocking::wait(move || lanes.begin(&begin)).await)?;
-        let stored = self.commit(writer, slot, header, behind).await?;
-        Ok(Written {
-            seq: stored.seq,
-            sha256: hex::encode(stored.sha256),
-        })
+        self.commit(writer, slot, header, behind).await
     }
 
     async fn lanes(&self) -> Result<Arc<OutboxLanes>, Error> {
@@ -739,28 +751,47 @@ impl Outbox {
     }
 
     /// Commits the record `writer` wrote: into the index and the copier as its trailer is
-    /// written, then, for `disk`, through the group commit.
+    /// written, then, for `disk`, through the group commit; or void, if the claim its slot was
+    /// taken under is not live as its trailer is written, with its lane file held for the read of
+    /// its body.
     async fn commit(
         &self,
         writer: super::lanes::RecordWriter<Arc<dyn LaneFiles>>,
         mut slot: Slot,
         header: Header,
         behind: &Behind,
-    ) -> Result<Stored, Error> {
+    ) -> Result<Wrote, Error> {
         let (shared, copier) = (Arc::clone(&self.shared), Arc::clone(&self.copier));
+        let claims = Arc::clone(&self.claims);
         let group = copy_group(Some(&behind.open), &header.group);
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let gate = std::mem::replace(&mut slot.gate, Gate::Free);
         let committed = blocking::wait(move || {
-            let done = writer.commit_with(|stored| {
-                shared.committed(&copier, &mut slot, &header, group, stored);
-            });
+            let done = writer.commit_gated(
+                || claimed::is_live(&claims, &gate),
+                |stored, live| {
+                    if live {
+                        shared.committed(&copier, &mut slot, &header, group, stored);
+                    } else {
+                        shared.hold_file(stored.at.file);
+                    }
+                },
+            );
             // The first writer told of a failed sync reads back what it may have cost (6.2), on
             // this thread, which finishes it even if the writer goes away; it logs where the
             // writer would.
             if let Err(LaneError::SyncFailed { .. }) = &done {
                 tracing::dispatcher::with_default(&dispatch, || shared.lose_unread(&copier));
             }
-            done
+            // A void record's hold on its lane file becomes its pin here, on this thread, so the
+            // hold is let go with the answer even when the request has gone away meanwhile.
+            done.map(|ended| match ended {
+                Ended::Live(stored) => Wrote::Behind(Written {
+                    seq: stored.seq,
+                    sha256: hex::encode(stored.sha256),
+                }),
+                Ended::Void(stored) => Wrote::Void(VoidRecord::of(&shared, stored)),
+            })
         })
         .await;
         joined(committed)

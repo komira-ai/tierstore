@@ -2,7 +2,7 @@
 //! 7.5 and 8.1; slice 5 of section 16).
 //!
 //! A `PUT` that streams its body (plain or create-only, not a copy, a part or an `If-Match` swap)
-//! and a `DELETE` of an object go behind when [`ack::behind_of`] says so and the outbox takes
+//! and a `DELETE` of an object go behind when [`ack::route_of`] says so and the outbox takes
 //! them ([`Outbox::reserve`]): the put is answered `200` with the `ETag` of its SHA-256, the delete
 //! `204`, each naming in `x-tierstore-ack` the level asked for. A create-only put of a key with a
 //! live record is `412`, answered from the index. A write the outbox does not take goes through,
@@ -31,6 +31,13 @@
 //! while the upstream refuses the copies any write behind, is `503 SlowDown` with `Retry-After`,
 //! naming the limit; nothing of it is stored.
 //!
+//! Under an open prefix with claim segments (`docs/design/write-behind-ownership.md` 4.2; slice
+//! C1) a write goes behind only while the node holds a live claim on its key's claimable prefix.
+//! Without one, or for a key with none, it goes through as a write at `hot` does, after its
+//! barrier, answered at the node's level. A write whose trailer finds the claim gone is void: a
+//! put's body is read back once from its lane and written through after its barrier, and a delete
+//! is sent through after it, each answered at the node's level.
+//!
 //! A `GET` or `HEAD` asks the outbox first: a live record is served from its lane, whole or by
 //! range, with its SHA-256 as the `ETag`, its conditions judged against it, and its level in
 //! `x-tierstore-ack`; a delete not yet passed is `404`, whatever the upstream holds.
@@ -52,10 +59,10 @@ use super::{
 use crate::outbox_copier::Scope;
 use crate::server::Server;
 use crate::server::outbox::node::barrier::GaveUp;
-use crate::server::outbox::node::{Found, Outbox, Reserve, Slot, held_back};
+use crate::server::outbox::node::{Found, Outbox, Reserve, Slot, VoidRecord, Wrote, held_back};
 use crate::server::reply::{Answer, S3Error, answer};
 use crate::server::request::{BoxError, Check, Query, Reader, Refused, Target, header, pieces};
-use crate::{Error, Window};
+use crate::{BodyDigests, Error, PutClaim, PutKind, Window};
 
 /// A write the outbox took: where it goes, and its place.
 pub(super) struct Taken {
@@ -85,6 +92,23 @@ pub(in crate::server) fn not_owner(key: &str, prefix: &str) -> Error {
     Error::SlowDown(format!(
         "{key} is under {prefix}, which only the process that holds the cache lock writes; this one does not hold it"
     ))
+}
+
+/// Waits at the barrier of `key` in `outbox`: until the records of its order group, and of the
+/// key, committed before now have passed.
+///
+/// # Errors
+/// `503 SlowDown` when the barrier gives up.
+pub(in crate::server) async fn through_after_barrier(
+    outbox: &Outbox,
+    key: &str,
+) -> Result<(), S3Error> {
+    let wait = outbox.barrier_wait();
+    let scope = Scope::Group(outbox.group_of(key));
+    let waited = outbox
+        .barrier(&scope, Some(key), outbox.arrived(), wait)
+        .await;
+    waited.map(drop).map_err(|gave| gave_up(key, &gave, wait))
 }
 
 impl Server {
@@ -211,17 +235,23 @@ impl Server {
         refuse_unstorable(key)?;
         let _permit = self.admit(len, None).await?;
         let Taken { write, slot } = taken;
+        let claim = (!create_only).then(|| check.claim());
         let refused = Refused::default();
         let body = pieces(reader, check, refused.clone());
         let behind = &write.behind;
         let put = write
             .outbox
-            .put(slot, behind, key, create_only, len, body)
+            .put_or_void(slot, behind, key, create_only, len, body)
             .await;
         if let Some(error) = refused.take() {
             return Err(error);
         }
-        let written = put.map_err(S3Error::from)?;
+        let written = match put.map_err(S3Error::from)? {
+            Wrote::Behind(written) => written,
+            Wrote::Void(void) => {
+                return self.put_void(&write.outbox, key, void, claim).await;
+            }
+        };
         let headers = [
             ("etag", format!("\"{}\"", written.sha256)),
             (HEADER, level_name(behind.level).to_owned()),
@@ -229,16 +259,50 @@ impl Server {
         Ok(answer(StatusCode::OK, &headers, Bytes::new()))
     }
 
+    /// Writes through the put of `key` whose record ended void at its trailer, its claim gone
+    /// (`docs/design/write-behind-ownership.md` 4.2): after its barrier, as a write at `hot` is,
+    /// with its body read back once from its lane and checked against its SHA-256 as it streams,
+    /// never held whole; replacing the key with `claim` (the tags the request named), or
+    /// create-only without one. Answered as a write through is, at the level the node's writes
+    /// reach.
+    async fn put_void(
+        &self,
+        outbox: &Outbox,
+        key: &str,
+        void: VoidRecord,
+        claim: Option<PutClaim>,
+    ) -> Result<Answer, S3Error> {
+        through_after_barrier(outbox, key).await?;
+        let len = Some(void.len());
+        let digests = BodyDigests {
+            md5: None,
+            sha256: Some(void.sha256()),
+            write_token: None,
+        };
+        let kind = claim.as_ref().map_or(PutKind::Creates, PutKind::Replaces);
+        let backend = self.backend.as_ref();
+        let put = backend.put_stream_digested(key, len, void.body(), kind, digests);
+        let answered = put.await.map_err(S3Error::from)?;
+        Ok(super::landed::answer_put(backend, key, answered).await)
+    }
+
+    /// Deletes through `key`, whose delete record ended void at its trailer, its claim gone: after
+    /// its barrier, as a write at `hot` is.
+    async fn delete_void(&self, outbox: &Outbox, key: &str) -> Result<Answer, S3Error> {
+        through_after_barrier(outbox, key).await?;
+        self.backend.delete(key).await.map_err(S3Error::from)?;
+        Ok(answer(StatusCode::NO_CONTENT, &[], Bytes::new()))
+    }
+
     /// Writes the delete of `key` into the outbox: `204`, as a delete through is.
     pub(super) async fn delete_behind(&self, key: &str, taken: Taken) -> Result<Answer, S3Error> {
         refuse_reserved(key)?;
         let Taken { write, slot } = taken;
         let behind = &write.behind;
-        write
-            .outbox
-            .delete(slot, behind, key)
-            .await
-            .map_err(S3Error::from)?;
+        let deleted = write.outbox.delete_or_void(slot, behind, key).await;
+        if let Wrote::Void(_) = deleted.map_err(S3Error::from)? {
+            return self.delete_void(&write.outbox, key).await;
+        }
         let headers = [(HEADER, level_name(behind.level).to_owned())];
         Ok(answer(StatusCode::NO_CONTENT, &headers, Bytes::new()))
     }
