@@ -13,7 +13,7 @@ pub(super) mod facts;
 use super::cli::Cli;
 use super::config::{ConfigError, File, KEYS, PerRun, Settings, invalid, settings};
 use super::config_syntax::{find_secret, syntax};
-use super::config_unknown::announce_unknown_keys;
+use super::config_unknown::{announce_unknown_keys, unknown_key_warnings};
 
 /// The settings of the TOML `text`, with the knobs of this run.
 ///
@@ -67,6 +67,25 @@ impl Cli {
     /// The refusal of a file that is not one of this format, or is the file of a cache node.
     pub fn from_config_text(text: &str) -> Result<Self, ConfigError> {
         from_text(text, PerRun::default())
+    }
+
+    /// What the loader says of a configuration file of any shape (a storage node's, a cache
+    /// node's, ...), given as its text, with the knobs of the run at their defaults: the refusal a
+    /// start makes of the file before it reads anything else, or else the warning a start prints
+    /// for each key the file has that this release does not know, in the order a start prints
+    /// them (`tierstore: config key server.new_knob is not known to this release and is ignored`),
+    /// none for a file it knows all of. Nothing is read of the files it names, so the checks of
+    /// `--check-config` that read them (the key files, the TLS files) and those of the relations
+    /// between keys (the water marks, the heartbeat) are not made: the runner of the TOML blocks
+    /// of the documentation (crates/tierstore-docs) calls it on files whose key files are not
+    /// there.
+    ///
+    /// # Errors
+    /// The refusal of a file that is not one of this format, as a start gives it.
+    pub fn check_config_text(text: &str) -> Result<Vec<String>, ConfigError> {
+        let table: toml::Table = toml::from_str(text).map_err(|e| syntax(text, &e))?;
+        settings_from_text(text, PerRun::default())?;
+        Ok(unknown_key_warnings(&table))
     }
 }
 
@@ -167,3 +186,7 @@ impl Settings {
         self
     }
 }
+
+#[cfg(test)]
+#[path = "config_load_tests.rs"]
+mod tests;

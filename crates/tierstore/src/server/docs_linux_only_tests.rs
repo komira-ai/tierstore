@@ -1,5 +1,5 @@
 use super::super::{check, code, parse, read_docs, said, with_appended};
-use super::{LINUX_ONLY, OFF_LINUX_REFUSAL, judged};
+use super::{OFF_LINUX_REFUSAL, judged, turns_put_on};
 use crate::server::config_testing::{DEFAULTS, loads};
 
 /// A whole file that turns the put directory on, as the page's example does: the `fs` interface is
@@ -40,11 +40,11 @@ fn refused(why: &str) -> Result<(), String> {
     Err(why.to_owned())
 }
 
-/// Asserts that an unmarked ```` ```toml ```` file must load on every system: taken it is no
-/// problem, and refused it is, with the loader's words, the put refusal off Linux included (the
-/// fault of the put example before it was marked).
+/// Asserts that a file that does not turn the put directory on must load on every system: taken
+/// it is no problem, and refused it is, with the loader's words, the put refusal off Linux
+/// included.
 #[test]
-fn an_unmarked_file_must_load_everywhere() {
+fn a_file_without_the_put_directory_must_load_everywhere() {
     for on_linux in [true, false] {
         assert_eq!(judged(Ok(()), false, on_linux), None);
         assert_eq!(
@@ -58,8 +58,8 @@ fn an_unmarked_file_must_load_everywhere() {
     );
 }
 
-/// Asserts that on Linux a file marked `toml linux` must load: any refusal is a problem, the put
-/// refusal too (the loader never gives it on Linux).
+/// Asserts that on Linux a file that turns the put directory on must load: any refusal is a
+/// problem, the put refusal too (the loader never gives it on Linux).
 #[test]
 fn a_linux_file_must_load_on_linux() {
     assert_eq!(judged(Ok(()), true, true), None);
@@ -69,14 +69,14 @@ fn a_linux_file_must_load_on_linux() {
     );
 }
 
-/// Asserts that off Linux a file marked `toml linux` must be refused with exactly the put
-/// refusal: the message with a word more before or after it, or another message, is a problem, and
-/// a file the loader takes is a problem (the mark is stale).
+/// Asserts that off Linux a file that turns the put directory on must be refused with exactly the
+/// put refusal: the message with a word more before or after it, or another message, is a problem,
+/// and a file the loader takes is a problem (the page's word that it is Linux's alone is stale).
 #[test]
 fn a_linux_file_must_be_refused_off_linux_for_the_put_directory_alone() {
     assert_eq!(judged(refused(OFF_LINUX_REFUSAL), true, false), None);
-    let other = "the loader refuses the file marked `toml linux` off Linux, and not for the put \
-                 directory: ";
+    let other = "the loader refuses the file that turns the put directory on off Linux, and not \
+                 for the put directory: ";
     for why in [
         "interface[1].params.put.stage_dir: must be an absolute path".to_owned(),
         format!("{OFF_LINUX_REFUSAL} "),
@@ -91,9 +91,9 @@ fn a_linux_file_must_be_refused_off_linux_for_the_put_directory_alone() {
     assert_eq!(
         judged(Ok(()), true, false).as_deref(),
         Some(
-            "the loader takes the file marked `toml linux` off Linux, where it must refuse it \
-             with: interface[1].params.put.enabled: the put directory is served by the FUSE \
-             frontend (Linux) alone in this release"
+            "the loader takes the file that turns the put directory on off Linux, where it must \
+             refuse it with: interface[1].params.put.enabled: the put directory is served by the \
+             FUSE frontend (Linux) alone in this release"
         )
     );
 }
@@ -117,10 +117,10 @@ fn the_refusal_is_the_loaders_and_the_put_file_is_judged_by_it() {
     assert_eq!(judged(loads(PUT_FILE, DEFAULTS), true, on_linux), None);
 }
 
-/// Asserts that the put example of the configuration page is marked `toml linux`, so it is the
-/// block the check judges by this system.
+/// Asserts that the put example of the configuration page is the one block of it that turns the
+/// put directory on, so it is the block the check judges by this system.
 #[test]
-fn the_put_example_of_the_page_is_marked_linux() {
+fn the_put_example_of_the_page_is_the_linux_file() {
     let docs = read_docs();
     let page = docs
         .iter()
@@ -131,7 +131,7 @@ fn the_put_example_of_the_page_is_marked_linux() {
         .into_iter()
         .filter(|b| b.linux_only())
         .collect();
-    assert_eq!(marked.len(), 1, "the blocks marked {LINUX_ONLY}");
+    assert_eq!(marked.len(), 1, "the blocks that turn the put directory on");
     assert!(
         marked[0]
             .body
@@ -139,13 +139,13 @@ fn the_put_example_of_the_page_is_marked_linux() {
     );
 }
 
-/// Asserts that the checker of the pages judges a block marked `toml linux`: the put file is no
-/// problem on this system, a file the loader refuses for a fault of its `put` params (a relative
-/// `stage_dir`, refused before the system is looked at) is found on every system, and the keys of
-/// a marked block are checked as those of any TOML block are.
+/// Asserts that the checker of the pages judges a block that turns the put directory on: the put
+/// file is no problem on this system, a file the loader refuses for a fault of its `put` params (a
+/// relative `stage_dir`, refused before the system is looked at) is found on every system, and the
+/// keys of such a block are checked as those of any TOML block are.
 #[test]
-fn the_checker_judges_a_block_marked_linux() {
-    let fenced = |body: &str| format!("\n```{LINUX_ONLY}\n{body}```\n");
+fn the_checker_judges_a_block_that_turns_the_put_directory_on() {
+    let fenced = |body: &str| format!("\n```toml\n{body}```\n");
     let problems = check(
         &with_appended("configuration.md", &fenced(PUT_FILE)),
         &code(),
@@ -172,4 +172,20 @@ fn the_checker_judges_a_block_marked_linux() {
         said(&problems, "params.ownerr is not a key"),
         "{problems:?}"
     );
+}
+
+/// Asserts what turns the put directory on: an `[[interface]]` entry with `params.put.enabled =
+/// true`, the second as the first; not `enabled = false`, not a `put` table without the key, not
+/// a file without interfaces, and not text that is not TOML.
+#[test]
+fn a_file_turns_the_put_directory_on_by_its_enabled_put_params() {
+    assert!(turns_put_on(PUT_FILE));
+    let first = "[[interface]]\ntype = \"fs\"\n[interface.params.put]\nenabled = true\n";
+    assert!(turns_put_on(first));
+    assert!(!turns_put_on(
+        &PUT_FILE.replace("enabled   = true", "enabled   = false")
+    ));
+    assert!(!turns_put_on(&PUT_FILE.replace("enabled   = true\n", "")));
+    assert!(!turns_put_on("[server]\nbucket = \"cas\"\n"));
+    assert!(!turns_put_on("[[interface]\n"));
 }

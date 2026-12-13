@@ -33,6 +33,8 @@ pub mod release;
 pub mod sums;
 
 #[cfg(test)]
+mod install_claims_tests;
+#[cfg(test)]
 mod install_pages;
 #[cfg(test)]
 mod testdir;

@@ -1,10 +1,11 @@
 //! The examples of the operator guide run through the real configuration loader.
 //!
-//! Every ```` ```toml ```` block of the landing page of the docs (`docs/index.md`), of each
-//! example (`docs/examples/*.md`) and of the configuring guide (`docs/configure.md`) is a whole file, and must load as the start loads it, into the
-//! shape the page says it is. `docs_tests` holds the same pages to the code for flags, keys and
-//! links; this holds the files themselves, so an example cannot go stale when a rule of the loader
-//! changes.
+//! Every ```` ```toml ```` block that is not a fragment, on the landing page of the docs
+//! (`docs/index.md`), each example (`docs/examples/*.md`), each page of the cookbook
+//! (`docs/cookbook/*.md`) and the configuring guide (`docs/configure.md`), is a whole file, and
+//! must load as the start loads it, into the shape the page says it is. `docs_tests` holds the
+//! same pages to the code for flags, keys and links; this holds the files themselves, so an
+//! example cannot go stale when a rule of the loader changes.
 
 use std::path::Path;
 
@@ -27,6 +28,11 @@ const PAGES: &[(&str, &[Shape])] = &[
     ("examples/directory-as-bucket.md", &[Shape::Storage]),
     ("examples/cache-in-front-of-s3.md", &[Shape::Cache]),
     ("examples/cache-hot-cold.md", &[Shape::Combined]),
+    ("cookbook/ci-cache.md", &[Shape::Storage]),
+    ("cookbook/create-only-puts.md", &[Shape::Storage]),
+    ("cookbook/multipart-upload.md", &[Shape::Storage]),
+    ("cookbook/put-and-get.md", &[Shape::Storage]),
+    ("cookbook/range-reads.md", &[Shape::Storage]),
     (
         "configure.md",
         &[
@@ -36,6 +42,8 @@ const PAGES: &[(&str, &[Shape])] = &[
             Shape::Cache,
             Shape::Cold,
             Shape::Cold,
+            Shape::Storage,
+            Shape::Storage,
         ],
     ),
 ];
@@ -48,12 +56,10 @@ fn read(page: &str) -> String {
 }
 
 /// Whether `line` opens a fence of a whole TOML file: a ```` ```toml ```` fence with whatever
-/// attributes, and not marked `fragment` (not a whole file) or `linux` (a file of Linux alone).
+/// attributes, and not a fragment (ignored with the reason of a fragment: not a whole file).
 fn opens_toml_file(line: &str) -> bool {
     let info = line.strip_prefix("```").map(read_info);
-    info.is_some_and(|info| {
-        info.is_ok_and(|i| i.lang == "toml" && !i.has("fragment") && !i.has("linux"))
-    })
+    info.is_some_and(|info| info.is_ok_and(|i| i.lang == "toml" && !i.is_fragment()))
 }
 
 /// The bodies of the ```` ```toml ```` fences of `text` that are whole files.
@@ -121,23 +127,20 @@ fn a_file_the_loader_refuses_is_found() {
 }
 
 /// Asserts that a fence of a whole TOML file is told from the others by its fence line read as
-/// `docs_fences_tests` reads it: its attributes do not matter, a `fragment` or a `linux` file is
-/// not one, nor is a block of another language, a line that is no fence or a fence line that
-/// cannot be read.
+/// `docs_fences_tests` reads it: its attributes do not matter, a fragment is not one, nor is a
+/// block of another language, a line that is no fence or a fence line that cannot be read.
 #[test]
 fn a_whole_toml_file_is_told_by_its_fence_line() {
     for line in [
         "```toml",
-        "```toml run",
-        "```toml run group=node",
+        "```toml group=node",
         "```toml file=a.toml group=g",
     ] {
         assert!(opens_toml_file(line), "{line}");
     }
     let not = [
-        "```toml fragment ignore (a fragment of a file; only its keys are checked)",
-        "```toml linux run",
-        "```sh run",
+        "```toml ignore (a fragment of a file; only its keys are checked)",
+        "```sh",
         "toml",
         "```toml mode=x",
     ];
@@ -146,13 +149,13 @@ fn a_whole_toml_file_is_told_by_its_fence_line() {
     }
 }
 
-/// Asserts that every example page has the parts the site promises: what it is for, a diagram, the
-/// file, the commands, what to expect and the limits.
+/// Asserts that every example page and every page of the cookbook has the parts the site promises:
+/// what it is for, a diagram, the file, the commands, what to expect and the limits.
 #[test]
 fn every_example_has_a_diagram_a_file_commands_and_limits() {
     let examples = PAGES
         .iter()
-        .filter(|(page, _)| page.starts_with("examples/"));
+        .filter(|(page, _)| page.starts_with("examples/") || page.starts_with("cookbook/"));
     for (page, _) in examples {
         let text = read(page);
         for heading in [

@@ -22,7 +22,7 @@ A role is not a prefix: a read-only key may read every object of the bucket. To 
 
 Every key file holds its key in one of two forms, told apart by the first byte that is not white space: `{` is JSON, anything else is two lines.
 
-```json run
+```json
 {"access_key_id": "AKIDEXAMPLE", "secret_access_key": "the secret"}
 ```
 
@@ -45,7 +45,7 @@ The access key ids of all the keys of one server must differ, because a request 
 
 A presigning key file holds the key and its ceiling, all required:
 
-```json run
+```json
 {"access_key_id": "uploads-presign", "secret_access_key": "the secret",
  "ceiling": {"prefix": "uploads/", "max_expires_secs": 600, "max_object_bytes": 134217728}}
 ```
@@ -60,7 +60,7 @@ A GC key is one instance of a scoped key (below): the server reads a GC key file
 
 A scoped key file is JSON of exactly five fields, all required:
 
-```json run
+```json
 {"access_key_id": "writer-1", "secret_access_key": "the secret",
  "read_prefixes": ["data/"],
  "write_prefixes": ["data/writers/writer-1/"],

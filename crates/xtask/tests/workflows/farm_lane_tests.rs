@@ -34,7 +34,7 @@ fn problems_with(from: &str, to: &str) -> Vec<String> {
 }
 
 /// The `- name:` line of the step that builds `//:ci` and `//:mojo`.
-const BUILD_STEP: &str = "      - name: buck2 build //:ci //:mojo on the farm, local 0\n";
+const BUILD_STEP: &str = "      - name: buck2 build //:ci //:mojo //:docs on the farm, local 0\n";
 
 /// The problems of the committed farm.yml with the one occurrence of `from` in the step that
 /// builds `//:ci` and `//:mojo` (the steps of the sync patch repeat its `uses:` and two of its inputs) replaced
@@ -301,7 +301,7 @@ fn the_build_goes_through_buck2_farm_with_exactly_its_inputs() {
     let buck2 = "          buck2: ${{ runner.temp }}/bin/buck2\n";
     for (from, to) in [
         (
-            "          args: build //:ci //:mojo\n",
+            "          args: build //:ci //:mojo //:docs\n",
             "          args: build //:ci\n",
         ),
         (buck2, ""),
@@ -322,7 +322,7 @@ fn the_build_goes_through_buck2_farm_with_exactly_its_inputs() {
             format!("job build: exactly one step must use {BUCK2_FARM}"),
             "job build: no step uses buck2-farm".to_owned(),
             format!(
-                "job build, step 11 (buck2 build //:ci //:mojo on the farm, local 0): runs `buck2 build` itself; a buck2 build goes through {BUCK2_FARM}, whose watchdog ends a run hung on a dead connection to the farm"
+                "job build, step 11 (buck2 build //:ci //:mojo //:docs on the farm, local 0): runs `buck2 build` itself; a buck2 build goes through {BUCK2_FARM}, whose watchdog ends a run hung on a dead connection to the farm"
             ),
         ]
     );

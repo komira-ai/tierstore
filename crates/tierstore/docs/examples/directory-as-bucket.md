@@ -22,7 +22,7 @@ edge hot cold "copy" dashed
 
 Both tiers are `kind = "dir"`, which is tierstore's own flat layout (names are percent-encoded and a 32-byte tag comes before each body). A `dir` tier cannot serve a tree of files that already exists: fill it through S3.
 
-```toml run group=node
+```toml group=node
 [[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:9000"] }
@@ -75,5 +75,5 @@ aws --endpoint-url http://127.0.0.1:9000 s3api get-object --bucket tierstore --k
 
 - A `dir` tier uses tierstore's own flat layout: names are percent-encoded and a 32-byte tag comes before each body. It cannot serve a tree of files that already exists, and the files in it are not meant to be read or edited by other programs. To serve existing files as a bucket, put them in through S3.
 - The directories must be absolute paths, and two different ones.
-- Both tiers are on this machine: losing the machine loses both. For a cold tier elsewhere, see [a cache in front of a hot and a cold store](examples/cache-hot-cold.md).
+- Both tiers are on this machine: losing the machine loses both. For a cold tier elsewhere, see [a cache in front of a hot and a cold store](cache-hot-cold.md).
 - The hot tier is a bounded number of bytes; the cold tier is not bounded by tierstore.

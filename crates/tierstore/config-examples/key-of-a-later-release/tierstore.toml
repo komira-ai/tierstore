@@ -1,0 +1,25 @@
+# The storage node's file of storage-node/ with a key a later release might add, `server.new_knob`: this release warns once for the
+# key and loads the file without it, so a file written for a later release still starts on this one (docs/configuration.md, "Keys
+# this release does not know").
+[[interface]]
+type   = "s3"
+params = { addresses = ["127.0.0.1:9000"] }
+
+[server]
+proxy_id        = "tierstore-1"
+bucket          = "tierstore"
+access_key_file = "/srv/tierstore/access.key"
+new_knob        = 1
+
+[hot_store]
+kind   = "dir"
+path   = "/srv/tierstore/hot"
+budget = "1GiB"
+
+[cold_store]
+kind = "dir"
+path = "/srv/tierstore/cold"
+
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"

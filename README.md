@@ -108,7 +108,7 @@ and its default is in the [configuration reference](crates/tierstore/docs/config
 
 A hot tier on SSD in front of a cold tier on spinning disks, with a read-only key for daemons that only read.
 
-```toml run
+```toml
 [[interface]]
 type   = "s3"
 params = { addresses = ["192.0.2.10:9000"] }
@@ -139,7 +139,7 @@ EKS container credentials, or the EC2 instance profile over IMDSv2), renewed bef
 A read cache on local disk in front of one upstream, with no hot tier. The upstream is `[cold_store]`, read with a
 read-only key, and `[[policy]]` says which key prefixes are kept.
 
-```toml run
+```toml
 [[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:9400"] }

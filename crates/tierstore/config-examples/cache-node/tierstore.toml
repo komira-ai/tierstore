@@ -1,0 +1,34 @@
+# A cache node in front of two storage nodes over the same tiers, read with a read-only key (docs/configure.md, "A cache node
+# chained to storage nodes").
+[[interface]]
+type   = "s3"
+params = { addresses = ["127.0.0.1:9400"] }
+
+[server]
+proxy_id        = "cache-17"
+bucket          = "tierstore"
+access_key_file = "/etc/tierstore-cache/access.key"
+
+[local_cache]
+path                 = "/var/lib/tierstore-cache"
+budget               = "200GiB"
+free_floor           = 10
+max_concurrent_fills = 4
+
+[cold_store]
+kind             = "s3"
+bucket           = "tierstore"
+endpoints        = ["http://storage-1.example:9000", "http://storage-2.example:9000"]
+credentials_file = "/etc/tierstore-cache/upstream-read.key"
+
+[[policy]]
+prefix = "data/"
+cache  = true
+
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"
+
+[[policy]]
+prefix = ".tierstore/"
+cache  = true

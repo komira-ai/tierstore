@@ -1,0 +1,2 @@
+exit 0
+tierstore: config key server.new_knob is not known to this release and is ignored

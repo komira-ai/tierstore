@@ -18,7 +18,7 @@ import { existsSync, readdirSync, readFileSync } from 'fs';
 import { join } from 'path';
 import { describeDiagram, parseDiagram, renderDiagram } from './diagram';
 import { escapeText } from './layout';
-import { DOMAIN, type Page } from './pages';
+import { DOMAIN, type Page, REPO_URL } from './pages';
 
 /** The guide's pages after the configuration pages, in the order they read; any other page of docs/ follows, by name. */
 export const DOC_ORDER: readonly string[] = ['overview', 'configure', 'install', 'keys', 'operations', 'troubleshooting', 'limits', 'metrics', 'update-hook', 'clients'];
@@ -62,18 +62,24 @@ const isExample = (stem: string): boolean => stem.startsWith('examples/');
 /** A page of docs/reference/: generated from the code by a build, never written by hand or checked in. */
 export const isGenerated = (stem: string): boolean => stem.startsWith('reference/');
 
-/** `text` with its inline markup made HTML: code spans, bold and links. `known` is the set of pages a link may name. */
-export function inline(text: string, known: ReadonlySet<string>): string {
+/**
+ * `text` with its inline markup made HTML: code spans, bold and links. `known` is the set of pages a link may name, and
+ * `from` the stem of the page the text is on, whose directory its links are read from.
+ */
+export function inline(text: string, known: ReadonlySet<string>, from = ''): string {
   return text
     .split('`')
-    .map((part, i) => (i % 2 === 1 ? `<code>${escapeText(part)}</code>` : plain(part, known)))
+    .map((part, i) => (i % 2 === 1 ? `<code>${escapeText(part)}</code>` : plain(part, known, from)))
     .join('');
 }
 
-function plain(text: string, known: ReadonlySet<string>): string {
+/** `inline`, by a name that `renderMarkdown`'s own `inline`, for its page, does not hide. */
+const inlineOn = inline;
+
+function plain(text: string, known: ReadonlySet<string>, from: string): string {
   let out = escapeText(text);
   out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, label: string, target: string) => link(label, target, known));
+  out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, label: string, target: string) => link(label, target, known, from));
   if (/\*\*|\]\(/.test(out)) throw new Error(`docs: markup this renderer does not read in: ${text}`);
   return out;
 }
@@ -81,15 +87,45 @@ function plain(text: string, known: ReadonlySet<string>): string {
 /** The fence languages the build highlights, and the language each is highlighted as. */
 const FENCE_LANGS: Readonly<Record<string, string | undefined>> = { toml: 'toml', sh: 'sh', python: 'python', js: 'js', go: 'go', rust: 'rust', java: 'java' };
 
-function link(label: string, target: string, known: ReadonlySet<string>): string {
+/** The address on GitHub of the files of the crate the pages are in, which a link that leaves docs/ names. */
+const CRATE_FILES = `${REPO_URL}/blob/main/crates/tierstore/`;
+
+/**
+ * `target`, a relative link of the page `from` (a stem), read from the page's directory as GitHub reads it: the path
+ * from docs/ ('examples/cache-hot-cold.md'), or, for one that leaves docs/, the path from the crate after a '../'
+ * ('../config-examples/storage-node/tierstore.toml'). A link that leaves the crate is a '../../' path, which no link
+ * reads.
+ */
+export function fromDocs(from: string, target: string): string {
+  const parts = from.split('/').slice(0, -1);
+  let up = 0;
+  for (const part of target.split('/')) {
+    if (part === '..') {
+      if (parts.pop() === undefined) up += 1;
+    } else if (part !== '.') parts.push(part);
+  }
+  return `${'../'.repeat(up)}${parts.join('/')}`;
+}
+
+/** The address on GitHub of `path`, a path from docs/ that leaves it once ('../config-examples/x.toml'); null for another. */
+function crateFile(path: string): string | null {
+  const m = /^\.\.\/((?:[a-z0-9_-]+\/)*[a-z0-9_-]+\.[a-z]+)$/.exec(path);
+  return m === null || m[1].endsWith('.md') ? null : `${CRATE_FILES}${m[1]}`;
+}
+
+function link(label: string, target: string, known: ReadonlySet<string>, from: string): string {
   // The text was escaped before the links were read: undo that for the target, which is escaped again as an attribute.
   const t = target.replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
   // An address on this site is a link inside it, so that the same Markdown reads right served as it is.
   const own = new RegExp(`^https://${DOMAIN.replace(/\./g, '\\.')}(/[A-Za-z0-9_/.#-]*)$`).exec(t);
   if (own !== null) return `<a href="${escapeText(own[1])}">${label}</a>`;
   if (/^https:\/\//.test(t)) return `<a href="${escapeText(t)}">${label}</a>`;
-  const m = /^([a-z0-9_-]+(?:\/[a-z0-9_-]+)?)\.md(#[a-z0-9_-]+)?$/.exec(t);
-  if (m === null) throw new Error(`docs: a link to ${t}: only https links and links to another page of docs/ are read`);
+  const hash = t.indexOf('#');
+  const path = fromDocs(from, hash < 0 ? t : t.slice(0, hash));
+  const file = hash < 0 ? crateFile(path) : null;
+  if (file !== null) return `<a href="${escapeText(file)}">${label}</a>`;
+  const m = /^([a-z0-9_-]+(?:\/[a-z0-9_-]+)?)\.md(#[a-z0-9_-]+)?$/.exec(`${path}${hash < 0 ? '' : t.slice(hash)}`);
+  if (m === null) throw new Error(`docs: a link to ${t}: only https links, links to another page of docs/ and to a file of the crate are read`);
   // A page that is not there yet (the metrics reference, until it lands) is its label and not a dead link.
   if (!known.has(m[1])) return label;
   return `<a href="${docRoute(m[1])}${m[2] ?? ''}">${label}</a>`;
@@ -101,7 +137,8 @@ function cells(row: string): string[] {
 }
 
 /** The inside of a page for `md`: the HTML, and the title and summary. `known` is the set of stems of the docs. */
-export function renderMarkdown(md: string, known: ReadonlySet<string>, name = 'a page'): Omit<Doc, 'stem' | 'md'> {
+export function renderMarkdown(md: string, known: ReadonlySet<string>, name = 'a page', stem = ''): Omit<Doc, 'stem' | 'md'> {
+  const inline = (text: string, pages: ReadonlySet<string>): string => inlineOn(text, pages, stem);
   const lines = md.replace(/\n$/, '').split('\n');
   const out: string[] = [];
   const ids = new Map<string, number>();
@@ -266,7 +303,7 @@ export function loadDocs(dir: string): Doc[] {
   return stems.map((stem) => {
     const source = readFileSync(join(dir, `${stem}.md`), 'utf8');
     const md = stem === LANDING ? landingMarkdown(source, config) : source;
-    return { stem, md, ...renderMarkdown(md, known, `docs/${stem}.md`) };
+    return { stem, md, ...renderMarkdown(md, known, `docs/${stem}.md`, stem) };
   });
 }
 
@@ -328,16 +365,14 @@ export function docsPages(docs: readonly Doc[]): Page[] {
 }
 
 /**
- * The Markdown of a page as it is served at /docs/<stem>.md: the links between pages written so that they work from
- * where the file is (an example is one directory down), and a diagram as the text of what it shows.
+ * The Markdown of a page as it is served at /docs/<stem>.md: the links between pages as they are written, from the
+ * page's own directory, so that they work from where the file is served; a link to a file of the crate outside docs/
+ * as its address on GitHub, which the site does not serve; and a diagram as the text of what it shows.
  */
 export function rawMarkdown(d: Doc): string {
-  // The directory of a page one level down (an example, a generated page), with its '/'; '' for a page of docs/.
-  const sub = d.stem.includes('/') ? `${d.stem.split('/')[0]}/` : '';
   const md = d.md.replace(/```diagram\n([\s\S]*?)```/g, (_m, src: string) => describeDiagram(parseDiagram(src, d.stem)));
-  return md.replace(/\]\(([a-z0-9_/-]+\.md)(#[a-z0-9_-]*)?\)/g, (_m, target: string, frag: string | undefined) => {
-    // A target is written from docs/ ('configuration.md', 'examples/cache-hot-cold.md'); from a page one level down, one level up.
-    const t = sub === '' ? target : target.startsWith(sub) ? target.slice(sub.length) : `../${target}`;
-    return `](${t}${frag ?? ''})`;
+  return md.replace(/\]\(([a-z0-9_./-]+)\)/g, (whole, target: string) => {
+    const file = crateFile(fromDocs(d.stem, target));
+    return file === null ? whole : `](${file})`;
   });
 }
