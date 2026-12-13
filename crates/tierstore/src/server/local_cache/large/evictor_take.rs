@@ -7,7 +7,8 @@ use std::sync::Arc;
 use tierstore_evict::{EvictConfig, Evictor, EvictorLock, SleepPause};
 use tierstore_fetch_api::entry::{EntryInfo, EntryStore};
 
-use super::{Evicting, Stack, locked};
+use super::super::pass::Evicting;
+use super::{Stack, locked};
 
 impl Stack {
     /// Returns once the evictor's loop has made its first take of the lock
@@ -39,7 +40,10 @@ impl Evicting {
     /// Takes the evictor lock if this process does not hold it yet, removing what the entries
     /// left by an earlier process take past the target when it does: whether it holds it now.
     /// The listing of the store's entries it takes to count the use is left in `infos`.
-    pub(super) fn take_lock(&self, infos: &mut Option<Vec<EntryInfo>>) -> bool {
+    pub(in crate::server::local_cache::large) fn take_lock(
+        &self,
+        infos: &mut Option<Vec<EntryInfo>>,
+    ) -> bool {
         let mut evictor = locked(&self.evictor);
         if evictor.is_some() {
             return true;
