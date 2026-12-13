@@ -15,11 +15,45 @@ use tokio::net::UnixStream;
 
 use crate::server::local_cache::LocalCache;
 use crate::server::lock::Received;
+use crate::server::outbox::claims::{HandedClaim, MAX_CLAIMS};
 
 use super::wire;
 
 /// The frame that says the running instance's cache writes have ended.
 pub(super) const WRITTEN: &str = "written";
+
+/// The first line of a frame that passes on a live claim of the running instance's outbox
+/// (`docs/design/write-behind-ownership.md` 4.2): `claim`, the claimable prefix as hex of its
+/// bytes, its generation and its deadline in milliseconds of the claims' clock
+/// (`CLOCK_BOOTTIME`, which every process of the machine shares). One frame for each claim, all
+/// before `written`; a successor of a release before the claims skips them.
+pub(super) const CLAIM: &str = "claim";
+
+/// The lines of the frame that passes on `claim`.
+pub(super) fn claim_frame(claim: &HandedClaim) -> Vec<String> {
+    vec![
+        CLAIM.to_owned(),
+        hex::encode(claim.prefix.as_bytes()),
+        claim.generation.to_string(),
+        claim.until.to_string(),
+    ]
+}
+
+/// The claim a frame of `lines` passes on: none for a frame that is not a claim frame.
+pub(super) fn handed_claim(lines: &[String]) -> Option<HandedClaim> {
+    let [first, prefix, generation, until] = lines else {
+        return None;
+    };
+    if first != CLAIM {
+        return None;
+    }
+    let prefix = String::from_utf8(hex::decode(prefix).ok()?).ok()?;
+    Some(HandedClaim {
+        prefix,
+        generation: generation.parse().ok()?,
+        until: until.parse().ok()?,
+    })
+}
 
 /// Reads frames from `stream` until it ends: whatever comes before the end is not the protocol
 /// after `bye` and is skipped.
@@ -44,6 +78,13 @@ pub(super) async fn after_ready(stream: UnixStream, cache: LocalCache) {
         () = cache.writes_ended() => false,
     };
     if !gone {
+        // The claims go before `written`: the successor holds them from its take of the lock.
+        for claim in cache.handed_claims() {
+            if let Err(why) = wire::send(&stream, &claim_frame(&claim), &[]).await {
+                tracing::warn!("tierstore: hand-off: a claim was not passed on ({why})");
+                break;
+            }
+        }
         if let Err(why) = wire::send(&stream, &[WRITTEN.to_owned()], &[]).await {
             tracing::warn!(
                 "tierstore: hand-off: written was not sent ({why}); the lock is unlocked once the \
@@ -78,12 +119,16 @@ pub(crate) enum Wrote {
 pub(crate) struct Predecessor(pub(super) UnixStream);
 
 impl Predecessor {
-    /// Waits for `written`, or for the end of the connection. Frames that are neither are skipped.
-    pub(crate) async fn written(&self) -> Wrote {
+    /// Waits for `written`, or for the end of the connection, keeping in `claims` the claims the
+    /// instance passes on before it (at most [`MAX_CLAIMS`]). Other frames are skipped.
+    pub(crate) async fn written(&self, claims: &mut Vec<HandedClaim>) -> Wrote {
         loop {
             match wire::recv(&self.0).await {
                 Ok(frame) if frame.lines == [WRITTEN] => return Wrote::Written,
-                Ok(_) => {}
+                Ok(frame) => {
+                    let claim = handed_claim(&frame.lines).filter(|_| claims.len() < MAX_CLAIMS);
+                    claims.extend(claim);
+                }
                 Err(_) => return Wrote::Ended,
             }
         }
@@ -111,16 +156,23 @@ pub(crate) async fn follow(
     cache: LocalCache,
     bound: Duration,
 ) {
-    let wrote = match tokio::time::timeout(bound, predecessor.written()).await {
+    let mut claims = Vec::new();
+    let wrote = match tokio::time::timeout(bound, predecessor.written(&mut claims)).await {
         Ok(wrote) => wrote,
         Err(_) => {
             tracing::warn!(
                 "tierstore: hand-off: the instance taken over from has neither said written nor                  ended in {bound:?}, the length of its drain; the mount's requests wait for the                  write role as on any read-only cache"
             );
             cache.end_promise();
-            predecessor.written().await
+            predecessor.written(&mut claims).await
         }
     };
+    // Only the claims of an instance that said `written` are taken: one that ended first may not
+    // have passed on all of them, and a claim not taken lapses as the claims of any process that
+    // started again without a hand-over do.
+    if wrote == Wrote::Written {
+        cache.keep_handed_claims(claims);
+    }
     let taking = cache.clone();
     let took = crate::blocking::work(move || taking.take_handed(received)).await;
     match took.map_err(std::io::Error::other).and_then(|took| took) {

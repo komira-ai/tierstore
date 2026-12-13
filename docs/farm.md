@@ -22,12 +22,16 @@ README's examples passed, each run as a build action, like a test target above. 
 the documentation site of `crates/tierstore/docs.toml`, through buildrules' `docs_site` (`crates/tierstore/BUCK`): the
 site, `dist`, is made only once every block of its pages that runs passed (the TOML blocks loaded by
 `crates/tierstore-docs`, the `sh` blocks run with the `tierstore` built from this commit), every link resolved and
-every example file of `crates/tierstore/config-examples` matched its expected file, each program of the cookbook
-(`crates/tierstore/examples/cookbook`, one `doc_examples` target `cookbook_<page>` each) printed its expected file
-against the `tierstore` built from this commit, and `docsite check-dist` passed on it. Its command reference,
-`/reference/cli/` and `reference/cli.md`, is written by buildrules' cli_reference from the `--help` of that `tierstore`
-(docs.toml's `[api] cli`), and `//crates/tierstore:cli_reference` checks that each command's help on it is the one the
-binary prints. `dist` stays in `buck-out` and is published by no build. The summary line must read
+the `check.sh` of every example of `crates/tierstore/config-examples`, run with that `tierstore`, printed its expected
+file, each program of the cookbook (`crates/tierstore/examples/cookbook`, one `doc_examples` target `cookbook_<page>`
+each) printed its expected file against the `tierstore` built from this commit (with a loopback S3 service of the
+action's own in place of the store a page's node reads a bucket of: no network outside the action), with the bundle of
+the skill (`crates/tierstore/skills/tierstore/skill.md`) under `skills/`; `docsite check-dist` passed on it, and its
+`skills/` is the bundle `skillbundle assemble` wrote, byte for byte (`:bundle_in_dist_equals_assembled_tree`). Its
+command reference, `/reference/cli/` and `reference/cli.md` (and `references/cli.md` of the skill's bundle), is written
+by buildrules' cli_reference from the `--help` of that `tierstore` (docs.toml's `[api] cli`), and
+`//crates/tierstore:cli_reference` checks that each command's help on it is the one the binary prints. `dist` stays in
+`buck-out` and is published by no build. The summary line must read
 `Commands: N (cached: N, remote: N, local: 0)`: no action ran on the runner. `farm.yml` first runs
 `cargo xtask farm-check` (`crates/xtask/src/farm.rs`), which refuses to go on without the farm's
 worker property set, then the build through komira's buck2-farm action (below), which fails a

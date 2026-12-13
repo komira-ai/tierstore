@@ -11,7 +11,7 @@ use std::time::Duration;
 use super::super::Looked;
 use super::{Core, RECENT_MS};
 use crate::server::treefs::ino;
-use crate::server::treefs::testing::{Rig, file, open_cached, sample};
+use crate::server::treefs::testing::{Rig, file, sample};
 
 /// The run that has the tree numbered `number`.
 fn run_of(number: u64) -> String {
@@ -158,7 +158,7 @@ fn a_read_of_a_tree_takes_out_the_idle_trees_over_the_bound() {
 }
 
 /// Asserts that the node's metrics say the idle bytes against the bound and the trees taken out of
-/// memory for it, and the most spans and pins of a tree against theirs.
+/// memory for it, and the most spans of a tree against their bound.
 #[test]
 fn the_node_is_told_the_idle_bytes_and_the_trees_taken_out() {
     let rig = attached("tfs-idle-cap-gauge", 3);
@@ -192,7 +192,6 @@ fn the_node_is_told_the_idle_bytes_and_the_trees_taken_out() {
     );
     assert_eq!(line("tierstore_fs_holder_held", "tree_spans"), "0");
     assert_eq!(line("tierstore_fs_holder_limit", "tree_spans"), "65536");
-    assert_eq!(line("tierstore_fs_holder_limit", "tree_pins"), "262144");
 }
 
 /// Asserts that an idle tree named within the recent window is not taken out for the bound, even at
@@ -343,28 +342,6 @@ fn a_run_attached_tree_a_held_one_and_a_recent_one_stay_among_the_trees_a_lookup
     assert!(core.implicit().is_empty());
 }
 
-/// Asserts that the tree a trim ends the attachment of is unpinned: a blob opened under a tree a
-/// lookup attached is pinned for it, and the pin is gone when the bound takes the tree out.
-#[test]
-fn a_tree_the_bound_takes_out_is_unpinned() {
-    let rig = Rig::new("tfs-idle-cap-implicit-pin", sample());
-    let core = &rig.core;
-    let root = rig.upstream.built.lock().unwrap().root.clone();
-    let top = looked_up_ino(core, &root);
-    let big = match core.lookup(top, "big.bin").unwrap() {
-        Looked::Found(entry) => entry.attr.ino,
-        other => panic!("big.bin: {other:?}"),
-    };
-    core.release(open_cached(core, big, false).unwrap());
-    assert_eq!(rig.node.pinned_bytes(), 300_000);
-    rig.clock.advance(Duration::from_millis(RECENT_MS + 1_000));
-    core.trees.set_idle_cap(0);
-    assert_eq!(core.trim_idle(), 1);
-    assert_eq!(rig.node.pinned_bytes(), 0);
-    assert!(core.implicit().is_empty());
-    assert_eq!(in_memory(core), Vec::<u64>::new());
-}
-
 /// Asserts that a read of a tree takes out the trees a lookup attached when they are over the
 /// bound, and keeps the tree it read.
 #[test]
@@ -405,20 +382,15 @@ fn no_tree_a_lookup_attached_is_taken_out_while_a_successor_takes_over() {
     assert!(core.implicit().is_empty());
 }
 
-/// Asserts that the spans and pins a tree records count in the bytes of the bound, and that the node
+/// Asserts that the spans a tree records count in the bytes of the bound, and that the node
 /// is told the bytes only lookups attached, the trees taken out of them, the trees in memory and
 /// their bytes.
 #[test]
 fn the_node_is_told_the_bytes_of_the_trees_a_lookup_attached_and_the_trees_in_memory() {
     let (rig, _) = looked_up("tfs-idle-cap-implicit-gauge", 3);
     let core = &rig.core;
-    let bare = heap_of(core, 3);
     let loaded = core.trees.get(3).unwrap();
     assert_eq!(loaded.held_bytes(), loaded.tree.heap_bytes());
-    loaded
-        .pinned
-        .insert(crate::tree_manifest::TreeDigest::of(b"pinned"));
-    assert_eq!(heap_of(core, 3), bare + 48);
     drop(loaded);
     core.trees.set_idle_cap(heap_of(core, 3));
     assert_eq!(core.trim_idle(), 2);

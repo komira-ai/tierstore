@@ -1,0 +1,38 @@
+# A cache, a hot directory and a cold S3-compatible store in one process (docs/examples/cache-hot-cold.md): writes pass through the
+# cache to the hot tier and are copied to the cold store in the background. The key files are relative to the directory tierstore
+# runs in; check.sh writes them and checks the file.
+[[interface]]
+type   = "s3"
+params = { addresses = ["127.0.0.1:9300"] }
+
+[server]
+proxy_id        = "tierstore-1"
+bucket          = "tierstore"
+access_key_file = "access.key"
+
+[hot_store]
+kind   = "dir"
+path   = "/srv/tierstore/hot"
+budget = "500GiB"
+
+[cold_store]
+kind             = "s3"
+bucket           = "tierstore-cold"
+endpoint         = "http://minio.example:9000"
+credentials_file = "cold.key"
+
+[local_cache]
+path   = "/var/lib/tierstore-cache"
+budget = "40GiB"
+
+[[policy]]
+prefix = "data/"
+cache  = true
+
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"
+
+[[policy]]
+prefix = ".tierstore/"
+cache  = true

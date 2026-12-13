@@ -89,9 +89,7 @@ use tokio::task::JoinHandle;
 use crate::{Backend as _, ByteRange, Error, Meta, Opened, ReadBody, Span, Window};
 
 use super::extents::RangeTee;
-use super::fill::{
-    Class, Ended, Filled, Flight, Launch, Plan, Reserved, Staged, Stop, not_its_name, tagged,
-};
+use super::fill::{Ended, Filled, Flight, Launch, Reserved, Staged, Stop, not_its_name, tagged};
 use super::layout::{Name, Origin, Sidecar};
 use super::metrics::{add, bump};
 use super::stream::{Verify, eager};
@@ -555,7 +553,7 @@ impl LocalCache {
                 return passed(Some(wanted)).await;
             }
         }
-        match inner.join_or_start(key, &name, Plan::Object, Class::S3) {
+        match inner.join_or_start(key, &name) {
             Ok(pending) => eager(inner.follow(key, range, pending)).await,
             Err(Filled::Kept) => match inner.open_kept(key, &name, range, false).await? {
                 Some(body) => Ok(body),
@@ -713,8 +711,8 @@ impl Inner {
             if flights.contains_key(&name.hex) {
                 return None;
             }
-            let permit = self.foreground_permit(Class::S3).ok()?;
-            let (mut pending, launch) = self.place(key, name, Plan::Object);
+            let permit = self.foreground_permit().ok()?;
+            let (mut pending, launch) = self.place(key, name);
             pending.streamed = true;
             let _ = flights.insert(name.hex.clone(), pending);
             (launch, permit)
@@ -857,7 +855,7 @@ impl Inner {
         // The copy's place was given back just before: a fill that took it since is joined, and
         // one in the index is not started again (`join_or_start`). The copy was kept only while
         // the cache owned its directory, and a fill that finds the lock lost makes no file.
-        drop(self.join_or_start(key, name, Plan::Object, Class::S3));
+        drop(self.join_or_start(key, name));
     }
 }
 

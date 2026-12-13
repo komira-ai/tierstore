@@ -21,11 +21,15 @@
 //!   pass; a lane file is removed once its records are all below it.
 //! - [`node::Outbox`]: the writes behind, the reads of the records, the copier and the settling of
 //!   what passed.
+//! - [`claims`]: the claims of `docs/design/write-behind-ownership.md` (slice C1): a key under a
+//!   prefix with claim segments is written behind only while this node holds a live claim on its
+//!   claimable prefix, and its record ends void at a trailer that finds the claim gone.
 //!
 //! The files are reached through [`files::LaneFiles`]: a directory of the local disk
 //! ([`files::DirLaneFiles`]), or in the tests `tierstore_journal::fake::MemFs`, which keeps the durable
 //! and the volatile bytes apart and can crash, tear or drop what was not synced.
 
+pub(crate) mod claims;
 pub(crate) mod commit;
 #[cfg(test)]
 mod commit_tests;

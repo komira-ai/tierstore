@@ -3,13 +3,18 @@
 #
 # It sits in crates/tierstore, beside docs/, because docs_site reads the pages of the package that calls it and a glob does not go into a
 # package below: the pages are files of this package (crates/tierstore has a BUCK file), and the repository's README.md, a file of the
-# root package, is not a page of the site, as it is not one of the site the TypeScript generator of site/ builds.
+# root package, is not a page of the site.
 #
 # Each TOML block of a page that runs is a whole file, loaded by the runner `tierstore-config` (crates/tierstore-docs) as a start loads
 # it, and refused if it has a key this release does not know; `docs/configure.md` runs `tierstore --config FILE --check-config` itself,
-# with the tool `tierstore`. The files under config-examples/ are tested by the doc_examples target `examples`, and each example of the
-# cookbook under examples/cookbook/ (its program, its key files and its expected output) by its own doc_examples target, `cookbook_<page>`,
-# which runs the program against the node of the same commit started on the node file of its page.
+# with the tool `tierstore`. The files under config-examples/ are tested by the doc_examples target `examples`: each example's check.sh
+# runs that command with the `tierstore` of this commit, and what it prints must be the `expected.txt` file beside it, written by hand.
+# Each example of the cookbook under examples/cookbook/ (its program, its key files and its expected output) is tested by its own
+# doc_examples target, `cookbook_<page>`, which runs the program against the node of the same commit started on the node file of its page.
+#
+# The skill (`[skill]`) is the page skills/tierstore/skill.md of this package, written by hand; `skillbundle assemble` makes the bundle
+# an agent installs from it (`:docs_skill`), and the site carries that bundle under skills/. Its links name pages of docs/ and the files
+# of the storage node's example.
 schema = 1
 name = "tierstore"
 summary = "tierstore is an open source S3 server in front of a small, fast store and a large, cheap one."
@@ -52,10 +57,15 @@ pages = [
     "crates/tierstore/docs/examples/cache-in-front-of-s3.md",
     "crates/tierstore/docs/examples/cache-hot-cold.md",
     "crates/tierstore/docs/cookbook/ci-cache.md",
+    "crates/tierstore/docs/cookbook/content-addressed-cache.md",
     "crates/tierstore/docs/cookbook/create-only-puts.md",
+    "crates/tierstore/docs/cookbook/disk-in-front-of-a-bucket.md",
+    "crates/tierstore/docs/cookbook/metrics-scrape.md",
     "crates/tierstore/docs/cookbook/multipart-upload.md",
+    "crates/tierstore/docs/cookbook/presigned-urls.md",
     "crates/tierstore/docs/cookbook/put-and-get.md",
     "crates/tierstore/docs/cookbook/range-reads.md",
+    "crates/tierstore/docs/cookbook/read-through-cache.md",
 ]
 blocks = "run"
 
@@ -89,6 +99,14 @@ yaml = "A Prometheus scrape configuration: it needs a live Prometheus."
 
 [examples]
 roots = ["crates/tierstore/config-examples", "crates/tierstore/examples/cookbook"]
+
+[skill]
+name = "tierstore"
+use_when = "Configure, run and check tierstore, an S3 server in front of a hot and a cold tier. Use when the user mentions tierstore, a hot and cold S3 cache, or needs a tierstore.toml."
+text = "crates/tierstore/skills/tierstore/skill.md"
+compatibility = "Needs a tierstore binary on PATH. Linux or macOS."
+# The command reference, as `references/cli.md` of the bundle.
+include = ["cli"]
 
 # The command reference, /reference/cli/ and its raw twin reference/cli.md: written by the build from the `--help` of the tool
 # `tierstore`, the program itself and each command its help's `Commands:` block lists, and theirs (buildrules' cli_reference). It is an

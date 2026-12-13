@@ -12,7 +12,10 @@
 
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
+
+use rustix::fs::FlockOperation;
 
 use tierstore_fetch_api::cell::CellState;
 use tierstore_fetch_api::entry::{Entry as _, EntryStore};
@@ -20,7 +23,7 @@ use tierstore_fetch_api::ids::HolderId;
 use tierstore_journal::FileKind;
 
 use super::{BOOT, MIB, open, publish, scratch, spec, state, store};
-use crate::inproc::{ClosedEntries, InProcStore};
+use crate::inproc::{ClosedEntries, InProcStore, cost};
 
 /// The path of the entry file of `kind` whose data file is `data`.
 fn file_of(data: &Path, kind: FileKind) -> PathBuf {
@@ -98,6 +101,66 @@ fn a_drop_of_the_unused_entries_counts_them_closed() {
     assert_eq!(s.drop_unused(), 1);
     assert_eq!(s.closed_bytes(), on_disk(&data));
     assert_eq!(s.packs(), vec![kept.pack().clone()]);
+}
+
+/// What a look at the files of the entry whose data file is `data` found when it was made: whether
+/// no descriptor held the data file's lock, and what a count of the entries left made then counted.
+type AtLook = (bool, ClosedEntries);
+
+/// Publishes a cell of pack `name` and drops the entry, then has `close` (a drop or a let-go of the
+/// unused entries) close it, looking, as the store looks at its files, at whether the data file is
+/// locked and at what a count of the entries left counts: the data file, and what was seen.
+fn close_and_look(
+    s: &Arc<InProcStore>,
+    name: &str,
+    close: impl FnOnce(&InProcStore) -> usize,
+) -> (PathBuf, Vec<AtLook>) {
+    let e = open(s, name, 2 * MIB);
+    publish(&e, 0, 3);
+    let data = e.path(FileKind::Data);
+    drop(e);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (weak, saw, of) = (Arc::downgrade(s), Arc::clone(&seen), data.clone());
+    cost::at_look(move |stem| {
+        assert_eq!(
+            stem,
+            of.with_extension(""),
+            "the entry's files are looked at"
+        );
+        let unlocked = {
+            let file = std::fs::File::open(&of).unwrap();
+            rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive).is_ok()
+        };
+        let left = weak.upgrade().unwrap().count_left();
+        saw.lock().unwrap().push((unlocked, left));
+    });
+    assert_eq!(close(s), 1, "{name} closed");
+    let seen = seen.lock().unwrap().clone();
+    (data, seen)
+}
+
+/// Asserts that a drop and a let-go of the unused entries look at an entry's files once no
+/// descriptor of the entry is open (another open file takes its data file's lock then): a volume
+/// may count the blocks of data written and not flushed only once the file's last descriptor is
+/// closed (APFS does: a look before counted fewer bytes there than a cell published and not
+/// committed takes), so the count is of the files as they stay; and that a count of the entries left
+/// made then, the entry dropped and not counted closed yet, takes it for the store's own and counts
+/// nothing, so the entry is counted once, closed, by the bytes its files take.
+#[test]
+fn a_closed_entry_is_counted_once_its_descriptors_are_closed_and_never_as_left() {
+    let dir = scratch("inproc-closed-after-close");
+    let s = Arc::new(store(&dir, Some(BOOT)));
+    let (dropped, seen) = close_and_look(&s, "dropped", InProcStore::drop_unused);
+    assert_eq!(seen, vec![(true, ClosedEntries::default())], "dropped");
+    assert_eq!(s.closed_bytes(), on_disk(&dropped));
+    let (let_go, seen) = close_and_look(&s, "let-go", |s| s.let_go_unused().unwrap());
+    assert_eq!(seen, vec![(true, ClosedEntries::default())], "let go");
+    assert_eq!(s.closed_bytes(), on_disk(&dropped) + on_disk(&let_go));
+    assert_eq!(
+        s.count_left(),
+        ClosedEntries::default(),
+        "counted once, closed"
+    );
 }
 
 /// Asserts that a removal of closed entries takes the oldest first (the first closed), each with

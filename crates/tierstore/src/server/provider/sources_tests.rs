@@ -8,14 +8,13 @@ use std::time::Duration;
 use tierstore_trees_api::provider::v1::{MountMode, Source};
 
 use super::testing::{
-    AGENT, NO_PLACEMENTS, READ_ONLY, Rig, member, refused, settings, sidecar_key_of, source,
-    unavailable,
+    AGENT, NO_PLACEMENTS, READ_ONLY, Rig, refused, settings, sidecar_key_of, source, unavailable,
 };
 use super::{Provider, ProviderError};
 use crate::server::local_cache::testing::until;
 use crate::server::local_cache::trees::testing::{Bench, fs_at};
-use crate::server::local_cache::trees::{FileSpan, Resolved, TreesConfig};
-use crate::{BlobSource, ListEntry, ListKind, Mode, Op, TreeDigest, TreeList, tree_list_key};
+use crate::server::local_cache::trees::{Resolved, TreesConfig};
+use crate::{BlobSource, ListEntry, ListKind, Mode, Op, TreeList, tree_list_key};
 
 /// The calls the upstream has had on `key`: GETs.
 fn gets(rig: &Rig, key: &str) -> u64 {
@@ -28,11 +27,10 @@ fn sidecar(rig: &Rig) -> String {
 }
 
 /// Asserts that a prepared source is placed at its path under the mount with exactly the list's
-/// tree, that `Mount` answers that directory, that every file of the tree is read into the cache
-/// (the three files are one range of the list: one read of the pack) and the tree then marked
-/// ready, and that the tree's sidecar is read once and its list never.
+/// tree, that `Mount` answers that directory, that no file of the tree is read into the cache and
+/// the tree is not marked ready, and that the tree's sidecar is read once and its list never.
 #[tokio::test]
-async fn a_prepared_source_is_placed_at_its_path_and_its_files_are_read() {
+async fn a_prepared_source_is_placed_at_its_path_and_no_file_is_read() {
     let rig = Rig::new("prov-place").await;
     let path = rig.mounted("js.1", 0).await;
     assert_eq!(path, Rig::path_of("js.1", 0));
@@ -47,58 +45,11 @@ async fn a_prepared_source_is_placed_at_its_path_and_its_files_are_read() {
     assert!(
         matches!(empty, Resolved::Dir { mode, entries: 0 } if mode == Mode::new(0o1777).unwrap())
     );
-    rig.filled().await;
-    until("the tree is marked ready", || {
-        store
-            .placement(&located.placement)
-            .is_some_and(|placement| placement.ready)
-    })
-    .await;
-    assert_eq!(gets(&rig, &rig.bench.pack.key), 1);
+    assert!(!store.placement(&located.placement).unwrap().ready);
+    assert!((0..3).all(|blob| !rig.holds(blob)));
+    assert_eq!(gets(&rig, &rig.bench.pack.key), 0);
     assert_eq!(gets(&rig, &sidecar(&rig)), 1);
     assert_eq!(gets(&rig, &rig.key), 0);
-}
-
-/// Asserts that an open of a file whose bytes the preparation is reading (the span request the
-/// mount makes for it) joins that read: the cache counts a join, and the upstream is read once for
-/// the file, not once more for the open. The tree is of that one file, so its read is of its span
-/// alone, the read an open makes.
-#[tokio::test]
-async fn an_open_of_a_file_being_read_joins_that_read() {
-    let rig = Rig::new("prov-join").await;
-    let pack = rig.bench.pack.key.clone();
-    let list = TreeList {
-        entries: vec![member(&rig.bench.pack, "bin/tool", 0, 0o755)],
-    };
-    let key = rig.put_list_v2(&list).await;
-    let gate = rig.bench.rig.tamper.hold_key(&pack);
-    rig.provider
-        .prepare(source("js.1", 0), &key, READ_ONLY)
-        .unwrap();
-    rig.provider.mount(source("js.1", 0)).await.unwrap();
-    until("the read is at the upstream", || gets(&rig, &pack) == 1).await;
-    let store = rig.bench.store.clone();
-    let (sha, offset, size) = rig.bench.pack.blobs[0].clone();
-    let span = FileSpan {
-        pack: pack.clone(),
-        offset,
-    };
-    let open = tokio::spawn(async move {
-        let sha = TreeDigest::from_hex(&sha).unwrap();
-        store.fetch_span(&span, size, &sha).await.map(|_| ())
-    });
-    until("the open joined the read", || {
-        rig.bench
-            .rig
-            .cache
-            .metrics()
-            .contains("tierstore_cache_extent_joins_total 1\n")
-    })
-    .await;
-    gate.add_permits(1);
-    assert_eq!(open.await.unwrap(), Ok(()));
-    until("the file was read", || rig.holds(0)).await;
-    assert_eq!(gets(&rig, &pack), 1);
 }
 
 /// Asserts that a `Mount` asked while the tree list is being read waits, and answers the directory

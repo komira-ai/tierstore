@@ -82,12 +82,14 @@ filegroup(
 
 # The documentation site (crates/tierstore/docs.toml), which the farm lane builds beside `:ci` and `:mojo`
 # (.github/workflows/farm.yml): `dist`, made only once every check of the pages passed (each block that runs, the links,
-# the manifest, the example files), the marker that `docsite check-dist` passed on it, and the marker that the command
-# reference in it is the help of the binary built beside it.
+# the manifest, the example files), with the bundle of the skill under skills/; the marker that `docsite check-dist` passed
+# on it; the check that its skills/ is the bundle `skillbundle assemble` wrote, byte for byte (skill_in_dist.bzl); and the
+# marker that the command reference in it is the help of the binary built beside it.
 filegroup(
     name = "docs",
     srcs = [
         "//crates/tierstore:cli_reference",
+        "//crates/tierstore:bundle_in_dist_equals_assembled_tree",
         "//crates/tierstore:docs",
         "//crates/tierstore:docs_check_dist",
     ],

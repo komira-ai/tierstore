@@ -1,5 +1,5 @@
 //! What the core tells the node of the holders it bounds by a count: the connections of the
-//! control socket, the prefetches that run, the failures a tree keeps for its attachments, the
+//! control socket, the failures a tree keeps for its attachments, the
 //! attachments of runs and the commits of renames that run, and the numbers the table of trees has
 //! given (`local_cache/fs_holders.rs`).
 

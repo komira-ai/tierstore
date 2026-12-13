@@ -45,7 +45,8 @@
 //!
 //! The pools time the requests that take a place, on tokio's clock, in buckets of
 //! [`REQUEST_BOUNDS`](super::REQUEST_BOUNDS): each one's wait from asking for a place to taking
-//! it, nothing for one that found a place free ([`Connections::wait_times`]); its time from just
+//! it, nothing for one that found a place free, under its class ([`Connections::class_wait_times`])
+//! and in all ([`Connections::wait_times`], the classes added up); its time from just
 //! before it is signed until its answer's headers arrived or it failed, by operation and outcome
 //! ([`Connections::answer_times`]); and how long it held its place, by operation, counted when the
 //! place is let go ([`Connections::held_times`]). A request that holds its place for the time its
@@ -200,12 +201,13 @@ impl fmt::Debug for Connections {
     }
 }
 
-/// The times of the requests of the pools: each one's wait for its place, the time from its
-/// signing to its answer's headers by operation and outcome, and how long it held its place by
-/// operation.
+/// The times of the requests of the pools: each one's wait for its place by its class, the time
+/// from its signing to its answer's headers by operation and outcome, and how long it held its
+/// place by operation.
 #[derive(Debug, Default)]
 struct Recorded {
-    waits: Series,
+    /// The waits of each class, in the order of [`RequestClass::ALL`].
+    waits: [Series; RequestClass::ALL.len()],
     answers: [Times; Outcome::ALL.len()],
     held: Times,
 }
@@ -420,6 +422,9 @@ pub struct ConnectionCounts {
     pub in_use: Vec<(String, usize)>,
     /// The requests waiting for a connection now, all endpoints and classes together.
     pub waiting: usize,
+    /// The requests of each class waiting for a connection now, all endpoints together, in the
+    /// order of [`RequestClass::ALL`]: they add up to [`ConnectionCounts::waiting`].
+    pub waiting_by_class: [usize; RequestClass::ALL.len()],
     /// The most requests of one class that may wait:
     /// [`S3Tuning::requests_waiting`](super::S3Tuning::requests_waiting).
     pub waiting_limit: usize,
@@ -482,7 +487,7 @@ impl Connections {
         let asked = Instant::now();
         let free = |at: usize| {
             let permit = shared.endpoints[at].1.free()?;
-            Some((at, self.place(at, permit, asked)))
+            Some((at, self.place(at, permit, class, asked)))
         };
         if let Some(taken) = free(index) {
             return Ok(taken);
@@ -513,7 +518,7 @@ impl Connections {
         let pool = Arc::clone(&shared.endpoints[index].1);
         // A place of its endpoint let go while it looked at the others is free again: it takes it.
         let (id, handed) = match pool.free_or_wait(class) {
-            Ok(permit) => return Ok((index, self.place(index, permit, asked))),
+            Ok(permit) => return Ok((index, self.place(index, permit, class, asked))),
             Err(queued) => queued,
         };
         let queued = Queued {
@@ -529,7 +534,7 @@ impl Connections {
         drop(queued);
         drop(waiting);
         match waited {
-            Ok(permit) => Ok((index, self.place(index, permit, asked))),
+            Ok(permit) => Ok((index, self.place(index, permit, class, asked))),
             Err(_) => {
                 let out = NoConnection::WaitedOut {
                     class,
@@ -543,12 +548,18 @@ impl Connections {
         }
     }
 
-    /// The place of `permit` of endpoint `at`, taken now by a request that asked for one at
-    /// `asked`: its wait is counted.
-    fn place(&self, at: usize, permit: OwnedSemaphorePermit, asked: Instant) -> Place {
+    /// The place of `permit` of endpoint `at`, taken now by a request of `class` that asked for
+    /// one at `asked`: its wait is counted under its class.
+    fn place(
+        &self,
+        at: usize,
+        permit: OwnedSemaphorePermit,
+        class: RequestClass,
+        asked: Instant,
+    ) -> Place {
         let since = Instant::now();
         let recorded = Arc::clone(&self.shared.recorded);
-        recorded.waits.record(since - asked);
+        recorded.waits[class.rank()].record(since - asked);
         let taken = Taken {
             permit: Some(permit),
             pool: Arc::clone(&self.shared.endpoints[at].1),
@@ -573,7 +584,23 @@ impl Connections {
     /// ([`ConnectionCounts::queue_full`], [`ConnectionCounts::waited_out`]).
     #[must_use]
     pub fn wait_times(&self) -> OpTimes {
-        self.shared.recorded.waits.times()
+        let mut all = OpTimes::default();
+        for class in RequestClass::ALL {
+            let times = self.class_wait_times(class);
+            for (at_most, of_class) in all.at_most.iter_mut().zip(times.at_most) {
+                *at_most += of_class;
+            }
+            all.count += times.count;
+            all.sum += times.sum;
+        }
+        all
+    }
+
+    /// The waits for a place of the requests of `class` that took one, as
+    /// [`Connections::wait_times`] counts them for every class: those of the classes add up to it.
+    #[must_use]
+    pub fn class_wait_times(&self, class: RequestClass) -> OpTimes {
+        self.shared.recorded.waits[class.rank()].times()
     }
 
     /// The times of the requests of `op` that ended with `outcome`, from just before each was
@@ -666,6 +693,10 @@ impl Connections {
     #[must_use]
     pub fn counts(&self) -> ConnectionCounts {
         let shared = &*self.shared;
+        let waiting_by_class = shared
+            .waiting
+            .each_ref()
+            .map(|count| count.load(Ordering::Acquire));
         ConnectionCounts {
             per_endpoint: shared.per_endpoint,
             in_use: shared
@@ -676,11 +707,8 @@ impl Connections {
                     (endpoint.clone(), shared.per_endpoint.saturating_sub(free))
                 })
                 .collect(),
-            waiting: shared
-                .waiting
-                .iter()
-                .map(|count| count.load(Ordering::Acquire))
-                .sum(),
+            waiting: waiting_by_class.iter().sum(),
+            waiting_by_class,
             waiting_limit: shared.most_waiting,
             queue_full: shared.queue_full.load(Ordering::Relaxed),
             waited_out: shared.waited_out.load(Ordering::Relaxed),

@@ -66,7 +66,7 @@ impl Drop for Unlisted {
 async fn a_successor_over_a_cache_of_many_objects_mounts_without_reading_them_again() {
     let rig = Rig::new("prov-handed-many").await;
     let _ = rig.mounted("js.0", 0).await;
-    rig.filled().await;
+    rig.fill_pack().await;
     let cache = &rig.bench.rig;
     // The pack's three files are the whole pack: once they are read it is an object of `obj/`,
     // moved there by the fill, which changes no directory after the open below.

@@ -24,6 +24,7 @@ use crate::server::auth::sign;
 use crate::server::lock::Received;
 use crate::server::ops::ack::AckLevel;
 use crate::server::ops::behind::not_owner;
+use crate::server::outbox::claims::HandedClaim;
 use crate::server::outbox::files::{DirLaneFiles, LaneFiles, LaneName};
 use crate::server::outbox::lanes::LaneConfig;
 use crate::server::outbox::node::{OpenPrefix, Outbox, OutboxSettings};
@@ -58,12 +59,14 @@ fn with_outbox(config: &mut CacheConfig) {
         open: vec![OpenPrefix {
             prefix: "wb/".to_owned(),
             order: None,
+            claim_segments: None,
         }],
         barrier_wait: OutboxSettings::BARRIER_WAIT,
         ordered: Vec::new(),
         state_prefix: None,
         report_interval: OutboxSettings::REPORT_INTERVAL,
         report_keys: OutboxSettings::REPORT_KEYS,
+        node: OutboxSettings::NODE.to_owned(),
     });
 }
 
@@ -318,6 +321,27 @@ async fn a_hand_over_loses_no_page_write_and_waits_for_copies_in_flight() {
     let behind = new_front.put("wb/n", &[PAGE], b"new").await;
     assert_eq!(behind.status, StatusCode::OK, "{}", behind.body);
     new_front.stop().await;
+}
+
+/// Asserts that the claims a hand-over passed on (`handoff::written`) are kept by the cache until
+/// it opens its outbox, which takes them with their deadlines, and that the cache passes on the
+/// live claims of its outbox: none before it has one.
+#[tokio::test]
+async fn the_claims_a_hand_over_passed_on_are_taken_by_the_outbox_the_cache_opens() {
+    let rig = rig("tsoutbox-claims-handed");
+    let cache = rig.locked();
+    let claim = HandedClaim {
+        prefix: "wb/t1/".to_owned(),
+        generation: 2,
+        until: u64::MAX,
+    };
+    cache.keep_handed_claims(vec![claim.clone()]);
+    assert_eq!(cache.handed_claims(), Vec::new(), "no outbox yet");
+    cache.open_outbox(Manager::unlimited()).await.unwrap();
+    assert_eq!(cache.handed_claims(), vec![claim.clone()]);
+    let outbox = cache.outbox().unwrap();
+    assert_eq!(outbox.claims().live("wb/t1/"), Some(2));
+    assert_eq!(outbox.claims().node(), OutboxSettings::NODE);
 }
 
 /// A cache that loses its lock (its lock file replaced) stops its outbox for the rest of the

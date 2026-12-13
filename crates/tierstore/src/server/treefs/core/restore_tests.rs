@@ -111,7 +111,7 @@ fn a_tree_of_several_runs_is_read_once() {
     let root = rig.upstream.built.lock().unwrap().root.clone();
     let runs = (0..5).map(|index| (digest(&root), format!("run-{index}")));
     rig.core.restore(runs.collect(), 4);
-    assert_eq!(rig.upstream.asked("fill").len(), 3);
+    assert_eq!(rig.upstream.asked("fill").len(), 1);
     assert_eq!(rig.core.attachments().len(), 5);
     assert!(rig.core.detach("run-0").is_some());
 }

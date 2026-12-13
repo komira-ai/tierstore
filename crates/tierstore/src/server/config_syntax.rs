@@ -67,7 +67,16 @@ const LOCAL_CACHE_KEYS: &[&str] = &[
 fn known_key(key: &str) -> bool {
     matches!(
         key,
-        "prefix" | "cache" | "ack" | "writers" | "order" | "type" | "params" | "port" | "addresses"
+        "prefix"
+            | "cache"
+            | "ack"
+            | "writers"
+            | "order"
+            | "claim_segments"
+            | "type"
+            | "params"
+            | "port"
+            | "addresses"
     ) || LOCAL_CACHE_KEYS.contains(&key)
         || KEYS
             .iter()

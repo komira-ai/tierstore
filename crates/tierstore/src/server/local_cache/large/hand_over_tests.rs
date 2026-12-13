@@ -18,6 +18,7 @@ use super::super::testing::{FakeDisk, Rig, digest, pattern};
 use super::stack::{self, Held, Stack, StackParts};
 use super::stack_tests::{Front, gone, holding, parts, settled};
 use super::testing::{MIB, generation, object, pack_id};
+use crate::Backend as _;
 use crate::server::handoff::testing::within;
 use crate::server::local_cache::reconcile::Reconciled;
 use crate::server::local_cache::{LocalCache, Mode, Tick, locked};
@@ -107,6 +108,11 @@ fn node_parts(
     parts
 }
 
+/// Fills the object `cas/l/<sha>` into `cache` by reading it, as the S3 path does.
+async fn fill(cache: &LocalCache, sha: &str) -> Result<(), crate::Error> {
+    cache.get(&format!("cas/l/{sha}"), None).await.map(drop)
+}
+
 /// A blob of `len` bytes kept under `cas/l/` in `rig`'s upstream: its digest.
 async fn blob(rig: &Rig, len: usize) -> String {
     let bytes = pattern(len);
@@ -172,7 +178,7 @@ async fn a_live_hand_over_keeps_the_index_and_the_count_and_answers_every_read()
     for n in 0..4 {
         let sha = blob(&rig, 64 * 1024 + n).await;
         looked();
-        old.fill_manifest(&sha).await.unwrap();
+        fill(&old, &sha).await.unwrap();
         small.push(sha);
     }
     let old_front = Front::over("tshand-over-old", &old_stack);
@@ -231,12 +237,12 @@ async fn a_live_hand_over_keeps_the_index_and_the_count_and_answers_every_read()
     assert!(old_stack.pass().is_some());
     for sha in &small {
         looked();
-        assert_eq!(new.fill_manifest(sha).await, Ok(()), "a hit of {sha}");
+        assert_eq!(fill(&new, sha).await, Ok(()), "a hit of {sha}");
     }
     for n in 0..2 {
         let sha = blob(&rig, usize::try_from(3 * MIB).unwrap() + n).await;
         looked();
-        assert_eq!(new.fill_manifest(&sha).await, Ok(()), "a fill of {sha}");
+        assert_eq!(fill(&new, &sha).await, Ok(()), "a fill of {sha}");
     }
     let new_front = Front::over("tshand-over-new", &new_stack);
     for (key, bytes, _) in &large[20..] {
@@ -251,7 +257,8 @@ async fn a_live_hand_over_keeps_the_index_and_the_count_and_answers_every_read()
     gone(store).await;
     settled(&new_stack).await;
     looked();
-    assert!(new_stack.pass().is_some());
+    let passed = new_stack.pass();
+    assert!(passed.is_some(), "evictor {}", new_stack.is_evictor());
     assert!(new_stack.is_evictor());
     assert_eq!(
         new_stack.store().let_go_unused().unwrap(),

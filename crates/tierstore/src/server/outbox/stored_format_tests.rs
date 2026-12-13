@@ -1,14 +1,18 @@
-//! The stored format the report adds, read from the bytes a release wrote
-//! (`docs/stored-formats.md`): the report object.
+//! The stored formats the outbox adds, read from the bytes a release wrote
+//! (`docs/stored-formats.md`): the report object and the claim object.
 
 use serde_json::Value;
 
+use super::claims::ClaimObject;
 use super::report::Report;
 
 const REPORT: &[u8] =
     include_bytes!("../../../tests/stored_formats/fixtures/outbox_report_v1.json");
 const REPORT_NEWER: &[u8] =
     include_bytes!("../../../tests/stored_formats/fixtures/outbox_report_v1_newer.json");
+const CLAIM: &[u8] = include_bytes!("../../../tests/stored_formats/fixtures/claim_v1.json");
+const CLAIM_NEWER: &[u8] =
+    include_bytes!("../../../tests/stored_formats/fixtures/claim_v1_newer.json");
 
 /// The fixture of the report is a report of format 1 that this release reads, and writes again as
 /// exactly the bytes of the fixture.
@@ -37,5 +41,32 @@ fn a_report_with_fields_of_a_later_release_reads() {
     assert_eq!(
         serde_json::to_value(&report).unwrap()["node"],
         "9f3c1a5e7b2d4086a1c2e3f405162738"
+    );
+}
+
+/// The fixture of the claim object is a claim of format 1 that this release reads, and writes
+/// again as exactly the bytes of the fixture: what `ClaimObject::next` writes over no object.
+#[test]
+fn a_claim_v1_fixture_reads_and_is_what_this_release_writes() {
+    let claim = ClaimObject::read(CLAIM, "tables/t1/").unwrap();
+    assert_eq!(claim.bytes(), CLAIM);
+    assert_eq!(ClaimObject::next(None, "tables/t1/", 3, "node-a"), claim);
+}
+
+/// A claim object written by a later release, with a peer address, an earlier claimant and fields
+/// this release does not know, reads; a claim this release writes over it keeps its `earlier` and
+/// every field it does not know, and writes its own `node`, `generation` and an empty `peer`.
+#[test]
+fn a_claim_with_fields_of_a_later_release_reads_and_its_fields_live_through_a_write() {
+    let claim = ClaimObject::read(CLAIM_NEWER, "tables/t1/").unwrap();
+    assert_eq!(serde_json::to_vec(&claim).unwrap(), CLAIM_NEWER);
+    let next = ClaimObject::next(Some(claim), "tables/t1/", 5, "node-c");
+    let mut expected: Value = serde_json::from_slice(CLAIM_NEWER).unwrap();
+    expected["generation"] = 5.into();
+    expected["node"] = "node-c".into();
+    expected["peer"] = "".into();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&next.bytes()).unwrap(),
+        expected
     );
 }

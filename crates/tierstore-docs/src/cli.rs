@@ -1,6 +1,6 @@
 //! `tierstore-docs-cli PAGE EXE`, the check of the command reference the build writes from the
 //! `--help` of `tierstore` (`crates/tierstore/docs.toml`'s `[api] cli`; the page is buildrules'
-//! cli_reference's, `:docs_cli_reference`): each command of `PAGE` is run as `EXE <words> --help`,
+//! cli_reference's, `:docs_cli`): each command of `PAGE` is run as `EXE <words> --help`,
 //! as cli_reference runs it (an environment of `LC_ALL=C` and `NO_COLOR=1` alone, no standard
 //! input), and its help must be the one the page holds, byte for byte. So the page the build puts
 //! on the site is the help of the program built from the same commit: a flag whose help changed

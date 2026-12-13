@@ -5,22 +5,25 @@
 
 use std::sync::Arc;
 
-use tierstore_entry::inproc::InProcStore;
+use tierstore_entry::inproc::{FDS_PER_ENTRY, InProcStore};
 use tierstore_fetch_api::clock::MonotonicClock;
 use tierstore_fetch_api::engine::Engine;
 use tierstore_fetch_api::entry::{Entry as _, EntrySpec, EntryStore as _};
 use tierstore_fetch_api::fake::FakeEngine;
 use tierstore_fetch_api::ids::{CellRun, ClientId, HolderId, PackId};
 use tierstore_fetch_api::list::{ListL2 as _, NodeIndex};
+use tierstore_limits::{Blocking, BoxFuture, Manager, Resource};
 use tierstore_list::TreeListL2;
 use tierstore_testkit::dir::TestDir;
+use tokio::sync::watch;
 
 use super::{InProcTree, ReadFailure, TreeParts};
 use crate::TreeDigest;
+use crate::blocking::WorkLane;
 use crate::server::local_cache::pack_testing::Pack;
 use crate::server::local_cache::served::ServeError;
 use crate::server::local_cache::served::testing::Served;
-use crate::server::local_cache::testing::wait_until;
+use crate::server::local_cache::testing::{until, wait_until};
 use crate::server::provider::testing::{list_of, sidecar_of};
 use crate::{BlobSource, ListEntry, ListKind, Mode};
 
@@ -380,4 +383,208 @@ async fn the_instance_that_takes_over_serves_a_tree_over_the_entries_the_other_l
         session.read(tool, 0, 16).await.unwrap(),
         pack.content(0)[..16].to_vec()
     );
+}
+
+/// A manager whose budget of descriptors holds `entries` open entries of the packs of these
+/// tests, its room made on the work lane.
+fn entries_budget(entries: u64) -> Manager {
+    entries_budget_on(entries, Arc::new(WorkLane))
+}
+
+/// A manager whose budget of descriptors holds `entries` open entries of the packs of these
+/// tests, its room made by `blocking`.
+fn entries_budget_on(entries: u64, blocking: Arc<dyn Blocking>) -> Manager {
+    Manager::builder()
+        .budget(Resource::Descriptors, entries * FDS_PER_ENTRY, "test")
+        .blocking(blocking)
+        .build()
+}
+
+/// A runner of the manager's room-making that holds each job while its gate is shut and runs it
+/// in the work lane once the gate is open (it starts open): a test decides with it when a request
+/// that waits runs its room-making, so that the room is made once what the test let go of is
+/// unused.
+struct Gated {
+    open: watch::Sender<bool>,
+}
+
+impl Gated {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            open: watch::Sender::new(true),
+        })
+    }
+
+    /// Holds every job asked from now on until [`Gated::open`].
+    fn shut(&self) {
+        self.open.send_replace(false);
+    }
+
+    /// Runs the jobs held, and every job after, at once.
+    fn open(&self) {
+        self.open.send_replace(true);
+    }
+}
+
+impl Blocking for Gated {
+    fn run(&self, job: Box<dyn FnOnce() + Send>) -> BoxFuture {
+        let mut open = self.open.subscribe();
+        // A task of its own, so that a request that gives up does not cancel the job.
+        let job = tokio::spawn(async move {
+            open.wait_for(|open| *open).await.unwrap();
+            WorkLane.run(job).await;
+        });
+        Box::pin(async move { job.await.unwrap() })
+    }
+}
+
+/// The tree of a pack of its own, `cas/<name>/main`, and `extra` more packs of one file each,
+/// with its source `<name>` recorded in `served`: its digest and its manifest.
+fn tree_of(served: &Served, name: &str, extra: usize) -> (TreeDigest, Arc<TreeListL2<Vec<u8>>>) {
+    let main = Pack::new(&format!("cas/{name}/main"), &[10, 20, 30]);
+    let files: Vec<(String, String)> = (0..extra)
+        .map(|i| (format!("f{i}"), format!("cas/{name}/{i}")))
+        .collect();
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, key)| (path.as_str(), key.as_str()))
+        .collect();
+    let (digest, list) = list(&main, &files);
+    served.trees.known(digest, name, list.clone());
+    (digest, list)
+}
+
+/// Asserts that a tree read in this process whose packs need more descriptors than the budget
+/// holds is refused at once, as a whole, with the manager's numbers (the budget, what is held and
+/// what the tree needed), before any pack of it is opened, and that it holds nothing after.
+/// Catches the open one pack at a time, which opened as many packs as fitted and then failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn macos_tree_open_admits_the_whole_tree_or_refuses_without_opening_a_pack() {
+    let manager = entries_budget(3);
+    let served = Served::in_process_on("served-inproc-whole", 1 << 30, 1 << 40, &manager);
+    let (digest, list) = tree_of(&served, "four", 3);
+    assert_eq!(list.pack_count(), 4);
+    let refused = served.trees.open(&digest).await.err().unwrap();
+    let ServeError::Admit(refusal) = refused else {
+        panic!("not refused by the manager: {refused:?}");
+    };
+    assert_eq!(
+        (
+            refusal.resource,
+            refusal.budget,
+            refusal.held,
+            refusal.needed
+        ),
+        (
+            Resource::Descriptors,
+            3 * FDS_PER_ENTRY,
+            0,
+            4 * FDS_PER_ENTRY
+        ),
+        "{refusal}"
+    );
+    assert_eq!(served.store.open_counts().open, 0, "no pack was opened");
+    assert_eq!(served.trees.reserved(), 0);
+    assert_eq!(manager.row(Resource::Descriptors).held, 0);
+}
+
+/// Asserts that a tree read in this process that does not fit while another tree's packs are in
+/// use waits whole, holding nothing and opening no pack, and is opened once the other tree's
+/// session ends and its packs are let go of; its opens draw on its admission (none beyond it), and
+/// what the admission held past the opens goes back.
+/// Catches the open one pack at a time, which failed part way through instead of waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tree_read_in_this_process_waits_whole_and_opens_once_another_ends() {
+    let gate = Gated::new();
+    let manager = entries_budget_on(4, gate.clone());
+    let served = Served::in_process_on("served-inproc-waits", 1 << 30, 1 << 40, &manager);
+    let (first, first_list) = tree_of(&served, "first", 2);
+    let session = served.trees.open(&first).await.unwrap();
+    assert_eq!(served.store.open_counts().open, 3);
+    let (second, second_list) = tree_of(&served, "second", 1);
+    let trees = served.trees.clone();
+    let waiting = tokio::spawn(async move { trees.open(&second).await });
+    until("the second tree waits", || {
+        manager.row(Resource::Descriptors).waits == 1
+    })
+    .await;
+    assert_eq!(
+        served.store.open_counts().open,
+        3,
+        "the waiting tree opened none"
+    );
+    // The waiting tree makes room only once the session's drop has ended. The drop releases the
+    // entries one by one and the first release wakes the waiter: room made then finds the entries
+    // the drop still references in use, and keeps them open and charged (the test after this one).
+    gate.shut();
+    assert!(served.trees.release("first"));
+    drop(session);
+    gate.open();
+    let opened = waiting.await.unwrap().unwrap();
+    for id in packs(&second_list) {
+        assert_eq!(holders(&served, &id), 1, "{id:?}");
+    }
+    for id in packs(&first_list) {
+        assert_eq!(holders(&served, &id), 0, "{id:?}");
+    }
+    assert_eq!(served.store.opens_beyond_pool(), 0);
+    assert_eq!(
+        manager.row(Resource::Descriptors).held,
+        2 * FDS_PER_ENTRY,
+        "only the second tree's entries are charged"
+    );
+    drop(opened);
+}
+
+/// Asserts that a tree read in this process that waits for room is let in on the room the other
+/// tree's unused entries give, and that an entry of the other tree still referenced when the room
+/// is made (as the other session's drop references each entry until its end) is not let go of:
+/// it stays open, unused and charged after the waiting tree opens, beside the waiting tree's own
+/// entries.
+/// Catches a room-making that let go of an entry in use, and an admission that waited for every
+/// entry of the other tree to be let go of though the room it lacked was there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_tree_makes_room_of_the_unused_entries_and_keeps_one_still_referenced() {
+    let gate = Gated::new();
+    let manager = entries_budget_on(4, gate.clone());
+    let served = Served::in_process_on("served-inproc-held-late", 1 << 30, 1 << 40, &manager);
+    let (first, first_list) = tree_of(&served, "first", 2);
+    let session = served.trees.open(&first).await.unwrap();
+    let (second, second_list) = tree_of(&served, "second", 1);
+    let trees = served.trees.clone();
+    let waiting = tokio::spawn(async move { trees.open(&second).await });
+    until("the second tree waits", || {
+        manager.row(Resource::Descriptors).waits == 1
+    })
+    .await;
+    gate.shut();
+    assert!(served.trees.release("first"));
+    let first_ids = packs(&first_list);
+    let late = served.store.entry(&first_ids[2]).unwrap();
+    drop(session);
+    gate.open();
+    let opened = waiting.await.unwrap().unwrap();
+    for id in packs(&second_list) {
+        assert_eq!(holders(&served, &id), 1, "{id:?}");
+    }
+    assert!(served.store.entry(&first_ids[0]).is_none(), "let go of");
+    assert!(served.store.entry(&first_ids[1]).is_none(), "let go of");
+    assert!(Arc::ptr_eq(
+        &served.store.entry(&first_ids[2]).unwrap(),
+        &late
+    ));
+    assert_eq!(late.holders(), 0);
+    assert_eq!(served.store.opens_beyond_pool(), 0);
+    assert_eq!(
+        manager.row(Resource::Descriptors).held,
+        3 * FDS_PER_ENTRY,
+        "the second tree's entries and the one still referenced"
+    );
+    drop(late);
+    assert_eq!(
+        manager.row(Resource::Descriptors).held,
+        3 * FDS_PER_ENTRY,
+        "an unused entry stays open until room is needed"
+    );
+    drop(opened);
 }
