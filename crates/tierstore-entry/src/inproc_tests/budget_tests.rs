@@ -1,5 +1,5 @@
 //! The descriptor budget of a store's open entries (`InProcStore::open` against the manager of
-//! [`InProcStore::with_limits`], or the budget [`InProcStore::with_open_most`] makes): an open
+//! [`InProcStore::with_limits`]): an open
 //! whose entry's charge fits is let in; at the budget it lets go of the least recently used
 //! entries nothing uses (a batch, with no fold of their journals), waits for a let-go's close in
 //! flight only until its charge fits, and is refused, with the numbers of the budget, only when
@@ -23,7 +23,7 @@ use tierstore_limits::{INLINE_BATCH, MANAGER_ITEM_BYTES, Manager, Refusal, Why};
 use tierstore_testkit::dir::TestDir;
 
 use super::charge_tests::charged;
-use super::{BOOT, MIB, journal_len, open, pack, publish, scratch, spec, state, store};
+use super::{MIB, journal_len, open, pack, publish, scratch, spec, state};
 use crate::inproc::fold_hooks::Step;
 use crate::inproc::{FDS_PER_ENTRY, InProcStore, OpenCounts, memory_of};
 use crate::layout::entry_dir;
@@ -36,9 +36,9 @@ fn fds(n: u64) -> u64 {
     n * FDS_PER_ENTRY
 }
 
-/// A store of `dir` that holds at most `most` entries open: a budget of their descriptors.
+/// A store of `dir` whose manager's budget of descriptors holds `most` entries.
 fn bounded(dir: &TestDir, most: usize) -> InProcStore {
-    store(dir, Some(BOOT)).with_open_most(most)
+    budgeted(dir, most as u64).0
 }
 
 /// A store of `dir` charging its entries on a manager whose descriptor budget is `entries`
@@ -426,24 +426,22 @@ fn an_open_of_a_pack_already_open_is_not_refused_at_the_budget() {
     drop((entries, again));
 }
 
-/// Asserts that a bound of 0 is taken as 1, as a budget of one entry's descriptors, and that a
-/// bound of `usize::MAX` is none, as for a store given no bound: its limit reads `usize::MAX` and
-/// its budget is unlimited.
-/// Catches a bound that is shown but not made the budget.
+/// Asserts that the limit of the open entries is the manager's budget of descriptors over the
+/// descriptors of one entry, rounded down, and follows the budget when it moves.
+/// Catches a limit shown that is not the budget's (a bound of a count of its own).
 #[test]
-fn a_bound_of_zero_is_one_and_a_bound_of_usize_max_is_none() {
-    let dir = scratch("inproc-budget-zero");
-    let one = bounded(&dir, 0);
-    assert_eq!(one.open_counts().limit, 1);
-    assert_eq!(one.limits().row(Descriptors).budget, FDS_PER_ENTRY);
-    let other = scratch("inproc-budget-none");
-    let none = store(&other, Some(BOOT)).with_open_most(usize::MAX);
-    assert_eq!(none.open_counts().limit, usize::MAX);
-    assert_eq!(none.limits().row(Descriptors).budget, u64::MAX);
-    let unbounded = scratch("inproc-budget-default");
-    let default = store(&unbounded, Some(BOOT));
-    assert_eq!(default.open_counts().limit, usize::MAX);
-    assert_eq!(default.limits().row(Descriptors).budget, u64::MAX);
+fn the_open_limit_is_the_descriptor_budget_over_an_entrys_descriptors() {
+    let dir = scratch("inproc-budget-limit");
+    let (s, m) = budgeted(&dir, 7);
+    assert_eq!(s.open_counts().limit, 7);
+    m.set_budget(Descriptors, fds(7) + FDS_PER_ENTRY - 1);
+    assert_eq!(
+        s.open_counts().limit,
+        7,
+        "a part of an entry's descriptors is none"
+    );
+    m.set_budget(Descriptors, fds(12));
+    assert_eq!(s.open_counts().limit, 12);
 }
 
 /// Asserts that 8 threads, each opening 50 packs of its own one after another and dropping each

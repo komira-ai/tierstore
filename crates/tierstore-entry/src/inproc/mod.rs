@@ -51,8 +51,9 @@ mod pooled;
 mod read;
 mod store;
 
-pub use charge::{FDS_PER_ENTRY, memory_of, open_charge};
+pub use charge::{FDS_PER_ENTRY, entries_limit, memory_of, open_charge};
 pub use entry::InProcEntry;
+pub use kind::{IDLE_FOLD_MS, JOURNAL_FOLD_BYTES};
 pub use read::{MAX_ROUNDS, ReadError, ReadOutcome, read};
 #[cfg(test)]
 pub(crate) use store::PROBE_STEM;

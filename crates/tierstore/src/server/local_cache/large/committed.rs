@@ -76,7 +76,7 @@ pub(crate) struct Committed<T: ?Sized> {
     inner: Arc<T>,
     committer: Arc<Committer>,
     wake: Arc<Wake>,
-    /// The opens the store refused at its bound of open entries, for the log.
+    /// The opens the store refused at its budgets of descriptors and memory, for the log.
     refused: AtomicU64,
     /// The listings of the store's entries asked for ([`EntryStore::entries`]).
     #[cfg(test)]

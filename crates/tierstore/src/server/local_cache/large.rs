@@ -91,6 +91,8 @@ mod hand_over_tests;
 #[cfg(test)]
 mod held_closed_tests;
 #[cfg(test)]
+mod idle_tests;
+#[cfg(test)]
 mod leftovers_tests;
 #[cfg(test)]
 mod limits_tests;
@@ -136,8 +138,8 @@ use cells::Cells;
 
 /// The families of the read path on a cache that runs none: the fetch engine's wants, none
 /// wanted, none held, none declined, and the bound the engine would have (`wants_text`); and the
-/// entry store's open entries, none open or refused, beside the bound it would have
-/// (`entries_open`).
+/// entry store's open entries, none open or refused, beside the limit the process's budget of
+/// descriptors would give them (`entries_open`).
 pub(super) fn no_read_path() -> String {
     let mut text = wants_text::render(&tierstore_fetch::Stats {
         wants_limit: tierstore_fetch::MOST_WANTS,
@@ -145,7 +147,7 @@ pub(super) fn no_read_path() -> String {
     });
     text.push_str(&entries_open::render(tierstore_entry::inproc::OpenCounts {
         open: 0,
-        limit: stack::OPEN_MOST,
+        limit: tierstore_entry::inproc::entries_limit(&limits::process()),
         refused: 0,
     }));
     text
