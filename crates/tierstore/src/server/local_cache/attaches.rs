@@ -93,8 +93,8 @@ impl Histogram {
         self.sum_ms = self.sum_ms.saturating_add(sum_ms);
     }
 
-    /// The series of the histogram `name`, with `label` (`outcome="ok",`, or nothing) before `le`
-    /// in its buckets and alone on its sum and count.
+    /// The series of the histogram `name`, with `label` (such as `outcome="ok",`: every family
+    /// of these histograms has a label) before `le` in its buckets and alone on its sum and count.
     pub(super) fn render(&self, text: &mut String, names: [&str; 3], label: &str) {
         let [bucket, sum, count] = names;
         let mut below = 0u64;
@@ -104,12 +104,7 @@ impl Histogram {
             let _ = writeln!(text, "{bucket}{{{label}le=\"{le}\"}} {below}");
         }
         let _ = writeln!(text, "{bucket}{{{label}le=\"+Inf\"}} {}", self.count);
-        let alone = label.trim_end_matches(',');
-        let braces = if alone.is_empty() {
-            String::new()
-        } else {
-            format!("{{{alone}}}")
-        };
+        let braces = format!("{{{}}}", label.trim_end_matches(','));
         let _ = writeln!(text, "{sum}{braces} {}", seconds(self.sum_ms));
         let _ = writeln!(text, "{count}{braces} {}", self.count);
     }

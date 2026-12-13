@@ -134,22 +134,17 @@ impl Upstream {
     }
 
     /// What a HEAD of `key` (`head`) or a read of `range` of it is a fill of: a HEAD of a
-    /// manifest, or the read of a blob's first bytes. Other reads (the chunks after a blob's
-    /// first, the GET of a manifest after its HEAD) are of no fill.
+    /// manifest, or the read of a blob's span of the pack. Other reads (the GET of a manifest
+    /// after its HEAD, a read of another object) are of no fill.
     fn fill_of(&self, key: &str, range: Option<ByteRange>) -> Option<(Fill, String)> {
         let built = locked(&self.built);
         let offset = range.map_or(0, |range| range.offset());
+        // Under `cas/l/` are the manifests alone (no blob is read by its digest): the HEAD of one
+        // is its fill, and the GET after it is of no fill.
         if let Some(digest) = key.strip_prefix("cas/l/") {
-            let manifest =
-                built.manifests.contains_key(digest) || !built.blobs.contains_key(digest);
-            return match (manifest, range) {
-                (true, None) => Some((Fill::Manifest(digest.to_owned()), format!("fill {digest}"))),
-                (false, Some(range)) if range.offset() == 0 => {
-                    let size = built.blobs[digest].len();
-                    let line = format!("fill {digest} {size} from {key} @ 0");
-                    Some((Fill::Blob(digest.to_owned()), line))
-                }
-                _ => None,
+            return match range {
+                None => Some((Fill::Manifest(digest.to_owned()), format!("fill {digest}"))),
+                Some(_) => None,
             };
         }
         if key != PACK {
