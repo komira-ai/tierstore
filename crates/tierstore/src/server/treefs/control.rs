@@ -11,6 +11,10 @@
 //!                                  "stall_ms":<ms>}
 //! detach-all-except [<run> ...]    {"ok":true,"detached":<number of runs>}
 //! attachments                      {"ok":true,"attachments":[{"tree":..,"run":..}]}
+//! holders                          {"ok":true,"in_use":<bytes>,"holders":[{"holder":..,"kind":..,
+//!                                  "tree":..,"sources":[..],"sources_omitted":..,
+//!                                  "held_bytes":..,"shared_bytes":..,"groups":..,"age_ms":..}],
+//!                                  "omitted":..,"omitted_bytes":..}
 //! set tree_list_ram_bytes <bytes>  {"ok":true,"tree_list_ram_bytes":<bytes>,"mount":"<id>"}
 //! ```
 //!
@@ -24,6 +28,17 @@
 //! attachments waited on fills (`attach.rs`): 0 for a run whose opens the cache answered. These
 //! are the attachments of runs: a tree a lookup attached with no run (`core/implicit.rs`) is not
 //! listed, and no request here ends it.
+//!
+//! `holders` lists who holds the groups of the cache's read path (`local_cache/served/holders.rs`):
+//! each holder, its kind (`session`: a tree's session; `other`: a holder no session registered),
+//! its tree's digest, the sources of the tree (each its `path`, and the `agent`, `run`, `index` and
+//! `attempt` the path names, when it is a path the mount provider places a tree at), the bytes
+//! counted to it (each held group once, to the holder of the lowest id), the bytes it shares with a
+//! holder counted for them, the groups it holds, and the milliseconds since its holds were taken.
+//! `tree` and `age_ms` are null for a holder of the kind `other`. The holders holding the most bytes
+//! come first; past 1024 holders, and past 64 sources of one holder, the rest are counted
+//! (`omitted`, `omitted_bytes`, `sources_omitted`), so `in_use`, what the cache charges for its
+//! holds, is the bytes listed plus `omitted_bytes`. A cache with no read path lists none.
 //!
 //! `set tree_list_ram_bytes` makes `<bytes>`, a whole number of at least 4096 as in the file, the
 //! cap `fs.tree_list_ram_bytes` from now on (`core/lists.rs`), once the lists over it that nothing
@@ -43,6 +58,7 @@ use super::attach::Failure;
 use super::config::LEAST_TREE_LIST_RAM_BYTES;
 use super::core::{AttachError, Core};
 use crate::server::local_cache::fs_holders::Holder;
+use crate::server::local_cache::served::{HoldersList, Most};
 
 /// The longest request, in bytes: a `detach-all-except` of about a thousand runs.
 const MAX_LINE: usize = 64 * 1024;
@@ -173,9 +189,52 @@ pub(super) fn handle(core: &Arc<Core>, line: &str) -> serde_json::Value {
                 .collect();
             serde_json::json!({"ok": true, "attachments": listed})
         }
+        (Some("holders"), []) => holders_answer(&core.holders(Most::LISTED)),
         (Some("set"), ["tree_list_ram_bytes", bytes]) => set_tree_list_ram_bytes(core, bytes),
         _ => refused("unknown request"),
     }
+}
+
+/// The answer to `holders`: the list `list`, as the module docs give it.
+fn holders_answer(list: &HoldersList) -> serde_json::Value {
+    let holders: Vec<_> = list
+        .holders
+        .iter()
+        .map(|row| {
+            let sources: Vec<_> = row
+                .sources
+                .iter()
+                .map(|source| match &source.id {
+                    Some(id) => serde_json::json!({
+                        "path": source.path,
+                        "agent": id.agent,
+                        "run": id.run,
+                        "index": id.index,
+                        "attempt": id.attempt,
+                    }),
+                    None => serde_json::json!({"path": source.path}),
+                })
+                .collect();
+            serde_json::json!({
+                "holder": row.holder.0,
+                "kind": row.kind.as_str(),
+                "tree": row.tree.map(|tree| tree.to_string()),
+                "sources": sources,
+                "sources_omitted": row.sources_omitted,
+                "held_bytes": row.held_bytes,
+                "shared_bytes": row.shared_bytes,
+                "groups": row.groups,
+                "age_ms": row.age_ms,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "ok": true,
+        "in_use": list.in_use,
+        "holders": holders,
+        "omitted": list.omitted,
+        "omitted_bytes": list.omitted_bytes,
+    })
 }
 
 /// The answer to `set tree_list_ram_bytes <bytes>`.

@@ -57,7 +57,9 @@ use crate::server::local_cache::{LocalCache, Mode};
 
 #[cfg(any(target_os = "linux", test))]
 use crate::server::local_cache::large::stack::engine_config;
-use crate::server::local_cache::served::{ObjectError, ObjectFile, ObjectSession, ServeError};
+use crate::server::local_cache::served::{
+    HoldersList, Most, ObjectError, ObjectFile, ObjectSession, ServeError,
+};
 
 use super::fills::{AskError, PAUSE, Place, PlacedTree, Report, Until};
 use checks::{Refusal, check_blob};
@@ -211,6 +213,15 @@ impl InProcess {
         location: &str,
     ) -> Option<Arc<crate::server::local_cache::served::Session>> {
         self.cache.served()?.at(location)
+    }
+
+    /// The holders of the groups of the cache's read path and what they hold, bounded by `most`
+    /// (`local_cache::served`, `holders.rs`): none on a cache with no read path.
+    pub(super) fn holders(&self, most: Most) -> HoldersList {
+        self.cache
+            .served()
+            .map(|served| served.holders(most))
+            .unwrap_or_default()
     }
 
     /// Whether the tree placed at `location` is one the cache serves from its read path whose

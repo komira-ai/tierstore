@@ -129,7 +129,7 @@ use crate::server::config_cache::CacheSettings;
 use crate::server::config_cache::read_path::ReadPath;
 use crate::server::front::InvalidFlags;
 use crate::server::local_cache::disk::SpaceOf;
-use crate::server::local_cache::served::{ServedParts, ServedTrees};
+use crate::server::local_cache::served::{ServedParts, ServedTrees, render_held_by_kind};
 use crate::server::local_cache::{CacheConfig, Disk, LocalCache, Room};
 use crate::server::provider::check::CheckObjects;
 
@@ -523,6 +523,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         engine: engine.clone(),
         budget: client,
         store: store.clone(),
+        served: served.clone(),
         seen: Mutex::new(Stats::default()),
     };
     let large = LargeObjects::new(LargeParts {
@@ -736,6 +737,8 @@ pub(crate) struct Exported {
     budget: Arc<FetchBudget>,
     /// The entry store, for its open entries against their bound.
     store: Arc<InProcStore>,
+    /// The trees served, for the bytes their holders hold by kind.
+    served: Arc<ServedTrees>,
     /// The engine's counts at the last time they were copied.
     seen: Mutex<Stats>,
 }
@@ -768,6 +771,7 @@ impl Exported {
         }
         out.push_str(&super::wants_text::render(&self.engine.stats()));
         out.push_str(&super::entries_open::render(self.store.open_counts()));
+        out.push_str(&render_held_by_kind(self.served.held_by_kind()));
         out
     }
 

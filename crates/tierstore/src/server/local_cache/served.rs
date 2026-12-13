@@ -65,6 +65,9 @@
 #[cfg(target_os = "linux")]
 mod connect;
 mod hand;
+pub(in crate::server) mod holders;
+#[cfg(target_os = "linux")]
+mod image;
 #[cfg(any(target_os = "macos", test))]
 mod in_process;
 #[cfg(target_os = "linux")]
@@ -75,13 +78,9 @@ mod objects;
 mod reserve;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-#[cfg(target_os = "linux")]
-use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-#[cfg(target_os = "linux")]
-use rustix::fs::{MemfdFlags, SealFlags};
 use tierstore_entry::inproc::InProcStore;
 use tierstore_evict::{Admission, ReserveError, Room};
 use tierstore_fetch::timer::{Timer, TokioTimer as Waits};
@@ -110,10 +109,13 @@ use tierstore_mount_server::{Config as ServerConfig, MountServer, Parts, random_
 use tierstore_plan::config::PlanConfig;
 use tierstore_plan::plan::{Backlog, Needed, PlanInput, plan};
 #[cfg(target_os = "linux")]
-use tierstore_tree::{Image, ImageOptions, Recency, TouchMetrics, Tree, TreeConfig, TreeError};
+use tierstore_tree::{Image, ImageOptions, Recency, TouchMetrics, Tree, TreeConfig};
 
 use crate::TreeDigest;
 
+pub(in crate::server) use holders::{HoldersList, Most, render_held_by_kind};
+#[cfg(target_os = "linux")]
+use image::{image_error, image_file};
 #[cfg(any(target_os = "macos", test))]
 pub(in crate::server) use in_process::{InProcTree, ReadFailure};
 pub(in crate::server) use objects::{ObjectError, ObjectFile, ObjectSession};
@@ -238,6 +240,7 @@ pub(in crate::server) struct ServedTrees {
     jobs: jobs::Jobs,
     plan: PlanConfig,
     state: Arc<Mutex<State>>,
+    holders: Arc<holders::Holders>,
     next: AtomicU64,
 }
 
@@ -291,30 +294,6 @@ fn spec_of(list: &Arc<TreeListL2<Vec<u8>>>, pack: u32) -> Option<PackSpec> {
             pack,
         }),
     })
-}
-
-/// The bytes `list` holds, in a sealed memfd: the file the tree's image is mapped from. Sealed
-/// against writes, shrinking and growing, so its mapping never faults.
-#[cfg(target_os = "linux")]
-fn image_file(list: &TreeListL2<Vec<u8>>) -> std::io::Result<std::fs::File> {
-    let flags = MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING;
-    let fd = rustix::fs::memfd_create("tierstore-tree-list", flags)?;
-    let mut file = std::fs::File::from(fd);
-    file.write_all(list.bytes())?;
-    let seals = SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL;
-    rustix::fs::fcntl_add_seals(&file, seals)?;
-    Ok(file)
-}
-
-/// Why the image of a tree's list could not be opened (`error`): the file could not be read or
-/// mapped ([`ServeError::Image`], which may pass), or the list is not an image of the tree
-/// ([`ServeError::List`]).
-#[cfg(target_os = "linux")]
-fn image_error(error: TreeError) -> ServeError {
-    match error {
-        TreeError::Io { .. } => ServeError::Image(error.to_string()),
-        other => ServeError::List(other.to_string()),
-    }
 }
 
 /// What a session reads its tree's packs through ([`Reads`]).
@@ -525,6 +504,7 @@ impl ServedTrees {
             jobs: jobs::Jobs::default(),
             plan: PlanConfig::default(),
             state: Arc::new(Mutex::new(State::default())),
+            holders: Arc::default(),
             next: AtomicU64::new(0),
         }
     }
@@ -800,7 +780,9 @@ impl ServedTrees {
         let image =
             Image::open(file, list.tree_id(), ImageOptions::default()).map_err(image_error)?;
         let holds = reserve::holds_of(list);
-        let (reserved, pool) = self.admit_mount(holds, holder, (deadline, job)).await?;
+        let (reserved, pool) = self
+            .admit_mount(holds, (holder, digest), (deadline, job))
+            .await?;
         let pack_client = PackClient::start(
             holder,
             Arc::new(connect::InProcess {
