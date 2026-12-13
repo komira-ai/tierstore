@@ -106,16 +106,14 @@ impl Ledger {
     pub(super) fn lose(&self, record: LostRecord) {
         let mut state = lock(&self.state);
         state.counts[record.why as usize] += 1;
-        let same = |named: &LostRecord| named.seq == record.seq && named.why == record.why;
-        if !state.named.iter().any(same) {
-            state.name(record, self.limit);
-        }
+        state.name_once(record, self.limit);
     }
 
-    /// Names a loss an earlier process found (the last report's), without counting it.
+    /// Names a loss an earlier process found (the last report's), without counting it, unless the
+    /// list names it already.
     pub(super) fn carry(&self, record: LostRecord) {
         let mut state = lock(&self.state);
-        state.name(record, self.limit);
+        state.name_once(record, self.limit);
     }
 
     /// Carries a count of losses an earlier process did not name, without counting them.
@@ -140,6 +138,15 @@ impl Ledger {
 }
 
 impl State {
+    /// Names `record` as [`State::name`] does, unless the list names a loss of the same record for
+    /// the same reason already.
+    fn name_once(&mut self, record: LostRecord, limit: usize) {
+        let same = |named: &LostRecord| named.seq == record.seq && named.why == record.why;
+        if !self.named.iter().any(same) {
+            self.name(record, limit);
+        }
+    }
+
     /// Names `record` if the list has room, else counts it among the rest.
     fn name(&mut self, record: LostRecord, limit: usize) {
         if self.named.len() < limit {

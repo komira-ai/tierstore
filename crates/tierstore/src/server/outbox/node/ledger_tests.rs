@@ -76,10 +76,12 @@ fn a_ledger_of_no_names_counts_every_loss_as_not_named() {
 
 /// Asserts that a record is named once for each reason, though a loss of it is counted each time
 /// it is found: a record whose loss the last report carried, and that a restart fences again, is
-/// counted again and not named twice; the same record lost for another reason is named too.
+/// counted again and not named twice, nor when the start carries it twice (from the report it read
+/// and once more); the same record lost for another reason is named too.
 #[test]
 fn a_record_is_named_once_for_each_reason() {
     let ledger = Ledger::new(8);
+    ledger.carry(record(4, LostWhy::Fenced));
     ledger.carry(record(4, LostWhy::Fenced));
     ledger.lose(record(4, LostWhy::Fenced));
     ledger.lose(record(4, LostWhy::Fenced));

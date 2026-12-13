@@ -106,7 +106,9 @@ async fn steps(store: &dyn Backend, key: &str) -> Result<(), MissingCondition> {
         .await
     {
         Err(Error::AlreadyExists(_)) => {}
-        Err(Error::Unsupported(why)) => return Err(MissingCondition::GenerationMetadata(why)),
+        Err(error @ Error::Unsupported(_)) => {
+            return Err(MissingCondition::GenerationMetadata(error.to_string()));
+        }
         Ok(_) => {
             let answer = "it replaced the probe object".to_owned();
             return Err(MissingCondition::IfNoneMatchOnPut(answer));

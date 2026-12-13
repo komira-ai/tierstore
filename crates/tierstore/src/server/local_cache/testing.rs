@@ -242,12 +242,25 @@ impl Tamper {
         }
     }
 
-    /// Holds every streamed put from now on, before it reads its body (nothing of it is stored),
-    /// until a permit is added to the gate that is returned.
+    /// Holds every streamed put from now on, a put of a generation too, before it reads its body
+    /// (nothing of it is stored), until a permit is added to the gate that is returned.
     pub(in crate::server) fn hold_puts(&self) -> Arc<Semaphore> {
         let gate = Arc::new(Semaphore::new(0));
         *self.puts.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&gate));
         gate
+    }
+
+    /// Waits at the gate of [`hold_puts`](Self::hold_puts), if there is one.
+    async fn at_put_gate(&self) {
+        let gate = self
+            .puts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(gate) = gate {
+            let _waiting = Waiting::arrive(&self.at_puts);
+            gate.acquire().await.expect("the gate stays open").forget();
+        }
     }
 
     /// How many streamed puts wait at the gate of [`hold_puts`](Self::hold_puts) now: one that
@@ -354,15 +367,7 @@ impl Backend for Tamper {
         _len: Option<u64>,
         mut body: PartBody<'_>,
     ) -> Result<(), Error> {
-        let gate = self
-            .puts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        if let Some(gate) = gate {
-            let _waiting = Waiting::arrive(&self.at_puts);
-            gate.acquire().await.expect("the gate stays open").forget();
-        }
+        self.at_put_gate().await;
         let stop = self.stop_after.load(Ordering::SeqCst);
         let (mut whole, mut chunks) = (BytesMut::new(), 0);
         while let Some(chunk) = body.next().await {
@@ -409,7 +414,8 @@ impl Backend for Tamper {
         self.memory.put_if_match(key, body, etag).await
     }
 
-    /// The put of a generation, sent to the memory as it is.
+    /// The put of a generation, sent to the memory as it is once the gate of
+    /// [`hold_puts`](Tamper::hold_puts) lets it.
     async fn put_stream_generation(
         &self,
         key: &str,
@@ -418,6 +424,7 @@ impl Backend for Tamper {
         condition: PutCondition<'_>,
         generation: u64,
     ) -> Result<String, Error> {
+        self.at_put_gate().await;
         let put = self
             .memory
             .put_stream_generation(key, len, body, condition, generation);
