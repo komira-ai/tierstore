@@ -1,11 +1,15 @@
 //! `beta.yml` and the `red` job of it and of `release.yml` ([`super::red`]): the files of the
 //! repository pass, and each way of breaking what they are held to is named.
 
-use super::lint::{lint, release_problems};
+use std::collections::BTreeMap;
+
+use super::expr::{Context, holds};
+use super::lint::{entries, entry, lint, release_problems};
+use super::platforms::{NOT_FOR_A_PULL_REQUEST, PUSH_OR_BY_HAND};
 use super::platforms_tests::in_job;
 use super::red::{
-    BETA_RED_COMMAND, BETA_RED_IF, RELEASE_RED_COMMAND, RELEASE_RED_IF, beta_problems,
-    release_red_problems,
+    BETA_RED_COMMAND, BETA_RED_IF, BETA_TRIGGERS, RELEASE_RED_COMMAND, RELEASE_RED_IF,
+    beta_problems, release_red_problems,
 };
 use super::{text_of, yaml};
 
@@ -58,17 +62,31 @@ const BETA_DEFECTS: &[(&str, &str, &str, &str)] = &[
         "    if: ${{ github.event_name == 'workflow_dispatch' }}\n",
         "beta.yml: beta-linux-arm64: `if` is Some(\"${{ github.event_name == 'workflow_dispatch' }}\"), not ${{ github.event_name != 'pull_request' }}",
     ),
+    // The macOS tests run in a merge queue run (the linux-arm64 tests' condition), for a pull
+    // request, for every event, or not by hand.
     (
         "beta-macos-arm64",
+        "    if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}\n",
         "    if: ${{ github.event_name != 'pull_request' }}\n",
-        "    if: ${{ github.event_name != 'merge_group' }}\n",
-        "beta.yml: beta-macos-arm64: `if` is Some(\"${{ github.event_name != 'merge_group' }}\"), not ${{ github.event_name != 'pull_request' }}",
+        "beta.yml: beta-macos-arm64: `if` is Some(\"${{ github.event_name != 'pull_request' }}\"), not ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}",
     ),
     (
         "beta-macos-arm64",
-        "    if: ${{ github.event_name != 'pull_request' }}\n",
+        "    if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}\n",
+        "    if: ${{ github.event_name != 'merge_group' }}\n",
+        "beta.yml: beta-macos-arm64: `if` is Some(\"${{ github.event_name != 'merge_group' }}\"), not ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}",
+    ),
+    (
+        "beta-macos-arm64",
+        "    if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}\n",
         "",
-        "beta.yml: beta-macos-arm64: `if` is None, not ${{ github.event_name != 'pull_request' }}",
+        "beta.yml: beta-macos-arm64: `if` is None, not ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}",
+    ),
+    (
+        "beta-macos-arm64",
+        "    if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}\n",
+        "    if: ${{ github.event_name == 'push' }}\n",
+        "beta.yml: beta-macos-arm64: `if` is Some(\"${{ github.event_name == 'push' }}\"), not ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}",
     ),
     (
         "beta-linux-arm64",
@@ -128,6 +146,48 @@ fn each_defect_in_beta_yml_is_named_by_the_lint() {
             "{job}: {replace:?} -> {with:?} must say {says:?}: {problems:?}"
         );
     }
+}
+
+#[test]
+fn the_macos_tests_run_after_the_merge_alone_and_the_linux_arm64_tests_in_the_queue_too() {
+    // Catches: a condition on beta.yml's macOS tests that a pull request or a merge queue run
+    // meets (a macOS check before the merge), or that a push to main or a run by hand does not
+    // (the macOS tests no longer run after the merge); and linux-arm64 tests that a queue run
+    // skips or a pull request runs. Each committed condition is evaluated for every trigger of
+    // the workflow.
+    let doc = yaml::load(&text_of("beta.yml")).expect("parses");
+    let condition = |job: &str| {
+        let jobs = entry(&doc, "jobs").map_or(&[][..], entries);
+        let (_, node) = jobs
+            .iter()
+            .find(|(k, _)| k.as_str() == Some(job))
+            .expect("the job");
+        entry(node, "if")
+            .and_then(yaml::Node::as_str)
+            .expect("its if")
+            .to_owned()
+    };
+    let runs = |job: &str, event: &str| {
+        let context = Context {
+            names: BTreeMap::from([("github.event_name".to_owned(), event.to_owned())]),
+            cancelled: false,
+            failed: false,
+        };
+        holds(&condition(job), &context).expect("evaluates")
+    };
+    assert_eq!(
+        BETA_TRIGGERS,
+        ["merge_group", "pull_request", "push", "workflow_dispatch"]
+    );
+    for (job, wanted) in [
+        ("beta-linux-arm64", [true, false, true, true]),
+        ("beta-macos-arm64", [false, false, true, true]),
+    ] {
+        let got = BETA_TRIGGERS.map(|event| runs(job, event));
+        assert_eq!(got, wanted, "{job}: runs for {BETA_TRIGGERS:?}");
+    }
+    assert_eq!(condition("beta-macos-arm64"), PUSH_OR_BY_HAND);
+    assert_eq!(condition("beta-linux-arm64"), NOT_FOR_A_PULL_REQUEST);
 }
 
 #[test]

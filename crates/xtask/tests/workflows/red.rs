@@ -15,8 +15,10 @@
 //! request, the merge queue, a push to `main` and a dispatch); its concurrency is not one group
 //! per commit ([`BETA_GROUP`]) that never cancels; its jobs are not `beta-linux-arm64` (on
 //! `ubuntu-24.04-arm`), `beta-macos-arm64` (on `macos-15`) and `red`; a test job needs a job, has
-//! another `if:` than [`NOT_FOR_A_PULL_REQUEST`] (skipped for a pull request, run for everything
-//! else, the merge queue's run included), lets a step fail (`continue-on-error`) or does not run
+//! another `if:` than its own in [`BETA_JOBS`] (`beta-linux-arm64`'s [`NOT_FOR_A_PULL_REQUEST`]:
+//! skipped for a pull request, run for everything else, the merge queue's run included;
+//! `beta-macos-arm64`'s [`PUSH_OR_BY_HAND`]: run for a push to main and by hand alone, so no pull
+//! request and no merge queue run runs it), lets a step fail (`continue-on-error`) or does not run
 //! every test of the workspace ([`BETA_TESTS`]); or its `red` job breaks the rules above or is in a
 //! concurrency group (a group keeps one waiting job and drops the one before it, so the report of
 //! a failed commit would be lost). What the merge queue needs of the test jobs is held by
@@ -25,7 +27,7 @@
 use super::graph::{ancestors, jobs};
 use super::hostkeeper::{at, steps};
 use super::lint::{entries, entry, names};
-use super::platforms::{BETA_TESTS, NOT_FOR_A_PULL_REQUEST};
+use super::platforms::{BETA_TESTS, NOT_FOR_A_PULL_REQUEST, PUSH_OR_BY_HAND};
 use super::yaml::{self, Node};
 
 /// The `if:` of release.yml's `red`: whatever the jobs before it did, on `main`, when the plan
@@ -52,16 +54,24 @@ pub const RELEASE_RED_ENV: [(&str, &str); 2] = [
 pub const BETA_RED_COMMAND: &str = "cargo xtask release red --repo \"$GITHUB_REPOSITORY\" --stage beta --run \"$GITHUB_RUN_ID\" --job red --commit \"$GITHUB_SHA\" --complete true";
 
 /// The triggers of beta.yml, sorted: a pull request (which skips the tests, so that it reports the
-/// checks the merge queue requires), the merge queue's run, a push to `main` and a dispatch.
+/// check the merge queue requires), the merge queue's run (the linux-arm64 tests alone), a push to
+/// `main` and a dispatch.
 pub const BETA_TRIGGERS: [&str; 4] = ["merge_group", "pull_request", "push", "workflow_dispatch"];
 
 /// The concurrency group of beta.yml: one per commit.
 pub const BETA_GROUP: &str = "beta-${{ github.sha }}";
 
-/// The test jobs of beta.yml and their runners.
-pub const BETA_JOBS: [(&str, &str); 2] = [
-    ("beta-linux-arm64", "ubuntu-24.04-arm"),
-    ("beta-macos-arm64", "macos-15"),
+/// The test jobs of beta.yml, their runners and their exact `if:`: the linux-arm64 tests run in
+/// the merge queue and after it, and a pull request skips them; the macOS tests run after the
+/// merge alone, on a push to `main` (and by hand), and neither a pull request nor a queue run
+/// runs them.
+pub const BETA_JOBS: [(&str, &str, &str); 2] = [
+    (
+        "beta-linux-arm64",
+        "ubuntu-24.04-arm",
+        NOT_FOR_A_PULL_REQUEST,
+    ),
+    ("beta-macos-arm64", "macos-15", PUSH_OR_BY_HAND),
 ];
 
 /// The job `name` of `doc`.
@@ -209,7 +219,7 @@ pub fn beta_problems(text: &str) -> Vec<String> {
             "beta.yml: jobs are {listed:?}, not beta-linux-arm64, beta-macos-arm64 and red"
         ));
     }
-    for (name, runner) in BETA_JOBS {
+    for (name, runner, want) in BETA_JOBS {
         let Some(test) = job(&doc, name) else {
             continue;
         };
@@ -226,9 +236,9 @@ pub fn beta_problems(text: &str) -> Vec<String> {
             ));
         }
         let condition = at(test, &["if"]);
-        if condition != Some(NOT_FOR_A_PULL_REQUEST) {
+        if condition != Some(want) {
             problems.push(format!(
-                "beta.yml: {name}: `if` is {condition:?}, not {NOT_FOR_A_PULL_REQUEST}: the tests run on every merge queue run and push to main, and a pull request skips them"
+                "beta.yml: {name}: `if` is {condition:?}, not {want}"
             ));
         }
         let all = steps(Some(test));

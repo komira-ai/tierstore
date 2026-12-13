@@ -1,12 +1,14 @@
 //! The rules of the merge queue ([`super::merge_queue`]): each required workflow has the
 //! `merge_group` trigger and an unfiltered `pull_request`, no other workflow has the trigger, its
-//! jobs are the required checks (and beta.yml's `red`, under its condition of `main` alone), each
-//! reports under its own name with nothing written, ci.yml's on a Linux x86_64 runner for every
-//! event and beta.yml's skipped for a pull request alone, and no queue run is cancelled. Each rule
+//! jobs are the required checks (and beta.yml's macOS tests and `red`, each under its condition,
+//! which no queue run meets), each reports under its own name with nothing written, ci.yml's on a
+//! Linux x86_64 runner for every event and beta.yml's skipped for a pull request alone and never on
+//! macOS, and no queue run is cancelled. Each rule
 //! is shown to refuse its defect by putting it into the committed workflows and reading the exact
 //! problems reported.
 
 use super::merge_queue::{BESIDE, CANCEL, GROUP_TAILS, Gate, REQUIRED, merge_queue_problems};
+use super::platforms::PUSH_OR_BY_HAND;
 use super::platforms_tests::in_job;
 use super::red::BETA_RED_IF;
 use super::{text_of, workflows};
@@ -81,10 +83,11 @@ fn the_committed_workflows_pass_every_rule() {
 }
 
 #[test]
-fn the_required_checks_are_lint_and_test_of_ci_and_the_two_beta_tests() {
-    // Catches: the table the ruleset is written from losing or gaining a check unseen, or a
-    // beta test that a pull request would run; the ruleset's required status checks name exactly
-    // these four, and beta.yml's red is the one other job of a required workflow.
+fn the_required_checks_are_lint_and_test_of_ci_and_the_linux_arm64_beta_test() {
+    // Catches: the table the ruleset is written from losing or gaining a check unseen, a beta
+    // test that a pull request would run, or the macOS tests made a check of the queue again; the
+    // ruleset's required status checks name exactly these three, and beta.yml's macOS tests and
+    // red are the other jobs of a required workflow, each under a condition no queue run meets.
     assert_eq!(
         REQUIRED
             .iter()
@@ -94,12 +97,18 @@ fn the_required_checks_are_lint_and_test_of_ci_and_the_two_beta_tests() {
             (
                 "beta.yml",
                 Gate::NotForAPullRequest,
-                vec!["beta-linux-arm64", "beta-macos-arm64"]
+                vec!["beta-linux-arm64"]
             ),
             ("ci.yml", Gate::Always, vec!["lint", "test"]),
         ]
     );
-    assert_eq!(BESIDE, [("beta.yml", "red", BETA_RED_IF)]);
+    assert_eq!(
+        BESIDE,
+        [
+            ("beta.yml", "beta-macos-arm64", PUSH_OR_BY_HAND),
+            ("beta.yml", "red", BETA_RED_IF),
+        ]
+    );
 }
 
 #[test]
@@ -217,7 +226,7 @@ fn a_missing_required_workflow_is_refused() {
     assert_eq!(
         merge_queue_problems(&files),
         [
-            r#"beta.yml: missing, and its jobs ["beta-linux-arm64", "beta-macos-arm64"] are the required checks of the merge queue"#
+            r#"beta.yml: missing, and its jobs ["beta-linux-arm64"] are the required checks of the merge queue"#
         ]
     );
 }
@@ -417,8 +426,8 @@ fn a_concurrency_that_never_cancels_passes() {
 #[test]
 fn beta_yml_without_the_queue_trigger_or_with_a_filtered_pull_request_is_refused() {
     // Catches: merge_group dropped from beta.yml, after which every queued pull request waits for
-    // the two beta checks until the queue gives up; and a pull request that a filter (or no
-    // trigger) keeps from reporting them, which could then never be queued.
+    // the linux-arm64 beta check until the queue gives up; and a pull request that a filter (or no
+    // trigger) keeps from reporting it, which could then never be queued.
     assert_eq!(
         beta_with("  merge_group:\n", ""),
         [
@@ -435,29 +444,28 @@ fn beta_yml_without_the_queue_trigger_or_with_a_filtered_pull_request_is_refused
 
 #[test]
 fn a_beta_test_that_a_queue_run_skips_or_a_pull_request_runs_is_refused() {
-    // Catches: a beta test with no `if:` (a pull request would run it on macOS or arm), or with
+    // Catches: the required beta test with no `if:` (a pull request would run it on arm), or with
     // another one, which could skip it in a queue run, where a skipped required check counts as
-    // passed; for each of the two jobs.
-    for job in ["beta-linux-arm64", "beta-macos-arm64"] {
-        for (to, got) in [
-            ("", "None".to_owned()),
-            (
-                "    if: ${{ github.event_name == 'push' }}\n",
-                format!("{:?}", Some("${{ github.event_name == 'push' }}")),
-            ),
-            (
-                "    if: ${{ github.event_name != 'merge_group' }}\n",
-                format!("{:?}", Some("${{ github.event_name != 'merge_group' }}")),
-            ),
-        ] {
-            assert_eq!(
-                beta_job_with(job, BETA_IF, to),
-                [format!(
-                    "beta.yml: job {job}: `if` is {got}, not ${{{{ github.event_name != 'pull_request' }}}}: a pull request skips it and a merge queue run runs it, and a required check that is skipped counts as passed"
-                )],
-                "{job}: {to:?}"
-            );
-        }
+    // passed.
+    let job = "beta-linux-arm64";
+    for (to, got) in [
+        ("", "None".to_owned()),
+        (
+            "    if: ${{ github.event_name == 'push' }}\n",
+            format!("{:?}", Some("${{ github.event_name == 'push' }}")),
+        ),
+        (
+            "    if: ${{ github.event_name != 'merge_group' }}\n",
+            format!("{:?}", Some("${{ github.event_name != 'merge_group' }}")),
+        ),
+    ] {
+        assert_eq!(
+            beta_job_with(job, BETA_IF, to),
+            [format!(
+                "beta.yml: job {job}: `if` is {got}, not ${{{{ github.event_name != 'pull_request' }}}}: a pull request skips it and a merge queue run runs it, and a required check that is skipped counts as passed"
+            )],
+            "{job}: {to:?}"
+        );
     }
 }
 
@@ -465,56 +473,52 @@ fn a_beta_test_that_a_queue_run_skips_or_a_pull_request_runs_is_refused() {
 fn a_beta_test_on_an_unnamed_runner_renamed_or_writing_is_refused() {
     // Catches: a beta test whose runner the lint cannot read (a list or an expression), one whose
     // `name:` or matrix renames the check the queue waits for, one that calls a reusable workflow,
-    // and one that holds a write scope in a queue run; while its own runner, macOS or arm, passes.
-    for (job, runner) in [
-        ("beta-linux-arm64", "ubuntu-24.04-arm"),
-        ("beta-macos-arm64", "macos-15"),
+    // and one that holds a write scope in a queue run; while its own arm runner passes.
+    let (job, runner) = ("beta-linux-arm64", "ubuntu-24.04-arm");
+    let at = format!("    runs-on: {runner}\n");
+    for to in [
+        format!("    runs-on: [{runner}]\n"),
+        "    runs-on: ${{ matrix.os }}\n".to_owned(),
     ] {
-        let at = format!("    runs-on: {runner}\n");
-        for to in [
-            format!("    runs-on: [{runner}]\n"),
-            "    runs-on: ${{ matrix.os }}\n".to_owned(),
-        ] {
-            assert_eq!(
-                beta_job_with(job, &at, &to),
-                [format!(
-                    "beta.yml: job {job}: must run on one named runner, not a list or an expression"
-                )],
-                "{job}: {to:?}"
-            );
-        }
-        for (add, what) in [
-            (
-                "    name: beta tests\n",
-                "has a `name:` other than its id, which renames the check the queue waits for",
-            ),
-            (
-                "    strategy:\n      matrix:\n        os: [a]\n",
-                "has a `strategy`, whose matrix renames the check the queue waits for",
-            ),
-            (
-                "    uses: ./.github/workflows/x.yml\n",
-                "calls a reusable workflow, whose checks are named after its jobs",
-            ),
-        ] {
-            assert_eq!(
-                beta_job_with(job, &at, &format!("{at}{add}")),
-                [format!("beta.yml: job {job}: {what}")],
-                "{job}: {add:?}"
-            );
-        }
         assert_eq!(
-            beta_job_with(
-                job,
-                "      contents: read\n",
-                "      contents: read\n      pull-requests: write\n"
-            ),
+            beta_job_with(job, &at, &to),
             [format!(
-                "beta.yml: job {job}: holds a write scope, and nothing is published from a merge queue's run"
+                "beta.yml: job {job}: must run on one named runner, not a list or an expression"
             )],
-            "{job}"
+            "{job}: {to:?}"
         );
     }
+    for (add, what) in [
+        (
+            "    name: beta tests\n",
+            "has a `name:` other than its id, which renames the check the queue waits for",
+        ),
+        (
+            "    strategy:\n      matrix:\n        os: [a]\n",
+            "has a `strategy`, whose matrix renames the check the queue waits for",
+        ),
+        (
+            "    uses: ./.github/workflows/x.yml\n",
+            "calls a reusable workflow, whose checks are named after its jobs",
+        ),
+    ] {
+        assert_eq!(
+            beta_job_with(job, &at, &format!("{at}{add}")),
+            [format!("beta.yml: job {job}: {what}")],
+            "{job}: {add:?}"
+        );
+    }
+    assert_eq!(
+        beta_job_with(
+            job,
+            "      contents: read\n",
+            "      contents: read\n      pull-requests: write\n"
+        ),
+        [format!(
+            "beta.yml: job {job}: holds a write scope, and nothing is published from a merge queue's run"
+        )],
+        "{job}"
+    );
 }
 
 #[test]
@@ -528,7 +532,7 @@ fn a_job_beside_the_beta_tests_runs_only_under_its_condition() {
             "\njobs:\n  docs:\n    if: ${{ github.event_name != 'pull_request' }}\n    runs-on: ubuntu-24.04\n"
         ),
         [
-            r#"beta.yml: jobs are ["beta-linux-arm64", "beta-macos-arm64", "docs"], not the required checks of the merge queue ["beta-linux-arm64", "beta-macos-arm64"]"#
+            r#"beta.yml: jobs are ["beta-linux-arm64", "docs"], not the required checks of the merge queue ["beta-linux-arm64"]"#
         ]
     );
     for to in ["    if: ${{ !cancelled() }}\n", ""] {
@@ -546,4 +550,46 @@ fn a_job_beside_the_beta_tests_runs_only_under_its_condition() {
         );
     }
     assert!(BETA_RED_IF.contains("github.ref == 'refs/heads/main'"));
+}
+
+#[test]
+fn the_macos_beta_test_never_runs_in_a_queue_run() {
+    // Catches: beta.yml's macOS tests given back a condition that a merge queue run meets (the
+    // linux-arm64 tests' one, which also makes them a check the queue reports), or none, or one a
+    // pull request meets; and a required beta test moved onto a macOS runner. No check of the
+    // queue runs on macOS: the macOS tests run after the merge, on a push to main.
+    let job = "beta-macos-arm64";
+    let at = format!("    if: {PUSH_OR_BY_HAND}\n");
+    for (to, got) in [
+        (
+            BETA_IF.to_owned(),
+            format!("{:?}", Some("${{ github.event_name != 'pull_request' }}")),
+        ),
+        (String::new(), "None".to_owned()),
+        (
+            "    if: ${{ github.event_name != 'merge_group' }}\n".to_owned(),
+            format!("{:?}", Some("${{ github.event_name != 'merge_group' }}")),
+        ),
+    ] {
+        assert_eq!(
+            beta_job_with(job, &at, &to),
+            [format!(
+                "beta.yml: job {job}: `if` is {got}, not {PUSH_OR_BY_HAND}, which keeps a job that is not a required check out of a merge queue run"
+            )],
+            "{to:?}"
+        );
+    }
+    for runner in ["macos-15", "macos-latest", "macOS-14"] {
+        assert_eq!(
+            beta_job_with(
+                "beta-linux-arm64",
+                "    runs-on: ubuntu-24.04-arm\n",
+                &format!("    runs-on: {runner}\n")
+            ),
+            [
+                "beta.yml: job beta-linux-arm64: runs on macOS, and no check of the merge queue runs there: the macOS tests run after the merge, on a push to main"
+            ],
+            "{runner}"
+        );
+    }
 }

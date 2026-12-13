@@ -39,23 +39,19 @@ fn the_committed_ruleset_names_every_required_check_of_the_merge_queue() {
     // Catches: a required job of ci.yml or beta.yml that the ruleset of main leaves out, or a
     // check the ruleset names that no queue run reports.
     assert_eq!(ruleset_problems(&committed()), Vec::<String>::new());
-    assert_eq!(
-        required_checks(),
-        ["beta-linux-arm64", "beta-macos-arm64", "lint", "test"]
-    );
+    assert_eq!(required_checks(), ["beta-linux-arm64", "lint", "test"]);
 }
 
 #[test]
 fn a_ruleset_that_requires_only_lint_and_test_is_refused() {
-    // Catches: the ruleset that let a pull request whose queue run failed beta-macos-arm64 land
-    // on main: it named ci.yml's two jobs and neither of beta.yml's.
+    // Catches: a ruleset that names ci.yml's two jobs and not beta.yml's, which would let a pull
+    // request whose queue run failed beta-linux-arm64 land on main.
     let problems =
         changed(|doc| checks(doc).retain(|c| c["context"] == "lint" || c["context"] == "test"));
     assert_eq!(
         problems,
         [
             "check \"beta-linux-arm64\" is a required check of the merge queue (merge_queue::REQUIRED) and the ruleset does not name it, so the queue lands a pull request whose run of it failed",
-            "check \"beta-macos-arm64\" is a required check of the merge queue (merge_queue::REQUIRED) and the ruleset does not name it, so the queue lands a pull request whose run of it failed",
         ]
     );
 }
@@ -71,6 +67,21 @@ fn a_check_no_queue_run_reports_is_refused() {
         problems,
         [
             "check \"macos-arm64\" is not a job of merge_queue::REQUIRED, so no queue run reports it and the queue waits for it until it gives up"
+        ]
+    );
+}
+
+#[test]
+fn the_macos_beta_test_named_as_a_required_check_is_refused() {
+    // Catches: beta.yml's macOS tests named again as a check of the queue. They run after the
+    // merge, on a push to main, and no check of a pull request or of the queue runs on macOS.
+    let problems = changed(|doc| {
+        checks(doc).push(json!({"context": "beta-macos-arm64", "integration_id": ACTIONS_APP}));
+    });
+    assert_eq!(
+        problems,
+        [
+            "check \"beta-macos-arm64\" is not a job of merge_queue::REQUIRED, so no queue run reports it and the queue waits for it until it gives up"
         ]
     );
 }
@@ -150,7 +161,7 @@ fn a_ruleset_without_its_merge_queue_or_its_checks_rule_is_refused() {
     assert_eq!(
         without("required_status_checks"),
         [
-            "no required_status_checks rule, so the merge queue waits for none of [\"beta-linux-arm64\", \"beta-macos-arm64\", \"lint\", \"test\"]"
+            "no required_status_checks rule, so the merge queue waits for none of [\"beta-linux-arm64\", \"lint\", \"test\"]"
         ]
     );
     let problems = changed(|doc| {
@@ -173,7 +184,7 @@ fn a_ruleset_with_no_rules_or_that_is_not_json_is_refused() {
         changed(|doc| doc["rules"] = json!(null)),
         [
             "no merge_queue rule",
-            "no required_status_checks rule, so the merge queue waits for none of [\"beta-linux-arm64\", \"beta-macos-arm64\", \"lint\", \"test\"]",
+            "no required_status_checks rule, so the merge queue waits for none of [\"beta-linux-arm64\", \"lint\", \"test\"]",
         ]
     );
     assert_eq!(
@@ -184,7 +195,6 @@ fn a_ruleset_with_no_rules_or_that_is_not_json_is_refused() {
         }),
         [
             "check \"beta-linux-arm64\" is a required check of the merge queue (merge_queue::REQUIRED) and the ruleset does not name it, so the queue lands a pull request whose run of it failed",
-            "check \"beta-macos-arm64\" is a required check of the merge queue (merge_queue::REQUIRED) and the ruleset does not name it, so the queue lands a pull request whose run of it failed",
             "check \"lint\" is a required check of the merge queue (merge_queue::REQUIRED) and the ruleset does not name it, so the queue lands a pull request whose run of it failed",
             "check \"test\" is a required check of the merge queue (merge_queue::REQUIRED) and the ruleset does not name it, so the queue lands a pull request whose run of it failed",
             "check \"\" is not a job of merge_queue::REQUIRED, so no queue run reports it and the queue waits for it until it gives up",
