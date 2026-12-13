@@ -23,6 +23,7 @@ fn open_prefix() -> OpenPrefix {
     OpenPrefix {
         prefix: "wb/".to_owned(),
         order: None,
+        claim_segments: None,
     }
 }
 
@@ -50,6 +51,7 @@ fn outbox(fs: &MemFs<LaneName>) -> Arc<Outbox> {
         state_prefix: None,
         report_interval: OutboxSettings::REPORT_INTERVAL,
         report_keys: OutboxSettings::REPORT_KEYS,
+        node: OutboxSettings::NODE.to_owned(),
     };
     let files: Arc<dyn LaneFiles> = Arc::new(fs.clone());
     let upstream: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
