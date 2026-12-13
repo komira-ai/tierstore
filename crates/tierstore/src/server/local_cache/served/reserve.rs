@@ -1,5 +1,8 @@
-//! The admission of a tree's mount as a whole (the FUSE front; `served.rs`): a mount takes all it
-//! needs or nothing, waits its turn, and is told the numbers when it cannot be admitted.
+//! The admission of a tree's mount as a whole (`served.rs`): a mount takes all it needs or
+//! nothing, waits its turn, and is told the numbers when it cannot be admitted. The FUSE front's
+//! mount (Linux) and the open of a tree read in this process (the NFS front of macOS,
+//! `in_process.rs`) are admitted the same way; the latter has no mount client, so no descriptors
+//! of a client's view, and holds no groups (below).
 //!
 //! [`Tree::open`](tierstore_tree::Tree::open) opens every pack of a tree at once, so two mounts at
 //! the budget of descriptors used to refuse each other part way through their opens. A mount is
@@ -29,7 +32,10 @@
 //! holder (`Pooled`), which the mount server's opens of the tree draw on (`EntryStore::open_as`):
 //! a draw is never refused, and the open of a pack already open gives its part back at once. When
 //! the tree is opened, what the pool still holds goes back to the budgets. A tree read in this
-//! process (macOS) still reserves its bytes from the evictor's admission (`ServedTrees::reserve`).
+//! process is admitted whole the same way (`ServedTrees::admit_tree`), but charged its bytes as
+//! `cache_reserved`, from the evictor's admission, which checks them against the cache device once
+//! admitted ([`tierstore_evict::Admission::adopt`]) and asks the room of the object cache beside it
+//! before it refuses with `enospc`.
 
 #[cfg(target_os = "linux")]
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,20 +46,17 @@ use std::sync::Arc;
 use std::task::Poll;
 
 use futures::future::BoxFuture;
+use tierstore_entry::inproc::open_charge;
 #[cfg(target_os = "linux")]
-use tierstore_entry::inproc::{InProcStore, PackHold, open_charge};
-use tierstore_evict::Reservation;
-#[cfg(target_os = "linux")]
-use tierstore_evict::ReserveError;
+use tierstore_entry::inproc::{InProcStore, PackHold};
+use tierstore_evict::{Reservation, ReserveError};
 #[cfg(target_os = "linux")]
 use tierstore_fetch_api::entry::{EntryError, EntrySpec, EntryStore};
-#[cfg(target_os = "linux")]
 use tierstore_fetch_api::ids::HolderId;
 #[cfg(target_os = "linux")]
 use tierstore_fetch_api::list::ListL2;
 #[cfg(target_os = "linux")]
 use tierstore_fetch_api::page::{CELL_SHIFT, GROUP_CELLS, StatePageLayout};
-#[cfg(target_os = "linux")]
 use tierstore_limits::{Charge, Manager, Owner, Refusal, Resource};
 #[cfg(target_os = "linux")]
 use tierstore_list::TreeListL2;
@@ -73,40 +76,30 @@ pub(super) const CLIENT_FDS_PER_PACK: u64 = 2;
 /// mount not ready, so that it hears the refusal and its numbers first.
 pub(super) const ADMIT_WAIT_MS: u64 = 60_000;
 
-/// The charge of a mount whose bytes' charge is `bytes` (of its holds) and whose packs are `sizes`
-/// bytes each: `bytes`, and for each pack what an open of a new entry of it reserves
-/// ([`open_charge`]) and [`CLIENT_FDS_PER_PACK`] descriptors.
-#[cfg(target_os = "linux")]
-pub(super) fn charge_of(bytes: Charge, sizes: &[u64]) -> Charge {
+/// The charge of a mount whose bytes' charge is `bytes` (of its holds on the FUSE front,
+/// [`Admission::charge`] for a tree read in this process) and whose packs are `sizes` bytes each:
+/// `bytes`, and for each pack what an open of a new entry of it reserves ([`open_charge`]) and
+/// `client` descriptors of its mount client's view ([`CLIENT_FDS_PER_PACK`] for the FUSE front's
+/// mount, none for a tree read in this process).
+///
+/// [`Admission::charge`]: tierstore_evict::Admission::charge
+pub(super) fn charge_of(bytes: Charge, sizes: &[u64], client: u64) -> Charge {
     sizes.iter().fold(bytes, |charge, &size| {
         charge
             .saturating_add(&open_charge(size))
-            .and(Resource::Descriptors, CLIENT_FDS_PER_PACK)
+            .and(Resource::Descriptors, client)
     })
 }
 
 /// What a session holds for its tree: on the FUSE front the descriptors of its mount client's
 /// view of its packs, and its holds with its place in its job; for a tree read in this process,
-/// its bytes reserved from the evictor's admission. Dropped with the session, which releases them
+/// its bytes adopted by the evictor's admission. Dropped with the session, which releases them
 /// all (the holds when its holder ends in the store).
 pub(in crate::server) struct Held {
     _bytes: Option<Reservation>,
     _client: Option<tierstore_limits::Reservation>,
     #[cfg(target_os = "linux")]
     _holds: Option<(Holding, Member)>,
-}
-
-impl Held {
-    /// The bytes `bytes` alone.
-    #[cfg(any(target_os = "macos", test))]
-    pub(super) fn bytes(bytes: Reservation) -> Self {
-        Self {
-            _bytes: Some(bytes),
-            _client: None,
-            #[cfg(target_os = "linux")]
-            _holds: None,
-        }
-    }
 }
 
 /// The holds of a session's holder in the store: dropped, the holder ends there
@@ -158,15 +151,28 @@ pub(super) fn holds_of(list: &Arc<TreeListL2<Vec<u8>>>) -> Vec<PackHold> {
         .collect()
 }
 
-/// The pool of a mount's holder on the manager while its tree is opened: dropped, it gives what
-/// the pool still holds back to the budgets (`Manager::refund_pool`).
-#[cfg(target_os = "linux")]
+/// The pool of a mount's holder on the manager while its tree is opened (or of an object
+/// session's holder while it opens an object's entry, `objects.rs`): dropped, it gives what the
+/// pool still holds back to the budgets (`Manager::refund_pool`).
 pub(super) struct Pooled {
     manager: Manager,
     owner: Owner,
 }
 
-#[cfg(target_os = "linux")]
+impl Pooled {
+    /// `admitted` put in the pool of `holder` on `manager`, which the store's opens on behalf of
+    /// `holder` draw on (`EntryStore::open_as`) until this is dropped.
+    pub(super) fn of(
+        manager: Manager,
+        holder: HolderId,
+        admitted: tierstore_limits::Reservation,
+    ) -> Self {
+        let owner = Owner(holder.0);
+        manager.pool(owner, admitted);
+        Self { manager, owner }
+    }
+}
+
 impl Drop for Pooled {
     fn drop(&mut self) {
         self.manager.refund_pool(self.owner);
@@ -228,6 +234,53 @@ impl ServedTrees {
         self.timer.sleep_until(deadline)
     }
 
+    /// Admits the open of a tree read in this process whose packs are `sizes` bytes, for `holder`
+    /// with `client` descriptors of a mount client's view of each pack (none: it has no client),
+    /// waiting until `deadline` at most (module docs): what the session keeps, and the pool the
+    /// mount's opens draw on until it is dropped.
+    ///
+    /// # Errors
+    /// [`ServeError::Refused`] when the admission refuses the tree's bytes (`oversize` at once;
+    /// `enospc` once admitted, the room asked), or the manager refuses them (`budget`);
+    /// [`ServeError::Admit`] when the manager refuses the mount for want of another resource:
+    /// `full` at once when it cannot fit with nothing else held, its queue full, or `deadline`
+    /// reached first; [`ServeError::Open`] when the device check gave no answer.
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) async fn admit_tree(
+        &self,
+        sizes: &[u64],
+        (holder, client): (HolderId, u64),
+        deadline: u64,
+    ) -> Result<(Held, Pooled), ServeError> {
+        let manager = self.store.limits().clone();
+        let bytes = self.admission.charge(sizes.iter().sum());
+        let charge = charge_of(bytes.map_err(ServeError::Refused)?, sizes, client);
+        // A mount that cannot fit with nothing else held is told so now, not at its deadline.
+        manager
+            .refuse_beyond_limit(&charge)
+            .map_err(|refusal| self.refused(refusal))?;
+        let mut admitted = manager
+            .admit(&charge, self.give_up(deadline))
+            .await
+            .map_err(|refusal| self.refused(refusal))?;
+        let client = Charge::of(Resource::Descriptors, client * sizes.len() as u64);
+        let client = admitted.split(&client);
+        let bytes = admitted.take(Resource::CacheReserved);
+        let admission = self.admission.clone();
+        // The device check may ask the room beside it, which removes files and waits for its pass.
+        let bytes = crate::blocking::wait(move || admission.adopt(bytes))
+            .await
+            .map_err(|error| ServeError::Open(error.to_string()))?
+            .map_err(ServeError::Refused)?;
+        let held = Held {
+            _bytes: Some(bytes),
+            _client: client,
+            #[cfg(target_os = "linux")]
+            _holds: None,
+        };
+        Ok((held, Pooled::of(manager, holder, admitted)))
+    }
+
     /// Admits a mount of a tree whose holds are `holds`, for the mount client of `holder`, as part
     /// of its job `job` (`jobs.rs`), waiting until `deadline` at most (module docs): what the
     /// session keeps (the tree's holds among them), and the pool the mount's opens draw on until it
@@ -249,7 +302,7 @@ impl ServedTrees {
         let manager = self.store.limits().clone();
         let sizes: Vec<u64> = holds.iter().map(|(spec, _)| spec.size).collect();
         let bytes = Charge::of(Resource::CacheDisk, self.store.unheld_bytes(&holds));
-        let charge = charge_of(bytes, &sizes);
+        let charge = charge_of(bytes, &sizes, CLIENT_FDS_PER_PACK);
         // A mount that cannot fit with nothing else held is told so now, not at its deadline.
         manager
             .refuse_beyond_limit(&charge)
@@ -281,8 +334,6 @@ impl ServedTrees {
                 EntryError::Budget { refusal, .. } => self.refused(*refusal),
                 other => ServeError::Open(other.to_string()),
             })?;
-        let owner = Owner(holder.0);
-        manager.pool(owner, admitted);
         let held = Held {
             _bytes: None,
             _client: client,
@@ -290,33 +341,23 @@ impl ServedTrees {
         };
         #[cfg(test)]
         self.jobs.admitted().await;
-        Ok((held, Pooled { manager, owner }))
+        Ok((held, Pooled::of(manager, holder, admitted)))
     }
 
     /// The error of a mount the manager refused for `refusal`, counted by the admission: a
-    /// refusal of the bytes of the tree's holds is the admission's (`budget`), as a reservation
-    /// of the tree's bytes was refused before; any other is the manager's own.
-    #[cfg(target_os = "linux")]
+    /// refusal of the tree's bytes (of its holds, `cache_disk`, on the FUSE front; `cache_reserved`
+    /// for a tree read in this process) is the admission's (`budget`), as a reservation of them
+    /// alone was refused before; any other is the manager's own.
     fn refused(&self, refusal: Refusal) -> ServeError {
         self.admission.count_refusal(&refusal);
-        if refusal.resource == Resource::CacheDisk {
+        if matches!(
+            refusal.resource,
+            Resource::CacheDisk | Resource::CacheReserved
+        ) {
             ServeError::Refused(ReserveError::Budget(refusal))
         } else {
             ServeError::Admit(refusal)
         }
-    }
-
-    /// `bytes` reserved from the admission, on a thread of the wait lane: a reservation the device
-    /// is short of asks the room beside it, a pass of the local cache's eviction that removes files
-    /// and waits for the pass that runs, which is no work for a runtime worker. A thread that
-    /// gives no answer is an error of the open.
-    #[cfg(any(target_os = "macos", test))]
-    pub(super) async fn reserve(&self, bytes: u64) -> Result<Reservation, ServeError> {
-        let admission = self.admission.clone();
-        crate::blocking::wait(move || admission.reserve(bytes))
-            .await
-            .map_err(|error| ServeError::Open(error.to_string()))?
-            .map_err(ServeError::Refused)
     }
 
     /// The bytes the sessions keep for their trees now: what they reserve from the admission (a

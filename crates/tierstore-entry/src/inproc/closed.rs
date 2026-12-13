@@ -8,7 +8,7 @@
 //! Each is known by its stem, the path of its files without their suffix
 //! (`packs-v2/aa/bb/<hash>`), in the order the evictor removes them: the entries an earlier process
 //! left first, least recently written first, then those this store closed, in the order it closed
-//! them (a let-go past the bound of open entries closes the least recently used first).
+//! them (a let-go at the budget of descriptors or memory closes the least recently used first).
 //!
 //! Each is charged on the store's resource manager the bytes it is counted with, the cache's bytes
 //! of a fixed lease the record owns (`tierstore-limits`): from when it is counted until it is
