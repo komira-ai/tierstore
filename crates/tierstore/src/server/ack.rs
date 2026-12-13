@@ -176,10 +176,7 @@ where
     let route = match &target {
         Target::Object(key) if writes => {
             let asked = asked(&parts.headers)?;
-            Route {
-                behind: behind_of(config, key, asked),
-                barrier: barrier_of(config, key, asked),
-            }
+            route_of(config, key, asked)
         }
         _ => Route::default(),
     };
@@ -238,11 +235,7 @@ pub(in crate::server) struct Barrier {
 /// settings `config`: on a node whose cache holds its lock and has an outbox, a write whose
 /// level, asked or set by the key's policy, is `hot`, `cold` or none. A write that asked for `page` or `disk` names
 /// nothing, and is no barrier wherever it goes.
-pub(in crate::server) fn barrier_of(
-    config: &ServerConfig,
-    key: &str,
-    asked: Option<AckLevel>,
-) -> Option<Barrier> {
+fn barrier_of(config: &ServerConfig, key: &str, asked: Option<AckLevel>) -> Option<Barrier> {
     let cache = config.cache.as_ref()?;
     let level = asked.or_else(|| set_for(cache.config(), key));
     if level.is_some_and(|level| level < AckLevel::Hot) {
@@ -265,30 +258,74 @@ pub(in crate::server) struct WriteBehind {
     pub(in crate::server) behind: Behind,
 }
 
-/// Where a write of `key` that asked for `asked` (or none) goes behind on a server with the
-/// settings `config`: on a node whose cache owns an outbox that takes writes (it holds the cache
-/// lock), under a prefix open to write-behind, at `page` or `disk`, asked or set by the key's
-/// policy. `None` for a write that goes through, or that the front refuses because another
-/// process owns the outbox (`LocalCache::unowned_open`). A write at `page` or `disk` of a key
-/// under no open prefix goes through, and the outbox counts it (`Outbox::not_open`).
-pub(in crate::server) fn behind_of(
+/// Where a write of `key` that asked for `asked` (or none) goes on a server with the settings
+/// `config`: behind ([`behind_of`]), or through after its barrier ([`barrier_of`]). A write at
+/// `page` or `disk` that may not go behind for want of the node's claim on its key's claimable
+/// prefix (`docs/design/write-behind-ownership.md` 4.2) goes through as a write at `hot` does,
+/// after its barrier, and is answered at the level the node's writes reach.
+pub(in crate::server) fn route_of(
     config: &ServerConfig,
     key: &str,
     asked: Option<AckLevel>,
-) -> Option<WriteBehind> {
-    let cache = config.cache.as_ref()?;
-    let level = match asked.or_else(|| set_for(cache.config(), key))? {
-        AckLevel::Page => Level::Page,
-        AckLevel::Disk => Level::Disk,
-        AckLevel::Hot | AckLevel::Cold => return None,
+) -> Route {
+    match behind_of(config, key, asked) {
+        Goes::Behind(write) => Route {
+            behind: Some(write),
+            barrier: None,
+        },
+        Goes::Unclaimed => Route {
+            behind: None,
+            barrier: barrier_of(config, key, Some(AckLevel::Hot)),
+        },
+        Goes::Through => Route {
+            behind: None,
+            barrier: barrier_of(config, key, asked),
+        },
+    }
+}
+
+/// Where [`behind_of`] sends a write.
+enum Goes {
+    /// Behind, there.
+    Behind(WriteBehind),
+    /// Through, as a write at `hot`: the node holds no live claim on the key's claimable prefix,
+    /// or the key has none.
+    Unclaimed,
+    /// Through, at the level asked.
+    Through,
+}
+
+/// Where a write of `key` that asked for `asked` (or none) goes behind on a server with the
+/// settings `config`: on a node whose cache owns an outbox that takes writes (it holds the cache
+/// lock), under a prefix open to write-behind, at `page` or `disk`, asked or set by the key's
+/// policy, and, under a prefix with claim segments, while the node holds a live claim on the key's
+/// claimable prefix. [`Goes::Through`] for a write that goes through, or that the front refuses
+/// because another process owns the outbox (`LocalCache::unowned_open`). A write at `page` or
+/// `disk` of a key under no open prefix goes through, and the outbox counts it
+/// (`Outbox::not_open`); one under a prefix with claim segments the node holds no claim for goes
+/// through as a write at `hot`, and the outbox counts it (`Outbox::unclaimed`).
+fn behind_of(config: &ServerConfig, key: &str, asked: Option<AckLevel>) -> Goes {
+    let Some(cache) = config.cache.as_ref() else {
+        return Goes::Through;
     };
-    let outbox = cache.owned_outbox()?;
+    let level = match asked.or_else(|| set_for(cache.config(), key)) {
+        Some(AckLevel::Page) => Level::Page,
+        Some(AckLevel::Disk) => Level::Disk,
+        Some(AckLevel::Hot | AckLevel::Cold) | None => return Goes::Through,
+    };
+    let Some(outbox) = cache.owned_outbox() else {
+        return Goes::Through;
+    };
     let Some(open) = outbox.open_for(key).cloned() else {
         // The write asked for `page` or `disk` and is written through: no prefix is open to it.
         outbox.not_open();
-        return None;
+        return Goes::Through;
     };
-    Some(WriteBehind {
+    if outbox.gate_for(key).is_none() {
+        outbox.unclaimed();
+        return Goes::Unclaimed;
+    }
+    Goes::Behind(WriteBehind {
         outbox: Arc::clone(outbox),
         behind: Behind { level, open },
     })

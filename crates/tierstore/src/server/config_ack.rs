@@ -1,6 +1,7 @@
 //! The keys of the configuration file for the levels of acknowledgement of a write (see
-//! [`ack`](super) and `docs/design/ack-levels.md`, sections 4.4 and 14): `ack`, `writers` and
-//! `order` of a `[[policy]]`, `local_cache.upstream_level`, and the table `[local_cache.outbox]`.
+//! [`ack`](super) and `docs/design/ack-levels.md`, sections 4.4 and 14): `ack`, `writers`,
+//! `order` and `claim_segments` of a `[[policy]]`, `local_cache.upstream_level`, and the table
+//! `[local_cache.outbox]`.
 //!
 //! ```toml
 //! [local_cache]
@@ -21,6 +22,7 @@
 //! prefix = "tables/"
 //! ack    = "cold"                  # a floor for the writes under the prefix
 //! order  = "tables"                # the policy's order group (left out: its own)
+//! claim_segments = 1               # a claimable prefix is tables/<one more segment>/
 //! ```
 //!
 //! What a policy may say is the table of legal combinations: `ack = "page"` or `"disk"` (a write
@@ -32,6 +34,9 @@
 //! `upstream_level = "cold"`). `order` names a group and may not be empty: on a node with an
 //! outbox, a write at `hot` or `cold` of a key under the policy waits for the records of the group
 //! written behind before it (`server::outbox::node::barrier`), as a flush of the group does.
+//! `claim_segments` (`docs/design/write-behind-ownership.md` 4.1) is at least 1, and every policy
+//! of an order group with a `writers = "node"` policy gives the same value
+//! ([`check_claim_segments`]).
 //!
 //! `upstream_level` is `"hot"` or `"cold"`, and `"cold"` is refused in a file with `[hot_store]`,
 //! whose cache's upstream is the node's own proxy, which answers when its hot tier has a write.
@@ -104,6 +109,47 @@ pub(in crate::server) struct OutboxTable {
     /// The keys the report names of each of its lists (10,000 if left out).
     #[serde(default)]
     pub report_keys: Option<u64>,
+}
+
+/// Refuses the `claim_segments` of `policies` that the rules of the claimable prefixes
+/// (`docs/design/write-behind-ownership.md` 4.1) refuse, naming the policies: a value of 0, and,
+/// in an order group that holds a policy with `writers = "node"`, two policies of the group that
+/// do not give the same value (one that gives none included), so that every key of a group that
+/// writes behind has a claimable prefix of the same depth. They are checked before the policies'
+/// levels, so a file's `claim_segments` is judged while `writers = "node"` is still refused.
+pub(in crate::server) fn check_claim_segments(policies: &[Policy]) -> Result<(), ConfigError> {
+    for (at, policy) in policies.iter().enumerate() {
+        if policy.claim_segments == Some(0) {
+            let why = "must be at least 1: a claimable prefix is the policy's prefix and that many more segments of a key";
+            return Err(invalid(&format!("policy[{at}].claim_segments"), why));
+        }
+    }
+    for (at, policy) in policies.iter().enumerate() {
+        let Some(group) = policy.order.as_deref() else {
+            continue;
+        };
+        let grouped = || {
+            let members = policies.iter().enumerate();
+            members.filter(move |(_, other)| other.order.as_deref() == Some(group))
+        };
+        if !grouped().any(|(_, other)| other.writers.as_deref() == Some(NODE)) {
+            continue;
+        }
+        // The group's first policy is looked at first, and finds any value that differs: a later
+        // one of the group is reached only when none does.
+        let first = grouped().find(|(_, other)| other.claim_segments != policy.claim_segments);
+        if let Some((other, _)) = first {
+            let shown =
+                |segments: Option<u32>| segments.map_or("none".to_owned(), |k| k.to_string());
+            let why = format!(
+                "policy[{at}] and policy[{other}] are in the order group {group:?}, which writes behind: they need the same claim_segments, and give {} and {}",
+                shown(policy.claim_segments),
+                shown(policies[other].claim_segments)
+            );
+            return Err(invalid(&format!("policy[{other}].claim_segments"), why));
+        }
+    }
+    Ok(())
 }
 
 /// Refuses the `ack`, `writers` and `order` of `policy`, whose keys are named `key.<name>`

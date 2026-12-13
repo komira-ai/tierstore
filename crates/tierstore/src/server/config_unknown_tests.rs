@@ -141,7 +141,8 @@ fn the_keys_of_a_table_are_the_fields_of_its_struct() {
             "revalidate_after",
             "ack",
             "writers",
-            "order"
+            "order",
+            "claim_segments"
         ]
     );
     assert!(fields_of::<TierTable>().contains(&"journal_retention"));

@@ -30,10 +30,12 @@ fn counted() -> OutboxMetrics {
         passed: [1, 2, 3, 4],
         failures: [1, 2, 3, 4, 5, 6, 7, 8],
         kept_records: 9,
-        written_through: [1, 2, 3, 4, 5, 6],
+        written_through: [1, 2, 3, 4, 5, 6, 7],
         barrier_waits: [1, 2, 3],
         dropped_torn: 7,
         lost: [1, 2, 3, 4, 5],
+        claims: [1, 2, 3],
+        claim_answers: [4, 5, 6],
     }
 }
 
@@ -100,6 +102,7 @@ tierstore_outbox_written_through_total{reason=\"age\"} 3
 tierstore_outbox_written_through_total{reason=\"sync_failed\"} 4
 tierstore_outbox_written_through_total{reason=\"not_open\"} 5
 tierstore_outbox_written_through_total{reason=\"unreadable\"} 6
+tierstore_outbox_written_through_total{reason=\"unclaimed\"} 7
 # TYPE tierstore_outbox_barrier_waits_total counter
 tierstore_outbox_barrier_waits_total{outcome=\"passed\"} 1
 tierstore_outbox_barrier_waits_total{outcome=\"deadline\"} 2
@@ -112,6 +115,14 @@ tierstore_outbox_lost_records_total{why=\"read_back\"} 2
 tierstore_outbox_lost_records_total{why=\"missing_at_start\"} 3
 tierstore_outbox_lost_records_total{why=\"dropped\"} 4
 tierstore_outbox_lost_records_total{why=\"fenced\"} 5
+# TYPE tierstore_claims gauge
+tierstore_claims{state=\"held\"} 1
+tierstore_claims{state=\"lapsed\"} 2
+tierstore_claims{state=\"released_unpassed\"} 3
+# TYPE tierstore_claim_answers_total counter
+tierstore_claim_answers_total{outcome=\"granted\"} 4
+tierstore_claim_answers_total{outcome=\"renewed\"} 5
+tierstore_claim_answers_total{outcome=\"refused\"} 6
 ";
     assert_eq!(render(&counted()), want);
 }
@@ -159,8 +170,9 @@ fn every_family_has_one_type_line_of_its_kind_and_a_sample_for_each_label_value(
         "tierstore_outbox_oldest_unpassed_seconds",
         "tierstore_outbox_kept_records",
     ];
+    let labelled_gauges = ["tierstore_claims"];
     for (name, kind) in &kinds {
-        let want = if gauges.contains(name) {
+        let want = if gauges.contains(name) || labelled_gauges.contains(name) {
             "gauge"
         } else if *name == "tierstore_outbox_copy_seconds" {
             "histogram"
@@ -169,15 +181,17 @@ fn every_family_has_one_type_line_of_its_kind_and_a_sample_for_each_label_value(
         };
         assert_eq!(*kind, want, "{name}");
     }
-    assert_eq!(found.len(), 13, "{text}");
+    assert_eq!(found.len(), 15, "{text}");
     let labelled = [
         ("tierstore_outbox_acks_total", "level", 4),
         ("tierstore_outbox_passed_total", "outcome", 4),
         ("tierstore_outbox_copy_failures_total", "reason", 8),
-        ("tierstore_outbox_written_through_total", "reason", 6),
+        ("tierstore_outbox_written_through_total", "reason", 7),
         ("tierstore_outbox_barrier_waits_total", "outcome", 3),
         ("tierstore_outbox_dropped_total", "why", 1),
         ("tierstore_outbox_lost_records_total", "why", 5),
+        ("tierstore_claims", "state", 3),
+        ("tierstore_claim_answers_total", "outcome", 3),
     ];
     for (name, label, values) in labelled {
         let (_, _, samples) = found.iter().find(|(n, _, _)| n == name).expect(name);
@@ -203,7 +217,8 @@ fn every_family_has_one_type_line_of_its_kind_and_a_sample_for_each_label_value(
 #[tokio::test]
 async fn a_node_without_an_outbox_shows_none_of_the_families_and_one_with_shows_all() {
     let without = Rig::new("tsoutbox-metrics-none");
-    assert!(!without.cache.metrics().contains("tierstore_outbox_"));
+    let none = without.cache.metrics();
+    assert!(!none.contains("tierstore_outbox_") && !none.contains("tierstore_claim"));
 
     let with = Rig::with("tsoutbox-metrics-some", |config| {
         config.write_through = true;
@@ -215,7 +230,8 @@ async fn a_node_without_an_outbox_shows_none_of_the_families_and_one_with_shows_
     let ours: Vec<&str> = text
         .lines()
         .filter(|line| {
-            line.starts_with("tierstore_outbox_") || line.starts_with("# TYPE tierstore_outbox_")
+            let line = line.trim_start_matches("# TYPE ");
+            line.starts_with("tierstore_outbox_") || line.starts_with("tierstore_claim")
         })
         .collect();
     let at_rest = OutboxMetrics {
@@ -228,10 +244,12 @@ async fn a_node_without_an_outbox_shows_none_of_the_families_and_one_with_shows_
         passed: [0; 4],
         failures: [0; 8],
         kept_records: 0,
-        written_through: [0; 6],
+        written_through: [0; 7],
         barrier_waits: [0; 3],
         dropped_torn: 0,
         lost: [0; 5],
+        claims: [0; 3],
+        claim_answers: [0; 3],
     };
     let want = render(&at_rest);
     assert_eq!(ours, want.lines().collect::<Vec<_>>(), "{text}");
