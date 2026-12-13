@@ -163,10 +163,19 @@ tierstore cannot check the last rule, because renewals are local, and that is wh
 
 `<state_prefix>claims/<sha256 of the prefix>` is JSON:
 - `format`: 1;
-- `prefix`, `generation`, `node` (the node's generated id, ack-levels.md section 9), and `peer` (its peer address);
-- `earlier`: a list of `{generation, node, peer}` for earlier claimants that still hold unpassed records of the prefix.
+- `prefix`, `generation`, `node` (the node's id: 32 lowercase hexadecimal digits generated into `<outbox.path>/node` at the first start of a node whose outbox has a `state_prefix`, and read from there at every start after; slice C2), and `peer` (its peer address);
+- `earlier`: a list of `{generation, node, peer}` for earlier claimants that may still hold unpassed records of the prefix.
 
-A claim at a higher generation moves the current claimant into `earlier`, unless it is the claiming node itself. A node removes itself from `earlier` with `If-Match` at `release` when it has no unpassed records of the prefix, and otherwise when its last one passes; a node that learns from a claim object that its claim has gone does the same. At most `earlier_max` (8) entries are kept; a claim that would exceed it is `409` until older entries leave. A lost node stays in `earlier` until `tierstore outbox lost <node>` removes it. The list is what a reader asks (section 9), and what a returning node reads to learn that its claim has gone (5.3). Unknown fields are kept (B8).
+A claim at a higher generation by another node moves the current claimant into `earlier`, at its generation and peer; the claiming node is never in its own `earlier`, so a node that claims again leaves it. A node is listed once: an entry of the claimant already there takes the newer generation and peer, and keeps its other fields.
+
+A node removes itself from `earlier` with `If-Match` once it no longer holds its claim live (released, or lapsed) and its records of the prefix have all passed. The release itself makes no request (4.2): the node looks at what it owes after the release, after a claim refused over an object that lists it, and every `report_interval`. When its records have passed it reads the object:
+- an object that still names its own claim at its generation means no node has claimed since, and the next claim will list it. It reads again after `report_interval`, then after twice that, up to 64 times it, until another claim has been written. In a planned move the old node usually drains before the new one claims, so this is the common path.
+- an object that lists it is written without its entry, reading again on a `412`, at most 8 times; a store that fails is tried again after `report_interval`.
+- no object, an object that does not read, one of a lower generation, or one that does not list it: nothing to do.
+
+A node that learns from a claim object that its claim has gone does the same. In slice C2 that is a claim refused `409` over an object that lists the node, after which a node that holds nothing in memory (started again without a hand-over) owes the drain of the generation `earlier` names. What a node owes is kept in memory with its claims (at most 65,536, 4.2): a hand-over passes on only the live claims, and a node started again without one forgets what its released and lapsed claims owed. Such a node stays listed until it claims the prefix again, learns from a refused claim, or `tierstore outbox lost` names it.
+
+At most `earlier_max` (8, configurable from 1 to 64) entries are kept. A claim that would add an entry past it is `409 EarlierFull`, naming the nodes listed, until older entries leave; a claim over a list a node with a higher `earlier_max` left longer, that adds no entry, is not refused. A lost node stays in `earlier` until `tierstore outbox lost <node>` removes it: the node the verb calls lists `<state_prefix>claims/` and writes each object that lists the lost node without it, with `If-Match`. Unreadable objects are left as they are and counted, and the verb refuses the id of the node it calls. The list is what a reader asks (section 9), and what a returning node reads to learn that its claim has gone (5.3). Unknown fields are kept (B8), in the object and in each entry, and an entry that names no node is kept as it is.
 
 ## 5. Fencing
 
@@ -244,6 +253,8 @@ For overwrite workloads, the application can wait for N's records to pass before
 A move costs about four requests to the store:
 - the claim: one `GET` and one conditional `PUT`;
 - when N has drained: one `GET` and one `PUT` to remove N from `earlier`.
+
+When N drains before M claims, which is usual for a planned move, N's first `GET` finds its own claim still stored. It reads again after `report_interval`, doubling up to 64 times it, until M's claim lists it (4.4). That adds one `GET` for each wait before M's claim.
 
 ## 8. Routing
 
@@ -395,8 +406,12 @@ Everything here is new and additive, and no default comes from a measurement.
 | `policy.claim_segments` | config | an integer from 1; required with `writers = "node"` (4.1), which slice C1 does not check yet, since `writers = "node"` is still refused |
 | `outbox.state_prefix` | config (ack-levels.md section 9) | required with `writers = "node"`; holds `claims/` and the reports |
 | `outbox.peer_listen`, `outbox.peer_advertise`, `outbox.peer_key` | config | the peer channel (section 9); `peer_key` names a key in the secret key file (S1) |
-| `outbox.peer_read_wait`, `outbox.claim_cache`, `outbox.earlier_max` | config | `1s`; `1s`; 8 |
-| `outbox.node` | config (proposed by ack-levels.md section 9 before) | **dropped**: the id is generated into `<outbox.path>/node` (slice C2; until then a node names itself `unclaimed`, as its report does) |
+| `outbox.peer_read_wait`, `outbox.claim_cache`, `outbox.earlier_max` | config | `1s`; `1s`; 8 (`earlier_max`: 1 to 64, slice C2) |
+| `outbox.node` | config (proposed by ack-levels.md section 9 before) | **dropped**: the id is generated into `<outbox.path>/node` (slice C2). A file that still sets `outbox.node` loads with the one warning of any key a release does not know, and the key is ignored |
+| `<outbox.path>/node` | the outbox directory | the node's id, 32 lowercase hexadecimal digits and a newline, written once (to `node.new`, synced, renamed) at the first start of a node whose outbox has a `state_prefix`. A file there that holds no id refuses the start, naming it. A release before slice C2 lists only lane files and the floor, and leaves it |
+| `<state_prefix>nodes/<node id>/report/<n>` | in the upstream | the report (ack-levels.md section 9), under the id from slice C2; a release before it wrote under `nodes/unclaimed/` |
+| `POST /_tierstore/v1/outbox/lost`, `tierstore outbox lost <node>` | the S3 front, CLI verb | slice C2's part of `outbox lost` (4.4): `{"node"}` answered `{"node", "claims", "unreadable"}`. The keys of the lost node's report that the upstream lacks are slice 8's |
+| `409 EarlierFull` | the claim call | 4.4 |
 | `/_tierstore/v1/claim`, `/claim/renew`, `/claim/release`, `GET /claims/<prefix>` | the S3 front | 4.2, 7; not `/_tierstore/v1/release`, a call path of earlier releases that stays retired |
 | `tierstore outbox claim`, `renew`, `release`, `list --fenced` | CLI verbs | 4.2, 5.3 |
 | `<state_prefix>claims/<sha256>` | in the upstream | the claim JSON, format 1 (4.4) |

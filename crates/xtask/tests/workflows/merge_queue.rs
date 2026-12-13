@@ -11,16 +11,19 @@
 //! - no other workflow has the trigger: a queue run starts only the checks the queue waits for;
 //! - the jobs of such a workflow are the required ones and those [`BESIDE`] lets stand beside them,
 //!   each under its exact `if:`, which is never true for a queue run: any other job added to it is
-//!   either required (and named in [`REQUIRED`] and the ruleset) or belongs in another workflow;
+//!   either required (and named in [`REQUIRED`] and the ruleset) or belongs in another workflow.
+//!   beta.yml's macOS tests stand beside its required check in [`BESIDE`], under an `if:` that no
+//!   queue run meets: no check of the queue runs on macOS, and they run after the merge, on a push
+//!   to `main`;
 //! - each required job reports a check under its own id on the merge group's commit: no `name:`
 //!   other than the id and no matrix (both rename the check), no call of a reusable workflow, and
 //!   no write scope (nothing is published, deployed or versioned from a queue run). How it runs for
 //!   a pull request is its [`Gate`]: ci.yml's jobs run for every event, so they have no `if:` (a
 //!   skipped required check counts as passed) and run on a named GitHub-hosted Linux x86_64 runner
-//!   (AGENTS.md B9 of this repository: a pull request runs there alone); beta.yml's tests run on
-//!   linux-arm64 and macOS, so a pull request skips them, under the exact `if:`
-//!   [`NOT_FOR_A_PULL_REQUEST`], which is true for a queue run, and they run on one named runner
-//!   (which one, `red::BETA_JOBS` pins);
+//!   (AGENTS.md B9 of this repository: a pull request runs there alone); beta.yml's required test
+//!   runs on linux-arm64, so a pull request skips it, under the exact `if:`
+//!   [`NOT_FOR_A_PULL_REQUEST`], which is true for a queue run, and it runs on one named runner
+//!   (which one, `red::BETA_JOBS` pins) that is not a macOS one;
 //! - the workflow's concurrency never cancels a queue run and never makes one wait on another: its
 //!   group ends in one of [`GROUP_TAILS`] (a run that is not a pull request's has a group of its
 //!   own, its run id; or every run has the group of its commit, and each queue run tests a commit
@@ -32,7 +35,7 @@
 //! ([`super::lint::release_problems`]), and a queue run's branch is never `main`.
 
 use super::lint::{entries, entry, names, scalars};
-use super::platforms::NOT_FOR_A_PULL_REQUEST;
+use super::platforms::{NOT_FOR_A_PULL_REQUEST, PUSH_OR_BY_HAND};
 use super::pr_runners::linux_x86_64;
 use super::red::BETA_RED_IF;
 use super::yaml::{self, Node, Value};
@@ -43,7 +46,7 @@ pub enum Gate {
     /// They run for every event, on Linux x86_64: ci.yml's lint and tests.
     Always,
     /// A pull request skips them (`if:` [`NOT_FOR_A_PULL_REQUEST`]), and the merge queue's run
-    /// runs them: beta.yml's tests on linux-arm64 and macOS.
+    /// runs them, never on macOS: beta.yml's tests on linux-arm64.
     NotForAPullRequest,
 }
 
@@ -51,18 +54,19 @@ pub enum Gate {
 /// request and the ids of its jobs. The ruleset that turns the queue on names exactly these jobs
 /// as its required status checks (`.github/rulesets/main.json`, held by [`super::ruleset`]).
 pub const REQUIRED: [(&str, Gate, &[&str]); 2] = [
-    (
-        "beta.yml",
-        Gate::NotForAPullRequest,
-        &["beta-linux-arm64", "beta-macos-arm64"],
-    ),
+    ("beta.yml", Gate::NotForAPullRequest, &["beta-linux-arm64"]),
     ("ci.yml", Gate::Always, &["lint", "test"]),
 ];
 
 /// The jobs of a required workflow that are not required checks, by file: the job and its exact
-/// `if:`, which is never true for a queue run (whose branch is never `main`). beta.yml's `red`
-/// reports a run of `main` as the issue `RELEASE-RED: tierstore beta`.
-pub const BESIDE: [(&str, &str, &str); 1] = [("beta.yml", "red", BETA_RED_IF)];
+/// `if:`, which is never true for a queue run. beta.yml's `beta-macos-arm64`, the tests of the
+/// workspace on macOS, runs for a push to `main` and by hand alone (whose event is never a queue
+/// run's `merge_group`); its `red` reports a run of `main` (a queue run's branch is never `main`)
+/// as the issue `RELEASE-RED: tierstore beta`.
+pub const BESIDE: [(&str, &str, &str); 2] = [
+    ("beta.yml", "beta-macos-arm64", PUSH_OR_BY_HAND),
+    ("beta.yml", "red", BETA_RED_IF),
+];
 
 /// How a queued workflow's concurrency group ends: a pull request's runs share the group of its
 /// ref, and any other run (a push, a merge group) has one of its own; or every run has the group
@@ -233,6 +237,10 @@ fn job_problems(file: &str, doc: &Node, gate: Gate, required: &[&str]) -> Vec<St
             Gate::NotForAPullRequest if runner.is_none() => {
                 refuse("must run on one named runner, not a list or an expression".to_owned());
             }
+            Gate::NotForAPullRequest if runner.is_some_and(macos) => refuse(
+                "runs on macOS, and no check of the merge queue runs there: the macOS tests run after the merge, on a push to main"
+                    .to_owned(),
+            ),
             _ => {}
         }
         let mut scopes = Vec::new();
@@ -246,6 +254,11 @@ fn job_problems(file: &str, doc: &Node, gate: Gate, required: &[&str]) -> Vec<St
         }
     }
     problems
+}
+
+/// Whether the runner label `label` is a macOS one (`macos-*`, GitHub's hosted macOS images).
+fn macos(label: &str) -> bool {
+    label.to_ascii_lowercase().starts_with("macos")
 }
 
 /// The problems of the top-level concurrency of the required workflow `file` (`doc`).

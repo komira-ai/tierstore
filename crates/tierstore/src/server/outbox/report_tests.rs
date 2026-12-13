@@ -17,6 +17,7 @@ use tokio::task::JoinHandle;
 use super::files::{LaneFiles, LaneName};
 use super::format::Level;
 use super::node::{Behind, LostWhy, Outbox, OutboxSettings};
+use super::node_id::NodeId;
 use super::node_tests::{behind, settings, slot};
 use super::report::{key_of, report, reports_of};
 use super::testing::HeldSyncs;
@@ -92,8 +93,11 @@ impl Rig {
         }
     }
 
-    /// This rig's upstream and clock over the files `fs`: a node whose disk was replaced.
+    /// This rig's upstream and clock over the files `fs`: a node whose disk was replaced by an
+    /// older copy of it, which holds the node's id (written at its first start, before any lane
+    /// file) and none of the lane files.
     fn over(&self, fs: MemFs<LaneName>) -> Self {
+        self.keep_id_in(&fs);
         Self {
             fs,
             memory: self.memory.clone(),
@@ -113,6 +117,7 @@ impl Rig {
         files: Arc<dyn LaneFiles>,
         change: impl FnOnce(&mut OutboxSettings),
     ) -> (Arc<Outbox>, Steps) {
+        self.keep_id_in(files.as_ref());
         let mut settings = settings();
         settings.state_prefix = Some(STATE.to_owned());
         change(&mut settings);
@@ -130,9 +135,20 @@ impl Rig {
         (Arc::new(outbox), steps)
     }
 
-    /// The prefix of the keys of the reports of the node.
+    /// Writes this rig's node id into `files` if they hold none: every outbox of the rig is the
+    /// same node, whichever files it is opened over.
+    fn keep_id_in(&self, files: &dyn LaneFiles) {
+        if files.read_node().unwrap().is_none() {
+            let id = NodeId::kept_in(&self.fs).unwrap();
+            files.write_node(format!("{id}\n").as_bytes()).unwrap();
+        }
+    }
+
+    /// The prefix of the keys of the reports of the node: under the id its outbox directory keeps
+    /// (made here if the outbox has not been opened yet, and read by the outbox when it is).
     fn reports(&self) -> String {
-        reports_of(STATE)
+        let node = NodeId::kept_in(&self.fs).unwrap();
+        reports_of(STATE, node.as_str())
     }
 
     /// The numbers of the reports the upstream holds, in order.

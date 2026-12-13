@@ -4,6 +4,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::MANAGER_ITEM_BYTES;
+use crate::account::How;
 use crate::charge::Charge;
 use crate::kind::ItemId;
 use crate::lru::Cell;
@@ -70,10 +71,14 @@ impl Lease {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether what the lease holds in `state` is charged as an item on the list (to `held`
-    /// alone): a listed lease its owner does not mark in use.
-    fn on_list(&self, state: &State) -> bool {
-        self.item.is_some() && !state.in_use
+    /// How what the lease holds in `state` is charged: as an item on the list (to `held` alone),
+    /// for a listed lease its owner does not mark in use; else as a fixed lease's.
+    fn how(&self, state: &State) -> How {
+        if self.item.is_some() && !state.in_use {
+            How::Listed
+        } else {
+            How::Fixed
+        }
     }
 
     /// What the lease holds (for a listed lease, without the manager's own bytes for its place on
@@ -119,7 +124,7 @@ impl Lease {
         }
         state.in_use = in_use;
         for (resource, n) in state.charge.parts() {
-            self.shared.account(resource).set_exact(n, in_use);
+            self.shared.account(resource).mark_in_use(n, in_use);
         }
         drop(state);
         if !in_use {
@@ -138,11 +143,11 @@ impl Lease {
         let mut state = self.state();
         let now = state.charge.get(resource);
         state.charge = state.charge.with(resource, n);
-        let listed = self.on_list(&state);
+        let how = self.how(&state);
         if n > now {
-            self.shared.charge(resource, n - now, listed);
+            self.shared.charge(resource, n - now, how);
         } else {
-            self.shared.release(resource, now - n, listed);
+            self.shared.release(resource, now - n, how);
         }
         self.publish(&state.charge);
     }
@@ -152,9 +157,9 @@ impl Lease {
     pub fn shrink_to(&self, keep: &Charge) {
         let mut state = self.state();
         let kept = state.charge.min(keep);
-        let listed = self.on_list(&state);
+        let how = self.how(&state);
         self.shared
-            .release_all(&state.charge.saturating_sub(&kept), listed);
+            .release_all(&state.charge.saturating_sub(&kept), how);
         state.charge = kept;
         self.publish(&state.charge);
     }
@@ -170,11 +175,11 @@ impl Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         let state = *self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
-        let listed = self.on_list(&state);
-        self.shared.release_all(&state.charge, listed);
+        let how = self.how(&state);
+        self.shared.release_all(&state.charge, how);
         if let Some((_, cell)) = &self.item {
             self.shared
-                .release(Resource::Memory, MANAGER_ITEM_BYTES, true);
+                .release(Resource::Memory, MANAGER_ITEM_BYTES, How::Listed);
             // Counted before the cell is marked, so the count is never below the dead slots the
             // list can see.
             self.shared

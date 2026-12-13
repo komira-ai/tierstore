@@ -176,9 +176,8 @@ impl Evicting {
         let target = self.budget.follow(self.target_of(used, lacking));
         #[cfg(test)]
         self.record(Step::RemoveClosed);
-        let removed = self
-            .packs
-            .remove_closed(used.saturating_sub(target).max(lacking));
+        let wanted = used.saturating_sub(target).max(lacking);
+        let removed = self.packs.remove_closed(wanted);
         if lacking > 0 && removed.entries > 0 {
             tracing::info!(
                 "tierstore: new cache: removed {} entries no process had open ({} bytes), \
@@ -187,14 +186,29 @@ impl Evicting {
                 removed.bytes
             );
         }
-        // The closed entries left could not be removed (another process has them open), and
-        // their files take the volume still: the open entries get what they leave of the target.
-        let open = target.saturating_sub(self.packs.closed_bytes());
+        // The closed entries left take the volume still: the open entries get what they leave of
+        // the target. What the pass wanted and could not remove of them cannot go (another process
+        // has them open; or a hold keeps them, which its hold counts too), nor can the cells in
+        // flight.
+        let left = self.packs.closed_bytes();
+        let stuck = wanted.saturating_sub(removed.bytes).min(left);
+        self.budget
+            .cannot_go(stuck.saturating_add(in_flight(&infos)));
+        let open = target.saturating_sub(left);
         let evictor = evictor.as_ref()?;
         #[cfg(test)]
         self.record(Step::Evict);
         evictor.evict_from(open, infos).ok()
     }
+}
+
+/// The bytes of the cells of `infos` being fetched or rechecked: the evictor lets none of them go.
+fn in_flight(infos: &[EntryInfo]) -> u64 {
+    let cells: u64 = infos
+        .iter()
+        .map(|info| u64::from(info.counts.claimed) + u64::from(info.counts.recheck))
+        .sum();
+    cells.saturating_mul(tierstore_evict::CELL_BYTES)
 }
 
 /// The room the evictor makes on the file system of `packs-v2/` for a writer beside it

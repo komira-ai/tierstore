@@ -19,10 +19,14 @@ use super::{lock, wait};
 /// The name the floor file has in a [`MemFs`] of lane files: lane files are numbered from 1.
 const MEM_FLOOR: LaneName = LaneName(0);
 
+/// The name the file of the node's id has in a [`MemFs`] of lane files: no lane file's number
+/// reaches it.
+const MEM_NODE: LaneName = LaneName(u64::MAX);
+
 impl LaneFiles for MemFs<LaneName> {
     fn list(&self) -> io::Result<Vec<LaneName>> {
         let mut names = self.names();
-        names.retain(|name| *name != MEM_FLOOR);
+        names.retain(|name| *name != MEM_FLOOR && *name != MEM_NODE);
         Ok(names)
     }
 
@@ -75,6 +79,18 @@ impl LaneFiles for MemFs<LaneName> {
         self.resize_file(MEM_FLOOR, 0)?;
         self.write_file(MEM_FLOOR, 0, bytes)?;
         self.sync_file(MEM_FLOOR)?;
+        self.sync_names()
+    }
+
+    fn read_node(&self) -> io::Result<Option<Vec<u8>>> {
+        Ok(self.current(MEM_NODE))
+    }
+
+    /// Written and synced, as the floor is: a test crashes it only where it says so.
+    fn write_node(&self, bytes: &[u8]) -> io::Result<()> {
+        self.resize_file(MEM_NODE, 0)?;
+        self.write_file(MEM_NODE, 0, bytes)?;
+        self.sync_file(MEM_NODE)?;
         self.sync_names()
     }
 }
@@ -209,6 +225,14 @@ impl LaneFiles for HeldSyncs {
     fn write_floor(&self, bytes: &[u8]) -> io::Result<()> {
         LaneFiles::write_floor(&self.fs, bytes)
     }
+
+    fn read_node(&self) -> io::Result<Option<Vec<u8>>> {
+        LaneFiles::read_node(&self.fs)
+    }
+
+    fn write_node(&self, bytes: &[u8]) -> io::Result<()> {
+        LaneFiles::write_node(&self.fs, bytes)
+    }
 }
 
 /// The files of a [`MemFs`] whose directory is not there until [`LaneFiles::make_dir`] makes it:
@@ -282,6 +306,14 @@ impl LaneFiles for Unmade {
 
     fn write_floor(&self, bytes: &[u8]) -> io::Result<()> {
         LaneFiles::write_floor(&self.fs, bytes)
+    }
+
+    fn read_node(&self) -> io::Result<Option<Vec<u8>>> {
+        LaneFiles::read_node(&self.fs)
+    }
+
+    fn write_node(&self, bytes: &[u8]) -> io::Result<()> {
+        LaneFiles::write_node(&self.fs, bytes)
     }
 }
 

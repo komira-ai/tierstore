@@ -7,6 +7,7 @@
 //! tierstore outbox claim <prefix> <generation | next> --valid-for-ms <ms> [--config <node file>]
 //! tierstore outbox renew <prefix> <generation> --valid-for-ms <ms> [--config <node file>]
 //! tierstore outbox release <prefix> <generation> [--config <node file>]
+//! tierstore outbox lost <node> [--config <node file>]
 //! ```
 //!
 //! `list` and `drop` call the running node, on the first address of the `s3` interface of its file
@@ -29,7 +30,8 @@
 //! group go on. It says so on standard output.
 //!
 //! `claim`, `renew` and `release` make the claim calls of the node
-//! (`docs/design/write-behind-ownership.md` 4.2): see `outbox_claims`.
+//! (`docs/design/write-behind-ownership.md` 4.2), and `lost` takes a node that is gone out of the
+//! earlier claimants of the claim objects (4.4): see `outbox_claims`.
 //!
 //! The exit status is 0 when the verb did what it says, 2 for a command line or a node file it
 //! cannot use, and 1 for every other failure, with one line on standard error: a node that cannot
@@ -60,7 +62,7 @@ use crate::server::config_load::load;
 use crate::server::keys::read_credentials;
 use crate::server::ops::outbox_calls::{DROP, LIST};
 use crate::{Clock, SystemClock};
-use claims::{ClaimArgs, ReleaseArgs, RenewArgs};
+use claims::{ClaimArgs, LostArgs, ReleaseArgs, RenewArgs};
 
 /// The name of the verb.
 pub(super) const VERB: &str = "outbox";
@@ -95,6 +97,8 @@ enum Command {
     Renew(RenewArgs),
     /// End the node's claim of a prefix at once, and say how many of its records under it have not passed.
     Release(ReleaseArgs),
+    /// Take a node that is gone for good out of the earlier claimants of every claim object, so that no claim waits for it.
+    Lost(LostArgs),
 }
 
 // The arguments of `outbox list` (a plain comment: the variant's doc is the subcommand's help).
@@ -468,6 +472,9 @@ pub(super) fn run_with(
                 block_on(claims::release(front, &args, out, knobs))
             })
         }
+        Command::Lost(args) => with_front("outbox lost", args.config.clone(), err, |front, _| {
+            block_on(claims::lost(front, &args, out, knobs))
+        }),
     }
 }
 

@@ -9,7 +9,7 @@ use std::mem;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-use crate::account::{Account, WHOLE};
+use crate::account::{Account, How, WHOLE};
 use crate::charge::Charge;
 use crate::kind::{Kind, KindId};
 use crate::lease::Lease;
@@ -120,18 +120,18 @@ impl Shared {
         }
     }
 
-    /// Charges `n` of `resource` whatever its budget: as in use, or as an item on the list.
-    pub(crate) fn charge(&self, resource: Resource, n: u64, listed: bool) {
-        self.account(resource).charge(n, listed);
+    /// Charges `n` of `resource` whatever its budget, held `how`.
+    pub(crate) fn charge(&self, resource: Resource, n: u64, how: How) {
+        self.account(resource).charge(n, how);
         self.check_pressure(resource);
     }
 
     /// Releases `n` of `resource` charged the same way: ends the sweep's back-off, arms the
     /// pressure callback again once below the high mark, and grants the room to the head of a
     /// queue it lets fit (taking the manager's lock only then).
-    pub(crate) fn release(&self, resource: Resource, n: u64, listed: bool) {
+    pub(crate) fn release(&self, resource: Resource, n: u64, how: How) {
         let account = self.account(resource);
-        account.release(n, listed);
+        account.release(n, how);
         account.unstick();
         account.rearm(HIGH_PERMILLE);
         account.undrain(LOW_PERMILLE);
@@ -149,17 +149,17 @@ impl Shared {
         }
     }
 
-    /// Charges every part of `charge` whatever the budgets.
-    pub(crate) fn charge_all(&self, charge: &Charge, listed: bool) {
+    /// Charges every part of `charge` whatever the budgets, held `how`.
+    pub(crate) fn charge_all(&self, charge: &Charge, how: How) {
         for (r, n) in charge.parts() {
-            self.charge(r, n, listed);
+            self.charge(r, n, how);
         }
     }
 
-    /// Releases every part of `charge`.
-    pub(crate) fn release_all(&self, charge: &Charge, listed: bool) {
+    /// Releases every part of `charge`, held `how`.
+    pub(crate) fn release_all(&self, charge: &Charge, how: How) {
         for (r, n) in charge.parts() {
-            self.release(r, n, listed);
+            self.release(r, n, how);
         }
     }
 
@@ -227,7 +227,7 @@ impl Shared {
         for (r, n) in charge.parts() {
             if let Err(over) = self.account(r).try_charge(r, n) {
                 for (back, m) in done.parts() {
-                    self.account(back).release(m, false);
+                    self.account(back).release(m, How::Reserved);
                 }
                 return Err((over, done));
             }
@@ -499,7 +499,7 @@ impl Manager {
     /// Charges `charge` whatever the budgets, as a fixed lease: what a process must keep, such as
     /// an item it finds at start. Takes no lock.
     pub fn fixed(&self, charge: Charge) -> Lease {
-        self.shared.charge_all(&charge, false);
+        self.shared.charge_all(&charge, How::Fixed);
         Lease::new(Arc::clone(&self.shared), charge)
     }
 
@@ -536,7 +536,7 @@ impl Manager {
             charge,
             now,
             |shared, charge| {
-                shared.charge_all(charge, true);
+                shared.charge_all(charge, How::Listed);
             },
         )
     }
@@ -710,7 +710,7 @@ fn list(
         inner.lru.insert(kind, handle, Arc::clone(&cell), now)
     };
     count(shared, &charge);
-    shared.charge(Resource::Memory, crate::MANAGER_ITEM_BYTES, true);
+    shared.charge(Resource::Memory, crate::MANAGER_ITEM_BYTES, How::Listed);
     Lease::listed(Arc::clone(shared), charge, id, cell)
 }
 
@@ -736,10 +736,29 @@ impl Reservation {
         self.charge
     }
 
-    /// The reservation as a fixed lease of the same charge (nothing is charged again).
+    /// The reservation as a fixed lease of the same charge (nothing is charged again; on an
+    /// account of holds, [`Manager::count_holds`], it is no longer a hold).
     pub fn into_fixed(mut self) -> Lease {
         let charge = mem::take(&mut self.charge);
+        for (r, n) in charge.parts() {
+            self.shared.account(r).fix_reserved(n);
+        }
         Lease::new(Arc::clone(&self.shared), charge)
+    }
+
+    /// Moves what `other`, a reservation of the same manager, holds into this one: nothing is
+    /// charged again or released. `Err(other)`, with nothing moved, for a reservation of another
+    /// manager.
+    ///
+    /// # Errors
+    ///
+    /// As above.
+    pub fn absorb(&mut self, mut other: Reservation) -> Result<(), Reservation> {
+        if !Arc::ptr_eq(&self.shared, &other.shared) {
+            return Err(other);
+        }
+        self.charge = self.charge.saturating_add(&mem::take(&mut other.charge));
+        Ok(())
     }
 
     /// The reservation as the lease of one item on the list, as [`Manager::register`] makes it:
@@ -781,14 +800,14 @@ impl Reservation {
     /// Releases `part` of the reservation now (no more of a resource than it holds).
     pub fn refund(&mut self, part: &Charge) {
         let back = self.charge.min(part);
-        self.shared.release_all(&back, false);
+        self.shared.release_all(&back, How::Reserved);
         self.charge = self.charge.saturating_sub(&back);
     }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.shared.release_all(&self.charge, false);
+        self.shared.release_all(&self.charge, How::Reserved);
     }
 }
 
