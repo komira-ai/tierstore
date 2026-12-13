@@ -144,7 +144,8 @@ impl Evicting {
 
     /// One pass: the lock taken if this process does not hold it yet (without it, only the entries
     /// no process has open are removed, for what the file system lacks: [`Leftovers::bytes`]);
-    /// then, by the evictor, the budget of the cache's bytes set on the manager to the target, for
+    /// then, by the evictor, the cells fills published since the last round committed, and the
+    /// budget of the cache's bytes set on the manager to the target, for
     /// the floor alone ([`target_of`](Self::target_of) what the account holds); then, once the
     /// served trees are handed over, the let-go of every entry nothing uses any more, dropped with
     /// no fold, a batch at a time (an entry a fill or a read still used at the hand-over is let go
@@ -152,15 +153,20 @@ impl Evicting {
     /// entries' part of the process's resource limits (`limits.rs`, [`relieve`]): the manager's
     /// sweep, and the background fold of the entries due. The sweep lets go of what is past the
     /// high mark of a budget down to its low mark: of the cache's bytes, through this evictor (its
-    /// [`Shedder`]), so a pass that finds them at or under 90 percent of the budget commits,
-    /// removes and evicts nothing. Then `tierstore_closed_bytes` is set. What the shedder's last
-    /// eviction did (an empty report when it made none since the last pass), or `None` when this
-    /// process does not hold the lock.
+    /// [`Shedder`]), so a pass that finds them at or under 90 percent of the budget removes and
+    /// evicts nothing. Then `tierstore_closed_bytes` is set. What the shedder's last eviction since
+    /// the last pass did (of this pass's sweep, or of a room made or another sweep of the manager
+    /// meanwhile; an empty report when it made none), or `None` when this process does not hold
+    /// the lock.
     ///
     /// [`relieve`]: super::limits::relieve
     pub(super) fn pass(&self) -> Option<EvictReport> {
         let holder = self.role();
         if holder {
+            // The cells fills published since the last round, committed: the committer holds
+            // each entry it has to commit, so an entry read is let go of only after. An empty
+            // round, with no file synced, on a node nothing filled.
+            say_round(Some(self.committer.commit_now()));
             self.follow();
         } else {
             // Not the evictor (the other side of a hand-over holds the lock): the entries no
@@ -190,8 +196,8 @@ impl Evicting {
     /// the manager, as a request for what the file system lacks of them against a budget of at
     /// most what the cache's bytes hold now, which the manager makes through this evictor (its
     /// [`Shedder`]): the closed entries removed, then the open ones evicted, until the account is
-    /// that much under what it held, or the budget, whichever is less. The budget moves back at
-    /// the next pass. A process that does not hold the lock removes only the entries no process
+    /// that much under what it held, or the budget, whichever is less. The budget is then set back
+    /// for the floor alone. A process that does not hold the lock removes only the entries no process
     /// has open, for what the file system lacks ([`Leftovers::bytes`]).
     fn make_room(&self, free: u64) {
         if !self.role() {
@@ -208,6 +214,9 @@ impl Evicting {
             .budget
             .manager()
             .make_room(&Charge::of(Resource::CacheDisk, lacking));
+        // The budget back to the floor's alone, so that no other sweep of the manager takes the
+        // cache to the low mark of the budget the room was made against.
+        self.follow();
     }
 }
 

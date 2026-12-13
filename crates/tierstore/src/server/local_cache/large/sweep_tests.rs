@@ -11,9 +11,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
+use hyper::StatusCode;
 use tierstore_fetch_api::clock::ManualClock;
 use tierstore_fetch_api::entry::{Entry as _, EntrySpec, EntryStore as _};
 use tierstore_fetch_api::ids::{HolderId, PackId};
+use tierstore_journal::FileKind;
 use tierstore_limits::Resource::CacheDisk;
 use tierstore_limits::{Charge, Row};
 use tierstore_testkit::dir::TestDir;
@@ -21,9 +23,9 @@ use tierstore_testkit::dir::TestDir;
 use super::super::testing::FakeDisk;
 use super::pass::Step::{self, CommitNow, Evict, RemoveClosed, TakeLock};
 use super::pass_tests::pass_on;
-use super::stack::Stack;
-use super::stack_tests::{disk, gone, written};
-use super::testing::{MIB, generation, pack_id};
+use super::stack::{self, Stack};
+use super::stack_tests::{Front, disk, gone, holding, parts, settled, written};
+use super::testing::{MIB, generation, object, pack_id};
 
 /// The steps of the eviction the manager has the evictor make, in their order.
 const SHED: [Step; 4] = [TakeLock, CommitNow, RemoveClosed, Evict];
@@ -347,19 +349,38 @@ async fn closed_bytes_count_toward_the_marks() {
     assert_eq!(row(&stack).held, stack.store().closed_bytes());
 }
 
-/// Asserts that an idle node's passes, with the cache's bytes under 90 percent, commit nothing
-/// (the cells published and not yet committed are left to the committer's own loop, which commits
-/// them when they are due) and list none of the store's entries. Catches a pass that commits every
-/// second whatever the cache holds.
+/// Asserts that an idle node's passes, with the cache's bytes under 90 percent, make no step of
+/// the eviction and list none of the store's entries, and commit only what fills published: the
+/// first pass commits the cells of the fill before it (its journal grows), and the passes after
+/// it, with nothing published since, commit nothing (the journal stays as it is). Catches a pass
+/// that takes the lock, commits and evicts every second whatever the cache holds.
 #[tokio::test]
 async fn an_idle_node_does_not_commit_every_second() {
     let dir = TestDir::under(std::env::temp_dir(), "tssweep-idle");
-    let stack = node(dir.path(), 64 * MIB).await;
-    used_at(&stack, "cas/a", 2, 1_000);
+    let a = object(2 * MIB, 4);
+    let upstream = holding(&[("cas/a", &a, generation(4))]);
+    let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
+    let stack = stack::start(parts(&root, 64 * MIB, &legacy, &upstream)).unwrap();
+    stack.first_take().await;
+    let front = Front::over("tssweep-idle-front", &stack);
+    front.holds(&[("cas/a", &a)]).await;
+    assert_eq!(front.get("cas/a").await, (StatusCode::OK, a.to_vec()));
+    settled(&stack).await;
+    let journal = || {
+        let entry = (stack.store().entry(&pack_id("cas/a", generation(4)))).unwrap();
+        std::fs::metadata(entry.path(FileKind::Journal))
+            .unwrap()
+            .len()
+    };
     let scans = stack.scans();
+    let before = journal();
+    assert!(stack.pass().is_some());
+    let committed = journal();
+    assert!(committed > before, "the fill's cells committed");
     for _ in 0..3 {
         assert!(stack.pass().is_some());
     }
+    assert_eq!(journal(), committed, "nothing more committed");
     assert!(stack.take_steps().is_empty());
     assert_eq!(stack.scans(), scans);
 }

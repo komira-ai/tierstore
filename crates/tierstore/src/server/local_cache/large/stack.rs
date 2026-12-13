@@ -26,7 +26,8 @@
 //!   manager's sweep, which each pass runs, has the evictor let go of it down to 80 percent: it
 //!   commits the cells published so far, then removes closed entries oldest first (below), then
 //!   whole unheld open entries least recently used first, then punches cells of held ones; at or
-//!   under 90 percent a pass commits, removes and evicts nothing. The budget and the floor are the
+//!   under 90 percent a pass removes and evicts nothing (it commits the cells fills published
+//!   since the committer's last round, none on an idle node). The budget and the floor are the
 //!   gauges `cache_budget_bytes` and `cache_free_floor_ratio`, and the start says them on stderr.
 //!   A writer beside the cache on the same file system (the put directory) asks for room through
 //!   the local cache
@@ -164,7 +165,7 @@ pub(crate) struct StackParts {
     /// `cache.budget`, before the overlap halves it; or, with `beside`, `local_cache.budget`.
     pub budget: u64,
     /// What the local cache holds when `budget` is its own, shared with it (a file without
-    /// `[cache]`): the evictor keeps `packs-v2/` to the budget less it, and the overlap does not
+    /// `[cache]`): the budget of `packs-v2/` is the budget less it, and the overlap does not
     /// halve the budget. None for a budget of the read path's alone.
     pub beside: Option<Held>,
     /// The directory of the layout of the release before (`local_cache.path`).
