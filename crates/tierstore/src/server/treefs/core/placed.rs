@@ -16,7 +16,7 @@
 //! A tree is numbered under its placement and location, not its digest: one tree placed at two
 //! locations, by two placements or by one, is two trees of the mount, so no directory has two
 //! paths. The key is the placement's sixteen bytes of id, the eight bytes [`PLACED`], and the first
-//! eight bytes of the SHA-256 of the location's path; a digest of a tree of manifests has those
+//! eight bytes of the SHA-256 of the location's path; a digest of a tree of folder records has those
 //! eight bytes in that place with a chance of one in 2^64. A process that reads the tree again
 //! finds the location among the placement's by the hash. A directory above the locations is numbered by the hash of its path
 //! (`ino::placed_dir`); a process that took the mount over and does not know the path of such a

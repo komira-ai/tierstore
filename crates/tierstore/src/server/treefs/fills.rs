@@ -82,7 +82,7 @@ pub(super) enum PlacedTree {
         /// The fs locations of the placement.
         paths: Vec<String>,
     },
-    /// The tree, flattened.
+    /// The tree, flattened by the tree store.
     Flat(FlatTree),
 }
 

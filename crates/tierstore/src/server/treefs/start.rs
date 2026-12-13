@@ -8,8 +8,7 @@
 //! gets a table of tree numbers (afresh, or, for an NFS mount that outlives the server, the one the
 //! mount of this boot left, see [`Identity`]); the backing table an earlier release kept for a mount that is gone is removed; the
 //! core is made, calling the node's cache and tree store it is given (`fills.rs`: `Calls`); the
-//! attachments the file holds are made again (the manifests the cache does not hold are asked of
-//! it), before the frontend serves or behind it ([`Restore`]); the thread is started that tells
+//! attachments the file holds are made again (the trees are read again, as at an attach), before the frontend serves or behind it ([`Restore`]); the thread is started that tells
 //! the cache which placements are attached, so that it ends the holds of any other, once the cache
 //! answers (`core/live.rs`: the start does not wait for it); and the control socket is bound.
 //!

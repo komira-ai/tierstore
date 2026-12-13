@@ -17,11 +17,12 @@
 //! are the roots of the trees that some run has attached, and a lookup of any other digest reads
 //! that tree and attaches it with no run (`core/implicit.rs`), until it has been idle for
 //! `fs.tree_idle_secs`. Every inode number of a tree is derivable (`ino.rs`), so a tree that is
-//! not in memory is read again, from the table of tree numbers and the manifests, whenever a
-//! request names one of its inodes. The trees of the node's placements appear at their fs
-//! locations, below the root, and are read from the node's tree store (`core/placed.rs`). A
-//! digest whose root the upstream has neither as a manifest nor as a tree list but as a TSTR
-//! folder record is a tree read lazily, one directory at a time (`core/lazy.rs`).
+//! not in memory is read again, from the table of tree numbers, whenever a request names one
+//! of its inodes. The trees of the node's placements appear at their fs locations, below the
+//! root, and are read from the node's tree store (`core/placed.rs`). Any other digest is a tree of
+//! TSTR folder records, read lazily, one directory at a time (`core/lazy.rs`): the upstream is
+//! asked for the record of its root and for nothing else, and a digest it has no record for is
+//! `ENOENT`.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -193,7 +194,7 @@ pub(super) enum AttachError {
     /// The run is empty, longer than a name may be, or not visible ASCII.
     #[error("not a usable run name")]
     Run,
-    /// The tree's manifests cannot be read, or are refused by name.
+    /// The tree cannot be read, or is refused by name.
     #[error("{0}")]
     Tree(String),
     /// The table of tree numbers failed.
@@ -250,13 +251,13 @@ pub(in crate::server) struct Core {
     trees: Trees,
     /// The path of each directory above the fs locations that a lookup found, by inode number.
     dirs: bounded::KnownDirs,
-    /// The permits of the reads of trees of manifests (`core/bounded.rs`).
+    /// The permits of the reads of placed trees that are not an image (`core/bounded.rs`).
     tree_reads: bounded::TreeReads,
     /// Held by an attach, a restore and a detach for the work that changes the table of tree
     /// numbers or the attachments (and their file), and by a lookup that attaches a tree: so that
     /// `Core::hold` waits for that work and none starts after it, and two of them never write the
     /// attachments file at once. Not held across a call of the cache, nor while a
-    /// manifest is read.
+    /// tree is read.
     lifecycle: Mutex<()>,
     /// The locks of the settling and the end of the holds of the trees (`core/locks.rs`): a hold is
     /// never settled after the end of a tree it saw attached, and a tree attached again is not
@@ -789,8 +790,9 @@ impl Core {
         Ok(())
     }
 
-    /// Opens the file `ino` for reading: the cache file of its blob, filled first if the cache
-    /// does not hold it. A fill that fails fails the open (`Errno::Io`) and is recorded on the
+    /// Opens the file `ino` for reading: the span of the pack the file is in the cache, filled
+    /// first if the cache does not hold it (a file with no pack to read it from is `EIO`; a file
+    /// of a tree read lazily is its object, `core/lazy.rs`). A fill that fails fails the open (`Errno::Io`) and is recorded on the
     /// attachments of the tree.
     ///
     /// Every open is a cached one, but that of a blob an earlier release registered a backing id

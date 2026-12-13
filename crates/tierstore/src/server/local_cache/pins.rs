@@ -5,8 +5,8 @@
 //! owner `(mount id, tree)`. The operations are for the cache's holder of the lock only: a
 //! read-only cache answers [`PinError::ReadOnly`].
 //!
-//! A pin names blobs by the SHA-256 of their bytes: the blob a fill for a tree kept and the
-//! object `<prefix>l/<sha256>` are one entry, named by the digest. A blob the cache does not hold
+//! A pin names blobs by the SHA-256 of their bytes: an entry of the cache is named by the
+//! digest. A blob the cache does not hold
 //! is not pinned (it is counted as absent). A pin that would take the pinned bytes over
 //! [`CacheConfig::pin_limit`](super::CacheConfig::pin_limit), or that would add a pair of an
 //! owner and a blob past `pin_set::MOST_PIN_EDGES`, is refused, and the blob is counted as

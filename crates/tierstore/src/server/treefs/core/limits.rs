@@ -15,8 +15,8 @@
 //! - **The known directories** ([`Resource::KnownDirs`]): the map's bound and its entries, all in
 //!   use. The map is a cache that is cleared whole at its bound and filled again from the
 //!   locations (`core/bounded.rs`); a clear is not a refusal and stays counted where it was.
-//! - **The reads of trees of manifests** ([`Resource::TreeReads`]): the permits and the reads that
-//!   hold one; each read that finds none counts as a wait, never as a refusal.
+//! - **The reads of placed trees that are not an image** ([`Resource::TreeReads`]): the permits and
+//!   the reads that hold one; each read that finds none counts as a wait, never as a refusal.
 //! - **The files of the cache the core holds open** ([`Resource::Descriptors`]): one descriptor
 //!   each, however many handles share it. No constant bounds them (a handle is the kernel's), so
 //!   the core's carve-out of the descriptors (user [`FS_CORE`]) is what it holds, set again at each

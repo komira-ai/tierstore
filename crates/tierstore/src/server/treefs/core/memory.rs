@@ -1,8 +1,9 @@
 //! The trees in memory: when a tree comes into memory, how many requests read it, and when it
 //! leaves.
 //!
-//! A tree that is not in memory is read from the table of tree numbers and its manifests, and
-//! flattened, when a request names one of its inodes ([`Core::tree`]). The read is made once
+//! A tree that is not in memory is read, from the digest the table of tree numbers has for its
+//! number, when a request names one of its inodes ([`Core::tree`]): a placement's from the node's
+//! tree store, any other as a tree of folder records read lazily. The read is made once
 //! however many requests ask for the tree at the same time. The first request reads it, and
 //! every other request waits for that read and takes its result, a tree or the reason it could
 //! not be read. A tree of a whole build is many thousands of entries. If every request read it
@@ -26,7 +27,7 @@
 //! leaves memory at the sweep for idle trees whatever its count ([`Core::drop_idle`]). Every
 //! inode number of a tree is derivable (`ino.rs`): a request that names one of its inodes after
 //! that reads the tree again and is answered as before, while the tree can be read (a tree that
-//! is gone by then, its root manifest no longer upstream or its placement ended, is `ENOENT`, as
+//! is gone by then, its root record no longer upstream or its placement ended, is `ENOENT`, as
 //! after a restart), and a forget of a tree that is not in memory changes nothing. The trees in memory are therefore those attached, by a run or by a
 //! lookup, and those detached that a request named within `fs.tree_idle_secs` and the time
 //! between two sweeps (a quarter of it, at most a minute).
@@ -55,7 +56,7 @@
 //! `SAY_EVERY_MS` for a tree with the count of the failed reads not said (`core/said.rs`), as is
 //! a table of tree numbers that cannot be read. A tree that leaves memory says the counts of its
 //! failures not said yet. A
-//! request for a tree that is gone (its root manifest is not upstream, or its placement has
+//! request for a tree that is gone (its root record is not upstream, or its placement has
 //! ended) is answered `ENOENT`; one for a tree that cannot be read now, `EIO`.
 
 use std::collections::HashMap;
@@ -155,7 +156,7 @@ impl Core {
     ///
     /// # Errors
     /// [`Errno::NoEnt`] for a number the table does not know or a tree that is gone (its root
-    /// manifest is not upstream, or its placement has ended), [`Errno::Io`] for a table that
+    /// record is not upstream, or its placement has ended), [`Errno::Io`] for a table that
     /// cannot be read, said on stderr, or a tree that cannot be read now, which the read says
     /// ([`said`]).
     pub(super) fn tree(&self, number: u64) -> Result<Arc<Loaded>, Errno> {

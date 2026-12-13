@@ -1,7 +1,7 @@
 //! The set of pins, in memory: which trees pin which blobs, and how many bytes that is.
 //!
-//! A pin is held by an owner `(mount id, tree)`, the trees the cache's tree store created; a blob is pinned while
-//! any owner pins it, and its bytes count once however many trees pin it. The set knows nothing
+//! A pin is held by an owner `(mount id, tree)`, the trees the cache's tree store created (the mount is
+//! always [`TREE_MOUNT`]); a blob is pinned while any owner pins it, and its bytes count once however many trees pin it. The set knows nothing
 //! of the objects but their sizes, which the caller gives when it pins; the index calls
 //! [`PinSet::forget`] when it removes an object and [`PinSet::resize`] when it replaces one. The
 //! set is in memory only: no file holds it, and it ends with the process (see `pins`).
@@ -20,10 +20,10 @@ pub(super) const MOST_PIN_EDGES: usize = 1 << 22;
 /// again what it keeps when it starts.
 pub(super) const TREE_MOUNT: &str = "tree";
 
-/// The holder of a pin: a tree attached on a mount.
+/// The holder of a pin: a tree the cache's tree store created.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Owner {
-    /// The boot id of the mount.
+    /// The mount of the owner ([`TREE_MOUNT`]).
     pub mount: String,
     /// The digest of the tree.
     pub tree: String,

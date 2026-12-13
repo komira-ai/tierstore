@@ -1,9 +1,9 @@
 //! A tree of the mount, for lookups: flattened (its entries in the order of their indices, and for
-//! each directory the indices of its children), or an image read in place (below). A tree a placement shows at an fs location also has the
-//! mode of each entry, as stored, and the path of the location.
+//! each directory the indices of its children), or an image read in place (below). A tree a
+//! placement shows at an fs location also has the mode of each entry, as stored, and the path of
+//! the location.
 //!
-//! A tree that is a version 2 tree list (a placement's, or one of `trees/` named by the list's
-//! digest, which has no location) is held as its image ([`ListImage`]), mapped from
+//! A tree that is a version 2 tree list (a placement's) is held as its image ([`ListImage`]), mapped from
 //! the list's file and shared with every other holder of the list in the process (the tree store
 //! among them, `server/local_cache/trees/mapped.rs`), and read in place: an entry's index is its
 //! place in the image, a directory's children are a range of indices sorted by name, and an entry
@@ -46,10 +46,10 @@ enum Body {
         /// `starts[i]..starts[i + 1]` is where the children of entry `i` are in `kids`.
         starts: Vec<u32>,
         /// The indices of the children of every entry, grouped by parent, each group in the order
-        /// of the manifest (sorted by name).
+        /// of the tree (sorted by name).
         kids: Vec<u32>,
-        /// The mode of every entry, by index, for a placed tree; empty for a tree of manifests,
-        /// whose modes follow from the kinds.
+        /// The mode of every entry, by index, for a placed tree; empty for a tree no placement made
+        /// (a test's), whose modes follow from the kinds.
         modes: Vec<u16>,
     },
     /// A version 2 tree list, read in place, shared with the other holders of the list.
@@ -208,7 +208,7 @@ impl Tree {
         }
     }
 
-    /// The stored mode of the entry `index` of a placed tree; none for a tree of manifests.
+    /// The stored mode of the entry `index` of a placed tree; none for a tree that is no placement's.
     pub(super) fn mode(&self, index: u32) -> Option<u16> {
         match &self.body {
             Body::Listed { modes, .. } => modes.get(index as usize).copied(),
@@ -217,7 +217,7 @@ impl Tree {
         }
     }
 
-    /// The fs location a placed tree is shown at; none for a tree of manifests.
+    /// The fs location a placed tree is shown at; none for a tree that is no placement's.
     pub(super) fn location(&self) -> Option<&str> {
         self.location.as_deref()
     }

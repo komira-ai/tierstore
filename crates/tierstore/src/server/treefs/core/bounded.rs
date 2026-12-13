@@ -1,7 +1,7 @@
 //! The maps and permits of the core that are bounded by construction: the directories above the fs
 //! locations that lookups found ([`KnownDirs`]), the counts of the reads of each tree that the
-//! log line of a read says ([`ReadCounts`]), and the reads of trees of manifests that run at once
-//! ([`TreeReads`]). What each does at its bound, and the gauges and counters the core reports
+//! log line of a read says ([`ReadCounts`]), and the reads of placed trees that are not an image
+//! that run at once ([`TreeReads`]). What each does at its bound, and the gauges and counters the core reports
 //! (`local_cache/fs_bounds.rs`), are on each.
 
 use std::collections::HashMap;
@@ -29,14 +29,12 @@ pub(super) const MOST_KNOWN_DIRS: usize = 65_536;
 /// read.
 pub(super) const MOST_READ_COUNTS: usize = 65_536;
 
-/// The most reads of trees of manifests that run at once ([`TreeReads`]). A read holds the
-/// manifests it has fetched and the entries of its tree: about 1.5 MB for a tree of 10 000
-/// entries, about 40 MB for one of 250 000, so 32 reads are about 48 MB for the first and 1.3 GB
-/// for the second; each read has up to 16 helper threads, so at most 512. It is twice the
-/// default of `fs.reattach_concurrency` (16), so a start that makes the attachments again never
-/// waits for a permit, and above the few trees of manifests a node reads at once. A placed tree of
-/// records (version 1), which the node's tree store flattens and the core copies, takes a permit
-/// too, for both; a placed tree that is a list (version 2) takes none.
+/// The most reads of placed trees that are not an image that run at once ([`TreeReads`]). A read
+/// holds the tree the node's tree store flattened (every entry of it) and the copy the core makes
+/// of it. It is twice the default of `fs.reattach_concurrency` (16), so a start that makes the
+/// attachments again never waits for a permit. A placed tree of records (version 1), which the
+/// node's tree store flattens and the core copies, takes a permit; a placed tree that is a list
+/// (version 2) takes none, and neither does a tree of folder records, read lazily.
 pub(super) const MOST_TREE_READS: usize = 32;
 
 /// The directories above the fs locations, by inode number, that lookups found: a path is found
@@ -166,11 +164,9 @@ impl ReadCounts {
     }
 }
 
-/// The permits for the reads of trees of manifests: at most [`MOST_TREE_READS`] reads run at once.
-/// A read that finds none waits for one to be given back, as long as it takes, and no read is
-/// refused for want of a permit: the wait is part of the read's one bound (`TREE_READ`), so a
-/// fill of a manifest after it has what is left of that time, and a manifest the cache holds is
-/// read whatever the time.
+/// The permits for the reads of placed trees that are not an image: at most [`MOST_TREE_READS`]
+/// reads run at once. A read that finds none waits for one to be given back, as long as it takes,
+/// and no read is refused for want of a permit.
 pub(super) struct TreeReads {
     /// The reads that run; shared with the resource manager, which reads it at each export
     /// (`core/limits.rs`).
@@ -197,7 +193,7 @@ impl Default for TreeReads {
     }
 }
 
-/// The permit of one read of a tree of manifests, given back when it is dropped.
+/// The permit of one read of a placed tree that is not an image, given back when it is dropped.
 pub(super) struct ReadPermit<'a> {
     reads: &'a TreeReads,
 }
