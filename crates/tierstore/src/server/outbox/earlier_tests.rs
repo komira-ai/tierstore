@@ -230,6 +230,11 @@ async fn a_drain_waits_until_another_claim_has_replaced_its_own() {
     for _ in 0..9 {
         assert_eq!(a.due(), vec![PREFIX.to_owned()]);
         assert_eq!(a.drain(PREFIX, INTERVAL).await, Drained::NotYet);
+        assert_eq!(
+            a.drain(PREFIX, INTERVAL).await,
+            Drained::Skipped,
+            "not due again until the wait has passed"
+        );
         let mut waited = 0;
         while a.due().is_empty() {
             step(&boot, INTERVAL);
@@ -289,6 +294,13 @@ async fn a_drain_decides_on_what_it_reads_and_tries_again_after_a_failure() {
     let a = released("node-a");
     assert_eq!(a.drain(PREFIX, INTERVAL).await, Drained::Out);
     assert_eq!(writes(&store), before + 1, "only the test's own put");
+    // The same generation, held by another node (written by hand: no claim writes one), that
+    // lists this node: not this node's claim, so it takes itself out.
+    let same = json!({"format": 1, "prefix": PREFIX, "generation": 3, "node": "node-b", "peer": "", "earlier": [{"generation": 3, "node": "node-a", "peer": ""}]});
+    put_object(store.as_ref(), &same).await;
+    let a = released("node-a");
+    assert_eq!(a.drain(PREFIX, INTERVAL).await, Drained::Out);
+    assert_eq!(earlier(store.as_ref(), PREFIX).await, listed(&[]));
     // Unreadable: left as it is.
     let unread = json!({"format": 2, "prefix": PREFIX, "generation": 9, "node": "x", "earlier": [{"node": "node-a"}]});
     put_object(store.as_ref(), &unread).await;

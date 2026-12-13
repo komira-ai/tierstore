@@ -454,9 +454,7 @@ impl Claims {
             let (object, tag) = stored.map_or((None, None), |(o, t)| (Some(o), Some(t)));
             match decide(object.as_ref(), asked, &self.node) {
                 Decision::Conflict(generation, node) => {
-                    if let Some(object) = &object {
-                        self.learned(prefix, object);
-                    }
+                    self.learned(prefix, object.as_ref());
                     return Err(ClaimError::Conflict {
                         prefix: prefix.to_owned(),
                         generation,
@@ -541,14 +539,15 @@ impl Claims {
         }
     }
 
-    /// Notes what a claim of `prefix` refused over `object` tells: if the object lists this node
-    /// in `earlier`, this node's claim has gone, and it owes a drain (4.4) from now, of the claim
-    /// it holds in memory if it no longer holds it live, or else of the generation `earlier`
-    /// names, as a lapsed claim (a node started again holds none in memory), if there is room.
-    fn learned(&self, prefix: &str, object: &ClaimObject) {
-        if !object.lists(&self.node) {
+    /// Notes what a claim of `prefix` refused over `object` (if there is one) tells: if the object
+    /// lists this node in `earlier`, this node's claim has gone, and it owes a drain (4.4) from
+    /// now, of the claim it holds in memory if it no longer holds it live, or else of the
+    /// generation `earlier` names, as a lapsed claim (a node started again holds none in memory),
+    /// if there is room.
+    fn learned(&self, prefix: &str, object: Option<&ClaimObject>) {
+        let Some(object) = object.filter(|object| object.lists(&self.node)) else {
             return;
-        }
+        };
         let now = self.boot.now();
         let mut held = lock(&self.held);
         let room = held.len() < MAX_CLAIMS;
