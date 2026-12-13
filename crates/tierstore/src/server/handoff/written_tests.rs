@@ -59,7 +59,6 @@ async fn handed_claiming(rig: &Rig) -> (LocalCache, Received) {
         claim_segments: NonZeroU32::new(1),
     }];
     settings.state_prefix = Some("state/".to_owned());
-    settings.node = "node-a".to_owned();
     let store: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
     let files = Arc::new(DirLaneFiles::new(settings.path.clone()));
     let opened = Outbox::open(

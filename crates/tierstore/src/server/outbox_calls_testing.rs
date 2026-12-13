@@ -126,7 +126,7 @@ impl Node {
             state_prefix: Some(STATE_PREFIX.to_owned()),
             report_interval: OutboxSettings::REPORT_INTERVAL,
             report_keys: OutboxSettings::REPORT_KEYS,
-            node: OutboxSettings::NODE.to_owned(),
+            earlier_max: OutboxSettings::EARLIER_MAX,
         };
         change(&mut settings);
         let files: Arc<dyn LaneFiles> = Arc::new(DirLaneFiles::new(settings.path.clone()));

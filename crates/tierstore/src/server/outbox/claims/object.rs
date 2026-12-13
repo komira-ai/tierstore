@@ -37,7 +37,7 @@ pub(crate) struct ClaimObject {
     /// The peer address of that node: empty in this release.
     #[serde(default)]
     pub(crate) peer: String,
-    /// The earlier claimants, as read: carried forward unchanged.
+    /// The earlier claimants, each the JSON it was read as.
     #[serde(default)]
     pub(crate) earlier: Vec<Value>,
     /// The fields of a later release, which this one keeps and writes again.
@@ -59,26 +59,72 @@ pub(crate) enum Unreadable {
     Prefix(String),
 }
 
+/// The node an entry of `earlier` names, if it names one.
+fn node_of(entry: &Value) -> Option<&str> {
+    entry.get("node").and_then(Value::as_str)
+}
+
 impl ClaimObject {
     /// The claim object `bytes` hold, checked to be the claim of `prefix` in this release's
     /// format.
     pub(crate) fn read(bytes: &[u8], prefix: &str) -> Result<Self, Unreadable> {
-        let object: Self =
-            serde_json::from_slice(bytes).map_err(|why| Unreadable::Json(why.to_string()))?;
-        if object.format != FORMAT {
-            return Err(Unreadable::Format(object.format));
-        }
+        let object = Self::read_any(bytes)?;
         if object.prefix != prefix {
             return Err(Unreadable::Prefix(object.prefix));
         }
         Ok(object)
     }
 
+    /// The claim object `bytes` hold, of whichever prefix, checked to be in this release's format.
+    pub(crate) fn read_any(bytes: &[u8]) -> Result<Self, Unreadable> {
+        let object: Self =
+            serde_json::from_slice(bytes).map_err(|why| Unreadable::Json(why.to_string()))?;
+        if object.format != FORMAT {
+            return Err(Unreadable::Format(object.format));
+        }
+        Ok(object)
+    }
+
     /// The claim of `prefix` at `generation` by the node `node`, over the object `stored` it
-    /// replaces, if one is: its earlier claimants and the fields this release does not know are
-    /// kept.
+    /// replaces, if one is: the fields this release does not know are kept, and so is `earlier`,
+    /// but that `node` leaves it (a node is not an earlier claimant of its own claim), and that the
+    /// claimant of `stored`, if it is another node, joins it at its generation and peer. A node is
+    /// in `earlier` once: an entry of the claimant already there takes the newer generation and
+    /// peer, and keeps its other fields.
     pub(crate) fn next(stored: Option<Self>, prefix: &str, generation: u64, node: &str) -> Self {
-        let (earlier, extra) = stored.map_or_else(Default::default, |s| (s.earlier, s.extra));
+        let (mut earlier, extra, before) = match stored {
+            Some(s) => (s.earlier, s.extra, Some((s.generation, s.node, s.peer))),
+            None => Default::default(),
+        };
+        if !super::super::SLICE_C2 {
+            return Self {
+                format: FORMAT,
+                prefix: prefix.to_owned(),
+                generation,
+                node: node.to_owned(),
+                peer: String::new(),
+                earlier,
+                extra,
+            };
+        }
+        earlier.retain(|entry| node_of(entry) != Some(node));
+        if let Some((was, claimant, peer)) = before.filter(|(_, claimant, _)| claimant != node) {
+            match earlier
+                .iter_mut()
+                .find(|entry| node_of(entry) == Some(claimant.as_str()))
+                .and_then(Value::as_object_mut)
+            {
+                Some(entry) => {
+                    entry.insert("generation".to_owned(), was.into());
+                    entry.insert("peer".to_owned(), peer.into());
+                }
+                None => {
+                    let entry =
+                        serde_json::json!({"generation": was, "node": claimant, "peer": peer});
+                    earlier.push(entry);
+                }
+            }
+        }
         Self {
             format: FORMAT,
             prefix: prefix.to_owned(),
@@ -88,6 +134,34 @@ impl ClaimObject {
             earlier,
             extra,
         }
+    }
+
+    /// Whether `earlier` names `node`.
+    pub(crate) fn lists(&self, node: &str) -> bool {
+        self.earlier
+            .iter()
+            .any(|entry| node_of(entry) == Some(node))
+    }
+
+    /// The same object with `node` taken out of `earlier`, if it is there: every other field, and
+    /// every other entry, as read.
+    pub(crate) fn without(mut self, node: &str) -> Option<Self> {
+        if !self.lists(node) {
+            return None;
+        }
+        self.earlier.retain(|entry| node_of(entry) != Some(node));
+        Some(self)
+    }
+
+    /// The generation at which `earlier` names `node`, if it names it with one.
+    pub(crate) fn earlier_generation(&self, node: &str) -> Option<u64> {
+        let entry = self
+            .earlier
+            .iter()
+            .find(|entry| node_of(entry) == Some(node));
+        entry
+            .and_then(|entry| entry.get("generation"))
+            .and_then(Value::as_u64)
     }
 
     /// The bytes of the object.

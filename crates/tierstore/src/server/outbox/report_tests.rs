@@ -17,6 +17,7 @@ use tokio::task::JoinHandle;
 use super::files::{LaneFiles, LaneName};
 use super::format::Level;
 use super::node::{Behind, LostWhy, Outbox, OutboxSettings};
+use super::node_id::NodeId;
 use super::node_tests::{behind, settings, slot};
 use super::report::{key_of, report, reports_of};
 use super::testing::HeldSyncs;
@@ -130,9 +131,11 @@ impl Rig {
         (Arc::new(outbox), steps)
     }
 
-    /// The prefix of the keys of the reports of the node.
+    /// The prefix of the keys of the reports of the node: under the id its outbox directory keeps
+    /// (made here if the outbox has not been opened yet, and read by the outbox when it is).
     fn reports(&self) -> String {
-        reports_of(STATE)
+        let node = NodeId::kept_in(&self.fs).unwrap();
+        reports_of(STATE, node.as_str())
     }
 
     /// The numbers of the reports the upstream holds, in order.

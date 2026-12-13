@@ -14,7 +14,9 @@
 use std::sync::Arc;
 
 use super::{Outbox, Pin, Shared, Written};
-use crate::server::outbox::claims::{ClaimError, Claims, HandedClaim, claimable, is_claimable};
+use crate::server::outbox::claims::{
+    ClaimError, Claims, HandedClaim, LostFrom, claimable, is_claimable,
+};
 use crate::server::outbox::lanes::Stored;
 use crate::{Backend, Clock, PartBody};
 
@@ -117,7 +119,8 @@ impl Outbox {
             self.state_prefix.clone(),
             store,
             boot,
-        );
+        )
+        .with_earlier_max(self.claims.earlier_max());
         Self {
             claims: Arc::new(claims),
             ..self
@@ -172,6 +175,44 @@ impl Outbox {
     /// Takes the live claims a hand-over passed on, with their deadlines.
     pub(crate) fn adopt_claims(&self, handed: Vec<HandedClaim>) {
         self.claims.adopt(handed);
+    }
+
+    /// One pass of the drain of `earlier` (`docs/design/write-behind-ownership.md` 4.4; see
+    /// `super::super::claims::drain`): each claim this node no longer holds live whose drain is
+    /// due, and whose records of its prefix have all passed, takes this node out of the claim
+    /// object's `earlier`. Nothing while the outbox takes no write (handed over, or its lock lost):
+    /// the claim objects are then another process's to change.
+    pub(crate) async fn drain_earlier(&self) {
+        if !self.takes_writes() {
+            return;
+        }
+        let interval = u64::try_from(self.report_interval.as_millis()).unwrap_or(u64::MAX);
+        for prefix in self.claims.due() {
+            if self.unpassed_under(&prefix) == 0 {
+                self.claims.drain(&prefix, interval).await;
+            }
+        }
+    }
+
+    /// The loop of the drain: a pass at once, after a release or a claim refused over an object
+    /// that lists this node, and every `report_interval`. It does not end.
+    pub(super) async fn draining(&self) {
+        loop {
+            self.drain_earlier().await;
+            tokio::select! {
+                () = self.claims.woken() => {}
+                () = self.sleeper.sleep(self.report_interval) => {}
+            }
+        }
+    }
+
+    /// Takes the node `node`, gone for good, out of `earlier` in every claim object under this
+    /// node's `state_prefix` (`tierstore outbox lost`; see `super::super::claims::lost`).
+    ///
+    /// # Errors
+    /// As [`Claims::lost`].
+    pub(crate) async fn lost(&self, node: &str) -> Result<LostFrom, ClaimError> {
+        self.claims.lost(node).await
     }
 }
 

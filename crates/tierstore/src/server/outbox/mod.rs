@@ -30,6 +30,11 @@
 //! and the volatile bytes apart and can crash, tear or drop what was not synced.
 
 pub(crate) mod claims;
+
+/// Whether slice C2 of `docs/design/write-behind-ownership.md` is on: the generated node id, the
+/// `earlier` list, its drain and `outbox lost`. Off, a node names itself `unclaimed` and a claim
+/// carries `earlier` unchanged, as slice C1 did.
+pub(crate) const SLICE_C2: bool = false;
 pub(crate) mod commit;
 #[cfg(test)]
 mod commit_tests;
@@ -50,6 +55,7 @@ pub(crate) mod lanes;
 #[cfg(test)]
 mod lanes_tests;
 pub(crate) mod node;
+pub(crate) mod node_id;
 #[cfg(test)]
 mod node_tests;
 pub(crate) mod replay;
@@ -126,6 +132,9 @@ pub(crate) enum LaneError {
     /// The floor file does not read: a start does not go on over it.
     #[error("outbox: {0}")]
     Floor(#[from] floor::FloorError),
+    /// The node's id cannot be read or made: a start does not go on without it.
+    #[error("outbox: {0}")]
+    NodeId(#[from] node_id::NodeIdError),
     /// A record read back is not as it was written: its header or trailer does not check.
     #[error("outbox: the record at {offset} of lane file {file} is not as it was written")]
     Record {
