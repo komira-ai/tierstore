@@ -1,5 +1,6 @@
 # A cache node in front of two storage nodes over the same tiers, read with a read-only key (docs/configure.md, "A cache node
 # chained to storage nodes").
+# The key files are relative to the directory tierstore runs in; check.sh writes them and checks the file.
 [[interface]]
 type   = "s3"
 params = { addresses = ["127.0.0.1:9400"] }
@@ -7,7 +8,7 @@ params = { addresses = ["127.0.0.1:9400"] }
 [server]
 proxy_id        = "cache-17"
 bucket          = "tierstore"
-access_key_file = "/etc/tierstore-cache/access.key"
+access_key_file = "access.key"
 
 [local_cache]
 path                 = "/var/lib/tierstore-cache"
@@ -19,7 +20,7 @@ max_concurrent_fills = 4
 kind             = "s3"
 bucket           = "tierstore"
 endpoints        = ["http://storage-1.example:9000", "http://storage-2.example:9000"]
-credentials_file = "/etc/tierstore-cache/upstream-read.key"
+credentials_file = "upstream-read.key"
 
 [[policy]]
 prefix = "data/"

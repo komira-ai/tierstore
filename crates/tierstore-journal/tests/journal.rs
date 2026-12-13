@@ -87,6 +87,31 @@ fn a_reopen_after_records_folds_them_into_the_next_epoch() {
     assert!(snap.recheck.is_empty());
 }
 
+/// Asserts that the journal's bytes are its header alone after an open, grow by one record per
+/// run a commit appends, and are the header alone again after a fold.
+/// Catches a length that misses the header, counts cells rather than records, or is not reset by
+/// the fold: the store's background fold reads it to keep journals short.
+#[test]
+fn the_journal_bytes_are_the_header_and_each_record_since_the_last_fold() {
+    let fs = MemFs::new();
+    let (e, _) = open(&fs, Some(BOOT_A)).unwrap();
+    let header = HEADER_LEN as u64;
+    assert_eq!(e.journal().bytes(), header);
+    publish(&e, &[0, 1, 3], 1).unwrap();
+    e.commit_batch().unwrap();
+    assert_eq!(
+        e.journal().bytes(),
+        header + 2 * RECORD_LEN as u64,
+        "runs 0..2 and 3"
+    );
+    assert_eq!(
+        e.journal().bytes(),
+        e.fs().current(FileKind::Journal).unwrap().len() as u64
+    );
+    e.close().unwrap();
+    assert_eq!(e.journal().bytes(), header);
+}
+
 #[test]
 fn a_torn_journal_tail_is_dropped_before_any_new_record() {
     let fs = closed();

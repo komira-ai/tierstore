@@ -4,7 +4,25 @@
 //! cache's bytes on that manager ([`DiskBudget`]), which the evictor's passes move, said on
 //! stderr when it moves by more than one percent; the line the start says of the budget, the free
 //! floor and the volume ([`said_at_start`]); and the budget of `packs-v2/` beside the layout of the
-//! release before.
+//! release before; and what each pass of the evictor does of the open entries before the
+//! hand-over ([`relieve`]).
+//!
+//! The store has no bound of the count of its open entries: an entry nothing uses stays open
+//! (its data file's descriptors, its lock and the memory of its cells) until the budget of
+//! descriptors or memory passes the manager's high mark, where the manager's sweep lets go of the
+//! least recently used down to its low mark, with no fold; an open that does not fit makes room
+//! the same way, or is refused with the budget's numbers when every entry is in use. A count kept
+//! open when unused (1024 entries before) closed and opened again every second the packs a node
+//! used now and then, and a ceiling of the count (1,536) refused the opens of two large mounts.
+//! macOS's figure of 10,240 descriptors is not a limit of open files: it is a range check of
+//! `posix_spawn`, which the server does not call once its cache opens entries (the mount commands
+//! run from the command helper, `treefs/nfs/helper.rs`, which the server forks and executes; the
+//! boot id is read through `sysctl`, `boot_source.rs`; the names of users and groups are looked up
+//! only while the configuration is read, `treefs/groups.rs`; and a hand-over replaces the process,
+//! `handoff/exec.rs`). What the count kept open also did, keep journals short and the hand-over's
+//! drop with no fold cheap to replay, the background fold does: an entry nothing uses that has
+//! been idle for the idle age, or whose journal is long, is folded in place
+//! ([`InProcStore::fold_idle`]).
 
 use std::io;
 use std::path::Path;
@@ -15,7 +33,7 @@ use tierstore_journal::BootId;
 use tierstore_limits::{Manager, Resource};
 use tierstore_metrics::Cache;
 
-use super::stack::{LEGACY_DIRS, OPEN_MOST};
+use super::stack::LEGACY_DIRS;
 use crate::server::local_cache::disk::Space;
 use crate::server::local_cache::percent_of;
 
@@ -29,9 +47,15 @@ pub(crate) fn process() -> Manager {
     crate::server::runtime::limits::manager().clone()
 }
 
+/// The most entries one pass folds in the background ([`relieve`]): each fold is a snapshot
+/// written and synced, run out of the map of entries, so no open of the read path waits for it but
+/// an open of that same pack; the cap bounds the time a pass spends on folds before its commit and
+/// its eviction, so a backlog (thousands of entries idle at once) is folded over passes.
+pub(crate) const FOLD_PER_PASS: usize = 64;
+
 /// The entry store of the read path at `root`, in the boot `boot`, with no bound of its own on the
-/// count of open entries ([`OPEN_MOST`]), charging its entries on `limits`, which adopts each of
-/// [`RESOURCES`]: an open is bounded by the budgets of descriptors and memory of `limits`.
+/// count of open entries, charging its entries on `limits`, which adopts each of [`RESOURCES`]: an
+/// open is bounded by the budgets of descriptors and memory of `limits` (module docs).
 ///
 /// # Errors
 /// The store's own, named: `packs-v2/` could not be made.
@@ -44,7 +68,23 @@ pub(super) fn store(
     for resource in RESOURCES {
         limits.adopt(resource);
     }
-    Ok(store.with_open_most(OPEN_MOST).with_limits(limits.clone()))
+    Ok(store.with_limits(limits.clone()))
+}
+
+/// What a pass of the evictor before the hand-over does of the open entries of `store` (module
+/// docs): the sweep of its manager, which lets go of the least recently used unused items of any
+/// budget past its high mark down to its low mark (with no fold), then the background fold, at
+/// `now_ms` on the evictor's clock, of at most [`FOLD_PER_PASS`] entries due. An entry whose fold
+/// fails is let go of, with no fold, and its next open replays its files; the failure is said on
+/// stderr.
+pub(super) fn relieve(store: &InProcStore, now_ms: u64) {
+    let _ = store.limits().sweep();
+    if let Err(why) = store.fold_idle(now_ms, FOLD_PER_PASS) {
+        tracing::warn!(
+            "tierstore: new cache: an entry nothing used was not folded, and was let go of (its \
+             next open replays its files): {why}"
+        );
+    }
 }
 
 /// `budget`, or half of it while the layout of the release before under `legacy` holds a file.

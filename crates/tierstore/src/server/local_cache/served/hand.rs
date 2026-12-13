@@ -3,8 +3,9 @@
 //!
 //! Each instance has its own entry store over the node's one `packs-v2/`, and a store holds the
 //! `flock` of every entry it opened for as long as it has the entry: until the evictor removes
-//! it, or a pass of the evictor's loop lets go of it among the least recently used entries nothing
-//! uses past the bound of open entries (`KEEP_OPEN` in `large/stack.rs`). The instance taken over
+//! it, or the resource manager's sweep lets go of it among the least recently used entries nothing
+//! uses once the budget of descriptors passes its high mark (`large/limits.rs`). The instance
+//! taken over
 //! from lives on while it drains (up to its drain deadline), so the successor's open of a pack it
 //! once opened (the `open-pack` of a tree's session) would fail on the lock, and be refused, until
 //! then.
@@ -135,7 +136,8 @@ impl ServedTrees {
     }
 
     /// The let-go of the passes after the hand-over: commits the cells published so far, then drops
-    /// every entry nothing uses without folding its journal, as the hand-over's own let-go does
+    /// every entry nothing uses without folding its journal, a batch at a time, as the hand-over's
+    /// own let-go does
     /// ([`tierstore_entry::inproc::InProcStore::drop_unused`]; see the module): how many. Blocks
     /// for the commit's file work and the close of each entry's descriptors.
     pub(in crate::server) fn let_go(&self) -> usize {
@@ -148,23 +150,6 @@ impl ServedTrees {
             );
         }
         count
-    }
-
-    /// Lets the store go of the entries nothing uses past `keep` open entries, at most `most` of
-    /// them, least recently used first ([`tierstore_entry::inproc::InProcStore::let_go_unused_past`]), as every pass of the
-    /// evictor's loop does before the hand-over (`large/stack.rs`): how many. Blocks for the
-    /// closes' file work, a fold of each entry's journal.
-    pub(in crate::server) fn let_go_past(&self, keep: usize, most: usize) -> usize {
-        match self.store.let_go_unused_past(keep, most) {
-            Ok(count) => count,
-            Err(why) => {
-                tracing::warn!(
-                    "tierstore: the cache let go of its unused entries past {keep}, one of whose \
-                     journals was not folded (its next open replays it): {why}"
-                );
-                0
-            }
-        }
     }
 
     /// The hand-over's let-go: commits the cells published so far, then drops every entry

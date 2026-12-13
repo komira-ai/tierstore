@@ -1,7 +1,7 @@
 //! The read path of `[cache]` ([`stack::start`]) over the fake upstream of `tierstore-fetch-api`,
 //! attached to a cache and read through the real S3 front: what it builds on disk, the overlap
-//! budget, the free space the evictor keeps, what it leaves alone, the evictor lock, the bound of
-//! the open entries, the restart, the entries an earlier process left, and its families on
+//! budget, the free space the evictor keeps, what it leaves alone, the evictor lock, the open
+//! entries with no bound of their count, the restart, the entries an earlier process left, and its families on
 //! `/metricz`. The evictor's and the committer's clock is injected and moved by hand; the
 //! engine's timers never fire in these tests.
 
@@ -25,7 +25,7 @@ use tierstore_journal::{BootId, FileKind};
 use tierstore_testkit::dir::TestDir;
 
 use super::super::testing::{FakeDisk, Quirk, Rig, wait_until};
-use super::stack::{self, Held, KEEP_OPEN, LET_GO_PER_PASS, Stack, StackParts, overlap_budget};
+use super::stack::{self, Held, Stack, StackParts, overlap_budget};
 use super::testing::{
     LIMIT, MIB, cache_node_file, cache_settings, generation, hot, object, pack_id,
 };
@@ -715,7 +715,7 @@ async fn after_the_hand_over_a_pass_lets_go_of_an_entry_once_it_is_not_in_use() 
 
 /// Asserts that the store of a started stack, on every system, opens, and holds at once, the
 /// entries of 2,000 distinct packs, as a mount does for every pack of its tree for the mount's
-/// life, with none refused and no bound shown; and that a pass lets go of none of them while they
+/// life, with none refused and no bound of the count but the budget's; and that a pass lets go of none of them while they
 /// are in use. 0.3.252 to 0.3.254 refused the 1,537th open (a count bound) on Linux, and macOS did
 /// until its bound went too, which the mount server answered as an unknown pack, so no job whose
 /// tree had more packs than that mounted.
@@ -740,118 +740,13 @@ async fn the_store_holds_the_entries_of_a_tree_of_two_thousand_packs_at_once() {
         counts,
         tierstore_entry::inproc::OpenCounts {
             open: 2_000,
-            limit: usize::MAX,
+            limit: tierstore_entry::inproc::entries_limit(&tierstore_limits::Manager::unlimited()),
             refused: 0,
         }
     );
     assert!(stack.pass().is_some());
     assert_eq!(stack.store().packs().len(), 2_000, "none let go while held");
     drop(held);
-}
-
-/// Asserts that a pass, with no hand-over, lets go of the entries nothing uses past the bound of
-/// the open entries, least recently used first and at most its cap a pass, and keeps an entry in
-/// use however old: after more distinct packs than the bound were opened and let go of by their
-/// users, one pass closes the cap's worth of the oldest, and the next brings the open entries
-/// (each with its data file's descriptor and lock) back to the bound. A pass at the bound lets go
-/// of none, and the entry kept while in use is let go by the first pass past the bound after its
-/// use ended. 0.3.230 let go of none: a node kept every entry it ever opened.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_pass_lets_go_of_the_least_recently_used_entries_past_the_bound() {
-    let dir = TestDir::under(std::env::temp_dir(), "tsstack-bound");
-    let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
-    let upstream = holding(&[]);
-    let stack = stack::start(parts(&root, 8 * MIB, &legacy, &upstream)).unwrap();
-    stack.first_take().await;
-    let opened = KEEP_OPEN + 100;
-    let packs: Vec<_> = (0..=opened)
-        .map(|n| pack_id(&format!("k{n:05}"), generation(1)))
-        .collect();
-    let open = |n: usize| {
-        let entry = stack
-            .store()
-            .open(&EntrySpec {
-                pack: packs[n].clone(),
-                size: MIB,
-            })
-            .unwrap();
-        entry.touch(1_000 + u64::try_from(n).unwrap(), 0);
-        entry
-    };
-    let in_use = open(0);
-    for n in 1..opened {
-        drop(open(n));
-    }
-    assert_eq!(stack.store().packs().len(), opened);
-    assert!(stack.pass().is_some());
-    let mut kept = stack.store().packs();
-    kept.sort();
-    let mut expected = vec![packs[0].clone()];
-    expected.extend_from_slice(&packs[1 + LET_GO_PER_PASS..opened]);
-    assert_eq!(
-        kept, expected,
-        "the cap's worth of the oldest unused let go"
-    );
-    assert!(stack.pass().is_some());
-    let mut kept = stack.store().packs();
-    kept.sort();
-    let mut expected = vec![packs[0].clone()];
-    expected.extend_from_slice(&packs[opened - KEEP_OPEN + 1..opened]);
-    assert_eq!(
-        kept, expected,
-        "the oldest unused let go, the one in use kept"
-    );
-    drop(in_use);
-    assert!(stack.pass().is_some());
-    assert_eq!(
-        stack.store().packs().len(),
-        KEEP_OPEN,
-        "none let go at the bound"
-    );
-    drop(open(opened));
-    assert!(stack.pass().is_some());
-    let kept = stack.store().packs();
-    assert_eq!(kept.len(), KEEP_OPEN);
-    assert!(!kept.contains(&packs[0]), "let go once it was not in use");
-    assert!(kept.contains(&packs[opened]));
-}
-
-/// Asserts that the let-go past a bound counts the entries it let go, and that an entry nothing
-/// uses whose journal cannot be folded (a directory where its new snapshot would be written) is
-/// let go all the same, as a crash leaves it, and counted as none: its data file is unlocked.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_let_go_past_the_bound_counts_and_lets_go_an_entry_whose_close_fails() {
-    let dir = TestDir::under(std::env::temp_dir(), "tsstack-bound-fail");
-    let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
-    let upstream = holding(&[]);
-    let stack = stack::start(parts(&root, 8 * MIB, &legacy, &upstream)).unwrap();
-    stack.first_take().await;
-    let spec = |key: &str| EntrySpec {
-        pack: pack_id(key, generation(1)),
-        size: MIB,
-    };
-    drop(stack.store().open(&spec("a")).unwrap());
-    assert_eq!(
-        stack.served().let_go_past(1, usize::MAX),
-        0,
-        "none past the bound"
-    );
-    assert_eq!(stack.served().let_go_past(0, usize::MAX), 1);
-    drop(stack.store().open(&spec("b")).unwrap());
-    let blocker = stack
-        .store()
-        .entry(&spec("b").pack)
-        .unwrap()
-        .path(FileKind::SnapshotTemp);
-    std::fs::create_dir(&blocker).unwrap();
-    std::fs::write(blocker.join("x"), b"x").unwrap();
-    assert_eq!(
-        stack.served().let_go_past(0, usize::MAX),
-        0,
-        "the failed close is counted as none"
-    );
-    assert!(stack.store().packs().is_empty());
-    std::fs::remove_dir_all(&blocker).unwrap();
 }
 
 /// An entry of `key` opened in the store of `stack` and let go of, its data file then holding
@@ -869,7 +764,7 @@ pub(super) fn closed(stack: &Stack, key: &str, mib: u64, seconds: u64) -> PathBu
         .unwrap()
         .path(FileKind::Data);
     drop(entry);
-    assert_eq!(stack.served().let_go_past(0, usize::MAX), 1);
+    assert_eq!(stack.store().let_go_unused().unwrap(), 1);
     std::fs::write(&data, vec![1_u8; usize::try_from(mib * MIB).unwrap()]).unwrap();
     let file = std::fs::File::options().write(true).open(&data).unwrap();
     file.set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
@@ -879,7 +774,7 @@ pub(super) fn closed(stack: &Stack, key: &str, mib: u64, seconds: u64) -> PathBu
 
 /// Asserts that a pass while the file system is short of its floor first removes the entries
 /// that no process has open, oldest first, until what it lacks is freed: two entries of 1 MiB let
-/// go of (as past the bound of open entries) are counted by no entry of the store, so a pass with
+/// go of (as the manager's sweep lets go of them) are counted by no entry of the store, so a pass with
 /// the floor free removes neither, and a pass 1 MiB short of it removes the older one (its data,
 /// journal and snapshot) and keeps the newer. A pass that judged the store's open entries alone
 /// would remove neither, and the floor would stay short.
@@ -954,7 +849,7 @@ async fn the_room_of_a_read_path_does_nothing_once_its_stack_is_gone() {
             .unwrap()
             .path(FileKind::Data);
         drop(entry);
-        assert_eq!(stack.served().let_go_past(0, usize::MAX), 1);
+        assert_eq!(stack.store().let_go_unused().unwrap(), 1);
         data
     };
     let room = stack.room();
