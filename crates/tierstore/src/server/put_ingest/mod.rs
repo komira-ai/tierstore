@@ -3,26 +3,35 @@
 //! under the root whose path is at or under one of the prefixes the file names
 //! (`local_cache.put_ingest_prefixes`), at any depth the put directory of Linux takes, by the same
 //! rule ([`names`]); the client chooses the layout under the prefixes (jobscheduler's agent makes
-//! `cas/b/<build>/<nonce>` under the prefix `cas/b/`). The job's task program commits its object
-//! there as it does into the put directory of Linux, `pack.part` renamed to `pack.sha256-<hex>.part`
-//! (which declares the SHA-256 the object's bytes must have), and that renamed to `pack`. The
-//! ingest watches the root, and for each committed name whose digest was declared it puts the
+//! `cas/b/<build>/<nonce>` under the prefix `cas/b/`). A job commits its object there in one of
+//! two ways, both taken, so that the job's side and tierstore can change in either order:
+//!
+//! - With a marker that stays: an empty `pack.sha256-<hex>.part` made with a plain create (it
+//!   declares the SHA-256 the object's bytes must have) and left there, and the bytes written as
+//!   `pack.part` and renamed to `pack`. The declaration is on disk until the ingest finishes the
+//!   file, so any instance finds it, whatever it saw before.
+//! - With three renames, as into the put directory of Linux: `pack.part` renamed to
+//!   `pack.sha256-<hex>.part`, and that renamed to `pack`. The declaration is on disk only between
+//!   the two renames.
+//!
+//! The ingest watches the root, and for each committed name whose digest was declared it puts the
 //! file's bytes, read once and hashed as they pass, as the create-only object whose key is the
 //! file's path under the root (`<dir>/<name>`) and that names that digest (the put the Linux put
-//! directory's commit makes, through the cache), then removes the file and, when it is empty, its
-//! directory, unless that is the directory of a prefix or leads to one. What an operator sets, and
-//! what the job runtime must do, is in the operations document
+//! directory's commit makes, through the cache), then removes the file, then its marker if it has
+//! one, and, when it is empty, its directory, unless that is the directory of a prefix or leads to
+//! one. What an operator sets, and what the job runtime must do, is in the operations document
 //! (`crates/tierstore/docs/operations.md`, "The put ingest").
 //!
 //! # What is seen, and when
 //!
-//! A plain directory keeps no record of the name between the task program's two renames, so the
-//! watcher ([`Watcher`]: FSEvents on macOS, inotify on Linux) is what sees it: every path an event
-//! names is looked at, and a `.sha256-<hex>.part` name is recorded as the declaration of the
-//! committed name before it ([`ledger`]). A whole scan of the root ([`scan`]) runs at the start,
-//! every [`SCAN_EVERY`], and whenever the watcher says it lost events or a directory appeared: it
-//! finds the committed files no event led to, the declarations of `.part` names still there, and
-//! the puts to try again.
+//! A plain directory keeps no record of the declaring name after the third of the three renames, so
+//! the watcher ([`Watcher`]: FSEvents on macOS, inotify on Linux) is what sees it then: every path
+//! an event names is looked at, and a `.sha256-<hex>.part` name is recorded as the declaration of
+//! the committed name before it ([`ledger`]). A marker that stays is seen the same way, and by
+//! every scan until it is removed. A whole scan of the root ([`scan`]) runs at the start, every
+//! [`SCAN_EVERY`], and whenever the watcher says it lost events or a directory appeared: it finds
+//! the committed files no event led to, the declarations of `.part` names still there (every
+//! marker that stays), and the puts to try again.
 //!
 //! # What is stored, and what is refused
 //!
@@ -31,22 +40,27 @@
 //!   anywhere else under the root is left alone.
 //! - Bytes that are not the declared digest (truncated, longer or changed), a key that holds other
 //!   bytes, a size the upstream refuses, a link and a hard link are refused: nothing is stored, and
-//!   the file is removed. So is a committed file whose digest was not declared within [`GRACE_MS`]
-//!   of its first finding (one committed while no instance watched, or whose events were lost).
+//!   the file and its marker are removed. So is a committed file whose digest was not declared
+//!   within [`GRACE_MS`] of its first finding (one committed by the three renames while no instance
+//!   watched, or whose events were lost; a marker that stays is found by the next scan instead).
+//! - A committed file that is gone when its put opens it (finished by another instance) has its
+//!   marker removed.
 //! - A file that cannot be opened or read, and a put the upstream did not take, are left as they
 //!   are and tried again at the next scan.
 //! - `.part` names are never stored. A put directory that has not changed for a day
 //!   ([`ABANDONED_MS`]: no name made, renamed or removed in it; a write into a file it holds does
-//!   not change it) is taken for a job that ended without a commit: what it holds is removed but
-//!   the put directories under it, which are judged each on its own, deepest first, and then the
-//!   directory itself if that left it empty. The directory of a prefix, and a directory that leads
-//!   to one, is never removed.
+//!   not change it) is taken for a job that ended without a commit: what it holds (a marker whose
+//!   file never came, or one left by an instance stopped between a file and its marker, included)
+//!   is removed but the put directories under it, which are judged each on its own, deepest
+//!   first, and then the directory itself if that left it empty. The directory of a prefix, and a
+//!   directory that leads to one, is never removed.
 //!
 //! Only the instance that holds the lock of the cache directory ingests, as only it binds the fill
 //! socket: one that loses the lock stops (its running puts are dropped, their files left) and keeps
-//! the declarations it saw for when it takes the lock again; its successor finds the files with its
-//! first scan, and refuses those whose declaration it did not see. At the halt the puts that are
-//! running are let finish; none is started.
+//! the declarations it saw for when it takes the lock again; its successor finds the files and the
+//! markers with its first scan, and refuses the files committed by the three renames whose
+//! declaration it did not see. At the halt the puts that are running are let finish; none is
+//! started.
 //!
 //! # What it holds
 //!
@@ -79,6 +93,8 @@ mod serve_edge_tests;
 #[cfg(test)]
 mod serve_layout_tests;
 #[cfg(test)]
+mod serve_marker_tests;
+#[cfg(test)]
 mod serve_tests;
 #[cfg(test)]
 mod store_tests;
@@ -104,7 +120,7 @@ use crate::server::treefs::PutDir;
 use crate::{Clock, Error, PutOutcome, SystemClock, TreeDigest};
 use bounds::Bounds;
 use ledger::{FileId, Ledger, Verdict};
-use names::{Layout, Name, key_of, name_of};
+use names::{Layout, Name, key_of, marker_of, name_of};
 pub(in crate::server) use store::Refusal;
 use store::{Identity, Outcome, identity_of, put_file};
 #[cfg(target_os = "linux")]
@@ -236,9 +252,9 @@ impl PutIngest {
     }
 }
 
-/// What a put that ended came to: the file, its key, the outcome and the identity of the file it
-/// opened.
-type Ended = (FileId, String, Outcome, Option<Identity>);
+/// What a put that ended came to: the file, its key, the digest it was put with, the outcome and
+/// the identity of the file it opened.
+type Ended = (FileId, String, TreeDigest, Outcome, Option<Identity>);
 
 /// One run of the ingest, while the cache holds the lock.
 struct Run<'a> {
@@ -395,7 +411,7 @@ impl<'a> Run<'a> {
             Verdict::Store(sha256) => self.start(id, sha256),
             Verdict::Refuse => {
                 let key = key_of(&id);
-                self.refused(&id, &key, &Refusal::NoDigest, None);
+                self.refused(&id, &key, &Refusal::NoDigest, None, None);
             }
             Verdict::Running | Verdict::Wait => {}
         }
@@ -436,7 +452,7 @@ impl<'a> Run<'a> {
                 let why = Error::Other("the put panicked".to_owned());
                 (Outcome::Again(why), None)
             });
-            (id, key, outcome, identity)
+            (id, key, sha256, outcome, identity)
         });
     }
 
@@ -458,20 +474,25 @@ impl<'a> Run<'a> {
     }
 
     /// Takes the outcome of a put.
-    fn outcome(&mut self, (id, key, outcome, identity): Ended) {
+    fn outcome(&mut self, (id, key, sha256, outcome, identity): Ended) {
         match outcome {
             Outcome::Stored(outcome) => {
                 self.ledger.done(&id, true);
-                self.remove(&id, identity);
+                self.remove(&id, identity, Some(sha256));
                 let created = outcome == PutOutcome::Created;
                 tracing::info!("tierstore: the put ingest stored {key}");
                 self.ingest.report(Report::Stored { key, created });
             }
             Outcome::Refused(why) => {
                 self.ledger.done(&id, true);
-                self.refused(&id, &key, &why, identity);
+                self.refused(&id, &key, &why, identity, Some(sha256));
             }
-            Outcome::Gone => self.ledger.done(&id, true),
+            Outcome::Gone => {
+                // Finished by someone else (an instance finishing its puts at a hand-off): its
+                // declaration has nothing left to declare.
+                self.ledger.done(&id, true);
+                self.clear(&id, Some(sha256));
+            }
             Outcome::Unreadable(why) => {
                 self.ledger.done(&id, false);
                 tracing::warn!("tierstore: the put ingest cannot read {key}, left: {why}");
@@ -486,9 +507,16 @@ impl<'a> Run<'a> {
     }
 
     /// Refuses the file `id` (of `key`) for `why`: removes it (the file of `identity` only, if
-    /// given), and says so.
-    fn refused(&mut self, id: &FileId, key: &str, why: &Refusal, identity: Option<Identity>) {
-        self.remove(id, identity);
+    /// given) and the marker of `sha256`, the digest it was declared with, if it was; and says so.
+    fn refused(
+        &mut self,
+        id: &FileId,
+        key: &str,
+        why: &Refusal,
+        identity: Option<Identity>,
+        sha256: Option<TreeDigest>,
+    ) {
+        self.remove(id, identity, sha256);
         let shown = self.path_of(id);
         let shown = shown.display();
         tracing::warn!("tierstore: the put ingest refused {shown}: {why}");
@@ -498,12 +526,28 @@ impl<'a> Run<'a> {
     }
 
     /// Removes the file `id` (if `identity` is given, only while the path leads to that file: one
-    /// the job put there since is left for the next scan), and its directory if that is empty now
-    /// and is not the directory of a prefix or one that leads to one.
-    fn remove(&self, id: &FileId, identity: Option<Identity>) {
+    /// the job put there since is left for the next scan, and its marker with it), then what
+    /// [`Run::clear`] removes.
+    fn remove(&self, id: &FileId, identity: Option<Identity>, sha256: Option<TreeDigest>) {
         let path = self.path_of(id);
-        if identity.is_none_or(|identity| identity_of(&path) == Some(identity)) {
+        let now = identity_of(&path);
+        if identity.is_none_or(|identity| now == Some(identity)) {
             let _ = std::fs::remove_file(&path);
+        }
+        let replaced = identity.is_some_and(|identity| now.is_some_and(|now| now != identity));
+        self.clear(id, sha256.filter(|_| !replaced));
+    }
+
+    /// Removes what is left of the finished file `id`: the marker that declared `sha256` for it,
+    /// if it was declared (`<name>.sha256-<hex>.part`, which a job may leave until the file is
+    /// finished; a job that renamed it has none, and nothing is removed), and then its directory if
+    /// that is empty now and is not the directory of a prefix or one that leads to one. The marker
+    /// goes after the file: an instance stopped between the two leaves a marker with no file,
+    /// swept with its directory after a day, never a file with no declaration.
+    fn clear(&self, id: &FileId, sha256: Option<TreeDigest>) {
+        if let Some(sha256) = sha256 {
+            let marker = self.dir_path(&id.0).join(marker_of(&id.1, sha256));
+            let _ = std::fs::remove_file(marker);
         }
         if !self.ledger.busy(&id.0) && !self.ingest.layout.holds_prefix(&id.0) {
             let _ = std::fs::remove_dir(self.dir_path(&id.0));
