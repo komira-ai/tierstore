@@ -402,7 +402,8 @@ fn entries_budget_on(entries: u64, blocking: Arc<dyn Blocking>) -> Manager {
 
 /// A runner of the manager's room-making that holds each job while its gate is shut and runs it
 /// in the work lane once the gate is open (it starts open): a test decides with it when a request
-/// that waits makes room, so that the room is made once what the test let go of is unused.
+/// that waits runs its room-making, so that the room is made once what the test let go of is
+/// unused.
 struct Gated {
     open: watch::Sender<bool>,
 }
@@ -514,7 +515,7 @@ async fn a_tree_read_in_this_process_waits_whole_and_opens_once_another_ends() {
     );
     // The waiting tree makes room only once the session's drop has ended. The drop releases the
     // entries one by one and the first release wakes the waiter: room made then finds the entries
-    // the drop still holds in use, and keeps them open and charged (the test after this one).
+    // the drop still references in use, and keeps them open and charged (the test after this one).
     gate.shut();
     assert!(served.trees.release("first"));
     drop(session);
@@ -536,13 +537,14 @@ async fn a_tree_read_in_this_process_waits_whole_and_opens_once_another_ends() {
 }
 
 /// Asserts that a tree read in this process that waits for room is let in on the room the other
-/// tree's unused entries give, and that an entry of the other tree still held when the room is
-/// made (as the other session's drop holds each entry until its end) is not let go of: it stays
-/// open, unused and charged after the waiting tree opens, beside the waiting tree's own entries.
+/// tree's unused entries give, and that an entry of the other tree still referenced when the room
+/// is made (as the other session's drop references each entry until its end) is not let go of:
+/// it stays open, unused and charged after the waiting tree opens, beside the waiting tree's own
+/// entries.
 /// Catches a room-making that let go of an entry in use, and an admission that waited for every
 /// entry of the other tree to be let go of though the room it lacked was there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_waiting_tree_makes_room_of_the_unused_entries_and_keeps_one_still_held() {
+async fn a_waiting_tree_makes_room_of_the_unused_entries_and_keeps_one_still_referenced() {
     let gate = Gated::new();
     let manager = entries_budget_on(4, gate.clone());
     let served = Served::in_process_on("served-inproc-held-late", 1 << 30, 1 << 40, &manager);
@@ -576,7 +578,7 @@ async fn a_waiting_tree_makes_room_of_the_unused_entries_and_keeps_one_still_hel
     assert_eq!(
         manager.row(Resource::Descriptors).held,
         3 * FDS_PER_ENTRY,
-        "the second tree's entries and the one still held"
+        "the second tree's entries and the one still referenced"
     );
     drop(late);
     assert_eq!(
