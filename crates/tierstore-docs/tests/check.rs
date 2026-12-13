@@ -1,12 +1,15 @@
 //! The runner of the TOML blocks and the test of the example files, on files written in a scratch
 //! directory of the test: a file that loads, one with a key this release does not know, one the
-//! loader refuses, one that is not there, and the arguments each program refuses.
+//! loader refuses, one that is not there, and the arguments each program refuses. The test of the
+//! example files runs each `check.sh` with a stand-in for the shell, the runner's own binary,
+//! which prints its usage for the one argument `check.sh` and exits 2; the real shell and the real
+//! `tierstore` run in the build's `doc_examples` target (crates/tierstore/BUCK).
 
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::Command;
 
-use tierstore_docs::{EXPECTED, config_block, examples, verdict};
+use tierstore_docs::{CHECK, EXPECTED, config_block, examples};
 use tierstore_testkit::dir::TestDir;
 
 /// A storage node's file over two directories, of keys this release knows. The key file it
@@ -67,21 +70,6 @@ fn ran(run: fn(&[OsString], &mut dyn std::io::Write) -> u8, args: &[OsString]) -
     (status, said)
 }
 
-/// Asserts the verdict of each kind of file: `exit 0` alone for a file it knows all of, `exit 0`
-/// and one line for each warning, `exit 2` and the refusal, each line ending in a newline.
-#[test]
-fn the_verdict_is_the_status_and_what_a_start_prints() {
-    assert_eq!(verdict(GOOD), "exit 0\n");
-    assert_eq!(
-        verdict(&with_server_key("new_knob = 1")),
-        format!("exit 0\n{NEW_KNOB}\n")
-    );
-    assert_eq!(
-        verdict(&with_server_key("secret_access_key = \"x\"")),
-        format!("exit 2\n{SECRET}\n")
-    );
-}
-
 /// Asserts that the runner exits 0 and prints nothing for a block that loads, exits 1 with the
 /// warning for a block with a key this release would ignore, and exits 2 with the refusal for a
 /// block the loader refuses; the block's directory is not read.
@@ -131,82 +119,165 @@ fn the_runner_refuses_bad_arguments_and_a_missing_file() {
     );
 }
 
-/// Asserts that examples whose expected files hold their verdicts pass with nothing printed,
-/// those of a file that loads and of one the loader refuses alike.
+/// What the stand-in shell prints for `check.sh`, and then its status, as the test of the example
+/// files writes them.
+const STAND_IN_SAID: &str = "usage: tierstore-docs-config FILE DIR\nexit status: 2\n";
+
+/// The flags of the test of the example files: the stand-in shell, and a `tierstore` that the
+/// stand-in never runs.
+fn flags() -> Vec<OsString> {
+    vec![
+        OsString::from("--sh"),
+        OsString::from(env!("CARGO_BIN_EXE_tierstore-docs-config")),
+        OsString::from("--tierstore"),
+        OsString::from(env!("CARGO_BIN_EXE_tierstore-docs-examples")),
+    ]
+}
+
+/// An example directory `name` in `dir`: a `tierstore.toml`, its `check.sh`, and the expected
+/// file [`EXPECTED`] when there is one; the path of its `check.sh`.
+fn example(dir: &Path, name: &str, expected: Option<&str>) -> OsString {
+    write(dir, &format!("{name}/tierstore.toml"), GOOD);
+    if let Some(expected) = expected {
+        write(dir, &format!("{name}/{EXPECTED}"), expected);
+    }
+    write(
+        dir,
+        &format!("{name}/{CHECK}"),
+        "tierstore --config tierstore.toml --check-config\n",
+    )
+}
+
+/// What the test of the example files writes and the status it gives, for `checks` after the
+/// flags, with its runs under `scratch`.
+fn ran_examples(flags: &[OsString], checks: &[OsString], scratch: &Path) -> (u8, String) {
+    let args: Vec<OsString> = flags.iter().chain(checks).cloned().collect();
+    let mut out = Vec::new();
+    let status = examples(&args, scratch, &mut out);
+    (
+        status,
+        String::from_utf8(out).unwrap_or_else(|why| panic!("not UTF-8: {why}")),
+    )
+}
+
+/// The work directory of the run of the example at `index` under `scratch`.
+fn work(scratch: &Path, index: usize) -> std::path::PathBuf {
+    scratch.join(format!(
+        "tierstore-docs-example.{}.{index}",
+        std::process::id()
+    ))
+}
+
+/// Asserts that examples whose expected files hold what their scripts print and then the status
+/// pass with nothing printed, that a directory beside the files of an example is not copied and
+/// fails nothing, and that the work directory of each run is removed after it.
 #[test]
 fn examples_that_match_their_expected_files_pass() {
     let dir = scratch("examples-pass");
-    let good = write(dir.path(), "good/tierstore.toml", GOOD);
-    write(dir.path(), &format!("good/{EXPECTED}"), "exit 0\n");
-    let refused = write(
-        dir.path(),
-        "refused/tierstore.toml",
-        &with_server_key("secret_access_key = \"x\""),
+    let runs = scratch("examples-pass-runs");
+    let one = example(dir.path(), "one", Some(STAND_IN_SAID));
+    let two = example(dir.path(), "two", Some(STAND_IN_SAID));
+    write(dir.path(), "two/notes/readme.md", "# Notes\n");
+    assert_eq!(
+        ran_examples(&flags(), &[one, two], runs.path()),
+        (0, String::new())
     );
-    write(
-        dir.path(),
-        &format!("refused/{EXPECTED}"),
-        &format!("exit 2\n{SECRET}\n"),
-    );
-    assert_eq!(ran(examples, &[good, refused]), (0, String::new()));
+    assert!(!work(runs.path(), 0).exists());
+    assert!(!work(runs.path(), 1).exists());
 }
 
-/// Asserts that an example file given a key this release does not know, while its expected file
-/// says it loads cleanly, fails the test with both texts; an example after it is still checked.
+/// Asserts that an example whose script prints something other than its expected file fails the
+/// test with both texts, and that an example after it is still checked.
 #[test]
-fn a_bad_key_in_an_example_file_fails_the_examples() {
-    let dir = scratch("examples-bad-key");
-    let bad = write(
-        dir.path(),
-        "bad/tierstore.toml",
-        &with_server_key("new_knob = 1"),
-    );
-    write(dir.path(), &format!("bad/{EXPECTED}"), "exit 0\n");
-    let good = write(dir.path(), "good/tierstore.toml", GOOD);
-    write(dir.path(), &format!("good/{EXPECTED}"), "exit 0\n");
-    let bad_path = Path::new(&bad).display().to_string();
-    let expected_path = dir.path().join("bad").join(EXPECTED);
+fn an_example_that_prints_other_than_its_expected_file_fails() {
+    let dir = scratch("examples-differ");
+    let runs = scratch("examples-differ-runs");
+    let bad = example(dir.path(), "bad", Some("exit status: 0\n"));
+    let good = example(dir.path(), "good", Some(STAND_IN_SAID));
+    let (status, said) = ran_examples(&flags(), &[bad.clone(), good], runs.path());
+    assert_eq!(status, 1);
     assert_eq!(
-        ran(examples, &[bad, good]),
-        (
-            1,
-            format!(
-                "{bad_path}: the loader says\nexit 0\n{NEW_KNOB}\nand {} holds\nexit 0\n",
-                expected_path.display()
-            )
+        said,
+        format!(
+            "{}: it prints\n{STAND_IN_SAID}and {} holds\nexit status: 0\n",
+            Path::new(&bad).display(),
+            dir.path().join("bad").join(EXPECTED).display()
         )
     );
 }
 
-/// Asserts that an example whose `tierstore.toml` or expected file is not there fails the test
-/// and says which file, and that no file at all is a usage error.
+/// Asserts that an example without its expected file fails the test, naming the file, whatever its
+/// script would print.
 #[test]
-fn a_missing_example_or_expected_file_fails_the_examples() {
-    let dir = scratch("examples-missing");
-    let no_expected = write(dir.path(), "lone/tierstore.toml", GOOD);
-    let (status, said) = ran(examples, &[no_expected]);
+fn an_example_without_its_expected_file_fails() {
+    let dir = scratch("examples-no-expected");
+    let runs = scratch("examples-no-expected-runs");
+    let lone = example(dir.path(), "lone", None);
+    let (status, said) = ran_examples(&flags(), &[lone], runs.path());
     assert_eq!(status, 1);
     let expected = dir.path().join("lone").join(EXPECTED);
     assert!(
         said.starts_with(&format!("cannot read {}: ", expected.display())),
         "{said}"
     );
-    let no_file = dir.path().join("none").join("tierstore.toml");
-    write(dir.path(), &format!("none/{EXPECTED}"), "exit 0\n");
-    let (status, said) = ran(examples, &[no_file.clone().into_os_string()]);
+}
+
+/// Asserts that an example fails, naming what could not be done, when its shell is not there and
+/// when the directory its run needs cannot be made.
+#[test]
+fn an_example_that_cannot_run_fails() {
+    let dir = scratch("examples-cannot-run");
+    let runs = scratch("examples-cannot-run-runs");
+    let check = example(dir.path(), "one", Some(STAND_IN_SAID));
+    let missing = dir.path().join("no-shell");
+    let mut no_shell = flags();
+    no_shell[1] = missing.clone().into_os_string();
+    let (status, said) = ran_examples(&no_shell, std::slice::from_ref(&check), runs.path());
     assert_eq!(status, 1);
     assert!(
-        said.starts_with(&format!("cannot read {}: ", no_file.display())),
+        said.starts_with(&format!("cannot run {}: ", missing.display())),
         "{said}"
     );
-    assert_eq!(
-        ran(examples, &[]),
-        (2, "usage: tierstore-docs-examples FILE...\n".to_owned())
+    assert!(!work(runs.path(), 0).exists());
+
+    let file = Path::new(&write(dir.path(), "a-file", "not a directory\n")).to_owned();
+    let (status, said) = ran_examples(&flags(), &[check], &file);
+    assert_eq!(status, 1);
+    assert!(
+        said.starts_with(&format!("cannot make {}: ", work(&file, 0).display())),
+        "{said}"
     );
 }
 
+/// Asserts that the test of the example files refuses, with its usage and status 2, no
+/// arguments, flags out of order or misnamed, and flags with no script.
+#[test]
+fn the_examples_refuse_bad_flags() {
+    let dir = scratch("examples-flags");
+    let usage =
+        "usage: tierstore-docs-examples --sh SH --tierstore TIERSTORE CHECK...\n".to_owned();
+    let check = example(dir.path(), "one", Some(STAND_IN_SAID));
+    let mut swapped = flags();
+    swapped.swap(0, 2);
+    let mut misnamed = flags();
+    misnamed[2] = OsString::from("--node");
+    for bad in [
+        vec![],
+        swapped,
+        misnamed,
+        vec![OsString::from("--sh"), OsString::from("sh")],
+    ] {
+        assert_eq!(
+            ran_examples(&bad, std::slice::from_ref(&check), dir.path()),
+            (2, usage.clone()),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(ran_examples(&flags(), &[], dir.path()), (2, usage));
+}
+
 /// Asserts that each binary forwards to its function: the runner's status and stderr for a
-/// warned block, and the examples' status for a matching example, as processes.
+/// warned block, and the examples' status and stderr for a matching example, as processes.
 #[test]
 fn the_binaries_forward_their_arguments_and_status() {
     let dir = scratch("binaries");
@@ -220,12 +291,19 @@ fn the_binaries_forward_their_arguments_and_status() {
         String::from_utf8(out.stderr).unwrap(),
         format!("{NEW_KNOB}\n")
     );
-    let good = write(dir.path(), "good/tierstore.toml", GOOD);
-    write(dir.path(), &format!("good/{EXPECTED}"), "exit 0\n");
+    let good = example(dir.path(), "good", Some(STAND_IN_SAID));
+    // The binary takes the system's directory for temporary files as its scratch: here, the test's.
+    let runs = scratch("binaries-runs");
     let out = Command::new(env!("CARGO_BIN_EXE_tierstore-docs-examples"))
+        .args(flags())
         .arg(good)
+        .env("TMPDIR", runs.path())
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(0));
-    assert_eq!(out.stderr, b"");
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), "");
+    let refused = Command::new(env!("CARGO_BIN_EXE_tierstore-docs-examples"))
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(2));
 }
