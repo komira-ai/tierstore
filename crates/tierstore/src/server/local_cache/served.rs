@@ -986,6 +986,9 @@ mod held_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "served/image_tests.rs"]
 mod image_tests;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "served/prepare_held_tests.rs"]
+mod prepare_held_tests;
 #[cfg(test)]
 #[path = "served/prepare_tests.rs"]
 mod prepare_tests;
