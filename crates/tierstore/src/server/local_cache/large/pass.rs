@@ -246,14 +246,14 @@ impl Evicting {
 /// [`Evicting::bytes`]), then the open entries evicted down to what the closed ones left leave of
 /// the store's part of `to` (the bytes less a reservation of them, which no eviction frees): whole
 /// unheld entries least recently used first, by the stamp of their lease on the manager, then the
-/// coldest groups of the held ones. Bytes at or under `to` already (the account past it by the
-/// holds alone) are let go of not at all, without the lock or a listing. One at a time: it holds the evictor for the whole of it. The store's entries
+/// coldest groups of the held ones. An account past `to` by the holds alone (the bytes at or
+/// under it) is let go of not at all, without the lock or a listing. One at a time: it holds the evictor for the whole of it. The store's entries
 /// are listed once, for the count of the use and the eviction both.
 impl Shedder for Evicting {
     fn shed(&self, _resource: Resource, to: u64) -> LetGo {
-        // The account may be past `to` by the holds alone, which no eviction frees: then nothing
-        // is let go of (the entries are not listed), and the ask ran.
-        if self.bytes() <= to {
+        // The account past `to` by the holds alone, which no eviction frees: nothing is let go
+        // of (the entries are not listed), and the ask ran.
+        if self.bytes() <= to && self.budget.held() > to {
             return LetGo::Gone;
         }
         let mut infos = None;
