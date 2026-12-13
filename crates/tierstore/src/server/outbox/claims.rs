@@ -22,11 +22,21 @@
 //!   drops the lapsed and the released ones, and is refused if that is not room enough.
 //! - **A hand-over** ([`Claims::handed`], [`Claims::adopt`]): the process that takes the cache
 //!   lock takes the live claims of the one before, with their deadlines.
+//! - **The earlier claimants** (4.4; slice C2). A claim written over another node's claim moves
+//!   that node into the object's `earlier` list ([`ClaimObject::next`]), and the claiming node
+//!   leaves it. A claim that would make the list longer than `earlier_max` is refused
+//!   ([`ClaimError::EarlierFull`]) until older entries leave. A claim this node held and no longer
+//!   holds live (released, or lapsed) owes a drain ([`drain`]): once the node's records of the
+//!   prefix have all passed, it reads the object and takes itself out of `earlier` with `If-Match`.
+//!   A claim refused over an object that lists this node in `earlier` owes one too: the node
+//!   learned from the object that its claim has gone.
 //!
 //! The lock of the claims is taken after the outbox's state lock and the lanes' sequence lock,
 //! never before them.
 
 mod boot;
+mod drain;
+mod lost;
 mod object;
 mod prefix;
 
@@ -37,6 +47,7 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 
 pub(crate) use boot::BootClock;
+pub(crate) use lost::LostFrom;
 pub(crate) use object::{ClaimObject, Unreadable, claim_key};
 pub(crate) use prefix::{claimable, is_claimable};
 
@@ -49,6 +60,9 @@ pub(crate) const MAX_CLAIMS: usize = 65_536;
 /// The most times a claim reads the claim object and decides again after a write that found it
 /// changed.
 pub(crate) const ROUNDS: usize = 8;
+
+/// The most earlier claimants a claim object lists by default (`outbox.earlier_max`).
+pub(crate) const EARLIER_MAX: usize = 8;
 
 /// The generation a claim asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +121,25 @@ pub(crate) enum ClaimError {
     /// The node holds [`MAX_CLAIMS`] claims (`503`).
     #[error("this node holds {MAX_CLAIMS} claims, the most it holds; release one")]
     Full,
+    /// The claim would list more earlier claimants than `earlier_max` (`409`): it is refused
+    /// until one of them has had its records of the prefix pass, or `tierstore outbox lost` names
+    /// it.
+    #[error(
+        "the claim of {prefix} would list {listed} earlier claimants, more than the {most} kept (earlier_max): retry once one of {nodes} has copied its records of the prefix, or name a node that is gone with tierstore outbox lost"
+    )]
+    EarlierFull {
+        /// The claimable prefix.
+        prefix: String,
+        /// The earlier claimants the claim would list.
+        listed: usize,
+        /// `earlier_max`.
+        most: usize,
+        /// The nodes listed now, joined by `, `.
+        nodes: String,
+    },
+    /// `tierstore outbox lost` named this node itself (`400`).
+    #[error("{0} is this node: a node that answers is not lost")]
+    LostSelf(String),
 }
 
 /// The words of a generation this node holds, for [`ClaimError::NotHeld`].
@@ -177,11 +210,36 @@ impl Answered {
     }
 }
 
-/// A claim in memory: its generation, and its deadline, none once released.
+/// A claim in memory: its generation, its deadline (none once released), and whether it owes a
+/// drain of `earlier` once it is no longer live.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Entry {
     generation: u64,
     until: Option<u64>,
+    owed: Owed,
+}
+
+impl Entry {
+    /// Whether its deadline has not passed at `now`.
+    fn is_live(&self, now: u64) -> bool {
+        self.until.is_some_and(|until| now < until)
+    }
+}
+
+/// What a claim owes of its drain (see [`drain`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Owed {
+    /// Once it is not live, and its records have passed, the node reads the object at `at` (by
+    /// the claims' clock) or after, and takes itself out of `earlier`; `waits` is how many reads
+    /// have found the object still naming this node's claim.
+    Due { at: u64, waits: u32 },
+    /// Nothing: the drain is done.
+    Settled,
+}
+
+impl Owed {
+    /// A drain owed from now.
+    const NOW: Owed = Owed::Due { at: 0, waits: 0 };
 }
 
 /// What a claim decides of the object it read.
@@ -212,8 +270,13 @@ fn decide(stored: Option<&ClaimObject>, asked: Asked, node: &str) -> Decision {
 
 /// The claims of a node: see the module.
 pub(crate) struct Claims {
-    /// The name of the node in the objects it writes.
+    /// The node's id in the objects it writes (`<outbox.path>/node`, `super::node_id`).
     node: String,
+    /// The most earlier claimants a claim of this node lets an object list (`earlier_max`).
+    earlier_max: usize,
+    /// Told when a drain may be owed now: a release, or a claim refused over an object that lists
+    /// this node.
+    wake: tokio::sync::Notify,
     /// The prefix the claim objects are under; none: this node takes no claim.
     state_prefix: Option<String>,
     /// The store the claim objects are read from and written to.
@@ -239,6 +302,8 @@ impl Claims {
     ) -> Self {
         Self {
             node,
+            earlier_max: EARLIER_MAX,
+            wake: tokio::sync::Notify::new(),
             state_prefix,
             store,
             boot,
@@ -248,9 +313,28 @@ impl Claims {
         }
     }
 
-    /// The name of the node in the objects it writes.
+    /// The same claims, whose objects list at most `earlier_max` earlier claimants.
+    #[must_use]
+    pub(crate) fn with_earlier_max(self, earlier_max: usize) -> Self {
+        Self {
+            earlier_max,
+            ..self
+        }
+    }
+
+    /// The node's id in the objects it writes.
     pub(crate) fn node(&self) -> &str {
         &self.node
+    }
+
+    /// The most earlier claimants a claim of this node lets an object list.
+    pub(crate) fn earlier_max(&self) -> usize {
+        self.earlier_max
+    }
+
+    /// Waits until a drain may be owed now (see [`Claims::wake`]).
+    pub(crate) async fn woken(&self) {
+        self.wake.notified().await;
     }
 
     fn count(&self, answered: Answered) {
@@ -328,7 +412,12 @@ impl Claims {
         valid_for_ms: u64,
     ) -> Result<u64, ClaimError> {
         let claimed = self.claim_once(prefix, asked, valid_for_ms).await;
-        if let Err(ClaimError::Conflict { .. } | ClaimError::Unreadable { .. }) = &claimed {
+        if let Err(
+            ClaimError::Conflict { .. }
+            | ClaimError::Unreadable { .. }
+            | ClaimError::EarlierFull { .. },
+        ) = &claimed
+        {
             self.count(Answered::Refused);
         }
         claimed
@@ -365,6 +454,7 @@ impl Claims {
             let (object, tag) = stored.map_or((None, None), |(o, t)| (Some(o), Some(t)));
             match decide(object.as_ref(), asked, &self.node) {
                 Decision::Conflict(generation, node) => {
+                    self.learned(prefix, object.as_ref());
                     return Err(ClaimError::Conflict {
                         prefix: prefix.to_owned(),
                         generation,
@@ -375,7 +465,13 @@ impl Claims {
                     return Ok(self.grant(prefix, generation, now, valid_for_ms));
                 }
                 Decision::Write(generation) => {
+                    let listed = object.as_ref().map_or(0, |object| object.earlier.len());
                     let next = ClaimObject::next(object, prefix, generation, &self.node);
+                    // Only a claim that makes the list longer is refused at the bound: one over a
+                    // list a node with a higher bound left long, that adds no entry, is not.
+                    if next.earlier.len() > self.earlier_max && next.earlier.len() > listed {
+                        return Err(self.earlier_full(prefix, &next));
+                    }
                     let bytes = Bytes::from(next.bytes());
                     let written = match &tag {
                         None => self.store.put_tagged(&key, bytes).await,
@@ -428,12 +524,66 @@ impl Claims {
         held.len() < MAX_CLAIMS
     }
 
+    /// The refusal of the claim of `prefix` that would make `next` list more earlier claimants
+    /// than `earlier_max`.
+    fn earlier_full(&self, prefix: &str, next: &ClaimObject) -> ClaimError {
+        let named = next.earlier.iter().map(|entry| match entry.get("node") {
+            Some(serde_json::Value::String(node)) => node.clone(),
+            _ => entry.to_string(),
+        });
+        ClaimError::EarlierFull {
+            prefix: prefix.to_owned(),
+            listed: next.earlier.len(),
+            most: self.earlier_max,
+            nodes: named.collect::<Vec<_>>().join(", "),
+        }
+    }
+
+    /// Notes what a claim of `prefix` refused over `object` (if there is one) tells: if the object
+    /// lists this node in `earlier`, this node's claim has gone, and it owes a drain (4.4) from
+    /// now, of the claim it holds in memory if it no longer holds it live, or else of the
+    /// generation `earlier` names, as a lapsed claim (a node started again holds none in memory),
+    /// if there is room.
+    fn learned(&self, prefix: &str, object: Option<&ClaimObject>) {
+        let Some(object) = object.filter(|object| object.lists(&self.node)) else {
+            return;
+        };
+        let now = self.boot.now();
+        let mut held = lock(&self.held);
+        let room = held.len() < MAX_CLAIMS;
+        match held.get_mut(prefix) {
+            Some(entry) if entry.is_live(now) => return,
+            Some(entry) => entry.owed = Owed::NOW,
+            // A claim made room for itself before it read the object (`room_for`), under the lock
+            // of the calls: the check only keeps the bound if an adoption filled the table since.
+            None => {
+                let generation = object.earlier_generation(&self.node).unwrap_or(0);
+                let entry = Entry {
+                    generation,
+                    until: Some(0),
+                    owed: Owed::NOW,
+                };
+                room.then(|| held.insert(prefix.to_owned(), entry));
+            }
+        }
+        drop(held);
+        self.wake.notify_one();
+    }
+
     /// Holds the claim of `prefix` at `generation` until `valid_for_ms` after `now`, the time of
     /// the call: the generation.
     fn grant(&self, prefix: &str, generation: u64, now: u64, valid_for_ms: u64) -> u64 {
         let until = Some(now.saturating_add(valid_for_ms));
-        lock(&self.held).insert(prefix.to_owned(), Entry { generation, until });
+        let entry = Entry {
+            generation,
+            until,
+            owed: Owed::NOW,
+        };
+        lock(&self.held).insert(prefix.to_owned(), entry);
         self.count(Answered::Granted);
+        // The drain loop sets its timer only while a claim may owe a drain: this one will once it
+        // ends.
+        self.wake.notify_one();
         generation
     }
 
@@ -454,6 +604,7 @@ impl Claims {
             }
             Some(entry) => {
                 entry.until = None;
+                self.wake.notify_one();
                 Ok(())
             }
             None => Ok(()),
@@ -520,11 +671,18 @@ impl Claims {
             let entry = Entry {
                 generation: claim.generation,
                 until: Some(claim.until),
+                owed: Owed::NOW,
             };
             held.insert(claim.prefix, entry);
         }
+        drop(held);
+        self.wake.notify_one();
     }
 }
+
+#[cfg(test)]
+#[path = "earlier_tests.rs"]
+mod earlier_tests;
 
 #[cfg(test)]
 #[path = "claims_tests.rs"]

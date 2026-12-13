@@ -513,3 +513,22 @@ fn a_state_prefix_that_is_no_prefix_and_a_report_out_of_range_are_refused() {
         assert_eq!(refusal(&text), wanted, "{keys}");
     }
 }
+
+/// Asserts `earlier_max` of `[local_cache.outbox]` (slice C2 of
+/// `docs/design/write-behind-ownership.md`, 4.4): 8 when it is left out, its value from 1 to 64
+/// when it is given, and 0 and 65 refused naming the key and the range.
+#[test]
+fn earlier_max_is_8_by_default_and_from_1_to_64() {
+    let outbox = |keys: &str| with_outbox(BUILD, &format!("path = \"/o\"\nbudget = 10\n{keys}"));
+    assert_eq!(outbox_settings(&outbox("")).earlier_max, 8);
+    for given in [1, 3, 64] {
+        let settings = outbox_settings(&outbox(&format!("earlier_max = {given}")));
+        assert_eq!(settings.earlier_max, given);
+    }
+    for given in [0, 65] {
+        assert_eq!(
+            refusal(&outbox(&format!("earlier_max = {given}"))),
+            format!("local_cache.outbox.earlier_max: {given} is not between 1 and 64")
+        );
+    }
+}

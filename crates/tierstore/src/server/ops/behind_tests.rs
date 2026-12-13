@@ -132,7 +132,7 @@ pub(super) fn node_on(rig: &Rig, cache: &LocalCache, spec: Spec) -> Node {
         state_prefix: None,
         report_interval: OutboxSettings::REPORT_INTERVAL,
         report_keys: OutboxSettings::REPORT_KEYS,
-        node: OutboxSettings::NODE.to_owned(),
+        earlier_max: OutboxSettings::EARLIER_MAX,
     };
     change(&mut settings);
     let files: Arc<dyn LaneFiles> = Arc::new(DirLaneFiles::new(settings.path.clone()));

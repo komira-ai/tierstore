@@ -83,6 +83,7 @@ use super::claims::{BootClock, Claims};
 use super::files::{LaneFiles, LaneName};
 use super::format::{Header, Kind, Level, WriteMode};
 use super::lanes::{Ended, LaneConfig, Lanes, Stored};
+use super::node_id::NodeId;
 use super::replay::Replay;
 use super::{LaneError, lock};
 
@@ -515,6 +516,12 @@ impl Outbox {
             Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(source) => return Err(LaneError::Dir { source }),
         };
+        // Only a node with a `state_prefix` names itself upstream (its claims and its report), so
+        // only one has an id: an outbox without one still makes nothing until a write behind.
+        let node = match &settings.state_prefix {
+            Some(_) => NodeId::kept_in(files.as_ref())?.as_str().to_owned(),
+            None => String::new(),
+        };
         let (lanes, replay) = if there {
             let (lanes, replay) = Lanes::open(Arc::clone(&files), settings.lanes)?;
             (Some(lanes), replay)
@@ -624,11 +631,12 @@ impl Outbox {
             );
         }
         let claims = Claims::new(
-            settings.node.clone(),
+            node,
             settings.state_prefix.clone(),
             Arc::clone(&upstream),
             Arc::new(BootClock),
-        );
+        )
+        .with_earlier_max(settings.earlier_max);
         let replayed = settings.state_prefix.as_ref().map(|_| Replayed {
             floor: replay.floor,
             seqs: replay
@@ -877,8 +885,9 @@ impl Outbox {
             .collect()
     }
 
-    /// Copies the records, settles what passed after each step of the copier, and writes the
-    /// report if the outbox has a `state_prefix` ([`super::report`]), until `halt` is notified.
+    /// Copies the records, settles what passed after each step of the copier, writes the report
+    /// if the outbox has a `state_prefix` ([`super::report`]), and drains the earlier claimants of
+    /// the claims it no longer holds ([`Outbox::draining`]), until `halt` is notified.
     /// The copies in flight are then cut: their records stay, and are copied again after the next
     /// start.
     pub(crate) async fn run(&self, halt: &Notify) {
@@ -896,6 +905,7 @@ impl Outbox {
             () = self.copier.run() => {}
             () = settling => {}
             () = super::report::report(self) => {}
+            () = self.draining() => {}
         }
     }
 

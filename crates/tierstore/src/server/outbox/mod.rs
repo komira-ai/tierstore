@@ -50,6 +50,7 @@ pub(crate) mod lanes;
 #[cfg(test)]
 mod lanes_tests;
 pub(crate) mod node;
+pub(crate) mod node_id;
 #[cfg(test)]
 mod node_tests;
 pub(crate) mod replay;
@@ -126,6 +127,9 @@ pub(crate) enum LaneError {
     /// The floor file does not read: a start does not go on over it.
     #[error("outbox: {0}")]
     Floor(#[from] floor::FloorError),
+    /// The node's id cannot be read or made: a start does not go on without it.
+    #[error("outbox: {0}")]
+    NodeId(#[from] node_id::NodeIdError),
     /// A record read back is not as it was written: its header or trailer does not check.
     #[error("outbox: the record at {offset} of lane file {file} is not as it was written")]
     Record {

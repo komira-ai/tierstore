@@ -1,7 +1,7 @@
 //! The lane files of an outbox directory, and the calls on them whose order the lanes decide
 //! (6.1): written in place, synced with `fdatasync`, made and named ahead of need, and removed
-//! once every record in them has passed. Beside them is the outbox's floor ([`super::floor`]),
-//! replaced whole.
+//! once every record in them has passed. Beside them are the outbox's floor ([`super::floor`]),
+//! replaced whole, and the node's id ([`super::node_id`]), written once.
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -14,6 +14,11 @@ use std::sync::Arc;
 /// to before it is renamed over it.
 const FLOOR: &str = "floor";
 const FLOOR_NEW: &str = "floor.new";
+
+/// The name of the file of the node's id in the outbox directory (`super::node_id`), and of the
+/// file it is written to before it is renamed to it.
+const NODE: &str = "node";
+const NODE_NEW: &str = "node.new";
 
 /// A lane file, `<20 digits>.lane` in the outbox directory. Numbers only grow: a start numbers
 /// its new files after the highest it finds, so no file is ever written after a restart.
@@ -80,6 +85,13 @@ pub(crate) trait LaneFiles: Send + Sync {
     /// Replaces the floor file with `bytes`, durably and whole: a crash leaves the old floor or
     /// the new one, never a part of either.
     fn write_floor(&self, bytes: &[u8]) -> io::Result<()>;
+
+    /// The bytes of the file of the node's id, or `None` when there is none.
+    fn read_node(&self) -> io::Result<Option<Vec<u8>>>;
+
+    /// Writes the file of the node's id with `bytes`, durably and whole, making the directory if it
+    /// is not there: a crash leaves no file or the whole one.
+    fn write_node(&self, bytes: &[u8]) -> io::Result<()>;
 }
 
 impl<T: LaneFiles + ?Sized> LaneFiles for Arc<T> {
@@ -125,6 +137,14 @@ impl<T: LaneFiles + ?Sized> LaneFiles for Arc<T> {
 
     fn write_floor(&self, bytes: &[u8]) -> io::Result<()> {
         (**self).write_floor(bytes)
+    }
+
+    fn read_node(&self) -> io::Result<Option<Vec<u8>>> {
+        (**self).read_node()
+    }
+
+    fn write_node(&self, bytes: &[u8]) -> io::Result<()> {
+        (**self).write_node(bytes)
     }
 }
 
@@ -212,19 +232,40 @@ impl LaneFiles for DirLaneFiles {
     }
 
     fn read_floor(&self) -> io::Result<Option<Vec<u8>>> {
-        match fs::read(self.dir.join(FLOOR)) {
+        self.read_whole(FLOOR)
+    }
+
+    fn write_floor(&self, bytes: &[u8]) -> io::Result<()> {
+        self.replace_whole(FLOOR_NEW, FLOOR, bytes)
+    }
+
+    fn read_node(&self) -> io::Result<Option<Vec<u8>>> {
+        self.read_whole(NODE)
+    }
+
+    fn write_node(&self, bytes: &[u8]) -> io::Result<()> {
+        self.make_dir()?;
+        self.replace_whole(NODE_NEW, NODE, bytes)
+    }
+}
+
+impl DirLaneFiles {
+    /// The bytes of the file `name` of the directory, or `None` when there is none.
+    fn read_whole(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
+        match fs::read(self.dir.join(name)) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
     }
 
-    fn write_floor(&self, bytes: &[u8]) -> io::Result<()> {
-        let new = self.dir.join(FLOOR_NEW);
+    /// Replaces the file `name` with `bytes`, written to `new` and renamed over it, durably.
+    fn replace_whole(&self, new: &str, name: &str, bytes: &[u8]) -> io::Result<()> {
+        let new = self.dir.join(new);
         let mut file = File::create(&new)?;
         file.write_all(bytes)?;
         file.sync_data()?;
-        fs::rename(&new, self.dir.join(FLOOR))?;
+        fs::rename(&new, self.dir.join(name))?;
         self.sync_dir()
     }
 }
