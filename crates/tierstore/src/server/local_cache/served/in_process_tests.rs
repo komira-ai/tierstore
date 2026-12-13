@@ -512,15 +512,14 @@ async fn a_tree_read_in_this_process_waits_whole_and_opens_once_another_ends() {
         3,
         "the waiting tree opened none"
     );
-    // The waiting tree makes room while the session's drop still holds the first tree's last
-    // entry: its drop releases the entries one by one, and the first release wakes the waiter.
+    // The waiting tree makes room only once the session's drop has ended. The drop releases the
+    // entries one by one and the first release wakes the waiter: room made then finds the entries
+    // the drop still holds in use, and keeps them open and charged (the test after this one).
     gate.shut();
     assert!(served.trees.release("first"));
-    let late = served.store.entry(&packs(&first_list)[2]).unwrap();
     drop(session);
     gate.open();
     let opened = waiting.await.unwrap().unwrap();
-    drop(late);
     for id in packs(&second_list) {
         assert_eq!(holders(&served, &id), 1, "{id:?}");
     }
@@ -532,6 +531,58 @@ async fn a_tree_read_in_this_process_waits_whole_and_opens_once_another_ends() {
         manager.row(Resource::Descriptors).held,
         2 * FDS_PER_ENTRY,
         "only the second tree's entries are charged"
+    );
+    drop(opened);
+}
+
+/// Asserts that a tree read in this process that waits for room is let in on the room the other
+/// tree's unused entries give, and that an entry of the other tree still held when the room is
+/// made (as the other session's drop holds each entry until its end) is not let go of: it stays
+/// open, unused and charged after the waiting tree opens, beside the waiting tree's own entries.
+/// Catches a room-making that let go of an entry in use, and an admission that waited for every
+/// entry of the other tree to be let go of though the room it lacked was there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_waiting_tree_makes_room_of_the_unused_entries_and_keeps_one_still_held() {
+    let gate = Gated::new();
+    let manager = entries_budget_on(4, gate.clone());
+    let served = Served::in_process_on("served-inproc-held-late", 1 << 30, 1 << 40, &manager);
+    let (first, first_list) = tree_of(&served, "first", 2);
+    let session = served.trees.open(&first).await.unwrap();
+    let (second, second_list) = tree_of(&served, "second", 1);
+    let trees = served.trees.clone();
+    let waiting = tokio::spawn(async move { trees.open(&second).await });
+    until("the second tree waits", || {
+        manager.row(Resource::Descriptors).waits == 1
+    })
+    .await;
+    gate.shut();
+    assert!(served.trees.release("first"));
+    let first_ids = packs(&first_list);
+    let late = served.store.entry(&first_ids[2]).unwrap();
+    drop(session);
+    gate.open();
+    let opened = waiting.await.unwrap().unwrap();
+    for id in packs(&second_list) {
+        assert_eq!(holders(&served, &id), 1, "{id:?}");
+    }
+    assert!(served.store.entry(&first_ids[0]).is_none(), "let go of");
+    assert!(served.store.entry(&first_ids[1]).is_none(), "let go of");
+    assert!(Arc::ptr_eq(
+        &served.store.entry(&first_ids[2]).unwrap(),
+        &late
+    ));
+    assert_eq!(late.holders(), 0);
+    assert_eq!(served.store.opens_beyond_pool(), 0);
+    assert_eq!(
+        manager.row(Resource::Descriptors).held,
+        3 * FDS_PER_ENTRY,
+        "the second tree's entries and the one still held"
+    );
+    drop(late);
+    assert_eq!(
+        manager.row(Resource::Descriptors).held,
+        3 * FDS_PER_ENTRY,
+        "an unused entry stays open until room is needed"
     );
     drop(opened);
 }
