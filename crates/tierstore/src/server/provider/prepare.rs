@@ -108,6 +108,10 @@ use crate::{
     build_tree, is_tree_list_v2, parse_tree_list,
 };
 
+/// What the refusal of a tree the store has neither a manifest nor a list of begins with; the
+/// ref follows. `tierstore mount` tells it from the other refusals by it.
+pub(in crate::server) const NO_TREE_LIST: &str = "no tree list at ";
+
 /// A preparation: the source, the tree list it names, and what it reports to.
 pub(super) struct Job {
     pub id: SourceId,
@@ -379,7 +383,7 @@ async fn read_tree(shared: &Shared, job: &Job, laps: &mut Laps) -> Result<(Read,
     laps.lap(Step::List);
     match list? {
         Some((list, admitted)) => Ok((Read::List(list), admitted)),
-        None => Err(Stage::Refused(format!("no tree list at {}", job.key))),
+        None => Err(Stage::Refused(format!("{NO_TREE_LIST}{}", job.key))),
     }
 }
 

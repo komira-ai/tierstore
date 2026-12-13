@@ -192,6 +192,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 pub(super) use listener::serve;
+/// The refusals `tierstore mount` tells apart (`verbs/mount.rs`): a source prepared with another
+/// ref, a tree the store does not have, and a tree that has expired.
+pub(in crate::server) use prepare::NO_TREE_LIST;
+pub(in crate::server) use roots::expired;
+pub(in crate::server) use sources::ANOTHER_REF;
 pub(super) use sources::Provider;
 
 /// The mount of `tierstore fs` when the interface does not say: `fs.mountpoint`'s default.

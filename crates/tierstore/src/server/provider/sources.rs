@@ -39,6 +39,10 @@ use crate::server::local_cache::trees::{LifeError, PlacementId, PreparePrefetch,
 use crate::server::local_cache::{LocalCache, Mode, Preparations, Unavailable};
 use crate::{MAX_TREE_LIST_BYTES, Sleeper, TokioSleeper, TreeDigest};
 
+/// What the refusal of a `Prepare` of a source prepared before with another ref begins with; that
+/// ref follows. `tierstore mount` names the tree mounted at a path by it.
+pub(in crate::server) const ANOTHER_REF: &str = "the source was prepared with another ref, ";
+
 /// What a `Mount` of a source whose tree is lost says after the cause.
 pub(super) const LOST: &str = "the tree's packs could not be read: it is being prepared again";
 
@@ -358,10 +362,7 @@ impl Provider {
         let mut sources = self.lock();
         if let Some(held) = sources.get(&id) {
             if held.key != reference {
-                return Err(ProviderError::Refused(format!(
-                    "the source was prepared with another ref, {}",
-                    held.key
-                )));
+                return Err(ProviderError::Refused(format!("{ANOTHER_REF}{}", held.key)));
             }
             self.again_if_failed(&id, held);
             return Ok(());
