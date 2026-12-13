@@ -187,12 +187,17 @@ async fn a_pack_gone_before_its_put_takes_its_marker_and_directory() {
 }
 
 /// Asserts that the three renames are still taken beside the marker: a pack committed by them is
-/// stored, and so is one committed with its marker in the same directory, which is then removed.
+/// stored while another name of the same directory has its marker made and its bytes staged (the
+/// marker stays), and that one is stored when it is committed, its marker and the directory then
+/// removed.
 #[tokio::test]
 async fn the_three_renames_and_the_marker_are_taken_side_by_side() {
     let mut bench = Bench::new("ingest-marker-both");
     let dir = bench.job("b1", "n1");
     bench.start().await;
+    let marked = b"a marker".to_vec();
+    let marker = mark(&dir, "marked", sha(&marked));
+    let part = stage(&dir, "marked", &marked);
     let renamed = b"three renames".to_vec();
     commit(&dir, "renamed", &renamed, sha(&renamed));
     assert_eq!(
@@ -202,8 +207,8 @@ async fn the_three_renames_and_the_marker_are_taken_side_by_side() {
             created: true
         }
     );
-    let marked = b"a marker".to_vec();
-    let marker = commit_marked(&dir, "marked", &marked, sha(&marked));
+    assert!(marker.exists());
+    std::fs::rename(&part, dir.join("marked")).unwrap();
     assert_eq!(
         bench.outcome().await,
         Report::Stored {
