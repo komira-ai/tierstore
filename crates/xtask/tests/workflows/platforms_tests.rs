@@ -815,18 +815,21 @@ fn a_job_off_linux_x86_64_that_a_pull_request_runs_is_named() {
         "the beta jobs of artifacts.yml carry the condition"
     );
     // beta.yml is started by a pull request only so that it reports the merge queue's required
-    // checks: its tests on linux-arm64 and macOS are skipped for it, and without the condition a
-    // pull request would run them.
-    for (job, label) in [
-        ("beta-linux-arm64", "ubuntu-24.04-arm"),
-        ("beta-macos-arm64", "macos-15"),
-    ] {
-        let beta = in_job(
-            &text_of("beta.yml"),
-            job,
+    // check: its tests on linux-arm64 are skipped for it, and those on macOS run for a push to main
+    // and by hand alone; without its condition a pull request would run either.
+    for (job, label, condition) in [
+        (
+            "beta-linux-arm64",
+            "ubuntu-24.04-arm",
             "    if: ${{ github.event_name != 'pull_request' }}\n",
-            "",
-        );
+        ),
+        (
+            "beta-macos-arm64",
+            "macos-15",
+            "    if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}\n",
+        ),
+    ] {
+        let beta = in_job(&text_of("beta.yml"), job, condition, "");
         assert_eq!(
             pull_request_runner_problems("beta.yml", &beta),
             [runner_line("beta.yml", job, &format!("[\"{label}\"]"))],

@@ -3,7 +3,7 @@
 
 use super::lint::{entries, entry, names, scalars};
 use super::macos_farm;
-use super::platforms::{NOT_FOR_A_PULL_REQUEST, at};
+use super::platforms::{NOT_FOR_A_PULL_REQUEST, PUSH_OR_BY_HAND, at};
 use super::yaml::{self, Node};
 
 /// Whether `label` is a GitHub-hosted Linux x86_64 runner: `ubuntu-<version>` or `ubuntu-latest`,
@@ -53,12 +53,14 @@ fn unseen_runner_problems(file: &str, name: &str, job: &Node) -> Vec<String> {
 }
 
 /// Whether the job condition `condition` is one of the conditions of this repository's jobs that is
-/// never true for a pull request: the beta stage's, and the three of the macOS build, hosted
+/// never true for a pull request: the beta stage's (the linux-arm64 tests' [`NOT_FOR_A_PULL_REQUEST`]
+/// and the macOS tests' [`PUSH_OR_BY_HAND`]), and the three of the macOS build, hosted
 /// ([`macos_farm::HOSTED_IF`]) or after it (`sign-pkg`'s, [`macos_farm::SIGN_PKG_IF`], and
 /// `check-pkg`'s, [`macos_farm::CHECK_PKG_IF`]).
 fn never_a_pull_request(condition: &str) -> bool {
     [
         NOT_FOR_A_PULL_REQUEST,
+        PUSH_OR_BY_HAND,
         macos_farm::HOSTED_IF,
         macos_farm::SIGN_PKG_IF,
         macos_farm::CHECK_PKG_IF,
@@ -70,8 +72,8 @@ fn never_a_pull_request(condition: &str) -> bool {
 /// than Linux x86_64. The workflow has a `pull_request` trigger and a job names a runner that is not
 /// a GitHub-hosted `ubuntu-*` x86_64 one ([`linux_x86_64`]: macOS, Windows and `-arm` images are
 /// not) under another `if:` than one never true for a pull request ([`never_a_pull_request`]).
-/// The other platforms build on a push to main, and test in main's merge queue (beta.yml, whose
-/// tests a pull request skips) and on a push to main. A job of
+/// The other platforms build on a push to main and test on a push to main (beta.yml, whose tests a
+/// pull request skips), linux-arm64 also in main's merge queue. A job of
 /// such a workflow whose runner is an expression, or that calls a reusable workflow, is refused
 /// ([`unseen_runner_problems`]).
 pub fn pull_request_runner_problems(file: &str, text: &str) -> Vec<String> {
