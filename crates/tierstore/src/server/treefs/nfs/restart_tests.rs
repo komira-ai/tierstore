@@ -13,7 +13,7 @@ use super::super::watch::Looked;
 use super::super::wire_client::{Client, Cred, Dec, Enc, GETATTR, LOOKUP, NFS, READ};
 use super::tests::{Recorder, closed, euid};
 use super::{Leaving, Running};
-use crate::server::treefs::testing::{PACK, Rig, sha};
+use crate::server::treefs::testing::{PACK, Rig, file, sha};
 
 fn me() -> Cred {
     Cred::Sys(euid(), 0)
@@ -132,13 +132,25 @@ async fn a_handle_of_another_mount_id_is_stale() {
 /// and not before the first start has none: with the attachments file gone, so that nothing
 /// attaches the tree again, the handle of `bin/tool` is still answered, by a tree that is read
 /// from the table's digest the first time something names it. A start of another epoch has no such
-/// table.
+/// table. The first start's restore behind the serving is held until its client is done (a tree of
+/// the file whose fill the upstream holds), and is waited for before it leaves: the file it writes
+/// when it ends is not written after the removal.
 #[tokio::test]
 async fn the_table_of_tree_numbers_is_reopened_not_recreated_when_it_matches() {
     let (rig, digest) = attached("nfs-restart-table");
+    held_restore(&rig);
     let (first, address, mut client, root, _) = started(&rig, EPOCH).await;
+    let core = std::sync::Arc::clone(&first._setup.core);
     let tool = tool_of(&mut client, &root, &digest).await;
+    assert!(core.is_restoring(), "the first start's restore is held");
     drop(client);
+    // The first start's restore writes the attachments file when it ends, and a leave does not
+    // wait for it: it is waited for here (the listing of the attachments returns once the restore
+    // behind the serving has ended), so that the file removed below stays removed.
+    rig.upstream.permit_manifests(1_000);
+    let _ = tokio::task::spawn_blocking(move || core.attachments())
+        .await
+        .unwrap();
     first.leave(Leaving::Signal).await.unwrap();
     closed(address).await;
     std::fs::remove_file(rig.runtime.join("attachments")).unwrap();
@@ -154,6 +166,23 @@ async fn the_table_of_tree_numbers_is_reopened_not_recreated_when_it_matches() {
     let (third, _, _, _, _) = started(&rig, EPOCH + 1).await;
     assert!(!third._setup.reopened);
     third.leave(Leaving::Signal).await.unwrap();
+}
+
+/// Adds to the attachments file of `rig` a second run's tree whose manifest the upstream holds back,
+/// so that the restore behind the serving of the next start is still running when the start returns
+/// and until the test permits that fill.
+fn held_restore(rig: &Rig) {
+    let held = rig
+        .upstream
+        .built
+        .lock()
+        .unwrap()
+        .add_tree(vec![("f", file(b"held back"))]);
+    let path = rig.runtime.join("attachments");
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str(&format!("{held} run-held\n"));
+    std::fs::write(&path, text).unwrap();
+    rig.upstream.gate_manifests();
 }
 
 /// Asserts that a request the client sends again after a restart (its reply was lost with the old
