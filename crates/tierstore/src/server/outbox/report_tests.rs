@@ -93,8 +93,11 @@ impl Rig {
         }
     }
 
-    /// This rig's upstream and clock over the files `fs`: a node whose disk was replaced.
+    /// This rig's upstream and clock over the files `fs`: a node whose disk was replaced by an
+    /// older copy of it, which holds the node's id (written at its first start, before any lane
+    /// file) and none of the lane files.
     fn over(&self, fs: MemFs<LaneName>) -> Self {
+        self.keep_id_in(&fs);
         Self {
             fs,
             memory: self.memory.clone(),
@@ -114,6 +117,7 @@ impl Rig {
         files: Arc<dyn LaneFiles>,
         change: impl FnOnce(&mut OutboxSettings),
     ) -> (Arc<Outbox>, Steps) {
+        self.keep_id_in(files.as_ref());
         let mut settings = settings();
         settings.state_prefix = Some(STATE.to_owned());
         change(&mut settings);
@@ -129,6 +133,15 @@ impl Rig {
         )
         .unwrap();
         (Arc::new(outbox), steps)
+    }
+
+    /// Writes this rig's node id into `files` if they hold none: every outbox of the rig is the
+    /// same node, whichever files it is opened over.
+    fn keep_id_in(&self, files: &dyn LaneFiles) {
+        if files.read_node().unwrap().is_none() {
+            let id = NodeId::kept_in(&self.fs).unwrap();
+            files.write_node(format!("{id}\n").as_bytes()).unwrap();
+        }
     }
 
     /// The prefix of the keys of the reports of the node: under the id its outbox directory keeps
