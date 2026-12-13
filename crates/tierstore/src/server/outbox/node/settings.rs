@@ -1,6 +1,7 @@
 //! The settings of an outbox and the prefixes it writes behind: what `[local_cache.outbox]` and the
 //! policies of the file make of them (`docs/design/ack-levels.md`, section 14).
 
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -28,7 +29,7 @@ pub(crate) struct OutboxSettings {
     pub(crate) copier: CopierConfig,
     /// The prefixes whose keys may be written behind. None from the configuration in this
     /// release: `writers = "node"`, which opens one, is refused at load; the tests open prefixes
-    /// themselves.
+    /// themselves, with their claim segments (`docs/design/write-behind-ownership.md` 4.1).
     pub(crate) open: Vec<OpenPrefix>,
     /// The most a barrier waits for the records before it (`barrier_wait`, 5.2).
     pub(crate) barrier_wait: Duration,
@@ -42,6 +43,10 @@ pub(crate) struct OutboxSettings {
     /// How many keys the report names of the records not passed, and of those lost
     /// (`report_keys`, 10,000 by default); it counts the rest.
     pub(crate) report_keys: usize,
+    /// The name of the node in the claims it writes (`docs/design/write-behind-ownership.md`
+    /// 4.4): [`OutboxSettings::NODE`], the name its report is under, until slice C2 of that design
+    /// generates an id; the tests give each node of theirs a name.
+    pub(crate) node: String,
 }
 
 impl OutboxSettings {
@@ -53,6 +58,11 @@ impl OutboxSettings {
 
     /// How many keys a report names by default.
     pub(crate) const REPORT_KEYS: usize = 10_000;
+
+    /// The name of a node in its claims and its report until slice C2 of
+    /// `docs/design/write-behind-ownership.md` generates an id: a placeholder, so a
+    /// `state_prefix` is one node's own.
+    pub(crate) const NODE: &str = "unclaimed";
 
     /// An outbox in `path` of `budget` bytes, with the defaults of the design for the rest, no
     /// prefix open, no policy and no state prefix.
@@ -70,6 +80,7 @@ impl OutboxSettings {
             state_prefix: None,
             report_interval: Self::REPORT_INTERVAL,
             report_keys: Self::REPORT_KEYS,
+            node: Self::NODE.to_owned(),
         }
     }
 
@@ -89,14 +100,20 @@ pub(crate) struct Ordered {
     pub(crate) order: Option<String>,
 }
 
-/// A prefix whose keys may be written behind: a policy with `writers = "node"`, and its order
-/// group if it names one (`policy.order`).
+/// A prefix whose keys may be written behind: a policy with `writers = "node"`, its order group if
+/// it names one (`policy.order`), and its `claim_segments`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OpenPrefix {
     /// The policy's prefix.
     pub(crate) prefix: String,
     /// The order group it names; none for its own.
     pub(crate) order: Option<String>,
+    /// `k` of `policy.claim_segments` (`docs/design/write-behind-ownership.md` 4.1): a key is
+    /// written behind only under a claimable prefix, the prefix and `k` more segments, that this
+    /// node holds a live claim on (`super::super::claims`). None only for a prefix the tests of
+    /// slices 5 to 8 open without claims: the configuration opens none in this release, and
+    /// `claim_segments` is required with `writers = "node"` once it does.
+    pub(crate) claim_segments: Option<NonZeroU32>,
 }
 
 /// Where a write goes behind: its level, and the order group of its key's policy.
