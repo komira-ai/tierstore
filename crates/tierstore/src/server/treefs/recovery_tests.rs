@@ -3,7 +3,6 @@
 //! which left its state in the runtime directory.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use tsfuse::abi::InitFlags;
 
@@ -16,9 +15,6 @@ use super::ino;
 use super::run::{Prepared, Running};
 use super::start::StartError;
 use super::testing::{Rig, sample, sha, until};
-use crate::server::local_cache::testing::{FakeDisk, never_expires};
-use crate::server::local_cache::{CacheConfig, LocalCache, Tick};
-use crate::{Backend, TestClock};
 
 /// The rig and its settings, with the record the process that mounted left.
 fn left_behind(name: &str, resend: bool) -> (Rig, FsSettings) {
@@ -173,75 +169,32 @@ fn a_quiesced_process_reads_nothing_and_a_resumed_one_answers_what_waited() {
     answered(&kernel.reply(), 3);
 }
 
-/// Calls its function when dropped: gives the cache its write role back when a test fails, so
-/// that the request that waits for it ends.
-struct OnDrop<F: FnMut()>(F);
-
-impl<F: FnMut()> Drop for OnDrop<F> {
-    fn drop(&mut self) {
-        (self.0)();
-    }
-}
-
-/// The cache of `rig`'s directory and upstream, opened as the binary's is: it takes the lock of its
-/// directory, and is read-write while it holds it.
-fn locked_cache(rig: &Rig) -> LocalCache {
-    let mut config = CacheConfig::new(&rig.cache, 1 << 30, vec![("cas/".to_owned(), true)]);
-    never_expires(&mut config);
-    let backend: Arc<dyn Backend> = rig.upstream.clone();
-    let handle = rig.work.handle();
-    let _entered = handle.enter();
-    let (disk, clock) = (Arc::new(FakeDisk::new()), Arc::new(TestClock::new()));
-    LocalCache::open_locked(config, backend, disk, clock).unwrap()
-}
-
-/// Asserts that while a hand-over waits for the unpin of a detach decided before it, which the
-/// node's cache does not take while it has no write role (it lost the lock of its directory), the
-/// readers still answer: a request the kernel sends once the quiesce waits is answered. Once the
-/// cache takes the lock again the unpin is made, the quiesce returns with the core held, reads
-/// nothing more, and a resume answers what waited. Catches a quiesce that stops the readers before
-/// it waits for the unpins, which leaves the mount answering nothing for as long as the cache has
-/// no write role.
+/// Asserts that while a hand-over waits for the end of a detach decided before it (the guard of
+/// `Core::freeing`, which a detach holds from its decision to the end of its work), the readers
+/// still answer: a request the kernel sends once the quiesce waits is answered. Once the detach
+/// ends the quiesce returns with the core held, reads nothing more, and a resume answers what
+/// waited. Catches a quiesce that stops the readers before it waits for the detaches under way,
+/// which leaves the mount answering nothing for as long as a detach takes.
 #[test]
-fn the_readers_answer_while_a_hand_over_waits_for_an_unpin() {
-    let (rig, mut settings) = left_behind("tfs-rec-quiesce-unpin", false);
-    // Longer than the test: the unpin ends by the write role coming back, not by its wait.
-    settings.fetch_timeout = Duration::from_secs(600);
-    let root = rig.upstream.built.lock().unwrap().root.clone();
-    let cache = locked_cache(&rig);
-    let calls = Calls {
-        cache: cache.clone(),
-        trees: None,
-        runtime: rig.work.handle(),
-    };
+fn the_readers_answer_while_a_hand_over_waits_for_a_detach_to_end() {
+    let (rig, settings) = left_behind("tfs-rec-quiesce-detach", false);
     let (device, kernel) = fakedev::pair();
-    let running = Arc::new(adopt_over(&calls, &settings, device, false));
-    let _ = running.core().attach(&root, "run-1").unwrap();
-    // The cache loses its lock file: read-only until its next tick takes the lock again.
-    std::fs::remove_file(rig.cache.join(".lock")).unwrap();
-    assert_eq!(cache.tick().unwrap(), Tick::Lost);
-    let _back = OnDrop(|| {
-        let _ = cache.tick();
-    });
-    let watchers = cache.mode_watchers();
-    let detaching = Arc::clone(&running);
-    let detach = std::thread::spawn(move || detaching.core().detach("run-1"));
-    until(|| cache.mode_watchers() > watchers);
+    let running = Arc::new(adopt(&rig, &settings, device, false));
+    let deciding = running.core().freeing();
     let quiescing = Arc::clone(&running);
     let quiesce = std::thread::spawn(move || quiescing.quiesce());
-    // The quiesce waits for the unpin.
+    // The quiesce waits for the detach.
     until(|| running.core().freeing_awaited());
     assert_eq!(
         running.reading_now(),
         Some(true),
-        "the readers stopped before the quiesce waited for the unpin"
+        "the readers stopped before the quiesce waited for the detach"
     );
     kernel.getattr(7, ino::ROOT);
     answered(&kernel.reply(), 7);
     assert!(!quiesce.is_finished());
-    assert_eq!(cache.tick().unwrap(), Tick::Took);
+    drop(deciding);
     quiesce.join().unwrap();
-    assert!(detach.join().unwrap().is_some());
     assert!(running.core().is_held());
     kernel.getattr(8, ino::ROOT);
     kernel.assert_silent();

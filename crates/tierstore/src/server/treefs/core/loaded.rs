@@ -13,9 +13,6 @@
 //! (`core/memory.rs`). A lookup that finds the mark does not count: it puts the tree back under
 //! the lock of the changes (`Trees::put_back`), so that a lookup is never lost.
 //!
-//! The blobs a tree has asked the cache to pin are a set split by the blob's digest
-//! ([`Pinned`]), so that the opens of one tree do not queue on one lock.
-//!
 //! What the trees in memory may hold is bounded three ways. The trees that nothing holds
 //! (no run or lookup has them attached, no request is in flight on them) keep at most
 //! [`MOST_IDLE_TREE_BYTES`] of heap between them: when a tree is read, or at the sweep for idle
@@ -24,12 +21,14 @@
 //! a run has attached or a request is on is never taken out for the cap, so a read is always
 //! admitted and the trees of runs are bounded by the attachments themselves
 //! (`MOST_ATTACHMENTS`). A tree's map of spans
-//! ([`Loaded::keep_span`]) holds at most [`MOST_SPANS`] entries, and its set of pinned blobs
-//! [`MOST_PINNED`]; an entry past the bound is not kept and is counted ([`Counts`]).
+//! ([`Loaded::keep_span`]) holds at most [`MOST_SPANS`] entries; an entry past the bound is not
+//! kept and is counted ([`Counts`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use arc_swap::ArcSwap;
@@ -52,10 +51,7 @@ const UNCOUNTED: u64 = 1 << 62;
 #[cfg(any(target_os = "linux", test))]
 const COUNT: u64 = UNCOUNTED - 1;
 
-/// How many sets the blobs of a tree that are pinned are split in.
-const PIN_SHARDS: usize = 16;
-
-/// The most heap bytes (`Tree::heap_bytes`, with the spans and pins of the trees) the trees that no
+/// The most heap bytes (`Tree::heap_bytes`, with the spans of the trees) the trees that no
 /// run holds (those that only a lookup attached included) keep in memory between them. A tree of
 /// 10,000 entries is about 1.5 MiB, so 4 GiB keeps some 2,700 of them: the farm's
 /// trees of a placement are lists, which hold tens of KiB each on the heap, and a node starts
@@ -68,16 +64,9 @@ pub(super) const MOST_IDLE_TREE_BYTES: u64 = 4 << 30;
 /// 5 MiB; a job opens a few thousand distinct files, 50,000 at the most.
 pub(super) const MOST_SPANS: usize = 65_536;
 
-/// The most blobs in the set of pinned blobs of one tree. An entry is about 48 bytes, so 262,144
-/// entries are about 12 MiB; a tree of manifests holds some 100,000 blobs at the most.
-pub(super) const MOST_PINNED: usize = 262_144;
-
 /// What an entry of a tree's map of spans is counted as in the bytes the bound of the idle trees
 /// sums (see [`MOST_SPANS`]).
 const SPAN_BYTES: u64 = 80;
-
-/// What an entry of a tree's set of pinned blobs is counted as in those bytes (see [`MOST_PINNED`]).
-const PIN_BYTES: u64 = 48;
 
 /// What the bounds of this module counted, since the process started: shared by every tree of a
 /// [`Trees`], so that a tree that leaves memory takes none of it away.
@@ -89,12 +78,10 @@ pub(super) struct Counts {
     pub(super) implicit_evicted: AtomicU64,
     /// The spans not kept because a tree's map was full.
     pub(super) spans_skipped: AtomicU64,
-    /// The pins not recorded because a tree's set was full.
-    pub(super) pins_skipped: AtomicU64,
     /// The heap bytes of the trees nothing holds, as the core last summed them
     /// (`Core::tree_memory`).
     pub(super) idle_held: AtomicU64,
-    /// The process's resource manager, once the core is given it, told of each span and pin not
+    /// The process's resource manager, once the core is given it, told of each span not
     /// kept (`core/limits.rs`).
     pub(super) limits: Noted,
 }
@@ -186,81 +173,6 @@ impl Lookups {
     }
 }
 
-/// The blobs of a tree that it has asked the cache to pin, in sets split by the digest of the
-/// blob, at most `most` of them in all: a blob past that is not recorded and is counted, and the
-/// pin is asked again at the next open of it, which the cache answers as before (a pin is
-/// idempotent).
-#[derive(Debug)]
-pub(super) struct Pinned {
-    shards: [Mutex<HashSet<TreeDigest>>; PIN_SHARDS],
-    /// The blobs in all the sets: a slot is taken here before a blob is inserted.
-    size: AtomicUsize,
-    most: usize,
-    counts: Arc<Counts>,
-}
-
-impl Default for Pinned {
-    fn default() -> Self {
-        Self::bounded(MOST_PINNED, Arc::default())
-    }
-}
-
-impl Pinned {
-    /// An empty set of at most `most` blobs that counts what it does not record in `counts`.
-    fn bounded(most: usize, counts: Arc<Counts>) -> Self {
-        Self {
-            shards: std::array::from_fn(|_| Mutex::new(HashSet::new())),
-            size: AtomicUsize::new(0),
-            most,
-            counts,
-        }
-    }
-
-    /// The set that holds `digest`.
-    fn shard(&self, digest: &TreeDigest) -> &Mutex<HashSet<TreeDigest>> {
-        &self.shards[usize::from(digest.as_bytes()[0]) % PIN_SHARDS]
-    }
-
-    /// Whether the blob `digest` is pinned for the tree.
-    pub(super) fn contains(&self, digest: &TreeDigest) -> bool {
-        locked(self.shard(digest)).contains(digest)
-    }
-
-    /// Records that the blob `digest` is pinned, unless the set is full: then it is counted as
-    /// not recorded.
-    pub(super) fn insert(&self, digest: TreeDigest) {
-        let mut shard = locked(self.shard(&digest));
-        if shard.contains(&digest) {
-            return;
-        }
-        let taken = self
-            .size
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |size| {
-                (size < self.most).then_some(size + 1)
-            });
-        if taken.is_ok() {
-            let _ = shard.insert(digest);
-        } else {
-            let _ = self.counts.pins_skipped.fetch_add(1, Ordering::AcqRel);
-            self.counts.limits.refused(Resource::TreePins);
-        }
-    }
-
-    /// Forgets every pin, one set at a time.
-    pub(super) fn clear(&self) {
-        self.shards.iter().for_each(|shard| {
-            let mut shard = locked(shard);
-            let _ = self.size.fetch_sub(shard.len(), Ordering::AcqRel);
-            shard.clear();
-        });
-    }
-
-    /// The blobs pinned.
-    pub(super) fn len(&self) -> usize {
-        self.size.load(Ordering::Acquire)
-    }
-}
-
 /// A tree that is in memory.
 #[derive(Debug)]
 pub(super) struct Loaded {
@@ -272,8 +184,6 @@ pub(super) struct Loaded {
     pub(super) lookups: Lookups,
     /// When a request last named the tree or one of its inodes, on the core's clock.
     pub(super) used: AtomicU64,
-    /// The blobs this tree has asked the cache to pin.
-    pub(super) pinned: Pinned,
     /// Whether a lookup in a directory of the tree, or a listing of one, was served while it is in
     /// memory (`Core::looked_into`).
     pub(super) looked_into: AtomicBool,
@@ -288,15 +198,13 @@ pub(super) struct Loaded {
 }
 
 impl Loaded {
-    /// The tree `digest`, which was last named at `used`, with no lookup counted and no blob
-    /// pinned.
+    /// The tree `digest`, which was last named at `used`, with no lookup counted.
     pub(super) fn new(digest: TreeDigest, tree: Tree, used: u64) -> Self {
         Self {
             digest,
             tree,
             lookups: Lookups::default(),
             used: AtomicU64::new(used),
-            pinned: Pinned::default(),
             looked_into: AtomicBool::new(false),
             spans: Mutex::new(HashMap::new()),
             most_spans: MOST_SPANS,
@@ -304,18 +212,16 @@ impl Loaded {
         }
     }
 
-    /// The tree with its bounds on the spans and the pins at `spans` and `pins` entries.
+    /// The tree with its bound on the spans at `spans` entries.
     #[cfg(test)]
-    pub(super) fn with_bounds(mut self, spans: usize, pins: usize) -> Self {
+    pub(super) fn with_bound(mut self, spans: usize) -> Self {
         self.most_spans = spans;
-        self.pinned = Pinned::bounded(pins, Arc::clone(&self.counts));
         self
     }
 
     /// Makes the tree count what its bounds refuse in `counts`.
     fn share(&mut self, counts: &Arc<Counts>) {
         self.counts = Arc::clone(counts);
-        self.pinned.counts = Arc::clone(counts);
     }
 
     /// Keeps the span `bytes` the file of the blob `digest` was given, for [`Loaded::held_span`].
@@ -337,15 +243,13 @@ impl Loaded {
     }
 
     /// The bytes the tree holds on the heap, as the bound of the idle trees counts them: the
-    /// tree's own ([`Tree::heap_bytes`]) and its spans and pinned blobs, each at the size its bound
-    /// is worked out with, which are at most about 17 MiB together.
+    /// tree's own ([`Tree::heap_bytes`]) and its spans, each at the size its bound is worked out
+    /// with, which are at most about 5 MiB together.
     pub(super) fn held_bytes(&self) -> u64 {
         let spans = u64::try_from(self.span_count()).unwrap_or(u64::MAX);
-        let pins = u64::try_from(self.pinned.len()).unwrap_or(u64::MAX);
         self.tree
             .heap_bytes()
             .saturating_add(spans.saturating_mul(SPAN_BYTES))
-            .saturating_add(pins.saturating_mul(PIN_BYTES))
     }
 
     /// The entries of the map of spans.

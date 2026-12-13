@@ -144,8 +144,8 @@ pub(super) struct Record {
     /// file handles this process hands out, so that a release or a read of a handle an earlier
     /// process gave out is told from one of this process's.
     pub generation: u32,
-    /// The id the pins of the connection are made under (`Settings::mount_id`): the process that
-    /// takes over goes on with the pins of the one before.
+    /// The id the holds of the connection are made under (`Settings::mount_id`): the process that
+    /// takes over goes on with the holds of the one before.
     pub mount_id: String,
 }
 

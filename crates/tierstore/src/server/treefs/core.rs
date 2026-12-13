@@ -17,13 +17,13 @@
 //! are the roots of the trees that some run has attached, and a lookup of any other digest reads
 //! that tree and attaches it with no run (`core/implicit.rs`), until it has been idle for
 //! `fs.tree_idle_secs`. Every inode number of a tree is derivable (`ino.rs`), so a tree that is
-//! not in memory is read again, from the table of tree numbers and the manifests, whenever a
-//! request names one of its inodes. The trees of the node's placements appear at their fs
-//! locations, below the root, and are read from the node's tree store (`core/placed.rs`). A
-//! digest whose root the upstream has neither as a manifest nor as a tree list but as a TSTR
-//! folder record is a tree read lazily, one directory at a time (`core/lazy.rs`).
+//! not in memory is read again, from the table of tree numbers, whenever a request names one
+//! of its inodes. The trees of the node's placements appear at their fs locations, below the
+//! root, and are read from the node's tree store (`core/placed.rs`). Any other digest is a tree of
+//! TSTR folder records, read lazily, one directory at a time (`core/lazy.rs`): the upstream is
+//! asked for the record of its root and for nothing else, and a digest it has no record for is
+//! `ENOENT`.
 
-use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "linux", test))]
@@ -58,10 +58,10 @@ use super::tree::Tree;
 #[cfg(any(target_os = "linux", test))]
 use handles::Handles;
 use loaded::{Loaded, Trees};
+use locks::PlaceLocks;
 use memory::Reads;
 #[cfg(any(target_os = "linux", test))]
 use opens::Timing;
-use pins::PinLocks;
 
 /// How long the kernel may keep what it was told below a tree's root: the longest it keeps, about
 /// a year. Everything there is immutable.
@@ -194,7 +194,7 @@ pub(super) enum AttachError {
     /// The run is empty, longer than a name may be, or not visible ASCII.
     #[error("not a usable run name")]
     Run,
-    /// The tree's manifests cannot be read, or are refused by name.
+    /// The tree cannot be read, or is refused by name.
     #[error("{0}")]
     Tree(String),
     /// The table of tree numbers failed.
@@ -218,7 +218,7 @@ pub(super) struct Settings {
     pub owner: (u32, u32),
     pub cache_path: PathBuf,
     pub mountpoint: PathBuf,
-    /// The id of this mount, which the pins are made under.
+    /// The id of this mount, which its holds of placements are made under.
     pub mount_id: String,
     /// How many processes have served this connection, this one included (`init_record`): in the
     /// numbers of the file handles this core gives out.
@@ -251,22 +251,23 @@ pub(in crate::server) struct Core {
     trees: Trees,
     /// The path of each directory above the fs locations that a lookup found, by inode number.
     dirs: bounded::KnownDirs,
-    /// The permits of the reads of trees of manifests (`core/bounded.rs`).
+    /// The permits of the reads of placed trees that are not an image (`core/bounded.rs`).
     tree_reads: bounded::TreeReads,
     /// Held by an attach, a restore and a detach for the work that changes the table of tree
     /// numbers or the attachments (and their file), and by a lookup that attaches a tree: so that
     /// `Core::hold` waits for that work and none starts after it, and two of them never write the
     /// attachments file at once. Not held across a call of the cache, nor while a
-    /// manifest is read.
+    /// tree is read.
     lifecycle: Mutex<()>,
-    /// The locks of the pins and unpins of the trees (`core/pins.rs`): a pin is never made after the
-    /// unpin of a tree it saw attached, and a tree attached again is not unpinned.
-    pins: PinLocks,
-    /// Read by a detach from its decision under the lifecycle lock to the end of its unpins,
+    /// The locks of the settling and the end of the holds of the trees (`core/locks.rs`): a hold is
+    /// never settled after the end of a tree it saw attached, and a tree attached again is not
+    /// ended.
+    locks: PlaceLocks,
+    /// Read by a detach from its decision under the lifecycle lock to the end of its work,
     /// which it makes after it released that lock, and written by `Core::hold`: so a hold waits
-    /// for the unpins of the detaches already decided, and no unpin of this process follows the
-    /// pins of a successor. Also written, with no other lock held, by `Core::wait_freeing`, which
-    /// waits for those unpins before the readers of a hand-over stop. Only the threads that
+    /// for the ends of the detaches already decided, and none of this process follows the
+    /// holds of a successor. Also written, with no other lock held, by `Core::wait_freeing`, which
+    /// waits for those ends before the readers of a hand-over stop. Only the threads that
     /// detach, hold and quiesce take it. The lifecycle lock is never taken while it is read: a
     /// hold keeps the lifecycle lock while it waits to write it.
     freeing: RwLock<()>,
@@ -276,16 +277,9 @@ pub(in crate::server) struct Core {
     /// Whether the attachments of the file are being made again behind the serving, which an
     /// attach and a detach of a run wait for (`core/restore.rs`).
     restoring: restore::Restoring,
-    /// Whether the node's cache is still to be told the mount's pins and placements, or is being
+    /// Whether the node's cache is still to be told the mount's placements, or is being
     /// told them (`core/live.rs`).
     live: live::Announcement,
-    /// The trees a thread is filling now for an attach that asked for `prefetch = "all"`, each
-    /// with the token of its thread: a detach removes the entry, and a thread whose token is no
-    /// longer the tree's has been replaced and stops.
-    prefetching: Mutex<HashMap<u64, Arc<()>>>,
-    /// The prefetch threads that run, and the prefetches refused for want of a slot
-    /// (`core/prefetch.rs`).
-    prefetch_threads: prefetch::Threads,
     /// The reads of trees that run now, which every request for the same tree waits for
     /// (`core/memory.rs`).
     reads: Reads,
@@ -351,10 +345,12 @@ pub(super) struct Hooks {
     pub(super) saving: Mutex<Option<Hook>>,
     /// After a tree is marked as removed and before it is taken out of the map.
     pub(super) marked: Mutex<Option<Hook>>,
-    /// In a read of a tree from its manifests, after its entries are made of them and before the
-    /// read ends, and in a read of a placed tree of records, after the node flattened it and before
-    /// the core copies it, the read's permit held in both (`core/placed.rs`).
+    /// In a read of a placed tree of records, after the node flattened it and before the core
+    /// copies it, the read's permit held (`core/placed.rs`).
     pub(super) flattened: Mutex<Option<Hook>>,
+    /// Whether the core reads every tree as the production read does, and not through the reader
+    /// the test gave the node's cache (`testing::read_manifests`).
+    pub(super) plain: AtomicBool,
 }
 
 impl Core {
@@ -379,13 +375,11 @@ impl Core {
             dirs: bounded::KnownDirs::default(),
             tree_reads: bounded::TreeReads::default(),
             lifecycle: Mutex::new(()),
-            pins: PinLocks::new(),
+            locks: PlaceLocks::new(),
             freeing: RwLock::new(()),
             held: AtomicBool::new(false),
             restoring: restore::Restoring::default(),
             live: live::Announcement::default(),
-            prefetching: Mutex::new(HashMap::new()),
-            prefetch_threads: prefetch::Threads::new(prefetch::MOST_PREFETCHES),
             reads: Reads::default(),
             sweeper: Mutex::new(None),
             #[cfg(any(target_os = "linux", test))]
@@ -517,45 +511,43 @@ impl Core {
             .map_err(|why| AttachError::Tree(why.to_string()))
     }
 
-    /// Unpins the tree `number`, `digest`, which a detach has found that nothing attaches, and
-    /// takes it out of memory if the kernel holds none of its inodes. The caller has released
-    /// the lifecycle lock: the call of the cache holds only the lock of the tree's pins
-    /// (`core/pins.rs`), and a tree that was attached again since the caller decided is left as
-    /// it is, pinned.
+    /// Gives back the hold on the tree `number`, `digest`, which a detach has found that nothing
+    /// attaches, and takes it out of memory if the kernel holds none of its inodes. The caller has
+    /// released the lifecycle lock: the call of the cache holds only the lock of the tree's set
+    /// (`core/locks.rs`), and a tree that was attached again since the caller decided is left as
+    /// it is, held.
     pub(super) fn free_tree(&self, number: u64, digest: &TreeDigest) {
         {
-            let _unpinning = self.pins.unpin(digest);
+            let _settling = self.locks.settle(digest);
             if self.attached(number) {
                 return;
-            }
-            if let Some(loaded) = self.trees.get(number) {
-                loaded.pinned.clear();
             }
             self.let_go(digest);
         }
         self.drop_if_forgotten(number);
     }
 
-    /// Stops this process from changing the table of tree numbers and the attachments file
-    /// (`on`), or lets it do so again. A successor that takes over reads both once it has taken
-    /// the sockets, and this process must have written its last by then: the call waits for the
-    /// attach or detach that is changing them, writes the runs' stall (`Core::hand_stall_over`),
-    /// waits for the unpins of the detaches decided before it, and every later one is refused
+    /// Stops this process from changing the table of tree numbers and the attachments file (`on`),
+    /// or lets it do so again. A successor that takes over reads both once it has taken the
+    /// sockets, and this process must have written its last by then: the call waits for the attach
+    /// or detach that is changing them, writes the runs' stall (`Core::hand_stall_over`), waits for
+    /// the ends of the detaches decided before it, and every later one is refused
     /// (`AttachError::Replaced`; for a detach, none: ask `Core::is_held`). It also waits, the
-    /// lifecycle lock released, for the mount's pins being announced (`core/live.rs`); none after.
+    /// lifecycle lock released, for the mount's placements being announced (`core/live.rs`); none
+    /// after.
     pub(super) fn hold(&self, on: bool) {
         {
             let _lifecycle = locked(&self.lifecycle);
             self.hand_stall_over(on);
             self.held.store(on, Ordering::SeqCst);
-            // The unpins of the detaches decided before, which run with the lifecycle lock
+            // The ends of the detaches decided before, which run with the lifecycle lock
             // released.
             drop(self.freeing.write().unwrap_or_else(PoisonError::into_inner));
         }
         self.live.wait_sent();
     }
 
-    /// Waits, with no lock of the core held, for the unpins of the detaches decided now and for the
+    /// Waits, with no lock of the core held, for the ends of the detaches decided now and for the
     /// announcement being sent: what [`Core::hold`] waits for, waited for before the readers of a
     /// hand-over stop (`Running::quiesce`). A detach decided after it is waited for by the hold.
     /// While it waits, a detach that comes waits too, under the lifecycle lock, and so does what
@@ -565,7 +557,7 @@ impl Core {
         self.live.wait_sent();
     }
 
-    /// Marks a detach whose unpins are to come, until the guard is dropped (`Core::hold`).
+    /// Marks a detach whose end is to come, until the guard is dropped (`Core::hold`).
     pub(super) fn freeing(&self) -> RwLockReadGuard<'_, ()> {
         self.freeing.read().unwrap_or_else(PoisonError::into_inner)
     }
@@ -793,13 +785,14 @@ impl Core {
         Ok(())
     }
 
-    /// Opens the file `ino` for reading: the cache file of its blob, filled first if the cache
-    /// does not hold it. A fill that fails fails the open (`Errno::Io`) and is recorded on the
-    /// attachments of the tree.
+    /// Opens the file `ino` for reading: the span of the pack the file is in the cache, filled
+    /// first if the cache does not hold it (a file with no pack to read it from is `EIO`; a file of
+    /// a tree read lazily is its object, `core/lazy.rs`). A fill that fails fails the open
+    /// (`Errno::Io`) and is recorded on the attachments of the tree.
     ///
     /// Every open is a cached one, but that of a blob an earlier release registered a backing id
     /// for on this connection (`Core::adopt_backing`), which is answered with that id. No lock the
-    /// opens of other files take is held across a fill or a pin.
+    /// opens of other files take is held across a fill.
     ///
     /// # Errors
     /// [`Errno::RoFs`] for an open for writing, [`Errno::IsDir`] for a directory, [`Errno::Inval`]
@@ -859,7 +852,6 @@ impl Core {
                 ..
             } => {
                 if let Some(id) = adopted.and_then(|adopted| adopted.get(digest)) {
-                    self.pin_once((&loaded, number), digest);
                     let fh = self.new_handle(Handle::Adopted { ino });
                     let id = Arc::clone(id);
                     return Ok(Opened::Adopted { fh, id });
@@ -946,7 +938,6 @@ impl Core {
 mod adopt;
 mod blob;
 mod bounded;
-mod fetched;
 mod handing;
 #[cfg(any(target_os = "linux", test))]
 mod handles;
@@ -958,13 +949,12 @@ mod limits;
 mod lists;
 mod live;
 mod loaded;
+mod locks;
 mod memory;
 #[cfg(any(target_os = "linux", test))]
 mod now;
 mod opens;
-mod pins;
 mod placed;
-mod prefetch;
 mod read;
 mod requests;
 mod restore;
@@ -975,6 +965,8 @@ mod served;
 pub(in crate::server::treefs) use served::Found;
 
 pub(super) use implicit::look_every;
+#[cfg(test)]
+pub(super) use placed::Unread;
 pub(super) use read::FileBytes;
 pub(super) use said::Failing;
 

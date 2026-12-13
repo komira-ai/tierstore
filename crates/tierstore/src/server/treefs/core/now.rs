@@ -4,10 +4,7 @@
 //! [`Core::open_from`] on a thread of the fetches, so that no reader waits on the cache.
 //!
 //! The bytes are had without the node:
-//! - for a file of a tree of manifests, when the cache file of its blob opens and the blob needs
-//!   no pin asked (it is pinned for the tree already, or the tree is not attached, which pins
-//!   nothing);
-//! - for a file of a placed tree, when the tree was given the span of that file before and the
+//! - for a file of a tree, when the tree was given the span of that file before and the
 //!   pack's file it read it from is still open (`Loaded::held_span`); or when the node holds the
 //!   span now and says so without waiting (`InProcess::span_held`, which answers
 //!   only where the cache holds it: the whole pack of a job's output on the node that wrote it, or the ranges
@@ -15,12 +12,10 @@
 //! - for an empty file, always;
 //! - for a file of a tree served from the read path, once the tree's session is open: the open that
 //!   opens it is parked (`core/served.rs`);
-//! - for a blob an earlier release registered a backing id for, when no pin is asked, as for a
-//!   blob of the cache: the open is answered with that id.
+//! - for a blob an earlier release registered a backing id for: the open is answered with that id.
 //!
 //! The open is then the one [`Core::open`] makes: the same handle, the same descriptor shared.
 
-use crate::server::local_cache::blob_path;
 use crate::tree_manifest::{BlobSource, EntryKind, TreeDigest};
 
 use super::read::FileBytes;
@@ -76,34 +71,21 @@ impl Core {
             Found::Unopened => return None,
             Found::Not => {}
         }
-        // A pin to ask first: the first open of a blob of an attached tree.
-        let pins = !placed && !loaded.pinned.contains(digest) && self.attached(number);
         // An open answered with an earlier release's backing id, as `Core::open_from` answers it.
         let adopted = self.adopted.get().filter(|_| !placed);
         if let Some(id) = adopted.and_then(|adopted| adopted.get(digest)) {
-            if pins {
-                return None;
-            }
             #[cfg(test)]
             self.note("open");
             let fh = self.new_handle(Handle::Adopted { ino });
             let id = std::sync::Arc::clone(id);
             return Some(Ok(Opened::Adopted { fh, id }));
         }
-        let bytes = if placed {
-            match loaded.held_span(digest, size) {
-                Some(bytes) => bytes,
-                // A span the tree was never given that the node holds is asked for at once, never
-                // waited for: an open parked waits in the queue of the fetches, which every job of
-                // the node shares, behind the opens that wait for fills.
-                None => self.span_now(&loaded, (digest, size, source))?,
-            }
-        } else {
-            if pins {
-                return None;
-            }
-            let path = blob_path(&self.settings.cache_path, &digest.to_string());
-            FileBytes::whole(self.open_files.get(&path).ok()?, size)
+        let bytes = match loaded.held_span(digest, size) {
+            Some(bytes) => bytes,
+            // A span the tree was never given that the node holds is asked for at once, never
+            // waited for: an open parked waits in the queue of the fetches, which every job of
+            // the node shares, behind the opens that wait for fills.
+            None => self.span_now(&loaded, (digest, size, source))?,
         };
         #[cfg(test)]
         self.note("open");
@@ -112,7 +94,7 @@ impl Core {
         )))
     }
 
-    /// The bytes of a file of a placed tree, the blob `digest` of `size` bytes at `source`, if the
+    /// The bytes of a file, the blob `digest` of `size` bytes at `source`, if the
     /// node holds its span now (`InProcess::span_held`) and the pack's file opens: kept with the tree
     /// for the opens that follow (`Loaded::keep_span`). None otherwise, and the open is parked.
     fn span_now(

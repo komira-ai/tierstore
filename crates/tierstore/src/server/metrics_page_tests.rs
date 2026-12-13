@@ -79,7 +79,6 @@ async fn every_block() -> String {
         Manager::unlimited(),
     );
     assert!(cache.cache.attach_outbox(Arc::new(outbox.unwrap())));
-    cache.cache.queued_reads().set_limit(256 << 20);
     cache
         .cache
         .preparations()

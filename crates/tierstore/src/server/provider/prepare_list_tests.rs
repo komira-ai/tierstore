@@ -1,8 +1,10 @@
 //! A tree whose L2 sidecar is not there, placed from its list `cas/l/<id>` as the release before
 //! the sidecar placed every tree: a version 2 list as its own tree, the image its bytes, a
-//! version 1 list built into records with each file read alone, each counted as a missing sidecar
-//! and as a tree placed from its list; and the refusals of that list (none there, bytes that do not
-//! hash to the id, an entry the walk refuses), counted as a missing sidecar alone.
+//! version 1 list built into records, each counted as a missing sidecar and as a tree placed from
+//! its list, and each left with no file read and not marked ready: its files are read when first
+//! opened, whatever `trees.prepare_prefetch` says; and the refusals of that list (none there,
+//! bytes that do not hash to the id, an entry the walk refuses), counted as a missing sidecar
+//! alone.
 
 use std::sync::Arc;
 
@@ -65,10 +67,10 @@ fn counted(rig: &Rig, missing: u64, fallback: u64) {
 }
 
 /// Asserts that a tree whose version 2 list is in the store and whose sidecar is not is placed
-/// from the list: the tree is named by the id, its image is the list byte for byte, every file is
-/// read and the tree marked ready; the upstream is asked for the sidecar and the list is read once;
-/// and the preparation is counted as a missing sidecar and a tree placed from its list, not as a
-/// refusal.
+/// from the list: the tree is named by the id, its image is the list byte for byte, no file is read
+/// and the tree is not marked ready, though `trees.prepare_prefetch` is `background`; the upstream
+/// is asked for the sidecar and the list is read once; and the preparation is counted as a missing
+/// sidecar and a tree placed from its list, not as a refusal.
 #[tokio::test]
 async fn a_v2_list_with_no_sidecar_is_placed_as_its_list_and_counted() {
     let rig = Rig::new("prov-fallback-v2").await;
@@ -81,8 +83,9 @@ async fn a_v2_list_with_no_sidecar_is_placed_as_its_list_and_counted() {
     assert_eq!(located.tree, digest);
     let image = std::fs::read(tree_path(&rig.bench.rig, &digest).join("image")).unwrap();
     assert_eq!(image, v2);
-    assert!(store.placement(&located.placement).unwrap().ready);
-    assert!((0..3).all(|blob| rig.holds(blob)));
+    assert!(!store.placement(&located.placement).unwrap().ready);
+    assert!((0..3).all(|blob| !rig.holds(blob)));
+    assert_eq!(gets(&rig, &rig.bench.pack.key), 0);
     // The cache asks the upstream for the sidecar (the kind of call a miss makes is the cache's
     // own), and is told there is none.
     let sidecar = sidecar_key_of(&key);
@@ -93,11 +96,12 @@ async fn a_v2_list_with_no_sidecar_is_placed_as_its_list_and_counted() {
 }
 
 /// Asserts that a tree whose version 1 list is in the store (no sidecar is made of one) is placed
-/// from the list as records, with the list's paths, modes and sizes; that each of its three files
-/// is read alone (three reads of the pack, as an open of each makes) and the tree marked ready;
-/// and that it is counted as a missing sidecar and a tree placed from its list.
+/// from the list as records, with the list's paths, modes and sizes; that no file of it is read and
+/// the tree is not marked ready, though `trees.prepare_prefetch` is `background`; that an open of
+/// each of its three files then reads it alone (three reads of the pack, through the span path of
+/// the tree store); and that it is counted as a missing sidecar and a tree placed from its list.
 #[tokio::test]
-async fn a_v1_list_with_no_sidecar_is_placed_and_each_file_read_alone() {
+async fn a_v1_list_with_no_sidecar_is_placed_and_each_file_read_when_opened() {
     let rig = Rig::new("prov-fallback-v1").await;
     let key = rig.put_list(&list_of(&rig.bench.pack)).await;
     assert_eq!(prepared(&rig, "js.1", &key).await, Stage::Placed);
@@ -111,9 +115,19 @@ async fn a_v1_list_with_no_sidecar_is_placed_and_each_file_read_alone() {
     assert!(
         matches!(empty, Resolved::Dir { mode, entries: 0 } if mode == Mode::new(0o1777).unwrap())
     );
-    assert!(store.placement(&located.placement).unwrap().ready);
+    assert!(!store.placement(&located.placement).unwrap().ready);
+    assert!((0..3).all(|blob| !rig.holds(blob)));
+    assert_eq!(gets(&rig, &rig.bench.pack.key), 0);
+    for (opened, path) in ["bin/tool", "bin/other", "lib/deep/data"]
+        .into_iter()
+        .enumerate()
+    {
+        let file = store.open_file(&located.placement, path).await.unwrap();
+        assert!(file.span.is_some(), "{path}");
+        assert_eq!(gets(&rig, &rig.bench.pack.key), opened as u64 + 1, "{path}");
+    }
     assert!((0..3).all(|blob| rig.holds(blob)));
-    assert_eq!(gets(&rig, &rig.bench.pack.key), 3);
+    assert!(!store.placement(&located.placement).unwrap().ready);
     assert_eq!(gets(&rig, &key), 1);
     counted(&rig, 1, 1);
 }
@@ -188,27 +202,6 @@ fn a_v2_list_that_does_not_hash_to_the_id_is_refused() {
             "tree list digest mismatch: expected {other}, the bytes hash to {ours}"
         )))
     );
-}
-
-/// Asserts that a version 1 list with no sidecar whose reads do not fit under the node's bound of
-/// queued reads is placed with none queued, as a version 2 list is: the tree placed and not marked
-/// ready, no file read, nothing held, the skip counted, and the tree counted as placed from its
-/// list.
-#[tokio::test]
-async fn a_v1_list_with_no_sidecar_over_the_queued_bound_is_placed_with_no_read() {
-    let rig = Rig::with("prov-fallback-bound", TreesConfig::default(), |settings| {
-        settings.max_queued_bytes = 0;
-    })
-    .await;
-    let key = rig.put_list(&list_of(&rig.bench.pack)).await;
-    assert_eq!(prepared(&rig, "js.1", &key).await, Stage::Placed);
-    let reads = &rig.provider.shared.queued;
-    assert_eq!((reads.bytes(), reads.skipped()), (0, 1));
-    assert_eq!(gets(&rig, &rig.bench.pack.key), 0);
-    let store = &rig.bench.store;
-    let located = store.locate_fs(&Rig::place_of("js.1", 0)).unwrap();
-    assert!(!store.placement(&located.placement).unwrap().ready);
-    counted(&rig, 1, 1);
 }
 
 /// Asserts that a version 1 list whose tree of records would take the store past its budget of

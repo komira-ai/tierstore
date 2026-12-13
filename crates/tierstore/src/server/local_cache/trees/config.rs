@@ -3,12 +3,13 @@
 //! Every key has a default and none is required. The keys that the tree store itself holds a
 //! request to are `enabled`, `ttl`, `ttl_max`, `max_placements` and `max_bytes`; `max_entries`,
 //! `max_depth` and `max_dir_entries` are the limits [`TreesConfig::limits`] hands the builder of a
-//! tree. `fill_concurrency` and `prepare_prefetch` are read by the mount provider's `Prepare`
-//! (`server/provider`), which also holds its table of sources to `max_sources`; its preparations
-//! are admitted by the bytes of their lists, from a budget read at start that `tree_lists_bytes`
-//! replaces when it is set, not by a count (`prepare_concurrency`, the count the releases before
-//! read, is now a key this release does not know: a file that sets it loads, and the key is warned
-//! about and ignored). The others (`max_request_bytes`, `prefetch_default`, `create_timeout`,
+//! tree. `prepare_prefetch` is read by the mount provider's `Prepare` (`server/provider`), which
+//! also holds its table of sources to `max_sources`; its preparations are admitted by the bytes
+//! of their lists, from a budget read at start that `tree_lists_bytes` replaces when it is set,
+//! not by a count. `prepare_concurrency`, the count the releases before read, and
+//! `fill_concurrency`, the number of reads of files that `Prepare` ran at once, are keys this
+//! release does not know: a file that sets either loads, and the key is warned about and ignored.
+//! The others (`max_request_bytes`, `prefetch_default`, `create_timeout`,
 //! `max_failures`) are read and checked at start so that a file that sets them still loads; nothing
 //! in this module uses them, since the create call that read them was removed.
 
@@ -30,14 +31,15 @@ pub enum Prefetch {
 }
 
 /// What the mount provider's `Prepare` does about the bytes of the tree's files once the tree is
-/// placed (`trees.prepare_prefetch`). It never makes `Prepare` or `Mount` wait for them.
+/// placed (`trees.prepare_prefetch`). It never makes `Prepare` or `Mount` wait for them. A tree
+/// placed from its list, which the read path does not serve, is placed with no file read and
+/// neither pinned nor marked ready, with either value: each file is read when first opened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreparePrefetch {
-    /// Every file is read into the cache in the background, and the tree is pinned (and marked
-    /// ready when every file was read) once the reads end. The default.
+    /// A tree the read path serves is opened there, and the planner's ensures for its packs are
+    /// asked, before the `Mount` is answered. The default.
     Background,
-    /// No file is read: each is filled when it is first opened, and the tree is neither pinned nor
-    /// marked ready by `Prepare`.
+    /// Nothing is asked: the first `Mount` of a tree the read path serves opens it.
     None,
 }
 
@@ -82,8 +84,6 @@ pub struct TreesConfig {
     /// The most placements alive at once: the budget of the placements' account in the
     /// process's resource manager (`placements.rs`).
     pub max_placements: usize,
-    /// The most ranged reads of creates that run at once, node-wide.
-    pub fill_concurrency: usize,
     /// The most sources the mount provider holds, from their `Prepare` to their `Release` or a
     /// `Sweep`: the budget of the sources' account in the process's resource manager, past which
     /// a `Prepare` of a new source is refused `UNAVAILABLE`.
@@ -115,7 +115,6 @@ impl Default for TreesConfig {
             max_request_bytes: 256 << 20,
             max_bytes: 32 << 30,
             max_placements: 1024,
-            fill_concurrency: 8,
             max_sources: 16_384,
             tree_lists_bytes: None,
             prefetch_default: Prefetch::Wait,

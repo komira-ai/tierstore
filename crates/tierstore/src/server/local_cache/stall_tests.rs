@@ -6,11 +6,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::extents::RangeWant;
 use super::pack_testing::Pack;
-use super::source::FillError;
 use super::stall::{BUSY_EVERY, BusyLog, Counts, Report, STALL_AFTER, Watch};
 use super::testing::{Rig, digest, until};
+use super::{RangeError, RangeWant};
 use crate::ByteRange;
 
 const WAITING: &str = "tierstore_cache_fill_socket_waiting";
@@ -37,34 +36,37 @@ fn rig_of(name: &str, wait: Duration) -> Rig {
     })
 }
 
-/// A fill of the blob `i` of `pack` on a task of its own.
+/// A fill of the range of the blob `i` of `pack` (the permit of the fill socket is the one a
+/// range takes) on a task of its own.
 fn fill_on_task(
     rig: &Rig,
     pack: &Pack,
     i: usize,
-) -> tokio::task::JoinHandle<Result<(), FillError>> {
+) -> tokio::task::JoinHandle<Result<(), RangeError>> {
     let cache = rig.cache.clone();
     let (sha, from) = (pack.blobs[i].0.clone(), pack.key.clone());
     let (offset, size) = (pack.blobs[i].1, pack.blobs[i].2);
     tokio::spawn(async move {
-        let blob = super::source::Blob {
-            sha256: &sha,
-            size,
-            from: &from,
+        let want = RangeWant {
+            pack: &from,
+            known: None,
             offset,
+            len: size,
+            sha256: &sha,
         };
-        cache.fill_blob(&blob).await
+        cache.fill_range(&want).await
     })
 }
 
 /// Asserts that the gauges of the fill socket count a fill that holds the permit and is parked
-/// at the upstream (running 1, one read in flight), and a second request that waits for the
-/// permit (waiting 1), as `/metricz` shows them; that a request whose future is dropped while it
-/// waits counts down; and that every gauge is 0 once the fills have ended.
-#[tokio::test(start_paused = true)]
+/// at the upstream (running 1, one read in flight), and a second request for another range that
+/// waits for the permit (waiting 1), as `/metricz` shows them; and that every gauge is 0 once the
+/// fills have ended. The clock is not paused: a paused clock jumps to the permit's wait whenever
+/// the runtime is idle, and would answer the second request busy while the first is held.
+#[tokio::test]
 async fn the_gauges_count_a_waiting_request_a_running_fill_and_a_read_in_flight() {
     let rig = rig_of("tstall-gauges", Duration::from_secs(600));
-    let pack = Pack::put(&rig, "packs/gauges", &[400, 500]).await;
+    let pack = Pack::put(&rig, "cas/pack/gauges", &[400, 500]).await;
     assert_eq!(
         [WAITING, RUNNING, IN_FLIGHT, BUSY].map(|name| sample(&rig, name)),
         [0, 0, 0, 0]
@@ -84,17 +86,9 @@ async fn the_gauges_count_a_waiting_request_a_running_fill_and_a_read_in_flight(
     .await;
     assert_eq!(sample(&rig, RUNNING), 1);
     assert_eq!(sample(&rig, IN_FLIGHT), 1);
-    second.abort();
-    assert!(second.await.unwrap_err().is_cancelled());
-    assert_eq!(sample(&rig, WAITING), 0);
-    let third = fill_on_task(&rig, &pack, 1);
-    until("the third request waits for a permit", || {
-        sample(&rig, WAITING) == 1
-    })
-    .await;
     gate.add_permits(16);
     assert_eq!(first.await.unwrap(), Ok(()));
-    assert_eq!(third.await.unwrap(), Ok(()));
+    assert_eq!(second.await.unwrap(), Ok(()));
     until("every gauge is back at 0", || {
         [WAITING, RUNNING, IN_FLIGHT]
             .iter()
@@ -110,7 +104,7 @@ async fn the_gauges_count_a_waiting_request_a_running_fill_and_a_read_in_flight(
 #[tokio::test]
 async fn an_upstream_call_counts_in_flight_until_it_is_answered_or_dropped() {
     let rig = Rig::new("tstall-flight");
-    let pack = Pack::put(&rig, "packs/flight", &[400]).await;
+    let pack = Pack::put(&rig, "cas/pack/flight", &[400]).await;
     let inner = Arc::clone(&rig.cache.inner);
     let heads = rig.tamper.hold_heads();
     let head = {
@@ -147,7 +141,7 @@ async fn an_upstream_call_counts_in_flight_until_it_is_answered_or_dropped() {
     assert_eq!(sample(&rig, IN_FLIGHT), 0);
 }
 
-/// Asserts that a blob request and a range request that find no permit free within
+/// Asserts that two range requests that find no permit free within
 /// `fill_socket_wait` are answered `busy` and each counted in
 /// `tierstore_cache_fill_socket_busy_total`, and that the permit held meanwhile shows as one fill
 /// running.
@@ -159,11 +153,6 @@ async fn requests_answered_busy_are_counted() {
         .try_acquire_owned()
         .expect("the only permit");
     assert_eq!(sample(&rig, RUNNING), 1);
-    assert_eq!(
-        rig.cache.fill_blob(&pack.blob(0)).await,
-        Err(FillError::Busy)
-    );
-    assert_eq!(sample(&rig, BUSY), 1);
     let sha = digest(&pack.bytes()[..100]);
     let want = RangeWant {
         pack: &pack.key,
@@ -172,7 +161,15 @@ async fn requests_answered_busy_are_counted() {
         len: 100,
         sha256: &sha,
     };
-    assert!(rig.cache.fill_range(&want).await.is_err());
+    assert_eq!(rig.cache.fill_range(&want).await, Err(RangeError::Busy));
+    assert_eq!(sample(&rig, BUSY), 1);
+    let again = RangeWant {
+        offset: 100,
+        sha256: &digest(&pack.bytes()[100..300]),
+        len: 200,
+        ..want
+    };
+    assert_eq!(rig.cache.fill_range(&again).await, Err(RangeError::Busy));
     assert_eq!(sample(&rig, BUSY), 2);
     assert_eq!(sample(&rig, WAITING), 0);
     drop(held);
@@ -254,11 +251,11 @@ fn the_watchdog_is_quiet_while_an_upstream_read_is_in_flight() {
 
 /// Asserts the watchdog on a cache: requests that wait for the one permit while it is held and
 /// nothing is asked of the upstream are said at 30 s of the cache's clock with the counts the
-/// gauges have, and a request that gives up ends the stall, said once.
+/// gauges have, and the permit given back, which lets the request go on, ends the stall, said once.
 #[tokio::test(start_paused = true)]
 async fn the_watchdog_reads_the_gauges_of_the_cache() {
     let rig = rig_of("tstall-watch", Duration::from_secs(3600));
-    let pack = Pack::put(&rig, "packs/watch", &[400]).await;
+    let pack = Pack::put(&rig, "cas/pack/watch", &[400]).await;
     let held = Arc::clone(&rig.cache.inner.source_permits)
         .try_acquire_owned()
         .expect("the only permit");
@@ -278,15 +275,14 @@ async fn the_watchdog_reads_the_gauges_of_the_cache() {
                 .to_owned()
         ))
     );
-    waiting.abort();
-    assert!(waiting.await.unwrap_err().is_cancelled());
+    drop(held);
+    assert_eq!(waiting.await.unwrap(), Ok(()));
     assert_eq!(
         inner.watch_fills(&mut watch),
         Some(Report::Moved(
             "tierstore: local cache: the fills move again".to_owned()
         ))
     );
-    drop(held);
 }
 
 /// Asserts the busy log: the first answer is said at once with its count of 1, those within 10 s
@@ -314,7 +310,7 @@ fn busy_answers_are_said_at_most_once_in_ten_seconds_with_the_count_of_the_rest(
 #[tokio::test(start_paused = true)]
 async fn the_watchdog_loop_looks_through_a_stall_and_ends_when_halted() {
     let rig = rig_of("tstall-loop", Duration::from_secs(3600));
-    let pack = Pack::put(&rig, "packs/loop", &[400]).await;
+    let pack = Pack::put(&rig, "cas/pack/loop", &[400]).await;
     let held = Arc::clone(&rig.cache.inner.source_permits)
         .try_acquire_owned()
         .expect("the only permit");

@@ -358,9 +358,9 @@ impl Wire {
         found.unwrap_or_else(|| panic!("no sample {series} in the cache's metrics"))
     }
 
-    /// The reads of the mount that joined a fill the cache already had running.
+    /// The reads of the mount that joined a fill of the same range the cache already had running.
     fn joins(&self) -> u64 {
-        self.metric("tierstore_cache_fill_joins_total{path=\"mount\"}")
+        self.metric("tierstore_cache_extent_joins_total")
     }
 
     /// The trees the core keeps in memory once the run is detached: those of which the kernel

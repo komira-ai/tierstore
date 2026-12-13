@@ -3,7 +3,12 @@
 
 use std::time::Duration;
 
-use crate::server::treefs::testing::{Rig, sample};
+use bytes::Bytes;
+
+use crate::TreeDigest;
+use crate::server::local_cache::trees::ImageRequest;
+use crate::server::local_cache::trees::testing::{fs_at, open_image};
+use crate::server::treefs::testing::{Rig, image_named, sample};
 
 /// `fs.fetch_timeout` of the rig, in milliseconds of the core's clock.
 fn wait(rig: &Rig) -> u64 {
@@ -90,4 +95,57 @@ fn errors_left_to_the_successor_are_counted() {
     assert_eq!(rig.core.left(), 2);
     rig.core.leave_errors(true);
     assert_eq!(rig.core.left(), 0);
+}
+
+/// Asserts that the end of holds a hand-over's settle cuts short is owed to the next announcement
+/// once the process serves on, and only then: the end of the tree a run's detach during the settle
+/// frees is cut short; a request during the settle sends nothing (a hold of the mount on a placement that
+/// nothing attaches stays, for the successor's announcement to end); once errors are written
+/// again, the next request sends the announcement, which ends that hold. A settle that cut
+/// nothing owes nothing: the same hold made again then stays.
+#[test]
+fn the_holds_a_settle_cuts_short_are_ended_by_the_announcement_owed_after_it() {
+    let rig = Rig::new("tfs-handing-owed", sample());
+    let root = rig.upstream.built.lock().unwrap().root.clone();
+    let mount = rig.core.settings().mount_id.clone();
+    let bytes = Bytes::from(image_named("d0"));
+    let id = {
+        let handle = rig.work.handle();
+        let _entered = handle.enter();
+        let request = ImageRequest {
+            digest: TreeDigest::of(&bytes),
+            image: open_image(bytes),
+            at: vec![fs_at("a")],
+            ttl: None,
+            ready: false,
+            staged: None,
+        };
+        rig.trees.create_image(request).unwrap().placement
+    };
+    let holds = || {
+        rig.trees
+            .placement(&id)
+            .map_or(0, |placement| placement.attachments)
+    };
+    let _ = rig.core.attach(&root, "run-1").unwrap();
+    rig.trees.attach(&id, &mount).unwrap();
+    assert_eq!(holds(), 1);
+
+    let _ = rig.core.settle_begins();
+    assert!(rig.core.detach("run-1").is_some());
+    assert_eq!(rig.core.settled(), Ok(()));
+    assert_eq!(holds(), 1, "an announcement sent during the settle");
+    rig.core.leave_errors(false);
+    assert_eq!(rig.core.settled(), Ok(()));
+    assert_eq!(holds(), 0, "the announcement owed after the settle");
+
+    rig.trees.attach(&id, &mount).unwrap();
+    let _ = rig.core.settle_begins();
+    rig.core.leave_errors(false);
+    assert_eq!(rig.core.settled(), Ok(()));
+    assert_eq!(
+        holds(),
+        1,
+        "an announcement owed by a settle that cut nothing"
+    );
 }

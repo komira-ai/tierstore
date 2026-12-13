@@ -360,7 +360,7 @@ fn a_file_whose_fill_fails_is_an_io_error_until_the_blob_can_be_had() {
         let failures = m.rig.core.detach(RUN).unwrap().failures;
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].path, "/include/a.h");
-        assert_eq!(failures[0].reason, "upstream 503");
+        assert_eq!(failures[0].reason, "fill: upstream 503");
     });
 }
 
@@ -374,26 +374,29 @@ fn a_file_read_short_is_eio_and_reads_whole_once_its_bytes_are_back() {
         let whole = |content: &[u8]| crate::server::treefs::testing::Node::File {
             content: content.to_vec(),
             exec: false,
-            packed: false,
+            packed: true,
         };
         let content = [b'x'; 9000];
         let m = mounted(
             "tfs-fuse-short",
-            Built::of(vec![("one", whole(&content)), ("two", whole(b"two bytes"))]),
+            // The pack holds `two` first, so that the cut of the pack inside `one` leaves it whole.
+            Built::of(vec![("two", whole(b"two bytes")), ("one", whole(&content))]),
         );
         // The open fills the cache file; it reads no page.
         let _filled = std::fs::File::open(m.at("one")).unwrap();
-        let path = crate::server::local_cache::blob_path(&m.rig.cache, &sha(&content));
+        let at = m.rig.upstream.built.lock().unwrap().offsets[&sha(&content)];
+        let pack = crate::server::treefs::testing::PACK;
+        let path = crate::server::local_cache::ranged_path(&m.rig.cache, pack);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let cache_file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-        cache_file.set_len(5000).unwrap();
+        cache_file.set_len(at + 5000).unwrap();
         for _ in 0..2 {
             let short = std::fs::read(m.at("one")).unwrap_err();
             assert_eq!(errno_of(&short), rustix::io::Errno::IO.raw_os_error());
             assert_eq!(std::fs::metadata(m.at("one")).unwrap().len(), 9000);
         }
         assert_eq!(std::fs::read(m.at("two")).unwrap(), b"two bytes");
-        std::os::unix::fs::FileExt::write_all_at(&cache_file, &content, 0).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&cache_file, &content, at).unwrap();
         assert_eq!(std::fs::read(m.at("one")).unwrap(), content);
     });
 }
