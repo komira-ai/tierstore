@@ -584,6 +584,9 @@ impl Claims {
         };
         lock(&self.held).insert(prefix.to_owned(), entry);
         self.count(Answered::Granted);
+        // The drain loop sets its timer only while a claim may owe a drain: this one will once it
+        // ends.
+        self.wake.notify_one();
         generation
     }
 
@@ -675,6 +678,8 @@ impl Claims {
             };
             held.insert(claim.prefix, entry);
         }
+        drop(held);
+        self.wake.notify_one();
     }
 }
 

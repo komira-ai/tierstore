@@ -195,13 +195,19 @@ impl Outbox {
     }
 
     /// The loop of the drain: a pass at once, after a release or a claim refused over an object
-    /// that lists this node, and every `report_interval`. It does not end.
+    /// that lists this node, and every `report_interval` while a claim in memory may still owe a
+    /// drain (a live claim owes one once it lapses). With none, it waits for a wake alone, and
+    /// sets no timer. It does not end.
     pub(super) async fn draining(&self) {
         loop {
             self.drain_earlier().await;
-            tokio::select! {
-                () = self.claims.woken() => {}
-                () = self.sleeper.sleep(self.report_interval) => {}
+            if self.claims.owes() {
+                tokio::select! {
+                    () = self.claims.woken() => {}
+                    () = self.sleeper.sleep(self.report_interval) => {}
+                }
+            } else {
+                self.claims.woken().await;
             }
         }
     }

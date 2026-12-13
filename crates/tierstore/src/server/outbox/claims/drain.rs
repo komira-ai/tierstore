@@ -60,6 +60,14 @@ impl Claims {
             .collect()
     }
 
+    /// Whether a claim in memory owes a drain, now or later: released or lapsed with its drain not
+    /// done, or live (it owes one once it lapses).
+    pub(crate) fn owes(&self) -> bool {
+        lock(&self.held)
+            .values()
+            .any(|entry| matches!(entry.owed, Owed::Due { .. }))
+    }
+
     /// The drain of `prefix` (see the module), whose records on this node have all passed:
     /// `interval_ms` is `report_interval`, the wait before a read again.
     pub(crate) async fn drain(&self, prefix: &str, interval_ms: u64) -> Drained {

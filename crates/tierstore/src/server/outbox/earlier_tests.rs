@@ -259,19 +259,20 @@ async fn a_drain_waits_until_another_claim_has_replaced_its_own() {
 async fn a_drain_decides_on_what_it_reads_and_tries_again_after_a_failure() {
     let (store, boot) = (store(), Arc::new(Mono::new()));
     let key = claim_key(STATE, PREFIX);
+    // A claim of generation 3 handed over with a millisecond left, which then lapses.
     let released = |name: &str| {
         let claims = claims_on(name, store.clone(), &boot);
         let handed = HandedClaim {
             prefix: PREFIX.to_owned(),
             generation: 3,
-            until: 1,
+            until: boot.now() + 1,
         };
         claims.adopt(vec![handed]);
+        step(&boot, 1);
         claims
     };
     // No object.
     let a = released("node-a");
-    step(&boot, 1);
     assert_eq!(a.state(PREFIX), (ClaimState::Lapsed, Some(3)));
     assert_eq!(a.drain(PREFIX, INTERVAL).await, Drained::Out);
     // A lower generation.

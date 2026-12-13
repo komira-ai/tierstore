@@ -42,6 +42,10 @@ state_prefix = "state/"
 
 [cold_store]
 kind = "memory"
+
+[[policy]]
+prefix = "cas/"
+cache  = true
 "#
     )
 }
