@@ -217,3 +217,43 @@ async fn the_three_renames_and_the_marker_are_taken_side_by_side() {
     assert!(!dir.exists());
     bench.stop().await;
 }
+
+/// Asserts that a file the job put at the path while the put of the pack before it ran (a new inode
+/// with the same bytes) keeps the marker when the first is stored, so that the next scan still
+/// finds its declaration and puts it (the object there already: `created: false`), and only then
+/// does the marker go, with the directory.
+#[tokio::test]
+async fn a_file_put_at_the_path_during_its_put_keeps_the_marker() {
+    let mut bench = Bench::new("ingest-marker-replaced");
+    let dir = bench.job("b1", "n1");
+    bench.start().await;
+    let held = bench.rig.disk.hold_writes();
+    let first = b"the first pack".to_vec();
+    let marker = commit_marked(&dir, "pack", &first, sha(&first));
+    bench.putting("cas/b/b1/n1/pack").await;
+    let part = stage(&dir, "pack", &first);
+    std::fs::rename(&part, dir.join("pack")).unwrap();
+    held.add_permits(1000);
+    assert_eq!(
+        bench.outcome().await,
+        Report::Stored {
+            key: "cas/b/b1/n1/pack".to_owned(),
+            created: true
+        }
+    );
+    assert_eq!(std::fs::read(dir.join("pack")).unwrap(), first);
+    assert!(marker.exists());
+    std::fs::create_dir_all(bench.root.join("cas/b/mark")).unwrap();
+    assert_eq!(
+        bench.outcome().await,
+        Report::Stored {
+            key: "cas/b/b1/n1/pack".to_owned(),
+            created: false
+        }
+    );
+    assert!(!dir.join("pack").exists());
+    assert_eq!(bench.object("cas/b/b1/n1/pack").await, Some(first));
+    assert!(!marker.exists());
+    assert!(!dir.exists());
+    bench.stop().await;
+}

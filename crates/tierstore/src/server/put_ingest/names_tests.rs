@@ -7,7 +7,7 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
-use super::names::{Layout, Name, is_component, key_of, name_of};
+use super::names::{Layout, Name, is_component, key_of, marker_of, name_of};
 use crate::TreeDigest;
 use crate::server::treefs::PutDir;
 
@@ -302,6 +302,24 @@ fn a_part_name_with_a_digest_declares_it() {
             sha256
         }
     );
+}
+
+/// Asserts that the marker of a name and a digest is `<name>.sha256-<64 lower-case hex>.part`,
+/// spelled exactly, and that it is read back as the declaration of that digest for that name, a
+/// name with dots in it included.
+#[test]
+fn the_marker_of_a_name_declares_its_digest_for_it() {
+    let (hex, sha256) = digest();
+    assert_eq!(marker_of("pack", sha256), format!("pack.sha256-{hex}.part"));
+    for name in ["pack", "L0.bin", "a.sha256-x"] {
+        assert_eq!(
+            name_of(&marker_of(name, sha256)),
+            Name::Declares {
+                name: name.to_owned(),
+                sha256
+            }
+        );
+    }
 }
 
 /// Asserts that upper-case hex, 63 hex digits, 65 hex digits and non-hex characters in the digest
