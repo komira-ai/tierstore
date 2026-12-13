@@ -84,7 +84,7 @@ struct State {
 #[derive(Debug, Default)]
 pub(super) struct Starts {
     state: Mutex<State>,
-    /// The attaches and the manifest reads the mounts report (`attaches`).
+    /// The attaches the mounts report (`attaches`).
     pub(super) attaches: Attaches,
     /// The descriptors the mounts report (`descriptors`).
     pub(super) descriptors: Held,

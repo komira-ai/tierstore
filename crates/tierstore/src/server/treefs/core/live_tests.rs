@@ -1,4 +1,4 @@
-//! The announcement of a start (`pins-live`, `places-live`): sent by a thread of its own, asked
+//! The announcement of a start (`places-live`): sent by a thread of its own, asked
 //! again until the node's cache answers (it waits for the write role), before every request that
 //! changes what the node holds for the mount, and never by a process whose successor is taking
 //! over. The announcement is seen in the tree store: the hold of the mount on a placement that the
@@ -12,7 +12,6 @@ use super::super::super::table::TreeTable;
 use super::super::placed::key_of;
 use super::super::{Core, Errno};
 use super::announce;
-use crate::TreeDigest;
 use crate::server::handoff::testing::within;
 use crate::server::local_cache::testing::until;
 use crate::server::local_cache::trees::Created;
@@ -159,7 +158,7 @@ async fn the_thread_asks_again_until_the_cache_takes_the_write_role() {
 
 /// Asserts that a request that changes a hold, while the cache stays read-only, fails as it does
 /// with no announcement owed (the lookup of a placement is `EIO`, the announcement `ReadOnly`),
-/// that the end of a tree of manifests and of a placement ends nothing, that the announcement stays
+/// that the end of a placement ends nothing, that the announcement stays
 /// owed (the hold of the earlier start is still there), and that it is sent once the cache takes
 /// the write role.
 #[tokio::test(flavor = "multi_thread")]
@@ -190,15 +189,12 @@ async fn a_request_that_finds_the_cache_read_only_fails_and_the_announcement_sta
             .unwrap();
     assert_eq!(looked, Err(Errno::Io));
     assert_eq!(settled, Err(AskError::ReadOnly));
-    // The end of a tree of manifests (`unpin`) and of a placement (`unplace`) is not sent either.
+    // The end of a placement (`unplace`) is not sent either.
     let letting = Arc::clone(&core);
     let placement = key_of(created.placement.as_str(), "jobs/1f3a/root").unwrap();
-    tokio::task::spawn_blocking(move || {
-        letting.let_go(&TreeDigest::from_bytes([7; 32]));
-        letting.let_go(&placement);
-    })
-    .await
-    .unwrap();
+    tokio::task::spawn_blocking(move || letting.let_go(&placement))
+        .await
+        .unwrap();
     assert_eq!(held(&live, &created), 1);
     take_the_write_role(&live);
     let settled = Arc::clone(&core);

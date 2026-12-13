@@ -11,30 +11,11 @@ use super::{
 };
 use crate::server::treefs::config::FsSettings;
 use crate::server::treefs::start::StartError;
-use crate::server::treefs::testing::{PACK, Rig, sample, sha, with_fuse};
+use crate::server::treefs::testing::{Rig, sample, with_fuse};
 
 /// Settings over the scratch directories of a rig, with the sample tree to be served.
 fn settings(rig: &Rig) -> FsSettings {
     rig.settings()
-}
-
-/// Fills the blob `content` of the sample tree into the rig's cache, and pins it for `tree` of
-/// `mount`; the bytes the cache then holds pinned.
-fn pinned_for(rig: &Rig, (mount, tree): (&str, &str), content: &[u8]) -> u64 {
-    let digest = sha(content);
-    let offset = rig.upstream.built.lock().unwrap().offsets[&digest];
-    let asks = rig.asks();
-    asks.fill_blob(
-        (digest.as_str(), content.len() as u64),
-        (PACK, offset),
-        None,
-    )
-    .unwrap();
-    assert_eq!(
-        asks.pin(mount, tree, &[digest.as_str()]).unwrap(),
-        "ok 1 0 0"
-    );
-    rig.node.pinned_bytes()
 }
 
 fn mounted(mountpoint: &std::path::Path) -> bool {
@@ -103,16 +84,7 @@ fn start_and_stop() {
         .collect();
     assert_eq!(left, ["run-1"]);
     again.core().settled().unwrap();
-    // The cache is told the mount's attached trees: what the mount pinned for the tree it holds
-    // stays pinned, and what it pinned for one it does not hold is taken away.
-    let mount = crate::server::treefs::init_record::read(&rig.runtime)
-        .unwrap()
-        .mount_id;
-    let kept = pinned_for(&rig, (&mount, &root), b"int a;");
-    let cc: Vec<u8> = (0..3000u32).map(|i| (i % 241) as u8).collect();
-    assert!(pinned_for(&rig, (&mount, "not-attached"), &cc) > kept);
     again.core().tell_live().unwrap();
-    assert_eq!(rig.node.pinned_bytes(), kept);
     again.stop().unwrap();
 }
 

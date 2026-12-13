@@ -1,9 +1,12 @@
 //! Fixtures of the tests of the core's fills: an upstream object made of blobs, and the questions a
 //! test asks of a cache after the fills.
 
-use super::LocalCache;
-use super::layout::name_of;
+use std::os::unix::fs::PermissionsExt as _;
+
+use super::layout::{Origin, Sidecar, data_path, make_dirs, meta_path, name_of, object_dir};
+use super::metrics::bump;
 use super::testing::{Rig, digest};
+use super::{LocalCache, locked};
 
 /// `len` bytes that differ from the bytes of any other `seed`.
 pub(in crate::server) fn distinct(seed: usize, len: usize) -> Vec<u8> {
@@ -50,17 +53,6 @@ impl Pack {
         &self.bytes
     }
 
-    /// The blob `i` as the cache is asked for it.
-    pub(in crate::server) fn blob(&self, i: usize) -> super::Blob<'_> {
-        let (sha256, offset, size) = &self.blobs[i];
-        super::Blob {
-            sha256,
-            size: *size,
-            from: &self.key,
-            offset: *offset,
-        }
-    }
-
     /// The bytes of the blob `i`.
     pub(in crate::server) fn content(&self, i: usize) -> &[u8] {
         let (_, offset, size) = &self.blobs[i];
@@ -73,18 +65,33 @@ pub(in crate::server) fn fills(cache: &LocalCache) -> u64 {
     super::metrics::read(&cache.counters().fills)
 }
 
-/// The names of the objects of `cache` in the order of their use, the least recently used first.
-pub(in crate::server) fn recency(cache: &LocalCache) -> Vec<String> {
-    let index = super::locked(&cache.inner.index);
-    index
-        .oldest_first()
-        .into_iter()
-        .map(|(hex, _)| hex)
-        .collect()
-}
-
-/// The name on disk of the blob `sha256` of the core: its digest, as for any object
-/// `cas/l/<sha256>`.
-pub(in crate::server) fn blob_hex(sha256: &str) -> String {
-    name_of(&format!("cas/l/{sha256}")).hex
+/// Keeps the blob `i` of `pack` in the cache of `rig` as a span: its bytes in the data file named
+/// by its digest (mode 0444), a sidecar of the key `cas/l/<sha256>` with the origin `span`, and an
+/// entry in the index, as the one fill of a span the cache makes leaves them.
+pub(in crate::server) fn keep_span(rig: &Rig, pack: &Pack, i: usize) {
+    let (sha, _, size) = &pack.blobs[i];
+    let root = &rig.config.path;
+    let dir = object_dir(root, sha);
+    make_dirs(root, &dir).unwrap();
+    let data = data_path(root, sha);
+    std::fs::write(&data, pack.content(i)).unwrap();
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let sidecar = Sidecar {
+        key: format!("cas/l/{sha}"),
+        size: *size,
+        sha256: sha.clone(),
+        tag: sha.clone(),
+        modified: 0,
+        origin: Origin::Span,
+    };
+    std::fs::write(meta_path(root, sha), serde_json::to_vec(&sidecar).unwrap()).unwrap();
+    let kept = (*size, sidecar.tag.clone(), 0);
+    let checked = Some(rig.cache.inner.clock.now());
+    locked(&rig.cache.inner.index).insert_from(
+        &name_of(&sidecar.key).hex,
+        kept,
+        checked,
+        Origin::Span,
+    );
+    bump(&rig.cache.inner.counters.fills);
 }

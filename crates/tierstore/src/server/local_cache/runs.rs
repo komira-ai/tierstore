@@ -1,20 +1,18 @@
 //! What `tierstore fs` tells the node of the attaches and detaches of runs, for the cache's
 //! `/metricz`: how long each took, and the parts of an attach (`docs/design/virtual-build-fs.md`
-//! section 11: `attach_ms`, split into the manifest fetch, the flatten and the table append, and
+//! section 11: `attach_ms`, split into the fetch, the flatten and the table append, and
 //! `detach_ms`).
 //!
 //! An attach is the control socket's `attach <digest> for <run>`, timed on the mount's clock from
 //! the request to its answer (`treefs/core/runs.rs`); its three parts add up to it:
 //!
-//! - **fetch**: from the start to the end of the last manifest the read of the tree fetched (from
-//!   the cache directory, or filled by the cache), its fill included; a tree in
-//!   memory already, or one another request is reading, or one read again into memory under the
-//!   number it has, counts the whole read here;
-//! - **flatten**: from there to the end of the read: the entries made of the manifests, or the
-//!   tree list mapped;
-//! - **append**: from there to the answer: the tree's number in the table of tree numbers (a
-//!   record appended for a tree that has none), the tree kept in memory, the attachments file
-//!   written.
+//! - **fetch**: from the start to the end of the read of the tree (the root's folder record, read
+//!   through the read path); a tree in memory already, or one another request is reading,
+//!   or one read again into memory under the number it has, counts the whole read here;
+//! - **flatten**: always 0: a tree is read as a record, so no manifest is flattened after it;
+//! - **append**: from the end of the read to the answer: the tree's number in the table of tree
+//!   numbers (a record appended for a tree that has none), the tree kept in memory, the
+//!   attachments file written.
 //!
 //! An attach refused before the read (a digest or a run that is not one, a process being
 //! replaced) has every part 0. When it ends, the mount reports

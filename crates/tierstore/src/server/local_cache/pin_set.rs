@@ -1,10 +1,11 @@
 //! The set of pins, in memory: which trees pin which blobs, and how many bytes that is.
 //!
-//! A pin is held for a tree of a mount by the owner `(mount id, tree)`; a blob is pinned while
-//! any owner pins it, and its bytes count once however many trees pin it. The set knows nothing
-//! of the objects but their sizes, which the caller gives when it pins; the index calls
-//! [`PinSet::forget`] when it removes an object and [`PinSet::resize`] when it replaces one. The
-//! set is in memory only: no file holds it, and it ends with the process (see `pins`).
+//! A pin is held by an owner `(mount id, tree)`, the trees the cache's tree store created (the
+//! mount is always [`TREE_MOUNT`]); a blob is pinned while any owner pins it, and its bytes count
+//! once however many trees pin it. The set knows nothing of the objects but their sizes, which the
+//! caller gives when it pins; the index calls [`PinSet::forget`] when it removes an object and
+//! [`PinSet::resize`] when it replaces one. The set is in memory only: no file holds it, and it
+//! ends with the process (see `pins`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -16,24 +17,14 @@ use std::sync::Arc;
 /// kept by recency only. An edge held already is never refused.
 pub(super) const MOST_PIN_EDGES: usize = 1 << 22;
 
-/// A mount id that is reserved and that nothing pins under: no caller may name it (see
-/// `not_reserved` in `pins`), so that a request refused under it by an earlier release is refused
-/// the same way by this one.
-pub(super) const HOLD_MOUNT: &str = "hold";
-
-/// The mount of the owners that are created trees (see the module `trees`): `pins_live` leaves
-/// their pins. The tree store pins again what it keeps when it starts.
+/// The mount of the owners that are created trees (see the module `trees`). The tree store pins
+/// again what it keeps when it starts.
 pub(super) const TREE_MOUNT: &str = "tree";
 
-/// Whether pins of `mount` are the cache's own, which `pins_live` leaves: those of a created tree.
-pub(super) fn is_internal(mount: &str) -> bool {
-    mount == TREE_MOUNT
-}
-
-/// The holder of a pin: a tree attached on a mount.
+/// The holder of a pin: a tree the cache's tree store created.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Owner {
-    /// The boot id of the mount.
+    /// The mount of the owner ([`TREE_MOUNT`]).
     pub mount: String,
     /// The digest of the tree.
     pub tree: String,
@@ -195,22 +186,6 @@ impl PinSet {
             }
         }
         blobs.len()
-    }
-
-    /// Takes away the pins of every owner that is not a tree of `mount` in `trees`, except the
-    /// owners that are created trees; gives the number of owners dropped.
-    pub(super) fn retain_live(&mut self, mount: &str, trees: &[String]) -> usize {
-        let dead: Vec<Owner> = self
-            .by_owner
-            .keys()
-            .filter(|owner| !is_internal(&owner.mount))
-            .filter(|owner| owner.mount != mount || !trees.contains(&owner.tree))
-            .map(|owner| Owner::clone(owner))
-            .collect();
-        for owner in &dead {
-            let _ = self.unpin(owner);
-        }
-        dead.len()
     }
 
     /// Takes the pins of the object `hex` away, whoever holds them: it is gone from the cache.

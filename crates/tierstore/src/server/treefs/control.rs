@@ -5,9 +5,8 @@
 //!
 //! ```text
 //! attach <sha256> for <run>        {"ok":true,"path":"<mountpoint>/trees/<sha256>"}
-//! attach <sha256> for <run> prefetch all   the same; every blob of the tree is also filled in the
-//!                                  background, in manifest order, and pinned, without delaying
-//!                                  the answer
+//! attach <sha256> for <run> prefetch all   the same: a prefetch is still accepted, and does what
+//!                                  an attach without it does
 //! detach <run>                     {"ok":true,"failures":[{"path":..,"digest":..,"reason":..}],
 //!                                  "stall_ms":<ms>}
 //! detach-all-except [<run> ...]    {"ok":true,"detached":<number of runs>}
@@ -20,7 +19,7 @@
 //! free) and none is refused.
 //!
 //! A request that is refused is answered `{"ok":false,"error":"<why>"}`. `attach` is answered when
-//! the tree's manifests are read and flattened. `detach` of a run that attached nothing is
+//! the tree is read. `detach` of a run that attached nothing is
 //! answered `not attached`. `stall_ms` is the time, in milliseconds, the opens under the run's
 //! attachments waited on fills (`attach.rs`): 0 for a run whose opens the cache answered. These
 //! are the attachments of runs: a tree a lookup attached with no run (`core/implicit.rs`) is not
@@ -146,9 +145,8 @@ fn refused(why: &str) -> serde_json::Value {
 pub(super) fn handle(core: &Arc<Core>, line: &str) -> serde_json::Value {
     let mut words = line.split(' ');
     match (words.next(), words.collect::<Vec<_>>().as_slice()) {
-        (Some("attach"), [digest, "for", run]) => attached(core.attach(digest, run)),
-        (Some("attach"), [digest, "for", run, "prefetch", "all"]) => {
-            attached(core.attach_asking(digest, run, true))
+        (Some("attach"), [digest, "for", run] | [digest, "for", run, "prefetch", "all"]) => {
+            attached(core.attach(digest, run))
         }
         (Some("detach"), [run]) => match core.detach(run) {
             Some(detached) => serde_json::json!({

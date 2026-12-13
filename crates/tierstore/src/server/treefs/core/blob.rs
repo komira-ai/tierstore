@@ -1,5 +1,5 @@
-//! The bytes of a file of a tree: the cache file of its blob, or the span of the pack a file of a
-//! placed tree is, filled through the cache first if the cache does not hold them.
+//! The bytes of a file of a tree: the span of the pack the file is, filled through the cache first
+//! if the cache does not hold it.
 //!
 //! # One descriptor per file of the cache
 //!
@@ -8,8 +8,8 @@
 //! may release them long after the job closed them (a job's files are opened through its
 //! overlay, whose lower layer is the mount). The handles of one file
 //! therefore share one descriptor of the file of the cache ([`OpenFiles`]), so that the process
-//! holds one descriptor per blob, or per pack, however many handles there are, and not one per
-//! open: those would run out (`EMFILE`), and every open after them would fail.
+//! holds one descriptor per pack, however many handles there are, and not one per open: those
+//! would run out (`EMFILE`), and every open after them would fail.
 //!
 //! A descriptor is shared while the name in the cache still leads to the file it is open on: a
 //! file of the cache that was replaced since (an evicted pack filled again is a new file) is
@@ -27,7 +27,7 @@
 //! such object, the bytes do not hash to the digest), fails the open with `EIO`.
 //!
 //! A file of the cache that cannot be opened for lack of descriptors (`EMFILE`, `ENFILE`) is not
-//! filled (the cache holds it; a fill would find it there) and not tried again: the open fails at
+//! tried again (the cache holds the span; a fill would find it there): the open fails at
 //! once with `EIO`, its reason is `no descriptor: ` and what the system said, and it is counted
 //! ([`Core::descriptor_failures`]), as is a fill that could not be made for the
 //! same lack. A failed open is recorded on the
@@ -44,7 +44,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use crate::server::local_cache::blob_path;
 use crate::server::local_cache::opens::Source;
 use crate::tree_manifest::{BlobSource, TreeDigest, TreeEntry};
 
@@ -268,40 +267,10 @@ impl Core {
         self.open_files.short()
     }
 
-    /// The cache file of a blob, filled by `until` if the cache does not hold it, which sets
-    /// `asked` to [`Source::Filled`]; why not, in the words of the cache's answer, or `io: `
-    /// (`no descriptor: `) and what the system said. A file that cannot be opened for lack of
-    /// descriptors is not filled.
-    pub(super) fn cache_file(
-        &self,
-        (digest, size, source): (&TreeDigest, u64, Option<&BlobSource>),
-        until: Until<'_>,
-        asked: &mut Source,
-    ) -> Result<Arc<File>, String> {
-        let sha = digest.to_string();
-        let path = blob_path(&self.settings.cache_path, &sha);
-        match self.open_files.get(&path) {
-            Ok(file) => return Ok(file),
-            Err(error) if lacks_descriptors(&error).is_some() => return Err(unopened(&error)),
-            Err(_) => {}
-        }
-        *asked = Source::Filled;
-        let filled = match source {
-            Some(source) => {
-                self.fills
-                    .fill_blob((&sha, size), (&source.key, source.offset), Some(until))
-            }
-            None => {
-                let whole = format!("{}{sha}", self.fills.objects());
-                self.fills.fill_blob((&sha, size), (&whole, 0), Some(until))
-            }
-        };
-        filled.and_then(|()| self.open_files.get(&path).map_err(|error| unopened(&error)))
-    }
-
-    /// The span of the pack that a file of a placed tree is, which the node fills first if it does
-    /// not hold it: asked of the node, which sets `asked` to [`Source::Filled`]; why not, as
-    /// [`Core::cache_file`].
+    /// The span of the pack that a file is, which the node fills first if it does not hold it:
+    /// asked of the node, which sets `asked` to [`Source::Filled`]; why not, in the words of the
+    /// cache's answer, or `io: ` (`no descriptor: `) and what the system said when the file of the
+    /// cache cannot be opened. A file with no pack to read it from is `the file has no source`.
     fn span_file(
         &self,
         (digest, size, source): (&TreeDigest, u64, Option<&BlobSource>),
@@ -321,13 +290,11 @@ impl Core {
         Ok(FileBytes { file, base, size })
     }
 
-    /// The bytes of a file: the cache file of its blob, filled if it must be, which is pinned for
-    /// the tree the first time it is opened under it (`Core::pin_once`); for a placed tree, the
-    /// span of the pack, which the tree store pins. A fill that fails for a reason that can pass
-    /// is asked again while time is left before the one end of the open, `fs.fetch_timeout`
-    /// after `begun` (module docs). The span a placed tree is given is kept with the tree
-    /// (`Loaded::keep_span`), for the opens that follow while its pack is open. `asked` is set to
-    /// [`Source::Filled`] once a try asks the node for the bytes (`core/opens.rs`).
+    /// The bytes of a file: the span of its pack, which the tree store pins. A fill that fails for
+    /// a reason that can pass is asked again while time is left before the one end of the open,
+    /// `fs.fetch_timeout` after `begun` (module docs). The span a placed tree is given is kept with
+    /// the tree (`Loaded::keep_span`), for the opens that follow while its pack is open. `asked` is
+    /// set to [`Source::Filled`] once a try asks the node for the bytes (`core/opens.rs`).
     ///
     /// An open that asked the node for the bytes waited on the fill from `begun` to its answer, or
     /// its failure: that time is added to the stall of every run's attachment of the tree
@@ -363,15 +330,9 @@ impl Core {
         let mut tries = 0;
         let reason = loop {
             tries += 1;
-            let got = if loaded.tree.location().is_some() {
-                self.span_file(blob, until, asked)
-                    .inspect(|bytes| loaded.keep_span(blob.0, bytes))
-            } else {
-                self.cache_file(blob, until, asked).map(|file| {
-                    self.pin_once((loaded, number), blob.0);
-                    FileBytes::whole(file, blob.1)
-                })
-            };
+            let got = self
+                .span_file(blob, until, asked)
+                .inspect(|bytes| loaded.keep_span(blob.0, bytes));
             let reason = match got {
                 Ok(bytes) => return Ok(bytes),
                 Err(reason) => reason,

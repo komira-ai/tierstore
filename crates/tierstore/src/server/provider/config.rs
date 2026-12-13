@@ -13,10 +13,12 @@
 //! file with an `fs` interface it is that interface's `mountpoint`, which it takes when left out and
 //! must equal when given (`config_fs.rs`); in a file without one it is the mountpoint given,
 //! `/run/tierstore/fs` if left out, which no process of this release serves: the provider then
-//! answers every `Prepare` and `Mount` `UNAVAILABLE` (see [`provider`](super)). `params.fetch_timeout` bounds one
-//! read of the bytes of one file: longer than zero, `60s` if left out. The reads of a preparation
-//! (a tree's sidecar or list, and its roots) are bounded by the store's client and by the release
-//! of their source, not by it (module `prepare`).
+//! answers every `Prepare` and `Mount` `UNAVAILABLE` (see [`provider`](super)).
+//! `params.fetch_timeout`, if given, must be longer than zero, and bounds no read of the provider:
+//! the reads of a preparation (a tree's manifest, in the format it has, and its roots) are
+//! bounded by the store's client and by the release of their source (module `prepare`), and a
+//! file of a tree is read by its first open, which the `fs` interface's own `fetch_timeout`
+//! bounds.
 //! The interface listens on no address and takes no other param; a file has at most one, and only
 //! a cache node's file has one, since the provider makes its trees in the node's tree store.
 
@@ -28,7 +30,7 @@ use super::super::config_combined::normalised;
 use super::super::config_handoff::MOST_SOCKET_PATH;
 use super::super::config_interface::Params;
 use super::super::lock::check_lock_path;
-use super::{DEFAULT_FETCH_TIMEOUT, DEFAULT_MOUNTPOINT, ProviderFlags};
+use super::{DEFAULT_MOUNTPOINT, ProviderFlags};
 
 /// The settings of the provider that a `mount-provider` interface at `at` says.
 ///
@@ -77,11 +79,11 @@ pub(in crate::server) fn provider_of(
         let why = format!("{mountpoint:?} must be an absolute path");
         return Err(invalid(&format!("{place}.mountpoint"), why));
     }
-    let fetch_timeout = params
+    if params
         .fetch_timeout
         .as_ref()
-        .map_or(DEFAULT_FETCH_TIMEOUT, |dur| dur.0);
-    if fetch_timeout.is_zero() {
+        .is_some_and(|dur| dur.0.is_zero())
+    {
         let why = "it must be longer than zero";
         return Err(invalid(&format!("{place}.fetch_timeout"), why));
     }
@@ -89,7 +91,6 @@ pub(in crate::server) fn provider_of(
     Ok(ProviderFlags {
         socket,
         mountpoint,
-        fetch_timeout,
         served: false,
     })
 }

@@ -333,7 +333,7 @@ async fn a_socket_that_cannot_be_bound_is_tried_again() {
     )
     .await;
     served.stop().await;
-    assert!(rig.provider.shared.fills.is_closed());
+    assert!(*rig.provider.shared.stop.borrow());
     until("the socket is gone", || !path.exists()).await;
 }
 

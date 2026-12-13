@@ -4,8 +4,8 @@
 //! mount's root (`FUSE_ROOT_ID`), index 2 is `trees/`, index 3 is `views/`, which this release
 //! does not make, and index 4 is `put/`, the put directory (index 0 is never used). A tree number from 1 up is given to a tree digest the
 //! first time it is attached after the mount was made, and an index is the entry's position in the
-//! tree flattened depth first in manifest order, the root being 0. So the number of an entry is a
-//! function of the manifests and the table of tree numbers alone.
+//! tree, the root being 0. So the number of an entry is a function of the tree and the table of
+//! tree numbers alone.
 //!
 //! A placement shown at an fs location (`core/placed.rs`) has a tree number of its own, given to a
 //! key made of its id, and its entries are numbered as the node gives the tree: a tree of records

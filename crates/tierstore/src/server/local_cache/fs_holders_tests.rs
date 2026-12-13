@@ -49,7 +49,7 @@ fn the_families_render_each_mount_and_holder_in_order() {
     rig.cache
         .holder_reported(report("z\"", 1, Holder::PutCommits, (2, 256), 3));
     rig.cache
-        .holder_reported(report("a", 2, Holder::PrefetchThreads, (1, 8), 0));
+        .holder_reported(report("a", 2, Holder::TreeSpans, (1, 8), 0));
     rig.cache
         .holder_reported(report("a", 2, Holder::ControlConnections, (4, 256), 7));
     assert_eq!(
@@ -57,15 +57,15 @@ fn the_families_render_each_mount_and_holder_in_order() {
         [
             "# TYPE tierstore_fs_holder_held gauge",
             "tierstore_fs_holder_held{mount=\"a\",holder=\"control_connections\"} 4",
-            "tierstore_fs_holder_held{mount=\"a\",holder=\"prefetch_threads\"} 1",
+            "tierstore_fs_holder_held{mount=\"a\",holder=\"tree_spans\"} 1",
             "tierstore_fs_holder_held{mount=\"z\\\"\",holder=\"put_commits\"} 2",
             "# TYPE tierstore_fs_holder_limit gauge",
             "tierstore_fs_holder_limit{mount=\"a\",holder=\"control_connections\"} 256",
-            "tierstore_fs_holder_limit{mount=\"a\",holder=\"prefetch_threads\"} 8",
+            "tierstore_fs_holder_limit{mount=\"a\",holder=\"tree_spans\"} 8",
             "tierstore_fs_holder_limit{mount=\"z\\\"\",holder=\"put_commits\"} 256",
             "# TYPE tierstore_fs_holder_refused_total counter",
             "tierstore_fs_holder_refused_total{mount=\"a\",holder=\"control_connections\"} 7",
-            "tierstore_fs_holder_refused_total{mount=\"a\",holder=\"prefetch_threads\"} 0",
+            "tierstore_fs_holder_refused_total{mount=\"a\",holder=\"tree_spans\"} 0",
             "tierstore_fs_holder_refused_total{mount=\"z\\\"\",holder=\"put_commits\"} 3",
         ]
     );

@@ -1,7 +1,7 @@
 //! Trees of TSTR folder records, mounted lazily (`docs/design/node-local-trees.md` section 6.1):
-//! a lookup of `trees/<digest>` whose root the upstream does not have as `<prefix>l/<digest>` (no
-//! manifest, no version 2 tree list) asks for the folder record `trees/<digest>` (`core/placed.rs`,
-//! `Core::read_tree`). A record whose bytes hash to the digest and read as a record is the root of
+//! a lookup of `trees/<digest>` asks for the folder record `trees/<digest>` (`core/placed.rs`,
+//! `Core::read_tree`), and for nothing else: a tree of manifests, or a version 2 tree list, is not
+//! looked for first. A record whose bytes hash to the digest and read as a record is the root of
 //! a tree that is attached as any tree of `trees/` is, implicitly, and read through a
 //! [`LazyTree`]: a directory's record is fetched the first time a lookup, a listing or a stat
 //! needs it, and nothing else of the tree is read.
@@ -223,23 +223,22 @@ impl At {
 }
 
 impl Core {
-    /// The tree `digest` as a tree of folder records read lazily, once the upstream has said it
-    /// has no root of it as `<prefix>l/<digest>` (`absent`, in words): its root record is
-    /// fetched and checked, and nothing else.
+    /// The tree `digest` as a tree of folder records read lazily: its root record is fetched and
+    /// checked, and nothing else.
     ///
     /// # Errors
-    /// [`Unread::Gone`] if the upstream has no record `trees/<digest>` either, or the node has no
+    /// [`Unread::Gone`] if the upstream has no record `trees/<digest>`, or the node has no
     /// read path to read one through; [`Unread::Failed`] if the record cannot be had now, does not
     /// hash to the digest or is not a record, or the read path opens no session (its trees are
     /// handed over).
-    pub(super) fn read_lazy(&self, digest: &TreeDigest, absent: &str) -> Result<Tree, Unread> {
+    pub(in crate::server::treefs) fn read_lazy(&self, digest: &TreeDigest) -> Result<Tree, Unread> {
         let session = self
             .fills
             .object_session()
             .map_err(|why| {
                 Unread::Failed(format!("the folder record of the tree {digest}: {why}"))
             })?
-            .ok_or_else(|| Unread::Gone(format!("{absent}, and {NO_READ_PATH}")))?;
+            .ok_or_else(|| Unread::Gone(NO_READ_PATH.to_owned()))?;
         let records = Records {
             fills: Arc::clone(&self.fills),
             session: Arc::clone(&session),
@@ -254,7 +253,7 @@ impl Core {
                 session,
             }))),
             Err(LazyError::Record(TreeStoreError::Missing { key })) => Err(Unread::Gone(format!(
-                "{absent}, and the upstream has no folder record {key}"
+                "the upstream has no folder record {key}"
             ))),
             Err(why) => Err(Unread::Failed(format!(
                 "the folder record of the tree {digest}: {why}"
