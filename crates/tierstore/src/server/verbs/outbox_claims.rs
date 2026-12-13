@@ -23,10 +23,10 @@ use crate::server::ops::outbox_calls::claim_calls::{CLAIM, RELEASE, RENEW};
 // The arguments of `outbox claim` (a plain comment: the variant's doc is the subcommand's help).
 #[derive(Debug, clap::Args)]
 pub(super) struct ClaimArgs {
-    /// The node's configuration file, whose `s3` interface and key the call uses; by default /etc/tierstore/config.toml on Linux and /usr/local/tierstore/etc/tierstore.toml on macOS.
+    /// The node's configuration file, whose `s3` interface and key the call uses; by default the package's node file (on Linux etc/tierstore/config.toml, on macOS usr/local/tierstore/etc/tierstore.toml, each from the root directory).
     #[arg(long, value_name = "PATH")]
     pub(super) config: Option<PathBuf>,
-    /// The claimable prefix: a policy's prefix and exactly its claim_segments more segments, each ended by /.
+    /// The claimable prefix: a policy's prefix and exactly its claim_segments more segments, each ended by a slash.
     #[arg(value_name = "PREFIX")]
     pub(super) prefix: String,
     /// The generation to claim, at least 1, or `next` for one more than the stored generation.
@@ -40,7 +40,7 @@ pub(super) struct ClaimArgs {
 // The arguments of `outbox renew`.
 #[derive(Debug, clap::Args)]
 pub(super) struct RenewArgs {
-    /// The node's configuration file, whose `s3` interface and key the call uses; by default /etc/tierstore/config.toml on Linux and /usr/local/tierstore/etc/tierstore.toml on macOS.
+    /// The node's configuration file, whose `s3` interface and key the call uses; by default the package's node file (on Linux etc/tierstore/config.toml, on macOS usr/local/tierstore/etc/tierstore.toml, each from the root directory).
     #[arg(long, value_name = "PATH")]
     pub(super) config: Option<PathBuf>,
     /// The claimable prefix.
@@ -57,7 +57,7 @@ pub(super) struct RenewArgs {
 // The arguments of `outbox release`.
 #[derive(Debug, clap::Args)]
 pub(super) struct ReleaseArgs {
-    /// The node's configuration file, whose `s3` interface and key the call uses; by default /etc/tierstore/config.toml on Linux and /usr/local/tierstore/etc/tierstore.toml on macOS.
+    /// The node's configuration file, whose `s3` interface and key the call uses; by default the package's node file (on Linux etc/tierstore/config.toml, on macOS usr/local/tierstore/etc/tierstore.toml, each from the root directory).
     #[arg(long, value_name = "PATH")]
     pub(super) config: Option<PathBuf>,
     /// The claimable prefix.

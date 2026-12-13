@@ -20,7 +20,7 @@ Commands:
   gc             Garbage collection of a cache node's cache directory
   stub-backfill  Give every key held only in the cold tier its stub in the hot tier, so that a create-only put of it is refused by the hot store's own write
   tree           The trees of the node's store: a folder put as a tree, named by its id
-  outbox         The outbox of a node that writes behind: the records it keeps for the operator, and the drop of one
+  outbox         The outbox of a node that writes behind: the records it keeps for the operator, the drop of one, and the node's claims
 
 Each command answers `tierstore <command> --help`.";
 

@@ -139,6 +139,9 @@ fn cli_reference_lists_every_subcommand() {
             "outbox",
             "outbox list",
             "outbox drop",
+            "outbox claim",
+            "outbox renew",
+            "outbox release",
         ]
     );
 }
