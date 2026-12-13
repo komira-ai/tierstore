@@ -30,7 +30,6 @@ fn every_resource_has_its_label_unit_and_overlap() {
         (Sources, "sources", "sources", PerProcess),
         (Attachments, "attachments", "attachments", PerProcess),
         (TreeSpans, "tree_spans", "spans", PerProcess),
-        (TreePins, "tree_pins", "pins", PerProcess),
         (KnownDirs, "known_dirs", "directories", PerProcess),
         (LetGoRecord, "let_go_record", "records", PerProcess),
         (TreeReads, "tree_reads", "reads", PerProcess),

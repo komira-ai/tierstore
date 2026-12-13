@@ -659,7 +659,12 @@ Two different things depend on a tree, and the design keeps them apart:
 - **What the cache keeps** decides only speed. An evicted blob that is open stays readable (6.4); one that is not open yet
   is filled again on its next open.
 
-**Pins**, designed for the second. A pin is held by the cache's own writer, the cache-node tierstore, so the cache keeps
+**Pins**, designed for the second. The mount no longer pins: a file of a tree is read through the read path, and the
+cache's pins are the tree store's own (the packs of the trees it created). The `pin`, `unpin` and `pins-live` requests
+below are gone, and the announcement of a start tells the cache the placements alone (`places-live`). What follows is
+the design as it was.
+
+A pin is held by the cache's own writer, the cache-node tierstore, so the cache keeps
 one writer and one budget:
 
 - `tierstore fs` sends `pin <mount id> <tree> <sha256> ...` for each blob the first time it is opened under an attached

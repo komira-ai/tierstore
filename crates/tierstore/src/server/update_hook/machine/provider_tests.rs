@@ -558,9 +558,6 @@ async fn an_answer_with_no_grpc_status_is_silence() {
     );
 }
 
-/// The reads every preparation may queue together, as the provider's default.
-const QUEUE: u64 = 256 << 20;
-
 /// The check's failure or deferral against `served`: its outcome, reason, class and detail.
 async fn deferred(served: &Served) -> (Outcome, Option<Reason>, Class, String) {
     let done = checked(served).await.expect_err("the check does not pass");
@@ -580,13 +577,7 @@ async fn a_node_at_its_placement_limit_defers_the_check() {
         max_placements: 1,
         ..TreesConfig::default()
     };
-    let rig = Rig::bounded(
-        "hook-load-placements",
-        config,
-        Duration::from_secs(3600),
-        QUEUE,
-    )
-    .await;
+    let rig = Rig::bounded("hook-load-placements", config, Duration::from_secs(3600)).await;
     let _ = rig.mounted("js.job", 0).await;
     let served = Served::over(rig, "hook-load-placements", false).await;
     let (outcome, reason, class, detail) = deferred(&served).await;
@@ -619,13 +610,7 @@ async fn a_node_at_its_sources_bound_defers_the_check() {
         max_sources: 1,
         ..TreesConfig::default()
     };
-    let rig = Rig::bounded(
-        "hook-load-sources",
-        config,
-        Duration::from_secs(3600),
-        QUEUE,
-    )
-    .await;
+    let rig = Rig::bounded("hook-load-sources", config, Duration::from_secs(3600)).await;
     let _ = rig.mounted("js.job", 0).await;
     let served = Served::over(rig, "hook-load-sources", false).await;
     let (outcome, reason, class, detail) = deferred(&served).await;
@@ -659,7 +644,7 @@ async fn a_node_whose_preparations_are_all_taken_defers_the_check() {
     use tierstore_limits::Resource;
 
     let config = TreesConfig::default();
-    let rig = Rig::bounded("hook-load-turns", config, Duration::from_millis(200), QUEUE).await;
+    let rig = Rig::bounded("hook-load-turns", config, Duration::from_millis(200)).await;
     let limits = rig.bench.store.limits().clone();
     let budget = limits.row(Resource::TreeLists).budget;
     limits.set_budget(Resource::TreeLists, 0);
@@ -686,26 +671,6 @@ async fn a_node_whose_preparations_are_all_taken_defers_the_check() {
     );
     assert_eq!(served.rig.bench.store.sizes().0, 0);
     limits.set_budget(Resource::TreeLists, budget);
-}
-
-/// Asserts that on a node whose read-ahead queue has no room (its bound is 0 bytes here, as a
-/// queue already full of other sources' reads leaves none), the check's trees are placed without
-/// their reads queued, as with `trees.prepare_prefetch = "none"`, and the check passes: a full
-/// queue is no refusal at all, and the files are read as the mount opens them. Catches a check
-/// that fails, or waits, on a node whose read-ahead is busy.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_node_whose_read_ahead_queue_is_full_passes_the_check() {
-    let rig = Rig::bounded(
-        "hook-load-queue",
-        TreesConfig::default(),
-        Duration::from_secs(3600),
-        0,
-    )
-    .await;
-    let served = Served::over(rig, "hook-load-queue", false).await;
-    let said = checked(&served).await.expect("the check passes");
-    assert!(said.starts_with("the mount provider at "), "{said}");
-    assert_eq!(served.rig.bench.store.sizes().0, 0);
 }
 
 /// Asserts that the hook's client names the service by tierstore's package, `tierstore.mount.v1`,

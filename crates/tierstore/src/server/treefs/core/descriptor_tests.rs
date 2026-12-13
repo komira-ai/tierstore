@@ -48,32 +48,34 @@ fn numbers() -> Vec<u64> {
         .collect()
 }
 
-/// A rig over the sample tree with `RUN` attached, and the path of the cache file of its blob of
-/// `len` bytes.
-fn rig_with_blob(name: &str, len: usize) -> (Rig, PathBuf) {
+/// A rig over the sample tree with `RUN` attached, the path of the cache file of its pack, and the
+/// bytes of its blob of `len` bytes.
+fn rig_with_blob(name: &str, len: usize) -> (Rig, PathBuf, Vec<u8>) {
     let rig = Rig::new(name, sample());
     let root = rig.upstream.built.lock().unwrap().root.clone();
     let _ = rig.core.attach(&root, RUN).unwrap();
-    let sha = rig
+    let bytes = rig
         .upstream
         .built
         .lock()
         .unwrap()
         .blobs
-        .iter()
-        .find(|(_, bytes)| bytes.len() == len)
-        .map(|(sha, _)| sha.clone())
+        .values()
+        .find(|bytes| bytes.len() == len)
+        .cloned()
         .unwrap();
-    let path = crate::server::local_cache::blob_path(&rig.cache, &sha);
-    (rig, path)
+    let path =
+        crate::server::local_cache::ranged_path(&rig.cache, crate::server::treefs::testing::PACK);
+    (rig, path, bytes)
 }
 
 /// Asserts that three thousand handles of one file, all open at once, hold exactly one real
-/// descriptor of the cache file (counted in `/proc/self/fd` by where each leads), that handles
-/// read the file's bytes, and that one is held until the last handle is released and none after.
+/// descriptor of the cache file of its pack (counted in `/proc/self/fd` by where each leads), that
+/// handles read the file's bytes, and that one is held until the last handle is released and none
+/// after.
 #[test]
 fn three_thousand_handles_of_one_cache_file_hold_one_real_descriptor() {
-    let (rig, path) = rig_with_blob("tfs-fds-shared", 3000);
+    let (rig, path, bytes) = rig_with_blob("tfs-fds-shared", 3000);
     let core = &rig.core;
     assert_eq!(descriptors_on(&path), 0);
     let handles: Vec<u64> = (0..HANDLES)
@@ -81,7 +83,6 @@ fn three_thousand_handles_of_one_cache_file_hold_one_real_descriptor() {
         .collect();
     assert_eq!(descriptors_on(&path), 1);
     assert_eq!(core.open_descriptors(), 1);
-    let bytes = std::fs::read(&path).unwrap();
     assert_eq!(core.read(handles[0], 0, 3000).unwrap(), bytes);
     assert_eq!(core.read(handles[HANDLES - 1], 0, 3000).unwrap(), bytes);
     let last = handles.len() - 1;
@@ -108,11 +109,10 @@ const PARENT: &str = "a_process_out_of_descriptors_fails_an_open_with_a_real_emf
 /// Asserts that a cache file whose open runs the process out of descriptors (the real `EMFILE`: the
 /// limit lowered to just the descriptors the process holds) fails the open with `EIO` at once, with
 /// no fill asked and no try again, recorded on the tree's attachment and said at warn as a lack of
-/// descriptors in the system's own words, and counted; that the
-/// handle opened before still reads, and that the same open succeeds once descriptors are free
-/// again. The body runs in a child process of this binary (the limit is the process's), which this
-/// test starts and whose success it asserts; the coverage counts of the child are kept by the
-/// profile file it inherits.
+/// descriptors in the system's own words, and counted; and that the same open succeeds once
+/// descriptors are free again, and reads the bytes. The body runs in a child process of this
+/// binary (the limit is the process's), which this test starts and whose success it asserts; the
+/// coverage counts of the child are kept by the profile file it inherits.
 #[test]
 fn a_process_out_of_descriptors_fails_an_open_with_a_real_emfile_and_recovers() {
     let exe = std::env::current_exe().unwrap();
@@ -153,16 +153,16 @@ fn running_out_of_descriptors_fails_the_open() {
         std::env::var_os(CHILD_MARKER).is_some(),
         "this test runs only as the child of {PARENT}"
     );
-    let (rig, path) = rig_with_blob("tfs-fds-emfile", 3000);
+    let (rig, _, _) = rig_with_blob("tfs-fds-emfile", 3000);
     let core = &rig.core;
-    // A handle opened before; and the tool, not open yet, is what fails. Its first open and release
-    // are before the limit: the node's cache writes the file for the fill it is asked (it is in
-    // this process, and would run out of descriptors too), so the open that fails is one of a blob
-    // the cache holds, which no fill is asked for.
-    let before = open_cached(core, ino::of(1, 3), false).unwrap();
-    let expected = std::fs::read(&path).unwrap();
+    // The tool is what fails, with no handle open on its pack's file (the files of one pack share
+    // a descriptor while one is open). Its first open and release are before the limit: the node's
+    // cache writes the file for the fill it is asked (it is in this process, and would run out of
+    // descriptors too), so the open that fails is one of a span the cache holds, which no fill is
+    // asked for.
     let target = ino::of(1, 4);
     core.release(open_cached(core, target, false).unwrap());
+    assert_eq!(core.open_descriptors(), 0);
     let warm_fills = rig.upstream.asked("fill").len();
     let log = Logged::default();
     let guard = logged(&log, tracing::Level::WARN);
@@ -194,8 +194,8 @@ fn running_out_of_descriptors_fails_the_open() {
     drop(guard);
     assert_eq!(failed, Err(Errno::Io), "{}", log.text());
     assert_eq!(core.descriptor_failures(), 1);
-    assert_eq!(core.read(before, 0, 3000).unwrap(), expected);
     assert!(after.is_ok(), "{after:?}");
+    assert_eq!(core.read(after.unwrap(), 0, 100).unwrap(), b"tool bytes");
     let failures = core.detach(RUN).unwrap().failures;
     let digest = failures
         .first()

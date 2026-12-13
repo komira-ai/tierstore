@@ -1,7 +1,7 @@
-//! The attachments made again at a start (`fs.reattach_concurrency`): every pair of tree digest
-//! and run the attachments file holds is attached in memory, which reads the tree's manifests
-//! (through the cache where the cache does not hold them: a fill is a request of its own, so
-//! reading them one tree after the other makes the start as long as the sum of the fills).
+//! The attachments made again at a start (`fs.reattach_concurrency`): every pair of tree digest and
+//! run the attachments file holds is attached in memory, which reads the tree (the record of its
+//! root, which the read path asks the cold store for: a request of its own, so reading the trees
+//! one after the other makes the start as long as the sum of the reads).
 //!
 //! The trees are read by at most `fs.reattach_concurrency` threads at once, each tree once however
 //! many runs attach it, with no lock of the core held: a request that names one of them while it is
@@ -16,8 +16,8 @@
 //! The FUSE frontend restores before it serves (its kernel keeps the requests of a restart and has
 //! no timeout). The NFS frontend restores behind the serving ([`Core::restore_behind`]): its
 //! clients' kernel marks the mount dead once the server has not answered for the dead timeout, and
-//! a restore that reads trees through the cache can take longer than that, the more so in the next
-//! image of a process, whose cache takes the write role only once its start is done. A tree
+//! a restore that reads trees through the read path can take longer than that, the more so in the
+//! next image of a process, whose cache takes the write role only once its start is done. A tree
 //! whose run attachment is not made yet is served all the same: every inode resolves through the
 //! table of tree numbers, read again for this boot, and a lookup that names a tree attaches it
 //! implicitly. Until the restore ends, an attach and a detach of a run wait for it
@@ -215,7 +215,7 @@ impl Core {
     /// [`Core::restore`] on a thread of its own, behind the serving (module docs). From the call
     /// on, an attach and a detach of a run wait for it ([`Core::wait_restored`]), and the
     /// announcement tells the cache the trees of the file as attached until it ends, so that the
-    /// pins of a tree it is still to attach are not taken away.
+    /// holds of a tree it is still to attach are not taken away.
     ///
     /// # Errors
     /// What the system said when the thread could not be started: the start fails then.

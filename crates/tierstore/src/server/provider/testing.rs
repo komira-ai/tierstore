@@ -45,23 +45,17 @@ pub(super) fn settings() -> Settings {
     Settings {
         mountpoint: PathBuf::from(MOUNT),
         served: true,
-        fill_timeout: long,
         mount_wait: long,
         ttl: long,
         max_list_bytes: crate::MAX_TREE_LIST_BYTES,
-        max_queued_bytes: super::sources::PREFETCH_QUEUE_BYTES,
         most_missing: super::missing::MOST_MISSING,
     }
 }
 
-/// Gives `settings` the bounds a node's provider has: a `Mount` waits [`MOUNT_WAIT`], and a read of
-/// a file is given [`DEFAULT_FETCH_TIMEOUT`], the interface's `params.fetch_timeout` when it says
-/// none.
+/// Gives `settings` the bound a node's provider has: a `Mount` waits [`MOUNT_WAIT`].
 ///
 /// [`MOUNT_WAIT`]: super::MOUNT_WAIT
-/// [`DEFAULT_FETCH_TIMEOUT`]: super::DEFAULT_FETCH_TIMEOUT
 pub(super) fn node_bounds(settings: &mut Settings) {
-    settings.fill_timeout = super::DEFAULT_FETCH_TIMEOUT;
     settings.mount_wait = super::MOUNT_WAIT;
 }
 
@@ -187,16 +181,14 @@ impl Rig {
     }
 
     /// The same, over a tree store of `config`, with a `Mount` that waits at most `mount_wait` for
-    /// its tree and the reads of every preparation queued up to `max_queued_bytes`.
+    /// its tree.
     pub(in crate::server) async fn bounded(
         name: &str,
         config: TreesConfig,
         mount_wait: Duration,
-        max_queued_bytes: u64,
     ) -> Self {
         Self::with(name, config, |settings| {
             settings.mount_wait = mount_wait;
-            settings.max_queued_bytes = max_queued_bytes;
         })
         .await
     }
@@ -344,12 +336,20 @@ impl Rig {
             .expect("mounted")
     }
 
-    /// Waits until every blob of the pack is in the cache.
-    pub(super) async fn filled(&self) {
-        until("every file was read", || {
-            (0..3).all(|blob| self.holds(blob))
-        })
-        .await;
+    /// Reads every blob of the pack into the cache in one read, as the opens of the files of the
+    /// tree would (the three are one range of the pack).
+    pub(super) async fn fill_pack(&self) {
+        let parts: Vec<(u64, u64, TreeDigest)> = self
+            .bench
+            .pack
+            .blobs
+            .iter()
+            .map(|(sha, offset, size)| {
+                (*offset, *size, TreeDigest::from_hex(sha).expect("a digest"))
+            })
+            .collect();
+        let read = self.bench.store.fetch_parts(&self.bench.pack.key, &parts);
+        read.await.expect("every blob was read");
     }
 }
 

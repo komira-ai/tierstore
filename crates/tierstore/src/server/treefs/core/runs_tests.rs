@@ -1,9 +1,8 @@
 //! What the attaches and detaches of runs tell the node (`core/runs.rs`), as the node's `/metricz`
-//! shows it, on the rig's clock, which
-//! only the test moves: an attach whose manifests are filled, split into its fetch, its flatten
-//! and its append; an attach of a tree in memory already; an attach whose read fails, and those
-//! refused before any read; a detach, and one of a run that attached nothing; and the split at
-//! marks out of order.
+//! shows it, on the rig's clock, which only the test moves: an attach whose root manifest is
+//! filled, split into its fetch, its flatten (always 0) and its append; an attach of a tree in
+//! memory already; an attach whose read fails, and those refused before any read; a detach, and one
+//! of a run that attached nothing; and the split at marks out of order.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -74,13 +73,12 @@ fn root(rig: &Rig) -> String {
     rig.upstream.built.lock().unwrap().root.clone()
 }
 
-/// Asserts that an attach of the sample tree, whose 3 manifests the cache does not hold, is timed
-/// from its start to its answer and split where its parts end: the fetch is the fills of its two
-/// levels (5 ms and 20 ms), the flatten the 7 ms after the last fill to the end of the read, the
-/// append the 3 ms of the write of the attachments file. The node's cache counts one `ok` attach of
-/// 0.035 s, and its parts of 0.025, 0.007 and 0.003 s.
+/// Asserts that an attach of the sample tree, whose root manifest the cache does not hold, is
+/// timed from its start to its answer and split where its parts end: the fetch is the fill of the
+/// manifest (25 ms), the flatten is 0, the append the 3 ms of the write of the attachments file.
+/// The node's cache counts one `ok` attach of 0.028 s, and its parts of 0.025, 0 and 0.003 s.
 #[test]
-fn an_attach_is_split_into_its_fetch_its_flatten_and_its_append() {
+fn an_attach_is_split_into_its_fetch_and_its_append() {
     let rig = Rig::new("tfs-runs-split", sample());
     let root = root(&rig);
     rig.upstream.gate_manifests();
@@ -89,27 +87,21 @@ fn an_attach_is_split_into_its_fetch_its_flatten_and_its_append() {
         let clock = Arc::clone(&rig.clock);
         std::thread::spawn(move || {
             let opens = Opens(upstream);
-            for (asked, level, ms) in [(1, 1, 5), (3, 2, 20)] {
-                opens.0.wait_for_manifest_fills(asked);
-                clock.advance(Duration::from_millis(ms));
-                opens.0.permit_manifests(level);
-            }
+            opens.0.wait_for_manifest_fills(1);
+            clock.advance(Duration::from_millis(25));
+            opens.0.permit_manifests(1);
         })
     };
-    let clock = Arc::clone(&rig.clock);
-    *locked(&rig.core.hooks.flattened) = Some(Box::new(move |_: &Core| {
-        clock.advance(Duration::from_millis(7));
-    }));
     saving_takes(&rig, 3);
     let attached = rig.core.attach(&root, RUN);
     driver.join().unwrap();
     assert!(attached.is_ok(), "{attached:?}");
-    assert_eq!(attaches(&rig), [r#"outcome="ok": sum 0.035, count 1"#]);
+    assert_eq!(attaches(&rig), [r#"outcome="ok": sum 0.028, count 1"#]);
     assert_eq!(
         attach_parts(&rig),
         [
             r#"part="fetch",outcome="ok": sum 0.025, count 1"#,
-            r#"part="flatten",outcome="ok": sum 0.007, count 1"#,
+            r#"part="flatten",outcome="ok": sum 0, count 1"#,
             r#"part="append",outcome="ok": sum 0.003, count 1"#,
         ]
     );
@@ -207,14 +199,14 @@ fn a_detach_is_timed_and_one_of_a_run_with_nothing_is_failed() {
     );
 }
 
-/// Asserts the split of an attach from its marks: in order, the three parts between them; with no
-/// fetch of its own, the whole read is the fetch; with no read, all of it is the append; and a
-/// mark outside the attach is held to it, so that the parts always add up to the whole.
+/// Asserts the split of an attach from its marks: the whole read is the fetch, the flatten is
+/// always 0, and the rest is the append; with no read, all of it is the append; and a mark outside
+/// the attach is held to it, so that the parts always add up to the whole.
 #[test]
 fn the_parts_of_an_attach_add_up_to_it_whatever_its_marks() {
-    assert_eq!(parts(10, 20, Some(18), Some(12)), [2, 6, 2]);
-    assert_eq!(parts(10, 20, Some(18), None), [8, 0, 2]);
-    assert_eq!(parts(10, 20, None, None), [0, 0, 10]);
-    assert_eq!(parts(10, 20, Some(25), Some(5)), [0, 10, 0]);
-    assert_eq!(parts(10, 20, Some(15), Some(17)), [5, 0, 5]);
+    assert_eq!(parts(10, 20, Some(18)), [8, 0, 2]);
+    assert_eq!(parts(10, 20, None), [0, 0, 10]);
+    assert_eq!(parts(10, 20, Some(25)), [10, 0, 0]);
+    assert_eq!(parts(10, 20, Some(5)), [0, 0, 10]);
+    assert_eq!(parts(10, 20, Some(15)), [5, 0, 5]);
 }

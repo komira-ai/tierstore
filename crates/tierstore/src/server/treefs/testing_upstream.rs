@@ -35,6 +35,9 @@ pub(in crate::server) struct Upstream {
     store: MemoryBackend,
     /// What of the built objects is in `store`, by key.
     published: Mutex<HashMap<String, Bytes>>,
+    /// Held across a publish: two reads that publish at once would both put an object that is not
+    /// in the store yet, and the store refuses the second put.
+    publishing: tokio::sync::Mutex<()>,
     /// Whether the fills of blobs wait (see [`Upstream::hold_fills`]).
     holding: Mutex<bool>,
     released: Condvar,
@@ -64,6 +67,8 @@ struct Gate {
     /// Whether the permits go to the fills in the order they were received (the gate of
     /// [`Upstream::gate_verb`]), and not to whichever asks first.
     ordered: bool,
+    /// The one manifest whose fill the gate holds, when it holds that one alone.
+    only: Option<String>,
 }
 
 /// What a read of the upstream is a fill of.
@@ -91,6 +96,7 @@ impl Upstream {
             gets: Mutex::new(Vec::new()),
             store: MemoryBackend::new(),
             published: Mutex::new(HashMap::new()),
+            publishing: tokio::sync::Mutex::new(()),
             holding: Mutex::new(false),
             released: Condvar::new(),
             gate: Mutex::new(Gate::default()),
@@ -102,6 +108,7 @@ impl Upstream {
     /// Puts what `built` holds now in the store, where it is not there as it is, and takes out of
     /// it what `built` held before and holds no more.
     async fn publish(&self) {
+        let _publishing = self.publishing.lock().await;
         let objects: Vec<(String, Bytes)> = locked(&self.built)
             .objects()
             .into_iter()
@@ -127,22 +134,17 @@ impl Upstream {
     }
 
     /// What a HEAD of `key` (`head`) or a read of `range` of it is a fill of: a HEAD of a
-    /// manifest, or the read of a blob's first bytes. Other reads (the chunks after a blob's
-    /// first, the GET of a manifest after its HEAD) are of no fill.
+    /// manifest, or the read of a blob's span of the pack. Other reads (the GET of a manifest
+    /// after its HEAD, a read of another object) are of no fill.
     fn fill_of(&self, key: &str, range: Option<ByteRange>) -> Option<(Fill, String)> {
         let built = locked(&self.built);
         let offset = range.map_or(0, |range| range.offset());
+        // Under `cas/l/` are the manifests alone (no blob is read by its digest): the HEAD of one
+        // is its fill, and the GET after it is of no fill.
         if let Some(digest) = key.strip_prefix("cas/l/") {
-            let manifest =
-                built.manifests.contains_key(digest) || !built.blobs.contains_key(digest);
-            return match (manifest, range) {
-                (true, None) => Some((Fill::Manifest(digest.to_owned()), format!("fill {digest}"))),
-                (false, Some(range)) if range.offset() == 0 => {
-                    let size = built.blobs[digest].len();
-                    let line = format!("fill {digest} {size} from {key} @ 0");
-                    Some((Fill::Blob(digest.to_owned()), line))
-                }
-                _ => None,
+            return match range {
+                None => Some((Fill::Manifest(digest.to_owned()), format!("fill {digest}"))),
+                Some(_) => None,
             };
         }
         if key != PACK {
@@ -158,16 +160,27 @@ impl Upstream {
     /// failure the test named for its digest, if any.
     fn take(&self, fill: &Fill, line: String) -> Option<String> {
         locked(&self.requests).push(line);
-        let gate = locked(&self.fills).clone();
+        // The gate of the fills paces the fills of blobs: the reads of manifests are paced by
+        // their own gate (`gate_manifests`).
+        let gate = match fill {
+            Fill::Blob(_) => locked(&self.fills).clone(),
+            Fill::Manifest(_) => None,
+        };
         if let Some(gate) = &gate {
             tokio::task::block_in_place(|| Self::enter(&gate.0, &gate.1));
         }
         let digest = match fill {
             Fill::Manifest(digest) => {
-                tokio::task::block_in_place(|| {
-                    self.enter_manifest();
-                    self.leave_manifest();
-                });
+                let held = locked(&self.gate)
+                    .only
+                    .as_ref()
+                    .is_none_or(|only| only == digest);
+                if held {
+                    tokio::task::block_in_place(|| {
+                        self.enter_manifest();
+                        self.leave_manifest();
+                    });
+                }
                 digest
             }
             Fill::Blob(digest) => {
@@ -194,6 +207,14 @@ impl Upstream {
     /// [`Upstream::permit_manifests`]: for a test that paces the fills by its own events.
     pub(in crate::server) fn gate_manifests(&self) {
         locked(&self.gate).gating = true;
+    }
+
+    /// [`Upstream::gate_manifests`], for the fills of the manifest `digest` alone: the fills of
+    /// the others go on as they come, as those of a manifest the cache holds do.
+    pub(in crate::server) fn gate_manifests_of(&self, digest: &str) {
+        let mut gate = locked(&self.gate);
+        gate.gating = true;
+        gate.only = Some(digest.to_owned());
     }
 
     /// Lets `count` more fills of manifests go on.

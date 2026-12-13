@@ -50,30 +50,6 @@ fn a_pin_past_the_limit_is_refused_and_one_that_fits_exactly_is_taken() {
     assert_eq!(pins.bytes(), 100);
 }
 
-/// Asserts that `retain_live` takes away the pins of every tree of another mount and of every
-/// tree of the mount not in the list, and no other.
-#[test]
-fn retain_live_drops_other_mounts_and_trees_not_listed() {
-    let mut pins = PinSet::default();
-    for (mount, tree, blob) in [
-        ("m", "a", "1"),
-        ("m", "b", "2"),
-        ("m", "c", "3"),
-        ("old", "a", "4"),
-    ] {
-        assert_eq!(
-            pins.pin(&owner(mount, tree), blob, Some(10), 1000),
-            Pinned::Yes
-        );
-    }
-    let live = vec!["a".to_owned(), "c".to_owned()];
-    assert_eq!(pins.retain_live("m", &live), 2);
-    assert!(pins.is_pinned("1") && pins.is_pinned("3"));
-    assert!(!pins.is_pinned("2") && !pins.is_pinned("4"));
-    assert_eq!(pins.bytes(), 20);
-    assert_eq!(pins.retain_live("m", &live), 0);
-}
-
 /// Asserts that forgetting an object takes its pins from every tree, drops a tree left with none,
 /// and does nothing for one that is not pinned.
 #[test]

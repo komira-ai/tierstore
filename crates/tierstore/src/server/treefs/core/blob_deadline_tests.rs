@@ -106,7 +106,7 @@ fn a_fill_that_took_the_whole_fetch_timeout_is_not_asked_again() {
     assert_eq!(pauses.lock().unwrap().len(), 0);
     let failures = rig.core.detach(RUN).unwrap().failures;
     assert_eq!(failures.len(), 1);
-    assert_eq!(failures[0].reason, "upstream 503");
+    assert_eq!(failures[0].reason, "fill: upstream 503");
 }
 
 /// Asserts the boundary of the pause before another try: with a second or less left before the
@@ -130,7 +130,7 @@ fn a_pause_is_taken_only_while_more_than_a_second_is_left_before_the_end() {
         assert_eq!(blob_fills(&rig, &cc), 1, "{name}");
         assert_eq!(pauses.lock().unwrap().len(), 0, "{name}");
         let failures = rig.core.detach(RUN).unwrap().failures;
-        assert_eq!(failures[0].reason, "upstream 503", "{name}");
+        assert_eq!(failures[0].reason, "fill: upstream 503", "{name}");
     }
     let (rig, pauses) = rig_ticking("tfs-deadline-over", |path| File::open(path));
     let cc = blob_for(&rig, 3000);
@@ -197,7 +197,7 @@ fn a_read_of_an_open_file_that_fails_is_said_with_the_file_and_the_error() {
     let line = |offset: u64, more: &str| {
         format!(
             "tierstore fs: cannot read /bin/cc in the tree {root} (number 1) at {offset}: the \
-             blob {cc} of 3000 bytes from packs/one @ {cc_at}: Is a directory (os error 21){more}"
+             blob {cc} of 3000 bytes from cas/pack/one @ {cc_at}: Is a directory (os error 21){more}"
         )
     };
     assert_eq!(core.read(fh, 10, 4), Err(Errno::Io));
@@ -232,7 +232,7 @@ fn one_failed_read_not_said_is_counted_in_the_singular() {
     let line = |offset: u64, more: &str| {
         format!(
             "tierstore fs: cannot read /bin/cc in the tree {root} (number 1) at {offset}: the \
-             blob {cc} of 3000 bytes from packs/one @ {cc_at}: Is a directory (os error 21){more}"
+             blob {cc} of 3000 bytes from cas/pack/one @ {cc_at}: Is a directory (os error 21){more}"
         )
     };
     let more = "; 1 more failed read of an open file of this tree since the last line";
@@ -308,11 +308,14 @@ fn a_look_reports_the_descriptors_and_says_the_counts_not_said() {
     let core = &rig.core;
     let root = rig.upstream.built.lock().unwrap().root.clone();
     let (cc, tool) = (ino::of(1, 3), ino::of(1, 4));
-    let held = [
-        open_cached(core, cc, false).unwrap(),
+    // The files of one pack share a descriptor while one is open: the opens that fail are those of
+    // a pack with no handle open.
+    for fh in [
         open_cached(core, cc, false).unwrap(),
         open_cached(core, tool, false).unwrap(),
-    ];
+    ] {
+        core.release(fh);
+    }
     short.store(true, std::sync::atomic::Ordering::SeqCst);
     let header = ino::of(1, 7);
     let log = Logged::default();
@@ -328,12 +331,18 @@ fn a_look_reports_the_descriptors_and_says_the_counts_not_said() {
     };
     assert!(descriptor_series(&rig).is_empty());
     core.look_around();
-    assert_eq!(descriptor_series(&rig), series(2));
+    assert_eq!(descriptor_series(&rig), series(0));
+    short.store(false, std::sync::atomic::Ordering::SeqCst);
+    let held = [
+        open_cached(core, cc, false).unwrap(),
+        open_cached(core, cc, false).unwrap(),
+        open_cached(core, tool, false).unwrap(),
+    ];
     rig.clock.advance(Duration::from_millis(SAY_EVERY_MS - 1));
-    core.release(held[0]);
-    core.release(held[1]);
     core.look_around();
     assert_eq!(descriptor_series(&rig), series(1));
+    core.release(held[0]);
+    core.release(held[1]);
     rig.clock.advance(Duration::from_millis(1));
     core.look_around();
     assert_eq!(descriptor_series(&rig), series(1));
@@ -346,7 +355,7 @@ fn a_look_reports_the_descriptors_and_says_the_counts_not_said() {
         [
             format!(
                 "tierstore fs: cannot open /include/a.h in the tree {root} (number 1): the blob \
-                 {header_blob} of 6 bytes from packs/one @ {header_at}: no descriptor: Too many \
+                 {header_blob} of 6 bytes from cas/pack/one @ {header_at}: no descriptor: Too many \
                  open files (os error 24) (after 1 fills)"
             ),
             format!(

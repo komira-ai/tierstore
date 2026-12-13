@@ -4,10 +4,10 @@
 //!
 //! The core's fills reach the [`Upstream`] as the cache's reads of it: a fill of a manifest is the
 //! cache's HEAD of `cas/l/<sha256>` (then its GET), and a fill of a blob the cache's GET of the
-//! blob's bytes in the pack (or of `cas/l/<sha256>`, for a file that is not packed). The upstream
+//! blob's bytes in the pack. A file that is not packed has no source to read it from. The upstream
 //! keeps each in the words the core asks it with ([`Upstream::asked`]), paces them where a test
-//! asks it to, and fails those a test names. What the core asks of the cache alone (pins,
-//! placements, reports) is the cache's, and a test looks at the cache ([`Rig::node`]).
+//! asks it to, and fails those a test names. What the core asks of the cache alone
+//! (placements, reports) is the cache's, and a test looks at the cache ([`Rig::node`]).
 
 use std::collections::HashMap;
 #[cfg(target_os = "linux")]
@@ -30,20 +30,22 @@ use std::time::Duration;
 use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
 use sha2::{Digest as _, Sha256};
 use tierstore_testkit::dir::TestDir;
-use tokio::runtime::Runtime;
+use tokio::runtime::{Handle, Runtime};
 
-use crate::{Backend, Clock, Mono, TestClock};
+use crate::{Backend, ByteRange, Clock, Error, Mono, TestClock, TreeDigest, flatten};
 
 use super::backing::Guard;
 use super::config::FsSettings;
-use super::core::{Core, Errno, Opened, Settings};
+use super::core::{Core, Errno, Opened, Settings, Unread};
 use super::fills::Calls;
 use super::in_process::InProcess;
 use super::locked;
 use super::table::TreeTable;
 use super::testing_reads::read_path;
+use super::tree::Tree;
 use crate::server::local_cache::large::stack::Stack;
 use crate::server::local_cache::testing::FakeDisk;
+use crate::server::local_cache::trees::{TreeStore, TreesConfig};
 use crate::server::local_cache::{CacheConfig, LocalCache};
 
 pub(in crate::server::treefs) use super::testing_image::{image_bytes, image_named};
@@ -55,7 +57,7 @@ pub(in crate::server) fn sha(bytes: &[u8]) -> String {
 }
 
 /// The key of the pack the packed files of a [`Built`] are in.
-pub(in crate::server) const PACK: &str = "packs/one";
+pub(in crate::server) const PACK: &str = "cas/pack/one";
 
 /// Where the first file of the pack begins: what comes before it is no file's.
 pub(in crate::server) const PACK_START: u64 = 4096;
@@ -63,8 +65,7 @@ pub(in crate::server) const PACK_START: u64 = 4096;
 /// A tree to write.
 #[derive(Clone)]
 pub(in crate::server) enum Node {
-    /// A file; `packed` gives it a source inside the pack [`PACK`], else it is the object
-    /// `cas/l/<sha256>`.
+    /// A file; `packed` gives it a source inside the pack [`PACK`], else it has no source.
     File {
         content: Vec<u8>,
         exec: bool,
@@ -230,7 +231,7 @@ impl Drop for Work {
 const BUDGET: u64 = 1 << 30;
 
 /// The node's cache of `budget` bytes, over an [`Upstream`], in the directory `cache` of `dir`,
-/// opened on `work`.
+/// opened on `work`: it keeps the objects under `cas/`, the pack [`PACK`] among them.
 fn node_cache(cache: &Path, upstream: &Arc<Upstream>, work: &Work, budget: u64) -> LocalCache {
     let mut config = CacheConfig::new(cache, budget, vec![("cas/".to_owned(), true)]);
     crate::server::local_cache::testing::never_expires(&mut config);
@@ -252,6 +253,8 @@ pub(in crate::server) struct Rig {
     pub upstream: Arc<Upstream>,
     /// The node's cache, which the core calls.
     pub node: LocalCache,
+    /// The node's tree store, which the core asks for the spans the files of its trees are.
+    pub trees: TreeStore,
     /// The clock of the core, which only the test moves.
     pub clock: Arc<Mono>,
     pub cache: PathBuf,
@@ -293,11 +296,11 @@ impl Rig {
         }
     }
 
-    /// The node's cache, and no tree store, as a start of the file system calls them.
+    /// The node's cache and tree store, as a start of the file system calls them.
     pub(in crate::server::treefs) fn calls(&self) -> Calls {
         Calls {
             cache: self.node.clone(),
-            trees: None,
+            trees: Some(self.trees.clone()),
             runtime: self.work.handle(),
         }
     }
@@ -314,7 +317,7 @@ impl Rig {
         pause: Arc<dyn Fn(Duration) + Send + Sync>,
     ) -> Arc<InProcess> {
         Arc::new(InProcess::new(
-            (self.node.clone(), None),
+            (self.node.clone(), Some(self.trees.clone())),
             self.work.handle(),
             Duration::from_secs(30),
             pause,
@@ -326,12 +329,13 @@ impl Rig {
     pub(in crate::server::treefs) fn successor(&self) -> Arc<Core> {
         let mut settings = self.core.settings().clone();
         settings.generation += 1;
-        Arc::new(Core::new(
+        let core = Core::new(
             settings,
             self.asks(),
             TreeTable::open(&self.runtime).unwrap(),
             &self.runtime,
-        ))
+        );
+        Arc::new(core)
     }
 }
 
@@ -393,7 +397,7 @@ impl Rig {
     pub(in crate::server) fn second_core(&self) -> Arc<Core> {
         let runtime = self.dir.path().join("run2");
         std::fs::create_dir_all(&runtime).unwrap();
-        Arc::new(Core::new(
+        let core = Core::new(
             Settings {
                 owner: OWNER,
                 cache_path: self.cache.clone(),
@@ -409,7 +413,8 @@ impl Rig {
             self.asks(),
             TreeTable::create(&runtime).unwrap(),
             &runtime,
-        ))
+        );
+        Arc::new(core)
     }
 
     fn made(
@@ -437,13 +442,18 @@ impl Rig {
         let upstream = Arc::new(Upstream::new(built));
         let work = Work::new();
         let node = node_cache(&cache, &upstream, &work, budget);
+        let trees = {
+            let _entered = work.handle().enter();
+            TreeStore::open(node.clone(), TreesConfig::default()).unwrap()
+        };
         let clock = Arc::new(Mono::new());
         let asks = Arc::new(InProcess::new(
-            (node.clone(), None),
+            (node.clone(), Some(trees.clone())),
             work.handle(),
             Duration::from_secs(30),
             Arc::new(|_| {}),
         ));
+        read_manifests(&node, &upstream, work.handle());
         let core = Arc::new(Core::new(
             Settings {
                 owner,
@@ -465,6 +475,7 @@ impl Rig {
             core,
             upstream,
             node,
+            trees,
             clock,
             cache,
             runtime,
@@ -514,6 +525,80 @@ impl FakeKernel {
     pub(in crate::server::treefs) fn id_of(guard: &Guard) -> Option<u32> {
         guard.downcast_ref::<Closes>().map(|closes| closes.id)
     }
+}
+
+/// The tree of the manifests `upstream` holds, from the root `digest`.
+fn tree_of_manifests(upstream: &Upstream, digest: &TreeDigest) -> Result<Tree, Unread> {
+    let built = locked(&upstream.built);
+    let fetch = |wanted: &TreeDigest| {
+        built
+            .manifests
+            .get(&wanted.to_string())
+            .cloned()
+            .ok_or("no such manifest")
+    };
+    match flatten(digest, fetch) {
+        Ok(entries) => Ok(Tree::new(entries)),
+        Err(why) => Err(Unread::Failed(why.to_string())),
+    }
+}
+
+/// What reads the tree of a digest that is no placement's, for the cores of a test.
+pub(in crate::server::treefs) type Reader =
+    Arc<dyn Fn(&Core, &TreeDigest) -> Result<Tree, Unread> + Send + Sync>;
+
+/// Has every core over the cache `node` read, through `upstream`, the trees that are no placement's
+/// (the reader is kept with the cache, `LocalCache::set_hook`, and goes with it): the tests' trees
+/// are trees of manifests, which the production read no longer reads, and none is attached by its
+/// digest but through this reader. As the cache's fill of a tree's root manifest was, the read asks
+/// the upstream (on `runtime`) for `cas/l/<digest>`, which a test may gate or fail
+/// ([`Upstream::asked`]); it then makes the tree of the manifests the upstream's [`Built`] holds. A
+/// root the upstream has no manifest of is the digest of a tree of folder records, read lazily
+/// (`Core::read_lazy`) as the production read does it, as is every tree of an upstream that holds
+/// no manifest; any other failure of the upstream is a failure to read (`EIO`). A test that wants
+/// the production read alone says so on its core (`hooks.plain`).
+pub(in crate::server::treefs) fn read_manifests(
+    node: &LocalCache,
+    upstream: &Arc<Upstream>,
+    runtime: Handle,
+) {
+    let upstream = Arc::clone(upstream);
+    let read = move |core: &Core, digest: &TreeDigest| {
+        // An upstream that holds no tree of manifests (the folder records alone) is read as a
+        // node reads it, through the production read, with no ask for a manifest first.
+        if locked(&upstream.built).manifests.is_empty() {
+            return core.read_lazy(digest);
+        }
+        let key = format!("cas/l/{digest}");
+        // The cache's fill of an object: a HEAD, then the bytes by range.
+        let fetched = {
+            let upstream = Arc::clone(&upstream);
+            // The caller may be a thread of a runtime of its own (a test of the core under
+            // `#[tokio::test]`), which `Handle::block_on` refuses: the fill runs on `runtime` and
+            // the calling thread waits on a plain channel.
+            let (sent, received) = std::sync::mpsc::channel();
+            let key = key.clone();
+            runtime.spawn(async move {
+                let fetched = async {
+                    let meta = upstream.head(&key).await?;
+                    upstream.get(&key, Some(ByteRange::new(0, meta.size))).await
+                };
+                let _ = sent.send(fetched.await);
+            });
+            received.recv().unwrap()
+        };
+        let cannot = |why: &str| format!("cannot fetch manifest {digest}: {why}");
+        match fetched {
+            Ok(bytes) if TreeDigest::of(&bytes) == *digest => {}
+            Ok(_) => return Err(Unread::Failed(cannot("mismatch"))),
+            Err(Error::NotFound(_)) => return core.read_lazy(digest),
+            Err(Error::Unavailable(_)) => return Err(Unread::Failed(cannot("upstream 503"))),
+            Err(other) => return Err(Unread::Failed(cannot(&other.to_string()))),
+        }
+        tree_of_manifests(&upstream, digest)
+    };
+    let reader: Reader = Arc::new(read);
+    node.set_hook(Arc::new(reader));
 }
 
 /// An open of `ino` on `core`: its handle, whether it is cached or answered with an adopted id.
@@ -660,7 +745,7 @@ impl Drop for FakeManager {
 /// ```text
 /// big.bin      packed, 300000 bytes
 /// bin/cc       packed, executable, 3000 bytes
-/// bin/tool     not packed (the object cas/l/<sha256>), 10 bytes
+/// bin/tool     packed, 10 bytes
 /// empty.h      no bytes
 /// include/a.h  packed, 6 bytes
 /// lib          a link to bin
@@ -686,7 +771,7 @@ pub(in crate::server) fn sample() -> Built {
                     Node::File {
                         content: b"tool bytes".to_vec(),
                         exec: false,
-                        packed: false,
+                        packed: true,
                     },
                 ),
             ]),

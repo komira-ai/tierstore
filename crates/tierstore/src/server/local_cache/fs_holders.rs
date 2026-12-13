@@ -1,6 +1,6 @@
 //! What the file system's core tells the cache of the holders it bounds by a count, for the cache's
-//! `/metricz`: the threads of the control socket's connections, of the prefetches and of the
-//! commits of renames, the failures a tree keeps for its attachments, the attachments of runs, the
+//! `/metricz`: the threads of the control socket's connections and of the commits of renames,
+//! the failures a tree keeps for its attachments, the attachments of runs, the
 //! trees in memory and the tree numbers given (`server/treefs/core/holders.rs`,
 //! `server/treefs/core/idle_cap.rs`), and the tables of the put directory
 //! (`server/treefs/put/bounds.rs`).
@@ -11,8 +11,8 @@
 //! - `process`: the id of the mount process (its pid);
 //! - `holder`: which holder;
 //! - `held`: how many it holds now, and `limit`: the most it holds;
-//! - `refused`: since that process started, how many it did not take (a prefetch not started, a
-//!   failure counted and not kept, an attach refused; the control connections and the commits of
+//! - `refused`: since that process started, how many it did not take (a failure counted
+//!   and not kept, an attach refused; the control connections and the commits of
 //!   renames wait at their bound instead, so theirs stays 0): a running total, so that a report that
 //!   was lost loses nothing the next one carries.
 //!
@@ -52,8 +52,6 @@ pub(in crate::server) enum Holder {
     /// counts: `refused` counts the trees taken out of memory with their attachment ended
     /// (`server/treefs/core/idle_cap.rs`).
     ImplicitTreeBytes,
-    /// The prefetches that run, a thread each (`server/treefs/core/prefetch.rs`).
-    PrefetchThreads,
     /// The commits of renames that run, a thread each (`server/treefs/put/space_rename.rs`).
     PutCommits,
     /// The committed names the put directory's store shows, `refused` counting those evicted for
@@ -78,9 +76,6 @@ pub(in crate::server) enum Holder {
     /// The tree numbers the table has given, against the numbers there are: none is taken back,
     /// for a number is an inode number the kernel may hold (`server/treefs/table.rs`).
     TreeNumbers,
-    /// The most pinned blobs one tree in memory records, `refused` counting those not recorded
-    /// (`server/treefs/core/loaded.rs`).
-    TreePins,
     /// The most spans one tree in memory keeps, `refused` counting those not kept
     /// (`server/treefs/core/loaded.rs`).
     TreeSpans,
@@ -98,7 +93,6 @@ impl Holder {
             Self::ControlConnections => "control_connections",
             Self::IdleTreeBytes => "idle_tree_bytes",
             Self::ImplicitTreeBytes => "implicit_tree_bytes",
-            Self::PrefetchThreads => "prefetch_threads",
             Self::PutCommits => "put_commits",
             Self::PutCommitted => "put_committed",
             Self::PutDirs => "put_dirs",
@@ -107,7 +101,6 @@ impl Holder {
             Self::PutStaged => "put_staged",
             Self::TreeHeapBytes => "tree_heap_bytes",
             Self::TreeNumbers => "tree_numbers",
-            Self::TreePins => "tree_pins",
             Self::TreeSpans => "tree_spans",
             Self::TreesInMemory => "trees_in_memory",
         }

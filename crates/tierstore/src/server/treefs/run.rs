@@ -451,13 +451,14 @@ impl Running {
     /// and this process writes no error of the node's requests for them from the hold on. Where it
     /// cannot, the stop waits for each, by its own time, as before (`core/handing.rs`).
     ///
-    /// What asks the node's cache is waited for next, while the readers still serve: the uploads
-    /// of the commits that run now, the unpins of the detaches decided now, and the announcement
-    /// being sent. Each lasts until its deadline while the cache does not answer (it is read-only
-    /// while another process holds the lock of its directory, as at the node's restart), and with
-    /// the readers stopped the mount would answer nothing for that long. A request that takes the lifecycle lock (a lookup that attaches a
-    /// tree) can still wait for the unpins, as a detach decided in the meantime waits for them under
-    /// that lock. What begins after this first wait is waited for after the stop, as before.
+    /// What asks the node's cache is waited for next, while the readers still serve: the uploads of
+    /// the commits that run now, the ends of the holds of the detaches decided now, and the
+    /// announcement being sent. Each lasts until its deadline while the cache does not answer (it
+    /// is read-only while another process holds the lock of its directory, as at the node's
+    /// restart), and with the readers stopped the mount would answer nothing for that long. A
+    /// request that takes the lifecycle lock (a lookup that attaches a tree) can still wait for
+    /// those ends, as a detach decided in the meantime waits for them under that lock. What begins
+    /// after this first wait is waited for after the stop, as before.
     ///
     /// Each step says on stderr how long it took: the successor's start waits for all of them.
     pub(super) fn quiesce(&self) {
@@ -477,7 +478,7 @@ impl Running {
         }
         steps.done("the hand-over's wait for the uploads that run");
         self.core.wait_freeing();
-        steps.done("the hand-over's wait for the unpins");
+        steps.done("the hand-over's wait for the ends of holds");
         let mut parts = locked(&self.parts);
         parts.control.pause();
         parts.serving.stop_reading();
@@ -493,8 +494,8 @@ impl Running {
         // The READs still parked are the successor's too: ended here unanswered, so that none
         // holds the hand-off of the trees and of the cache's write role for its own bound.
         self.core.count_left(parts.serving.leave_parked());
-        // From here the successor numbers trees and owns the pins of this mount: no idle tree is
-        // detached (an unpin of a tree the successor pinned again) until a resume.
+        // From here the successor numbers trees and owns the holds of this mount: no idle tree is
+        // detached (an end of a hold the successor made again) until a resume.
         self.core.hold(true);
         hand_put(&self.core, &self.settings.runtime_dir, true);
         steps.done("the hand-over's stop of the readers");

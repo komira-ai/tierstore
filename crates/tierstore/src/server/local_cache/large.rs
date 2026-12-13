@@ -62,6 +62,7 @@ mod fetch_budget;
 mod fetch_limits;
 pub(in crate::server) mod leftovers;
 mod limits;
+mod pass;
 pub(crate) mod stack;
 pub(crate) mod upstream;
 mod wants_text;
@@ -100,6 +101,8 @@ mod limits_tests;
 mod named_tests;
 #[cfg(test)]
 mod open_bound_tests;
+#[cfg(test)]
+mod pass_tests;
 #[cfg(test)]
 mod placement_holds_tests;
 #[cfg(test)]

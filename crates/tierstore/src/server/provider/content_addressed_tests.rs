@@ -5,13 +5,13 @@
 use super::testing::{READ_ONLY, Rig, list_of, settings, sidecar_of, source};
 use super::{Provider, ProviderError};
 use crate::server::local_cache::pack_testing::Pack;
-use crate::server::local_cache::testing::{Rig as CacheRig, until};
+use crate::server::local_cache::testing::Rig as CacheRig;
 use crate::server::local_cache::trees::{TreeStore, TreesConfig};
 use crate::{ContentAddressed, ContentHash, Op, TreeDigest};
 
 /// Asserts that with the folder `objs/` a tree whose manifest is at `objs/l/<id>` and whose cell
-/// index is at `objs/l2/<id>` is prepared, mounted where the provider places it and filled, read
-/// from its cell index; and that the ref `cas/l/<id>` of the same bytes is refused by name, the
+/// index is at `objs/l2/<id>` is prepared and mounted where the provider places it, placed from its
+/// cell index (read once); and that the ref `cas/l/<id>` of the same bytes is refused by name, the
 /// message naming the folder. Catches a provider that takes only `cas/l/` refs whatever the
 /// folder, or reads the cell index from `cas/l2/`.
 #[tokio::test]
@@ -40,15 +40,9 @@ async fn with_the_folder_objs_a_tree_under_objs_l_mounts() {
         .expect("prepared");
     let path = provider.mount(source("js.1", 0)).await.expect("mounted");
     assert_eq!(path, Rig::path_of("js.1", 0));
-    let located = store
+    store
         .locate_fs(&Rig::place_of("js.1", 0))
         .expect("the tree is placed");
-    until("the tree is read", || {
-        store
-            .placement(&located.placement)
-            .is_some_and(|placement| placement.ready)
-    })
-    .await;
     assert_eq!(rig.calls_on(Op::Get, &index), 1);
     assert_eq!(rig.calls_on(Op::Get, &format!("cas/l2/{id}")), 0);
 }

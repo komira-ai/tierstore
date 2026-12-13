@@ -181,7 +181,7 @@ fn bind(path: &Path) -> Option<Listening> {
 /// Serves `provider` on the socket at `path` until `halt` is notified, as the cache's role says
 /// (see the module): it is looked at again whenever the cache's mode changes, and each
 /// [`REBIND_PAUSE`] while a bind failed or a socket lingers. At the halt the socket is closed (its
-/// calls in flight answered, within [`CALL_WAIT`]) and the reads of files not begun are not made.
+/// calls in flight answered, within [`CALL_WAIT`]).
 pub(in crate::server) async fn serve(
     provider: Provider,
     cache: &LocalCache,

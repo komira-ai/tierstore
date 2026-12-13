@@ -51,18 +51,6 @@
 //! into `obj/` with a create-only link, so a name appears whole or not at all (layout:
 //! [`layout`]). A fill that fails is counted by reason and removed.
 //!
-//! # Fills for the file system
-//!
-//! The file system's core asks for blobs by calling the cache in this process
-//! (`treefs/in_process.rs`): `source` fills a blob that lies inside a larger
-//! upstream object, ranged, as the entry named by `<sha256>` (the entry of the object
-//! `<prefix>l/<sha256>`, of origin `span`), and a whole `<prefix>l/<sha256>`, with the same fetch
-//! as every fill. Those fills have their own permits (`fill_socket_concurrency`) and wait for one
-//! up to `fill_socket_wait`; they never take one of `max_concurrent_fills`, and the S3 path never
-//! takes theirs. There is one table of running fills for both paths: a request for a digest that
-//! has a fill running, whichever path started it, joins it and takes no permit. A cache that does
-//! not hold the lock fills nothing for the core.
-//!
 //! # A read of `get_stream`
 //!
 //! A reader of the fill is given the bytes as the fill writes them (see `stream.rs`): every read
@@ -174,7 +162,6 @@ mod outbox_slot;
 mod pin_set;
 mod pins;
 mod preparations;
-mod queued_reads;
 mod reconcile;
 mod rescan;
 mod revalidate;
@@ -291,6 +278,8 @@ mod testing_disk;
 #[cfg(test)]
 mod testing_gate;
 #[cfg(test)]
+mod testing_pins;
+#[cfg(test)]
 mod tiered_tests;
 #[cfg(test)]
 mod upstream_counts_tests;
@@ -304,7 +293,7 @@ mod write_tests;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -323,11 +312,11 @@ use crate::{
 pub use crate::server::ops::ack::AckLevel;
 pub use cache_config::CacheConfig;
 pub use disk::{Disk, Space, SystemDisk};
-pub(in crate::server) use evict::{Repinning, Room};
+pub(in crate::server) use evict::Room;
 pub use extents::{PartsWant, RangeError, RangePart, RangeWant, Span};
 pub use hold::{Mode, Tick};
 pub use metrics::Counters;
-pub use pins::{PinAnswer, PinError};
+pub use pins::PinAnswer;
 pub use scrub::{Every, SCRUB_MIN_ROUND, SCRUB_RATE, SCRUB_TICK, ScrubPass, Scrubber, Ticker};
 pub use selfcheck::{LocalTierFailure, check_local};
 pub use spans::SpanError;
@@ -341,12 +330,38 @@ use keep::Sent;
 use layout::{Name, name_in};
 use metrics::bump;
 pub(super) use preparations::{Preparations, Preparing, ProviderLimits};
-pub(super) use queued_reads::QueuedReads;
 use revalidate::Verdict;
-pub(super) use source::{Blob, FillError};
-pub(super) use source::{TreeFilled, blob_path, is_list, manifest_path};
 pub(super) use starts::prepare_times::Step as PrepareStep;
 pub(super) use starts::provider_unavailable::Unavailable;
+
+/// The data file the entry by extents of `key` has in the cache directory `root`, there or not.
+#[cfg(test)]
+pub(super) fn ranged_path(root: &Path, key: &str) -> std::path::PathBuf {
+    extents::files::data_of(root, &layout::name_of(key).hex)
+}
+
+#[cfg(test)]
+impl LocalCache {
+    /// Evicts the entry by extents of `key` as the eviction pass does, and says whether it was
+    /// there.
+    pub(super) fn evict_ranged(&self, key: &str) -> bool {
+        self.inner.evict_partial(&layout::name_of(key).hex)
+    }
+}
+
+/// The data file of the entry of `key` in the cache directory `root`: the file a fill of a range
+/// of the object `key` writes the range into (the entry by extents, or the object once it was
+/// filled whole).
+#[cfg(test)]
+pub(super) fn entry_path(root: &Path, key: &str) -> std::path::PathBuf {
+    let hex = layout::name_of(key).hex;
+    let ranged = ranged_path(root, key);
+    if ranged.exists() {
+        ranged
+    } else {
+        layout::data_path(root, &hex)
+    }
+}
 
 /// The most an uncached object may be, for a ranged read of it to fill the whole of it.
 pub const WHOLE_FILL_LIMIT: u64 = 64 << 20;
@@ -457,10 +472,12 @@ pub(super) struct Inner {
     /// Run by a test just before a kept object is put in the index (see `keep`).
     #[cfg(test)]
     before_insert: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// What a test of the file system gave this cache for the cores over it to find
+    /// (`treefs::testing::read_manifests`): kept with the cache it was made for, and gone with it.
+    #[cfg(test)]
+    test_hook: Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
     /// The runs between request and start, and what the mounts report for `/metricz`.
     starts: starts::Starts,
-    /// The room of the reads the mount provider queues (`queued_reads`).
-    queued_reads: Arc<queued_reads::QueuedReads>,
     /// The counts of the mount provider's sources and preparations (`preparations`).
     preparations: Arc<preparations::Preparations>,
     /// The size of the put ingest's queue (`ingest_gauges`).
@@ -469,13 +486,8 @@ pub(super) struct Inner {
     record_budget: Arc<trees::RecordBudget>,
     /// The bounds of the index and what its batches have held (`index_bounds`).
     index_bounds: index_bounds::IndexBounds,
-    /// The slots of the descents of trees the node runs, and what they hold (`source/tree_fill`).
-    tree_fills: source::TreeFills,
     /// Whether a pass of the eviction is running.
     evicting: AtomicBool,
-    /// The starts of mounts of this process that have not yet pinned again what the cache holds
-    /// of their trees ([`LocalCache::defer_eviction`]): while there is one, no pass evicts.
-    repinning: AtomicUsize,
     /// Held for the whole of a pass of the eviction: a pass of the loop that finds it held does
     /// nothing, a pass for room ([`LocalCache::make_room`]) waits for it.
     passes: Mutex<()>,
@@ -506,6 +518,20 @@ pub struct LocalCache {
 }
 
 impl LocalCache {
+    /// Keeps `hook` with this cache, for the cores of a test over it to find
+    /// ([`LocalCache::hook`]).
+    #[cfg(test)]
+    pub(in crate::server) fn set_hook(&self, hook: Arc<dyn std::any::Any + Send + Sync>) {
+        *locked(&self.inner.test_hook) = Some(hook);
+    }
+
+    /// The hook a test gave this cache ([`LocalCache::set_hook`]), if it is a `T`.
+    #[cfg(test)]
+    pub(in crate::server) fn hook<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        let hook = locked(&self.inner.test_hook).clone()?;
+        hook.downcast::<T>().ok()
+    }
+
     /// The settings the cache was opened with.
     #[must_use]
     pub fn config(&self) -> &CacheConfig {
@@ -629,15 +655,14 @@ impl LocalCache {
             observer,
             #[cfg(test)]
             before_insert: Mutex::new(None),
+            #[cfg(test)]
+            test_hook: Mutex::new(None),
             starts: starts::Starts::default(),
-            queued_reads: Arc::default(),
             preparations: Arc::default(),
             ingest_gauges: Arc::default(),
             record_budget: Arc::default(),
             index_bounds: index_bounds::IndexBounds::default(),
-            tree_fills: source::TreeFills::default(),
             evicting: AtomicBool::new(false),
-            repinning: AtomicUsize::new(0),
             passes: Mutex::new(()),
             room: std::sync::OnceLock::new(),
             leftovers: std::sync::OnceLock::new(),

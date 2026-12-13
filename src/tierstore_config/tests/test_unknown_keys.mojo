@@ -11,7 +11,7 @@ from std.ffi import external_call
 from std.os import getenv, makedirs, stat
 from std.testing import assert_equal, assert_false, assert_true
 
-from tierstore_config import CheckRun, HostFacts, check_config_run
+from tierstore_config import CheckRun, HostFacts, RunFlags, check_config_run, load_config
 
 comptime GIB: UInt64 = 1 << 30
 
@@ -141,6 +141,27 @@ def test_a_known_key_is_not_warned() raises:
     assert_equal(run.status, 0)
 
 
+def test_a_retired_trees_key_is_warned_once_and_changes_no_setting() raises:
+    """A file that sets `trees.fill_concurrency`, which the Rust release
+    retired (a preparation reads no file now), loads: exit 0, nothing on
+    standard output, the one warning line on standard error, and the setting
+    is not held, so the key changes nothing; a value the key's old range
+    refused (0) loads too. Catches a retired key still read, or refused."""
+    for value in ["3", "0"]:
+        var dir = _node_dir(String("unknown-retired-", value))
+        var file = _node(dir, "", String("\n[trees]\nfill_concurrency = ", value, "\n"))
+        var run = _check(file, _host(dir))
+        assert_equal(
+            run.stderr,
+            "tierstore: config key trees.fill_concurrency is not known to this release and is ignored\n",
+        )
+        assert_equal(run.stdout, "")
+        assert_equal(run.status, 0)
+        var settings = load_config(file, _host(dir), RunFlags.none()).settings.copy()
+        assert_false(settings.has("trees.fill_concurrency"))
+        assert_equal(settings.number("trees.max_placements"), UInt64(1024))
+
+
 def test_no_warning_is_printed_when_the_file_is_refused() raises:
     """An unknown key in a file that is refused for another reason: only the
     refusal is printed, as the Rust release prints it. Catches warnings
@@ -160,4 +181,5 @@ def main() raises:
     test_each_unknown_key_is_warned_once_in_sorted_order()
     test_a_key_of_two_entries_is_warned_once()
     test_a_known_key_is_not_warned()
+    test_a_retired_trees_key_is_warned_once_and_changes_no_setting()
     test_no_warning_is_printed_when_the_file_is_refused()

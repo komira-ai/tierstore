@@ -8,34 +8,31 @@
 //! The agent of jobscheduler on the node hands a job's source to the provider as soon as it has the
 //! job, and the provider makes the source's tree local while the agent readies the container:
 //!
-//! - **`Prepare(source, ref)`** checks the ref, which must be the key of a tree list
-//!   (`<prefix>l/<64 hex>`, `<id>` the tree id), and answers at once. In the background it reads
-//!   the tree's L2 sidecar `<prefix>l2/<id>` (`docs/design/fetch-cache-serve.md`, 3.5) through the
-//!   cache, checks it whole and that its version 2 projection hashes to the id, keeps that list as
-//!   the tree of exactly its entries, and places it in the tree store at the path of the source
-//!   under the mount of `tierstore fs` (module `names`). A sidecar of a version it does not read is
-//!   refused with `ListVersionUnsupported` (`tree list not supported: <reason>`) and counted. A
-//!   tree with no sidecar is placed from the list at the ref, as the release before the sidecar
-//!   placed every tree (version 1, [`parse_tree_list`](crate::parse_tree_list), or version 2,
-//!   [`TreeListV2`](crate::TreeListV2), told apart by their first bytes, each checked to hash to
-//!   the id), and counted. It reads the bytes of every file into the cache (a version 2 list's as
-//!   the walk of the list meets them, before the tree is placed; a version 1 list's once it is
-//!   placed), at most `trees.fill_concurrency` files at once across the node, each with the call
-//!   an open of the mount makes for it (`TreeStore::fetch_span`), so that an open of a file still
-//!   being read waits for that one read instead of starting another. With
-//!   `trees.prepare_prefetch = "none"` it reads no file and pins nothing: each file is read on its
-//!   first open. A tree whose roots (`<prefix>roots/<id>/`) are all times gets the root of its
-//!   placement's lease end before it is answered placed, and one whose every root is past is
-//!   refused, `tree <id> has expired` (module `roots`).
+//! - **`Prepare(source, ref)`** checks the ref, which must be the key of a tree's older manifest
+//!   format (`<prefix>l/<64 hex>`, `<id>` the tree id), and answers at once. In the background it
+//!   reads the tree's manifest `<prefix>l2/<id>` (`docs/design/fetch-cache-serve.md`, 3.5) through
+//!   the cache, checks it whole and that its version 2 projection hashes to the id, keeps that
+//!   projection as the tree of exactly its entries, and places it in the tree store at the path of
+//!   the source under the mount of `tierstore fs` (module `names`). A manifest of a version it
+//!   does not read is refused with `ListVersionUnsupported` (`tree list not supported: <reason>`)
+//!   and counted. A tree with no manifest at that key is placed from the older manifest format at
+//!   the ref, as the release before the manifest placed every tree (version 1,
+//!   [`parse_tree_list`](crate::parse_tree_list), or version 2, [`TreeListV2`](crate::TreeListV2),
+//!   told apart by their first bytes, each checked to hash to the id), and counted. It reads no
+//!   file of a tree so placed, and pins nothing, whatever `trees.prepare_prefetch` says: each file
+//!   is read on its first open. A tree whose roots (`<prefix>roots/<id>/`) are all times gets the
+//!   root of its placement's lease end before it is answered placed, and one whose every root is
+//!   past is refused, `tree <id> has expired` (module `roots`).
 //! - **`Mount(source)`** answers the tree's directory once it is placed (its files may still be
 //!   filling), with how long the preparation took from the `Prepare` that began it and each step
 //!   of it (`MountResponse.prepare_ms` and `prepare_steps`, module `timings`; none for a tree this
 //!   process did not place), or `UNAVAILABLE` "not ready" after [`MOUNT_WAIT`], and the agent asks
-//!   again; a ref the provider cannot use (a sidecar refused, no sidecar and no list or a list
-//!   refused, a tree the store refuses) is `FAILED_PRECONDITION` with the reason. A `Mount` that
-//!   answers the directory renews the placement's lease to `trees.ttl_max` from then, so a source
-//!   mounted again within its lease stays placed, also while idle, and writes the root of the new
-//!   lease end of a tree whose roots are all times, on a task that tries it again (module `roots`).
+//!   again; a ref the provider cannot use (a manifest refused, no manifest and no older format or
+//!   one refused, a tree the store refuses) is `FAILED_PRECONDITION` with the reason. A `Mount`
+//!   that answers the directory renews the placement's lease to `trees.ttl_max` from then, so a
+//!   source mounted again within its lease stays placed, also while idle, and writes the root of
+//!   the new lease end of a tree whose roots are all times, on a task that tries it again (module
+//!   `roots`).
 //! - **`Release(source)`** stops the source's reads and removes its placement at once, ending
 //!   the hold `tierstore fs`'s mount took on it at a lookup, so that it no longer counts toward
 //!   `trees.max_placements`. A tree in the mount's memory keeps serving its open files and
@@ -62,19 +59,18 @@
 //! (`local_cache/prepare_times.rs`).
 //!
 //! On a cache node with a read path (over an S3 cold store, `[cache]`'s or its local cache's), a
-//! tree placed from its L2 sidecar
-//! is served from it instead of the reads above (module `serving`, `local_cache::served`): its
+//! tree placed from its manifest is served from it (module `serving`, `local_cache::served`): its
 //! packs are held (through the mount protocol on Linux, in this process for the NFS front on
 //! macOS), `Prepare` asks the planner's runs of the fetch engine at class `prepare` (none with
 //! `trees.prepare_prefetch = "none"`, where the first `Mount` opens the tree), its files are read
 //! in the node's mount through the tree's post-read recheck, and when its fill is lost every source
-//! that holds it is failed with
-//! the cause `tree-lost`, which the next `Mount` of each answers `UNAVAILABLE` with, and the source
-//! is prepared again. A tree the evictor's admission refuses is not placed: its `Mount` answers
-//! `UNAVAILABLE` with the reason.
+//! that holds it is failed with the cause `tree-lost`, which the next `Mount` of each answers
+//! `UNAVAILABLE` with, and the source is prepared again. A tree the evictor's admission refuses is
+//! not placed: its `Mount` answers `UNAVAILABLE` with the reason.
 //!
-//! A tree placed from its list for want of a sidecar is remembered (module `missing`, at most 4096
-//! trees): a preparation of it again reads its list at once and asks for no sidecar.
+//! A tree placed from an older manifest format for want of a manifest is remembered (module
+//! `missing`, at most 4096 trees): a preparation of it again reads that format at once and asks for
+//! no manifest.
 //!
 //! The trees are served by the `fs` interface of the node's file, in this process, and the load
 //! refuses a file with a `mount-provider` entry and no `fs` entry (`tierstore fs` is no longer a
@@ -87,34 +83,29 @@
 //! `tierstore_provider_unavailable_total{reason}` (`local_cache/provider_unavailable.rs`).
 //!
 //! The log says what a `Mount` waits on (module `waits`): a `Mount` still waiting after 5 s, and
-//! one answered "not ready", with what its source's preparation does (asks for its list's size,
-//! waits for its list's admission at a place in the queue, reads the tree's list, checks and places
-//! the tree, opens its session) and for how long, and the numbers of the tree lists (the bytes held
-//! of the budget, the preparations by what they do and those waiting for admission, each with the
-//! age of the oldest; module `lists`); a `Mount`
-//! refused, and a call answered `UNAVAILABLE` for any other reason, with the reason. Each
-//! condition has one line at most every 30 s on the cache's clock, which says how many of it were
-//! not said since the line before.
+//! one answered "not ready", with what its source's preparation does (asks for its manifest's size,
+//! waits for its admission at a place in the queue, reads the tree's manifest, checks and places
+//! the tree, opens its session) and for how long, and the numbers of the manifests held (the bytes
+//! held of the budget, the preparations by what they do and those waiting for admission, each with
+//! the age of the oldest; module `lists`); a `Mount` refused, and a call answered `UNAVAILABLE` for
+//! any other reason, with the reason. Each condition has one line at most every 30 s on the cache's
+//! clock, which says how many of it were not said since the line before.
 //!
-//! Every call is idempotent by its source. A read of a file's bytes has a bound,
-//! `params.fetch_timeout`; a read that passes it fails that file (an open reads it again). A
-//! preparation's calls of the store (the sidecar or the list, the roots) have none of their own:
-//! each is bounded by the store's client (its `request_timeout`), and the reads end at once when
-//! their source is released. So a slow store leaves the `Mount`s "not ready" while the agent
-//! asks, and a call the store fails fails the preparation, which the next `Mount` starts again
-//! (module `prepare`).
+//! Every call is idempotent by its source. A preparation's calls of the store (the manifest, in the
+//! format it has, and the roots) have no bound of their own: each is bounded by the store's client
+//! (its `request_timeout`), and the reads end at once when their source is released. So a slow
+//! store leaves the `Mount`s "not ready" while the agent asks, and a call the store fails fails the
+//! preparation, which the next `Mount` starts again (module `prepare`).
 //! A placement lasts `trees.ttl_max` from its preparation, or from the last `Mount` that answered
 //! its directory, unless it is released, so a source an agent never released goes in its turn.
 
 pub(in crate::server) mod check;
 pub(super) mod config;
-mod groups;
 mod listener;
 mod lists;
 mod missing;
 mod names;
 mod prepare;
-mod queued;
 mod roots;
 mod service;
 mod serving;
@@ -134,8 +125,6 @@ mod check_tests;
 mod check_upstream_tests;
 #[cfg(test)]
 mod content_addressed_tests;
-#[cfg(test)]
-mod groups_tests;
 #[cfg(test)]
 mod handed_tests;
 #[cfg(all(test, target_os = "linux"))]
@@ -208,7 +197,9 @@ pub(super) use sources::Provider;
 /// The mount of `tierstore fs` when the interface does not say: `fs.mountpoint`'s default.
 pub(super) const DEFAULT_MOUNTPOINT: &str = "/run/tierstore/fs";
 
-/// How long one read of a file's bytes may take when the interface does not say.
+/// The bound of one call of the store that the tests' waits are made against: the 60 s of a
+/// node's `fs.fetch_timeout` when its file does not say.
+#[cfg(test)]
 pub(super) const DEFAULT_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How long a `Mount` waits for its tree before it answers "not ready": below the 30 s the contract
@@ -243,8 +234,6 @@ pub(super) struct ProviderFlags {
     pub socket: PathBuf,
     /// The mount of the node's file system, under which a source's directory is answered.
     pub mountpoint: PathBuf,
-    /// How long one read of a file's bytes may take.
-    pub fetch_timeout: Duration,
     /// Whether this process serves the file system at `mountpoint`: the node's file has an `fs`
     /// interface, which every file that loads with a provider has (the load refuses one without).
     /// A provider whose flag is clear answers every `Prepare` and `Mount` `UNAVAILABLE`.

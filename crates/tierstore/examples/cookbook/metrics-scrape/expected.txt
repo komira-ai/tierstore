@@ -1,0 +1,16 @@
+GET /healthz: 200 "ok"
+GET /readyz: 200 "ready"
+put greeting.txt: 21 bytes
+get greeting.txt: 21 bytes
+get greeting.txt: 21 bytes
+get missing.txt: NoSuchKey
+GET /metricz: 200
+tierstore_hits_total{tier="hot",op="get"} 2
+tierstore_misses_total{tier="hot",op="get"} 1
+tierstore_reads_total{tier="hot",op="get"} 3
+tierstore_bytes_served_total{tier="hot"} 42
+tierstore_hits_total{tier="cold",op="get"} 0
+tierstore_misses_total{tier="cold",op="get"} 1
+tierstore_s3_put_failures_total{reason="exists"} 0
+tierstore_s3_put_failures_total{reason="upstream"} 0
+tierstore_build_info: present
