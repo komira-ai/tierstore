@@ -17,7 +17,7 @@ use tokio::task::JoinHandle;
 
 use super::Fencing;
 use crate::faulty::{FaultyBackend, Op};
-use crate::outbox_copier::{Claimed, DropError, Kept, KeptRecord, Passed, Seq};
+use crate::outbox_copier::{DropError, Kept, KeptRecord, Passed, Seq};
 use crate::server::local_cache::testing::wait_until;
 use crate::server::outbox::claims::{Asked, ClaimError, Claims, claim_key};
 use crate::server::outbox::files::{LaneFiles, LaneName};
@@ -333,7 +333,7 @@ async fn a_plain_put_that_meets_a_higher_generation_is_fenced_and_kept() {
             higher: 3,
         },
     };
-    assert_eq!(n.kept(), [fenced.clone()]);
+    assert_eq!(n.kept(), std::slice::from_ref(&fenced));
     let lost = LostRecord {
         seq,
         key: "wb/t1/k".to_owned(),
@@ -372,7 +372,7 @@ async fn a_plain_put_that_meets_a_higher_generation_is_fenced_and_kept() {
     wait_until("the record behind it passed", || n.unpassed() == 1).await;
     assert_eq!(store.get("wb/t1/k", None).await.unwrap(), "newest");
     assert_eq!(store.head("wb/t1/k").await.unwrap().generation, Some(4));
-    assert_eq!(n.kept(), [fenced.clone()]);
+    assert_eq!(n.kept(), std::slice::from_ref(&fenced));
 
     assert_eq!(n.drop_kept(seq).unwrap(), fenced);
     assert_eq!(n.unpassed(), 0);

@@ -24,7 +24,7 @@ use crate::{
 use super::layout::{data_path, name_of};
 pub(in crate::server) use super::testing_disk::{FakeDisk, Quirk};
 use super::testing_gate::Waiting;
-pub(in crate::server) use super::testing_gate::{BlockingGate, Classes, MidBody, StageCreates};
+pub(in crate::server) use super::testing_gate::{BlockingGate, Classes, MidBody};
 use super::{CacheConfig, LocalCache};
 
 /// What a listing of a directory tree says of one entry.

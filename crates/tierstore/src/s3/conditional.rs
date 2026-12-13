@@ -14,7 +14,7 @@
 //! `x-amz-meta-write-token`, create-only or on the tag. A body of unknown length is collected first
 //! by both, as [`Backend::put_stream_digested`]'s is.
 
-use objstore_s3::ObjectStoreError;
+use objstore_s3::{ObjectStore as _, ObjectStoreError};
 
 use super::{S3Backend, map_error, object_key, quoted, streamed, unquoted};
 use crate::{Error, PartBody, PutCondition};
