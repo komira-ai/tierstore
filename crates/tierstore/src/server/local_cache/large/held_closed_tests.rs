@@ -64,7 +64,7 @@ fn closed_whole(stack: &Stack, key: &str, mib: u64) -> PathBuf {
         .path(FileKind::Data);
     std::fs::write(&data, vec![1_u8; usize::try_from(mib * MIB).unwrap()]).unwrap();
     drop(entry);
-    assert_eq!(stack.served().let_go_past(0, usize::MAX), 1);
+    assert_eq!(stack.store().let_go_unused_past(0, usize::MAX).unwrap(), 1);
     data
 }
 
