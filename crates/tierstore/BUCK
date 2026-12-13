@@ -1,6 +1,6 @@
 load("@buildrules//rules/docs:defs.bzl", "doc_examples", "docs_site")
 load("//:buildrules.bzl", "cargo_package")
-load("//:program.bzl", "program")
+load("//:program.bzl", "program", "program_name_test")
 load("//:skill_in_dist.bzl", "skill_in_dist")
 
 # What this package reads beyond src/, tests/ and build.rs, which a Buck2 action sees only when
@@ -105,7 +105,9 @@ _COOKBOOK = [
 # (skills/tierstore/skill.md, docs.toml's `[skill]`), the bundle of the skill (`:docs_skill`, `skillbundle assemble`) and the site built
 # behind them with the bundle under skills/, `:docs` (buildrules' rules/docs/README.md, "docs_site"). The tool `tierstore` on the PATH of
 # every block is the node built from this commit; the runner `tierstore-config` loads each TOML block as a start loads it; `sh` blocks
-# run in buildrules' busybox. The farm lane builds `:docs`, `:docs_check_dist` and `:bundle_in_dist_equals_assembled_tree`
+# run in buildrules' busybox. `cli` makes `:docs_cli`, the command reference of that tool from its `--help` (docs.toml's `[api] cli`),
+# which `:docs` puts at /reference/cli/ and the skill's bundle at references/cli.md; with no `cli_commands`, its commands are found from
+# the helps. The farm lane builds `:docs`, `:docs_check_dist`, `:bundle_in_dist_equals_assembled_tree` and `:cli_reference`
 # (.github/workflows/farm.yml, the root BUCK's `docs`).
 docs_site(
     name = "docs",
@@ -117,6 +119,7 @@ docs_site(
     example_roots = ["config-examples", "examples/cookbook"],
     pages = glob(["docs/**/*.md", "skills/**/*.md"]),
     skill = True,
+    cli = "tierstore",
     visibility = ["PUBLIC"],
 )
 
@@ -134,6 +137,18 @@ doc_examples(
         "$(location :tierstore_bin)",
     ] + ["crates/tierstore/" + f for f in glob(["config-examples/*/check.sh"])],
     exec_compatible_with = ["buildrules//platforms:linux", "buildrules//platforms:x86_64"],
+)
+
+# The check of the command reference `:docs` puts at /reference/cli/ (crates/tierstore-docs): each command of the page cli_reference
+# wrote is run as `tierstore <words> --help`, and its help must be the one the page holds, byte for byte. The marker exists only when
+# every one matched; `//:docs` builds it.
+doc_examples(
+    name = "cli_reference",
+    srcs = ["docs.toml"],
+    run = ":cli_check",
+    args = ["$(location :docs_cli)", "$(location :tierstore_bin)"],
+    exec_compatible_with = ["buildrules//platforms:linux", "buildrules//platforms:x86_64"],
+    visibility = ["PUBLIC"],
 )
 
 # The skill's bundle as the site carries it: `skills/` of `:docs` holds exactly the tree and tarball `:docs_skill` assembled, byte for
@@ -165,11 +180,28 @@ skill_in_dist(
 ]
 
 # The programs the site binds, each one binary with RunInfo (program.bzl): the node (crates/tierstore-node, the `tierstore` binary with
-# the `server` feature), the runner of the TOML blocks, the test of the example files and the test of the cookbook (crates/tierstore-docs).
+# the `server` feature, under the name `tierstore`, which clap's usage line of a start takes from the path it is run by), the runner of
+# the TOML blocks, the test of the example files, the check of the command reference and the test of the cookbook (crates/tierstore-docs).
 program(
     name = "tierstore_bin",
     bins = "//crates/tierstore-node:bin",
     main = "tierstore-node",
+    exe_name = "tierstore",
+)
+
+# `:tierstore_bin` is a copy of the node named `tierstore` (its `exe_name`), so that clap's usage lines on the command reference say
+# `tierstore`: its one output has that name, and run through its RunInfo it prints `tierstore <version>` for `--version`.
+program_name_test(
+    name = "tierstore_bin_is_named_tierstore",
+    program = ":tierstore_bin",
+    want = "tierstore",
+    visibility = ["PUBLIC"],
+)
+
+program(
+    name = "cli_check",
+    bins = "//crates/tierstore-docs:bin",
+    main = "tierstore-docs-cli",
 )
 
 program(

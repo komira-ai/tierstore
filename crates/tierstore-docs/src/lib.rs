@@ -15,6 +15,9 @@
 //!   the node `TIERSTORE` as the one `tierstore` on its `PATH`, and what it prints (stdout and
 //!   stderr as they came) and then its exit status must equal the [`EXPECTED`] file beside it,
 //!   written by hand. It prints each difference on stderr and exits 1 if there is one.
+//! - [`cli::cli_reference`] (`tierstore-docs-cli PAGE EXE`) is the check of the command reference
+//!   the build writes from the `--help` of `tierstore` (the `doc_examples` target
+//!   `cli_reference`): the help of each command of the page must be the one the program prints.
 //! - [`cookbook()`] (`tierstore-docs-cookbook NODE PAGE DIR`) is the test of one example of the
 //!   cookbook (`crates/tierstore/examples/cookbook`, the `doc_examples` targets `cookbook_*`): the
 //!   node `NODE` started on the node file of the page `PAGE` (and, where that file reads a bucket
@@ -31,6 +34,7 @@ use std::path::Path;
 
 use tierstore::server::cli::Cli;
 
+pub mod cli;
 mod cookbook;
 
 pub use cookbook::cookbook;

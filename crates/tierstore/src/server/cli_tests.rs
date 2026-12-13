@@ -17,8 +17,8 @@ use crate::server::{AccessKey, Drained};
 
 use super::super::cli_serve::cut_note;
 use super::{
-    Args, Cli, InvalidFlags, S3Client, S3Flags, build, commands, exit_status, open_tier,
-    parse_duration, probe_run_id, read_key, share, tier,
+    Args, COMMANDS_HELP, Cli, InvalidFlags, S3Client, S3Flags, build, commands, exit_status,
+    open_tier, parse_duration, probe_run_id, read_key, share, tier,
 };
 
 #[path = "cli_tests/blocking.rs"]
@@ -255,4 +255,35 @@ fn the_commands_are_the_start_and_then_the_verbs_clap_parses() {
     for command in all {
         command.debug_assert();
     }
+}
+
+/// Asserts that `tierstore --help` ends with a `Commands:` block that lists each verb clap parses,
+/// in the order of [`commands`], by its name and its `about`, in clap's layout (two spaces, the
+/// name padded to the longest and two spaces more, the `about`), so that the build's command
+/// reference finds every verb from the help. Catches a verb added to the binary and not to the
+/// help (its page would be missing from the reference), a verb renamed in one place, and an
+/// `about` changed in one place.
+#[test]
+fn the_help_of_a_start_lists_every_verb_clap_parses() {
+    let verbs: Vec<(String, String)> = commands()
+        .iter()
+        .skip(1)
+        .map(|command| {
+            let name = command.get_bin_name().unwrap_or_default();
+            let about = command.get_about().map(ToString::to_string);
+            (
+                name.strip_prefix("tierstore ").unwrap_or(name).to_owned(),
+                about.unwrap_or_default(),
+            )
+        })
+        .collect();
+    let width = verbs.iter().map(|(name, _)| name.len()).max().unwrap_or(0);
+    let mut expected = String::from("Commands:\n");
+    for (name, about) in &verbs {
+        expected.push_str(&format!("  {name:<width$}  {about}\n"));
+    }
+    expected.push_str("\nEach command answers `tierstore <command> --help`.");
+    assert_eq!(COMMANDS_HELP, expected);
+    let help = Args::command().render_long_help().to_string();
+    assert!(help.trim_end().ends_with(COMMANDS_HELP), "{help}");
 }
