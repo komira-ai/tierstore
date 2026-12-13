@@ -715,11 +715,7 @@ impl Outbox {
             key: key.to_owned(),
             group: behind.header_group(),
             declared_len: len,
-            generation: if crate::GENERATIONS {
-                slot.gate.generation()
-            } else {
-                0
-            },
+            generation: slot.gate.generation(),
         };
         let lanes = self.lanes().await?;
         let begun = Arc::clone(&lanes);
@@ -759,11 +755,7 @@ impl Outbox {
             key: key.to_owned(),
             group: behind.header_group(),
             declared_len: None,
-            generation: if crate::GENERATIONS {
-                slot.gate.generation()
-            } else {
-                0
-            },
+            generation: slot.gate.generation(),
         };
         let lanes = self.lanes().await?;
         let begin = header.clone();

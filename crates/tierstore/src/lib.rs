@@ -156,10 +156,6 @@
 
 #![forbid(unsafe_code)]
 
-/// Whether records and writes carry the generation of their claim (write-behind ownership 5.1 to
-/// 5.3). Off in this commit, which lands the tests of the fence before the change that turns it on.
-pub(crate) const GENERATIONS: bool = false;
-
 mod backend;
 #[cfg(feature = "server")]
 mod blocking;

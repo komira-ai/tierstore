@@ -254,9 +254,6 @@ pub(in crate::server) async fn delete_through(
 impl Server {
     /// The claim this node's outbox holds on the claimable prefix of `key`, if it holds a live one.
     pub(super) fn claimant(&self, key: &str) -> Option<Claimant> {
-        if !crate::GENERATIONS {
-            return None;
-        }
         Claimant::of(self.outbox()?, key)
     }
 }

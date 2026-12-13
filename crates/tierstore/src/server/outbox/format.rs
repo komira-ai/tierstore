@@ -150,7 +150,7 @@ impl Header {
             b.extend_from_slice(&(name.len() as u16).to_le_bytes());
             b.extend_from_slice(name.as_bytes());
         }
-        if crate::GENERATIONS && self.generation != 0 {
+        if self.generation != 0 {
             b.extend_from_slice(&self.generation.to_le_bytes());
         }
         let rest = (b.len() - HEADER_PREFIX_BYTES) as u32;
@@ -220,11 +220,7 @@ fn fields_v1(kind: u8, r: &mut Reader<'_>) -> Option<Header> {
     let group = r.name()?;
     // A record written before the field, or under no claim, ends at the group: fewer than 8 bytes
     // after it read as no generation, and never fail the header.
-    let generation = if crate::GENERATIONS {
-        r.u64().unwrap_or(0)
-    } else {
-        0
-    };
+    let generation = r.u64().unwrap_or(0);
     Some(Header {
         kind: if kind == KIND_PUT {
             Kind::Put

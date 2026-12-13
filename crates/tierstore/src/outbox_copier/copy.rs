@@ -39,23 +39,18 @@ pub(super) async fn attempt(
     bodies: &dyn Bodies,
     record: &Record,
 ) -> Attempt {
-    if crate::GENERATIONS
-        && record.generation > 0
+    if record.generation > 0
         && let Some(claimed) = claimed
     {
         claimed.before_copy(&record.key, record.generation).await;
     }
     match record.action {
-        Action::Delete if crate::GENERATIONS && record.generation > 0 => {
-            delete_rounds(upstream, heads, record).await
-        }
+        Action::Delete if record.generation > 0 => delete_rounds(upstream, heads, record).await,
         Action::Delete => match upstream.delete(&record.key).await {
             Ok(()) | Err(Error::NotFound(_)) => Attempt::Passed(Passed::Deleted),
             Err(error) => refused_or_retried(error),
         },
-        Action::Put(put)
-            if put.mode == WriteMode::Replace && crate::GENERATIONS && record.generation > 0 =>
-        {
+        Action::Put(put) if put.mode == WriteMode::Replace && record.generation > 0 => {
             put_rounds(upstream, heads, bodies, record, put).await
         }
         Action::Put(put) => put_copy(upstream, bodies, record, put).await,
@@ -107,7 +102,7 @@ async fn put_copy(
         Err(attempt) => return attempt,
     };
     let sent = match put.mode {
-        WriteMode::Create if crate::GENERATIONS && record.generation > 0 => upstream
+        WriteMode::Create if record.generation > 0 => upstream
             .put_stream_generation(
                 key,
                 Some(put.len),

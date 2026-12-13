@@ -118,11 +118,10 @@ impl LocalCache {
         let store = Arc::clone(&self.inner.upstream);
         // A prefix with claim segments needs the upstream to do what the claims and the fence of
         // generations rest on: asked once, on the same store, before anything is opened.
-        if crate::GENERATIONS
-            && settings
-                .open
-                .iter()
-                .any(|open| open.claim_segments.is_some())
+        if settings
+            .open
+            .iter()
+            .any(|open| open.claim_segments.is_some())
             && let Some(state) = &settings.state_prefix
         {
             let key = format!("{state}probe/{}", settings.node);
