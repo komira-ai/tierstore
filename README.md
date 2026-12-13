@@ -184,7 +184,8 @@ Where the machine has drives for a hot tier of their own, the file can have all 
 - Design documents are in [docs/design](docs/design). The read path of cache nodes (per-cell pack fetch, the `tsfuse`
   mount) and the storage tier behind it (a replicated NVMe hot tier and an erasure-coded hard-drive cold tier on storage
   nodes) are designed in [fetch-cache-serve.md](docs/design/fetch-cache-serve.md); it is proposed and not built.
-- The same guide is on the website under `crates/tierstore/site`.
+- The same guide is the website, tierstore.dev: `crates/tierstore/docs.toml` names its pages, and
+  `//crates/tierstore:docs` builds it.
 
 ## Contributing
 

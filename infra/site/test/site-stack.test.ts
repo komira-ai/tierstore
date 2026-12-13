@@ -1,7 +1,4 @@
-import * as fs from 'fs';
-import * as path from 'path';
 import * as vm from 'vm';
-import * as ts from 'typescript';
 import { App } from 'aws-cdk-lib';
 import { Match, Template } from 'aws-cdk-lib/assertions';
 import * as c from '../lib/config';
@@ -180,12 +177,11 @@ describe('cloudfront', () => {
     });
   });
 
-  test('the Content-Security-Policy is the one in crates/tierstore/site/served-policy.ts', () => {
-    const file = path.resolve(__dirname, '../../../crates/tierstore/site/served-policy.ts');
-    const js = ts.transpileModule(fs.readFileSync(file, 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText;
-    const sandbox: { exports: Record<string, unknown> } = { exports: {} };
-    vm.runInNewContext(js, sandbox);
-    expect(sandbox.exports.CONTENT_SECURITY_POLICY).toBe(CONTENT_SECURITY_POLICY);
+  test('the Content-Security-Policy allows scripts and styles of its own origin alone', () => {
+    expect(CONTENT_SECURITY_POLICY).toBe(
+      "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; base-uri 'none'; " +
+        "form-action 'none'; frame-ancestors 'none'; object-src 'none'",
+    );
     expect(CONTENT_SECURITY_POLICY).not.toContain('connect-src');
     expect(CONTENT_SECURITY_POLICY).not.toContain('unsafe-inline');
   });
