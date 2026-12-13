@@ -302,10 +302,10 @@ Prepare on: the cells Prepare asks for are held before they arrive. With `none`,
 opens the session and takes the holds. One session serves every source of a tree, so there is no
 transfer from Prepare to `Mount`, and no gap. A hold never ends "when the ensure has finished".
 
-**A fill with no hold.** A fill of the engine on a pack that no session holds takes a hold of the
-entry (not of groups) while its parts are in flight, released when the fill ends, as the range
-fills' `Holding` does (released in `Drop`). Its cells are already counted on the disk, so it
-charges nothing more.
+**A fill with no hold.** A fill of the engine takes a hold of its pack's entry (not of groups)
+from the open of the entry until the engine forgets the fill (a lost fill until `lost_ttl` forgets
+it), released in `Drop` as the range fills' `Holding` is. Its cells are already counted on the
+disk, so it charges nothing more.
 
 **A hold ends with its holder, once, and on nothing else:**
 

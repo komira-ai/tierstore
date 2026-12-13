@@ -140,7 +140,7 @@ pub(in crate::server) struct ServedParts {
     /// The cold store the engine reads: what the objects of a tree of folder records are located
     /// in ([`ServedTrees::objects`]).
     pub upstream: Arc<dyn Upstream>,
-    /// The admission of the read path's evictor, which a session reserves its bytes from.
+    /// The admission of the read path's evictor, which an object session reserves its bytes from.
     pub admission: Admission,
     /// The fetch families of `/metricz`.
     pub fetch: Arc<Fetch>,
@@ -257,7 +257,7 @@ struct Known {
     /// served read is timed from.
     prepared_ms: u64,
     /// Held while a session of the tree is being opened, so two sources of the tree opening it
-    /// at once open one session (one hold of each pack, one reservation).
+    /// at once open one session (one hold of each pack and of its groups).
     opening: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -353,7 +353,7 @@ impl Reader {
     }
 }
 
-/// The served session of one tree: its reader, its reservation and what Prepare asked.
+/// The served session of one tree: its reader, its holds and what Prepare asked.
 pub(in crate::server) struct Session {
     reader: Reader,
     client: ClientId,
