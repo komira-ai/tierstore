@@ -4,7 +4,12 @@
 //!
 //! [`InProcTree::open`] opens the entry of every pack of the tree's L2 list in the read path's
 //! in-process store and takes one hold on each for the session's holder (7), as an `open-pack` of
-//! the mount protocol does; dropping the tree releases them. [`InProcTree::read`] resolves a file
+//! the mount protocol does; dropping the tree releases them. The tree is admitted as a whole
+//! before (`reserve.rs`): each open of a new entry draws its charge from the pool of the session's
+//! holder ([`EntryStore::open_as`]), so no open of the tree is refused part way through, and the
+//! drop tells the manager its entries may be unused, which a tree waiting for its turn needs.
+//!
+//! [`InProcTree::read`] resolves a file
 //! to its span of its pack and reads it with [`tierstore_entry::inproc::read`]: the reader
 //! protocol of 5.1 against the entry's own counters with the post-read recheck, a wait on the
 //! engine (a demand of the cells) while a covered cell is not ready, and a read again after each
@@ -12,6 +17,8 @@
 //! wait answered `eio`, fails the read with EIO; a wait answered `lost` marks the whole tree lost
 //! (4.6): every read of the tree that waits then ends, whatever pack it waits on, and every later
 //! read fails, until the tree is dropped.
+//!
+//! [`EntryStore::open_as`]: tierstore_fetch_api::entry::EntryStore::open_as
 
 use std::future::Future;
 use std::sync::Arc;
@@ -71,6 +78,7 @@ struct Held {
 pub(in crate::server) struct InProcTree {
     list: Arc<TreeListL2<Vec<u8>>>,
     packs: Vec<Held>,
+    store: Arc<InProcStore>,
     holder: HolderId,
     client: ClientId,
     engine: Arc<dyn Engine>,
@@ -84,12 +92,15 @@ impl Drop for InProcTree {
         for held in &self.packs {
             held.entry.release(self.holder);
         }
+        // The entries released may be the room a tree waiting for its turn needs.
+        self.store.limits().note_unused();
     }
 }
 
 impl InProcTree {
-    /// Opens the entry of every pack of `parts.list` in `parts.store` and holds it for
-    /// `parts.holder`. Blocking: the store opens files.
+    /// Opens the entry of every pack of `parts.list` in `parts.store` on behalf of `parts.holder`
+    /// (drawing on its pool, if it has one) and holds it for the holder. Blocking: the store opens
+    /// files.
     ///
     /// # Errors
     /// Words naming the first pack (by number) that has no record in the list or whose entry
@@ -98,6 +109,7 @@ impl InProcTree {
         let mut tree = Self {
             packs: Vec::with_capacity(parts.list.pack_count() as usize),
             list: parts.list,
+            store: parts.store,
             holder: parts.holder,
             client: parts.client,
             engine: parts.engine,
@@ -117,11 +129,10 @@ impl InProcTree {
                 pack: spec.id.clone(),
                 size: spec.size,
             };
-            parts
-                .store
-                .open(&entry_spec)
+            tree.store
+                .open_as(&entry_spec, tree.holder)
                 .map_err(|error| format!("pack {pack}: {error}"))?;
-            let entry = parts
+            let entry = tree
                 .store
                 .entry(&spec.id)
                 .ok_or_else(|| format!("pack {pack}: the store has no entry of it"))?;

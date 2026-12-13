@@ -178,3 +178,8 @@ fn every_example_has_a_diagram_a_file_commands_and_limits() {
         assert!(text.contains("\n```diagram\n"), "{page}: no diagram");
     }
 }
+
+// The skill of the docs and the example files it links (docs_skill_tests.rs): declared here, beside the
+// tests of the examples the pages show, so that `mod.rs` stays under 1000 lines.
+#[path = "docs_skill_tests.rs"]
+mod skill;
