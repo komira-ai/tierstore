@@ -147,7 +147,8 @@ async fn the_table_of_tree_numbers_is_reopened_not_recreated_when_it_matches() {
     std::fs::remove_file(rig.runtime.join("attachments")).unwrap();
     // The restore of the first start ends only now, after its leave and the removal.
     rig.upstream.permit_manifests(1_000);
-    tokio::task::spawn_blocking(move || core.wait_restored())
+    // The listing of the attachments returns once the restore behind the serving has ended.
+    let _ = tokio::task::spawn_blocking(move || core.attachments())
         .await
         .unwrap();
 
