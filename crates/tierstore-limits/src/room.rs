@@ -102,11 +102,13 @@ impl Manager {
         let mut out = RoomResult::default();
         for (resource, n) in charge.parts() {
             let account = self.shared.account(resource);
-            let short = account
-                .held()
-                .saturating_add(n)
-                .saturating_sub(account.limit());
+            let short = account.short(n);
             if short == 0 {
+                continue;
+            }
+            if account.is_holds() {
+                // No item on the list holds a hold: only a holder's end frees one.
+                out.nothing_left = true;
                 continue;
             }
             let scan = scans

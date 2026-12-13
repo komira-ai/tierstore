@@ -1,6 +1,7 @@
 //! Pools: what a request was admitted for, kept for its owner to draw on as it makes its items
 //! (a mount admitted for its whole tree draws as it opens each pack).
 
+use crate::account::How;
 use crate::charge::Charge;
 use crate::manager::{Manager, Reservation};
 
@@ -33,7 +34,7 @@ impl Manager {
     pub fn draw(&self, owner: Owner, charge: &Charge) -> Option<Reservation> {
         let taken = self.take_pooled(owner, charge)?;
         self.shared
-            .charge_all(&charge.saturating_sub(&taken), false);
+            .charge_all(&charge.saturating_sub(&taken), How::Reserved);
         Some(self.reservation(*charge))
     }
 
@@ -48,14 +49,14 @@ impl Manager {
     /// pool holds; nothing when `owner` has no pool): room the owner will not need after all.
     pub fn refund(&self, owner: Owner, charge: &Charge) {
         let back = self.take_pooled(owner, charge).unwrap_or_default();
-        self.shared.release_all(&back, false);
+        self.shared.release_all(&back, How::Reserved);
     }
 
     /// Ends `owner`'s pool, giving what it still holds (the surplus of its estimate) back to the
     /// budgets. What was drawn of it is released when each drawn reservation is.
     pub fn refund_pool(&self, owner: Owner) {
         let back = self.shared.inner().pools.remove(&owner).unwrap_or_default();
-        self.shared.release_all(&back, false);
+        self.shared.release_all(&back, How::Reserved);
     }
 
     /// Takes up to `charge` out of `owner`'s pool and says what it took, or `None` when `owner`

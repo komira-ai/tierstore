@@ -1,8 +1,9 @@
 //! The node's report (`docs/design/ack-levels.md`, section 9): what the node has not copied and what
 //! it has lost, published to the upstream so that a node that is lost can be told by key.
 //!
-//! The report is a create-only object `<state_prefix>nodes/unclaimed/report/<n>`, `n` written in
-//! 20 digits so that the listing order is the number order. [`report`] is the loop
+//! The report is a create-only object `<state_prefix>nodes/<node id>/report/<n>`, the node's id
+//! the one generated into its outbox directory (`super::node_id`), `n` written in 20 digits so that
+//! the listing order is the number order. [`report`] is the loop
 //! [`Outbox::run`] runs beside the copier, for an outbox that has a `state_prefix`:
 //!
 //! 1. It reads the last report: the highest `n` listed under the node's report prefix, got, and
@@ -48,11 +49,6 @@ use crate::entry_reconciler::retry_delay;
 
 /// The format of the report this release writes.
 const FORMAT: u64 = 1;
-
-/// The directory of the node's reports under the `state_prefix`, until the node claims of
-/// `docs/design/write-behind-ownership.md` exist: a placeholder, so a `state_prefix` must be one
-/// node's own. Slice C2 of that design replaces it with the id the node claimed.
-const UNCLAIMED: &str = "unclaimed";
 
 /// The digits of the number in a report's key.
 const NUMBER_DIGITS: usize = 20;
@@ -155,9 +151,9 @@ impl Report {
     }
 }
 
-/// The prefix of the keys of the node's reports under `state_prefix`.
-pub(super) fn reports_of(state_prefix: &str) -> String {
-    format!("{state_prefix}nodes/{UNCLAIMED}/report/")
+/// The prefix of the keys of the reports of the node of id `node` under `state_prefix`.
+pub(super) fn reports_of(state_prefix: &str, node: &str) -> String {
+    format!("{state_prefix}nodes/{node}/report/")
 }
 
 /// The key of the report number `n` under `reports`.
@@ -404,7 +400,7 @@ pub(super) async fn report(outbox: &Outbox) {
     let Some(state_prefix) = outbox.state_prefix() else {
         return pending().await;
     };
-    let reports = reports_of(state_prefix);
+    let reports = reports_of(state_prefix, outbox.claims().node());
     let last = read_last(outbox, &reports).await;
     if let Some(last) = last.as_ref().and_then(|last| last.report.as_ref()) {
         check_start(outbox, last);

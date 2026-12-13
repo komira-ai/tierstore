@@ -11,6 +11,8 @@ const REPORT: &[u8] =
 const REPORT_NEWER: &[u8] =
     include_bytes!("../../../tests/stored_formats/fixtures/outbox_report_v1_newer.json");
 const CLAIM: &[u8] = include_bytes!("../../../tests/stored_formats/fixtures/claim_v1.json");
+const CLAIM_EARLIER: &[u8] =
+    include_bytes!("../../../tests/stored_formats/fixtures/claim_v1_earlier.json");
 const CLAIM_NEWER: &[u8] =
     include_bytes!("../../../tests/stored_formats/fixtures/claim_v1_newer.json");
 
@@ -53,9 +55,23 @@ fn a_claim_v1_fixture_reads_and_is_what_this_release_writes() {
     assert_eq!(ClaimObject::next(None, "tables/t1/", 3, "node-a"), claim);
 }
 
+/// The fixture of a claim over another node's claim is what this release writes over the fixture
+/// of the claim: the node it replaces is listed in `earlier` at its generation and peer (slice C2),
+/// and it reads and writes again as exactly its bytes.
+#[test]
+fn a_claim_v1_over_another_nodes_claim_lists_it_in_earlier() {
+    let first = ClaimObject::read(CLAIM, "tables/t1/").unwrap();
+    let next = ClaimObject::next(Some(first), "tables/t1/", 4, "node-b");
+    assert_eq!(next.bytes(), CLAIM_EARLIER);
+    let read = ClaimObject::read(CLAIM_EARLIER, "tables/t1/").unwrap();
+    assert_eq!(read.bytes(), CLAIM_EARLIER);
+    assert_eq!(read.earlier_generation("node-a"), Some(3));
+}
+
 /// A claim object written by a later release, with a peer address, an earlier claimant and fields
-/// this release does not know, reads; a claim this release writes over it keeps its `earlier` and
-/// every field it does not know, and writes its own `node`, `generation` and an empty `peer`.
+/// this release does not know, reads; a claim this release writes over it keeps every field it
+/// does not know, in the object and in the entry of `earlier`, lists the claimant it replaces in
+/// `earlier` (slice C2), and writes its own `node`, `generation` and an empty `peer`.
 #[test]
 fn a_claim_with_fields_of_a_later_release_reads_and_its_fields_live_through_a_write() {
     let claim = ClaimObject::read(CLAIM_NEWER, "tables/t1/").unwrap();
@@ -65,6 +81,10 @@ fn a_claim_with_fields_of_a_later_release_reads_and_its_fields_live_through_a_wr
     expected["generation"] = 5.into();
     expected["node"] = "node-c".into();
     expected["peer"] = "".into();
+    expected["earlier"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"generation": 4, "node": "node-b", "peer": "peer-of-node-b"}));
     assert_eq!(
         serde_json::from_slice::<Value>(&next.bytes()).unwrap(),
         expected

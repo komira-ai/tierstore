@@ -64,6 +64,9 @@ fn the_store_adopts_its_resources_and_the_page_shows_them_whole() {
     for resource in RESOURCES {
         assert!(m.is_adopted(resource), "{resource}");
     }
+    // The cache's bytes are an account of holds: the files a fixed lease charges are held, and
+    // only the mounts' holds are in use.
+    assert!(m.counts_holds(CacheDisk));
     let held = m.fixed(Charge::of(Descriptors, 7).and(CacheDisk, 5));
     let text = page(&m);
     for family in ["held", "in_use", "unused", "in_use_peak", "sweep_stuck"] {
@@ -84,7 +87,7 @@ fn the_store_adopts_its_resources_and_the_page_shows_them_whole() {
             "tierstore_resource_held{resource=\"cache_disk\"} 5",
             "tierstore_resource_unused{resource=\"descriptors\"} 0",
             "tierstore_resource_unused{resource=\"memory\"} 0",
-            "tierstore_resource_unused{resource=\"cache_disk\"} 0",
+            "tierstore_resource_unused{resource=\"cache_disk\"} 5",
         ]
     );
     drop((held, store));
