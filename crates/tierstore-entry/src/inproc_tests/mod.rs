@@ -25,6 +25,7 @@ use crate::inproc::{InProcEntry, InProcStore, punches_inside_a_file};
 
 mod budget_tests;
 mod charge_tests;
+mod charged_holds_tests;
 mod closed_tests;
 #[cfg(target_os = "linux")]
 mod descriptor_tests;

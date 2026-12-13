@@ -321,3 +321,57 @@ fn a_later_shedder_replaces_the_first() {
     assert!(first.calls().is_empty());
     assert_eq!(second.calls(), [(CacheDisk, 800)]);
 }
+
+/// A manager with a budget of 1000 bytes of the cache, an account of holds.
+fn holds() -> Manager {
+    let m = cache();
+    m.count_holds(CacheDisk);
+    m
+}
+
+/// On an account of holds, room asked is room in what it holds against the budget, not in its
+/// holds: under the budget less the request the shedder is not asked; past it the shedder is
+/// asked to bring what is held to the budget less the request (not to the holds' limit, 80%),
+/// and what it frees is the room. Catches room asked of an account of holds measured on its
+/// holds (no room ever made for a writer, as the holds fit), and a shedder asked to the holds'
+/// limit.
+#[test]
+fn room_on_an_account_of_holds_is_asked_of_the_shedder_down_to_the_budget_less_it() {
+    let m = holds();
+    let disk = Disk::on(&m, 95, 10);
+    assert_eq!(
+        m.make_room(&Charge::of(CacheDisk, 50)),
+        RoomResult::default()
+    );
+    assert!(disk.calls().is_empty());
+    let room = m.make_room(&Charge::of(CacheDisk, 100));
+    assert_eq!(disk.calls(), [(CacheDisk, 900)]);
+    assert_eq!(held(&m, CacheDisk), 900);
+    assert_eq!(room.freed, Charge::of(CacheDisk, 50));
+    assert!(!room.nothing_left);
+}
+
+/// On an account of holds, room the shedder does not make is nothing left, and an account of
+/// holds with no shedder makes none (no item on the list holds its bytes). A reservation whose
+/// holds do not fit asks no shedder: it is refused at once. Catches a shedder asked for a hold
+/// (letting go of bytes frees no hold), and room reported made that was not.
+#[test]
+fn room_on_an_account_of_holds_a_shedder_does_not_make_is_nothing_left() {
+    let m = holds();
+    let disk = Disk::on(&m, 100, 10);
+    *disk.answer.lock().unwrap() = LetGo::Kept;
+    let room = m.make_room(&Charge::of(CacheDisk, 50));
+    assert_eq!(disk.calls(), [(CacheDisk, 950)]);
+    assert_eq!((room.freed, room.nothing_left), (Charge::EMPTY, true));
+    let first = m.try_reserve(&Charge::of(CacheDisk, 800)).unwrap();
+    let refusal = m.reserve(&Charge::of(CacheDisk, 1)).unwrap_err();
+    assert_eq!((refusal.why, refusal.in_use), (Why::Full, 800));
+    assert_eq!(disk.calls().len(), 1);
+    drop(first);
+    drop(disk);
+    let bare = holds();
+    let kept = bare.fixed(Charge::of(CacheDisk, 1000));
+    let room = bare.make_room(&Charge::of(CacheDisk, 1));
+    assert_eq!((room.freed, room.nothing_left), (Charge::EMPTY, true));
+    drop(kept);
+}

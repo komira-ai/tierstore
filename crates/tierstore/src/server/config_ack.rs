@@ -17,6 +17,7 @@
 //! state_prefix = "nodes-state/"    # where the node's report is written upstream (left out: no report)
 //! report_interval = "10s"          # the most often the report is written (left out: 10s)
 //! report_keys  = 10000             # the keys the report names of each list (left out: 10000)
+//! earlier_max  = 8                 # the earlier claimants a claim object lists (left out: 8)
 //!
 //! [[policy]]
 //! prefix = "tables/"
@@ -51,7 +52,11 @@
 //! this release makes no directory of it. `state_prefix` is a prefix of keys of the upstream and
 //! ends in `/`; the node writes its report under it (`docs/design/ack-levels.md` 9) at most every
 //! `report_interval` (above zero), and names at most `report_keys` keys (1 to 1,000,000) in each
-//! list of it.
+//! list of it. The node's id, which names its claims and its report, is generated into `path` at
+//! the first start with a `state_prefix` (`server::outbox::node_id`): it is no key, and a file that
+//! still gives `node`, a key of no release, is warned of as any key this release does not know.
+//! `earlier_max` (1 to [`MOST_EARLIER`], 8 when left out) is the most earlier claimants a claim of
+//! the node lets a claim object list (`docs/design/write-behind-ownership.md` 4.4).
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -74,6 +79,10 @@ const OUTBOX: &str = "local_cache.outbox";
 
 /// The most keys `report_keys` may name.
 const MOST_REPORT_KEYS: u64 = 1_000_000;
+
+/// The most `earlier_max` may be: a reader asks every earlier claimant at once (section 9 of the
+/// design), so the list stays short.
+const MOST_EARLIER: u64 = 64;
 
 /// `[local_cache.outbox]`: the directory and the budget of the outbox of a node that writes
 /// behind.
@@ -109,6 +118,9 @@ pub(in crate::server) struct OutboxTable {
     /// The keys the report names of each of its lists (10,000 if left out).
     #[serde(default)]
     pub report_keys: Option<u64>,
+    /// The most earlier claimants a claim of the node lets a claim object list (8 if left out).
+    #[serde(default)]
+    pub earlier_max: Option<u64>,
 }
 
 /// Refuses the `claim_segments` of `policies` that the rules of the claimable prefixes
@@ -286,6 +298,10 @@ pub(in crate::server) fn check_outbox(
     if let Some(keys) = outbox.report_keys {
         let keys = within(OUTBOX, "report_keys", keys, 1, MOST_REPORT_KEYS)?;
         settings.report_keys = usize::try_from(keys).unwrap_or(settings.report_keys);
+    }
+    if let Some(most) = outbox.earlier_max {
+        let most = within(OUTBOX, "earlier_max", most, 1, MOST_EARLIER)?;
+        settings.earlier_max = usize::try_from(most).unwrap_or(settings.earlier_max);
     }
     settings.ordered = policies
         .iter()

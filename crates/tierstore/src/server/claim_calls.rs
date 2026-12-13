@@ -14,7 +14,8 @@
 //!   {"prefix", "generation"}` names the generation granted; `409 ClaimConflict` names the
 //!   generation and the node of the stored claim, which is a higher generation or the same one of
 //!   another node; `409 ClaimUnreadable` when the claim object does not read (it is left as it
-//!   is).
+//!   is); `409 EarlierFull` when the claim would make the object list more earlier claimants than
+//!   `outbox.earlier_max` (slice C2; it names them).
 //! - `POST /_tierstore/v1/claim/renew` with `{"prefix", "generation", "valid_for_ms"}`: moves the
 //!   deadline of the live claim the node holds at that generation, with no request to the
 //!   upstream: `200 {"prefix", "generation"}`, or `409 NotClaimed` when the node does not hold it
@@ -22,9 +23,9 @@
 //! - `POST /_tierstore/v1/claim/release` with `{"prefix", "generation"}`: ends the claim at once, with no
 //!   request to the upstream; from its answer no write under `p` is answered at `page` or `disk`
 //!   by this node. `200 {"prefix", "generation", "unpassed"}`, `unpassed` the records of this node
-//!   under `p` that have not passed (the next holder waits for them; slice C2 of the design hands
-//!   them on). A release of a claim the node does not hold is answered the same; `409 NotClaimed`
-//!   when it holds `p` at another generation.
+//!   under `p` that have not passed: once they have, the node takes itself out of the claim
+//!   object's `earlier` (slice C2). A release of a claim the node does not hold is answered the
+//!   same; `409 NotClaimed` when it holds `p` at another generation.
 //! - `GET /_tierstore/v1/claims/<p>` (`p` percent-encoded): `200 {"prefix", "state",
 //!   "generation", "unpassed"}`, `state` one of `held`, `lapsed`, `released` and `none`,
 //!   `generation` the one the node holds or held (`null` for `none`).
@@ -115,16 +116,17 @@ fn invalid(why: impl Into<String>) -> S3Error {
     S3Error::invalid_request(why)
 }
 
-/// The answer to a refused claim call.
-fn refused(error: ClaimError) -> S3Error {
+/// The answer to a refused claim call, or a refused `outbox lost`.
+pub(super) fn refused(error: ClaimError) -> S3Error {
     let text = error.to_string();
     match error {
-        ClaimError::Invalid(_) => invalid(text),
+        ClaimError::Invalid(_) | ClaimError::LostSelf(_) => invalid(text),
         ClaimError::Conflict { .. } => S3Error::new(StatusCode::CONFLICT, "ClaimConflict", text),
         ClaimError::NotHeld { .. } => S3Error::new(StatusCode::CONFLICT, "NotClaimed", text),
         ClaimError::Unreadable { .. } => {
             S3Error::new(StatusCode::CONFLICT, "ClaimUnreadable", text)
         }
+        ClaimError::EarlierFull { .. } => S3Error::new(StatusCode::CONFLICT, "EarlierFull", text),
         ClaimError::Store { .. } | ClaimError::Unsettled(_) | ClaimError::Full => {
             S3Error::new(StatusCode::SERVICE_UNAVAILABLE, "SlowDown", text).with("retry-after", "1")
         }
@@ -260,6 +262,10 @@ impl Server {
         Ok(json_answer(StatusCode::OK, &body))
     }
 }
+
+#[cfg(test)]
+#[path = "claim_calls_earlier_tests.rs"]
+mod earlier_tests;
 
 #[cfg(test)]
 #[path = "claim_calls_tests.rs"]

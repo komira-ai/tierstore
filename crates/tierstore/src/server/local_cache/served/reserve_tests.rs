@@ -39,10 +39,10 @@ const PER_PACK: u64 = FDS_PER_ENTRY + CLIENT_FDS_PER_PACK;
 const MIB: usize = 1 << 20;
 
 /// A tree as a source holds it: its digest, its manifest and the path of the source.
-struct Listed {
-    digest: TreeDigest,
-    list: Arc<TreeListL2<Vec<u8>>>,
-    path: String,
+pub(super) struct Listed {
+    pub(super) digest: TreeDigest,
+    pub(super) list: Arc<TreeListL2<Vec<u8>>>,
+    pub(super) path: String,
 }
 
 impl Listed {
@@ -60,7 +60,7 @@ impl Listed {
 /// The tree of `packs` files of 10 bytes, each at the start of a pack of its own, `cas/<name>/<i>`,
 /// with a directory `dir` that makes trees of the same packs differ, held by the source
 /// `<name>-<dir>`. Its packs are 1 MiB each, but the pack of `big`, which is its bytes.
-fn tree(name: &str, packs: usize, dir: &str, big: Option<&Pack>) -> Listed {
+pub(super) fn tree(name: &str, packs: usize, dir: &str, big: Option<&Pack>) -> Listed {
     let mode = Mode::new(0o644).expect("a mode");
     let mut entries: Vec<ListEntry> = (0..packs)
         .map(|i| ListEntry {
@@ -125,7 +125,7 @@ async fn mounted(served: &Served, tree: &Listed) -> Arc<Session> {
 }
 
 /// Why a mount failed.
-async fn failed(mounting: JoinHandle<Result<Arc<Session>, ServeError>>) -> ServeError {
+pub(super) async fn failed(mounting: JoinHandle<Result<Arc<Session>, ServeError>>) -> ServeError {
     match mounting.await.expect("the mount ran") {
         Ok(_) => panic!("the tree was mounted"),
         Err(error) => error,
@@ -157,7 +157,7 @@ fn descriptors(manager: &Manager) -> u64 {
 }
 
 /// Whether no entry of any pack of `tree` is open.
-fn none_open(served: &Served, tree: &Listed) -> bool {
+pub(super) fn none_open(served: &Served, tree: &Listed) -> bool {
     tree.packs().iter().all(|p| served.store.entry(p).is_none())
 }
 
@@ -169,8 +169,22 @@ fn holders(served: &Served, tree: &Listed) -> Vec<u32> {
         .collect()
 }
 
+/// Whether every entry of `tree` is open and unused as the store's let-go reads it: no holder,
+/// and no reference to it but the store's map (and this look's). A holder count of 0 alone is
+/// not that: the session's end drops its holder in the store at once, while the mount server
+/// keeps its handles of the packs, each a reference to its entry, until its own end of the
+/// holder, which runs on its connection's task after.
+fn unused(served: &Served, tree: &Listed) -> bool {
+    tree.packs().iter().all(|p| {
+        served
+            .store
+            .entry(p)
+            .is_some_and(|e| e.holders() == 0 && Arc::strong_count(&e) == 2)
+    })
+}
+
 /// Ends the session of `tree`: its source released and the last handle of it dropped.
-fn end(served: &Served, tree: &Listed, session: Arc<Session>) {
+pub(super) fn end(served: &Served, tree: &Listed, session: Arc<Session>) {
     assert!(served.trees.release(&tree.path));
     drop(session);
 }
@@ -314,9 +328,9 @@ async fn a_mount_that_fits_only_after_another_ends_is_admitted_without_a_sweep()
 }
 
 /// Asserts that the mount of a tree whose entries' budget is held by entries no holder uses any
-/// more (a session that ended) is admitted at once, the unused entries let go of to make room:
-/// it never joins the queue. Catches a mount that waits, or is refused, while unused entries hold
-/// the room it needs.
+/// more (a session that ended, the mount server's end of its holder included) is admitted at
+/// once, the unused entries let go of to make room: it never joins the queue. Catches a mount
+/// that waits, or is refused, while unused entries hold the room it needs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mount_finding_the_budget_held_by_unused_entries_lets_them_go_and_is_admitted_at_once() {
     let manager = manager(3 * PER_PACK, 1024);
@@ -324,8 +338,8 @@ async fn a_mount_finding_the_budget_held_by_unused_entries_lets_them_go_and_is_a
     let (a, b) = (tree("a", 3, "s", None), tree("b", 3, "s", None));
     let first = mounted(&served, &a).await;
     end(&served, &a, first);
-    let unused = || holders(&served, &a) == vec![0, 0, 0];
-    until("the ended session's holds were dropped", unused).await;
+    let ended = || unused(&served, &a);
+    until("the ended session's entries were unused", ended).await;
     assert_eq!(descriptors(&manager), 3 * FDS_PER_ENTRY);
     let _session = mounted(&served, &b).await;
     assert_eq!(manager.row(Resource::Descriptors).waits, 0);
@@ -384,10 +398,11 @@ async fn two_trees_sharing_all_packs_charge_the_entries_once() {
     assert_eq!(served.store.opens_beyond_pool(), 0);
 }
 
-/// Asserts that a mount whose tree fails to open (one pack is held at another size) leaves no
-/// pool and gives back all it was admitted for that its opens did not draw: what stays held is
-/// the entry at the other size and the entries the other packs opened. Catches a pool, or a bytes
-/// reservation, left charged by a mount that failed.
+/// Asserts that a mount whose tree fails to open (one pack is open at another size) leaves no
+/// pool and gives back all it was admitted for: the holds of its tree are refused whole, so no
+/// other pack of it is opened, and what stays held is the entry at the other size alone. Catches
+/// a pool, a bytes reservation, or the entries of the other packs, left charged by a mount that
+/// failed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pool_surplus_is_released_after_tree_open() {
     let manager = manager(100, 1024);
@@ -402,7 +417,7 @@ async fn pool_surplus_is_released_after_tree_open() {
     let error = failed(mount(&served, &a)).await;
     assert!(matches!(error, ServeError::Open(_)), "{error}");
     assert_eq!(manager.pooled(Owner(FIRST_HOLDER)), None);
-    assert_eq!(descriptors(&manager), 3 * FDS_PER_ENTRY);
+    assert_eq!(descriptors(&manager), FDS_PER_ENTRY);
     assert_eq!(served.trees.reserved(), 0);
 }
 
@@ -523,28 +538,30 @@ async fn same_tree_second_mount_waits_on_the_opening_mutex_then_reuses_the_sessi
     assert_eq!(holders(&served, &b), vec![1, 1, 1]);
 }
 
+/// Pauses each mount `served` admits, before its opens, until the test sends on the sender: the
+/// flag is set once a mount is paused.
+fn paused(served: &Served) -> (Arc<AtomicBool>, mpsc::Sender<()>) {
+    let (asked, (go, wait)) = (Arc::new(AtomicBool::new(false)), mpsc::channel::<()>());
+    let (flag, wait) = (asked.clone(), Mutex::new(wait));
+    served.trees.jobs.pause_admitted(Arc::new(move || {
+        flag.store(true, Ordering::SeqCst);
+        let _ = wait.lock().expect("the answer").recv();
+    }));
+    (asked, go)
+}
+
 /// Asserts that a second mount of a tree waits for the tree's opening until its own deadline at
-/// most: with the first mount held in the device check (the room beside the cache is asked and
-/// has not answered), the second is refused at its deadline, naming the opening it waited for;
-/// the first, once the room is made, opens the tree. Catches an unbounded wait for the opening.
+/// most: with the first mount held once admitted, before its opens, the second is refused at its
+/// deadline, naming the opening it waited for; the first, let go on, opens the tree. Catches an
+/// unbounded wait for the opening.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_second_mount_of_a_tree_waits_for_its_opening_until_its_deadline_at_most() {
     let manager = manager(100, 1024);
     let served = served("served-reserve-opening", &manager);
-    served.free.0.store(0, Ordering::SeqCst);
-    let (asked, answer) = (Arc::new(AtomicBool::new(false)), mpsc::channel::<()>());
-    let (go, wait) = answer;
-    let wait = Mutex::new(wait);
-    let free = served.free.clone();
-    let flag = asked.clone();
-    assert!(served.trees.share_room(Arc::new(move |_| {
-        flag.store(true, Ordering::SeqCst);
-        let _ = wait.lock().expect("the answer").recv();
-        free.0.store(1 << 40, Ordering::SeqCst);
-    })));
+    let (asked, go) = paused(&served);
     let a = tree("a", 2, "s", None);
     let first = mount(&served, &a);
-    until("the room was asked", || asked.load(Ordering::SeqCst)).await;
+    until("the mount was admitted", || asked.load(Ordering::SeqCst)).await;
     let again = Listed {
         path: "a-again".to_owned(),
         ..tree("a", 2, "s", None)
@@ -560,7 +577,7 @@ async fn a_second_mount_of_a_tree_waits_for_its_opening_until_its_deadline_at_mo
         ),
         other => panic!("the second mount was not refused at its deadline: {other}"),
     }
-    go.send(()).expect("the room answered");
+    go.send(()).expect("the mount let go on");
     let session = first.await.expect("the mount ran").expect("admitted");
     assert!(session.tree().is_some());
 }
@@ -573,16 +590,7 @@ async fn a_second_mount_of_a_tree_waits_for_its_opening_until_its_deadline_at_mo
 async fn no_open_pack_is_refused_unknown_pack_for_a_full_budget() {
     let manager = manager(3 * PER_PACK + 3 * FDS_PER_ENTRY + 1, 1024);
     let served = served("served-reserve-full", &manager);
-    served.free.0.store(0, Ordering::SeqCst);
-    let (asked, (go, wait)) = (Arc::new(AtomicBool::new(false)), mpsc::channel::<()>());
-    let wait = Mutex::new(wait);
-    let free = served.free.clone();
-    let flag = asked.clone();
-    assert!(served.trees.share_room(Arc::new(move |_| {
-        flag.store(true, Ordering::SeqCst);
-        let _ = wait.lock().expect("the answer").recv();
-        free.0.store(1 << 40, Ordering::SeqCst);
-    })));
+    let (asked, go) = paused(&served);
     let a = tree("a", 3, "s", None);
     let mounting = mount(&served, &a);
     until("the mount was admitted", || asked.load(Ordering::SeqCst)).await;
@@ -600,7 +608,7 @@ async fn no_open_pack_is_refused_unknown_pack_for_a_full_budget() {
         served.store.open(&spec(3)),
         Err(EntryError::Budget { .. })
     ));
-    go.send(()).expect("the room answered");
+    go.send(()).expect("the mount let go on");
     let _session = mounting.await.expect("the mount ran").expect("admitted");
     assert_eq!(holders(&served, &a), vec![1, 1, 1]);
     let refused = served.store.open_counts().refused;

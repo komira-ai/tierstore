@@ -75,12 +75,25 @@ impl Manager {
         }
     }
 
-    /// Room for `n` more of `resource` asked of its `shedder`: the account brought to its
-    /// admission limit less `n`. What `held` fell by.
+    /// Room for `n` more of `resource` asked of its `shedder`: what the account holds brought to
+    /// the most it may hold (`Account::bytes_limit`: its admission limit, or the budget on an
+    /// account of holds) less `n`. What `held` fell by.
     pub(crate) fn shed_room(&self, resource: Resource, n: u64, shedder: &Arc<dyn Shedder>) -> u64 {
         let account = self.shared.account(resource);
         let held = account.held();
-        let _ = shedder.shed(resource, account.limit().saturating_sub(n));
+        let _ = shedder.shed(resource, account.bytes_limit().saturating_sub(n));
         held.saturating_sub(account.held())
+    }
+
+    /// Room for `n` more bytes of `resource`, an account of holds: asked of its shedder when what
+    /// it holds and `n` pass the budget, and of none otherwise (an account of holds with no
+    /// shedder frees nothing for bytes). What `held` fell by.
+    pub(crate) fn shed_bytes(&self, resource: Resource, n: u64) -> u64 {
+        if self.shared.account(resource).bytes_short(n) == 0 {
+            return 0;
+        }
+        self.shared
+            .shedder(resource)
+            .map_or(0, |shedder| self.shed_room(resource, n, &shedder))
     }
 }

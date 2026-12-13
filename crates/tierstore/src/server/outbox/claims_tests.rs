@@ -345,7 +345,7 @@ async fn a_restarted_node_reclaims_its_stored_generation_with_no_write() {
 
 /// Asserts that a claim object of a later release, with fields this one does not know at the top
 /// and in `earlier`, reads, and that a claim written over it keeps every one of them and the
-/// `earlier` list it read; one of another format, of another prefix or not JSON does not read, is
+/// entries of `earlier` it read, adding the claimant it replaces; one of another format, of another prefix or not JSON does not read, is
 /// refused and left as it is.
 #[tokio::test]
 async fn a_claim_object_with_fields_of_a_later_release_reads() {
@@ -367,6 +367,9 @@ async fn a_claim_object_with_fields_of_a_later_release_reads() {
     wanted["generation"] = json!(3);
     wanted["node"] = json!("node-a");
     wanted["peer"] = json!("");
+    // Slice C2: the claimant replaced is listed in `earlier`, after the entries already there.
+    let replaced = json!({"generation": 2, "node": "node-b", "peer": "peer-of-b"});
+    wanted["earlier"].as_array_mut().unwrap().push(replaced);
     assert_eq!(stored(store.as_ref(), PREFIX).await, wanted);
 
     for (bytes, why) in [
@@ -446,14 +449,14 @@ async fn a_claim_the_store_fails_holds_nothing() {
 /// A store whose object changes under every write: each write of a claim finds another object,
 /// or, with `gone`, each create finds no bucket to write in and each `If-Match` write finds the
 /// object deleted (both `NotFound`). It counts the writes.
-struct Shifting {
+pub(super) struct Shifting {
     inner: MemoryBackend,
     gone: bool,
     writes: AtomicUsize,
 }
 
 impl Shifting {
-    fn new(gone: bool) -> Self {
+    pub(super) fn new(gone: bool) -> Self {
         Self {
             inner: MemoryBackend::new(),
             gone,
@@ -461,7 +464,7 @@ impl Shifting {
         }
     }
 
-    fn writes(&self) -> usize {
+    pub(super) fn writes(&self) -> usize {
         self.writes.load(Ordering::SeqCst)
     }
 }

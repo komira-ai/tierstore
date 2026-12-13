@@ -36,7 +36,7 @@
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tierstore_entry::inproc::InProcStore;
 use tierstore_journal::BootId;
@@ -66,7 +66,9 @@ pub(crate) const FOLD_PER_PASS: usize = 64;
 
 /// The entry store of the read path at `root`, in the boot `boot`, with no bound of its own on the
 /// count of open entries, charging its entries on `limits`, which adopts each of [`RESOURCES`]: an
-/// open is bounded by the budgets of descriptors and memory of `limits` (module docs).
+/// open is bounded by the budgets of descriptors and memory of `limits` (module docs), and the
+/// holds of the mounts by that of `cache_disk`, an account of holds (`Manager::count_holds`: its in
+/// use is the groups held, its limit the low mark of its budget less what cannot go).
 ///
 /// # Errors
 /// The store's own, named: `packs-v2/` could not be made.
@@ -76,6 +78,7 @@ pub(super) fn store(
     limits: &Manager,
 ) -> Result<InProcStore, String> {
     let store = InProcStore::new(root, boot).map_err(|error| format!("the new cache: {error}"))?;
+    limits.count_holds(Resource::CacheDisk);
     for resource in RESOURCES {
         limits.adopt(resource);
     }
@@ -126,15 +129,20 @@ fn holds_a_file(dir: &Path) -> bool {
 /// are charged on: the budget of `packs-v2/` at the start (halved during the overlap, the whole of
 /// `local_cache.budget` when the two share it), then, at each pass of the evictor, its target:
 /// that budget, less what the local cache beside holds when the two share it, less what the file
-/// system lacks of its free floor; the manager's marks are thousandths of it. A move of more than one percent of
-/// the budget last said is said on stderr. The bytes reserved for whole trees are another account
-/// (`CacheReserved`, which the admission charges): the two are never summed.
+/// system lacks of its free floor; the manager's marks are thousandths of it. A move of more than
+/// one percent of the budget last said is said on stderr. What the mounts hold of it is admitted
+/// against its low mark less what the evictor last found cannot be let go of and no hold covers
+/// ([`DiskBudget::cannot_go`]).
 pub(super) struct DiskBudget {
     limits: Manager,
     /// The budget of `packs-v2/` at the start.
     full: u64,
     /// The budget last said on stderr (the start's line said the first).
     said: AtomicU64,
+    /// Whether the evictor said what cannot go since the last pass ([`DiskBudget::end_pass`]).
+    measured: AtomicBool,
+    /// What it last said cannot go.
+    stuck: AtomicU64,
 }
 
 impl DiskBudget {
@@ -145,6 +153,8 @@ impl DiskBudget {
             limits,
             full,
             said: AtomicU64::new(full),
+            measured: AtomicBool::new(false),
+            stuck: AtomicU64::new(0),
         }
     }
 
@@ -191,6 +201,30 @@ pub(super) fn shed_disk(evicting: &Arc<Evicting>) {
         .budget
         .manager()
         .shed_with(Resource::CacheDisk, shedder);
+}
+
+impl DiskBudget {
+    /// Says what the evictor found of the cache's bytes that cannot be let go of and no hold
+    /// covers, `bytes`: the closed entries it wanted to remove and could not (another process has
+    /// them open, or a hold keeps them), and the cells being fetched or rechecked. What a hold
+    /// covers is counted here too, so the held limit errs low. The held limit is lowered by it
+    /// (`Manager::set_cannot_go`).
+    pub(super) fn cannot_go(&self, bytes: u64) {
+        self.stuck.store(bytes, Ordering::Release);
+        self.measured.store(true, Ordering::Release);
+        self.limits.set_cannot_go(Resource::CacheDisk, bytes);
+    }
+
+    /// Ends a pass of the evictor: when the evictor let go of nothing since the last (the bytes
+    /// were at or under the high mark, so nothing had to go), what it last said cannot go is
+    /// said to be nothing, so that an entry stuck then and freed since (its holder ended) lowers
+    /// the held limit no longer.
+    pub(super) fn end_pass(&self) {
+        if !self.measured.swap(false, Ordering::AcqRel) && self.stuck.load(Ordering::Acquire) > 0 {
+            self.cannot_go(0);
+            self.measured.store(false, Ordering::Release);
+        }
+    }
 }
 
 /// Whether `to` is more than one percent of `from` away from it.

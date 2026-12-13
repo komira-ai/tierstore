@@ -16,8 +16,8 @@ use std::sync::Arc;
 use tierstore_entry::inproc::InProcEntry;
 use tierstore_evict::{EvictConfig, Evictor, EvictorLock, Pause};
 use tierstore_fetch_api::cell::CellState;
-use tierstore_fetch_api::entry::Entry as _;
-use tierstore_fetch_api::ids::{CellRun, PackId};
+use tierstore_fetch_api::entry::{Entry as _, EntryStore as _};
+use tierstore_fetch_api::ids::{CellRun, HolderId, PackId};
 use tierstore_fetch_api::list::ListL2 as _;
 use tierstore_list::TreeListL2;
 use tierstore_testkit::dir::TestDir;
@@ -149,7 +149,8 @@ async fn a_read_of_a_mounted_tree_stamps_its_group_and_its_entry_on_the_clock() 
 
 /// Asserts that with group 1 of a held pack read at 5 s and group 0 at 9 s, an eviction that
 /// needs one byte punches group 1 (its two cells) and leaves group 0 present: the group read
-/// longest ago goes first, not the first group by number.
+/// longest ago goes first, not the first group by number. While the mount holds the groups, the
+/// eviction punches neither; its holds end, and a hold of the entry alone keeps the entry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_evictor_punches_the_group_read_longest_ago_first() {
     let served = Served::new("served-recency-punch", 1 << 30, 1 << 40);
@@ -163,7 +164,14 @@ async fn the_evictor_punches_the_group_read_longest_ago_first() {
     served.clock.advance(4_000);
     assert!(serves(&tree, "bin/tool"));
     let dir = TestDir::under(std::env::temp_dir(), "served-recency-punch-lock");
-    let report = evictor(&served, &dir)
+    let evictor = evictor(&served, &dir);
+    let held = evictor
+        .evict(18 * MIB as u64 - 1)
+        .expect("past the grace window");
+    assert_eq!((held.entries_removed, held.cells_punched), (0, 0));
+    entry(&served, &id).hold(HolderId(1));
+    assert_eq!(served.store.drop_holder(HolderId(super::FIRST_HOLDER)), 1);
+    let report = evictor
         .evict(18 * MIB as u64 - 1)
         .expect("past the grace window");
     assert_eq!((report.entries_removed, report.cells_punched), (0, 2));

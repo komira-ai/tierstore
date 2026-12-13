@@ -29,7 +29,8 @@ use crate::{Backend, Clock, MemoryBackend, Mono};
 const MINUTE: u64 = 60_000;
 
 /// A node of the scratch directory `name` whose keys under `wb/` are claimed a segment below it,
-/// by the node `node-a`, with its claim objects in `store` and its deadlines on `boot`.
+/// by the node of the id generated into its outbox directory, with its claim objects in `store`
+/// and its deadlines on `boot`.
 fn claiming(name: &str, store: &Arc<FaultyBackend>, boot: &Arc<Mono>) -> Node {
     claiming_rig(Rig::writing(name), store, boot)
 }
@@ -38,7 +39,6 @@ fn claiming_rig(rig: Rig, store: &Arc<FaultyBackend>, boot: &Arc<Mono>) -> Node 
     let (store, boot): (Arc<dyn Backend>, Arc<dyn Clock>) = (store.clone(), boot.clone());
     let change = |settings: &mut crate::server::outbox::node::OutboxSettings| {
         settings.open[0].claim_segments = NonZeroU32::new(1);
-        settings.node = "node-a".to_owned();
     };
     Node::claiming(rig, Arc::new(Never), change, Some((store, boot)))
 }

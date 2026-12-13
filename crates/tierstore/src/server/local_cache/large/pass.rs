@@ -154,12 +154,15 @@ impl Evicting {
     /// sweep, and the background fold of the entries due. The sweep lets go of what is past the
     /// high mark of a budget down to its low mark: of the cache's bytes, through this evictor (its
     /// [`Shedder`]), so a pass that finds them at or under 90 percent of the budget removes and
-    /// evicts nothing. Then `tierstore_closed_bytes` is set. What the shedder's last eviction since
+    /// evicts nothing; the evictor then says what cannot go is nothing when it let go of nothing
+    /// since the last pass ([`DiskBudget::end_pass`]). Then `tierstore_closed_bytes` is set. What
+    /// the shedder's last eviction since
     /// the last pass did (of this pass's sweep, or of a room made or another sweep of the manager
     /// meanwhile; an empty report when it made none), or `None` when this process does not hold
     /// the lock.
     ///
     /// [`relieve`]: super::limits::relieve
+    /// [`DiskBudget::end_pass`]: super::limits::DiskBudget::end_pass
     pub(super) fn pass(&self) -> Option<EvictReport> {
         let holder = self.role();
         if holder {
@@ -178,6 +181,9 @@ impl Evicting {
             let _ = self.packs.limits().sweep();
         } else {
             super::limits::relieve(&self.packs, self.clock.now_ms());
+        }
+        if holder {
+            self.budget.end_pass();
         }
         let closed = self.packs.closed_bytes();
         self.cache.closed_bytes.set((), closed as f64);
@@ -260,10 +266,15 @@ impl Shedder for Evicting {
                 removed.bytes
             );
         }
-        // The closed entries left could not be removed (another process has them open, or a hold
-        // names their packs), and their files take the volume still: the open entries get what
-        // they leave of the target.
-        let open = target.saturating_sub(self.packs.closed_bytes());
+        // The closed entries left take the volume still: the open entries get what they leave of
+        // the target. What the shedder wanted and could not remove of them cannot go (another
+        // process has them open; or a hold keeps them, which its hold counts too), nor can the
+        // cells in flight: the held limit of the holds is lowered by both.
+        let left = self.packs.closed_bytes();
+        let stuck = excess.saturating_sub(removed.bytes).min(left);
+        self.budget
+            .cannot_go(stuck.saturating_add(in_flight(&infos)));
+        let open = target.saturating_sub(left);
         let report = evictor.as_ref().and_then(|evictor| {
             #[cfg(test)]
             self.record(Step::Evict);
@@ -272,6 +283,15 @@ impl Shedder for Evicting {
         *locked(&self.last) = report;
         LetGo::Gone
     }
+}
+
+/// The bytes of the cells of `infos` being fetched or rechecked: the evictor lets none of them go.
+fn in_flight(infos: &[EntryInfo]) -> u64 {
+    let cells: u64 = infos
+        .iter()
+        .map(|info| u64::from(info.counts.claimed) + u64::from(info.counts.recheck))
+        .sum();
+    cells.saturating_mul(tierstore_evict::CELL_BYTES)
 }
 
 /// The room the evictor makes on the file system of `packs-v2/` for a writer beside it

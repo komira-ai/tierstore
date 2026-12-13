@@ -26,8 +26,8 @@ use crate::{Backend, Clock, MemoryBackend, Mono, PartBody, TestClock, TokioSleep
 
 const MINUTE: u64 = 60_000;
 
-/// An outbox whose keys under `wb/` are claimed a segment below it, by the node `node-a`, with its
-/// claim objects in `store` and its deadlines on `boot`.
+/// An outbox whose keys under `wb/` are claimed a segment below it, by the node of the id
+/// generated into its lane files, with its claim objects in `store` and its deadlines on `boot`.
 fn claiming(store: &Arc<MemoryBackend>, boot: &Arc<Mono>) -> Outbox {
     claiming_over(Arc::new(MemFs::<LaneName>::default()), store, boot)
 }
@@ -41,7 +41,6 @@ fn claiming_over(
     let mut settings = settings();
     settings.open[0].claim_segments = NonZeroU32::new(1);
     settings.state_prefix = Some("state/".to_owned());
-    settings.node = "node-a".to_owned();
     let upstream: Arc<dyn Backend> = store.clone();
     let opened = Outbox::open(
         files,
@@ -341,6 +340,14 @@ impl LaneFiles for HeldWrites {
 
     fn write_floor(&self, bytes: &[u8]) -> io::Result<()> {
         LaneFiles::write_floor(&self.fs, bytes)
+    }
+
+    fn read_node(&self) -> io::Result<Option<Vec<u8>>> {
+        LaneFiles::read_node(&self.fs)
+    }
+
+    fn write_node(&self, bytes: &[u8]) -> io::Result<()> {
+        LaneFiles::write_node(&self.fs, bytes)
     }
 }
 
