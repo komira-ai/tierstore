@@ -2,10 +2,19 @@
 //! made to charge its entries on the process's manager, which adopts the resources they are
 //! charged so that `/metricz` shows their accounts whole (`server/limits.rs`); the budget of the
 //! cache's bytes on that manager ([`DiskBudget`]), which the evictor's passes move, said on
-//! stderr when it moves by more than one percent; the line the start says of the budget, the free
-//! floor and the volume ([`said_at_start`]); and the budget of `packs-v2/` beside the layout of the
-//! release before; and what each pass of the evictor does of the open entries before the
-//! hand-over ([`relieve`]).
+//! stderr when it moves by more than one percent; the evictor made the shedder of those bytes on
+//! that manager ([`shed_disk`]); the line the start says of the budget, the free floor and the
+//! volume ([`said_at_start`]); and the budget of `packs-v2/` beside the layout of the release
+//! before; and what each pass of the evictor does of the open entries before the hand-over
+//! ([`relieve`]).
+//!
+//! The cache's bytes are one more criterion of the manager's: when what its account holds (the
+//! cells of the open entries and the files of the closed ones) passes 90 percent of the budget,
+//! the manager's sweep has the evictor let go of them down to 80 percent, the closed entries
+//! first, then the least recently used open ones, then the coldest cells of held ones; under that
+//! a pass commits, removes and evicts nothing. The free floor moves the budget: a file system
+//! short of it lowers the budget by what it lacks, so the marks move with it. A writer beside the
+//! cache that needs room asks the manager too, which makes it through the same evictor.
 //!
 //! The store has no bound of the count of its open entries: an entry nothing uses stays open
 //! (its data file's descriptors, its lock and the memory of its cells) until the budget of
@@ -26,6 +35,7 @@
 
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use tierstore_entry::inproc::InProcStore;
@@ -33,6 +43,7 @@ use tierstore_journal::BootId;
 use tierstore_limits::{Manager, Resource};
 use tierstore_metrics::Cache;
 
+use super::pass::Evicting;
 use super::stack::LEGACY_DIRS;
 use crate::server::local_cache::disk::Space;
 use crate::server::local_cache::percent_of;
@@ -113,9 +124,9 @@ fn holds_a_file(dir: &Path) -> bool {
 
 /// The budget of the cache's bytes ([`Resource::CacheDisk`]) on the manager the read path's entries
 /// are charged on: the budget of `packs-v2/` at the start (halved during the overlap, the whole of
-/// `local_cache.budget` when the two share it), then, at each pass of the evictor, the target the
-/// pass keeps the store under: that budget, less what the local cache beside holds when the two
-/// share it, less what the file system lacks of its free floor. A move of more than one percent of
+/// `local_cache.budget` when the two share it), then, at each pass of the evictor, its target:
+/// that budget, less what the local cache beside holds when the two share it, less what the file
+/// system lacks of its free floor; the manager's marks are thousandths of it. A move of more than one percent of
 /// the budget last said is said on stderr. The bytes reserved for whole trees are another account
 /// (`CacheReserved`, which the admission charges): the two are never summed.
 pub(super) struct DiskBudget {
@@ -142,8 +153,19 @@ impl DiskBudget {
         self.full
     }
 
-    /// Sets the budget to `target`, the target of a pass, and says it on stderr when it is more
-    /// than one percent away from the budget last said: `target`.
+    /// What the account of the cache's bytes holds now: the cells of the open entries and the
+    /// files of the closed ones.
+    pub(super) fn held(&self) -> u64 {
+        self.limits.held(Resource::CacheDisk)
+    }
+
+    /// The manager the budget is on.
+    pub(super) fn manager(&self) -> &Manager {
+        &self.limits
+    }
+
+    /// Sets the budget to `target`, the target of a pass or of a room asked, and says it on
+    /// stderr when it is more than one percent away from the budget last said: `target`.
     pub(super) fn follow(&self, target: u64) -> u64 {
         self.limits.set_budget(Resource::CacheDisk, target);
         let said = self.said.load(Ordering::Acquire);
@@ -157,6 +179,18 @@ impl DiskBudget {
         }
         target
     }
+}
+
+/// Makes `evicting`, the evictor of the read path, the shedder of the cache's bytes on the manager
+/// its budget is on (module docs): asked by the manager's sweep once they pass the high mark, and
+/// for the room a request of them lacks. The manager keeps it weak, so it never keeps the read
+/// path alive.
+pub(super) fn shed_disk(evicting: &Arc<Evicting>) {
+    let shedder = Arc::downgrade(evicting);
+    evicting
+        .budget
+        .manager()
+        .shed_with(Resource::CacheDisk, shedder);
 }
 
 /// Whether `to` is more than one percent of `from` away from it.

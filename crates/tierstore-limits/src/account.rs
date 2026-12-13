@@ -237,7 +237,12 @@ impl Account {
 
     /// How much `held` is above `mark` thousandths of the budget used (0 when it is not).
     pub(crate) fn excess(&self, mark: u32) -> u64 {
-        self.held().saturating_sub(permille(self.effective(), mark))
+        self.held().saturating_sub(self.at(mark))
+    }
+
+    /// `mark` thousandths of the budget used: what a sweep down to that mark brings `held` to.
+    pub(crate) fn at(&self, mark: u32) -> u64 {
+        permille(self.effective(), mark)
     }
 
     /// Whether this charge took `held` above `high` thousandths of the budget used while the

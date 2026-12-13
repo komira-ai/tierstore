@@ -39,7 +39,9 @@ impl Manager {
     /// then [`INLINE_BATCH`] items more; at most [`SCAN_CAP`] items examined per resource. It
     /// frees only what the request lacks, not down to the sweep's low mark. A resource it goes
     /// round without freeing enough has its kinds' census run, so that the numbers of a refusal
-    /// show what is in use.
+    /// show what is in use. A resource with a shedder ([`Manager::shed_with`]) is asked of it
+    /// instead, once: to bring the account to its admission limit less what the request needs; what
+    /// it did not free counts as nothing left.
     ///
     /// Call it with no lock of a caller or a kind held, and not on a thread of an async runtime:
     /// the kinds' callbacks take their own locks and may block.
@@ -107,6 +109,15 @@ impl Manager {
                 .saturating_add(n)
                 .saturating_sub(account.limit());
             if short == 0 {
+                continue;
+            }
+            if let Some(shedder) = self.shared.shedder(resource) {
+                let freed = self.shed_room(resource, n, &shedder);
+                out.freed = out.freed.and(resource, freed);
+                if freed < short {
+                    out.nothing_left = true;
+                    self.census(resource);
+                }
                 continue;
             }
             let scan = scans

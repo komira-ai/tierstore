@@ -1,7 +1,7 @@
 //! The entries of `packs-v2/` that no process has open and whose pack a holder holds by name
 //! (section 5a.5 of `docs/design/resource-budgets.md`): each caller of
 //! `InProcStore::remove_closed` passes over such an entry and removes the next one instead,
-//! because the removal itself checks the holds: the pass of the evictor (`evict_for`), the take
+//! because the removal itself checks the holds: the evictor's shedder (`pass.rs`), the take
 //! of the evictor lock by a stack that was not the evictor (`take_lock`), and the room a stack
 //! without the lock makes for the free floor (`Leftovers::bytes`). Once the holder ends, the entry
 //! goes like any other.

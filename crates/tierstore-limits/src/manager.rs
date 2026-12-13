@@ -18,6 +18,7 @@ use crate::pool::Owner;
 use crate::queue::{Blocking, Inline, Line, QUEUE_LIMIT, Queues};
 use crate::refusal::Over;
 use crate::resource::Resource;
+use crate::shed::Shedder;
 use crate::snapshot::{Row, Snapshot};
 use crate::sweep::{HIGH_PERMILLE, LOW_PERMILLE};
 
@@ -81,6 +82,8 @@ pub(crate) struct Inner {
     peaks: Vec<(Resource, Peak)>,
     /// The kinds, by [`KindId`].
     kinds: Vec<Registered>,
+    /// The shedder of each resource let go of in bulk ([`Manager::shed_with`]), kept weak.
+    shedders: BTreeMap<Resource, Weak<dyn Shedder>>,
     /// The items that can be let go.
     lru: Lru,
     /// The queues of the requests that wait for room, one per resource.
@@ -178,6 +181,17 @@ impl Shared {
             .iter()
             .map(|registered| Arc::clone(&registered.kind))
             .collect()
+    }
+
+    /// Makes `shedder` the one that lets go of `resource` ([`Manager::shed_with`]).
+    pub(crate) fn set_shedder(&self, resource: Resource, shedder: Weak<dyn Shedder>) {
+        self.inner().shedders.insert(resource, shedder);
+    }
+
+    /// The shedder of `resource`, while it is alive, copied out so that it is not called with the
+    /// lock held.
+    pub(crate) fn shedder(&self, resource: Resource) -> Option<Arc<dyn Shedder>> {
+        self.inner().shedders.get(&resource).and_then(Weak::upgrade)
     }
 
     /// Takes dead slots off the list when they are many.
@@ -312,6 +326,7 @@ impl Builder {
                     watches: Vec::new(),
                     peaks: Vec::new(),
                     kinds: Vec::new(),
+                    shedders: BTreeMap::new(),
                     lru: Lru::new(),
                     queues: Queues::new(),
                     pools: BTreeMap::new(),
