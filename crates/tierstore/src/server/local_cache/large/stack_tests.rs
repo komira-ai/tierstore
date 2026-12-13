@@ -237,14 +237,12 @@ fn the_budget_is_halved_while_digest_v1_files_exist() {
 
 /// Asserts what the halved budget does: with `cache.budget` of 8 MiB and a digest-v1 file left,
 /// the first pass of the evictor, with two objects of 3 MiB read and no time gone by on its
-/// clock, removes one whole entry and leaves 3 MiB (there is no grace window in which a restarted
-/// process holds more than its budget); with no digest-v1 file the same reads fit the budget and
-/// the pass removes nothing.
+/// clock, removes one whole entry and leaves 3 MiB, under 80 percent of it (there is no grace
+/// window in which a restarted process holds more than its budget); with no digest-v1 file the
+/// same reads are at 75 percent of the budget and the pass removes nothing.
 #[tokio::test]
 async fn the_first_pass_evicts_down_to_the_halved_budget() {
-    for (legacy_file, budget, removed, left) in
-        [(true, 4 * MIB, 1, 3 * MIB), (false, 8 * MIB, 0, 6 * MIB)]
-    {
+    for (legacy_file, budget, swept) in [(true, 4 * MIB, true), (false, 8 * MIB, false)] {
         let name = format!("tsstack-evict-{legacy_file}");
         let dir = TestDir::under(std::env::temp_dir(), &name);
         let legacy = dir.path().join("cache");
@@ -264,8 +262,13 @@ async fn the_first_pass_evicts_down_to_the_halved_budget() {
         assert_eq!(front.get("cas/b").await, (StatusCode::OK, b.to_vec()));
         settled(&stack).await;
         let report = stack.pass().unwrap();
-        assert_eq!(report.used_before, 6 * MIB);
-        assert_eq!((report.entries_removed, report.used_after), (removed, left));
+        if swept {
+            assert_eq!(report.used_before, 6 * MIB);
+            assert_eq!((report.entries_removed, report.used_after), (1, 3 * MIB));
+        } else {
+            assert_eq!(report.entries_removed, 0);
+            assert_eq!(stack.store().packs().len(), 2);
+        }
     }
 }
 
@@ -380,8 +383,9 @@ async fn a_second_process_cannot_become_the_evictor() {
 }
 
 /// Asserts that a pass keeps `free_floor` percent of the file system free: with a budget of
-/// 64 MiB, two objects of 3 MiB read, and a file system of 100 MiB with 7 MiB free (3 MiB short of
-/// its floor of 10), the target is 3 MiB and the pass removes one whole entry; with the floor free
+/// 64 MiB, two objects of 3 MiB read, and a file system of 100 MiB with 8 MiB free (2 MiB short of
+/// its floor of 10), the target is 4 MiB and the pass removes one whole entry, to 80 percent of it
+/// at most; with the floor free
 /// the target is the budget; with a space that cannot be read, the budget too. The entry removed
 /// had cells not yet committed: once the stack has stopped, no file of it is left (the pass
 /// commits first, so the committer's last round writes no journal of a removed entry).
@@ -390,7 +394,7 @@ async fn a_pass_keeps_the_free_floor_of_the_file_system() {
     let dir = TestDir::under(std::env::temp_dir(), "tsstack-floor");
     let (a, b) = (object(3 * MIB, 5), object(3 * MIB, 6));
     let upstream = holding(&[("cas/a", &a, generation(5)), ("cas/b", &b, generation(6))]);
-    let full = disk(100 * MIB, 7 * MIB);
+    let full = disk(100 * MIB, 8 * MIB);
     let mut stack_parts = parts(&dir.path().join("new"), 64 * MIB, dir.path(), &upstream);
     stack_parts.disk = full.clone();
     let stack = stack::start(stack_parts).unwrap();
@@ -400,7 +404,7 @@ async fn a_pass_keeps_the_free_floor_of_the_file_system() {
     assert_eq!(front.get("cas/a").await, (StatusCode::OK, a.to_vec()));
     assert_eq!(front.get("cas/b").await, (StatusCode::OK, b.to_vec()));
     settled(&stack).await;
-    assert_eq!(stack.target(), 3 * MIB);
+    assert_eq!(stack.target(), 4 * MIB);
     let report = stack.pass().unwrap();
     assert_eq!(report.used_before, 6 * MIB);
     assert_eq!((report.entries_removed, report.used_after), (1, 3 * MIB));
@@ -597,16 +601,17 @@ async fn entries_let_go_count_against_the_budget_and_the_oldest_are_removed() {
 }
 
 /// Asserts that a pass on a file system short of its free floor takes the room from an entry let
-/// go before it touches an open one: the closed entry is removed, and the open entry keeps every
-/// cell. Catches a pass that, not counting the closed entry, takes what the floor lacks from the
+/// go before it touches an open one: the floor lowers the budget to what the cache holds less the
+/// 2 MiB it lacks, and the sweep to 80 percent of that removes the closed entry, and the open entry
+/// keeps every cell. Catches a pass that, not counting the closed entry, takes what the floor lacks from the
 /// open entries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn at_the_floor_a_pass_removes_a_closed_entry_before_an_open_one() {
     let dir = TestDir::under(std::env::temp_dir(), "tsstack-closed-floor");
     let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
-    // A floor of 10 MiB with 7 free: the pass lacks 3 MiB.
+    // A floor of 10 MiB with 8 free: the pass lacks 2 MiB.
     let mut stack_parts = parts(&root, 64 * MIB, &legacy, &holding(&[]));
-    stack_parts.disk = disk(100 * MIB, 7 * MIB);
+    stack_parts.disk = disk(100 * MIB, 8 * MIB);
     let stack = stack::start(stack_parts).unwrap();
     stack.first_take().await;
     let closed = written(&stack, "cas/closed", 3);
@@ -773,11 +778,12 @@ pub(super) fn closed(stack: &Stack, key: &str, mib: u64, seconds: u64) -> PathBu
 }
 
 /// Asserts that a pass while the file system is short of its floor first removes the entries
-/// that no process has open, oldest first, until what it lacks is freed: two entries of 1 MiB let
-/// go of (as the manager's sweep lets go of them) are counted by no entry of the store, so a pass with
-/// the floor free removes neither, and a pass 1 MiB short of it removes the older one (its data,
-/// journal and snapshot) and keeps the newer. A pass that judged the store's open entries alone
-/// would remove neither, and the floor would stay short.
+/// that no process has open, the first closed first: two entries of 1 MiB let go of (as the
+/// manager's sweep lets go of them) are counted by no open entry of the store, so a pass with the
+/// floor free removes neither, and a pass 0.5 MiB short of it, whose budget is lowered to what the
+/// cache holds less that, sweeps to 80 percent of it: it removes the older one (its data, journal
+/// and snapshot) and keeps the newer. A pass that judged the store's open entries alone would
+/// remove neither, and the floor would stay short.
 #[tokio::test]
 async fn a_pass_short_of_the_floor_removes_the_entries_no_process_has_open_oldest_first() {
     let dir = TestDir::under(std::env::temp_dir(), "tsstack-closed");
@@ -787,12 +793,14 @@ async fn a_pass_short_of_the_floor_removes_the_entries_no_process_has_open_oldes
     stack_parts.disk = space.clone();
     let stack = stack::start(stack_parts).unwrap();
     stack.first_take().await;
-    let older = closed(&stack, "cas/a", 1, 10);
-    let newer = closed(&stack, "cas/b", 1, 20);
-    assert!(stack.store().packs().is_empty());
-    assert_eq!(stack.pass().unwrap().used_before, 0);
+    let older = written(&stack, "cas/a", 1);
+    assert_eq!(stack.store().let_go_unused().unwrap(), 1);
+    let newer = written(&stack, "cas/b", 1);
+    assert_eq!(stack.store().let_go_unused().unwrap(), 1);
+    assert!(stack.store().entries().is_empty());
+    assert!(stack.pass().is_some());
     assert!(older.exists() && newer.exists(), "the floor is free");
-    space.set_space(100 * MIB, 9 * MIB);
+    space.set_space(100 * MIB, 19 * MIB / 2);
     assert!(stack.pass().is_some());
     for suffix in [".pack", ".jnl", ".meta"] {
         let mut name = older.with_extension("").into_os_string();

@@ -1,7 +1,7 @@
 //! The entries of `packs-v2/` that no process has open and whose pack a holder holds by name
 //! (section 5a.5 of `docs/design/resource-budgets.md`): each caller of
 //! `InProcStore::remove_closed` passes over such an entry and removes the next one instead,
-//! because the removal itself checks the holds: the pass of the evictor (`evict_for`), the take
+//! because the removal itself checks the holds: the evictor's shedder (`pass.rs`), the take
 //! of the evictor lock by a stack that was not the evictor (`take_lock`), and the room a stack
 //! without the lock makes for the free floor (`Leftovers::bytes`). Once the holder ends, the entry
 //! goes like any other.
@@ -175,11 +175,12 @@ async fn closed_entries_a_pass_leaves_lower_nothing_of_the_held_limit() {
 /// Asserts that what a pass wants and cannot remove lowers the held limit by that much: the one
 /// closed entry, its 17 MiB of data written before the let-go, is counted closed by the blocks its
 /// files take (the data, its journal and its snapshot: at least 17 MiB) in a cache of 16 MiB, and a
-/// holder holds it by name (its second group, its last MiB), so the pass wants removed what the
-/// store takes past the budget (the closed bytes less 16 MiB), removes none of it, and measures
-/// all of it as what cannot go; holds are then admitted up to the low mark (80% of the budget)
-/// less those bytes and less the group held, a byte more refused with those numbers. Once the
-/// holder ends, the next pass removes the entry and the whole low mark is admitted again.
+/// holder holds it by name (its second group, its last MiB), so the pass, past the high mark,
+/// wants removed what the cache's bytes are past the low mark (80% of the budget; the bytes are
+/// the closed bytes, the account less the hold, whose MiB the entry counts), removes none of it,
+/// and measures all of it as what cannot go; holds are then admitted up to the low mark less those
+/// bytes and less the group held, a byte more refused with those numbers. Once the holder ends,
+/// the next pass removes the entry and the whole low mark is admitted again.
 ///
 /// Catches: a pass that measures nothing that cannot go, so holds are admitted past what the
 /// cache can let go of, and a measure that stays once the entry can go.
@@ -207,6 +208,7 @@ async fn what_a_pass_cannot_remove_lowers_the_held_limit_until_it_can() {
         in_use, MIB,
         "the group held, the entry's last MiB, is in use"
     );
+    assert_eq!(limits.row(CacheDisk).held, closed_bytes + in_use);
     assert!(stack.pass().is_some());
     assert!(kept(&older), "held by name");
     assert_eq!(
@@ -215,12 +217,16 @@ async fn what_a_pass_cannot_remove_lowers_the_held_limit_until_it_can() {
         "nothing removed"
     );
 
-    // What the pass wanted removed: what the store takes past the budget, no entry open.
-    let stuck = closed_bytes.checked_sub(budget).unwrap();
-    assert!(stuck >= MIB, "at least the 17th MiB: {stuck}");
+    // What the pass wanted removed: what the bytes (the closed bytes alone: the account less the
+    // hold) were past the low mark, no entry open.
     let row = limits.row(CacheDisk);
     assert_eq!(row.budget, budget);
     let low = row.budget * 800 / 1000;
+    let stuck = closed_bytes.checked_sub(low).unwrap();
+    assert!(
+        stuck >= 4 * MIB,
+        "17 MiB and more past 80% of 16 MiB: {stuck}"
+    );
     let lowered = low.checked_sub(stuck).unwrap();
     let all = lowered.checked_sub(in_use).unwrap();
     let over = limits
@@ -242,4 +248,55 @@ async fn what_a_pass_cannot_remove_lowers_the_held_limit_until_it_can() {
     assert_eq!(stack.store().closed_bytes(), 0);
     assert!(limits.try_reserve(&Charge::of(CacheDisk, low + 1)).is_err());
     drop(limits.try_reserve(&Charge::of(CacheDisk, low)).unwrap());
+}
+
+/// Asserts that what cannot go is said to be nothing again by the first pass that has nothing to
+/// let go of: the file system 2 MiB short of its floor lowers the budget of a 64 MiB cache to
+/// its bytes less 2 MiB (the one closed entry of 17 MiB, its last MiB held by name: the account
+/// less that hold), which the account passes by more than 10 percent, so the pass wants some of the entry
+/// removed, cannot, and lowers the held limit under the low mark of that budget; once the file system has its floor again, the budget is 64 MiB, the
+/// entry is under its high mark, the pass lets go of nothing, and holds are admitted up to the
+/// whole low mark (80% of 64 MiB) again.
+///
+/// Catches: a measure of what cannot go that only a pass that lets go of something can change,
+/// so an entry stuck once lowers the held limit until the cache is next past its high mark.
+#[tokio::test]
+async fn what_cannot_go_is_nothing_again_after_a_pass_with_nothing_to_let_go() {
+    use tierstore_limits::{Charge, Resource::CacheDisk};
+    let dir = TestDir::under(std::env::temp_dir(), "held-closed-reset");
+    let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
+    let space = disk(1000 * MIB, 500 * MIB);
+    let mut stack_parts = parts(&root, 64 * MIB, &legacy, &holding(&[]));
+    stack_parts.disk = space.clone();
+    let stack = stack::start(stack_parts).unwrap();
+    let older = closed_whole(&stack, "cas/a", 17);
+    let spec = EntrySpec {
+        pack: pack_id("cas/a", generation(1)),
+        size: 17 * MIB,
+    };
+    assert_eq!(stack.store().hold_groups(HOLDER, &spec, &[1]).unwrap(), 1);
+    let limits = stack.store().limits();
+    let all = Charge::of(CacheDisk, 64 * MIB);
+
+    let bytes = stack.store().closed_bytes();
+    assert_eq!(
+        limits.row(CacheDisk).held,
+        bytes + MIB,
+        "the bytes and the hold"
+    );
+    space.set_space(1000 * MIB, 98 * MIB);
+    assert!(stack.pass().is_some());
+    assert!(kept(&older), "held by name");
+    let budget = limits.row(CacheDisk).budget;
+    assert_eq!(budget, bytes - 2 * MIB);
+    let lowered = limits.try_reserve(&all).unwrap_err().budget;
+    assert!(lowered < budget * 800 / 1000, "{lowered} of {budget}");
+
+    space.set_space(1000 * MIB, 500 * MIB);
+    assert!(stack.pass().is_some());
+    assert!(kept(&older), "nothing to let go of");
+    assert_eq!(limits.row(CacheDisk).budget, 64 * MIB);
+    let low = 64 * MIB * 800 / 1000;
+    assert_eq!(limits.try_reserve(&all).unwrap_err().budget, low);
+    assert_eq!(stack.store().drop_holder(HOLDER), 1);
 }

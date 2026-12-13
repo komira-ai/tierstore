@@ -39,19 +39,27 @@ impl Manager {
     /// then [`INLINE_BATCH`] items more; at most [`SCAN_CAP`] items examined per resource. It
     /// frees only what the request lacks, not down to the sweep's low mark. A resource it goes
     /// round without freeing enough has its kinds' census run, so that the numbers of a refusal
-    /// show what is in use.
+    /// show what is in use. A resource with a shedder ([`Manager::shed_with`]) is asked of it
+    /// instead, once: to bring the account to its admission limit less what the request needs; what
+    /// it did not free counts as nothing left. On an account of holds ([`Manager::count_holds`])
+    /// the request's bytes are asked of its shedder, if any, when they and what the account holds
+    /// pass the budget (down to the budget less them); what it did not free counts as nothing
+    /// left.
     ///
     /// Call it with no lock of a caller or a kind held, and not on a thread of an async runtime:
     /// the kinds' callbacks take their own locks and may block.
     pub fn make_room(&self, charge: &Charge) -> RoomResult {
-        self.room(charge, &mut Scans::new())
+        self.room(charge, &mut Scans::new(), false)
     }
 
     /// Reserves the whole of `charge` for a caller that may block: charges it if it fits beside
     /// what waiting requests claim ([`Manager::admit`]); else makes room ([`Manager::make_room`])
     /// and tries again, going on while room was made or the room-making stopped at its cap (each
     /// round goes on from where the last stopped, so the rounds end once every item has been
-    /// examined); refused `Full` only once a round has gone round every item.
+    /// examined); refused `Full` only once a round has gone round every item. First, on an
+    /// account of holds ([`Manager::count_holds`]) whose holds fit, the room its bytes lack is
+    /// asked of its shedder (as [`Manager::make_room`] asks it): the holds are bounded on their
+    /// own, and what the account holds, under the budget less the request.
     ///
     /// Call it with no lock of a caller or a kind held, and not on a thread of an async runtime.
     ///
@@ -82,12 +90,18 @@ impl Manager {
 
     /// [`Manager::reserve`], charging `charge` and counting no refusal.
     pub(crate) fn reserve_quiet(&self, charge: &Charge) -> Result<(), Short> {
+        for (resource, n) in charge.parts() {
+            let account = self.shared.account(resource);
+            if account.is_holds() && account.short(n) == 0 {
+                let _ = self.shed_bytes(resource, n);
+            }
+        }
         let mut scans = Scans::new();
         loop {
             if self.shared.take(charge).is_ok() {
                 return Ok(());
             }
-            let room = self.room(charge, &mut scans);
+            let room = self.room(charge, &mut scans, true);
             // Again while room was made (another request may have taken it first) or the scan
             // stopped at its cap; each round lets go of items or examines new ones, so the rounds
             // end.
@@ -97,18 +111,36 @@ impl Manager {
         }
     }
 
-    /// One round of making room for `charge`, each resource's pass in `scans`.
-    fn room(&self, charge: &Charge, scans: &mut Scans) -> RoomResult {
+    /// One round of making room for `charge`, each resource's pass in `scans`; `reserving` when
+    /// it is for a reservation that did not fit (not an ask of [`Manager::make_room`]).
+    fn room(&self, charge: &Charge, scans: &mut Scans, reserving: bool) -> RoomResult {
         let mut out = RoomResult::default();
         for (resource, n) in charge.parts() {
             let account = self.shared.account(resource);
             let short = account.short(n);
+            if account.is_holds() {
+                if reserving {
+                    // No item on the list holds a hold: only a holder's end frees one.
+                    out.nothing_left |= short > 0;
+                    continue;
+                }
+                // Room asked: an account of holds is bounded by its holds, not by what it holds,
+                // so what it holds is brought under the budget less `n` by its shedder.
+                let freed = self.shed_bytes(resource, n);
+                out.freed = out.freed.and(resource, freed);
+                out.nothing_left |= account.bytes_short(n) > 0;
+                continue;
+            }
             if short == 0 {
                 continue;
             }
-            if account.is_holds() {
-                // No item on the list holds a hold: only a holder's end frees one.
-                out.nothing_left = true;
+            if let Some(shedder) = self.shared.shedder(resource) {
+                let freed = self.shed_room(resource, n, &shedder);
+                out.freed = out.freed.and(resource, freed);
+                if freed < short {
+                    out.nothing_left = true;
+                    self.census(resource);
+                }
                 continue;
             }
             let scan = scans

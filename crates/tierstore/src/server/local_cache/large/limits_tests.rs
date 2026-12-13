@@ -122,15 +122,23 @@ async fn a_stack_charges_its_entries_on_the_manager_it_is_given() {
     assert!(page.contains(&line), "{page}");
 }
 
-/// Asserts that a pass of the evictor lists the store's entries once, for its count of the use and
-/// for the eviction both, also the pass that takes the evictor lock (and counts the use to remove
-/// the entries an earlier process left). Catches a pass that lists every open entry three times
-/// under the store's lock.
+/// Asserts that a pass of the evictor lists the store's entries at most once: the pass that takes
+/// the evictor lock once (it counts the use to remove the entries an earlier process left), a pass
+/// with the cache's bytes under 90 percent of the budget not at all, and one past it once, for its
+/// count of the use and for the eviction both. Catches a pass that lists every open entry three
+/// times under the store's lock, and one that lists them every second with nothing to evict.
 #[tokio::test]
 async fn the_pass_takes_one_entries_snapshot() {
     let dir = TestDir::under(std::env::temp_dir(), "tslimits-one-scan");
     let held = EvictorLock::acquire(&dir.path().join("new")).unwrap();
-    let stack = stack_on(&dir, &Manager::unlimited(), &[]);
+    let mut stack_parts = parts(
+        &dir.path().join("new"),
+        4 * MIB,
+        &dir.path().join("cache"),
+        &holding(&[]),
+    );
+    stack_parts.limits = Manager::unlimited();
+    let stack = stack::start(stack_parts).unwrap();
     stack.first_take().await;
     assert!(!stack.is_evictor());
     drop(held);
@@ -140,8 +148,12 @@ async fn the_pass_takes_one_entries_snapshot() {
     assert_eq!(stack.scans() - before, 1, "the pass that takes the lock");
     let before = stack.scans();
     assert!(stack.pass().is_some());
-    assert_eq!(stack.scans() - before, 1, "a pass of the evictor");
-    assert!(stack.store().entries().is_empty());
+    assert_eq!(stack.scans() - before, 0, "a pass under 90 percent");
+    written(&stack, "cas/a", 4);
+    let before = stack.scans();
+    assert!(stack.pass().is_some());
+    assert_eq!(stack.scans() - before, 1, "a pass past 90 percent");
+    assert!(stack.store().entries().is_empty(), "the entry evicted");
 }
 
 /// The lines `emit` says at info and above that name a budget, as the binary's subscriber writes
@@ -179,16 +191,18 @@ async fn cache_disk_held_equals_published_cells_plus_closed_bytes() {
     written(&stack, "cas/closed", 3);
     assert_eq!(stack.store().let_go_unused().unwrap(), 1);
     written(&stack, "cas/open", 2);
-    let report = stack.pass().unwrap();
+    assert!(stack.pass().is_some());
     let closed = stack.store().closed_bytes();
     assert!(closed >= 3 * MIB, "{closed}");
-    assert_eq!(
-        report.used_before,
-        2 * MIB,
-        "the evictor's count of the open cells"
-    );
+    let cells: u64 = stack
+        .store()
+        .entries()
+        .iter()
+        .map(|e| e.counts.used())
+        .sum();
+    assert_eq!(cells, 2, "the evictor's count of the open cells");
     let row = m.row(CacheDisk);
-    assert_eq!(row.held, report.used_before + closed);
+    assert_eq!(row.held, cells * MIB + closed);
     assert_eq!(row.budget, 64 * MIB, "the budget of packs-v2/");
 }
 

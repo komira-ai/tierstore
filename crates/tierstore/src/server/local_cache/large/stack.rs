@@ -17,19 +17,24 @@
 //!   journals are folded;
 //! - the evictor (section 7) behind the directory lock `packs-v2/.lock`: one process is the
 //!   evictor; a process that finds the lock held (the other side of a hand-over) runs without
-//!   evicting and tries the lock again at each pass ([`EVICT_EVERY`]). A pass commits the cells
-//!   published so far, then removes closed entries oldest first (below), then whole unheld open
-//!   entries by age, then punches cells of held ones, down to its target: the budget (less what
-//!   the local cache holds, when the two share `local_cache.budget`: see the overlap below), or
-//!   less when the file system of `cache.root` has less free space than `local_cache.free_floor`
-//!   percent of its size, by as much as is missing (`Evicting::target_of`); while it has less, the
-//!   closed entries removed free at least what is missing. The budget and the floor are the
+//!   evicting and tries the lock again at each pass ([`EVICT_EVERY`]). The cache's bytes are an
+//!   account of the process's resource manager (`limits.rs`), whose budget each pass sets: the
+//!   budget (less what the local cache holds, when the two share `local_cache.budget`: see the
+//!   overlap below), or less when the file system of `cache.root` has less free space than
+//!   `local_cache.free_floor` percent of its size, by as much as is missing
+//!   (`Evicting::target_of`). When what the account holds passes 90 percent of that budget, the
+//!   manager's sweep, which each pass runs, has the evictor let go of it down to 80 percent: it
+//!   commits the cells published so far, then removes closed entries oldest first (below), then
+//!   whole unheld open entries least recently used first, then punches cells of held ones; at or
+//!   under 90 percent a pass removes and evicts nothing (it commits the cells fills published
+//!   since the committer's last round, none on an idle node). The budget and the floor are the
 //!   gauges `cache_budget_bytes` and `cache_free_floor_ratio`, and the start says them on stderr.
-//!   A writer beside
-//!   the cache on the same file system (the put directory) asks for room through the local cache
+//!   A writer beside the cache on the same file system (the put directory) asks for room through
+//!   the local cache
 //!   ([`LocalCache::make_room`](crate::server::local_cache::LocalCache::make_room)), which calls
-//!   [`Stack::room`]: the same pass, with the free space the writer needs in place of the floor
-//!   when that is more. It has no grace window:
+//!   [`Stack::room`]: a request of the manager for what the file system lacks of the free space
+//!   the writer needs, which the manager makes through the same evictor, as it makes the room a
+//!   reservation of the cache's bytes lacks. It has no grace window:
 //!   the only holder of this store is the S3 front of the same process, whose holds last as long
 //!   as a read and are not rebound after a restart, so a pass from the first one keeps a restarted
 //!   process under its budget. When the lock is taken, the entries left on disk by an earlier
@@ -44,8 +49,8 @@
 //!   the budget of descriptors or memory passes its high mark, or by the pass, every unused one
 //!   after the hand-over) keeps its files on the volume. The store counts it closed, by the blocks
 //!   of its files ([`InProcStore::closed_bytes`]), until its pack is opened again; the evictor
-//!   counts those bytes with the cells of the open entries, and a pass over its target removes
-//!   closed entries first, oldest first ([`InProcStore::remove_closed`]), so `packs-v2/` stays
+//!   counts those bytes with the cells of the open entries, and removes closed entries first,
+//!   oldest first ([`InProcStore::remove_closed`]), so `packs-v2/` stays
 //!   within its budget however many packs the node serves, and a pass short of the free floor
 //!   takes the room from entries nothing uses before it touches a cell a read may want.
 //!   `tierstore_closed_bytes` shows what they take after each pass. A removal keeps the entries of
@@ -160,7 +165,7 @@ pub(crate) struct StackParts {
     /// `cache.budget`, before the overlap halves it; or, with `beside`, `local_cache.budget`.
     pub budget: u64,
     /// What the local cache holds when `budget` is its own, shared with it (a file without
-    /// `[cache]`): the evictor keeps `packs-v2/` to the budget less it, and the overlap does not
+    /// `[cache]`): the budget of `packs-v2/` is the budget less it, and the overlap does not
     /// halve the budget. None for a budget of the read path's alone.
     pub beside: Option<Held>,
     /// The directory of the layout of the release before (`local_cache.path`).
@@ -548,6 +553,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         committer: committer.clone(),
         cache: cache.clone(),
         evictor: Mutex::new(None),
+        last: Mutex::new(None),
         served: served.clone(),
         leftovers: leftovers.clone(),
         #[cfg(test)]
@@ -557,6 +563,7 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         #[cfg(test)]
         steps: Mutex::new(Vec::new()),
     });
+    super::limits::shed_disk(&evicting);
     let room = super::pass::room(&evicting);
     // The lock is taken by the evictor's loop, not here: its take counts every entry an earlier
     // process left in `packs-v2/`, a walk as long as the volume holds entries, and nothing the
@@ -643,10 +650,10 @@ impl Stack {
         self.served.clone()
     }
 
-    /// The room the evictor makes on the file system of `packs-v2/` for a writer beside it: a
-    /// pass, with the free bytes the writer needs in place of the floor when that is more
-    /// (`Evicting::evict_for`). It does nothing once the stack is gone, or while this process is
-    /// not the evictor.
+    /// The room the evictor makes on the file system of `packs-v2/` for a writer beside it,
+    /// asked of the process's resource manager (`Evicting::make_room`): what the file system lacks
+    /// of the free bytes the writer needs. It does nothing once the stack is gone; while this
+    /// process is not the evictor, only the entries no process has open give way.
     #[must_use]
     pub(in crate::server) fn room(&self) -> Room {
         self.room.clone()
@@ -688,8 +695,8 @@ impl Stack {
         locked(&self.evicting.evictor).is_some()
     }
 
-    /// One pass of the evictor now, as its loop runs them: `None` when this process could not
-    /// take the lock.
+    /// One pass of the evictor now, as its loop runs them: what the shedder's last eviction did
+    /// (empty when it made none), or `None` when this process could not take the lock.
     #[cfg(test)]
     pub(crate) fn pass(&self) -> Option<EvictReport> {
         self.evicting.pass()
