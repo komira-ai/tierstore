@@ -41,6 +41,9 @@ pub(crate) fn resolving(inner: &Arc<Inner>, fs: &mut FillSched) -> Resolving {
             // nothing is wanted of it.
             let class = fs.wants.values().map(|w| w.class).min();
             let class = class.unwrap_or(Class::Background);
+            // A new life of a lost fill holds its entry again from here, under the engine's
+            // lock (the first life holds it from its open, `locate`).
+            fs.fill.hold_entry();
             let task = inner.rt.spawn(run(inner.clone(), fs.fill.clone(), class));
             async move { task.await.unwrap_or(Resolved::Failed) }
                 .boxed()
@@ -82,6 +85,13 @@ async fn run(inner: Arc<Inner>, fill: Arc<Fill>, class: Class) -> Resolved {
             }
             Resolved::Lost => {
                 lose(fs);
+                // With no op in flight nothing more is fetched into the entry: the fill holds it
+                // no longer, and its waiters are told `lost` with it unheld. An op of the earlier
+                // life may still publish cells it fetched (its publishes settle before it leaves
+                // `ops`), so otherwise `retire` lets go once the last one ends.
+                if fs.ops.is_empty() {
+                    fs.fill.set_hold(None);
+                }
                 stats.packs_lost += 1;
                 lost_ttl(&inner, &fill, fs.life);
             }

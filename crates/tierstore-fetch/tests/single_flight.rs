@@ -12,8 +12,9 @@
 //! cells outside its range; GETs that do not carry the class, client and rank of the want; bytes
 //! fetched that differ from bytes published when nothing fails; a fill that takes no hold of its
 //! entry, so the entry of a pack being filled is removed whole under its parts; a hold the fill
-//! never gives back, or that ends other holders' holds with its own; a lost fill that lets go of
-//! its entry before the engine forgets it.
+//! never gives back, or that ends other holders' holds with its own; a lost fill that keeps its
+//! entry held though nothing more is fetched into it, or that lets go of it while a part of its
+//! earlier life may still publish into it.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -25,7 +26,7 @@ mod support;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use support::{MIB, Pack, Rig, Script, generation, hot, location};
+use support::{MIB, Pack, Rig, Script, SendStep, cold, drive, generation, hot, location};
 use tierstore_fetch::plan::{PlanInput, plan};
 use tierstore_fetch::{EngineConfig, GetKind, TimerKind};
 use tierstore_fetch_api::budget::Budget;
@@ -645,25 +646,76 @@ async fn the_end_of_a_fill_keeps_the_holds_of_the_entrys_other_holders() {
     assert_eq!(entry.holders(), 0);
 }
 
-/// A lost fill holds its entry for as long as the engine remembers it (`lost_ttl`), and lets go
-/// of it when the TTL forgets the fill.
+/// A lost fill lets go of its entry as it is lost, though the engine remembers the fill until
+/// `lost_ttl` forgets it: nothing more is fetched into the entry, so its waiters are told `lost`
+/// with the entry held by nobody, and the cache may remove it.
 #[tokio::test]
-async fn a_lost_fill_holds_its_entry_until_the_ttl_forgets_it() {
+async fn a_lost_fill_lets_go_of_its_entry_as_it_is_lost() {
     // No copy anywhere: the upstream's LOCATE is a definitive miss.
     let pack = Pack::new("held/lost", 2 * MIB, 7);
     let rig = Rig::default_rig();
     let outcome = rig.engine.wait(&pack.spec, pack.all(), HELD_CLIENT).await;
     assert_eq!(outcome, WaitOutcome::Lost);
-    rig.until(|s| s.armed(TimerKind::LostTtl) == 1).await;
     let entry = rig
         .store
         .get(&pack.spec.id)
         .expect("the fill opened the entry");
-    assert_eq!(entry.holders(), 1);
-    assert!(!rig.store.remove(&pack.spec.id).unwrap());
+    assert_eq!(entry.holders(), 0);
+    rig.until(|s| s.armed(TimerKind::LostTtl) == 1).await;
+    assert_eq!(
+        rig.engine.stats().fills_held,
+        1,
+        "the lost fill is remembered"
+    );
+    assert!(rig.store.remove(&pack.spec.id).unwrap());
 
     rig.clock.advance(60_000);
     rig.until(|s| s.fills_held == 0).await;
-    assert_eq!(entry.holders(), 0);
+}
+
+/// A fill lost while a part of its earlier life is in flight (a second part's GET answered 404
+/// and the `LOCATE` it asked again found nothing) keeps its entry held until that part ends,
+/// since the part may still publish into the entry; then it lets go, though the engine remembers
+/// the lost fill.
+#[tokio::test]
+async fn a_fill_lost_with_a_part_in_flight_holds_its_entry_until_the_part_ends() {
+    let pack = Pack::new("held/lost-in-flight", 4 * MIB, 8);
+    let size = pack.spec.size;
+    let rig = Rig::default_rig();
+    let two_extents = location(
+        generation(1),
+        size,
+        vec![cold(1, 1, 0, 2 * MIB), cold(2, 2, 2 * MIB, 2 * MIB)],
+    );
+    rig.upstream.add(&pack, two_extents);
+    // The first part's body waits for the gate; the second part waits before it is sent.
+    let gate = Arc::new(Semaphore::new(0));
+    rig.upstream
+        .script(drive(1, 1), Script::Gated(gate.clone()));
+    let send = Arc::new(Semaphore::new(0));
+    rig.upstream
+        .script_sends(drive(2, 2), vec![SendStep::Hold(send.clone())]);
+    ensure_all(&rig, &pack);
+    rig.upstream.until_holds(1).await;
+    rig.until(|s| s.total_gets() >= 2).await;
+
+    // The object is gone: the second part gets 404, and its LOCATE is a definitive miss.
+    rig.upstream.remove(&pack.key());
+    send.add_permits(1);
+    rig.until(|s| s.packs_lost == 1).await;
+    let entry = rig
+        .store
+        .get(&pack.spec.id)
+        .expect("the fill opened the entry");
+    assert_eq!(entry.holders(), 1, "the first part is still in flight");
+    assert!(!rig.store.remove(&pack.spec.id).unwrap());
+
+    gate.add_permits(64);
+    rig.until(|_| entry.holders() == 0).await;
+    assert_eq!(
+        rig.engine.stats().fills_held,
+        1,
+        "the lost fill is remembered"
+    );
     assert!(rig.store.remove(&pack.spec.id).unwrap());
 }

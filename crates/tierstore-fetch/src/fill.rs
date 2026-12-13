@@ -4,8 +4,10 @@
 //! generation, failures for waiters, and the fill's phase.
 //!
 //! A fill holds its pack's entry ([`FillHold`], `docs/design/resource-budgets.md`, 5a.3) from the
-//! open of the entry until the engine forgets the fill, so no removal of the cache takes the entry
-//! of a pack being filled, though no session holds it.
+//! open of the entry until the engine forgets the fill, or, for a lost pack, until no part of the
+//! fill is in flight (nothing more is fetched into it then), and again from each new life's
+//! resolve, so no removal of the cache takes the entry of a pack being filled, though no session
+//! holds it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -63,7 +65,8 @@ pub(crate) struct Fill {
     pub cells: u32,
     /// The entry, once opened.
     pub entry: OnceLock<Arc<dyn Entry>>,
-    /// The fill's hold of its entry, from the open until the engine forgets the fill.
+    /// The fill's hold of its entry, from the open until the engine forgets the fill or the lost
+    /// fill has no part in flight.
     hold: Mutex<Option<FillHold>>,
     /// Bumped on every change a waiter may be waiting for.
     pub changed: watch::Sender<u64>,
@@ -88,6 +91,15 @@ impl Fill {
             hold,
         );
         drop(old);
+    }
+
+    /// Holds the entry, once opened, if the fill does not hold it already (a new life of a lost
+    /// fill). A hold already there is kept: the second hold taken here is given back at once,
+    /// and holds are counted per holder, so the entry stays held once.
+    pub(crate) fn hold_entry(&self) {
+        let mut hold = self.hold.lock().unwrap_or_else(PoisonError::into_inner);
+        let fresh = self.entry.get().cloned().map(FillHold::of);
+        *hold = hold.take().or(fresh);
     }
 
     /// Wakes the fill's waiters.

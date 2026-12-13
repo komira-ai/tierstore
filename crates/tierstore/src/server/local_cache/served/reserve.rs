@@ -304,6 +304,14 @@ impl ServedTrees {
             .hold_tree(holder, &holds, paid)
             .map_err(|error| match error {
                 EntryError::Budget { refusal, .. } => self.refused(*refusal),
+                // Named by its place among the tree's holds, as the open of a tree's entries
+                // names a pack: the list's own number when every pack before it has its cells (a
+                // tree with a pack that has none is not served). The store refuses only a pack it
+                // was given.
+                EntryError::SizeMismatch { ref pack, .. } => {
+                    let at = holds.iter().position(|(spec, _)| spec.pack == *pack);
+                    ServeError::Open(format!("pack {}: {error}", at.unwrap_or_default()))
+                }
                 other => ServeError::Open(other.to_string()),
             })?;
         let held = Held {
