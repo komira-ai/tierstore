@@ -496,5 +496,8 @@ impl Drop for Control {
 }
 
 #[cfg(test)]
+#[path = "control_holders_tests.rs"]
+mod holders_tests;
+#[cfg(test)]
 #[path = "control_tests.rs"]
 mod tests;
