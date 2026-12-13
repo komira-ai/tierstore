@@ -472,7 +472,21 @@ async fn lost_takes_a_node_out_of_every_claim_object_that_lists_it() {
         m.lost("gone").await,
         Err(ClaimError::Store { .. })
     ));
+    // An object deleted between the listing and its read is not one that lists the node.
     put_object(store.as_ref(), &object("wb/p2/", json!([entry("gone", 3)]))).await;
+    let p2 = claim_key(STATE, "wb/p2/");
+    store.fail_next_on(Op::Get, &p2, Error::NotFound(p2.clone()));
+    assert_eq!(
+        m.lost("gone").await.unwrap(),
+        LostFrom {
+            claims: 0,
+            unreadable: 1
+        }
+    );
+    assert_eq!(
+        earlier(store.as_ref(), "wb/p2/").await,
+        listed(&[("gone", 3)])
+    );
     store.fail_next(Op::PutIfMatch, 1);
     assert!(matches!(
         m.lost("gone").await,
@@ -498,4 +512,46 @@ async fn lost_takes_a_node_out_of_every_claim_object_that_lists_it() {
     let refused = on_shifting.lost("gone").await.unwrap_err();
     assert!(matches!(refused, ClaimError::Unsettled(_)), "{refused:?}");
     assert_eq!(shifting.writes(), ROUNDS);
+}
+
+/// Asserts the edges of the bound and of what a refused claim teaches: a refusal names an entry of
+/// `earlier` that names no node by its JSON; a node that holds a claim it no longer holds live
+/// (lapsed) and is refused over an object that lists it owes its drain at once.
+#[tokio::test]
+async fn the_bound_names_an_entry_with_no_node_and_a_refusal_teaches_within_the_table() {
+    let (store, boot) = (store(), Arc::new(Mono::new()));
+    put_object(
+        store.as_ref(),
+        &json!({"format": 1, "prefix": PREFIX, "generation": 2, "node": "node-b", "peer": "", "earlier": ["odd"]}),
+    )
+    .await;
+    let a = claims_on("node-a", store.clone(), &boot).with_earlier_max(1);
+    assert_eq!(
+        a.claim(PREFIX, Asked::At(3), MINUTE)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "the claim of wb/t1/ would list 2 earlier claimants, more than the 1 kept (earlier_max): retry once one of \"odd\", node-b has copied its records of the prefix, or name a node that is gone with tierstore outbox lost"
+    );
+
+    let other = "wb/t2/";
+    let a = claims_on("node-a", store.clone(), &boot);
+    a.claim(other, Asked::At(1), MINUTE).await.unwrap();
+    let b = claims_on("node-b", store.clone(), &boot);
+    b.claim(other, Asked::At(2), MINUTE).await.unwrap();
+    step(&boot, MINUTE);
+    assert_eq!(a.state(other), (ClaimState::Lapsed, Some(1)));
+    assert_eq!(
+        a.drain(other, INTERVAL).await,
+        Drained::Out,
+        "a lapsed claim owes its drain"
+    );
+    // Listed again (as by a claim that read an older list), a refusal makes the drain owed again.
+    let mut listing = stored(store.as_ref(), other).await;
+    listing["earlier"] = json!([{"generation": 1, "node": "node-a", "peer": ""}]);
+    put_object(store.as_ref(), &listing).await;
+    assert_eq!(a.due(), Vec::<String>::new(), "drained");
+    a.claim(other, Asked::At(1), MINUTE).await.unwrap_err();
+    assert_eq!(a.due(), vec![other.to_owned()]);
+    assert_eq!(a.drain(other, INTERVAL).await, Drained::Out);
 }

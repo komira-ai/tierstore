@@ -26,7 +26,7 @@
 
 use bytes::Bytes;
 
-use super::{ClaimError, Claims, Owed, ROUNDS, claim_key, lock};
+use super::{ClaimError, Claims, Entry, Owed, ROUNDS, claim_key, lock};
 use crate::Error;
 
 /// The most times the wait of a drain that finds the object still naming this node's claim is
@@ -76,18 +76,17 @@ impl Claims {
         };
         let _one = self.calls.lock().await;
         let now = self.boot.now();
-        let generation = match lock(&self.held).get(prefix) {
-            Some(entry)
-                if !entry.is_live(now)
-                    && matches!(entry.owed, Owed::Due { at, .. } if at <= now) =>
-            {
-                entry.generation
-            }
+        let (generation, waits) = match lock(&self.held).get(prefix) {
+            Some(Entry {
+                generation,
+                until,
+                owed: Owed::Due { at, waits },
+            }) if until.is_none_or(|until| until <= now) && *at <= now => (*generation, *waits),
             _ => return Drained::Skipped,
         };
         let key = claim_key(state_prefix, prefix);
         let drained = self.take_out(&key, prefix, generation).await;
-        self.owe_after(prefix, drained, interval_ms);
+        self.owe_after(prefix, drained, waits, interval_ms);
         drained
     }
 
@@ -146,17 +145,10 @@ impl Claims {
 
     /// Notes what the drain of `prefix` came to: done, or owed again after `interval_ms` (doubled
     /// after each read that found the claim still this node's).
-    fn owe_after(&self, prefix: &str, drained: Drained, interval_ms: u64) {
+    fn owe_after(&self, prefix: &str, drained: Drained, waits: u32, interval_ms: u64) {
         let now = self.boot.now();
-        let mut held = lock(&self.held);
-        let Some(entry) = held.get_mut(prefix) else {
-            return;
-        };
-        let Owed::Due { waits, .. } = entry.owed else {
-            return;
-        };
-        entry.owed = match drained {
-            Drained::Out => Owed::Settled,
+        let owed = match drained {
+            Drained::Out | Drained::Skipped => Owed::Settled,
             Drained::NotYet => {
                 let wait = interval_ms.saturating_mul(1_u64 << waits.min(MOST_DOUBLINGS));
                 Owed::Due {
@@ -168,7 +160,11 @@ impl Claims {
                 at: now.saturating_add(interval_ms),
                 waits,
             },
-            Drained::Skipped => entry.owed,
         };
+        // The drain held the lock of the calls, under which alone an entry is dropped (a claim's
+        // room) or settled: the entry is there, and owes this drain.
+        lock(&self.held)
+            .entry(prefix.to_owned())
+            .and_modify(|entry| entry.owed = owed);
     }
 }

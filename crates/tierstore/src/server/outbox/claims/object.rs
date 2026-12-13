@@ -4,8 +4,9 @@
 //!
 //! It is JSON, `format` 1: `prefix`, `generation`, `node` (the name of the node that holds the
 //! claim), `peer` (its peer address: empty until slice C4 of the design adds the peer channel) and
-//! `earlier` (the earlier claimants: slice C2 fills it; this release writes it empty and carries
-//! the list it read forward unchanged). A reader keeps every field it does not know and writes it
+//! `earlier` (the earlier claimants, each `generation`, `node` and `peer`: a claim over another
+//! node's claim lists that node, and the claiming node is never in its own list; a node takes
+//! itself out once its records of the prefix have passed, [`ClaimObject::without`]). A reader keeps every field it does not know and writes it
 //! again, at the top level and inside `earlier`, so a later release's fields live through a write
 //! of this one. A field is added without a new `format`; an object of another `format` does not
 //! read, and is never written over.

@@ -241,3 +241,77 @@ async fn the_lost_call_takes_the_node_out_and_refuses_what_it_cannot_do() {
     let response = server.handle(signed).await;
     assert_eq!(response.status(), hyper::StatusCode::BAD_REQUEST);
 }
+
+/// Asserts the node's drain loop, with no call of the test: a release with nothing unpassed wakes
+/// it, and it takes the node out of `earlier` of a claim another node wrote over its own; a claim
+/// refused over an object that lists the node (its claim lapsed) wakes it too; and an outbox that
+/// no longer takes writes (stopped, as after a hand-over) changes no claim object.
+#[tokio::test]
+async fn the_drain_loop_drains_on_a_release_and_a_refusal_and_not_once_stopped() {
+    let (store, boot) = (store(), Arc::new(Mono::new()));
+    let n = claiming(Rig::writing("earlier-loop-n"), &store, &boot, 8);
+    let m = claiming(Rig::writing("earlier-loop-m"), &store, &boot, 8);
+    let n_id = n.outbox.claims().node().to_owned();
+    // N's claim of wb/t3/ lasts two minutes, so that it is still live when the refusal on wb/t2/
+    // wakes the loop.
+    let claim = |prefix: &str, generation: u64| {
+        let valid_for = if prefix == "wb/t3/" {
+            2 * MINUTE
+        } else {
+            MINUTE
+        };
+        json!({"prefix": prefix, "generation": generation, "valid_for_ms": valid_for})
+    };
+    let listed = |prefix: &'static str| {
+        let store = Arc::clone(&store);
+        async move { earlier(store.as_ref(), prefix).await }
+    };
+    for prefix in ["wb/t1/", "wb/t2/", "wb/t3/"] {
+        assert_eq!(
+            post(&n, CLAIM, &claim(prefix, 1)).await.status,
+            hyper::StatusCode::OK
+        );
+        assert_eq!(
+            post(&m, CLAIM, &claim(prefix, 2)).await.status,
+            hyper::StatusCode::OK
+        );
+        assert_eq!(listed(prefix).await, [(n_id.clone(), 1)]);
+    }
+
+    let released = post(&n, RELEASE, &json!({"prefix": "wb/t1/", "generation": 1})).await;
+    assert_eq!(json_of(&released)["unpassed"], 0);
+    let mut turns = 0;
+    while !listed("wb/t1/").await.is_empty() {
+        turns += 1;
+        assert!(turns < 100_000, "the loop never drained wb/t1/");
+        tokio::task::yield_now().await;
+    }
+
+    boot.advance(std::time::Duration::from_millis(MINUTE));
+    let refused = post(&n, CLAIM, &claim("wb/t2/", 1)).await;
+    assert_eq!(
+        refused.status,
+        hyper::StatusCode::CONFLICT,
+        "{}",
+        refused.body
+    );
+    let mut turns = 0;
+    while !listed("wb/t2/").await.is_empty() {
+        turns += 1;
+        assert!(turns < 100_000, "the loop never drained wb/t2/");
+        tokio::task::yield_now().await;
+    }
+
+    assert_eq!(listed("wb/t3/").await, [(n_id.clone(), 1)], "still live");
+    n.outbox.stop();
+    boot.advance(std::time::Duration::from_millis(MINUTE));
+    assert_eq!(n.outbox.claims().due(), ["wb/t3/"]);
+    n.outbox.drain_earlier().await;
+    assert_eq!(
+        listed("wb/t3/").await,
+        [(n_id.clone(), 1)],
+        "a stopped outbox drains nothing"
+    );
+    n.stop().await;
+    m.stop().await;
+}

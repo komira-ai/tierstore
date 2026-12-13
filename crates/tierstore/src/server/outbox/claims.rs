@@ -555,16 +555,17 @@ impl Claims {
         match held.get_mut(prefix) {
             Some(entry) if entry.is_live(now) => return,
             Some(entry) => entry.owed = Owed::NOW,
-            None if room => {
+            // A claim made room for itself before it read the object (`room_for`), under the lock
+            // of the calls: the check only keeps the bound if an adoption filled the table since.
+            None => {
                 let generation = object.earlier_generation(&self.node).unwrap_or(0);
                 let entry = Entry {
                     generation,
                     until: Some(0),
                     owed: Owed::NOW,
                 };
-                held.insert(prefix.to_owned(), entry);
+                room.then(|| held.insert(prefix.to_owned(), entry));
             }
-            None => return,
         }
         drop(held);
         self.wake.notify_one();

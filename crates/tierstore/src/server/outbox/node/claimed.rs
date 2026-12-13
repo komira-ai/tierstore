@@ -187,10 +187,18 @@ impl Outbox {
             return;
         }
         let interval = u64::try_from(self.report_interval.as_millis()).unwrap_or(u64::MAX);
-        for prefix in self.claims.due() {
-            if self.unpassed_under(&prefix) == 0 {
-                self.claims.drain(&prefix, interval).await;
-            }
+        // Under the lanes' sequence lock, as a release counts: a trailer written after it finds
+        // the claim gone (it is not live, or it is not due), and none written before it is
+        // missed in the count.
+        let ready = || {
+            let due = self.claims.due().into_iter();
+            due.filter(|prefix| self.unpassed_under(prefix) == 0)
+                .collect::<Vec<_>>()
+        };
+        let lanes = self.shared.lanes_now();
+        let ready = lanes.map_or_else(ready, |lanes| lanes.with_next_seq(|_| ready()));
+        for prefix in ready {
+            self.claims.drain(&prefix, interval).await;
         }
     }
 
