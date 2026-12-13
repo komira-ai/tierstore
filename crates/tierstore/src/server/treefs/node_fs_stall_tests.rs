@@ -26,7 +26,7 @@ fn hand(wire: &Wire, opcode: u32, nodeid: u64, body: &[u8], device: &Arc<Recorde
 #[test]
 fn opens_that_wait_on_fills_never_hold_a_reader_and_cached_files_are_still_served() {
     let wire = Wire::new("nodefs-stall");
-    // `bin/cc` is filled, pinned for the tree, and open.
+    // `bin/cc` is filled and open.
     let cc = ino::of(1, CC);
     let fh = open_out(&wire.ask(op::OPEN, cc, &open_in(0))).fh;
     wire.rig.upstream.gate_verb("fill");
@@ -69,12 +69,12 @@ fn opens_that_wait_on_fills_never_hold_a_reader_and_cached_files_are_still_serve
     assert!(replies.iter().all(|reply| reply.error == 0), "{replies:?}");
 }
 
-/// Asserts that an open whose blob the cache holds, pinned for its tree, is answered at once on the
+/// Asserts that an open whose blob the cache holds is answered at once on the
 /// reader with no fill of the cache, and one the cache does not hold is parked. A report to the
 /// cache between the two counts, as the `fetched` report of the attach of [`Wire::new`] is: it is
 /// not a request of the open, and the cache fills nothing for it.
 #[test]
-fn an_open_of_a_cached_and_pinned_blob_asks_no_fill_of_the_cache() {
+fn an_open_of_a_cached_blob_asks_no_fill_of_the_cache() {
     let wire = Wire::new("nodefs-now");
     let cc = ino::of(1, CC);
     let first = open_out(&wire.ask(op::OPEN, cc, &open_in(0))).fh;

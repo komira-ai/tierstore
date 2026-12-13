@@ -431,25 +431,17 @@ fn an_open_fills_the_blob_and_reads_its_bytes() {
     assert_eq!(core.read(fh, 0, 1), Err(Errno::Inval));
 }
 
-/// Asserts that a blob already in the cache is not asked for again, by this open or the next, and
-/// that it is pinned in the cache for the tree once however many times it is opened (the core asks
-/// for the pin once: the cache's pinned bytes are the blob's, and the core's lock of the tree's pins
-/// is asked for once), and again for another blob.
+/// Asserts that a blob already in the cache is not asked for again, by this open or the next.
 #[test]
-fn a_blob_in_the_cache_is_not_filled_again_and_is_pinned_once_per_tree() {
+fn a_blob_in_the_cache_is_not_filled_again() {
     let rig = attached("tfs-core-pin");
     let core = &rig.core;
     let fills = |rig: &Rig| rig.upstream.asked("fill").len();
-    assert_eq!(rig.node.pinned_bytes(), 0);
     let first = open_cached(core, ino::of(1, 3), false).unwrap();
     let after_first = fills(&rig);
     let second = open_cached(core, ino::of(1, 3), false).unwrap();
     assert_eq!(fills(&rig), after_first);
-    assert_eq!(rig.node.pinned_bytes(), 3000);
-    assert_eq!(core.pins.pins_asked(), 1);
     let third = open_cached(core, ino::of(1, 7), false).unwrap();
-    assert_eq!(rig.node.pinned_bytes(), 3006);
-    assert_eq!(core.pins.pins_asked(), 2);
     for fh in [first, second, third] {
         core.release(fh);
     }
@@ -468,12 +460,11 @@ fn an_open_is_refused_for_writing_and_for_what_is_not_a_file() {
     assert_eq!(open_cached(core, ino::of(1, 99), false), Err(Errno::NoEnt));
     assert_eq!(core.open_files(), 0);
     assert_eq!(rig.upstream.asked("fill").len(), 1);
-    assert_eq!(rig.node.pinned_bytes(), 0);
 }
 
 /// Asserts that a fill that fails fails the open with `EIO`, records the path, the digest and the
 /// words of the failure on every run that has the tree, once for a path however often it is opened,
-/// and gives them at `detach`, with nothing pinned; that the cache's words are the record (`mismatch`
+/// and gives them at `detach`; that the cache's words are the record (`mismatch`
 /// for bytes that are not the digest's, `upstream 404` for a blob the upstream does not have); and
 /// that the file opens once the upstream has it again.
 #[test]
@@ -500,7 +491,6 @@ fn a_failed_fill_fails_the_open_and_is_recorded_for_every_run_of_the_tree() {
     assert_eq!(open_cached(core, ino::of(1, 3), false), Err(Errno::Io));
     assert_eq!(open_cached(core, ino::of(1, 7), false), Err(Errno::Io));
     assert_eq!(core.open_files(), 0);
-    assert_eq!(rig.node.pinned_bytes(), 0);
     let want = vec![
         Failure {
             path: "/bin/cc".into(),
@@ -581,25 +571,22 @@ fn a_read_that_the_system_fails_is_an_io_error() {
     assert_eq!(core.read(handle, 0, 10), Err(Errno::Io));
 }
 
-/// Asserts the detach: a run's failures come back, a tree that another run has stays attached and
-/// pinned in the cache, the last run's detach unpins the tree there, a run that attached nothing is
-/// `None`, and the attachments file follows.
+/// Asserts the detach: a run's failures come back, a tree that another run has stays attached, the
+/// last run's detach takes the lock of the tree's set once and no other does, a run that attached
+/// nothing is `None`, and the attachments file follows.
 #[test]
-fn a_detach_unpins_a_tree_only_when_its_last_run_goes() {
+fn a_detach_frees_a_tree_only_when_its_last_run_goes() {
     let rig = attached("tfs-core-detach");
     let core = &rig.core;
     let root = rig.upstream.built.lock().unwrap().root.clone();
     let _ = core.attach(&root, "run-2").unwrap();
     let open = open_cached(core, ino::of(1, 3), false).unwrap();
-    assert_eq!(rig.node.pinned_bytes(), 3000);
     assert_eq!(core.detach("run-1"), Some(Detached::default()));
-    assert_eq!(core.pins.unpins_asked(), 0);
-    assert_eq!(rig.node.pinned_bytes(), 3000);
+    assert_eq!(core.locks.settles_asked(), 0);
     assert_eq!(core.attachments().len(), 1);
     assert_eq!(core.detach("run-1"), None);
     assert_eq!(core.detach("run-2"), Some(Detached::default()));
-    assert_eq!(core.pins.unpins_asked(), 1);
-    assert_eq!(rig.node.pinned_bytes(), 0);
+    assert_eq!(core.locks.settles_asked(), 1);
     core.release(open);
     assert_eq!(
         std::fs::read_to_string(rig.runtime.join("attachments")).unwrap(),
@@ -730,57 +717,6 @@ fn the_path_of_an_entry_is_its_names_from_the_root() {
     assert_eq!(super::said::path_of(&loaded.tree, 7), "/include/a.h");
 }
 
-/// Asserts that a blob pinned for a tree is pinned again when the tree is attached again after its
-/// detach (which unpinned it in the cache), even though the tree stayed in memory because the
-/// kernel held an inode of it. Catches a pinned set that outlives the unpin.
-#[test]
-fn a_tree_attached_again_pins_the_blobs_it_opens_again() {
-    let rig = attached("tfs-core-repin");
-    let core = &rig.core;
-    let root = rig.upstream.built.lock().unwrap().root.clone();
-    let _ = found(core, ino::TREES, &root);
-    let first = open_cached(core, ino::of(1, 3), false).unwrap();
-    assert_eq!(rig.node.pinned_bytes(), 3000);
-    assert!(core.detach(RUN).is_some());
-    assert_eq!(core.trees_in_memory(), 1);
-    assert_eq!(rig.node.pinned_bytes(), 0);
-    let _ = core.attach(&root, "run-2").unwrap();
-    let second = open_cached(core, ino::of(1, 3), false).unwrap();
-    assert_eq!(rig.node.pinned_bytes(), 3000);
-    assert_eq!(core.pins.pins_asked(), 2);
-    core.release(first);
-    core.release(second);
-}
-
-/// Asserts that a pin the cache refuses is not recorded as done: a core whose mount id is the one
-/// the cache reserves (`hold`, which no mount may name) has every pin refused, the opens
-/// still succeed, and each open of the blob asks again, where one the cache accepts is asked once
-/// (`a_blob_in_the_cache_is_not_filled_again_and_is_pinned_once_per_tree`).
-#[test]
-fn a_refused_pin_is_asked_again_by_the_next_open() {
-    let rig = Rig::new("tfs-core-pin-refused", sample());
-    let root = rig.upstream.built.lock().unwrap().root.clone();
-    let runtime = rig.dir.path().join("run-refused");
-    std::fs::create_dir_all(&runtime).unwrap();
-    let mut settings = rig.core.settings().clone();
-    settings.mount_id = "hold".to_owned();
-    let core = Arc::new(Core::new(
-        settings,
-        rig.asks(),
-        TreeTable::create(&runtime).unwrap(),
-        &runtime,
-    ));
-    let _ = core.attach(&root, RUN).unwrap();
-    let first = open_cached(&core, ino::of(1, 3), false).unwrap();
-    let second = open_cached(&core, ino::of(1, 3), false).unwrap();
-    let third = open_cached(&core, ino::of(1, 3), false).unwrap();
-    assert_eq!(core.pins.pins_asked(), 3);
-    assert_eq!(rig.node.pinned_bytes(), 0);
-    for fh in [first, second, third] {
-        core.release(fh);
-    }
-}
-
 /// Asserts that an attach whose attachments file cannot be written takes back only the attachment
 /// it added: the run's earlier trees stay attached and a repeat of an existing attach leaves it.
 #[test]
@@ -802,8 +738,9 @@ fn a_failed_save_takes_back_only_the_attach_that_failed() {
     assert_eq!(left, [root]);
 }
 
-/// Asserts that a detach and an attach of one tree do not interleave: the unpin of the detach is
-/// sent before the attach takes the tree, so that it cannot remove the pins of the new run.
+/// Asserts that a detach and an attach of one tree do not interleave: an attach waits for the
+/// lifecycle lock a detach holds, so that the end of the detach cannot take the tree from the new
+/// run.
 #[test]
 fn an_attach_waits_for_the_detach_of_the_same_tree() {
     let rig = attached("tfs-core-serial");

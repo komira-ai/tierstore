@@ -774,10 +774,9 @@ and as many again for an OCI front): the slots taken, a call refused for want of
 The bytes of the S3 front's GETs (`concurrent_read_bytes`): the budget is
 `server.max_concurrent_reads` times 16 MiB, two 8 MiB chunks of a cache's fill, and what is held
 the permits taken times the same, an estimate from above rather than a count; a GET refused is a
-refusal. The fs core's spans and pins of a tree (`tree_spans`, 65,536, and `tree_pins`, 262,144,
-each the bound of one tree): what the fullest tree in memory holds; the spans of a closed pack
-file are the unused part, which the bound drops first, and a span or a pin not kept at the bound is
-a refusal. The directories the fs core knows (`known_dirs`, 65,536): the map is cleared whole at
+refusal. The fs core's spans of a tree (`tree_spans`, 65,536, the bound of one tree): what the fullest
+tree in memory holds; the spans of a closed pack file are the unused part, which the bound drops
+first, and a span not kept at the bound is a refusal. The directories the fs core knows (`known_dirs`, 65,536): the map is cleared whole at
 its bound, which is no refusal (`tierstore_fs_known_dirs_cleared_total` counts it). The reads of
 trees of manifests (`tree_reads`, 32 permits): a read that waits for a permit is a wait. The bytes
 of the trees nothing holds (`idle_tree_bytes`, 4 GiB): what the fs core last summed, all unused;
@@ -817,7 +816,7 @@ cache's bytes count only as room the device can give a reservation.
 
 | name | type | labels | value |
 |---|---|---|---|
-| `tierstore_resource_budget` | gauge | `resource` (`descriptors`, `memory`, and the charged or reported `cache_disk`, `cache_reserved`, `s3_connections`, `front_connections`, `placements`, `sources`, `attachments`, `tree_lists`, `tree_spans`, `tree_pins`, `known_dirs`, `let_go_record`, `tree_reads`, `detached_slots`, `record_bytes`, `idle_tree_bytes`, `concurrent_read_bytes`, `fetch_buffer_bytes`) | the budget of the resource: what is left of the limit read at start after the carve-outs and the headroom (descriptors), half the lower of RAM and the cgroup's limit (memory, bytes); unlimited (`cache_disk`, bytes, which nothing bounds yet); the bound the settings give (connections); `trees.max_placements`, `trees.max_sources` and 65,536 for the placements, the sources and the attachments; an eighth of the memory budget, and never under 256 MiB, or `trees.tree_lists_bytes` when set, for the tree lists; the holder's own bound for the rest (above) |
+| `tierstore_resource_budget` | gauge | `resource` (`descriptors`, `memory`, and the charged or reported `cache_disk`, `cache_reserved`, `s3_connections`, `front_connections`, `placements`, `sources`, `attachments`, `tree_lists`, `tree_spans`, `known_dirs`, `let_go_record`, `tree_reads`, `detached_slots`, `record_bytes`, `idle_tree_bytes`, `concurrent_read_bytes`, `fetch_buffer_bytes`) | the budget of the resource: what is left of the limit read at start after the carve-outs and the headroom (descriptors), half the lower of RAM and the cgroup's limit (memory, bytes); unlimited (`cache_disk`, bytes, which nothing bounds yet); the bound the settings give (connections); `trees.max_placements`, `trees.max_sources` and 65,536 for the placements, the sources and the attachments; an eighth of the memory budget, and never under 256 MiB, or `trees.tree_lists_bytes` when set, for the tree lists; the holder's own bound for the rest (above) |
 | `tierstore_resource_carved` | gauge | `resource` (`descriptors`), `user` (`s3`, `front`, `oci_front`, `handoff`, `staged_files`, `fs_core`) | what is taken out of the budget for the user; a user the process does not have has no series; `fs_core` is what the fs core holds open at its last look around |
 | `tierstore_resource_held` | gauge | `resource` (every resource but `descriptors` and `memory`, and those two on a node with a read path) | what is charged against the budget, or read from its holders at this scrape: the read path's pack entries (descriptors, memory and `cache_disk` in bytes, on a node with a read path), the bytes the trees it admitted reserve (`cache_reserved`), the places of the S3 pools taken, the fronts' open connections, the placements the tree store holds, the sources of the provider's table, the attachments of runs, and the rest as above |
 | `tierstore_resource_in_use` | gauge | `resource` | what of `held` cannot be let go: for the pack entries, exact for the closed ones and those a mount holds, sampled at the last census for those held through a reference; all of it for the connections, these three and the rest, but the spans of closed pack files and the idle tree bytes |
@@ -1295,11 +1294,10 @@ node keeps at most 64 mounts.
 
 | `holder` | `held` | `limit` | `refused_total` |
 |---|---|---|---|
-| `idle_tree_bytes` | the bytes of the trees in memory that no run has attached and no request is on, with the spans and pins they record (those only a lookup attached included) | the bound of the idle trees, 4 GiB | the trees taken out of memory for the bound, the one named longest ago first |
+| `idle_tree_bytes` | the bytes of the trees in memory that no run has attached and no request is on, with the spans they record (those only a lookup attached included) | the bound of the idle trees, 4 GiB | the trees taken out of memory for the bound, the one named longest ago first |
 | `implicit_tree_bytes` | the part of `idle_tree_bytes` held by trees that only a lookup attached | the bound of the idle trees, 4 GiB | the trees only a lookup attached that were taken out of memory for the bound, their attachment ended (a subset of `idle_tree_bytes`' count) |
 | `tree_heap_bytes` | the bytes of every tree in memory, a run's included, as `idle_tree_bytes` counts them | 0: no limit, what runs attach is bounded by the `attachments` limit | always 0 |
 | `tree_numbers` | the tree numbers the table has given (an attach or a lookup of a tree new to the mount gives one) | 549755813887 (2^39 - 1), the numbers there are | always 0: no number is taken back |
-| `tree_pins` | the most blobs recorded as pinned by one tree in memory | 262144 | the pins not recorded because a tree's set was full (the pin is asked again at the next open of the blob) |
 | `tree_spans` | the most spans kept by one tree in memory | 65536 | the spans not kept because a tree's map was full (the next open of the file asks the node for the span again) |
 | `trees_in_memory` | the trees in memory | 0: no limit | always 0 |
 

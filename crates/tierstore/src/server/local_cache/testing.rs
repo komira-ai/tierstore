@@ -25,9 +25,36 @@ use crate::{
 
 use super::disk::ROOMY;
 use super::layout::{data_path, name_of};
+use super::pin_set::Owner;
+use super::pins::PinError;
 use super::testing_gate::Waiting;
 pub(in crate::server) use super::testing_gate::{BlockingGate, Classes, MidBody, StageCreates};
-use super::{CacheConfig, Disk, LocalCache, Space, SystemDisk};
+use super::{CacheConfig, Disk, LocalCache, PinAnswer, Space, SystemDisk, locked};
+
+impl LocalCache {
+    /// Pins `blobs` for `tree` of the mount `mount`, as the tree store pins the packs of a tree
+    /// (`Inner::pin`).
+    pub(in crate::server) fn pin(
+        &self,
+        mount: &str,
+        tree: &str,
+        blobs: &[String],
+    ) -> Result<PinAnswer, PinError> {
+        self.inner.pin(mount, tree, blobs)
+    }
+
+    /// Takes away every pin of `tree` of `mount`; gives the number of blobs it pinned.
+    pub(in crate::server) fn unpin(&self, mount: &str, tree: &str) -> Result<usize, PinError> {
+        if !self.inner.read_write() {
+            return Err(PinError::ReadOnly);
+        }
+        let owner = Owner {
+            mount: mount.to_owned(),
+            tree: tree.to_owned(),
+        };
+        Ok(locked(&self.inner.index).pins.unpin(&owner))
+    }
+}
 
 /// What a listing of a directory tree says of one entry.
 #[derive(Debug, PartialEq, Eq)]

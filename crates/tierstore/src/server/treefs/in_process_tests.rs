@@ -102,12 +102,12 @@ async fn ask<T: Send + 'static>(
 /// What a request answered, each kind of answer as text of its `Debug`.
 type Answered = Vec<String>;
 
-/// Every request of the core about the placements, the pins and the fills, with words the cache
-/// takes and words it refuses, for the placement `id` of the tree `tree` at `jobs/1f3a/root`,
+/// Every request of the core about the placements and the fills, with words the cache
+/// takes and words it refuses, for the placement `id` at `jobs/1f3a/root`,
 /// whose flattened tree is `flat`, and the blob `blob` of the pack `pack`.
 fn ask_everything(
     over: &InProcess,
-    (id, tree, flat): (&str, &str, &FlatTree),
+    (id, flat): (&str, &FlatTree),
     ((sha256, offset, size), pack): ((&str, u64, u64), &str),
 ) -> Answered {
     let other = "0".repeat(64);
@@ -143,10 +143,6 @@ fn ask_everything(
             over.span((other.as_str(), 5), ("cas/none", 0), None)
                 .map(drop)
         ),
-        format!("{:?}", over.pin(MOUNT, tree, &[sha256])),
-        format!("{:?}", over.pin("hold", tree, &[sha256])),
-        format!("{:?}", over.unpin(MOUNT, tree)),
-        format!("{:?}", over.pins_live(MOUNT, &[])),
         format!("{:?}", over.places_live(MOUNT, &[id.to_owned()])),
         format!("{:?}", over.places_live(MOUNT, &["bad".to_owned()])),
         format!(
@@ -169,8 +165,8 @@ fn ask_everything(
 /// store, including the words of what it refuses: the three answers of a `place`, the paths of the
 /// placements, the tree of a placement and of one that is gone, a placement id that is not one, a
 /// span and the spans of no bytes, of a reserved key and of a digest that is not one, one past
-/// 2^64 and one the upstream does not have, a pin, a pin of the reserved mount id `hold`, an unpin,
-/// the pins and holds kept, a placement id that is not one, and the puts of a reserved key, of a
+/// 2^64 and one the upstream does not have, the holds kept, a placement id that is not one, and
+/// the puts of a reserved key, of a
 /// path that is not absolute, of a digest that is not one and of a staged file that is not there.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_request_is_answered_in_the_words_of_the_cache() {
@@ -180,14 +176,14 @@ async fn every_request_is_answered_in_the_words_of_the_cache() {
         .create(bench.request(vec![fs_at("jobs/1f3a/root")]))
         .expect("a placement");
     let over = in_process(&bench.rig.cache, Some(&bench.store), LONG);
-    let (id, tree) = (created.placement.to_string(), created.tree.to_string());
+    let id = created.placement.to_string();
     let flat = flat_of(&bench.store, &created.placement).unwrap();
     let (sha256, offset, size) = bench.pack.blobs[0].clone();
     let pack = bench.pack.key.clone();
     let called = off_runtime(move || {
         ask_everything(
             &over,
-            (&id, &tree, &flat),
+            (&id, &flat),
             ((sha256.as_str(), offset, size), &pack),
         )
     })
@@ -206,10 +202,6 @@ async fn every_request_is_answered_in_the_words_of_the_cache() {
         r#"Err("refused not a sha256 digest")"#.to_owned(),
         r#"Err("refused offset and size pass 2^64")"#.to_owned(),
         r#"Err("fill: upstream 404")"#.to_owned(),
-        r#"Ok("ok 0 0 1")"#.to_owned(),
-        r#"Ok("the mount id \"hold\" is reserved for holds")"#.to_owned(),
-        r#"Ok("ok 0")"#.to_owned(),
-        r#"Ok("ok 0")"#.to_owned(),
         r#"Ok("ok 0")"#.to_owned(),
         r#"Ok("refused not a placement id")"#.to_owned(),
         r#"Ok("refused reserved key")"#.to_owned(),
@@ -345,9 +337,6 @@ async fn a_request_still_read_only_after_fetch_timeout_fails_and_starts_nothing(
                 "{:?}",
                 over.span((sha256.as_str(), size), (pack.as_str(), offset), None)
             ),
-            format!("{:?}", over.pin(MOUNT, "tree", &[sha256.as_str()])),
-            format!("{:?}", over.unpin(MOUNT, "tree")),
-            format!("{:?}", over.pins_live(MOUNT, &[])),
             format!("{:?}", over.places_live(MOUNT, &kept)),
             format!("{:?}", over.place(MOUNT, "jobs")),
             format!("{:?}", over.mounted()),
@@ -366,9 +355,6 @@ async fn a_request_still_read_only_after_fetch_timeout_fails_and_starts_nothing(
         words,
         [
             unfilled,
-            failed.clone(),
-            failed.clone(),
-            failed.clone(),
             failed.clone(),
             said.clone(),
             said.clone(),
@@ -551,7 +537,7 @@ async fn the_reports_reach_the_cache_without_a_queue() {
     assert_eq!(told.cache.run_started(&started), None);
 }
 
-/// Asserts that a request on a runtime that is gone gets no answer: a pin fails with that error.
+/// Asserts that a request on a runtime that is gone gets no answer: it fails with that error.
 #[test]
 fn a_request_on_a_runtime_that_is_gone_gets_no_answer() {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -564,11 +550,7 @@ fn a_request_on_a_runtime_that_is_gone_gets_no_answer() {
     drop(entered);
     drop(runtime);
     let over = InProcess::new((rig.cache.clone(), None), handle, LONG, Arc::new(|_| {}));
-    let sha256 = "1".repeat(64);
-    assert_eq!(
-        over.pin(MOUNT, "tree", &[sha256.as_str()]),
-        Err(AskError::TimedOut)
-    );
+    assert_eq!(over.places_live(MOUNT, &[]), Err(AskError::TimedOut));
 }
 
 /// Asserts that the core's rests are the pauses it was given: a rest is one [`PAUSE`], a rest

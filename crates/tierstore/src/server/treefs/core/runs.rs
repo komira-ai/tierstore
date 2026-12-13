@@ -114,8 +114,8 @@ impl Core {
     }
 
     /// Ends every attachment of `run`: what its attachments recorded (`Detached`), or none if it
-    /// attached nothing. A tree no run has now and no lookup attached is unpinned, with no lock of
-    /// the core's held but that of its pins (`Core::free_tree`), unless a hand-over began
+    /// attached nothing. A tree no run has now and no lookup attached is given back, with no lock of
+    /// the core's held but that of its set (`Core::free_tree`), unless a hand-over began
     /// (`Core::free_trees`), and leaves memory when the kernel
     /// forgets its inodes, or at the sweep once no request has named it for `fs.tree_idle_secs`.
     /// The node is told how long it took, and whether it ended any.

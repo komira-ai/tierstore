@@ -14,8 +14,8 @@
 //! not trees do not fill the table of tree numbers.
 //!
 //! A placement's tree at its fs location is attached the same way (`core/placed.rs`), by its key;
-//! its idle end gives back the tree store's hold of the placement instead of unpinning it, and a
-//! key is not a name of `trees/`.
+//! its idle end gives back the tree store's hold of the placement, and a key is not a name of
+//! `trees/`.
 //!
 //! The implicit attachments are in memory only. While a successor takes over (`Core::hold`) no
 //! tree is attached and none detached: a lookup of a tree that has a tree number is answered with
@@ -169,13 +169,13 @@ impl Core {
     }
 
     /// Ends the implicit attachment of every tree no request has named for `fs.tree_idle_secs`;
-    /// how many ended. A tree no run has is then unpinned, with no lock of the core held but that
-    /// of its pins (`Core::free_tree`), and leaves memory when the kernel holds none of its
+    /// how many ended. A tree no run has is then given back, with no lock of the core held but that
+    /// of its set (`Core::free_tree`), and leaves memory when the kernel holds none of its
     /// inodes, as at the detach of its last run. Nothing ends from the start of a hand-over's
-    /// settle, and the unpins stop there (`core/handing.rs`). Then
+    /// settle, and the ends stop there (`core/handing.rs`). Then
     /// every tree that nothing has attached and no request has named for that long leaves memory,
     /// whatever lookups of it the kernel holds (`Core::drop_idle`, `core/memory.rs`), once the
-    /// unpins are made and a hold no longer waits for them. The opens
+    /// holds are given back and a hold no longer waits for them. The opens
     /// that failed under an implicit attachment that ends are said on stderr, one line for the
     /// tree ([`ended_with`]).
     pub(in crate::server::treefs) fn detach_idle(&self) -> usize {
@@ -215,7 +215,7 @@ impl Core {
             tracing::warn!("{}", ended_with((digest, *number), failures));
         }
         self.free_trees(&freed);
-        // The unpins are made, or left to the announcement: a hold waits no more. The guard goes before the drop of idle trees
+        // The holds are given back, or left to the announcement: a hold waits no more. The guard goes before the drop of idle trees
         // takes the lifecycle lock, which a hold keeps while it waits for this guard (`Core::hold`).
         drop(freeing);
         let _ = self.drop_idle(idle);

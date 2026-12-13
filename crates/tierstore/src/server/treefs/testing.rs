@@ -6,8 +6,8 @@
 //! cache's HEAD of `cas/l/<sha256>` (then its GET), and a fill of a blob the cache's GET of the
 //! blob's bytes in the pack. A file that is not packed has no source to read it from. The upstream
 //! keeps each in the words the core asks it with ([`Upstream::asked`]), paces them where a test
-//! asks it to, and fails those a test names. What the core asks of the cache alone (pins,
-//! placements, reports) is the cache's, and a test looks at the cache ([`Rig::node`]).
+//! asks it to, and fails those a test names. What the core asks of the cache alone
+//! (placements, reports) is the cache's, and a test looks at the cache ([`Rig::node`]).
 
 use std::collections::HashMap;
 #[cfg(target_os = "linux")]

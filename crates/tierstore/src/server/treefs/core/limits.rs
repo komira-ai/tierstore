@@ -3,11 +3,10 @@
 //! path calls the manager unless the bound is reached; the manager reads what is held when
 //! `/metricz` is rendered.
 //!
-//! - **Spans and pins** ([`Resource::TreeSpans`], [`Resource::TreePins`]): the budget is the bound
-//!   of one tree ([`MOST_SPANS`], [`MOST_PINNED`]), and what is held the most entries one tree in
-//!   memory has, so the account says how near the fullest tree is to its bound. Of the spans,
-//!   those whose pack's file is open are in use; the rest are what the bound drops first to make
-//!   room. Every pin is in use. A span or a pin not kept at the bound is a refusal.
+//! - **Spans** ([`Resource::TreeSpans`]): the budget is the bound of one tree ([`MOST_SPANS`]),
+//!   and what is held the most entries one tree in memory has, so the account says how near the
+//!   fullest tree is to its bound. Those whose pack's file is open are in use; the rest are what
+//!   the bound drops first to make room. A span not kept at the bound is a refusal.
 //! - **The bytes of the idle trees** ([`Resource::IdleTreeBytes`]): the budget is the core's cap
 //!   ([`MOST_IDLE_TREE_BYTES`]), what is held the bytes the core last summed for it
 //!   (`Core::tree_memory`, at each report to the node and at each trim of the idle trees); none of
@@ -30,7 +29,7 @@ use std::sync::{Arc, OnceLock};
 use tierstore_limits::{Manager, Resource};
 
 #[cfg(doc)]
-use super::loaded::{MOST_IDLE_TREE_BYTES, MOST_PINNED, MOST_SPANS};
+use super::loaded::{MOST_IDLE_TREE_BYTES, MOST_SPANS};
 use super::{Core, locked};
 
 /// The user of the carve-out of the descriptors that the core's open files of the cache are.
@@ -82,7 +81,6 @@ impl Core {
         counts.limits.set(limits);
         self.tree_reads.limits.set(limits);
         limits.set_budget(Resource::TreeSpans, count(super::loaded::MOST_SPANS));
-        limits.set_budget(Resource::TreePins, count(super::loaded::MOST_PINNED));
         limits.set_budget(Resource::IdleTreeBytes, self.trees.idle_cap());
         limits.set_budget(
             Resource::KnownDirs,
@@ -104,20 +102,6 @@ impl Core {
                 fullest.map_or((0, 0), |loaded| {
                     (count(loaded.span_count()), count(loaded.open_spans()))
                 })
-            }),
-        );
-        let trees = Arc::downgrade(&self.trees.map);
-        limits.watch(
-            Resource::TreePins,
-            Arc::new(move || {
-                let most = trees.upgrade().map_or(0, |map| {
-                    let map = map.load();
-                    map.values()
-                        .map(|loaded| loaded.pinned.len())
-                        .max()
-                        .unwrap_or(0)
-                });
-                (count(most), count(most))
             }),
         );
         let idle = Arc::downgrade(counts);

@@ -215,7 +215,7 @@ impl Core {
     /// [`Core::restore`] on a thread of its own, behind the serving (module docs). From the call
     /// on, an attach and a detach of a run wait for it ([`Core::wait_restored`]), and the
     /// announcement tells the cache the trees of the file as attached until it ends, so that the
-    /// pins of a tree it is still to attach are not taken away.
+    /// holds of a tree it is still to attach are not taken away.
     ///
     /// # Errors
     /// What the system said when the thread could not be started: the start fails then.

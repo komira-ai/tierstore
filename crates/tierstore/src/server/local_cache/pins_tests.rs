@@ -12,8 +12,9 @@ use super::hold::Trace;
 use super::layout;
 use super::metrics::read;
 use super::pin_set::PinSet;
+use super::pins::PinError;
 use super::testing::{Rig, digest, pattern};
-use super::{Mode, PinAnswer, PinError, Tick, locked};
+use super::{Mode, PinAnswer, Tick, locked};
 use crate::{Backend as _, Error};
 
 const MOUNT: &str = "boot-1";
@@ -251,34 +252,10 @@ async fn a_pin_made_while_the_pass_removes_the_object_holds() {
     assert_eq!(rig.cache.held(), (750, 3));
 }
 
-/// Asserts that a start of a mount that defers the eviction after the pass chose an object, but
-/// before the pass removed it, keeps it: the object stays, counted as skipped, and the pass takes
-/// nothing after it. Catches a pass already running that takes one more object once the start
-/// has deferred.
+/// Asserts that trees share a blob and that `unpin` takes away exactly what it names: the pins of
+/// one tree of one mount, while the pin of the same name under another mount stays.
 #[tokio::test]
-async fn a_deferral_taken_while_the_pass_removes_the_object_keeps_it() {
-    let rig = small("tscache-defer-race", 1000);
-    let blobs = filled(&rig, 3, 250).await;
-    let (cache, deferred) = (rig.cache.clone(), Arc::new(std::sync::Mutex::new(None)));
-    let taken = Arc::clone(&deferred);
-    rig.cache.inner.set_trace(Trace {
-        between_delete_steps: Some(Arc::new(move || {
-            let _ = locked(&taken).get_or_insert_with(|| cache.defer_eviction());
-        })),
-        ..Trace::default()
-    });
-    let _ = filled_from(&rig, 3..4, 250).await;
-    assert!(locked(&deferred).is_some());
-    assert!(has(&rig, &blobs[0]) && has(&rig, &blobs[1]));
-    assert_eq!(read(&rig.cache.counters().pin_skips), 1);
-    assert_eq!(rig.cache.held(), (1000, 4));
-}
-
-/// Asserts that trees share a blob and that `unpin` and `pins_live` take away exactly what they
-/// name: a second tree's pin stays when the first is unpinned, and `pins_live` drops the trees
-/// that are not listed and the pins of another mount.
-#[tokio::test]
-async fn unpin_and_pins_live_take_away_what_they_name() {
+async fn unpin_takes_away_what_it_names() {
     let rig = small("tscache-pin-live", 1000);
     let blobs = filled(&rig, 3, 100).await;
     let _ = rig.cache.pin(MOUNT, "a", &blobs[..2]).unwrap();
@@ -289,10 +266,9 @@ async fn unpin_and_pins_live_take_away_what_they_name() {
     assert_eq!(rig.cache.unpin(MOUNT, "a"), Ok(2));
     assert_eq!(rig.cache.pinned_bytes(), 300);
     assert_eq!(rig.cache.unpin(MOUNT, "a"), Ok(0));
-    let live = vec!["b".to_owned(), "gone".to_owned()];
-    assert_eq!(rig.cache.pins_live(MOUNT, &live), Ok(1));
+    assert_eq!(rig.cache.unpin("boot-0", "a"), Ok(1));
     assert_eq!(rig.cache.pinned_bytes(), 200);
-    assert_eq!(rig.cache.pins_live(MOUNT, &[]), Ok(1));
+    assert_eq!(rig.cache.unpin(MOUNT, "b"), Ok(2));
     assert_eq!(rig.cache.pinned_bytes(), 0);
 }
 
@@ -316,7 +292,6 @@ async fn a_bad_digest_pins_nothing_and_a_read_only_cache_refuses() {
     assert_eq!(waiting.mode(), Mode::ReadOnly);
     assert_eq!(waiting.pin(MOUNT, "t", &blobs), Err(PinError::ReadOnly));
     assert_eq!(waiting.unpin(MOUNT, "t"), Err(PinError::ReadOnly));
-    assert_eq!(waiting.pins_live(MOUNT, &[]), Err(PinError::ReadOnly));
     assert_eq!(waiting.pinned_bytes(), 0);
     assert_eq!(holder.pin(MOUNT, "t", &blobs).unwrap().pinned, 1);
 }

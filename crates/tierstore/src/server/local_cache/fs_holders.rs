@@ -76,9 +76,6 @@ pub(in crate::server) enum Holder {
     /// The tree numbers the table has given, against the numbers there are: none is taken back,
     /// for a number is an inode number the kernel may hold (`server/treefs/table.rs`).
     TreeNumbers,
-    /// The most pinned blobs one tree in memory records, `refused` counting those not recorded
-    /// (`server/treefs/core/loaded.rs`).
-    TreePins,
     /// The most spans one tree in memory keeps, `refused` counting those not kept
     /// (`server/treefs/core/loaded.rs`).
     TreeSpans,
@@ -104,7 +101,6 @@ impl Holder {
             Self::PutStaged => "put_staged",
             Self::TreeHeapBytes => "tree_heap_bytes",
             Self::TreeNumbers => "tree_numbers",
-            Self::TreePins => "tree_pins",
             Self::TreeSpans => "tree_spans",
             Self::TreesInMemory => "trees_in_memory",
         }

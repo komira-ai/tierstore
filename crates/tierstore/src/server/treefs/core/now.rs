@@ -12,8 +12,7 @@
 //! - for an empty file, always;
 //! - for a file of a tree served from the read path, once the tree's session is open: the open that
 //!   opens it is parked (`core/served.rs`);
-//! - for a blob an earlier release registered a backing id for, when no pin is asked, as for a
-//!   blob of the cache: the open is answered with that id.
+//! - for a blob an earlier release registered a backing id for: the open is answered with that id.
 //!
 //! The open is then the one [`Core::open`] makes: the same handle, the same descriptor shared.
 
@@ -72,14 +71,9 @@ impl Core {
             Found::Unopened => return None,
             Found::Not => {}
         }
-        // A pin to ask first: the first open of a blob of an attached tree.
-        let pins = !placed && !loaded.pinned.contains(digest) && self.attached(number);
         // An open answered with an earlier release's backing id, as `Core::open_from` answers it.
         let adopted = self.adopted.get().filter(|_| !placed);
         if let Some(id) = adopted.and_then(|adopted| adopted.get(digest)) {
-            if pins {
-                return None;
-            }
             #[cfg(test)]
             self.note("open");
             let fh = self.new_handle(Handle::Adopted { ino });

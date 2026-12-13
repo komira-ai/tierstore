@@ -2,8 +2,7 @@
 //! reader of the connection waits on it (`node_fs.rs`).
 //!
 //! A reader of the connection that meets an open whose bytes the cache must be asked for (a
-//! blob the cache does not hold, a span of a pack the tree has not been given yet, a pin not asked
-//! yet), a read of a handle an earlier process gave out, or a lookup in the namespace, does not
+//! blob the cache does not hold, a span of a pack the tree has not been given yet), a read of a handle an earlier process gave out, or a lookup in the namespace, does not
 //! make it: it parks the request here and reads the next one. A cache whose fills never end then holds these threads, never the readers, and the mount still serves the
 //! reads of open files, the opens of files the cache holds and every request of a tree in memory.
 //!

@@ -1,28 +1,15 @@
-//! What a start tells the node's cache: the trees this mount has attached,
-//! so that the cache drops every other pin of the mount (`pins-live`), and the placements, so that
-//! the tree store ends every other hold of it (`places-live`). Together they are the announcement.
+//! What a start tells the node's cache: the placements it has attached, so that the tree store
+//! ends every other hold of the mount (`places-live`). That is the announcement.
 //!
 //! The announcement is not part of the start. After a boot the tierstore of the node reads its
 //! whole cache before it answers the file system's calls, minutes for a cache of hundreds of thousands of
 //! objects, and a start that waited for the cache would not be ready within the service
 //! manager's start timeout. So a start marks the announcement owed ([`Core::tell_live_later`]) and
-//! a thread of its own sends it once the cache answers, asking again until it does. Once it is
-//! told, and a restore behind the serving has ended, the thread asks the cache to pin what it holds
-//! of the trees attached (`Core::pin_attached`, `core/pins.rs`): the cache keeps no pins across a
-//! restart.
+//! a thread of its own sends it once the cache answers, asking again until it does.
 //!
-//! So a start defers the cache's eviction before it makes its attachments again
-//! ([`Core::defer_eviction`]), and the thread ends that once it has asked the cache to pin the
-//! attached trees again, or once the cache did not take a batch of them (it lost the write role,
-//! and a cache that is not the holder evicts nothing): a pass in that window would take a blob a
-//! running job reads that nothing has pinned yet. A pass the loop or a fill would make then is not
-//! made, and one that runs stops before its next object; the first one after it runs. While a
-//! successor is taking over the pins are not asked and the deferral stays: the hold may be let go
-//! (a hand-over that does not complete), and the pins are asked then.
-//!
-//! Until then every request that changes what the node holds for this mount (`pin`, `unpin`,
-//! `place`, `unplace`) waits for the announcement first ([`Core::settled`]): a pin or a hold made
-//! after the start is never undone by an announcement that comes after it. One announcement is
+//! Until then every request that changes what the node holds for this mount (`place`, `unplace`)
+//! waits for the announcement first ([`Core::settled`]): a hold made after the start is never
+//! undone by an announcement that comes after it. One announcement is
 //! sent at a time, with no lock held across its calls: a request that finds one being sent
 //! waits for it and takes its outcome, and one that finds it owed and none being sent sends it.
 //! So a request that finds the cache not answering waits for one attempt, at most `fs.fetch_timeout` of
@@ -35,13 +22,9 @@
 
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
-use crate::TreeDigest;
-use crate::server::local_cache::Repinning;
-
 use super::super::fills::AskError;
 use super::super::locked;
 use super::Core;
-use super::placed::placement_of;
 
 /// Where the announcement is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,8 +42,6 @@ enum Stage {
 pub(super) struct Announcement {
     stage: Mutex<Stage>,
     changed: Condvar,
-    /// The cache's eviction deferred by the start until it has pinned its trees again.
-    repinning: Mutex<Option<Repinning>>,
 }
 
 impl Default for Announcement {
@@ -68,7 +49,6 @@ impl Default for Announcement {
         Self {
             stage: Mutex::new(Stage::Told),
             changed: Condvar::new(),
-            repinning: Mutex::new(None),
         }
     }
 }
@@ -86,8 +66,8 @@ impl Announcement {
 }
 
 impl Core {
-    /// Owes the announcement again if it was told: the pins and holds of trees no longer attached
-    /// whose unpins a hand-over's settle cut short are ended by the next one sent, once the process
+    /// Owes the announcement again if it was told: the holds of placements no longer attached
+    /// whose ends a hand-over's settle cut short are ended by the next one sent, once the process
     /// serves on (`Core::free_trees`, `Core::leave_errors`), which the next request that changes
     /// what the node holds sends (`Core::settled`).
     pub(super) fn owe_announcement(&self) {
@@ -97,11 +77,11 @@ impl Core {
         }
     }
 
-    /// Tells the node's cache the trees and the placements attached now (see the module), with the
-    /// trees a restore behind the serving is still to attach, and waits for both answers.
+    /// Tells the node's cache the placements attached now (see the module), with the trees a
+    /// restore behind the serving is still to attach, and waits for the answer.
     ///
     /// # Errors
-    /// [`AskError`]: the cache did not take a request, or did not answer one, in
+    /// [`AskError`]: the cache did not take the request, or did not answer it, in
     /// `fs.fetch_timeout`.
     pub(in crate::server::treefs) fn tell_live(&self) -> Result<(), AskError> {
         // The trees a restore behind the serving is still to attach (`core/restore.rs`), read
@@ -111,12 +91,6 @@ impl Core {
         attached.extend(self.state().attachments.trees());
         attached.sort_by_key(ToString::to_string);
         attached.dedup();
-        let trees: Vec<String> = attached
-            .iter()
-            .filter(|digest| placement_of(digest).is_none())
-            .map(TreeDigest::to_string)
-            .collect();
-        let _ = self.fills.pins_live(&self.settings.mount_id, &trees)?;
         self.places_live(&attached)
     }
 
@@ -158,22 +132,9 @@ impl Core {
         };
         live.changed.notify_all();
         if told.is_ok() {
-            tracing::info!("tierstore fs: the cache has the mount's pins and placements");
+            tracing::info!("tierstore fs: the cache has the mount's placements");
         }
         told
-    }
-
-    /// Defers the cache's eviction until the thread of [`tell_live_later`](Self::tell_live_later)
-    /// has pinned again what the cache holds of the attached trees, or given that up, or the core
-    /// is dropped (module docs).
-    pub(in crate::server::treefs) fn defer_eviction(&self) {
-        *locked(&self.live.repinning) = Some(self.fills.defer_eviction());
-    }
-
-    /// Lets the cache's eviction run again, once this start has pinned its trees again or given
-    /// that up.
-    fn end_repinning(&self) {
-        drop(locked(&self.live.repinning).take());
     }
 
     /// Marks the announcement owed and starts the thread that sends it. The thread asks until the
@@ -192,33 +153,15 @@ impl Core {
     }
 }
 
-/// Sends the announcement of `core` until it is told (see [`Core::tell_live_later`]), and then,
-/// once a restore behind the serving has ended, pins again the blobs the cache holds of the trees
-/// the start attached ([`Core::pin_attached`]): the cache's pins ended with its process. Then the
-/// eviction the start deferred runs again; while a successor is taking over it stays deferred,
-/// and the pins are asked again once the hold is let go.
+/// Sends the announcement of `core` until it is told (see [`Core::tell_live_later`]).
 pub(super) fn announce(core: &Weak<Core>) {
     while let Some(core) = core.upgrade() {
         match core.settled() {
-            Ok(()) => {
-                core.wait_restored();
-                // A successor taking over stops the pins with the deferral kept: a hold let go
-                // (a hand-over that did not complete) has them asked again.
-                let Some(trees) = core.pin_attached() else {
-                    core.fills.rest();
-                    continue;
-                };
-                core.end_repinning();
-                tracing::info!(
-                    "tierstore fs: the cache took the pins of what it holds for {trees} of the \
-                     attached trees"
-                );
-                return;
-            }
+            Ok(()) => return,
             Err(_) if core.is_held() => core.fills.rest(),
             Err(why) => {
                 tracing::warn!(
-                    "tierstore fs: the cache does not have the mount's pins yet ({why}); \
+                    "tierstore fs: the cache does not have the mount's placements yet ({why}); \
                      asking again"
                 );
                 core.fills.rest();

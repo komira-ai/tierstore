@@ -53,7 +53,7 @@ use crate::TreeDigest;
 use crate::server::local_cache::trees::{
     FileSpan, FlatError, MappedLists, MountPlace, MountTree, ReadError, TreeStore, placement_id,
 };
-use crate::server::local_cache::{LocalCache, Mode, PinError, Repinning};
+use crate::server::local_cache::{LocalCache, Mode};
 
 #[cfg(any(target_os = "linux", test))]
 use crate::server::local_cache::large::stack::engine_config;
@@ -199,12 +199,6 @@ impl InProcess {
             fetch_timeout,
             pause,
         }
-    }
-
-    /// Defers the cache's eviction until what is given is dropped
-    /// ([`LocalCache::defer_eviction`]).
-    pub(super) fn defer_eviction(&self) -> Repinning {
-        self.cache.defer_eviction()
     }
 
     /// The session of the tree placed at `location` that the cache serves from its read path, if
@@ -457,42 +451,6 @@ impl InProcess {
         }
     }
 
-    /// Pins `blobs` for `tree` of `mount`, once the cache is read-write: `ok <pinned> <refused>
-    /// <absent>` (the blobs now pinned by the tree, the blobs refused for the cache's
-    /// `pin_limit`, the blobs the cache does not hold), or the words of the refusal (`read-only`,
-    /// or that the mount id `hold`, which the cache reserves, may not be named).
-    ///
-    /// # Errors
-    /// The cache did not become read-write in `fetch_timeout`.
-    pub(super) fn pin(&self, mount: &str, tree: &str, blobs: &[&str]) -> Result<String, AskError> {
-        let blobs: Vec<String> = blobs.iter().map(|&blob| blob.to_owned()).collect();
-        self.asked(|cache| {
-            pinned(
-                cache
-                    .pin(mount, tree, &blobs)
-                    .map(|got| format!("{} {} {}", got.pinned, got.refused, got.absent)),
-            )
-        })
-    }
-
-    /// Takes away the pins of `tree` of `mount`: `ok <blobs>` (the blobs the tree had pinned), or
-    /// the words of the refusal, as [`InProcess::pin`].
-    ///
-    /// # Errors
-    /// As [`InProcess::pin`].
-    pub(super) fn unpin(&self, mount: &str, tree: &str) -> Result<String, AskError> {
-        self.asked(|cache| pinned(cache.unpin(mount, tree).map(|count| count.to_string())))
-    }
-
-    /// Keeps the pins of `trees` of `mount` and takes away the others: `ok <trees>` (the trees
-    /// whose pins were taken away), or the words of the refusal, as [`InProcess::pin`].
-    ///
-    /// # Errors
-    /// As [`InProcess::pin`].
-    pub(super) fn pins_live(&self, mount: &str, trees: &[String]) -> Result<String, AskError> {
-        self.asked(|cache| pinned(cache.pins_live(mount, trees).map(|count| count.to_string())))
-    }
-
     /// Puts the `size` bytes of the staged file at `path`, which hash to `sha256`, as the object
     /// `key`, create-only, waiting at most `wait`: opened once, and read once, hashed and stored in
     /// one pass as it streams to the upstream. The answer is the line of JSON of [`put`].
@@ -652,7 +610,7 @@ impl InProcess {
     /// a refused id.
     ///
     /// # Errors
-    /// As [`InProcess::pin`].
+    /// The cache did not become read-write in `fetch_timeout`.
     pub(super) fn places_live(&self, mount: &str, ids: &[String]) -> Result<String, AskError> {
         let keep: Option<Vec<_>> = ids.iter().map(|id| placement_id(id)).collect();
         let Some(keep) = keep else {
@@ -708,16 +666,6 @@ impl InProcess {
         }
         self.pause(PAUSE);
         true
-    }
-}
-
-/// The answer to a pin request: `ok` and the numbers, or the words of the failure: a read-only
-/// cache, or the reserved mount id `hold`.
-fn pinned(done: Result<String, PinError>) -> String {
-    match done {
-        Ok(numbers) => format!("ok {numbers}"),
-        Err(PinError::ReadOnly) => "read-only".to_owned(),
-        Err(other) => other.to_string(),
     }
 }
 

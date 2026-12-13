@@ -11,8 +11,8 @@
 //!   the runtime directory, and a flattened tree.
 //! - [`attach`], [`control`]: the attachments (of runs, and of lookups) and the control socket
 //!   the attachments of runs are made on.
-//! - [`in_process`]: the core's requests of the node's cache and tree store (fills, touches and
-//!   pins, the placements, the put, the reports).
+//! - [`in_process`]: the core's requests of the node's cache and tree store (fills, touches, the
+//!   placements, the put, the reports).
 //! - [`core`]: the operations of a filesystem on inode numbers, with no protocol in them.
 //! - `start`: what a start does before a frontend serves (the runtime directory, the core, the
 //!   attachments made again, before the serving or behind it, the control socket), and the

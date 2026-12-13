@@ -57,10 +57,10 @@ use super::tree::Tree;
 #[cfg(any(target_os = "linux", test))]
 use handles::Handles;
 use loaded::{Loaded, Trees};
+use locks::PlaceLocks;
 use memory::Reads;
 #[cfg(any(target_os = "linux", test))]
 use opens::Timing;
-use pins::PinLocks;
 
 /// How long the kernel may keep what it was told below a tree's root: the longest it keeps, about
 /// a year. Everything there is immutable.
@@ -217,7 +217,7 @@ pub(super) struct Settings {
     pub owner: (u32, u32),
     pub cache_path: PathBuf,
     pub mountpoint: PathBuf,
-    /// The id of this mount, which the pins are made under.
+    /// The id of this mount, which its holds of placements are made under.
     pub mount_id: String,
     /// How many processes have served this connection, this one included (`init_record`): in the
     /// numbers of the file handles this core gives out.
@@ -258,14 +258,15 @@ pub(in crate::server) struct Core {
     /// attachments file at once. Not held across a call of the cache, nor while a
     /// manifest is read.
     lifecycle: Mutex<()>,
-    /// The locks of the pins and unpins of the trees (`core/pins.rs`): a pin is never made after the
-    /// unpin of a tree it saw attached, and a tree attached again is not unpinned.
-    pins: PinLocks,
-    /// Read by a detach from its decision under the lifecycle lock to the end of its unpins,
+    /// The locks of the settling and the end of the holds of the trees (`core/locks.rs`): a hold is
+    /// never settled after the end of a tree it saw attached, and a tree attached again is not
+    /// ended.
+    locks: PlaceLocks,
+    /// Read by a detach from its decision under the lifecycle lock to the end of its work,
     /// which it makes after it released that lock, and written by `Core::hold`: so a hold waits
-    /// for the unpins of the detaches already decided, and no unpin of this process follows the
-    /// pins of a successor. Also written, with no other lock held, by `Core::wait_freeing`, which
-    /// waits for those unpins before the readers of a hand-over stop. Only the threads that
+    /// for the ends of the detaches already decided, and none of this process follows the
+    /// holds of a successor. Also written, with no other lock held, by `Core::wait_freeing`, which
+    /// waits for those ends before the readers of a hand-over stop. Only the threads that
     /// detach, hold and quiesce take it. The lifecycle lock is never taken while it is read: a
     /// hold keeps the lifecycle lock while it waits to write it.
     freeing: RwLock<()>,
@@ -275,7 +276,7 @@ pub(in crate::server) struct Core {
     /// Whether the attachments of the file are being made again behind the serving, which an
     /// attach and a detach of a run wait for (`core/restore.rs`).
     restoring: restore::Restoring,
-    /// Whether the node's cache is still to be told the mount's pins and placements, or is being
+    /// Whether the node's cache is still to be told the mount's placements, or is being
     /// told them (`core/live.rs`).
     live: live::Announcement,
     /// The reads of trees that run now, which every request for the same tree waits for
@@ -379,7 +380,7 @@ impl Core {
             dirs: bounded::KnownDirs::default(),
             tree_reads: bounded::TreeReads::default(),
             lifecycle: Mutex::new(()),
-            pins: PinLocks::new(),
+            locks: PlaceLocks::new(),
             freeing: RwLock::new(()),
             held: AtomicBool::new(false),
             restoring: restore::Restoring::default(),
@@ -515,19 +516,16 @@ impl Core {
             .map_err(|why| AttachError::Tree(why.to_string()))
     }
 
-    /// Unpins the tree `number`, `digest`, which a detach has found that nothing attaches, and
-    /// takes it out of memory if the kernel holds none of its inodes. The caller has released
-    /// the lifecycle lock: the call of the cache holds only the lock of the tree's pins
-    /// (`core/pins.rs`), and a tree that was attached again since the caller decided is left as
-    /// it is, pinned.
+    /// Gives back the hold on the tree `number`, `digest`, which a detach has found that nothing
+    /// attaches, and takes it out of memory if the kernel holds none of its inodes. The caller has
+    /// released the lifecycle lock: the call of the cache holds only the lock of the tree's set
+    /// (`core/locks.rs`), and a tree that was attached again since the caller decided is left as
+    /// it is, held.
     pub(super) fn free_tree(&self, number: u64, digest: &TreeDigest) {
         {
-            let _unpinning = self.pins.unpin(digest);
+            let _settling = self.locks.settle(digest);
             if self.attached(number) {
                 return;
-            }
-            if let Some(loaded) = self.trees.get(number) {
-                loaded.pinned.clear();
             }
             self.let_go(digest);
         }
@@ -538,22 +536,22 @@ impl Core {
     /// (`on`), or lets it do so again. A successor that takes over reads both once it has taken
     /// the sockets, and this process must have written its last by then: the call waits for the
     /// attach or detach that is changing them, writes the runs' stall (`Core::hand_stall_over`),
-    /// waits for the unpins of the detaches decided before it, and every later one is refused
+    /// waits for the ends of the detaches decided before it, and every later one is refused
     /// (`AttachError::Replaced`; for a detach, none: ask `Core::is_held`). It also waits, the
-    /// lifecycle lock released, for the mount's pins being announced (`core/live.rs`); none after.
+    /// lifecycle lock released, for the mount's placements being announced (`core/live.rs`); none after.
     pub(super) fn hold(&self, on: bool) {
         {
             let _lifecycle = locked(&self.lifecycle);
             self.hand_stall_over(on);
             self.held.store(on, Ordering::SeqCst);
-            // The unpins of the detaches decided before, which run with the lifecycle lock
+            // The ends of the detaches decided before, which run with the lifecycle lock
             // released.
             drop(self.freeing.write().unwrap_or_else(PoisonError::into_inner));
         }
         self.live.wait_sent();
     }
 
-    /// Waits, with no lock of the core held, for the unpins of the detaches decided now and for the
+    /// Waits, with no lock of the core held, for the ends of the detaches decided now and for the
     /// announcement being sent: what [`Core::hold`] waits for, waited for before the readers of a
     /// hand-over stop (`Running::quiesce`). A detach decided after it is waited for by the hold.
     /// While it waits, a detach that comes waits too, under the lifecycle lock, and so does what
@@ -563,7 +561,7 @@ impl Core {
         self.live.wait_sent();
     }
 
-    /// Marks a detach whose unpins are to come, until the guard is dropped (`Core::hold`).
+    /// Marks a detach whose end is to come, until the guard is dropped (`Core::hold`).
     pub(super) fn freeing(&self) -> RwLockReadGuard<'_, ()> {
         self.freeing.read().unwrap_or_else(PoisonError::into_inner)
     }
@@ -797,7 +795,7 @@ impl Core {
     ///
     /// Every open is a cached one, but that of a blob an earlier release registered a backing id
     /// for on this connection (`Core::adopt_backing`), which is answered with that id. No lock the
-    /// opens of other files take is held across a fill or a pin.
+    /// opens of other files take is held across a fill.
     ///
     /// # Errors
     /// [`Errno::RoFs`] for an open for writing, [`Errno::IsDir`] for a directory, [`Errno::Inval`]
@@ -857,7 +855,6 @@ impl Core {
                 ..
             } => {
                 if let Some(id) = adopted.and_then(|adopted| adopted.get(digest)) {
-                    self.pin_once((&loaded, number), digest);
                     let fh = self.new_handle(Handle::Adopted { ino });
                     let id = Arc::clone(id);
                     return Ok(Opened::Adopted { fh, id });
@@ -955,11 +952,11 @@ mod limits;
 mod lists;
 mod live;
 mod loaded;
+mod locks;
 mod memory;
 #[cfg(any(target_os = "linux", test))]
 mod now;
 mod opens;
-mod pins;
 mod placed;
 mod read;
 mod requests;

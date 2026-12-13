@@ -233,7 +233,7 @@ fn a_request_that_is_refused_is_answered_in_words_and_the_connection_goes_on() {
 
 /// Asserts that an attach with `prefetch all` (a request older clients make) is answered as the
 /// plain attach of the same tree is, with the same answer and the same attachment, and that
-/// neither fills any file of the tree: no span is read from the upstream, and no blob is pinned.
+/// neither fills any file of the tree: no span is read from the upstream.
 #[test]
 fn an_attach_that_asks_for_prefetch_all_is_answered_as_a_plain_attach() {
     let (rig, _control) = served("tfs-control-prefetch");
@@ -255,7 +255,6 @@ fn an_attach_that_asks_for_prefetch_all_is_answered_as_a_plain_attach() {
         fills.iter().filter(|line| line.contains(" from ")).count(),
         0
     );
-    assert_eq!(rig.node.pinned_bytes(), 0);
 }
 
 /// Asserts that a line longer than a request may be is refused and the connection closed, that a

@@ -32,7 +32,7 @@ pub struct CacheConfig {
     pub low_water: u8,
     /// The percent of the budget above which a fill is skipped.
     pub critical: u8,
-    /// The most bytes of objects that trees may pin (see [`LocalCache::pin`]); a pin that would
+    /// The most bytes of objects that trees may pin (see `pins`); a pin that would
     /// take the pinned bytes over it is refused. Half the budget unless the settings say otherwise.
     pub pin_limit: u64,
     /// The percent of the file system that is kept free: below it a pass evicts.

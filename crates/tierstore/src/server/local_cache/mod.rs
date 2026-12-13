@@ -288,7 +288,7 @@ mod write_tests;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -307,11 +307,11 @@ use crate::{
 pub use crate::server::ops::ack::AckLevel;
 pub use cache_config::CacheConfig;
 pub use disk::{Disk, Space, SystemDisk};
-pub(in crate::server) use evict::{Repinning, Room};
+pub(in crate::server) use evict::Room;
 pub use extents::{PartsWant, RangeError, RangePart, RangeWant, Span};
 pub use hold::{Mode, Tick};
 pub use metrics::Counters;
-pub use pins::{PinAnswer, PinError};
+pub use pins::PinAnswer;
 pub use scrub::{Every, SCRUB_MIN_ROUND, SCRUB_RATE, SCRUB_TICK, ScrubPass, Scrubber, Ticker};
 pub use selfcheck::{LocalTierFailure, check_local};
 pub use spans::SpanError;
@@ -482,9 +482,6 @@ pub(super) struct Inner {
     index_bounds: index_bounds::IndexBounds,
     /// Whether a pass of the eviction is running.
     evicting: AtomicBool,
-    /// The starts of mounts of this process that have not yet pinned again what the cache holds
-    /// of their trees ([`LocalCache::defer_eviction`]): while there is one, no pass evicts.
-    repinning: AtomicUsize,
     /// Held for the whole of a pass of the eviction: a pass of the loop that finds it held does
     /// nothing, a pass for room ([`LocalCache::make_room`]) waits for it.
     passes: Mutex<()>,
@@ -653,7 +650,6 @@ impl LocalCache {
             record_budget: Arc::default(),
             index_bounds: index_bounds::IndexBounds::default(),
             evicting: AtomicBool::new(false),
-            repinning: AtomicUsize::new(0),
             passes: Mutex::new(()),
             room: std::sync::OnceLock::new(),
             leftovers: std::sync::OnceLock::new(),

@@ -1,5 +1,5 @@
 //! The trees in memory with no lock: the word that counts a tree's lookups and marks its removal,
-//! the sets of pinned blobs, the map of the trees, and what the requests that name a tree in
+//! the bounds of a tree's spans, the map of the trees, and what the requests that name a tree in
 //! memory take.
 
 use std::fs::File;
@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use super::{Loaded, Lookups, Pinned, Trees};
+use super::{Loaded, Lookups, Trees};
 use crate::server::treefs::core::read::FileBytes;
 use crate::server::treefs::core::{Core, Looked};
 use crate::server::treefs::ino;
@@ -119,21 +119,6 @@ fn the_sweeps_mark_is_set_whatever_the_count_and_keeps_it() {
         ),
         (3, false, true)
     );
-}
-
-/// Asserts that the pinned blobs are found, kept and cleared across every set they are split in.
-#[test]
-fn pinned_blobs_are_kept_in_every_set_and_cleared_together() {
-    let pinned = Pinned::default();
-    let blobs: Vec<TreeDigest> = (0..=255).map(digest).collect();
-    assert!(blobs.iter().all(|blob| !pinned.contains(blob)));
-    blobs.iter().for_each(|blob| pinned.insert(*blob));
-    pinned.insert(blobs[3]);
-    assert_eq!(pinned.len(), 256);
-    assert!(blobs.iter().all(|blob| pinned.contains(blob)));
-    pinned.clear();
-    assert_eq!(pinned.len(), 0);
-    assert!(blobs.iter().all(|blob| !pinned.contains(blob)));
 }
 
 /// Asserts that the map keeps the tree it has and drops the one that is offered after it, that a
@@ -390,7 +375,7 @@ fn a_tree_that_is_not_in_memory_is_forgotten_and_dropped_with_no_change() {
 fn the_spans_of_a_tree_stop_at_the_bound_and_closed_files_make_room() {
     let rig = attached("tfs-loaded-spans");
     let file = Arc::new(File::open(&rig.cache).unwrap());
-    let loaded = loaded_of(&rig).with_bounds(4, 4);
+    let loaded = loaded_of(&rig).with_bound(4);
     let span = |file: &Arc<File>| FileBytes {
         file: Arc::clone(file),
         base: 7,
@@ -413,42 +398,28 @@ fn the_spans_of_a_tree_stop_at_the_bound_and_closed_files_make_room() {
     assert!(loaded.held_span(&digest(0), 3).is_none());
 }
 
-/// Asserts that the set of pinned blobs of a tree stops at its bound: a blob past it is not
-/// recorded and is counted, a blob recorded again is not a skip, the blobs recorded still answer,
-/// and a set that was cleared takes blobs again.
-#[test]
-fn the_pins_of_a_tree_stop_at_the_bound_and_a_clear_makes_room() {
-    let rig = attached("tfs-loaded-pins");
-    let loaded = loaded_of(&rig).with_bounds(4, 4);
-    for first in 0..10 {
-        loaded.pinned.insert(digest(first));
-    }
-    let skipped = || loaded.counts.pins_skipped.load(Ordering::Acquire);
-    assert_eq!((loaded.pinned.len(), skipped()), (4, 6));
-    assert!(loaded.pinned.contains(&digest(0)));
-    assert!(!loaded.pinned.contains(&digest(9)));
-    loaded.pinned.insert(digest(0));
-    assert_eq!((loaded.pinned.len(), skipped()), (4, 6));
-    loaded.pinned.clear();
-    assert_eq!(loaded.pinned.len(), 0);
-    loaded.pinned.insert(digest(9));
-    assert_eq!((loaded.pinned.len(), skipped()), (1, 6));
-    assert!(loaded.pinned.contains(&digest(9)));
-}
-
 /// Asserts that every tree the map keeps counts what its bounds refuse in the counts of the map,
 /// which a tree that leaves memory leaves alone.
 #[test]
 fn the_trees_of_a_map_share_the_counts_of_what_their_bounds_refuse() {
     let rig = attached("tfs-loaded-counts");
     let trees = Trees::default();
-    let first = trees.keep(1, loaded_of(&rig).with_bounds(1, 1));
-    let second = trees.keep(2, loaded_of(&rig).with_bounds(1, 1));
+    let first = trees.keep(1, loaded_of(&rig).with_bound(1));
+    let second = trees.keep(2, loaded_of(&rig).with_bound(1));
+    let file = Arc::new(File::open(&rig.cache).unwrap());
     for tree in [&first, &second] {
-        tree.pinned.insert(digest(1));
-        tree.pinned.insert(digest(2));
+        for at in [1, 2] {
+            tree.keep_span(
+                &digest(at),
+                &FileBytes {
+                    file: Arc::clone(&file),
+                    base: 7,
+                    size: 1,
+                },
+            );
+        }
     }
-    assert_eq!(trees.counts.pins_skipped.load(Ordering::Acquire), 2);
+    assert_eq!(trees.counts.spans_skipped.load(Ordering::Acquire), 2);
     drop((first, second));
     trees.set_idle_cap(7);
     assert_eq!(trees.idle_cap(), 7);

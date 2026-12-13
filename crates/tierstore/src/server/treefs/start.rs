@@ -10,7 +10,7 @@
 //! core is made, calling the node's cache and tree store it is given (`fills.rs`: `Calls`); the
 //! attachments the file holds are made again (the manifests the cache does not hold are asked of
 //! it), before the frontend serves or behind it ([`Restore`]); the thread is started that tells
-//! the cache which trees are attached, so that it drops the pins of any other, once the cache
+//! the cache which placements are attached, so that it ends the holds of any other, once the cache
 //! answers (`core/live.rs`: the start does not wait for it); and the control socket is bound.
 //!
 //! The pieces a process that takes a connection over also needs (the directories, the core over a
@@ -104,7 +104,7 @@ pub(super) fn io(what: impl Into<String>) -> impl FnOnce(std::io::Error) -> Star
     move |source| StartError::Io { what, source }
 }
 
-/// An id for this mount: sixteen random bytes as hex, which the pins are made under.
+/// An id for this mount: sixteen random bytes as hex, which its holds are made under.
 #[cfg(any(target_os = "linux", test))]
 fn new_mount_id() -> Result<String, StartError> {
     let mut bytes = [0u8; 16];
@@ -135,7 +135,7 @@ pub(super) enum Identity {
     Fresh,
     /// The mount of this boot, which a restart of the server does not end: the table of tree
     /// numbers is reopened when it is of this epoch (a nonzero hash of the boot), and the mount id
-    /// is the epoch, so that the pins of the earlier start stay this mount's (NFS).
+    /// is the epoch, so that the holds of the earlier start stay this mount's (NFS).
     Boot(u32),
 }
 
@@ -205,8 +205,6 @@ pub(super) fn core_of(
         table,
         &settings.runtime_dir,
     ));
-    // Before the attachments are made again: a fill of one may start a pass of the eviction.
-    core.defer_eviction();
     core.use_limits(crate::server::runtime::limits::manager().clone());
     let saved =
         Attachments::saved(&settings.runtime_dir).map_err(io("reading the attachments file"))?;
@@ -223,7 +221,7 @@ pub(super) fn core_of(
             .map_err(io("starting the thread that makes the attachments again"))?,
     }
     core.tell_live_later().map_err(io(
-        "starting the thread that tells the cache the mount's pins",
+        "starting the thread that tells the cache the mount's placements",
     ))?;
     core.sweep_idle(core::look_every(settings.tree_idle))
         .map_err(io("starting the thread that detaches idle trees"))?;
@@ -242,7 +240,7 @@ pub(super) fn control_error(settings: &FsSettings) -> impl FnOnce(std::io::Error
 pub(super) struct Setup {
     /// The core a frontend serves from.
     pub core: Arc<Core>,
-    /// The id of this mount, which the pins are made under.
+    /// The id of this mount, which its holds are made under.
     #[cfg(target_os = "linux")]
     pub mount_id: String,
     /// The control socket; it is closed when this is dropped.

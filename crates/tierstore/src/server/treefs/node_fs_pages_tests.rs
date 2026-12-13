@@ -116,7 +116,7 @@ impl ReplyDevice for Reopening {
 
 /// Asserts that an open that keeps a file's pages may follow at once the answer to the open that
 /// had the kernel drop them: when the opener opens the file again as soon as the kernel took the
-/// first answer (here from inside its write, on the first open of the file, parked for its pin),
+/// first answer (here from inside its write, on the first open of the file, parked for its span),
 /// the first is answered without `FOPEN_KEEP_CACHE` and the second with it, and the kernel is told
 /// to drop the file's attributes once.
 #[test]

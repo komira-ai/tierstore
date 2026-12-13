@@ -37,8 +37,6 @@ pub enum Resource {
     Attachments,
     /// Spans of a loaded tree.
     TreeSpans,
-    /// Pins of a loaded tree.
-    TreePins,
     /// Directories a tree mount knows.
     KnownDirs,
     /// The record of the items let go.
@@ -89,7 +87,6 @@ const LISTED: &[Resource] = &[
     Resource::Sources,
     Resource::Attachments,
     Resource::TreeSpans,
-    Resource::TreePins,
     Resource::KnownDirs,
     Resource::LetGoRecord,
     Resource::TreeReads,
@@ -139,7 +136,6 @@ impl Resource {
             Resource::Sources => "sources",
             Resource::Attachments => "attachments",
             Resource::TreeSpans => "tree_spans",
-            Resource::TreePins => "tree_pins",
             Resource::KnownDirs => "known_dirs",
             Resource::LetGoRecord => "let_go_record",
             Resource::TreeReads => "tree_reads",
@@ -175,7 +171,6 @@ impl Resource {
             Resource::Attachments => "attachments",
             Resource::OutboxRecords => "records",
             Resource::TreeSpans => "spans",
-            Resource::TreePins => "pins",
             Resource::LetGoRecord => "records",
             Resource::TreeReads => "reads",
             Resource::DetachedSlots => "calls",
@@ -199,7 +194,6 @@ impl Resource {
             | Resource::Sources
             | Resource::Attachments
             | Resource::TreeSpans
-            | Resource::TreePins
             | Resource::KnownDirs
             | Resource::LetGoRecord
             | Resource::TreeReads

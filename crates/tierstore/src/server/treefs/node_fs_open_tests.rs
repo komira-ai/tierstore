@@ -76,7 +76,7 @@ fn each_open_is_counted_by_outcome_and_source_in_the_bucket_of_its_span() {
     wire.rig.clock.advance(Duration::from_millis(7_000));
     wire.rig.upstream.permit_verb("fill", 1);
     until(|| wire.fs.parked() == 0);
-    // `bin/tool` is in the cache now, and pinned for the tree: answered on the reader.
+    // `bin/tool` is in the cache now: answered on the reader.
     assert_eq!(hand(&wire, op::OPEN, node(TOOL), &device), Handled::Done);
     let errors: Vec<i32> = locked(&device.0).iter().map(|reply| reply.error).collect();
     assert_eq!(errors, [0, reads(rustix::io::Errno::IO), 0]);
@@ -161,7 +161,7 @@ fn a_thousand_opens_from_sixteen_threads_are_each_counted_once_and_reported() {
     const THREADS: u64 = 16;
     const OPENS: u64 = 1000;
     let wire = Wire::new("nodefs-opens-lockfree");
-    // `bin/cc` is filled and pinned for the tree: its opens are answered on the reader.
+    // `bin/cc` is filled: its opens are answered on the reader.
     let first = open_out(&wire.ask(op::OPEN, node(CC), &open_in(0))).fh;
     let _ = wire.ask(op::RELEASE, node(CC), &release_in(first));
     let before = counts(&wire);

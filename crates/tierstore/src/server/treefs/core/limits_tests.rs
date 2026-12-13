@@ -27,11 +27,11 @@ fn reported(name: &str) -> (Rig, Manager) {
 }
 
 /// The tree of the rig's attach read again, kept in the core's map as the tree `number`, with its
-/// bounds on the spans and the pins at `spans` and `pins`.
-fn kept(rig: &Rig, number: u64, (spans, pins): (usize, usize)) -> Arc<Loaded> {
+/// bound on the spans at `spans`.
+fn kept(rig: &Rig, number: u64, spans: usize) -> Arc<Loaded> {
     let loaded = rig.core.tree(1).unwrap();
     let tree = rig.core.read_tree(&loaded.digest);
-    let fresh = Loaded::new(loaded.digest, tree.unwrap(), 0).with_bounds(spans, pins);
+    let fresh = Loaded::new(loaded.digest, tree.unwrap(), 0).with_bound(spans);
     rig.core.trees.keep(number, fresh)
 }
 
@@ -70,7 +70,7 @@ fn numbers(limits: &Manager, resource: Resource) -> (u64, u64, u64) {
 fn tree_spans_rows_report_budget_held_in_use() {
     let (rig, limits) = reported("tfs-limits-spans");
     assert_eq!(numbers(&limits, Resource::TreeSpans), (65_536, 0, 0));
-    let (fuller, other) = (kept(&rig, 70, (8, 8)), kept(&rig, 71, (8, 8)));
+    let (fuller, other) = (kept(&rig, 70, 8), kept(&rig, 71, 8));
     let (open, closed) = (
         Arc::new(File::open(&rig.cache).unwrap()),
         Arc::new(File::open(&rig.cache).unwrap()),
@@ -95,7 +95,7 @@ fn tree_spans_rows_report_budget_held_in_use() {
 #[test]
 fn spans_at_the_bound_drop_closed_file_spans_first_and_count_the_skip() {
     let (rig, limits) = reported("tfs-limits-spans-bound");
-    let loaded = kept(&rig, 70, (4, 4));
+    let loaded = kept(&rig, 70, 4);
     let (open, closed) = (
         Arc::new(File::open(&rig.cache).unwrap()),
         Arc::new(File::open(&rig.cache).unwrap()),
@@ -117,35 +117,6 @@ fn spans_at_the_bound_drop_closed_file_spans_first_and_count_the_skip() {
         assert!(loaded.held_span(&digest(kept), 1).is_some(), "span {kept}");
     }
     assert!(loaded.held_span(&digest(6), 1).is_none());
-}
-
-/// Asserts that the pins' account is the bound of one tree and the most pins one tree in memory
-/// holds, all in use. Catches a sum over the trees and pins counted as unused.
-#[test]
-fn tree_pins_rows_report_budget_held_in_use() {
-    let (rig, limits) = reported("tfs-limits-pins");
-    assert_eq!(numbers(&limits, Resource::TreePins), (262_144, 0, 0));
-    let (fuller, other) = (kept(&rig, 70, (8, 8)), kept(&rig, 71, (8, 8)));
-    for first in 0..3 {
-        fuller.pinned.insert(digest(first));
-    }
-    other.pinned.insert(digest(9));
-    assert_eq!(numbers(&limits, Resource::TreePins), (262_144, 3, 3));
-}
-
-/// Asserts that a pin a tree's full set does not record is counted by the core and as a refusal of
-/// the manager, once for each, and a pin recorded already is not. Catches a skip that is not told
-/// to the manager, or told for a pin the set has.
-#[test]
-fn pins_at_the_bound_are_counted_refused() {
-    let (rig, limits) = reported("tfs-limits-pins-bound");
-    let loaded = kept(&rig, 70, (2, 2));
-    for first in [0, 1, 0, 2, 3] {
-        loaded.pinned.insert(digest(first));
-    }
-    let skipped = rig.core.trees.counts.pins_skipped.load(Ordering::Acquire);
-    assert_eq!((loaded.pinned.len(), skipped), (2, 2));
-    assert_eq!(limits.row(Resource::TreePins).refusals, 2);
 }
 
 /// Asserts that the known directories' account is the map's bound and its entries, all in use, and
@@ -257,8 +228,7 @@ fn a_core_with_no_manager_and_a_manager_with_no_core_count_nothing() {
     let rig = Rig::new("tfs-limits-none", sample());
     let root = rig.upstream.built.lock().unwrap().root.clone();
     let _ = rig.core.attach(&root, "run-1").unwrap();
-    let loaded = kept(&rig, 70, (0, 0));
-    loaded.pinned.insert(digest(1));
+    let loaded = kept(&rig, 70, 0);
     loaded.keep_span(
         &digest(1),
         &span(&Arc::new(File::open(&rig.cache).unwrap())),
@@ -275,13 +245,11 @@ fn a_core_with_no_manager_and_a_manager_with_no_core_count_nothing() {
     rig.core.look_around();
     let counts = &rig.core.trees.counts;
     assert_eq!(counts.spans_skipped.load(Ordering::Acquire), 1);
-    assert_eq!(counts.pins_skipped.load(Ordering::Acquire), 1);
     drop(loaded);
     let (gone, limits) = reported("tfs-limits-gone");
     drop(gone);
     for resource in [
         Resource::TreeSpans,
-        Resource::TreePins,
         Resource::IdleTreeBytes,
         Resource::KnownDirs,
         Resource::TreeReads,
@@ -292,9 +260,9 @@ fn a_core_with_no_manager_and_a_manager_with_no_core_count_nothing() {
 }
 
 /// Asserts that what the core reports is on `/metricz` as the manager renders it there: the
-/// budget, held and in-use lines of the spans, the pins, the known directories, the reads of trees
-/// and the idle trees' bytes under their `resource` labels, the refusals of the spans and the pins
-/// the bounds skipped, and the core's open cache file as the carve-out `fs_core` that lowers the
+/// budget, held and in-use lines of the spans, the known directories, the reads of trees
+/// and the idle trees' bytes under their `resource` labels, the refusals of the spans
+/// the bound skipped, and the core's open cache file as the carve-out `fs_core` that lowers the
 /// budget of the descriptors. Catches an account counted in the manager but left off the page, a
 /// resource under another label, and a carve-out not rendered.
 #[test]
@@ -310,11 +278,10 @@ fn the_core_accounts_and_the_fs_core_carve_out_are_on_metricz() {
     let handle = open_cached(core, ino::of(1, 3), false).unwrap();
     core.look_around();
     core.release(handle);
-    let loaded = kept(&rig, 70, (4, 4));
+    let loaded = kept(&rig, 70, 4);
     let open = Arc::new(File::open(&rig.cache).unwrap());
     for first in 0..5 {
         loaded.keep_span(&digest(first), &span(&open));
-        loaded.pinned.insert(digest(first));
     }
     core.dirs.note(1_001, "a".to_owned());
     let dirs = core.dirs.len();
@@ -332,9 +299,6 @@ fn the_core_accounts_and_the_fs_core_carve_out_are_on_metricz() {
         "tierstore_resource_held{resource=\"tree_spans\"} 4".to_owned(),
         "tierstore_resource_in_use{resource=\"tree_spans\"} 4".to_owned(),
         "tierstore_resource_refusals_total{resource=\"tree_spans\"} 1".to_owned(),
-        "tierstore_resource_budget{resource=\"tree_pins\"} 262144".to_owned(),
-        "tierstore_resource_held{resource=\"tree_pins\"} 4".to_owned(),
-        "tierstore_resource_refusals_total{resource=\"tree_pins\"} 1".to_owned(),
         "tierstore_resource_budget{resource=\"known_dirs\"} 65536".to_owned(),
         format!("tierstore_resource_held{{resource=\"known_dirs\"}} {dirs}"),
         "tierstore_resource_budget{resource=\"tree_reads\"} 32".to_owned(),
