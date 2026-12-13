@@ -3,7 +3,7 @@
 #
 # It sits in crates/tierstore, beside docs/, because docs_site reads the pages of the package that calls it and a glob does not go into a
 # package below: the pages are files of this package (crates/tierstore has a BUCK file), and the repository's README.md, a file of the
-# root package, is not a page of the site, as it is not one of the site the TypeScript generator of site/ builds.
+# root package, is not a page of the site.
 #
 # Each TOML block of a page that runs is a whole file, loaded by the runner `tierstore-config` (crates/tierstore-docs) as a start loads
 # it, and refused if it has a key this release does not know; `docs/configure.md` runs `tierstore --config FILE --check-config` itself,

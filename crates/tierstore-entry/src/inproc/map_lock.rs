@@ -29,8 +29,11 @@ impl Map {
     }
 
     /// The bytes the files of the entry `stem` take on the volume ([`closed::files_bytes`]): a
-    /// look at each file's size, which a test counts when it is made with the map locked.
+    /// look at each file's size, which a test counts when it is made with the map locked, and
+    /// before which it may run a step of its own ([`super::cost::at_look`]).
     pub(super) fn files_bytes(&self, stem: &Path) -> u64 {
+        #[cfg(test)]
+        super::cost::look(stem);
         #[cfg(test)]
         if self.entries.try_lock().is_err() {
             super::cost::count(|c| c.stats_under_map += 1);
