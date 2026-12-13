@@ -16,9 +16,17 @@ use super::testing::{config, keys, put, write};
 /// and a delete of `a/b` at `page`.
 const FIXTURE: &[u8] = include_bytes!("../../../tests/stored_formats/fixtures/outbox_lane_v1.bin");
 
+/// The same three records with the put and the delete written under a claim of generation 7, the
+/// delete of `a/c` instead, so that a release that replays it sends both: each of their headers
+/// ends in that generation, 8 bytes more, and the void record's does not.
+const FIXTURE_GENERATION: &[u8] =
+    include_bytes!("../../../tests/stored_formats/fixtures/outbox_lane_v1_generation.bin");
+
 const LANE: LaneName = LaneName(1);
 
-fn fixture_headers() -> [Header; 3] {
+/// The headers of the fixture's records, the put and the delete carrying `generation`, the delete
+/// of `deleted`.
+fn fixture_headers(generation: u64, deleted: &str) -> [Header; 3] {
     [
         Header {
             kind: Kind::Put,
@@ -27,15 +35,17 @@ fn fixture_headers() -> [Header; 3] {
             key: "a/b".to_owned(),
             group: "g".to_owned(),
             declared_len: Some(5),
+            generation,
         },
         put("void", Level::Page),
         Header {
             kind: Kind::Delete,
             level: Level::Page,
             mode: WriteMode::Plain,
-            key: "a/b".to_owned(),
+            key: deleted.to_owned(),
             group: "g".to_owned(),
             declared_len: None,
+            generation,
         },
     ]
 }
@@ -90,7 +100,7 @@ pub(super) fn raw_fields(version: u8, kind: u8, flags: u8) -> Vec<u8> {
 fn a_lane_v1_fixture_replays() {
     let fs = MemFs::<LaneName>::default();
     let (lanes, _) = Lanes::open(fs.clone(), config(1, 1 << 20)).unwrap();
-    let [first, void, delete] = fixture_headers();
+    let [first, void, delete] = fixture_headers(0, "a/b");
     write(&lanes, &first, b"hello");
     let mut w = lanes.begin(&void).unwrap();
     w.write(b"xy").unwrap();
@@ -146,6 +156,108 @@ fn a_lane_v1_fixture_replays() {
         below_floor: 0,
     };
     assert_eq!(found, want);
+    let (lanes, _) = Lanes::open(fs, config(1, 1 << 20)).unwrap();
+    let bodies: Vec<Vec<u8>> = found
+        .records
+        .iter()
+        .map(|r| lanes.body(&r.stored).read_all().unwrap())
+        .collect();
+    assert_eq!(bodies, [b"hello".to_vec(), Vec::new()]);
+}
+
+/// Asserts that the records of the fixture of version 1, written before a header had a generation,
+/// read with generation 0: the put and the delete are the headers this release writes under no
+/// claim.
+#[test]
+fn a_lane_record_without_a_generation_reads_as_0() {
+    let found = replay(&fs_with(FIXTURE)).unwrap();
+    let [first, _, delete] = fixture_headers(0, "a/b");
+    let headers: Vec<&Header> = found.records.iter().map(|r| &r.header).collect();
+    assert_eq!(headers, [&first, &delete]);
+    assert_eq!(
+        found
+            .records
+            .iter()
+            .map(|r| r.header.generation)
+            .collect::<Vec<_>>(),
+        [0, 0]
+    );
+    assert!(found.kept.is_empty() && found.cuts.is_empty());
+}
+
+/// Asserts that this release writes the fixture of a lane written under a claim exactly, and
+/// reads it back: the put and the delete of `a/c` carry generation 7, after their group, in headers 8
+/// bytes longer, with the places, lengths and SHA-256 of their records and their bodies; the void
+/// record carries none.
+#[test]
+fn a_lane_record_with_a_generation_reads() {
+    let fs = MemFs::<LaneName>::default();
+    let (lanes, _) = Lanes::open(fs.clone(), config(1, 1 << 20)).unwrap();
+    let [first, void, delete] = fixture_headers(7, "a/c");
+    write(&lanes, &first, b"hello");
+    let mut w = lanes.begin(&void).unwrap();
+    w.write(b"xy").unwrap();
+    w.abort().unwrap();
+    write(&lanes, &delete, b"");
+    assert_eq!(
+        fs.current(LANE).unwrap(),
+        FIXTURE_GENERATION,
+        "the bytes this release writes"
+    );
+    assert_eq!(FIXTURE_GENERATION.len(), FIXTURE.len() + 16);
+
+    let fs = fs_with(FIXTURE_GENERATION);
+    let found = replay(&fs).unwrap();
+    let sha = |b: &[u8]| -> [u8; 32] { Sha256::digest(b).into() };
+    let want = Replay {
+        files: vec![LANE],
+        records: vec![
+            Replayed {
+                header: first,
+                stored: Stored {
+                    seq: 1,
+                    at: RecordAt {
+                        file: LANE,
+                        offset: 0,
+                        body: 38,
+                        len: 118,
+                    },
+                    body_len: 5,
+                    sha256: sha(b"hello"),
+                },
+            },
+            Replayed {
+                header: delete,
+                stored: Stored {
+                    seq: 2,
+                    at: RecordAt {
+                        file: LANE,
+                        offset: 225,
+                        body: 263,
+                        len: 105,
+                    },
+                    body_len: 0,
+                    sha256: sha(b""),
+                },
+            },
+        ],
+        kept: Vec::new(),
+        skipped: 0,
+        voids: 1,
+        cuts: Vec::new(),
+        next_seq: 3,
+        floor: 0,
+        below_floor: 0,
+    };
+    assert_eq!(found, want);
+    assert_eq!(
+        found
+            .records
+            .iter()
+            .map(|r| r.header.generation)
+            .collect::<Vec<_>>(),
+        [7, 7]
+    );
     let (lanes, _) = Lanes::open(fs, config(1, 1 << 20)).unwrap();
     let bodies: Vec<Vec<u8>> = found
         .records

@@ -37,6 +37,9 @@
 //! barrier, answered at the node's level. A write whose trailer finds the claim gone is void: a
 //! put's body is read back once from its lane and written through after its barrier, and a delete
 //! is sent through after it, each answered at the node's level.
+//! A write at `hot`, `cold` or no level of a key whose claimable prefix the node holds a live claim
+//! on goes through with the claim's generation ([`generation`](super::generation)); a void record's
+//! write-through, and a write without a live claim, carry none.
 //!
 //! A `GET` or `HEAD` asks the outbox first: a live record is served from its lane, whole or by
 //! range, with its SHA-256 as the `ETag`, its conditions judged against it, and its level in

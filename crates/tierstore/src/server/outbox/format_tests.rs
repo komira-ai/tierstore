@@ -15,6 +15,7 @@ fn header() -> Header {
         key: "a/b".to_owned(),
         group: "g".to_owned(),
         declared_len: Some(5),
+        generation: 0,
     }
 }
 
@@ -30,8 +31,9 @@ fn fields(kind: u8, level: u8, mode: u8, declared: u8, key: &[u8], group: &[u8])
     b
 }
 
-/// Asserts the bytes of a header, field by field, and that every kind, level, mode and declared
-/// length reads back as written; a reader passes over bytes after the fields it knows.
+/// Asserts the bytes of a header, field by field, and that every kind, level, mode, declared
+/// length and generation reads back as written; a reader passes over bytes after the fields it
+/// knows, which follow the generation.
 #[test]
 fn a_header_reads_back_as_written_and_bytes_after_its_fields_are_passed_over() {
     let b = header().encode().unwrap();
@@ -48,21 +50,87 @@ fn a_header_reads_back_as_written_and_bytes_after_its_fields_are_passed_over() {
         for level in [Level::Page, Level::Disk] {
             for mode in [WriteMode::Plain, WriteMode::CreateOnly] {
                 for declared_len in [None, Some(0), Some(u64::MAX)] {
-                    let h = Header {
-                        kind,
-                        level,
-                        mode,
-                        declared_len,
-                        group: String::new(),
-                        ..header()
-                    };
-                    let mut rest = h.encode().unwrap()[HEADER_PREFIX_BYTES..].to_vec();
-                    assert_eq!(decode_header(&rest), Decoded::Record(h.clone()));
-                    rest.extend_from_slice(b"a field of a later release");
-                    assert_eq!(decode_header(&rest), Decoded::Record(h));
+                    for generation in [0, 1, u64::MAX] {
+                        let h = Header {
+                            kind,
+                            level,
+                            mode,
+                            declared_len,
+                            group: String::new(),
+                            generation,
+                            ..header()
+                        };
+                        let mut rest = h.encode().unwrap()[HEADER_PREFIX_BYTES..].to_vec();
+                        assert_eq!(decode_header(&rest), Decoded::Record(h.clone()));
+                        if generation != 0 {
+                            rest.extend_from_slice(b"a field of a later release");
+                            assert_eq!(decode_header(&rest), Decoded::Record(h));
+                        }
+                    }
                 }
             }
         }
+    }
+}
+
+/// Asserts that a header with a generation ends in it as a u64, after the group, with the
+/// length of the header counting it, and reads back with it; and that generation 0, a record
+/// written under no claim, encodes no byte for it, so it keeps the bytes of a release that had
+/// no generation.
+#[test]
+fn a_header_with_a_generation_encodes_it_after_the_group_and_generation_0_encodes_nothing() {
+    let without = header().encode().unwrap();
+    assert_eq!(without.len(), HEADER_PREFIX_BYTES + 22);
+    assert_eq!(&without[4..8], &22u32.to_le_bytes());
+
+    let with = Header {
+        generation: 0x0102_0304_0506_0708,
+        ..header()
+    };
+    let b = with.encode().unwrap();
+    assert_eq!(b.len(), without.len() + 8);
+    assert_eq!(&b[4..8], &30u32.to_le_bytes());
+    assert_eq!(&b[8..without.len()], &without[8..]);
+    assert_eq!(&b[without.len()..], &0x0102_0304_0506_0708u64.to_le_bytes());
+    assert_eq!(
+        decode_header(&b[HEADER_PREFIX_BYTES..]),
+        Decoded::Record(with)
+    );
+}
+
+/// Asserts that a header whose bytes end 1 to 7 bytes after the group, too few for a generation,
+/// reads as a record of generation 0, and is not kept unread as a header that does not read.
+#[test]
+fn a_header_with_1_to_7_bytes_after_the_group_reads_generation_0() {
+    let encoded = header().encode().unwrap();
+    for extra in 1..8 {
+        let mut rest = encoded[HEADER_PREFIX_BYTES..].to_vec();
+        rest.extend_from_slice(&[0xee; 7][..extra]);
+        assert_eq!(decode_header(&rest), Decoded::Record(header()), "{extra}");
+    }
+}
+
+/// Asserts the rule of the release before the generation, which this release keeps: a header
+/// with its fields up to the group reads as a record whatever follows the group, with the fields
+/// it knows as written; what follows it is the generation when it is 8 bytes or more, and
+/// nothing a reader refuses.
+#[test]
+fn a_header_reads_as_a_record_whatever_follows_its_group() {
+    let encoded = header().encode().unwrap();
+    for tail in [vec![], vec![1; 3], vec![0; 8], vec![9; 8], vec![9; 40]] {
+        let mut rest = encoded[HEADER_PREFIX_BYTES..].to_vec();
+        rest.extend_from_slice(&tail);
+        let generation = tail
+            .first_chunk::<8>()
+            .map_or(0, |bytes| u64::from_le_bytes(*bytes));
+        assert_eq!(
+            decode_header(&rest),
+            Decoded::Record(Header {
+                generation,
+                ..header()
+            }),
+            "{tail:?}"
+        );
     }
 }
 

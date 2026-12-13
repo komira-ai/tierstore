@@ -33,8 +33,10 @@ use super::{Disk, LocalCache, Mode, locked as lock};
 use crate::server::config::fs::volume_of;
 use crate::server::outbox::LaneError;
 use crate::server::outbox::claims::{BootClock, HandedClaim, MAX_CLAIMS};
+use crate::server::outbox::conditions::probe_conditions;
 use crate::server::outbox::files::{DirLaneFiles, LaneFiles};
 use crate::server::outbox::node::{OpenPrefix, Outbox};
+use crate::server::outbox::node_id::NodeId;
 use crate::{Backend, SystemClock, TokioSleeper, blocking};
 
 /// What is left of a file system of `total` bytes for an outbox beside a cache of `cache_budget`
@@ -83,9 +85,14 @@ impl LocalCache {
     /// one is there, is copied to the upstream through this cache. A cache that waits read-only
     /// opens none here: [`run_outbox`](Self::run_outbox) opens it when the cache takes the lock.
     ///
+    /// A prefix with claim segments makes the start probe the upstream first
+    /// ([`probe_conditions`]), when the settings have a `state_prefix` to put the probe object
+    /// under.
+    ///
     /// # Errors
     /// The outbox's budget is more than its file system holds beside the cache, the directory
-    /// cannot be listed or replayed, or its floor file does not read.
+    /// cannot be listed or replayed, its floor file does not read, or the upstream lacks a
+    /// condition a prefix with claim segments needs (the error names it).
     pub(in crate::server) async fn open_outbox(&self, manager: Manager) -> Result<(), LaneError> {
         let Some(settings) = self.config().outbox.clone() else {
             return Ok(());
@@ -110,6 +117,26 @@ impl LocalCache {
         // The claim objects are read and written with conditions this cache does not pass on: on
         // its upstream itself.
         let store = Arc::clone(&self.inner.upstream);
+        // A prefix with claim segments needs the upstream to do what the claims and the fence of
+        // generations rest on: asked once, on the same store, before anything is opened.
+        if settings
+            .open
+            .iter()
+            .any(|open| open.claim_segments.is_some())
+            && let Some(state) = &settings.state_prefix
+        {
+            // The probe object is named by the node's id if the outbox directory keeps one, and by
+            // a fresh nonce at a first start, so that the probe makes nothing in the directory.
+            let kept = Arc::clone(&files);
+            let node = blocking::work(move || NodeId::read_in(kept.as_ref()))
+                .await
+                .map_err(|error| LaneError::Dir {
+                    source: std::io::Error::other(error.to_string()),
+                })??;
+            let name = node.map_or_else(crate::lease::new_nonce, |id| id.to_string());
+            let key = format!("{state}probe/{name}");
+            probe_conditions(&*store, &key).await?;
+        }
         let opened = blocking::work(move || {
             let (clock, sleeper) = (Arc::new(SystemClock), Arc::new(TokioSleeper));
             Outbox::open(files, &settings, upstream, clock, sleeper, manager)

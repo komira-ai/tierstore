@@ -10,7 +10,7 @@ use hyper::{Method, StatusCode};
 use objstore_s3::key_rules;
 
 use crate::journal::is_reserved;
-use crate::{Error, Meta, Opened, PutAnswer, PutKind, ReadBody, Span, Window};
+use crate::{Error, Meta, Opened, ReadBody, Span, Window};
 
 use super::Server;
 use super::bucket;
@@ -50,6 +50,7 @@ mod copy_scoped_tests;
 mod copy_tests;
 #[path = "flush.rs"]
 pub(super) mod flush;
+pub(super) mod generation;
 mod landed;
 #[path = "outbox_calls.rs"]
 pub(super) mod outbox_calls;
@@ -664,7 +665,8 @@ impl Server {
     /// The backend's call runs on a task of its own, so that a client that goes away after
     /// the whole body was handed over leaves the put to be carried to its end, with its
     /// entry; a client that goes away before that ends the stream with an error, and
-    /// nothing is stored.
+    /// nothing is stored. A put of a key whose claimable prefix the node holds a live claim on is
+    /// written with the claim's generation ([`generation`]).
     async fn put_streamed<B>(
         &self,
         key: &str,
@@ -681,12 +683,8 @@ impl Server {
         refuse_reserved(key)?;
         refuse_unstorable(key)?;
         let permit = self.admit(len, writes.grant()).await?;
-        let hot_only = matches!(writes, Writes::Presigned(_));
-        let claim = matches!(writes, Writes::Full).then(|| check.claim());
-        let swap = match writes {
-            Writes::Swaps(tag) => Some(tag.to_owned()),
-            _ => None,
-        };
+        let putting = generation::Putting::of(writes, &check);
+        let claimant = self.claimant(key);
         let digests = check.digests();
         let refused = Refused::default();
         let (carry, body) = hand_over(
@@ -696,22 +694,8 @@ impl Server {
         let (backend, name) = (Arc::clone(&self.backend), key.to_owned());
         let mut storing = tokio::spawn(async move {
             let _permit = permit;
-            match (swap, claim) {
-                (Some(tag), _) => {
-                    let put = backend.put_stream_if_match(&name, len, body, &tag);
-                    let modified = None;
-                    put.await.map(|tag| Some(PutAnswer { tag, modified }))
-                }
-                (None, claim) => {
-                    let kind = match &claim {
-                        Some(claim) => PutKind::Replaces(claim),
-                        None if hot_only => PutKind::CreatesHotOnly,
-                        None => PutKind::Creates,
-                    };
-                    let put = backend.put_stream_digested(&name, len, body, kind, digests);
-                    put.await
-                }
-            }
+            let put = generation::store(&*backend, &name, len, body, digests, putting, claimant);
+            put.await
         });
         let early = tokio::select! {
             biased;
@@ -734,12 +718,18 @@ impl Server {
     }
 
     /// DeleteObject: the backend removes the key, and the answer is 204 No Content. The call is
-    /// carried to its end on a task of its own (see [`detached`]).
+    /// carried to its end on a task of its own (see [`detached`]). A key whose claimable prefix the
+    /// node holds a live claim on is deleted under the claim's generation ([`generation`]).
     async fn delete_object(&self, key: &str) -> Result<Answer, S3Error> {
         refuse_reserved(key)?;
         let slot = self.detached_slot()?;
         let (backend, key) = (Arc::clone(&self.backend), key.to_owned());
-        let deleted = detached(slot, async move { backend.delete(&key).await }).await;
+        let outbox = self.outbox().cloned();
+        let delete = async move {
+            let outbox = outbox.as_ref();
+            generation::delete_through(outbox, &*backend, &key).await
+        };
+        let deleted = detached(slot, delete).await;
         deleted.map_err(S3Error::from)?;
         Ok(answer(StatusCode::NO_CONTENT, &[], Bytes::new()))
     }

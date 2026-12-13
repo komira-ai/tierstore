@@ -9,7 +9,8 @@
 //! numbers: a claim that lapsed or was released since makes the record void
 //! ([`super::super::lanes::Ended::Void`]), so no record of a node without its claim is indexed,
 //! served or copied. The void record's body stays in its lane, which is held until it has been
-//! read back once ([`VoidRecord::body`]) for the write to go through.
+//! read back once ([`VoidRecord::body`]) for the write to go through. The record that is live
+//! carries the generation of the claim it was taken under ([`Gate::generation`]).
 
 use std::sync::Arc;
 
@@ -33,6 +34,17 @@ pub(crate) enum Gate {
         /// The generation the node held as the write was taken.
         generation: u64,
     },
+}
+
+impl Gate {
+    /// The generation of the claim the write was taken under, which its record carries: 0 for
+    /// [`Gate::Free`].
+    pub(super) fn generation(&self) -> u64 {
+        match self {
+            Self::Free => 0,
+            Self::Held { generation, .. } => *generation,
+        }
+    }
 }
 
 /// Whether the record of a write taken under `gate` ends live: its claim, if it has one, is
@@ -111,20 +123,25 @@ impl Outbox {
         &self.claims
     }
 
-    /// The same outbox, whose claims keep their objects in `store` and their deadlines on `boot`.
+    /// The same outbox, whose claims keep their objects in `store` and their deadlines on `boot`,
+    /// and whose copier sends the `HEAD` of a record with a generation to `store` (the raw
+    /// upstream: a cache in front of it could answer from its own copy, which has no generation)
+    /// and tells the claims before it sends one ([`super::fenced`]).
     #[must_use]
     pub(crate) fn with_claims(self, store: Arc<dyn Backend>, boot: Arc<dyn Clock>) -> Self {
-        let claims = Claims::new(
-            self.claims.node().to_owned(),
-            self.state_prefix.clone(),
-            store,
-            boot,
-        )
-        .with_earlier_max(self.claims.earlier_max());
-        Self {
-            claims: Arc::new(claims),
-            ..self
-        }
+        let claims = Arc::new(
+            Claims::new(
+                self.claims.node().to_owned(),
+                self.state_prefix.clone(),
+                Arc::clone(&store),
+                boot,
+            )
+            .with_earlier_max(self.claims.earlier_max()),
+        );
+        self.copier.set_heads(store);
+        self.copier
+            .set_claimed(super::fenced::Fencing::of(&claims, &self.open));
+        Self { claims, ..self }
     }
 
     /// The claim a write of `key` may go behind under: [`Gate::Free`] under an open prefix with

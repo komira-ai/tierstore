@@ -711,6 +711,7 @@ impl Backend for DirBackend {
             modified: stored.modified,
             write_token: None,
             stub: None,
+            generation: None,
         };
         let window = Window::of(span, meta.size);
         let (offset, len) = match window {
@@ -734,6 +735,7 @@ impl Backend for DirBackend {
             modified: stored.modified,
             write_token: None,
             stub: None,
+            generation: None,
         })
     }
 

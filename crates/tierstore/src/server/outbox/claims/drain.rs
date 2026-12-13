@@ -81,6 +81,7 @@ impl Claims {
                 generation,
                 until,
                 owed: Owed::Due { at, waits },
+                ..
             }) if until.is_none_or(|until| until <= now) && *at <= now => (*generation, *waits),
             _ => return Drained::Skipped,
         };

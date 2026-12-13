@@ -256,6 +256,12 @@ tierstore_prev = { package = "tierstore", git = "https://github.com/komira-ai/ti
 # writes or reads, and at the latest when the change after it would be tested against a release no
 # host runs any more.
 tierstore_trees_prev = { package = "tierstore", git = "https://github.com/komira-ai/tierstore", rev = "967ae437288a1dc52e442883e3887b6e3ad0fa69" }
+# The previous release for the outbox's lane files, `v0.3.284`, the tag of the commit below, pinned
+# by `rev` the same way. Used only by `crates/compat/tests/outbox_lane.rs`. It is a pin of its own
+# because neither of the pins above has the outbox. Move it to a newer release's commit when a
+# release changes what the lane files hold, and at the latest when the change after it would be
+# tested against a release no host runs any more.
+tierstore_outbox_prev = { package = "tierstore", git = "https://github.com/komira-ai/tierstore", rev = "521877ebf51cf364ed32e3d99fe188c8e019b6a1" }
 
 # hostkeeper's own code for its package, taken from hostkeeper's public repository at one pinned
 # commit, so the package is unpacked and its manifest loaded with the code a host runs.

@@ -55,13 +55,24 @@ impl NodeId {
     /// [`NodeIdError::Io`] when the file cannot be read or written; [`NodeIdError::Unreadable`]
     /// when it is there and holds no id.
     pub(crate) fn kept_in(files: &dyn LaneFiles) -> Result<Self, NodeIdError> {
-        if let Some(bytes) = files.read_node()? {
-            return Self::parse(&bytes);
+        if let Some(id) = Self::read_in(files)? {
+            return Ok(id);
         }
         let id = Self(crate::lease::new_nonce());
         files.write_node(format!("{id}\n").as_bytes())?;
         tracing::info!("tierstore: outbox: this node's id is {id}, kept in its outbox directory");
         Ok(id)
+    }
+
+    /// The id kept in the outbox directory of `files`, if there is one; nothing is made.
+    ///
+    /// # Errors
+    /// As [`NodeId::kept_in`].
+    pub(crate) fn read_in(files: &dyn LaneFiles) -> Result<Option<Self>, NodeIdError> {
+        files
+            .read_node()?
+            .map(|bytes| Self::parse(&bytes))
+            .transpose()
     }
 
     /// The id, as the claim objects and the report name it.

@@ -13,7 +13,7 @@
 //! tierstore tree put [--config <node file>] [--key-file <key file>] [--ttl <duration>] <dir>
 //! tierstore tree delete [--config <node file>] [--key-file <key file>] <id>
 //! tierstore tree gc [--config <node file>] [--key-file <key file>] [--apply]
-//! tierstore outbox list [--conflicts] [--config <node file>]
+//! tierstore outbox list [--conflicts | --fenced] [--config <node file>]
 //! tierstore outbox drop <seq> [--config <node file>]
 //! tierstore command-helper
 //! ```

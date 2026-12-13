@@ -34,15 +34,15 @@ pub enum IndexError {
         /// The state the change needs.
         wanted: State,
     },
-    /// A record passing while an older record of its key has not: one key's records land upstream
-    /// in sequence order (7.1).
+    /// A record passing while an older record of its key, one that is not fenced, has not: one
+    /// key's records land upstream in sequence order (7.1).
     #[error("record {seq} of key {key:?} cannot pass before the key's older record {older}")]
     OutOfKeyOrder {
         /// The record.
         seq: Seq,
         /// Its key.
         key: String,
-        /// The key's oldest record.
+        /// The key's oldest record that is not fenced.
         older: Seq,
     },
     /// A record put into, or a second seal of, a lane its writer already sealed.

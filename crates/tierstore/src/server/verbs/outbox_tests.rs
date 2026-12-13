@@ -4,26 +4,38 @@
 
 use std::fs::Permissions;
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::json;
+use bytes::Bytes;
+use futures::StreamExt as _;
+use serde_json::{Value, json};
 use tierstore_testkit::port::dead_addr;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
-use super::{Listing, address, escaped, lines, refusal};
+use super::{Listing, Only, address, escaped, lines, refusal};
+use crate::faulty::Op;
+use crate::outbox_copier::Kept;
+use crate::server::auth::sign;
 use crate::server::config_testing::GOLDEN;
 use crate::server::local_cache::testing::{Rig as CacheRig, wait_until};
+use crate::server::ops::outbox_calls::LIST;
+use crate::server::ops::outbox_calls::claim_calls::RENEW;
 use crate::server::ops::outbox_calls::testing::{CREATE, DISK, Node};
-use crate::server::outbox::node::LostWhy;
-use crate::server::testing::Never;
+use crate::server::outbox::claims::{Asked, Claims};
+use crate::server::outbox::node::{LostRecord, LostWhy, OutboxSettings};
+use crate::server::testing::{BUCKET, Never};
 use crate::server::verbs::outbox_testing::{Files, Ran, verb, verb_within};
 use crate::server::verbs::testing::status;
+use crate::{Backend, Clock, Mono, PutCondition};
 use hyper::StatusCode;
+
+const MINUTE: u64 = 60_000;
 
 /// A node served on a loopback port, and the file that names it.
 struct Live {
@@ -404,7 +416,7 @@ fn the_lines_of_a_list_are_the_kept_then_the_lost() {
         "more_lost": 4,
     });
     let listing: Listing = serde_json::from_value(answer).unwrap();
-    let (out, summary) = lines(&listing, false);
+    let (out, summary) = lines(&listing, Only::All);
     let wanted = [
         "kept\t1\tconflict\ta\tother bytes",
         "kept\t2\trefused\tb c\tno",
@@ -416,14 +428,14 @@ fn the_lines_of_a_list_are_the_kept_then_the_lost() {
         summary,
         "outbox: 5 records not passed, 3 kept, 1 lost named, 2 more kept not named, 4 more lost not named"
     );
-    let (out, summary) = lines(&listing, true);
+    let (out, summary) = lines(&listing, Only::Conflicts);
     assert_eq!(out, ["kept\t1\tconflict\ta\tother bytes"]);
     assert_eq!(
         summary,
         "outbox: 5 records not passed, 3 kept, 1 lost named, 2 more kept not named, 4 more lost not named"
     );
     let empty = Listing::default();
-    let (out, summary) = lines(&empty, false);
+    let (out, summary) = lines(&empty, Only::All);
     assert!(out.is_empty());
     assert_eq!(
         summary,
@@ -480,7 +492,7 @@ fn control_characters_in_keys_and_texts_are_escaped() {
         "lost": [{"seq": 9, "key": "l\nlost\t8", "why": "dropped"}],
     });
     let listing: Listing = serde_json::from_value(answer).unwrap();
-    let (out, _) = lines(&listing, false);
+    let (out, _) = lines(&listing, Only::All);
     assert_eq!(
         out,
         [
@@ -492,5 +504,224 @@ fn control_characters_in_keys_and_texts_are_escaped() {
     assert_eq!(
         refusal(StatusCode::BAD_REQUEST, xml.as_bytes()),
         "the node answered 400 Bad Request: A\\tB: x\\ny"
+    );
+}
+
+/// A node served on a loopback port whose keys under `wb/` are claimed a segment below it, and
+/// which holds `wb/t1/` at generation 2. Its claim objects, its copies and its `HEAD`s are in the
+/// one store, the rig's upstream. The clock of its claims is the one given back.
+async fn claiming(name: &str) -> (Live, Arc<Mono>) {
+    let rig = CacheRig::writing(name);
+    let store: Arc<dyn Backend> = rig.tamper.clone();
+    let boot = Arc::new(Mono::new());
+    let clock: Arc<dyn Clock> = boot.clone();
+    let change = |settings: &mut OutboxSettings| {
+        settings.open[0].claim_segments = NonZeroU32::new(1);
+    };
+    let node = Node::claiming(rig, Arc::new(Never), change, Some((store, clock)));
+    let claims = node.outbox.claims();
+    claims.claim("wb/t1/", Asked::At(2), MINUTE).await.unwrap();
+    (Live::of(name, node).await, boot)
+}
+
+/// Writes `key` to the node's upstream as another node does, at `generation`.
+async fn written_at(node: &Node, key: &str, bytes: &'static [u8], generation: u64) {
+    let body = futures::stream::iter([Ok(Bytes::from_static(bytes))]).boxed();
+    let condition = PutCondition::Absent;
+    let put = node
+        .rig
+        .tamper
+        .put_stream_generation(key, None, body, condition, generation);
+    put.await.unwrap();
+}
+
+/// What a call of `path` answers, as JSON.
+async fn json_of(node: &Node, method: &str, path: &str) -> Value {
+    let reply = node.call(method, path, b"").await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    serde_json::from_str(&reply.body).unwrap()
+}
+
+/// A create-only record of N's at `disk`, whose key another node claimed the next generation of
+/// and wrote other bytes under, is kept as a conflict when its copy lands (5.1): it is tried
+/// once and never retried (the copier counts no failed attempt, and the upstream had one put of
+/// the key), the store keeps the other bytes, the list call and `list --conflicts` name it, and
+/// `list --fenced` does not.
+#[tokio::test]
+async fn a_create_only_copy_after_a_move_that_finds_other_bytes_is_a_kept_conflict() {
+    let (live, boot) = claiming("outbox-verb-moved-conflict").await;
+    let node = &live.node;
+    let (store, clock): (Arc<dyn Backend>, Arc<dyn Clock>) = (node.rig.tamper.clone(), boot);
+    let other = Claims::new("node-b".to_owned(), Some("state/".to_owned()), store, clock);
+    assert_eq!(
+        other.claim("wb/t1/", Asked::At(3), MINUTE).await.unwrap(),
+        3
+    );
+    written_at(node, "wb/t1/seg", b"other", 3).await;
+    let reply = node.put("wb/t1/seg", &[DISK, CREATE], b"mine").await;
+    assert_eq!(reply.header("x-tierstore-ack"), "disk", "N's claim is live");
+    wait_until("the record is kept", || node.outbox.kept().len() == 1).await;
+    let kept = node.outbox.kept();
+    assert_eq!(kept[0].why, Kept::Conflict);
+    let seq = kept[0].seq.0;
+    let counts = node.outbox.copier().counts();
+    assert_eq!(counts.failed_attempts, 0, "kept, not retried");
+    assert_eq!(counts.failures.iter().sum::<u64>(), 1);
+    assert_eq!(node.rig.calls_on(Op::Put, "wb/t1/seg"), 1, "one attempt");
+    let upstream = node.rig.tamper.memory.get("wb/t1/seg", None).await;
+    assert_eq!(upstream.unwrap(), "other");
+
+    let words = "a create-only copy found other bytes under its key upstream";
+    let listed = json_of(node, "GET", LIST).await;
+    let entry = json!({"seq": seq, "key": "wb/t1/seg", "why": "conflict", "detail": words});
+    assert_eq!(listed["kept"], json!([entry]));
+    assert_eq!(listed["lost"], json!([]));
+    let line = format!("kept\t{seq}\tconflict\twb/t1/seg\t{words}\n");
+    let summary = "outbox: 1 records not passed, 1 kept, 0 lost named\n";
+    let ran = verb(&live.words(&["list", "--conflicts"])).await;
+    let wanted = Ran {
+        code: status(0),
+        out: line,
+        err: summary.to_owned(),
+    };
+    assert_eq!(ran, wanted);
+    let ran = verb(&live.words(&["list", "--fenced"])).await;
+    let wanted = Ran {
+        code: status(0),
+        out: String::new(),
+        err: summary.to_owned(),
+    };
+    assert_eq!(ran, wanted);
+    live.end().await;
+}
+
+/// A node whose plain put meets an object of the next generation (5.2, 5.3): the put is not
+/// copied and the store keeps the other bytes; the key is not served from the outbox (a GET is the
+/// upstream's); it is named in the lost list as `fenced` and counted in the lost counter; the
+/// claim ends (the claims call shows the generation that superseded it, a renewal is refused, and
+/// a put asking `disk` is answered `hot`); `list --fenced` shows only it; and `drop` removes it,
+/// counts nothing more, and moves the floor past it.
+#[tokio::test]
+async fn a_superseded_nodes_fenced_records_are_named() {
+    let (live, _boot) = claiming("outbox-verb-fenced").await;
+    let node = &live.node;
+    written_at(node, "wb/t1/k", b"newer", 3).await;
+    let reply = node.put("wb/t1/k", &[DISK], b"older").await;
+    assert_eq!(reply.header("x-tierstore-ack"), "disk");
+    wait_until("the record is fenced", || node.outbox.kept().len() == 1).await;
+    let seq = node.outbox.kept()[0].seq.0;
+    let upstream = node.rig.tamper.memory.get("wb/t1/k", None).await;
+    assert_eq!(upstream.unwrap(), "newer", "not copied");
+    assert!(node.outbox.lookup("wb/t1/k").is_none(), "not served");
+    let uri = format!("/{BUCKET}/wb/t1/k");
+    let got = node.answer(sign(&node.config, "GET", &uri, &[], b"")).await;
+    assert_eq!((got.status, got.body.as_str()), (StatusCode::OK, "newer"));
+    let lost = LostRecord {
+        seq,
+        key: "wb/t1/k".to_owned(),
+        why: LostWhy::Fenced,
+    };
+    assert_eq!(node.outbox.view(10).lost, [lost]);
+    let metrics = node.outbox.metrics();
+    assert_eq!(metrics.lost[LostWhy::Fenced as usize], 1);
+    assert_eq!(metrics.kept_records, 1);
+
+    let words = "an object of generation 3 is upstream, above the record's generation 2: it is not copied or read";
+    let listed = json_of(node, "GET", LIST).await;
+    let entry = json!({"seq": seq, "key": "wb/t1/k", "why": "fenced", "detail": words});
+    assert_eq!(listed["kept"], json!([entry]));
+    let loss = json!({"seq": seq, "key": "wb/t1/k", "why": "fenced"});
+    assert_eq!(listed["lost"], json!([loss]));
+    assert_eq!(listed["unpassed"], 1);
+    let line = format!("kept\t{seq}\tfenced\twb/t1/k\t{words}\n");
+    let summary = "outbox: 1 records not passed, 1 kept, 1 lost named\n";
+    let ran = verb(&live.words(&["list", "--fenced"])).await;
+    let wanted = Ran {
+        code: status(0),
+        out: line.clone(),
+        err: summary.to_owned(),
+    };
+    assert_eq!(ran, wanted);
+    let ran = verb(&live.words(&["list"])).await;
+    let both = format!("{line}lost\t{seq}\tfenced\twb/t1/k\n");
+    let wanted = Ran {
+        code: status(0),
+        out: both,
+        err: summary.to_owned(),
+    };
+    assert_eq!(ran, wanted);
+    let ran = verb(&live.words(&["list", "--conflicts"])).await;
+    let wanted = Ran {
+        code: status(0),
+        out: String::new(),
+        err: summary.to_owned(),
+    };
+    assert_eq!(ran, wanted);
+
+    let claims = json_of(node, "GET", "/_tierstore/v1/claims/wb/t1/").await;
+    let shown = json!({
+        "prefix": "wb/t1/", "state": "released", "generation": 2, "unpassed": 1, "superseded": 3,
+    });
+    assert_eq!(claims, shown);
+    let renew = json!({"prefix": "wb/t1/", "generation": 2, "valid_for_ms": MINUTE});
+    let renewed = node.call("POST", RENEW, renew.to_string().as_bytes()).await;
+    assert_eq!(renewed.status, StatusCode::CONFLICT, "{}", renewed.body);
+    let through = node.put("wb/t1/z", &[DISK], b"through").await;
+    assert_eq!(through.header("x-tierstore-ack"), "hot");
+
+    let number = seq.to_string();
+    let ran = verb(&live.words(&["drop", &number])).await;
+    let said = format!(
+        "dropped record {seq} of wb/t1/k (kept as fenced); it was counted lost when it was fenced\n"
+    );
+    let wanted = Ran {
+        code: status(0),
+        out: said,
+        err: String::new(),
+    };
+    assert_eq!(ran, wanted);
+    let counted = node.outbox.metrics().lost;
+    assert_eq!(counted[LostWhy::Fenced as usize], 1);
+    assert_eq!(counted[LostWhy::Dropped as usize], 0, "not counted again");
+    assert_eq!(node.outbox.unpassed(), 0);
+    wait_until("the floor moved", || node.outbox.floor() > seq).await;
+    let ran = verb(&live.words(&["list"])).await;
+    let wanted = Ran {
+        code: status(0),
+        out: format!("lost\t{seq}\tfenced\twb/t1/k\n"),
+        err: "outbox: 0 records not passed, 0 kept, 1 lost named\n".to_owned(),
+    };
+    assert_eq!(ran, wanted);
+    live.end().await;
+}
+
+/// `--fenced` and `--conflicts` are not given together: the verb is status 2 and runs no call.
+#[tokio::test]
+async fn fenced_and_conflicts_are_not_given_together() {
+    let ran = verb(&["list", "--fenced", "--conflicts"]).await;
+    assert_eq!(ran.code, status(2));
+    assert!(ran.out.is_empty(), "{ran:?}");
+    assert!(ran.err.contains("--fenced"), "{ran:?}");
+}
+
+/// `--fenced` keeps only the fenced kept records, and no loss, as `--conflicts` keeps only the
+/// conflicts: the other kept records and the lost ones are left out of the lines, and the summary
+/// still counts them.
+#[test]
+fn the_fenced_lines_of_a_list_are_the_fenced_kept_records() {
+    let answer = json!({
+        "unpassed": 3,
+        "kept": [
+            {"seq": 1, "key": "a", "why": "conflict", "detail": "other bytes"},
+            {"seq": 2, "key": "b", "why": "fenced", "detail": "newer"},
+        ],
+        "lost": [{"seq": 2, "key": "b", "why": "fenced"}],
+    });
+    let listing: Listing = serde_json::from_value(answer).unwrap();
+    let (out, summary) = lines(&listing, Only::Fenced);
+    assert_eq!(out, ["kept\t2\tfenced\tb\tnewer"]);
+    assert_eq!(
+        summary,
+        "outbox: 3 records not passed, 2 kept, 1 lost named"
     );
 }

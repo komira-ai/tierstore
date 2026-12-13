@@ -11,8 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::StreamExt as _;
 use objstore_s3::s3::{Addressing, Credentials, ObjectHead, S3Config, S3Store};
-use objstore_s3::{Capabilities, KeyPrefix, ObjectKey, ObjectStoreError, PageSize};
+use objstore_s3::{BodyStream, Capabilities, KeyPrefix, ObjectKey, ObjectStoreError, PageSize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -305,6 +306,92 @@ async fn a_head_gives_the_stub_metadata_where_the_object_has_it() {
     assert_eq!(s.head(&key()).await.unwrap().stub, None);
 }
 
+/// A body of the three bytes `abc`.
+fn abc() -> BodyStream {
+    let chunks = vec![Ok::<_, ObjectStoreError>(Bytes::from_static(b"abc"))];
+    futures::stream::iter(chunks).boxed()
+}
+
+/// Asserts that a streamed put that writes a generation is one PUT carrying the metadata
+/// `x-amz-meta-tierstore-generation` as a decimal number, signed with it, and `If-None-Match: *`
+/// without a tag or `If-Match` with the tag as given and no `If-None-Match`, and that it gives
+/// the `ETag` of the answer; and that an answer without an `ETag` is a `Protocol` error.
+/// Catches: a generation sent unsigned, and a condition sent beside the wrong tag header.
+#[tokio::test]
+async fn a_put_with_a_generation_sends_it_as_metadata_beside_its_condition() {
+    let created = answer("200 OK", &["etag: \"first\""], "");
+    let replaced = answer("200 OK", &["etag: \"second\""], "");
+    let bare = answer("200 OK", &[], "");
+    let (endpoint, seen) = script(vec![created, replaced, bare]).await;
+    let s = store_with(endpoint, CONDITIONAL);
+    let first = s.put_stream_generation(&key(), 3, abc(), None, 12).await;
+    assert_eq!(first.unwrap(), "\"first\"");
+    let tag = Some("\"first\"");
+    let second = s.put_stream_generation(&key(), 3, abc(), tag, 13).await;
+    assert_eq!(second.unwrap(), "\"second\"");
+    let third = s.put_stream_generation(&key(), 3, abc(), tag, 14).await;
+    let third = third.unwrap_err();
+    assert!(
+        matches!(&third, ObjectStoreError::Protocol(why) if why.contains("no ETag")),
+        "{third:?}"
+    );
+
+    let heads = seen.lock().unwrap();
+    let create = heads[0].to_ascii_lowercase();
+    assert!(
+        create.starts_with("put /test-bucket/cas/seg-1 http/1.1\r\n"),
+        "{create}"
+    );
+    assert!(create.contains("\r\nif-none-match: *\r\n"), "{create}");
+    assert!(
+        create.contains("\r\nx-amz-meta-tierstore-generation: 12\r\n"),
+        "{create}"
+    );
+    assert!(!create.contains("if-match"), "{create}");
+    let signed = create.split("signedheaders=").nth(1).unwrap();
+    let signed = signed.split(',').next().unwrap();
+    let name = "x-amz-meta-tierstore-generation";
+    assert!(signed.split(';').any(|n| n == name), "{name} in {signed}");
+    let swap = heads[1].to_ascii_lowercase();
+    assert!(swap.contains("\r\nif-match: \"first\"\r\n"), "{swap}");
+    assert!(!swap.contains("if-none-match"), "{swap}");
+    assert!(
+        swap.contains("\r\nx-amz-meta-tierstore-generation: 13\r\n"),
+        "{swap}"
+    );
+}
+
+/// Asserts that a HEAD gives the metadata `x-amz-meta-tierstore-generation` as a number in
+/// `generation`, and none for an answer without it, for one whose text is not a number, and for
+/// one whose number does not fit 64 bits.
+/// Catches: a generation that is read from the wrong header, and one that is made up for text
+/// that is no number.
+#[tokio::test]
+async fn a_head_gives_the_generation_as_a_number_where_the_object_has_one() {
+    let with = |value: &str| {
+        let meta = format!("x-amz-meta-tierstore-generation: {value}");
+        head_answer("200 OK", &[LENGTH, ETAG, MODIFIED, meta.as_str()])
+    };
+    let answers = vec![
+        with("7"),
+        with("18446744073709551615"),
+        with("seven"),
+        with("-1"),
+        with("18446744073709551616"),
+        head_answer("200 OK", &[LENGTH, ETAG, MODIFIED]),
+    ];
+    let (endpoint, _) = script(answers).await;
+    let s = store(endpoint);
+    let mut generations = Vec::new();
+    for _ in 0..6 {
+        generations.push(s.head(&key()).await.unwrap().generation);
+    }
+    assert_eq!(
+        generations,
+        [Some(7), Some(u64::MAX), None, None, None, None]
+    );
+}
+
 /// Asserts that a HEAD is a HEAD of the key, and reads the size from `Content-Length`, the
 /// tag from `ETag` as sent (quotes included) and the time from `Last-Modified`.
 #[tokio::test]
@@ -319,6 +406,7 @@ async fn a_head_reads_the_size_the_tag_and_the_time_from_the_headers() {
         modified_millis: 784_111_777_000,
         write_token: None,
         stub: None,
+        generation: None,
     };
     assert_eq!(head, want);
     let heads = seen.lock().unwrap();

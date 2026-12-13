@@ -47,6 +47,9 @@
 //!   them. The meta of `open_read` carries the write token as well, from the GET's answer.
 //! - `put_stream_with_token` is the create-only or `If-Match` streamed put that carries the
 //!   caller's token as `x-amz-meta-write-token` (the PUT's, or the CreateMultipartUpload's).
+//! - `put_stream_generation` is that put, create-only or on the tag, that also carries the
+//!   generation as `x-amz-meta-tierstore-generation`, which `head` gives back (`s3/conditional.rs`).
+//!   A 409 of this put is [`Error::Conflict`], not [`Error::Unavailable`].
 //! - `put_stub` is a PUT of no bytes whose metadata `x-amz-meta-tierstore-stub` is the stub's,
 //!   with `If-Match: "<tag>"` (a 412 is [`Error::PreconditionFailed`], a 404 [`Error::NotFound`])
 //!   or, given no tag, `If-None-Match: *` (a 412 is [`Error::AlreadyExists`]). It gives the
@@ -168,10 +171,11 @@ use tokio::sync::mpsc;
 use crate::backend::open_by_head;
 use crate::{
     Backend, BodyDigests, ByteRange, Error, ListCursor, Listed, ListedPage, Meta, OpenUpload,
-    Opened, PartBody, PutAnswer, PutClaim, PutKind, ReadBody, Sha256Put, ShortObjects, Span,
-    StoreCopy, Stub, TreeDigest, UploadedPart, UploadsAfter, Window,
+    Opened, PartBody, PutAnswer, PutClaim, PutCondition, PutKind, ReadBody, Sha256Put,
+    ShortObjects, Span, StoreCopy, Stub, TreeDigest, UploadedPart, UploadsAfter, Window,
 };
 
+mod conditional;
 mod copy;
 mod digested;
 mod errors;
@@ -676,9 +680,7 @@ impl Backend for S3Backend {
         Ok(unquoted(&tag))
     }
 
-    /// One PUT (or a multipart upload, for a body longer than `server.s3_single_put_max`) that
-    /// carries the token as the object's metadata `x-amz-meta-write-token`, create-only or on the
-    /// tag; a body of unknown length is collected first, as [`Backend::put_stream_digested`]'s is.
+    /// The token as the object's metadata, create-only or on the tag (`s3/conditional.rs`).
     async fn put_stream_with_token(
         &self,
         key: &str,
@@ -687,13 +689,7 @@ impl Backend for S3Backend {
         if_match: Option<&str>,
         token: [u8; 16],
     ) -> Result<String, Error> {
-        let object = object_key(key)?;
-        let etag = if_match.map(quoted);
-        let (store, object, etag) = (&self.store, &object, etag.as_deref());
-        let sending = |len, source| store.put_stream_with_token(object, len, source, etag, token);
-        let sent = streamed(body, len, self.chunks_waiting, sending).await?;
-        let tag = sent.map_err(|e| map_error(e, key))?;
-        Ok(unquoted(&tag))
+        conditional::put_token(self, key, len, body, if_match, token).await
     }
 
     async fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Bytes, Error> {
@@ -761,6 +757,7 @@ impl Backend for S3Backend {
             modified,
             write_token: read.write_token,
             stub: None,
+            generation: None,
         };
         let name = key.to_owned();
         let body = read
@@ -789,6 +786,7 @@ impl Backend for S3Backend {
             modified: head.modified_millis,
             write_token: head.write_token,
             stub: head.stub.as_deref().map(Stub::decode),
+            generation: head.generation,
         })
     }
 
@@ -813,20 +811,20 @@ impl Backend for S3Backend {
         Ok(unquoted(&tag))
     }
 
+    /// The streamed put that writes the generation as metadata (`s3/conditional.rs`).
+    async fn put_stream_generation(
+        &self,
+        key: &str,
+        len: Option<u64>,
+        body: PartBody<'_>,
+        condition: PutCondition<'_>,
+        generation: u64,
+    ) -> Result<String, Error> {
+        conditional::put_generation(self, key, len, body, condition, generation).await
+    }
+
     async fn delete_if_match(&self, key: &str, etag: &str) -> Result<(), Error> {
-        let object = object_key(key)?;
-        if self.conditional_delete {
-            let etag = quoted(etag);
-            let delete = self.store.delete_if_match(&object, &etag);
-            return delete.await.map_err(|e| map_error(e, key));
-        }
-        let head = self.store.head(&object).await;
-        let head = head.map_err(|e| map_error(e, key))?;
-        if unquoted(&head.etag) != unquoted(etag) {
-            return Err(Error::PreconditionFailed(key.to_owned()));
-        }
-        let delete = self.store.delete(&object);
-        delete.await.map_err(|e| map_error(e, key))
+        conditional::delete_if_match(self, key, etag).await
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<Listed>, Error> {

@@ -839,6 +839,7 @@ pub(super) fn meta_of(object: &Object) -> Meta {
         modified: object.modified,
         write_token: None,
         stub: None,
+        generation: None,
     }
 }
 

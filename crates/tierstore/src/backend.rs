@@ -104,6 +104,22 @@ pub struct Meta {
     /// backend that writes stubs ([`Backend::put_stub`]) gives it. None for any other object; the
     /// meta of a read may leave it out, and gives no more than its size then.
     pub stub: Option<Stub>,
+    /// The generation the object was written at ([`Backend::put_stream_generation`], the metadata
+    /// `x-amz-meta-tierstore-generation`), as a HEAD ([`Backend::head`]) of a backend that keeps it
+    /// gives it; none for an object written without one, which counts as generation 0, and the
+    /// meta of a read may leave it out. It names the write, not the content: it is no part of
+    /// [`Meta::same_content`].
+    pub generation: Option<u64>,
+}
+
+/// The condition of a put that writes a generation ([`Backend::put_stream_generation`];
+/// `docs/design/write-behind-ownership.md`, section 5.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PutCondition<'a> {
+    /// Only where the key has no object (`If-None-Match: *`).
+    Absent,
+    /// Only in place of the object whose content tag is this (`If-Match`), without quotes.
+    Tag(&'a str),
 }
 
 /// What a backend's answer to a create-only put says of the object it made, so that a caller that
@@ -658,6 +674,35 @@ pub trait Backend: Send + Sync {
     ) -> Result<String, Error> {
         Err(Error::Unsupported(
             "put_stub: this backend does not do it".to_owned(),
+        ))
+    }
+
+    /// Writes the object from `body` under `condition`, with the generation `generation` kept as
+    /// its metadata, so that a HEAD of the key gives it back in [`Meta::generation`]. Gives the
+    /// content tag of the new object. A body of unknown length is held first where the backend
+    /// needs the length ([`Backend::needs_length`]). Sent once: a failure that leaves the outcome
+    /// unknown is read back with a HEAD.
+    ///
+    /// The provided implementation is [`Error::Unsupported`]: a backend that keeps no metadata, or
+    /// a wrapper that does not forward the call, must refuse rather than write without the
+    /// generation.
+    ///
+    /// # Errors
+    /// [`PutCondition::Absent`] and the key holds an object: [`Error::AlreadyExists`].
+    /// [`PutCondition::Tag`]: [`Error::NotFound`] if no object has the key,
+    /// [`Error::PreconditionFailed`] if it has another content tag. [`Error::Conflict`] for a
+    /// store's 409. The object is left as it was then. [`Error::Unsupported`] unless the backend
+    /// overrides this call.
+    async fn put_stream_generation(
+        &self,
+        _key: &str,
+        _len: Option<u64>,
+        _body: PartBody<'_>,
+        _condition: PutCondition<'_>,
+        _generation: u64,
+    ) -> Result<String, Error> {
+        Err(Error::Unsupported(
+            "put_stream_generation: this backend does not do it".to_owned(),
         ))
     }
 
