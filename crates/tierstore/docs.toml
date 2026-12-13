@@ -7,7 +7,9 @@
 #
 # Each TOML block of a page that runs is a whole file, loaded by the runner `tierstore-config` (crates/tierstore-docs) as a start loads
 # it, and refused if it has a key this release does not know; `docs/configure.md` runs `tierstore --config FILE --check-config` itself,
-# with the tool `tierstore`. The files under config-examples/ are tested by the doc_examples target `examples`.
+# with the tool `tierstore`. The files under config-examples/ are tested by the doc_examples target `examples`, and each example of the
+# cookbook under examples/cookbook/ (its program, its key files and its expected output) by its own doc_examples target, `cookbook_<page>`,
+# which runs the program against the node of the same commit started on the node file of its page.
 schema = 1
 name = "tierstore"
 summary = "tierstore is an open source S3 server in front of a small, fast store and a large, cheap one."
@@ -42,13 +44,18 @@ pages = [
     "crates/tierstore/docs/update-hook.md",
 ]
 
-# Each example page holds the whole file of its node, which the runner loads.
+# Each example page holds the whole file of its node, which the runner loads. The pages of the cookbook link the program they run.
 [[section]]
 name = "Examples"
 pages = [
     "crates/tierstore/docs/examples/directory-as-bucket.md",
     "crates/tierstore/docs/examples/cache-in-front-of-s3.md",
     "crates/tierstore/docs/examples/cache-hot-cold.md",
+    "crates/tierstore/docs/cookbook/ci-cache.md",
+    "crates/tierstore/docs/cookbook/create-only-puts.md",
+    "crates/tierstore/docs/cookbook/multipart-upload.md",
+    "crates/tierstore/docs/cookbook/put-and-get.md",
+    "crates/tierstore/docs/cookbook/range-reads.md",
 ]
 blocks = "run"
 
@@ -81,7 +88,7 @@ rust = "A client snippet: it needs a crate of its own and the network."
 yaml = "A Prometheus scrape configuration: it needs a live Prometheus."
 
 [examples]
-roots = ["crates/tierstore/config-examples"]
+roots = ["crates/tierstore/config-examples", "crates/tierstore/examples/cookbook"]
 
 [[binding]]
 name = "tierstore"

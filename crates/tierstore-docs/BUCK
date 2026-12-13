@@ -1,4 +1,12 @@
 load("//:buildrules.bzl", "cargo_package")
 
-# The programs of the documentation's build (Cargo.toml); crates/tierstore/BUCK picks each from `:bin` by its name.
-cargo_package(path = ".")
+# The programs of the documentation's build (Cargo.toml); crates/tierstore/BUCK picks each from `:bin` by its name. What this package reads
+# beyond src/ and tests/: the programs of the cookbook, which the library reads in as modules, with their key files and expected outputs,
+# and the pages that hold their node files, which the tests of the cookbook run.
+cargo_package(
+    path = ".",
+    extra_srcs = [
+        "//crates/tierstore:docs/cookbook",
+        "//crates/tierstore:examples/cookbook",
+    ],
+)

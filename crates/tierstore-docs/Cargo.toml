@@ -6,13 +6,23 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-description = "The programs the build of the documentation runs over the configuration files it shows: the runner of the TOML blocks of the pages and the test of the example files, each through tierstore's own loader."
+description = "The programs the build of the documentation runs over the files it shows: the runner of the TOML blocks of the pages and the test of the example files, each through tierstore's own loader, and the test of the cookbook's programs against a tierstore it starts."
 
 # Two programs of `crates/tierstore/docs.toml`'s site (crates/tierstore/BUCK): `tierstore-docs-config`,
 # the runner the build binds to the TOML blocks of the pages (`[code.runner] toml`), and
 # `tierstore-docs-examples`, the test of the files under `crates/tierstore/config-examples` (the
 # `doc_examples` target `examples`). Each forwards to this library, which loads a file as a start
 # loads it (`tierstore::server::cli::Cli::check_config_text`). Neither is released.
+#
+# `tierstore-docs-cookbook`, the test of one example of the cookbook (`crates/tierstore/examples/cookbook`,
+# the `doc_examples` targets `cookbook_*`), forwards to this library too, which starts the `tierstore` it is
+# given and runs the example's program against it; the programs are read in from there as modules.
+# `tierstore-docs-node` is `tierstore` under another name: the node `tests/cookbook.rs` starts, since a test
+# starts only its own package's binaries. None is released.
+
+[[bin]]
+name = "tierstore-docs-cookbook"
+path = "src/bin/cookbook.rs"
 
 [[bin]]
 name = "tierstore-docs-config"
@@ -22,8 +32,20 @@ path = "src/bin/config.rs"
 name = "tierstore-docs-examples"
 path = "src/bin/examples.rs"
 
+[[bin]]
+name = "tierstore-docs-node"
+path = "src/bin/node.rs"
+
 [dependencies]
+# The AWS SDK, its plain-HTTP client and the runtime the cookbook's programs are written with, and what
+# `ci-cache` reads its key with and makes its cache key with.
+aws-sdk-s3.workspace = true
+aws-smithy-http-client.workspace = true
+hex.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 tierstore = { workspace = true, features = ["server"] }
+tokio = { workspace = true, features = ["net", "rt", "time"] }
 
 [dev-dependencies]
 tierstore-testkit.workspace = true
