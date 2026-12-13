@@ -79,6 +79,8 @@ mod serve_edge_tests;
 #[cfg(test)]
 mod serve_layout_tests;
 #[cfg(test)]
+mod serve_marker_tests;
+#[cfg(test)]
 mod serve_tests;
 #[cfg(test)]
 mod store_tests;
