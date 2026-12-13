@@ -122,7 +122,11 @@ fn the_holds_a_settle_cuts_short_are_ended_by_the_announcement_owed_after_it() {
         };
         rig.trees.create_image(request).unwrap().placement
     };
-    let holds = || rig.trees.placement(&id).map_or(0, |placement| placement.attachments);
+    let holds = || {
+        rig.trees
+            .placement(&id)
+            .map_or(0, |placement| placement.attachments)
+    };
     let _ = rig.core.attach(&root, "run-1").unwrap();
     rig.trees.attach(&id, &mount).unwrap();
     assert_eq!(holds(), 1);
@@ -139,5 +143,9 @@ fn the_holds_a_settle_cuts_short_are_ended_by_the_announcement_owed_after_it() {
     let _ = rig.core.settle_begins();
     rig.core.leave_errors(false);
     assert_eq!(rig.core.settled(), Ok(()));
-    assert_eq!(holds(), 1, "an announcement owed by a settle that cut nothing");
+    assert_eq!(
+        holds(),
+        1,
+        "an announcement owed by a settle that cut nothing"
+    );
 }
