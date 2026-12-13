@@ -56,7 +56,10 @@ impl Manager {
     /// what waiting requests claim ([`Manager::admit`]); else makes room ([`Manager::make_room`])
     /// and tries again, going on while room was made or the room-making stopped at its cap (each
     /// round goes on from where the last stopped, so the rounds end once every item has been
-    /// examined); refused `Full` only once a round has gone round every item.
+    /// examined); refused `Full` only once a round has gone round every item. First, on an
+    /// account of holds ([`Manager::count_holds`]) whose holds fit, the room its bytes lack is
+    /// asked of its shedder (as [`Manager::make_room`] asks it): the holds are bounded on their
+    /// own, and what the account holds, under the budget less the request.
     ///
     /// Call it with no lock of a caller or a kind held, and not on a thread of an async runtime.
     ///
@@ -87,6 +90,12 @@ impl Manager {
 
     /// [`Manager::reserve`], charging `charge` and counting no refusal.
     pub(crate) fn reserve_quiet(&self, charge: &Charge) -> Result<(), Short> {
+        for (resource, n) in charge.parts() {
+            let account = self.shared.account(resource);
+            if account.is_holds() && account.short(n) == 0 {
+                let _ = self.shed_bytes(resource, n);
+            }
+        }
         let mut scans = Scans::new();
         loop {
             if self.shared.take(charge).is_ok() {

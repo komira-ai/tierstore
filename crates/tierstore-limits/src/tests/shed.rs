@@ -375,3 +375,20 @@ fn room_on_an_account_of_holds_a_shedder_does_not_make_is_nothing_left() {
     assert_eq!((room.freed, room.nothing_left), (Charge::EMPTY, true));
     drop(kept);
 }
+
+/// A reservation on an account of holds whose holds fit has the room its bytes lack made first:
+/// the shedder is asked to bring what the account holds to the budget less the request, once,
+/// and the reservation is granted with the account at the budget. One whose holds do not fit asks
+/// nothing (above). Catches a reservation that takes the bytes past the budget because its holds
+/// fit (the account of holds bounds the holds alone), and room made down to the low mark.
+#[test]
+fn a_reservation_on_an_account_of_holds_has_the_room_its_bytes_lack_made_first() {
+    let m = holds();
+    let disk = Disk::on(&m, 95, 10);
+    let fits = m.reserve(&Charge::of(CacheDisk, 20)).unwrap();
+    assert!(disk.calls().is_empty(), "970 of 1000: no room lacking");
+    let reserved = m.reserve(&Charge::of(CacheDisk, 100)).unwrap();
+    assert_eq!(disk.calls(), [(CacheDisk, 900)]);
+    assert_eq!((held(&m, CacheDisk), m.row(CacheDisk).in_use), (1000, 120));
+    drop((fits, reserved));
+}

@@ -191,18 +191,27 @@ impl Evicting {
     }
 
     /// Sets the budget of the cache's bytes on the manager to the target of a store that takes
-    /// what the account holds, for the free floor: a file system short of it lowers the budget by
-    /// what it lacks, and the manager's marks move with it.
+    /// its bytes ([`Evicting::bytes`]), for the free floor: a file system short of it lowers the
+    /// budget by what it lacks, and the manager's marks move with it.
     fn follow(&self) {
-        let held = self.budget.held();
-        let _ = self.budget.follow(self.target_of(held, self.lacking(0)));
+        let _ = self
+            .budget
+            .follow(self.target_of(self.bytes(), self.lacking(0)));
+    }
+
+    /// The cache's bytes as the account counts them, less what it charges for the holds of
+    /// groups ([`InProcStore::held_bytes`]): a held group's cells are counted as the cells of
+    /// its entry (or come in as they are fetched), so its hold is not bytes of the volume a
+    /// second time. What the shedder brings to `to` and the target follows.
+    fn bytes(&self) -> u64 {
+        self.budget.held().saturating_sub(self.packs.held_bytes())
     }
 
     /// The room a writer beside the cache asks for: `free` bytes free on the file system. Asked of
     /// the manager, as a request for what the file system lacks of them against a budget of at
-    /// most what the cache's bytes hold now, which the manager makes through this evictor (its
-    /// [`Shedder`]): the closed entries removed, then the open ones evicted, until the account is
-    /// that much under what it held, or the budget, whichever is less. The budget is then set back
+    /// most the cache's bytes now ([`Evicting::bytes`]), which the manager makes through this
+    /// evictor (its [`Shedder`]): the closed entries removed, then the open ones evicted, until
+    /// the bytes are that much under what they were, or the budget, whichever is less. The budget is then set back
     /// for the floor alone. A process that does not hold the lock removes only the entries no process
     /// has open, for what the file system lacks ([`Leftovers::bytes`]).
     fn make_room(&self, free: u64) {
@@ -210,12 +219,12 @@ impl Evicting {
             let _ = self.leftovers.bytes(self.lacking(free));
             return;
         }
-        let (held, lacking) = (self.budget.held(), self.lacking(free));
-        // The target of a store that takes what it holds and the room asked: the budget, or
-        // what it holds when the file system lacks room (the budget alone when it lacks none).
+        let (bytes, lacking) = (self.bytes(), self.lacking(free));
+        // The target of a store that takes its bytes and the room asked: the budget, or its
+        // bytes when the file system lacks room (the budget alone when it lacks none).
         let _ = self
             .budget
-            .follow(self.target_of(held.saturating_add(lacking), lacking));
+            .follow(self.target_of(bytes.saturating_add(lacking), lacking));
         let _ = self
             .budget
             .manager()
@@ -232,14 +241,21 @@ impl Evicting {
 /// cells published so far committed (so that no round of the committer writes the journal of an
 /// entry it removes, which would be left without its data), then the closed entries removed, the
 /// entries left by an earlier process first, then in the order they closed, those of the packs a
-/// hold names kept ([`InProcStore::remove_closed`]), for what the account holds past `to`, then
-/// the open entries evicted down to what the closed ones left leave of the store's part of `to`
-/// (the account less a reservation of the cache's bytes, which no eviction frees): whole unheld entries
-/// least recently used first, by the stamp of their lease on the manager, then the coldest groups
-/// of the held ones. One at a time: it holds the evictor for the whole of it. The store's entries
+/// hold names kept ([`InProcStore::remove_closed`]), for what the cache's bytes are past `to`
+/// (the account less what it charges for the holds of groups, whose cells it counts already:
+/// [`Evicting::bytes`]), then the open entries evicted down to what the closed ones left leave of
+/// the store's part of `to` (the bytes less a reservation of them, which no eviction frees): whole
+/// unheld entries least recently used first, by the stamp of their lease on the manager, then the
+/// coldest groups of the held ones. Bytes at or under `to` already (the account past it by the
+/// holds alone) are let go of not at all, without the lock or a listing. One at a time: it holds the evictor for the whole of it. The store's entries
 /// are listed once, for the count of the use and the eviction both.
 impl Shedder for Evicting {
     fn shed(&self, _resource: Resource, to: u64) -> LetGo {
+        // The account may be past `to` by the holds alone, which no eviction frees: then nothing
+        // is let go of (the entries are not listed), and the ask ran.
+        if self.bytes() <= to {
+            return LetGo::Gone;
+        }
         let mut infos = None;
         #[cfg(test)]
         self.record(Step::TakeLock);
@@ -251,9 +267,9 @@ impl Shedder for Evicting {
         say_round(Some(self.committer.commit_now()));
         let evictor = locked(&self.evictor);
         let infos = infos.unwrap_or_else(|| self.store.entries());
-        // What the account holds past `to` is let go of from the store: the account may hold more
-        // than the store takes (a reservation of the cache's bytes), which no eviction frees.
-        let excess = self.budget.held().saturating_sub(to);
+        // What the bytes are past `to` is let go of from the store: they may be more than the
+        // store takes (a reservation of the cache's bytes), which no eviction frees.
+        let excess = self.bytes().saturating_sub(to);
         let target = self.used_of(&infos).saturating_sub(excess);
         #[cfg(test)]
         self.record(Step::RemoveClosed);

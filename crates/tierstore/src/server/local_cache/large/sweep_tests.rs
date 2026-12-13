@@ -164,9 +164,12 @@ async fn free_floor_lowering_the_budget_triggers_a_sweep_even_below_90_percent_o
 /// Asserts the order of the eviction: whole unheld entries go least recently used first by the
 /// stamp of their lease on the manager (an entry opened later but last used earlier goes first),
 /// and every one of them goes before a cold group of an entry a holder holds, though that entry
-/// was last used before them all; the held group stays. Catches a second order of recency (the
-/// order the entries were opened, or of their packs) and a held entry punched while unheld ones
-/// are left.
+/// was last used before them all; the held group stays. The account also counts the hold of that
+/// group (16 MiB, in use), whose cells its entry counts already: the cache's bytes are the account
+/// less the hold, and those are what the sweep brings to the low mark (32 MiB), so one cold group
+/// of 16 cells is punched, not the 18 cells that the account with the hold would ask for. Catches
+/// a second order of recency (the order the entries were opened, or of their packs), a held entry
+/// punched while unheld ones are left, and a hold counted as bytes of the volume twice.
 #[tokio::test]
 async fn unheld_entries_go_before_groups_of_held_entries_in_stamp_order() {
     let dir = TestDir::under(std::env::temp_dir(), "tssweep-order");
@@ -189,7 +192,9 @@ async fn unheld_entries_go_before_groups_of_held_entries_in_stamp_order() {
     assert!(!open(&stack, "cas/x") && !open(&stack, "cas/z"));
     assert!(open(&stack, "cas/big"));
     assert_eq!(report.cells_punched, 16);
-    assert_eq!(row(&stack).held, 18 * MIB);
+    // 18 MiB of cells and the hold of the held group (16 MiB, in use).
+    assert_eq!(row(&stack).in_use, 16 * MIB);
+    assert_eq!(row(&stack).held, 18 * MIB + 16 * MIB);
     let info = stack.store().entries();
     assert_eq!(info.len(), 1);
     assert_eq!(info[0].counts.used(), 18);

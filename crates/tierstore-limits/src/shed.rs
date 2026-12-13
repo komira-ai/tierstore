@@ -11,7 +11,9 @@ use crate::sweep::{LOW_PERMILLE, SweepReport};
 
 /// The most times one sweep asks a resource's shedder, so that a sweep's cost is bounded however
 /// little each ask frees: a resource still above the low mark after them is left marked, and the
-/// next sweep goes on down to the low mark ([`Manager::sweep`]).
+/// next sweep goes on down to the low mark ([`Manager::sweep`]). A bound on the asks of one sweep,
+/// not on bytes: each ask is to bring the account all the way to the low mark, and may free any
+/// amount; nothing caps what one ask or one sweep lets go of.
 pub const SHED_ROUNDS: usize = 4;
 
 /// What lets go of a resource in bulk, in its own order (the cache's evictor: the files of the
