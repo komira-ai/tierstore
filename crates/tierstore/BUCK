@@ -1,6 +1,6 @@
 load("@buildrules//rules/docs:defs.bzl", "doc_examples", "docs_site")
 load("//:buildrules.bzl", "cargo_package")
-load("//:program.bzl", "program")
+load("//:program.bzl", "program", "program_name_test")
 load("//:skill_in_dist.bzl", "skill_in_dist")
 
 # What this package reads beyond src/, tests/ and build.rs, which a Buck2 action sees only when
@@ -187,6 +187,15 @@ program(
     bins = "//crates/tierstore-node:bin",
     main = "tierstore-node",
     exe_name = "tierstore",
+)
+
+# `:tierstore_bin` is a copy of the node named `tierstore` (its `exe_name`), so that clap's usage lines on the command reference say
+# `tierstore`: its one output has that name, and run through its RunInfo it prints `tierstore <version>` for `--version`.
+program_name_test(
+    name = "tierstore_bin_is_named_tierstore",
+    program = ":tierstore_bin",
+    want = "tierstore",
+    visibility = ["PUBLIC"],
 )
 
 program(

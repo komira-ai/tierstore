@@ -84,13 +84,15 @@ filegroup(
 # (.github/workflows/farm.yml): `dist`, made only once every check of the pages passed (each block that runs, the links,
 # the manifest, the example files), with the bundle of the skill under skills/; the marker that `docsite check-dist` passed
 # on it; the check that its skills/ is the bundle `skillbundle assemble` wrote, byte for byte (skill_in_dist.bzl); and the
-# marker that the command reference in it is the help of the binary built beside it.
+# marker that the command reference in it is the help of the binary built beside it, and the test that that binary is named
+# `tierstore` (program.bzl's `program_name_test`).
 filegroup(
     name = "docs",
     srcs = [
-        "//crates/tierstore:cli_reference",
         "//crates/tierstore:bundle_in_dist_equals_assembled_tree",
+        "//crates/tierstore:cli_reference",
         "//crates/tierstore:docs",
         "//crates/tierstore:docs_check_dist",
+        "//crates/tierstore:tierstore_bin_is_named_tierstore",
     ],
 )
