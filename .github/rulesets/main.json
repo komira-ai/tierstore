@@ -22,10 +22,6 @@
             "integration_id": 15368
           },
           {
-            "context": "beta-macos-arm64",
-            "integration_id": 15368
-          },
-          {
             "context": "lint",
             "integration_id": 15368
           },

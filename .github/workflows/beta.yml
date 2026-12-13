@@ -1,20 +1,26 @@
 # The beta stage: every test of the workspace on the two platforms a pull request does not run on,
-# linux-arm64 (`ubuntu-24.04-arm`) and macos-arm64 (`macos-15`), in main's merge queue, on a push
-# to main and by hand. On macOS that includes the update hook's launchd steps, the listener
-# hand-off, the macOS packaging (tests/packaging_macos.rs) and the xtask verbs. ci.yml runs the
-# same tests on Linux x86_64, with coverage, for every pull request and push.
+# linux-arm64 (`ubuntu-24.04-arm`) and macos-arm64 (`macos-15`). On macOS that includes the update
+# hook's launchd steps, the listener hand-off, the macOS packaging (tests/packaging_macos.rs) and
+# the xtask verbs. ci.yml runs the same tests on Linux x86_64, with coverage, for every pull request
+# and push.
 #
-# The merge queue: the two test jobs, `beta-linux-arm64` and `beta-macos-arm64`, are required
-# checks of main's merge queue beside ci.yml's `lint` and `test`
-# (crates/xtask/tests/workflows/merge_queue.rs). Their ids are not those of artifacts.yml's build
-# jobs, `linux-arm64` and `macos-arm64`, so each required check names one job.
+# When each runs: `beta-linux-arm64` in main's merge queue, on a push to main and by hand;
+# `beta-macos-arm64` on a push to main and by hand alone, after the merge: no check of a pull
+# request or of the merge queue runs on macOS
+# (`if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}`).
+#
+# The merge queue: `beta-linux-arm64` is a required check of main's merge queue beside ci.yml's
+# `lint` and `test` (crates/xtask/tests/workflows/merge_queue.rs). Its id is not that of
+# artifacts.yml's build job `linux-arm64`, so the required check names one job.
 # The queue builds each pull request merged with the ones ahead of it (the `merge_group` event, on a
-# `gh-readonly-queue/main/...` branch) and lands it only when the tests here passed on that commit,
-# so a merge cannot turn this workflow red on main. A pull request starts this workflow too, only
-# so that it reports the two checks the queue requires: both jobs carry
-# `if: ${{ github.event_name != 'pull_request' }}`, are skipped, and a skipped check counts as
-# passed (AGENTS.md B9 of this repository: a pull request runs on Linux x86_64 alone). `red` runs
-# on main alone, so neither a pull request nor a queue run touches the issue below.
+# `gh-readonly-queue/main/...` branch) and lands it only when the linux-arm64 tests passed on that
+# commit. A pull request starts this workflow too, only so that it reports the check the queue
+# requires: `beta-linux-arm64` carries `if: ${{ github.event_name != 'pull_request' }}` and is
+# skipped, and a skipped check counts as passed (AGENTS.md B9 of this repository: a pull request
+# runs on Linux x86_64 alone). The macOS tests are skipped for a pull request and for a queue run
+# alike, so a failure there is first seen on main, in the push run of the commit that merged: it
+# holds that commit's release (below) and opens the issue, and is fixed forward. `red` runs on main
+# alone, so neither a pull request nor a queue run touches the issue below.
 #
 # It holds the release of its commit, as ci.yml and artifacts.yml do. release.yml starts when this
 # workflow finishes on main, and releases a commit once ci.yml, artifacts.yml and this workflow have
@@ -96,7 +102,7 @@ jobs:
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   beta-macos-arm64:
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
     runs-on: macos-15
     timeout-minutes: 45
     permissions:
