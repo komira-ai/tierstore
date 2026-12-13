@@ -248,6 +248,33 @@ fn a_lookup_of_a_tree_of_manifests_is_enoent_and_asks_no_manifest() {
     );
 }
 
+/// Asserts that an attachments file an earlier release wrote with the digest of a tree of
+/// manifests is restored as a tree that cannot be read: no manifest is asked, the tree is not
+/// served or attached, and its line stays in the file until its run detaches, which drops it.
+#[test]
+fn a_restored_attachment_of_a_tree_of_manifests_is_kept_in_the_file_and_not_served() {
+    let rig = Rig::reading("tfs-lazy-restore-old", sample());
+    let manifest = rig.upstream.built.lock().unwrap().root.clone();
+    rig.core
+        .hooks
+        .plain
+        .store(true, std::sync::atomic::Ordering::Release);
+    let digest = TreeDigest::from_hex(&manifest).unwrap();
+    rig.core.restore(vec![(digest, "run-0".to_owned())], 4);
+    assert!(manifest_fills(&rig).is_empty());
+    assert_eq!(rig.upstream.records(), vec![asked_for(&digest)]);
+    assert!(rig.core.attachments().is_empty());
+    assert_eq!(rig.core.lookup(ino::TREES, &manifest), Err(Errno::NoEnt));
+    let text = std::fs::read_to_string(rig.runtime.join("attachments")).unwrap();
+    assert_eq!(text, format!("{manifest} run-0\n"));
+    assert_eq!(
+        rig.core.detach("run-0").map(|got| got.failures),
+        Some(Vec::new())
+    );
+    let text = std::fs::read_to_string(rig.runtime.join("attachments")).unwrap();
+    assert_eq!(text, "");
+}
+
 /// Asserts that a lookup of the digest of a tree of folder records asks the upstream for no
 /// manifest first: no `cas/l/<digest>` is asked of it, the record `trees/<digest>` is the first
 /// ask.
