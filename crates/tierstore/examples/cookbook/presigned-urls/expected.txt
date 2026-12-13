@@ -1,0 +1,6 @@
+get with a presigned URL: 200 "quarterly summary\n"
+put uploads/photo.txt with a presigned URL: 200
+get uploads/photo.txt with the full key: "a photo\n"
+the same put again: 412 PreconditionFailed
+put elsewhere/photo.txt: 403 AccessDenied: Access Denied: the key is outside the prefix this access key may write.
+put uploads/late.txt with an expired URL: 403 AccessDenied: Request has expired.
