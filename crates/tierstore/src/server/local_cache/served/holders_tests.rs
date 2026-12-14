@@ -11,7 +11,9 @@
 //! Catches: a list whose bytes count a group two holders share twice, or that do not sum to the
 //! account's in use; a holder listed without its tree, its sources or its age, a source not read
 //! back to its agent, run, index and attempt; a list not bounded, or one that drops the bytes of
-//! the holders it leaves out; a holder no session registered left out, or listed as a session; a
+//! the holders it leaves out; a bound of sources that one tree's sources use up before the next
+//! holder has one, or a source named whose row is longer than the bound was made for; a holder no
+//! session registered left out, or listed as a session; a
 //! session's holder still registered or listed once the session ended; a family of `/metricz`
 //! that names a holder, or whose series grow with the holders.
 
@@ -31,9 +33,15 @@ use super::reserve_tests::{Listed, tree};
 use super::testing::Served;
 use super::{Session, render_held_by_kind};
 use crate::blocking::WorkLane;
-use crate::server::provider::names::SourceId;
+use crate::server::provider::names::{LONGEST_PATH, SourceId};
 
 const MIB: u64 = 1 << 20;
+
+/// No bound: every holder and every source that fits is named.
+const ALL: Most = Most {
+    holders: usize::MAX,
+    sources: usize::MAX,
+};
 
 /// The cache's budget: the held limit is 0.8 of it, room for every hold here.
 const BUDGET: u64 = 64 * MIB;
@@ -127,7 +135,7 @@ async fn mounted(name: &str) -> Mounted {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_list_names_each_holder_its_sources_tree_bytes_and_age_and_sums_to_the_account() {
     let m = mounted("served-holders-list").await;
-    let list = m.served.trees.holders(Most::LISTED);
+    let list = m.served.trees.holders(ALL);
     let holders: Vec<HolderId> = list.holders.iter().map(|row| row.holder).collect();
     assert_eq!(holders.len(), 2, "{list:?}");
     assert!(holders[0] < holders[1], "T was mounted first: {list:?}");
@@ -173,9 +181,9 @@ async fn the_list_names_each_holder_its_sources_tree_bytes_and_age_and_sums_to_t
 /// Asserts that a list bounded to one holder and one source names the holder that holds the most,
 /// with one source of its two, and counts what it leaves out: one source of the holder, one
 /// holder and its bytes, so the bytes listed and left out still sum to the in use; a list bounded
-/// to exactly the holders and sources there are leaves none out; and a list bounded to none names
-/// none and counts all. Catches a list that grows past its bound, and a cut that drops the bytes of
-/// the holders it leaves out.
+/// to exactly the holders and sources there are (two holders, three sources) leaves none out; and
+/// a list bounded to none names none and counts all. Catches a list that grows past its bound, and
+/// a cut that drops the bytes of the holders it leaves out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bounded_list_counts_the_holders_and_sources_it_leaves_out() {
     let m = mounted("served-holders-bound").await;
@@ -191,9 +199,9 @@ async fn a_bounded_list_counts_the_holders_and_sources_it_leaves_out() {
     assert_eq!(first.held_bytes + list.omitted_bytes, list.in_use);
     let exact = m.served.trees.holders(Most {
         holders: 2,
-        sources: 2,
+        sources: 3,
     });
-    assert_eq!(exact, m.served.trees.holders(Most::LISTED));
+    assert_eq!(exact, m.served.trees.holders(ALL));
     assert_eq!((exact.omitted, exact.omitted_bytes), (0, 0));
     assert_eq!(exact.holders[0].sources_omitted, 0);
     let none = m.served.trees.holders(Most {
@@ -202,6 +210,60 @@ async fn a_bounded_list_counts_the_holders_and_sources_it_leaves_out() {
     });
     assert_eq!((none.holders.len(), none.omitted), (0, 2));
     assert_eq!(none.omitted_bytes, 4 * MIB);
+    drop(m.sessions);
+}
+
+/// Asserts that a bound of two sources gives one to each of the two holders, though the first
+/// holder's tree has two: its first by path, and the second holder's one; each counts what it was
+/// not given. Catches a bound that one tree's sources use up, leaving the next holder none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bound_of_sources_gives_one_to_each_holder_in_turn() {
+    let m = mounted("served-holders-deal").await;
+    let list = m.served.trees.holders(Most {
+        holders: 2,
+        sources: 2,
+    });
+    let named: Vec<(Vec<SourceRow>, u64)> = list
+        .holders
+        .iter()
+        .map(|row| (row.sources.clone(), row.sources_omitted))
+        .collect();
+    assert_eq!(
+        named,
+        vec![
+            (vec![row_of(&m.t_sources[0])], 1),
+            (vec![row_of(&m.u_source)], 0),
+        ]
+    );
+    drop(m.sessions);
+}
+
+/// Asserts that a source of `T` whose path is longer than any the mount provider places is not
+/// named, whatever the bound, and is counted with the sources left out, while `T`'s other sources
+/// are named. Catches a row longer than the answer's bounds were made for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_source_whose_row_is_longer_than_the_bound_is_counted_not_named() {
+    let m = mounted("served-holders-long").await;
+    let long = format!("job/{}", "x".repeat(LONGEST_PATH));
+    m.served.trees.known(m.t.digest, &long, m.t.list.clone());
+    let list = m.served.trees.holders(ALL);
+    let first = &list.holders[0];
+    assert_eq!(first.tree, Some(m.t.digest));
+    let mut t_rows: Vec<SourceRow> = m.t_sources.iter().map(row_of).collect();
+    t_rows.sort_by(|a, b| a.path.cmp(&b.path));
+    assert_eq!((first.sources.clone(), first.sources_omitted), (t_rows, 1));
+    let short = SourceRow {
+        path: "job/0".to_owned(),
+        id: None,
+    };
+    assert!(short.fits());
+    assert!(
+        !SourceRow {
+            path: long,
+            id: None
+        }
+        .fits()
+    );
     drop(m.sessions);
 }
 
@@ -230,7 +292,7 @@ async fn a_hold_of_no_session_is_other_and_an_ended_session_leaves_the_list() {
         1
     );
     assert_eq!(m.served.trees.held_by_kind(), [4 * MIB, 2 * MIB]);
-    let list = m.served.trees.holders(Most::LISTED);
+    let list = m.served.trees.holders(ALL);
     // Sorted by the bytes counted: T (3 MiB), the other holder (2 MiB), U (1 MiB).
     let kinds: Vec<HolderKind> = list.holders.iter().map(|row| row.kind).collect();
     assert_eq!(
@@ -260,7 +322,7 @@ async fn a_hold_of_no_session_is_other_and_an_ended_session_leaves_the_list() {
     );
     assert!(m.served.trees.release(&path_of(&m.t_sources[0])));
     drop(t_first);
-    let after_one = m.served.trees.holders(Most::LISTED);
+    let after_one = m.served.trees.holders(ALL);
     let t_row = after_one
         .holders
         .iter()
@@ -269,7 +331,7 @@ async fn a_hold_of_no_session_is_other_and_an_ended_session_leaves_the_list() {
     assert_eq!(t_row.sources, vec![row_of(&m.t_sources[1])]);
     assert!(m.served.trees.release(&path_of(&m.t_sources[1])));
     drop(t_second);
-    let after_t = m.served.trees.holders(Most::LISTED);
+    let after_t = m.served.trees.holders(ALL);
     let trees: Vec<_> = after_t.holders.iter().map(|row| row.tree).collect();
     assert_eq!(trees, vec![Some(m.u.digest), None]);
     // `U` is counted every group of its own now.
@@ -278,7 +340,7 @@ async fn a_hold_of_no_session_is_other_and_an_ended_session_leaves_the_list() {
     drop(u);
     assert!(m.served.trees.holders.records().is_empty());
     m.served.store.drop_holder(other);
-    assert_eq!(m.served.trees.holders(Most::LISTED), HoldersList::default());
+    assert_eq!(m.served.trees.holders(ALL), HoldersList::default());
     assert_eq!(m.served.trees.held_by_kind(), [0, 0]);
 }
 
@@ -334,7 +396,7 @@ async fn no_series_of_the_held_family_names_a_holder() {
     }
     assert_eq!(
         m.served.trees.held_by_kind().iter().sum::<u64>(),
-        m.served.trees.holders(Most::LISTED).in_use
+        m.served.trees.holders(ALL).in_use
     );
     m.served.store.drop_holder(other);
     drop(m.sessions);

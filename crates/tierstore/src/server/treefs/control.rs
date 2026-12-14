@@ -36,9 +36,17 @@
 //! counted to it (each held group once, to the holder of the lowest id), the bytes it shares with a
 //! holder counted for them, the groups it holds, and the milliseconds since its holds were taken.
 //! `tree` and `age_ms` are null for a holder of the kind `other`. The holders holding the most bytes
-//! come first; past 1024 holders, and past 64 sources of one holder, the rest are counted
-//! (`omitted`, `omitted_bytes`, `sources_omitted`), so `in_use`, what the cache charges for its
-//! holds, is the bytes listed plus `omitted_bytes`. A cache with no read path lists none.
+//! come first; past [`MOST_HOLDERS`] holders, and past [`MOST_SOURCES`] sources of all of them
+//! (given one to each holder in turn), the rest are counted (`omitted`, `omitted_bytes`,
+//! `sources_omitted`), so `in_use`, what the cache charges for its holds, is the bytes listed plus
+//! `omitted_bytes`. A cache with no read path lists none.
+//!
+//! An answer is one line of at most [`MAX_ANSWER`] bytes, its newline included, as a request is:
+//! the longest answer a client of the socket reads (the config hook's,
+//! `update_hook/machine/control.rs`, takes a longer one for none). The bounds of `holders` are
+//! the rows that fit in it at their largest encoded size (`local_cache/served/holders_answer.rs`):
+//! 27 holders and 28 sources. A source whose row would be longer than a source of the mount
+//! provider's can be is counted with those left out.
 //!
 //! `set tree_list_ram_bytes` makes `<bytes>`, a whole number of at least 4096 as in the file, the
 //! cap `fs.tree_list_ram_bytes` from now on (`core/lists.rs`), once the lists over it that nothing
@@ -58,10 +66,27 @@ use super::attach::Failure;
 use super::config::LEAST_TREE_LIST_RAM_BYTES;
 use super::core::{AttachError, Core};
 use crate::server::local_cache::fs_holders::Holder;
-use crate::server::local_cache::served::{HoldersList, Most};
+use crate::server::local_cache::served::Most;
 
 /// The longest request, in bytes: a `detach-all-except` of about a thousand runs.
 const MAX_LINE: usize = 64 * 1024;
+
+/// The longest answer, in bytes, its newline included: the longest line of the socket, as for a
+/// request, and what its client in the config hook reads of an answer
+/// (`update_hook/machine/control.rs`). Below the send buffer a Unix socket has by default on Linux
+/// (`net.core.wmem_default`, 212,992 bytes), so an answer is written in one call.
+pub(in crate::server) const MAX_ANSWER: usize = MAX_LINE;
+
+/// The bounds `holders` lists with: the rows that fit in [`MAX_ANSWER`] at their largest encoded
+/// size ([`Most::within`]).
+const LISTED: Most = Most::within(MAX_ANSWER);
+
+/// The most holders `holders` names; the others are counted (`omitted`).
+pub(super) const MOST_HOLDERS: usize = LISTED.holders;
+
+/// The most sources `holders` names, all holders together; the others are counted
+/// (`sources_omitted` of each holder).
+pub(super) const MOST_SOURCES: usize = LISTED.sources;
 
 /// The most connections served at once, a thread each. A node has about 150 runs at a time and a
 /// run holds a connection only while it attaches or detaches; 256 is those and the connections of
@@ -189,52 +214,10 @@ pub(super) fn handle(core: &Arc<Core>, line: &str) -> serde_json::Value {
                 .collect();
             serde_json::json!({"ok": true, "attachments": listed})
         }
-        (Some("holders"), []) => holders_answer(&core.holders(Most::LISTED)),
+        (Some("holders"), []) => core.holders(LISTED).answer(),
         (Some("set"), ["tree_list_ram_bytes", bytes]) => set_tree_list_ram_bytes(core, bytes),
         _ => refused("unknown request"),
     }
-}
-
-/// The answer to `holders`: the list `list`, as the module docs give it.
-fn holders_answer(list: &HoldersList) -> serde_json::Value {
-    let holders: Vec<_> = list
-        .holders
-        .iter()
-        .map(|row| {
-            let sources: Vec<_> = row
-                .sources
-                .iter()
-                .map(|source| match &source.id {
-                    Some(id) => serde_json::json!({
-                        "path": source.path,
-                        "agent": id.agent,
-                        "run": id.run,
-                        "index": id.index,
-                        "attempt": id.attempt,
-                    }),
-                    None => serde_json::json!({"path": source.path}),
-                })
-                .collect();
-            serde_json::json!({
-                "holder": row.holder.0,
-                "kind": row.kind.as_str(),
-                "tree": row.tree.map(|tree| tree.to_string()),
-                "sources": sources,
-                "sources_omitted": row.sources_omitted,
-                "held_bytes": row.held_bytes,
-                "shared_bytes": row.shared_bytes,
-                "groups": row.groups,
-                "age_ms": row.age_ms,
-            })
-        })
-        .collect();
-    serde_json::json!({
-        "ok": true,
-        "in_use": list.in_use,
-        "holders": holders,
-        "omitted": list.omitted,
-        "omitted_bytes": list.omitted_bytes,
-    })
 }
 
 /// The answer to `set tree_list_ram_bytes <bytes>`.

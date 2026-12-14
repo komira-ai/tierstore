@@ -411,7 +411,9 @@ and never written beside them, so there is no pin index under another name.
   Prepare whose job never mounted): a figure to read, not a timer that ends it.
 - A list on the control socket, not labels on `/metricz` (which would be one series for each
   holder): each holder, its kind, its sources (agent, run, index, attempt), its tree's digest, its
-  held bytes and groups, and its age. It is bounded by the sessions, so by `Sources`.
+  held bytes and groups, and its age. It is bounded by the sessions, so by `Sources`, and by the
+  rows that fit in the socket's longest answer (64 KiB) at their largest encoded size: 27 holders
+  and 28 sources of their trees; the rest are counted, not named.
 - A refusal says how much is held and how much of it is in use, as today; the operator then lists
   who holds it.
 

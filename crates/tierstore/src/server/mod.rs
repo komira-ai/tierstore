@@ -390,6 +390,7 @@ mod handover;
 #[cfg(test)]
 mod header_timeout_tests;
 pub mod heap;
+pub mod held_bench;
 mod hosted;
 #[cfg(test)]
 mod hosted_tests;
