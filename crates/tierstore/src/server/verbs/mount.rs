@@ -106,7 +106,7 @@ const RUN_DIGITS: usize = 32;
     about = "Mount a tree of the node's store at a path, read-only, and stay in the foreground until Ctrl-C, SIGTERM or `tierstore unmount <path>`; its source names the agent tierstore-mount, so no host may be called that"
 )]
 pub(super) struct MountArgs {
-    /// The node's configuration file, whose `mount-provider` interface, `trees.ttl_max` and `[content_addressed]` folder the mount uses; by default /etc/tierstore/config.toml on Linux and /usr/local/tierstore/etc/tierstore.toml on macOS.
+    /// The node's configuration file, whose `mount-provider` interface, `trees.ttl_max` and `[content_addressed]` folder the mount uses; by default the package's node file (on Linux etc/tierstore/config.toml, on macOS usr/local/tierstore/etc/tierstore.toml, each from the root directory).
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
     /// The tree's id: 64 lower-case hex digits.
@@ -123,7 +123,7 @@ pub(super) struct MountArgs {
     about = "Remove the mount `tierstore mount` made at a path and release its tree; it succeeds also when the tree was released already"
 )]
 pub(super) struct UnmountArgs {
-    /// The node's configuration file, whose `mount-provider` interface the unmount uses; by default /etc/tierstore/config.toml on Linux and /usr/local/tierstore/etc/tierstore.toml on macOS.
+    /// The node's configuration file, whose `mount-provider` interface the unmount uses; by default the package's node file (on Linux etc/tierstore/config.toml, on macOS usr/local/tierstore/etc/tierstore.toml, each from the root directory).
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
     /// The path the tree was mounted at.
