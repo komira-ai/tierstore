@@ -82,8 +82,8 @@ impl Server {
             head: !body,
             range,
         };
-        let key = (id.as_str(), secret.as_str());
-        let verdict = ask(outbox, key, &question, &targets, &mut deadline).await;
+        let signing = (id.as_str(), secret.as_str());
+        let verdict = ask(outbox, signing, &question, &targets, &mut deadline).await;
         match verdict {
             Verdict::Record(record) => {
                 peers.count(Read::Record);
