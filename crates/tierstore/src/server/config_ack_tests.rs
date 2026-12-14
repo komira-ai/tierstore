@@ -129,12 +129,6 @@ const NEEDS_OUTBOX: &str = "needs [local_cache.outbox] with a state_prefix: a pr
 /// The keys of an outbox that has what a prefix open to write-behind needs.
 const OUTBOX_KEYS: &str = "path = \"/o\"\nbudget = 10\nstate_prefix = \"s/\"";
 
-/// The settings of the outbox of a cache node's file.
-fn outbox_settings(text: &str) -> OutboxSettings {
-    let settings = settings_from_text(text, DEFAULTS).unwrap();
-    settings.into_cache().unwrap().cache.outbox.unwrap()
-}
-
 /// Asserts that `writers = "node"` loads on a cache node with an outbox that has a `state_prefix`,
 /// at every `ack`, and opens the prefix with its order group and `claim_segments`; and that it
 /// is refused, naming the key, without `claim_segments`, on a node with no outbox (in every shape),

@@ -122,12 +122,12 @@ impl Coordinator {
     /// that an owner it has not heard from makes of its own.
     pub async fn tend(&mut self, world: &World, rng: &mut Rng, wanted: &[Option<usize>]) {
         self.now += STEP_MS;
-        for at in 0..PREFIXES.len() {
+        for (at, &wish) in wanted.iter().enumerate().take(PREFIXES.len()) {
             self.heartbeat(world, at).await;
             let owner = self.assigns[at].owner;
             let silent = owner.is_some()
                 && self.now.saturating_sub(self.assigns[at].last_heard) > self.stale_after();
-            let target = match wanted[at] {
+            let target = match wish {
                 Some(target) if Some(target) != owner && self.reachable(world, target) => {
                     Some(target)
                 }
@@ -135,7 +135,7 @@ impl Coordinator {
                 _ => None,
             };
             let Some(target) = target else { continue };
-            if !self.may_raise(world, at, wanted[at].is_some()).await {
+            if !self.may_raise(world, at, wish.is_some()).await {
                 continue;
             }
             let assign = &mut self.assigns[at];
@@ -257,7 +257,7 @@ impl Run {
             seed,
             rng: Rng::new(seed),
             coordinator: Coordinator::new(rule),
-            for_good: index % 2 == 0,
+            for_good: index.is_multiple_of(2),
             lost: None,
             store_cut: [false; NODES],
             restart_at: [None; NODES],
