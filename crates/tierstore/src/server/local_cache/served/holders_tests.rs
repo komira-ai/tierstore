@@ -28,7 +28,9 @@ use tierstore_fetch_api::entry::{EntrySpec, EntryStore as _};
 use tierstore_fetch_api::ids::{HolderId, PackId, PackKey, PackRoot};
 use tierstore_limits::{Manager, Resource};
 
-use super::holders::{HELD_BY_KIND, HolderKind, HolderRow, HoldersList, Most, SourceRow};
+use super::holders::{
+    HELD_BY_KIND, HolderKind, HolderRow, HoldersList, Most, SOURCE_ROW_MOST, SourceRow,
+};
 use super::reserve_tests::{Listed, tree};
 use super::testing::Served;
 use super::{Session, render_held_by_kind};
@@ -238,25 +240,30 @@ async fn a_bound_of_sources_gives_one_to_each_holder_in_turn() {
     drop(m.sessions);
 }
 
-/// Asserts that a source of `T` whose path is longer than any the mount provider places is not
-/// named, whatever the bound, and is counted with the sources left out, while `T`'s other sources
-/// are named. Catches a row longer than the answer's bounds were made for.
+/// Asserts that a source of `T` whose row is longer than [`SOURCE_ROW_MOST`] is not named,
+/// whatever the bound, and is counted with the sources left out, while a source whose path is
+/// longer than any the mount provider places but whose row fits is named with `T`'s other
+/// sources. Catches a row longer than the answer's bounds were made for, and a source refused for
+/// its path's length alone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_source_whose_row_is_longer_than_the_bound_is_counted_not_named() {
     let m = mounted("served-holders-long").await;
-    let long = format!("job/{}", "x".repeat(LONGEST_PATH));
+    let fitting = format!("job/{}", "x".repeat(LONGEST_PATH));
+    let long = format!("job/{}", "x".repeat(SOURCE_ROW_MOST));
+    m.served.trees.known(m.t.digest, &fitting, m.t.list.clone());
     m.served.trees.known(m.t.digest, &long, m.t.list.clone());
     let list = m.served.trees.holders(ALL);
     let first = &list.holders[0];
     assert_eq!(first.tree, Some(m.t.digest));
-    let mut t_rows: Vec<SourceRow> = m.t_sources.iter().map(row_of).collect();
-    t_rows.sort_by(|a, b| a.path.cmp(&b.path));
-    assert_eq!((first.sources.clone(), first.sources_omitted), (t_rows, 1));
-    let short = SourceRow {
-        path: "job/0".to_owned(),
+    let fitting = SourceRow {
+        path: fitting,
         id: None,
     };
-    assert!(short.fits());
+    assert!(fitting.fits());
+    let mut t_rows: Vec<SourceRow> = m.t_sources.iter().map(row_of).collect();
+    t_rows.push(fitting);
+    t_rows.sort_by(|a, b| a.path.cmp(&b.path));
+    assert_eq!((first.sources.clone(), first.sources_omitted), (t_rows, 1));
     assert!(
         !SourceRow {
             path: long,

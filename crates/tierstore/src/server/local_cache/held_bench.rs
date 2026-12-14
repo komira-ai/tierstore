@@ -73,8 +73,9 @@ pub enum HeldBenchError {
         what: &'static str,
         /// The pack.
         pack: String,
-        /// What the store said.
-        source: EntryError,
+        /// What the store said (boxed: an entry's error is large, and every result of the bench
+        /// carries this type).
+        source: Box<EntryError>,
     },
     /// The process may not hold the entries' descriptors.
     #[error(
@@ -186,7 +187,7 @@ impl HeldBench {
                 .map_err(|source| HeldBenchError::Entry {
                     what: "a hold",
                     pack: format!("the {} packs of session {session}", held.len()),
-                    source,
+                    source: Box::new(source),
                 })?;
         }
         Ok(Self { store, shape })
@@ -229,7 +230,7 @@ impl HeldBench {
             .map_err(|source| HeldBenchError::Entry {
                 what: "a hold",
                 pack: format!("the {} packs of the late session", held.len()),
-                source,
+                source: Box::new(source),
             })
     }
 
@@ -253,7 +254,7 @@ fn open_some(store: &InProcStore, shape: &Shape, next: &AtomicU64) -> Result<(),
         drop(store.open(&spec).map_err(|source| HeldBenchError::Entry {
             what: "an open",
             pack: spec.pack.key.0.clone(),
-            source,
+            source: Box::new(source),
         })?);
     }
 }

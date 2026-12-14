@@ -12,9 +12,9 @@
 //! pool for the whole answer ([`Most::sources`]): a tree with many sources cannot take the room of
 //! the holders listed after it, and a holder whose tree has none leaves its share to the others.
 //!
-//! A source whose row is longer than [`SOURCE_ROW_MOST`] (a path the mount provider does not
-//! place a tree at, longer than its longest, or one with characters JSON escapes) is not named: it
-//! is counted with the sources left out ([`HolderRow::sources_omitted`]), so no row passes the size
+//! A source whose row is longer than [`SOURCE_ROW_MOST`] (only a path the mount provider does not
+//! place a tree at, long enough, or with enough characters JSON escapes, to pass it) is not named:
+//! it is counted with the sources left out ([`HolderRow::sources_omitted`]), so no row passes the size
 //! the bounds were made with.
 
 use serde_json::{Value, json};
@@ -35,8 +35,8 @@ const DIGEST_HEX: usize = 64;
 const ESCAPED: usize = 6;
 
 /// The longest agent or run of a source the mount provider places, in bytes. A path made
-/// elsewhere may name a longer one; its row is then longer than [`SOURCE_ROW_MOST`], and not
-/// named ([`SourceRow::fits`]).
+/// elsewhere is named by its path alone, and only while its row is no longer than
+/// [`SOURCE_ROW_MOST`] ([`SourceRow::fits`]).
 const NAME_BYTES: usize = MAX_NAME_BYTES;
 
 /// The largest encoded row of a source (`{"agent":..,"attempt":..,"index":..,"path":..,"run":..}`)

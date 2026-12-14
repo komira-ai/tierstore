@@ -42,6 +42,8 @@ use crate::server::provider::names::{SourceId, source_at};
 
 #[path = "holders_answer.rs"]
 mod answer;
+#[cfg(test)]
+pub(in crate::server) use answer::SOURCE_ROW_MOST;
 pub(in crate::server) use answer::{Most, answer_most};
 
 /// The family of the bytes held by kind of holder.
