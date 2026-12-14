@@ -438,19 +438,20 @@ fn the_peer_channel_keys_are_read_and_refused_out_of_shape() {
     assert_eq!(keyed.key_file.as_deref(), Some(std::path::Path::new("/k")));
     assert_eq!(keyed.listen, None);
 
-    let all = "peer_listen = \"127.0.0.1:7000\"\npeer_key = \"/k\"\npeer_advertise = \"node-a.example:7000\"\npeer_read_wait = \"250ms\"\nclaim_cache = \"2s\"";
+    let all = "peer_listen = \"127.0.0.1:7000\"\npeer_key_file = \"/k\"\npeer_advertise = \"node-a.example:7000\"\npeer_read_wait = \"250ms\"\nclaim_cache = \"2s\"";
     let given = peer(all).unwrap();
     assert_eq!(given.listen, Some("127.0.0.1:7000".parse().unwrap()));
     assert_eq!(given.advertise.as_deref(), Some("node-a.example:7000"));
     assert_eq!(given.read_wait, Duration::from_millis(250));
     assert_eq!(given.claim_cache, Duration::from_secs(2));
     assert!(
-        peer("peer_listen = \"[::1]:7000\"\npeer_key = \"/k\"\npeer_advertise = \"h:1\"").is_ok()
+        peer("peer_listen = \"[::1]:7000\"\npeer_key_file = \"/k\"\npeer_advertise = \"h:1\"")
+            .is_ok()
     );
 
     let refused = [
         (
-            "peer_listen = \"nowhere\"\npeer_key = \"/k\"",
+            "peer_listen = \"nowhere\"\npeer_key_file = \"/k\"",
             "local_cache.outbox.peer_listen: must be a socket address, ip:port (port 0 lets the system pick one)",
         ),
         (
@@ -462,15 +463,15 @@ fn the_peer_channel_keys_are_read_and_refused_out_of_shape() {
             "local_cache.outbox.peer_advertise: needs peer_listen: it is the address the node serves the peer channel at",
         ),
         (
-            "peer_listen = \"127.0.0.1:7000\"\npeer_key = \"/k\"\npeer_advertise = \"no port\"",
+            "peer_listen = \"127.0.0.1:7000\"\npeer_key_file = \"/k\"\npeer_advertise = \"no port\"",
             "local_cache.outbox.peer_advertise: must be host:port, the address other nodes reach the peer channel at",
         ),
         (
-            "peer_listen = \"127.0.0.1:0\"\npeer_key = \"/k\"\npeer_advertise = \"h:7000\"",
+            "peer_listen = \"127.0.0.1:0\"\npeer_key_file = \"/k\"\npeer_advertise = \"h:7000\"",
             "local_cache.outbox.peer_advertise: cannot be given with port 0 in peer_listen: the port the system picks is known only once it is bound, and is the one written",
         ),
         (
-            "peer_listen = \"0.0.0.0:7000\"\npeer_key = \"/k\"",
+            "peer_listen = \"0.0.0.0:7000\"\npeer_key_file = \"/k\"",
             "local_cache.outbox.peer_advertise: needed when peer_listen is an unspecified address (0.0.0.0 or ::): other nodes cannot connect to that",
         ),
         (

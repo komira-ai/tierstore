@@ -109,7 +109,7 @@ impl Ownership {
     fn outbox_table(self, paths: &Paths) -> String {
         let peers = if self.peers {
             format!(
-                "peer_listen  = \"127.0.0.1:0\"\npeer_key     = \"{}\"\n",
+                "peer_listen  = \"127.0.0.1:0\"\npeer_key_file = \"{}\"\n",
                 paths.peer_key_file.display()
             )
         } else {
