@@ -275,6 +275,7 @@ impl Run {
     /// and the generations of the answers of a prefix never go back.
     pub async fn go(mut self, world: &mut World, strict: bool) -> Stats {
         for step in 0..STEPS {
+            eprintln!("seed {} step {step}", self.seed);
             world.step();
             let wanted = self.events(world, step).await;
             self.coordinator.tend(world, &mut self.rng, &wanted).await;

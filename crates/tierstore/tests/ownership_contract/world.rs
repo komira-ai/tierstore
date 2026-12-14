@@ -131,7 +131,9 @@ impl World {
             sleeper,
         };
         let text = node_file(slot.dir.path());
+        eprintln!("node {at}: start");
         let opened = ClaimNode::open(slot.dir.path(), &text, wiring).await;
+        eprintln!("node {at}: started");
         let node = opened.unwrap_or_else(|error| panic!("node {at} does not open: {error}"));
         slot.id = node.id().to_owned();
         slot.node = Some(node);
@@ -140,7 +142,9 @@ impl World {
     /// Stops node `at` as a kill of its process does, and drops it.
     pub async fn stop(&mut self, at: usize) {
         if let Some(node) = self.slots[at].node.take() {
+            eprintln!("node {at}: stop");
             node.stop().await;
+            eprintln!("node {at}: stopped");
         }
     }
 
@@ -221,7 +225,9 @@ impl World {
 
 /// The JSON answer of a signed `GET` of `path` on `node`.
 pub async fn get(node: &ClaimNode, path: &str) -> Value {
+    eprintln!("{}: GET {path}", node.id());
     let reply = node.send("GET", path, &[], b"").await.expect("a request");
+    eprintln!("{}: GET {path}: {}", node.id(), reply.status);
     assert_eq!(reply.status, 200, "GET {path}: {}", reply.text());
     serde_json::from_slice(&reply.body).expect("a JSON answer")
 }
@@ -229,9 +235,13 @@ pub async fn get(node: &ClaimNode, path: &str) -> Value {
 /// A `POST` of the JSON `body` to the call `path` of `node`.
 pub async fn post(node: &ClaimNode, path: &str, body: &Value) -> Reply {
     let text = body.to_string();
-    node.send("POST", path, &[], text.as_bytes())
+    eprintln!("{}: POST {path} {text}", node.id());
+    let reply = node
+        .send("POST", path, &[], text.as_bytes())
         .await
-        .expect("a request")
+        .expect("a request");
+    eprintln!("{}: POST {path}: {}", node.id(), reply.status);
+    reply
 }
 
 /// The call of the claim API `call` (`claim`, `claim/renew`, `claim/release`) for `prefix` at
@@ -259,9 +269,18 @@ pub async fn put(node: &ClaimNode, key: &str, create_only: bool, body: &[u8]) ->
         extra.push(("if-none-match", "*"));
     }
     let uri = format!("/{BUCKET}/{key}");
-    node.send("PUT", &uri, &extra, body)
+    eprintln!("{}: PUT {uri} create-only {create_only}", node.id());
+    let reply = node
+        .send("PUT", &uri, &extra, body)
         .await
-        .expect("a request")
+        .expect("a request");
+    eprintln!(
+        "{}: PUT {uri}: {} {:?}",
+        node.id(),
+        reply.status,
+        answered_at(&reply)
+    );
+    reply
 }
 
 /// The level a put was answered at, if it was answered 200.
