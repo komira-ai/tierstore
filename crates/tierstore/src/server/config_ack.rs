@@ -7,7 +7,7 @@
 //! [local_cache]
 //! upstream_level = "cold"          # the upstream is the final store (left out: "hot")
 //!
-//! [local_cache.outbox]             # needs write_through = true; no prefix is open to it yet
+//! [local_cache.outbox]             # needs write_through = true
 //! path         = "/var/lib/tierstore-outbox"
 //! budget       = "20GiB"
 //! barrier_wait = "30s"             # the most a write at hot waits for its group (left out: 30s)
@@ -18,19 +18,27 @@
 //! report_interval = "10s"          # the most often the report is written (left out: 10s)
 //! report_keys  = 10000             # the keys the report names of each list (left out: 10000)
 //! earlier_max  = 8                 # the earlier claimants a claim object lists (left out: 8)
+//! peer_listen  = "192.0.2.10:9100" # where the node serves the peer channel (left out: it serves none)
+//! peer_advertise = "192.0.2.10:9100" # the address written in its claim objects (left out: the bound address)
+//! peer_key     = "/etc/tierstore/peer-key" # the key file the peer channel is signed with
+//! peer_read_wait = "1s"            # the most a read waits for the nodes it asks (left out: 1s)
+//! claim_cache  = "1s"              # how long a claim object read for such a read is kept (left out: 1s)
 //!
 //! [[policy]]
 //! prefix = "tables/"
 //! ack    = "cold"                  # a floor for the writes under the prefix
 //! order  = "tables"                # the policy's order group (left out: its own)
 //! claim_segments = 1               # a claimable prefix is tables/<one more segment>/
+//! writers = "node"                 # the prefix is open to write-behind (needs claim_segments and a state_prefix)
 //! ```
 //!
 //! What a policy may say is the table of legal combinations: `ack = "page"` or `"disk"` (a write
 //! answered before the upstream has it) needs `writers = "node"`, and `writers` has no other
-//! value. A prefix is open to write-behind only with `writers = "node"`, and in this release none
-//! is: `writers = "node"` is refused, so `page` and `disk` are refused as a policy's level, and a
-//! write that asks for them is answered at the node's own level. `ack = "cold"` is refused where
+//! value. A prefix is open to write-behind only with `writers = "node"`, which needs the policy's
+//! `claim_segments`, a node with `[local_cache.outbox]` and that table's `state_prefix`; each
+//! policy with it opens its prefix in the outbox's settings. A write under a prefix that is not
+//! open is answered at the node's own level even if it asks for `page` or `disk`. `ack = "cold"`
+//! is refused where
 //! the node's writes do not reach `cold` (every node but a cache node with
 //! `upstream_level = "cold"`). `order` names a group and may not be empty: on a node with an
 //! outbox, a write at `hot` or `cold` of a key under the policy waits for the records of the group
@@ -48,8 +56,7 @@
 //! `max_records`, at least 1 (1,000,000), and `max_age`, above zero (`60s`). The node opens it at
 //! start once its cache holds the lock, and refuses to start with a `budget` larger than its file
 //! system less the cache's `budget` when the two share one: it replays the directory if one is
-//! there, and makes it with the first write behind, which no write is while no prefix is open, so
-//! this release makes no directory of it. `state_prefix` is a prefix of keys of the upstream and
+//! there, and makes it with the first write behind. `state_prefix` is a prefix of keys of the upstream and
 //! ends in `/`; the node writes its report under it (`docs/design/ack-levels.md` 9) at most every
 //! `report_interval` (above zero), and names at most `report_keys` keys (1 to 1,000,000) in each
 //! list of it. The node's id, which names its claims and its report, is generated into `path` at
@@ -57,8 +64,18 @@
 //! still gives `node`, a key of no release, is warned of as any key this release does not know.
 //! `earlier_max` (1 to [`MOST_EARLIER`], 8 when left out) is the most earlier claimants a claim of
 //! the node lets a claim object list (`docs/design/write-behind-ownership.md` 4.4).
+//!
+//! The peer channel (`docs/design/write-behind-ownership.md` 9; `server::peer`) is
+//! `peer_listen`, a socket address `ip:port` the node serves it at (port 0: the system picks one),
+//! `peer_key`, the path of the key file every node of a cluster signs it with, `peer_advertise`,
+//! the `host:port` the node writes as its `peer` in its claim objects (left out: the address
+//! `peer_listen` is bound to), `peer_read_wait` and `claim_cache`, durations above zero (1 s each).
+//! `peer_listen` needs `peer_key`, `peer_advertise` needs `peer_listen`, and a `peer_listen` with
+//! an unspecified address (`0.0.0.0`, `::`) needs `peer_advertise`; `peer_key` alone makes a node
+//! that asks other nodes and serves none.
 
-use std::num::NonZeroUsize;
+use std::net::SocketAddr;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -69,13 +86,21 @@ use crate::server::config_cache::LocalCacheTable;
 use crate::server::config_combined::normalised;
 use crate::server::config_policy::Policy;
 use crate::server::config_units::{Dur, Size};
-use crate::server::outbox::node::{Ordered, OutboxSettings};
+use crate::server::outbox::node::{OpenPrefix, Ordered, OutboxSettings, PeerSettings};
 
 /// The one value of `policy.writers`.
 const NODE: &str = "node";
 
 /// The name of the outbox table, as its keys are named in a refusal.
 const OUTBOX: &str = "local_cache.outbox";
+
+/// Why a policy with `writers = "node"` is refused on a node with no `[local_cache]`, or no
+/// `[local_cache.outbox]`.
+const NEEDS_OUTBOX: &str = "needs [local_cache.outbox] with a state_prefix: a prefix is written behind into the node's outbox, whose claims and report are kept under the state_prefix";
+
+/// Why a policy with `writers = "node"` is refused on a node whose outbox has no `state_prefix`.
+const NEEDS_STATE_PREFIX: &str =
+    "needs local_cache.outbox.state_prefix: the node's claims and report are kept under it";
 
 /// The most keys `report_keys` may name.
 const MOST_REPORT_KEYS: u64 = 1_000_000;
@@ -121,6 +146,23 @@ pub(in crate::server) struct OutboxTable {
     /// The most earlier claimants a claim of the node lets a claim object list (8 if left out).
     #[serde(default)]
     pub earlier_max: Option<u64>,
+    /// The address the node serves the peer channel at, `ip:port` (port 0: the system picks one).
+    /// Left out, the node serves none.
+    #[serde(default)]
+    pub peer_listen: Option<String>,
+    /// The `host:port` the node writes as its `peer` in its claim objects; left out, the address
+    /// `peer_listen` is bound to.
+    #[serde(default)]
+    pub peer_advertise: Option<String>,
+    /// The key file the peer channel is signed with, the same on every node of a cluster.
+    #[serde(default)]
+    pub peer_key: Option<PathBuf>,
+    /// The most a read waits for the nodes it asks (`1s` if left out).
+    #[serde(default)]
+    pub peer_read_wait: Option<Dur>,
+    /// How long a claim object read for such a read is kept (`1s` if left out).
+    #[serde(default)]
+    pub claim_cache: Option<Dur>,
 }
 
 /// Refuses the `claim_segments` of `policies` that the rules of the claimable prefixes
@@ -167,7 +209,7 @@ pub(in crate::server) fn check_claim_segments(policies: &[Policy]) -> Result<(),
 /// Refuses the `ack`, `writers` and `order` of `policy`, whose keys are named `key.<name>`
 /// (`policy[3]`), where the table of legal combinations does not allow them, or this release
 /// cannot do them; `caching` says whether the node has a local cache (a node without one answers
-/// its writes at `hot`).
+/// its writes at `hot`, and opens no prefix to write-behind).
 pub(in crate::server) fn check_policy_levels(
     policy: &Policy,
     key: &str,
@@ -190,6 +232,13 @@ pub(in crate::server) fn check_policy_levels(
     if writers.is_some() {
         let why = "no prefix is open to write-behind in this release: it waits for the node claims of docs/design/write-behind-ownership.md (slices C1 to C4); leave it out";
         return Err(invalid(&format!("{key}.writers"), why));
+    }
+    if writers.is_some() && policy.claim_segments.is_none() {
+        let why = "required with writers = \"node\": a prefix is written behind only under a claimable prefix, the policy's prefix and this many more segments of a key";
+        return Err(invalid(&format!("{key}.claim_segments"), why));
+    }
+    if writers.is_some() && !caching {
+        return Err(invalid(&format!("{key}.writers"), NEEDS_OUTBOX));
     }
     if policy.ack == Some(AckLevel::Cold) && !caching {
         let why = "\"cold\" is more than a node without [local_cache] confirms: its writes are answered when its hot tier has them";
@@ -233,8 +282,14 @@ pub(in crate::server) fn check_outbox(
     table: &LocalCacheTable,
     policies: &[Policy],
 ) -> Result<Option<OutboxSettings>, ConfigError> {
+    let opens = policies
+        .iter()
+        .position(|policy| policy.writers.as_deref() == Some(NODE));
     let Some(outbox) = &table.outbox else {
-        return Ok(None);
+        return match opens {
+            Some(at) => Err(invalid(&format!("policy[{at}].writers"), NEEDS_OUTBOX)),
+            None => Ok(None),
+        };
     };
     if table.write_through != Some(true) {
         let why = "a node writes behind only the writes it takes: it needs write_through = true";
@@ -288,6 +343,14 @@ pub(in crate::server) fn check_outbox(
         }
         settings.state_prefix = Some(prefix.clone());
     }
+    if let Some(at) = opens
+        && settings.state_prefix.is_none()
+    {
+        return Err(invalid(
+            &format!("policy[{at}].writers"),
+            NEEDS_STATE_PREFIX,
+        ));
+    }
     if let Some(Dur(interval)) = outbox.report_interval {
         if interval.is_zero() {
             let why = "must be above zero: the report is written at most once in this time";
@@ -303,6 +366,8 @@ pub(in crate::server) fn check_outbox(
         let most = within(OUTBOX, "earlier_max", most, 1, MOST_EARLIER)?;
         settings.earlier_max = usize::try_from(most).unwrap_or(settings.earlier_max);
     }
+    settings.peer = check_peer(outbox)?;
+    settings.open = open_prefixes(policies);
     settings.ordered = policies
         .iter()
         .map(|policy| Ordered {
@@ -311,6 +376,79 @@ pub(in crate::server) fn check_outbox(
         })
         .collect();
     Ok(Some(settings))
+}
+
+/// The prefixes the policies of `policies` with `writers = "node"` open to write-behind, each with
+/// its order group and its `claim_segments` (which the policy's check has found given and not 0).
+fn open_prefixes(policies: &[Policy]) -> Vec<OpenPrefix> {
+    let opens = policies
+        .iter()
+        .filter(|policy| policy.writers.as_deref() == Some(NODE));
+    opens
+        .map(|policy| OpenPrefix {
+            prefix: policy.prefix.clone(),
+            order: policy.order.clone(),
+            claim_segments: policy.claim_segments.and_then(NonZeroU32::new),
+        })
+        .collect()
+}
+
+/// Whether `text` is a `host:port` another node can connect to: a non-empty host of printable
+/// characters with no `/`, and a port number.
+fn is_host_port(text: &str) -> bool {
+    let Some((host, port)) = text.rsplit_once(':') else {
+        return false;
+    };
+    let printable = host.chars().all(|c| c.is_ascii_graphic());
+    !host.is_empty() && printable && !host.contains('/') && port.parse::<u16>().is_ok()
+}
+
+/// The settings of the peer channel that the keys of `outbox` give (see the module): the rules
+/// between `peer_listen`, `peer_advertise` and `peer_key`, and the two durations above zero.
+fn check_peer(outbox: &OutboxTable) -> Result<PeerSettings, ConfigError> {
+    let mut peer = PeerSettings::default();
+    let listen = format!("{OUTBOX}.peer_listen");
+    let advertise = format!("{OUTBOX}.peer_advertise");
+    if let Some(text) = &outbox.peer_listen {
+        let why = "must be a socket address, ip:port (port 0 lets the system pick one)";
+        let addr: SocketAddr = text.parse().map_err(|_| invalid(&listen, why))?;
+        if outbox.peer_key.is_none() {
+            let why = "needs peer_key: the peer channel is signed with it";
+            return Err(invalid(&listen, why));
+        }
+        peer.listen = Some(addr);
+    }
+    match (&outbox.peer_advertise, peer.listen) {
+        (Some(_), None) => {
+            let why = "needs peer_listen: it is the address the node serves the peer channel at";
+            return Err(invalid(&advertise, why));
+        }
+        (Some(text), Some(_)) if !is_host_port(text) => {
+            let why = "must be host:port, the address other nodes reach the peer channel at";
+            return Err(invalid(&advertise, why));
+        }
+        (None, Some(addr)) if addr.ip().is_unspecified() => {
+            let why = "needed when peer_listen is an unspecified address (0.0.0.0 or ::): other nodes cannot connect to that";
+            return Err(invalid(&advertise, why));
+        }
+        _ => peer.advertise.clone_from(&outbox.peer_advertise),
+    }
+    peer.key_file.clone_from(&outbox.peer_key);
+    if let Some(Dur(wait)) = outbox.peer_read_wait {
+        if wait.is_zero() {
+            let why = "must be above zero: a read waits this long for the nodes it asks";
+            return Err(invalid(&format!("{OUTBOX}.peer_read_wait"), why));
+        }
+        peer.read_wait = wait;
+    }
+    if let Some(Dur(keep)) = outbox.claim_cache {
+        if keep.is_zero() {
+            let why = "must be above zero: a claim object is kept this long";
+            return Err(invalid(&format!("{OUTBOX}.claim_cache"), why));
+        }
+        peer.claim_cache = keep;
+    }
+    Ok(peer)
 }
 
 #[cfg(test)]

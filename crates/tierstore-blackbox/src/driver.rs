@@ -31,6 +31,12 @@
 //! hidden flag `--stand-in-job` and the job's arguments, as uid 1000 of a user namespace of its
 //! own ([`stand_in_job`], `crate::job`); that run is the job, and does nothing else.
 //!
+//! The cases of write-behind ownership (`owner-reads`, `claims-upstream`) run only when they are
+//! named: they mount nothing, and need a package that has write-behind ownership, and for
+//! `claims-upstream`, a SeaweedFS program (`--weed`, or `<root>/usr/bin/weed` under a root), which
+//! the case starts as the node's upstream on loopback, with a bucket and a scratch directory of its
+//! own in the case's directory, and removes what it made at the end.
+//!
 //! `--tierstore-from` and `--tierstore-to`, given together, are the two binaries of the case
 //! `switch`: its unit `a`, which starts first, runs `--tierstore-from` and its unit `b` runs
 //! `--tierstore-to`, so its hand-over switches from the one to the other on the same node file and
@@ -53,7 +59,7 @@ use clap::Parser;
 
 use crate::cases::{self, Case, Outcome, Params};
 use crate::during::Loads;
-use crate::live::{HANDOVER_WAIT, Live, NodeCommand, Setup, Tuning};
+use crate::live::{HANDOVER_WAIT, Live, NodeCommand, Ownership, Setup, Tuning};
 use crate::rig::Rig;
 use crate::{job, os};
 
@@ -95,13 +101,17 @@ struct Args {
     tierstore_to: Option<PathBuf>,
     /// A case to run (start-without-fs, node-file, presentation, t1-cycles, t2-placements,
     /// release-burst, t3-stall, restart, restart-held, upstream-errors, disk-full, fuse-handover,
-    /// fuse-stalled, fuse-lost-reply, fuse-ways, switch);
-    /// again for more. Every case when none is named.
+    /// fuse-stalled, fuse-lost-reply, fuse-ways, switch, owner-reads, claims-upstream);
+    /// again for more. Every case but the last two when none is named.
     #[arg(long = "case", value_parser = case_of)]
     cases: Vec<Case>,
     /// A file system of its own for the cache of `disk-full`, which fills it.
     #[arg(long)]
     small_disk: Option<PathBuf>,
+    /// The SeaweedFS program (`weed`) the case `claims-upstream` starts as the node's upstream;
+    /// under a root, `usr/bin/weed` of it when left out.
+    #[arg(long)]
+    weed: Option<PathBuf>,
     /// Set by the program itself when it runs again in its own namespaces: this run is inside them.
     #[arg(long, hide = true)]
     in_namespace: bool,
@@ -192,8 +202,11 @@ impl Args {
     fn cases(&self) -> Result<Vec<Case>, String> {
         let mut cases = match (self.cases.is_empty(), &self.root) {
             (false, _) => self.cases.clone(),
-            (true, None) => Case::ALL.to_vec(),
-            (true, Some(_)) => Case::ALL.into_iter().filter(|c| !c.mounts()).collect(),
+            (true, None) => Case::ALL.into_iter().filter(|c| !c.named_only()).collect(),
+            (true, Some(_)) => {
+                let plain = |case: &Case| !case.mounts() && !case.named_only();
+                Case::ALL.into_iter().filter(plain).collect()
+            }
         };
         cases.sort_unstable();
         cases.dedup();
@@ -258,10 +271,19 @@ struct Programs {
 /// Where the binary of the package is under the root it was unpacked onto.
 pub(crate) const PACKAGED_BINARY: &str = "usr/libexec/tierstore/tierstore";
 
+/// Where the SeaweedFS program is under the root it was unpacked onto.
+pub(crate) const PACKAGED_WEED: &str = "usr/bin/weed";
+
 /// The scratch directory under the root.
 const ROOT_SCRATCH: &str = "var/tmp/tierstore-blackbox";
 
 impl Args {
+    /// The SeaweedFS program: the flag's, or `usr/bin/weed` of the root; none with neither.
+    fn weed(&self) -> Option<PathBuf> {
+        let packaged = || self.root.as_ref().map(|root| root.join(PACKAGED_WEED));
+        self.weed.clone().or_else(packaged)
+    }
+
     /// The binaries of the case `switch`, when both flags are given.
     fn pair(&self) -> Option<(PathBuf, PathBuf)> {
         self.tierstore_from.clone().zip(self.tierstore_to.clone())
@@ -273,6 +295,7 @@ impl Args {
             ("--tierstore", &self.tierstore),
             ("--tierstore-from", &self.tierstore_from),
             ("--tierstore-to", &self.tierstore_to),
+            ("--weed", &self.weed),
         ];
         for (flag, path) in named {
             if let Some(path) = path {
@@ -343,7 +366,8 @@ impl Rigs for Nodes<'_> {
         let cache_on = small_disk.as_deref().unwrap_or(&self.programs.scratch);
         let size = os::disk_bytes(cache_on).map_err(|e| e.to_string())?;
         let budget_mib = budget_mib(size, small_disk.is_some());
-        let write_through = case.during().is_some();
+        let write_through = case.during().is_some() || case.owns().is_some();
+        let ownership = ownership_of(case, self.args.weed())?;
         let setup = Setup {
             dir,
             fake_s3: self.programs.fake_s3.clone(),
@@ -360,6 +384,7 @@ impl Rigs for Nodes<'_> {
             farm: case.farm_file(),
             job: self.job.clone(),
             tuning: tuning(case, params),
+            ownership,
         };
         match (&self.programs.switch, case) {
             (Some((from, to)), Case::Switch) => {
@@ -368,6 +393,33 @@ impl Rigs for Nodes<'_> {
             _ => Live::start(setup, node_command(&self.programs.tierstore)).await,
         }
     }
+}
+
+/// The write-behind part of the rig of `case`, when it is a case of write-behind ownership: the
+/// second node and the peer channel of `owner-reads`, the SeaweedFS at `weed` of `claims-upstream`.
+///
+/// # Errors
+/// The case needs SeaweedFS and there is no program for it (`--weed`, or a root).
+pub(crate) fn ownership_of(case: Case, weed: Option<PathBuf>) -> Result<Option<Ownership>, String> {
+    let Some(owns) = case.owns() else {
+        return Ok(None);
+    };
+    let weed = if owns.seaweed {
+        let program = weed.ok_or_else(|| {
+            format!(
+                "the case {} needs the SeaweedFS program: give --weed, or a root that has usr/bin/weed",
+                case.name()
+            )
+        })?;
+        Some(program)
+    } else {
+        None
+    };
+    Ok(Some(Ownership {
+        second: owns.second,
+        peers: owns.peers,
+        weed,
+    }))
 }
 
 /// The tuning of the node of `case`: for the fuse cases, the fs threads of `params`, the put

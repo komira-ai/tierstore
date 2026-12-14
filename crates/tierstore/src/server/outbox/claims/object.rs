@@ -3,7 +3,8 @@
 //! only when the generation changes.
 //!
 //! It is JSON, `format` 1: `prefix`, `generation`, `node` (the name of the node that holds the
-//! claim), `peer` (its peer address: empty until slice C4 of the design adds the peer channel) and
+//! claim), `peer` (its peer address, the `host:port` it serves the peer channel at; empty for a node
+//! that serves none) and
 //! `earlier` (the earlier claimants, each `generation`, `node` and `peer`: a claim over another
 //! node's claim lists that node, and the claiming node is never in its own list; a node takes
 //! itself out once its records of the prefix have passed, [`ClaimObject::without`]). A reader keeps every field it does not know and writes it
@@ -35,7 +36,8 @@ pub(crate) struct ClaimObject {
     pub(crate) generation: u64,
     /// The name of the node that holds it.
     pub(crate) node: String,
-    /// The peer address of that node: empty in this release.
+    /// The peer address of that node (`peer_advertise`, or the address `peer_listen` is bound
+    /// to); empty for a node that serves no peer channel.
     #[serde(default)]
     pub(crate) peer: String,
     /// The earlier claimants, each the JSON it was read as.
@@ -58,6 +60,15 @@ pub(crate) enum Unreadable {
     /// It is the claim of another prefix.
     #[error("it is the claim of {0:?}")]
     Prefix(String),
+}
+
+/// A node to ask for a key not yet copied, and where.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Claimant {
+    /// The node's id.
+    pub(crate) node: String,
+    /// Its peer address, `host:port`; empty when the object gives none.
+    pub(crate) peer: String,
 }
 
 /// The node an entry of `earlier` names, if it names one.
@@ -91,8 +102,15 @@ impl ClaimObject {
     /// but that `node` leaves it (a node is not an earlier claimant of its own claim), and that the
     /// claimant of `stored`, if it is another node, joins it at its generation and peer. A node is
     /// in `earlier` once: an entry of the claimant already there takes the newer generation and
-    /// peer, and keeps its other fields.
-    pub(crate) fn next(stored: Option<Self>, prefix: &str, generation: u64, node: &str) -> Self {
+    /// peer, and keeps its other fields. The new claim's `peer` is `peer`, the address of the
+    /// claiming node.
+    pub(crate) fn next(
+        stored: Option<Self>,
+        prefix: &str,
+        generation: u64,
+        node: &str,
+        peer: &str,
+    ) -> Self {
         let (mut earlier, extra, before) = match stored {
             Some(s) => (s.earlier, s.extra, Some((s.generation, s.node, s.peer))),
             None => Default::default(),
@@ -120,10 +138,30 @@ impl ClaimObject {
             prefix: prefix.to_owned(),
             generation,
             node: node.to_owned(),
-            peer: String::new(),
+            peer: peer.to_owned(),
             earlier,
             extra,
         }
+    }
+
+    /// The nodes to ask for a key not yet copied (`docs/design/write-behind-ownership.md` 9), best
+    /// first: the current claimant, with its `peer` as the object has it (empty if it serves
+    /// none), then the entries of `earlier`, in list order, that name a node and give a peer
+    /// address, at most `most` of them.
+    pub(crate) fn claimants(&self, most: usize) -> Vec<Claimant> {
+        let current = Claimant {
+            node: self.node.clone(),
+            peer: self.peer.clone(),
+        };
+        let earlier = self.earlier.iter().filter_map(|entry| {
+            let node = node_of(entry)?;
+            let peer = entry.get("peer").and_then(Value::as_str)?;
+            (!peer.is_empty()).then(|| Claimant {
+                node: node.to_owned(),
+                peer: peer.to_owned(),
+            })
+        });
+        std::iter::once(current).chain(earlier.take(most)).collect()
     }
 
     /// Whether `earlier` names `node`.

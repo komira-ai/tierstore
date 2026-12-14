@@ -1,6 +1,6 @@
 # Write-behind ownership: an application claims a prefix at a generation, and tierstore fences older generations
 
-Status: **proposed, built in part.** Slices C1 (the claims) and C3 (the generations in records and the fence) are built; `writers = "node"` is still refused, so no prefix is open to write-behind from a node file. It replaces the static claims of [ack-levels.md](ack-levels.md) section 4.3, where a node's configuration named the prefixes it owned. Here an application tells tierstore at run time which node owns which prefix, and at which generation. tierstore refuses older generations.
+Status: **proposed, built in part.** Slices C1 (the claims), C2 (the node id and the earlier list), C3 (the generations in records and the fence) and C4 (owner reads) are built, and C4 enables `writers = "node"`, so a prefix is open to write-behind from a node file. It replaces the static claims of [ack-levels.md](ack-levels.md) section 4.3, where a node's configuration named the prefixes it owned. Here an application tells tierstore at run time which node owns which prefix, and at which generation. tierstore refuses older generations.
 
 The page is worked backwards from komira's message broker (the public komira repository: `src/broker`, `src/broker_coordinator`, `src/kafka_broker`, and `docs/design/storage_stack.md` section 3). The broker is the first user of write-behind ownership, and every option is judged by what the broker needs. tierstore stays agnostic of it: the primitive is generic, and nothing in tierstore names the broker.
 
@@ -126,7 +126,8 @@ For the broker: a policy on `<cluster>/topics/` with `claim_segments = 2` makes 
 
 The checks at load (B20):
 - `claim_segments` is at least 1;
-- a policy with `writers = "node"` and an `order` group needs every policy of the group to use the same `claim_segments`.
+- a policy with `writers = "node"` and an `order` group needs every policy of the group to use the same `claim_segments`;
+- a policy with `writers = "node"` needs `claim_segments`, and the node an outbox with a `state_prefix` (as built in slice C4, which enables `writers = "node"`).
 
 An order group's barrier waits only for records of its own claimable prefix, since only that prefix's records are on one node (ack-levels.md 5.2). Slice C1 does not narrow it yet: a barrier still waits for every record of its group on the node, which is the same while one node holds every claim of a group.
 
@@ -295,6 +296,14 @@ A **listing** under a claimed prefix merges only the upstream and this node's ow
 
 The **peer channel** is HTTP on `peer_listen`, under `/_tierstore/v1/peer/`, signed with `peer_key` from the node's secret key file (S1). A request without that signature is `403`. Someone with the key can read any uncopied key of a claimed prefix, as an S3 client with a read key can read the upstream. The claimants' addresses come from the claim object in the upstream, which takes the upstream's credentials to change, and never from a peer.
 
+As built in slice C4, a miss is handled in the read path of the front, for a key under a prefix open to write-behind with `claim_segments`, on a node whose outbox has a `state_prefix` and a `peer_key`; with no `peer_key` the node asks no one and counts nothing.
+- The claim object of the key's claimable prefix is read from the upstream and kept for `claim_cache` by the outbox's clock, at most 65,536 prefixes (as the claims, 4.2); an absent object is kept as absent for the same time. When the cache is full, expired entries go first, then the oldest. A read that fails is not kept: the miss is the upstream's `404` and counts `unreachable`.
+- The claimants are ranked: the current one is rank 0, then the earlier ones in list order, at most `earlier_max` of them. This node's own id, and entries with no peer address, are skipped. All are asked at once, each over its own connection, with a `GET` or a `HEAD` as the client asked and the client's `Range` passed on, signed with the peer key.
+- A record or a tombstone at rank r decides as soon as every lower rank has answered that it has none (or has failed). All asks share one deadline, `peer_read_wait`; at the deadline the best-ranked record or tombstone among the answers that came decides, and with none the read is the upstream's `404`. Answers not chosen are dropped and their connections closed.
+- A chosen record is answered as the front answers a record, with its status (`200` or `206`), `content-length`, `etag`, `last-modified`, `content-range`, `x-tierstore-ack`, the request's conditions and response overrides, and the body streamed through, never held whole. A tombstone is `404` from the reading node, as `NoSuchKey`.
+- The peer channel answers only from the outbox of the process that holds the cache lock: a process that does not hold it (read-only, handed over, or whose lock was lost) answers `503` with `retry-after: 1`. The listener is bound by the process that holds the cache lock, with `SO_REUSEPORT`, and is closed at a hand-over, so the process that takes the lock can bind the same address while the one before still holds it. Any other path or method is `400`.
+- `tierstore_peer_reads_total{outcome}` counts each handled miss once, as `record`, `tombstone`, `none` (every claimant answered and none had the key, or there were no claimants) or `unreachable` (none had it and one did not answer in time, or the claim object did not read).
+
 ## 10. Prior art, judged by what the broker needs
 
 | System | How it gives one writer | What the broker takes from it |
@@ -420,9 +429,9 @@ Everything here is new and additive, and no default comes from a measurement.
 
 | Name | Where | Values and default |
 |---|---|---|
-| `policy.claim_segments` | config | an integer from 1; required with `writers = "node"` (4.1), which slice C1 does not check yet, since `writers = "node"` is still refused |
-| `outbox.state_prefix` | config (ack-levels.md section 9) | required with `writers = "node"`; holds `claims/` and the reports |
-| `outbox.peer_listen`, `outbox.peer_advertise`, `outbox.peer_key` | config | the peer channel (section 9); `peer_key` names a key in the secret key file (S1) |
+| `policy.claim_segments` | config | an integer from 1; required with `writers = "node"` (4.1), checked at load |
+| `outbox.state_prefix` | config (ack-levels.md section 9) | required with `writers = "node"` (checked at load); holds `claims/` and the reports |
+| `outbox.peer_listen`, `outbox.peer_advertise`, `outbox.peer_key` | config | the peer channel (section 9). `peer_key` is the path of a key file (an id and a secret, the format of the node's other key files), the same on every node of a cluster (S1). `peer_advertise` defaults to the address `peer_listen` is bound to. `peer_listen` needs `peer_key`, and an unspecified IP in `peer_listen` needs `peer_advertise` |
 | `outbox.peer_read_wait`, `outbox.claim_cache`, `outbox.earlier_max` | config | `1s`; `1s`; 8 (`earlier_max`: 1 to 64, slice C2) |
 | `outbox.node` | config (proposed by ack-levels.md section 9 before) | **dropped**: the id is generated into `<outbox.path>/node` (slice C2). A file that still sets `outbox.node` loads with the one warning of any key a release does not know, and the key is ignored |
 | `<outbox.path>/node` | the outbox directory | the node's id, 32 lowercase hexadecimal digits and a newline, written once (to `node.new`, synced, renamed) at the first start of a node whose outbox has a `state_prefix`. A file there that holds no id refuses the start, naming it. A release before slice C2 lists only lane files and the floor, and leaves it |
@@ -472,26 +481,28 @@ Compatibility:
 
 | ack-levels.md slice | State | Under this design |
 |---|---|---|
-| 1. Lane files | built (komira-ai/tierstore#736) | changed additively by C3: the generation field |
-| 2. The index | built (komira-ai/tierstore#732) | changed additively by C3: generation per record, unpassed count per claimable prefix, the `fenced` state |
-| 3. The copier | built (komira-ai/tierstore#735) | stays; C3 adds the compare-and-set for overwrites and deletes |
-| 4. Configuration and headers | open (komira-ai/tierstore#734) | stays: it refuses `writers = "node"`; C1 adds `claim_segments` |
-| 5 to 7 | queued | stay |
-| 8. Reports, losses, verbs; `writers = "node"` enabled | queued; waits for this design | the static claims are replaced by C1 to C4; keeps the reports, the losses, `outbox list`, `drop` and `lost`, adds `fenced`; enables `writers = "node"` after C4 |
-| 9. Order groups, barriers, flush | queued | a barrier waits per claimable prefix |
-| 10. Measurement | queued | adds an 8 MiB create-only put at `disk` and at `hot` on S3 Standard and Express One Zone (2.2) |
+| 1. Lane files | built (komira-ai/tierstore#736) | changed additively by C3 (built): the generation field |
+| 2. The index | built (komira-ai/tierstore#732) | changed additively: the unpassed count per claimable prefix (C1, komira-ai/tierstore#907), and by C3 (built) the generation per record and the `fenced` state |
+| 3. The copier | built (komira-ai/tierstore#735) | stays; C3 (built) added the compare-and-set for overwrites and deletes |
+| 4. Configuration and headers | built (komira-ai/tierstore#734) | stays; it refused `writers = "node"` until C4, which enables it; C1 added `claim_segments` |
+| 5. Write and read paths | built (komira-ai/tierstore#833) | stays |
+| 6. Hand-over and the lock | built (komira-ai/tierstore#855) | stays |
+| 7. Back-pressure and a failed sync | built (komira-ai/tierstore#856) | stays |
+| 8. Reports, losses, verbs | built without the enable (komira-ai/tierstore#900) | the static claims are replaced by C1 to C4; keeps the reports, the losses, `outbox list`, `drop` and `lost`, adds `fenced`; the enable of `writers = "node"` is C4's, not slice 8's |
+| 9. Order groups, barriers, flush | built (komira-ai/tierstore#853) | a barrier waits per claimable prefix |
+| 10. Measurement | built (komira-ai/tierstore#902) | adds an 8 MiB create-only put at `disk` and at `hot` on S3 Standard and Express One Zone (2.2) |
 | 11. `cold` through a two-tier upstream | not queued | stays |
 
 ### 14.3 The new slices, in order
 
 | Slice | What | Needs |
 |---|---|---|
-| **C1. Claims** | `claim_segments` and its load rules; the claim object and its JSON; `claim`, `renew`, `release` and their verbs; the local deadline on `CLOCK_BOOTTIME`; the gate at the trailer; write-through without a claim | slice 5 |
-| **C2. The node id and the earlier list** | the generated id; `earlier`, and the removal when a node's records have passed; `outbox lost` removing a node | C1 |
-| **C3. Generations in records and the fence** | the lane and index fields; create-only copies at any generation; the compare-and-set for overwrites and deletes; fenced records; the start probe | C1, slice 3 |
-| **C4. Owner reads and the contract** | the peer channel; a miss asks claimants; the contract tests of 12.2; the `tierstore-blackbox` case | C2, C3 |
+| **C1. Claims** (built, komira-ai/tierstore#907) | `claim_segments` and its load rules; the claim object and its JSON; `claim`, `renew`, `release` and their verbs; the local deadline on `CLOCK_BOOTTIME`; the gate at the trailer; write-through without a claim | slice 5 |
+| **C2. The node id and the earlier list** (built, komira-ai/tierstore#926) | the generated id; `earlier`, and the removal when a node's records have passed; `outbox lost` removing a node | C1 |
+| **C3. Generations in records and the fence** (built, komira-ai/tierstore#927) | the lane and index fields; create-only copies at any generation; the compare-and-set for overwrites and deletes; fenced records; the start probe | C1, slice 3 |
+| **C4. Owner reads and the contract** (this change) | the enable of `writers = "node"`; the peer channel; a miss asks claimants; the contract tests of 12.2; the `tierstore-blackbox` case | C2, C3 |
 
-Then slice 8 enables `writers = "node"`. Until then slice 4 refuses it, so nothing a user runs depends on half-built claims. The broker's changes (2.3) are komira's, and they start after slice 10 has measured the gain.
+C4 enables `writers = "node"`, with its test; slice 8 does not. Until C4, slice 4's refusal kept it off, so nothing a user runs depended on half-built claims. The broker's changes (2.3) are komira's, and they start after slice 10 has measured the gain.
 
 ## 15. Decisions
 

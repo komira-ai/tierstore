@@ -1507,9 +1507,9 @@ A cache node with `[local_cache.outbox]` shows these families in the cache's blo
 `# TYPE` line and a sample for every value of its label, whether or not anything has been counted.
 A node without an outbox shows none of them. The outbox holds the writes a node has answered at
 `page` or `disk` and not yet copied to its upstream (its records), and copies them in the order
-they were written. No prefix is open to write-behind in this release (`writers = "node"` is still
-refused at load), so the gauges stay at 0 and the counters of copies, losses and barriers stay at
-0 too; the answers and the writes that went through are counted from the first write.
+they were written. On a node whose policies have no `writers = "node"`, the gauges stay at 0 and the
+counters of copies, losses and barriers stay at 0 too; the answers and the writes that went through
+are counted from the first write.
 
 | name | type | labels | what it says |
 |---|---|---|---|
@@ -1531,6 +1531,7 @@ refused at load), so the gauges stay at 0 and the counters of copies, losses and
 | `tierstore_outbox_lost_records_total` | counter | `why`: `sync_failed`, `read_back`, `missing_at_start`, `dropped`, `fenced` | the records the node had answered and lost: those a failed sync left suspect and that did not read back (`sync_failed`), whose body did not read back when copied (`read_back`), that the last report lists and the outbox at start lacked (`missing_at_start`), that the operator dropped (`dropped`); an overwrite or a delete that a `HEAD` showed to be below the generation of the object upstream (`fenced`), counted once when it is fenced and not again when the operator drops it |
 | `tierstore_claims` | gauge | `state`: `held`, `lapsed`, `released_unpassed` | the claims of claimable prefixes the node keeps in memory (`docs/design/write-behind-ownership.md` 4.2): live, so the node answers writes under them at `page` and `disk` (`held`); past their deadline on the machine's boot clock, which counts a suspension (`lapsed`); released while records of the node under them have not passed (`released_unpassed`). A released claim with nothing left is not counted |
 | `tierstore_claim_answers_total` | counter | `outcome`: `granted`, `renewed`, `refused` | the answers of the claim calls: a claim granted, written to its claim object or found there already (`granted`); a claim or a renewal of a generation the node held live, answered from memory with no request to the upstream (`renewed`); a claim refused because the stored claim is of a higher generation or of another node, or does not read, and a renewal of a claim the node does not hold live (`refused`) |
+| `tierstore_peer_reads_total` | counter | `outcome`: `record`, `tombstone`, `none`, `unreachable` | the reads of a key that the upstream does not have, under a prefix open to write-behind, on a node with a `peer_key`, that asked the nodes holding or having held the claim: one had the key's record (`record`), one had its delete not yet copied, which the read answers as not found (`tombstone`), every one answered and none had it, or there were none to ask (`none`), and none had it while one did not answer in `peer_read_wait` or the claim object did not read (`unreachable`) |
 
 What they do not count:
 

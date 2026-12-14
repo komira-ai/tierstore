@@ -27,7 +27,7 @@ use crate::server::ops::behind::not_owner;
 use crate::server::outbox::claims::HandedClaim;
 use crate::server::outbox::files::{DirLaneFiles, LaneFiles, LaneName};
 use crate::server::outbox::lanes::LaneConfig;
-use crate::server::outbox::node::{OpenPrefix, Outbox, OutboxSettings};
+use crate::server::outbox::node::{OpenPrefix, Outbox, OutboxSettings, PeerSettings};
 use crate::server::testing::{BUCKET, KEY_ID, NOW, Reply, SECRET, checksum};
 use crate::server::{Server, ServerConfig};
 use crate::{Backend, Op, TokioSleeper};
@@ -67,6 +67,7 @@ fn with_outbox(config: &mut CacheConfig) {
         report_interval: OutboxSettings::REPORT_INTERVAL,
         report_keys: OutboxSettings::REPORT_KEYS,
         earlier_max: OutboxSettings::EARLIER_MAX,
+        peer: PeerSettings::default(),
     });
 }
 

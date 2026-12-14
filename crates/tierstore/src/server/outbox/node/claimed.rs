@@ -19,6 +19,7 @@ use crate::server::outbox::claims::{
     ClaimError, Claims, HandedClaim, LostFrom, claimable, is_claimable,
 };
 use crate::server::outbox::lanes::Stored;
+use crate::server::peer::Peers;
 use crate::{Backend, Clock, PartBody};
 
 /// The claim a write behind was taken under, which its trailer looks at again.
@@ -136,12 +137,28 @@ impl Outbox {
                 Arc::clone(&store),
                 boot,
             )
-            .with_earlier_max(self.claims.earlier_max()),
+            .with_earlier_max(self.claims.earlier_max())
+            .with_peer(self.claims.peer().to_owned()),
         );
         self.copier.set_heads(store);
         self.copier
             .set_claimed(super::fenced::Fencing::of(&claims, &self.open));
         Self { claims, ..self }
+    }
+
+    /// The peer channel's state: its key and listener, the claim objects it has read, and its
+    /// counts.
+    pub(crate) fn peers(&self) -> &Arc<Peers> {
+        &self.peers
+    }
+
+    /// The claimable prefix of `key` under an open prefix of this outbox that has claim segments:
+    /// the prefix whose claim object names the nodes that may hold the key's record. None when
+    /// the key is under no open prefix, or the open prefix has no claim segments, or the key has
+    /// no claimable prefix.
+    pub(crate) fn claimable_of<'k>(&self, key: &'k str) -> Option<&'k str> {
+        let open = self.open_for(key)?;
+        claimable(&open.prefix, open.claim_segments?, key)
     }
 
     /// The claim a write of `key` may go behind under: [`Gate::Free`] under an open prefix with

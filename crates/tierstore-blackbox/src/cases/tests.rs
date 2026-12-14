@@ -55,7 +55,9 @@ fn every_case_has_its_name() {
             "fuse-stalled",
             "fuse-lost-reply",
             "fuse-ways",
-            "switch"
+            "switch",
+            "owner-reads",
+            "claims-upstream"
         ]
     );
     for case in Case::ALL {
@@ -70,10 +72,9 @@ fn every_case_has_its_name() {
 /// disk.
 #[tokio::test]
 async fn every_case_passes_against_a_healthy_node() {
-    for case in Case::ALL
-        .into_iter()
-        .filter(|case| !matches!(case, Case::NoFs | Case::Switch) && case.during().is_none())
-    {
+    for case in Case::ALL.into_iter().filter(|case| {
+        !matches!(case, Case::NoFs | Case::Switch) && case.during().is_none() && !case.named_only()
+    }) {
         let mut model = Model::healthy();
         let out = against(case, &mut model).await;
         assert!(out.passed(), "{}: {:?}", case.name(), out.failures);
@@ -151,10 +152,9 @@ async fn a_release_that_keeps_the_place_fails_t1_and_t2() {
     );
     assert_eq!(t2.failures.len(), 65, "{:?}", t2.failures);
 
-    for case in Case::ALL
-        .into_iter()
-        .filter(|case| !matches!(case, Case::NoFs | Case::Switch) && case.during().is_none())
-    {
+    for case in Case::ALL.into_iter().filter(|case| {
+        !matches!(case, Case::NoFs | Case::Switch) && case.during().is_none() && !case.named_only()
+    }) {
         let out = against(case, &mut keeps()).await;
         assert!(
             out.failures.iter().any(|f| f.ends_with(LEFT)),
@@ -602,7 +602,10 @@ async fn a_tree_that_cannot_be_made_fails_the_case() {
         disk_files: 0,
         ..Params::defaults()
     };
-    for case in Case::ALL.into_iter().filter(|case| case.during().is_none()) {
+    for case in Case::ALL
+        .into_iter()
+        .filter(|case| case.during().is_none() && !case.named_only())
+    {
         let mut model = Model::healthy();
         let out = with(case, &mut model, &params).await;
         assert_eq!(out.failures.len(), 1, "{}: {:?}", case.name(), out.failures);

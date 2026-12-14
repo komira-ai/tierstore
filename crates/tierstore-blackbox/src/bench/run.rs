@@ -110,6 +110,7 @@ pub async fn run(
         farm: false,
         job: Vec::new(),
         tuning: Tuning::default(),
+        ownership: None,
     };
     let live = Live::start(setup, node).await?;
     let ran = pass_through(&live, programs, args, plan, size, &cuts, out).await;

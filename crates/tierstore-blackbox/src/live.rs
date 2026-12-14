@@ -41,7 +41,7 @@ use crate::manager::{self, Manager};
 use crate::metrics::Gauges;
 use crate::os::{self, OsError, Process};
 use crate::provider::{Bounds, Provider, Refusal};
-use crate::rig::{Rig, Switch};
+use crate::rig::{Call, Reply, Rig, Switch, Target};
 use crate::tree::{Tree, TreeFault};
 
 /// How often a start looks at the provider's socket.
@@ -60,6 +60,19 @@ pub const HANDOVER_WAIT: Duration = STOP_GRACE;
 
 /// The command that runs a node with the node file at a path.
 pub type NodeCommand = Box<dyn Fn(&Path) -> Command + Send>;
+
+/// What the cases of write-behind ownership add to a rig (`crate::config::Ownership` is the part
+/// of the node's file).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ownership {
+    /// Whether the rig starts a second node, `b`, in the `b` directory of the case's, over the
+    /// same upstream as the first.
+    pub second: bool,
+    /// Whether the nodes have the peer channel: a listen address on the loopback and the peer key.
+    pub peers: bool,
+    /// The SeaweedFS program, when the upstream is a SeaweedFS and not `fake-s3`.
+    pub weed: Option<PathBuf>,
+}
 
 /// What a case's rig is made of.
 #[derive(Clone, Debug)]
@@ -104,6 +117,8 @@ pub struct Setup {
     pub job: Vec<OsString>,
     /// The keys of the node file the cases of the mount during an update set.
     pub tuning: Tuning,
+    /// What the cases of write-behind ownership add; none for every other case.
+    pub ownership: Option<Ownership>,
 }
 
 /// One of the two units a node runs as: its process, when it runs, and its manager, when the rig
@@ -163,6 +178,8 @@ pub struct Live {
     metrics: String,
     upstream: Process,
     upstream_address: String,
+    /// The second node of a case of write-behind ownership, once started.
+    second: Option<owner::Second>,
     control: PathBuf,
     provider: Provider,
     cache: PathBuf,
@@ -221,9 +238,16 @@ impl Live {
             fake.arg("--answer-delay-ms")
                 .arg(setup.answer_delay_ms.to_string());
         }
-        let upstream =
-            Process::start(fake, "fake-s3", &paths.logs, START_WAIT).map_err(|e| e.to_string())?;
-        let upstream_address = upstream.listen().to_owned();
+        let weed = setup.ownership.as_ref().and_then(|own| own.weed.clone());
+        let (upstream, upstream_address) = match weed {
+            Some(weed) => owner::start_weed(&weed, &setup.dir, &paths.logs).await?,
+            None => {
+                let fake = Process::start(fake, "fake-s3", &paths.logs, START_WAIT)
+                    .map_err(|e| e.to_string())?;
+                let address = fake.listen().to_owned();
+                (fake, address)
+            }
+        };
         let cache = match (&setup.small_disk, setup.farm) {
             (_, true) => setup.dir.join(farm::CACHE),
             (Some(disk), false) => disk.join("cache"),
@@ -243,6 +267,7 @@ impl Live {
             uid: rustix::process::getuid().as_raw(),
             gid: rustix::process::getgid().as_raw(),
             tuning: setup.tuning.clone(),
+            ownership: (setup.ownership.as_ref()).map(|own| crate::config::Ownership { peers: own.peers }),
         };
         let file = if setup.farm {
             let place = farm::Place {
@@ -271,6 +296,7 @@ impl Live {
             metrics: String::new(),
             upstream,
             upstream_address,
+            second: None,
             control,
             cache,
             ballast: setup.small_disk.map(|disk| disk.join("ballast")),
@@ -285,6 +311,15 @@ impl Live {
             during: loads::State::default(),
         };
         live.start_node().await?;
+        if setup.ownership.as_ref().is_some_and(|own| own.second) {
+            let second = Paths::of(&owner::second_dir(&setup.dir));
+            let file = Node {
+                cache: second.dir.join("cache"),
+                ..node
+            }
+            .write(&second)?;
+            live.start_second(&file)?;
+        }
         Ok(live)
     }
 
@@ -782,6 +817,10 @@ impl Rig for Live {
             .ok_or_else(|| format!("fake-s3 answered seen {key} with {answer:?}"))
     }
 
+    async fn call(&mut self, target: Target, call: &Call) -> Result<Reply, String> {
+        self.send(target, call).await
+    }
+
     async fn restart(&mut self) -> Result<(), String> {
         let node = self.units[self.current]
             .process
@@ -834,7 +873,8 @@ impl Rig for Live {
 
     fn alive(&mut self) -> bool {
         self.settle();
-        self.units[self.current].runs()
+        let second = self.second.as_mut().is_none_or(|second| second.process.alive());
+        self.units[self.current].runs() && second
     }
 
     fn fill_disk(&mut self) -> Result<u64, String> {
@@ -876,7 +916,14 @@ impl Rig for Live {
                 None => node.terminate(STOP_GRACE),
             })
             .collect();
+        let second = self.second.take().map(|mut second| match second.process.ended() {
+            Some(status) => Ok(status),
+            None => second.process.terminate(STOP_GRACE),
+        });
         let upstream = self.upstream.terminate(STOP_GRACE);
+        if let Some(second) = second {
+            ended_as_asked(Some(second.map_err(|e| e.to_string())?))?;
+        }
         for node in nodes {
             ended_as_asked(Some(node.map_err(|e| e.to_string())?))?;
         }
@@ -886,6 +933,9 @@ impl Rig for Live {
 
 #[path = "live_during.rs"]
 mod loads;
+
+#[path = "live_owner.rs"]
+mod owner;
 
 #[cfg(test)]
 #[path = "live_tests.rs"]

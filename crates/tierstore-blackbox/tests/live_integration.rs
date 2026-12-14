@@ -21,10 +21,10 @@ use std::time::Duration;
 use objstore_s3::s3::fake::Serving;
 use support::provider::FakeProvider;
 use tierstore_blackbox::job::{self, COMMITTED, Job};
-use tierstore_blackbox::live::{Live, NodeCommand, Setup, Tuning};
+use tierstore_blackbox::live::{Live, NodeCommand, Ownership, Setup, Tuning};
 use tierstore_blackbox::metrics::Gauges;
 use tierstore_blackbox::provider::{Code, source};
-use tierstore_blackbox::rig::Rig as _;
+use tierstore_blackbox::rig::{Call, Member, Rig as _, Target};
 use tierstore_blackbox::tree::{Tree, TreeFault};
 use tierstore_testkit::dir::TestDir;
 
@@ -89,6 +89,7 @@ fn setup(dir: &Path, small_disk: Option<PathBuf>) -> Setup {
         farm: false,
         job: Vec::new(),
         tuning: Tuning::default(),
+        ownership: None,
     }
 }
 
@@ -439,5 +440,45 @@ async fn a_node_without_fs_starts_with_no_provider_to_wait_for() {
             .starts_with(&format!("{}: ", socket.display())),
         "{refused}"
     );
+    live.stop().await.unwrap();
+}
+
+/// Asserts the calls of a rig of write-behind ownership, over stand-ins that are S3 services: the
+/// second node is started with its own node file in `b`, with the peer key and the outbox of the
+/// cases; a call goes to the node it names (each stand-in holds what was put to it alone) and to the
+/// upstream, which is a service of its own; a rig with no second node refuses a call to it; and a
+/// rig whose second node is gone is not alive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_goes_to_the_node_or_the_upstream_it_names() {
+    let (dir, _) = scratch("live-calls");
+    let mut own = setup(dir.path(), None);
+    own.fs = false;
+    own.write_through = true;
+    own.ownership = Some(Ownership {
+        second: true,
+        peers: true,
+        weed: None,
+    });
+    let mut live = Live::start(own, stand_in(dir.path(), &[])).await.unwrap();
+    let file = std::fs::read_to_string(dir.path().join("b").join("node.toml")).unwrap();
+    assert!(file.contains("writers = \"node\""), "{file}");
+    assert!(dir.path().join("b").join("peer.key").exists());
+    let (a, b) = (Target::Node(Member::A), Target::Node(Member::B));
+    let put = Call::put("/cas/wb/k", b"bytes".to_vec());
+    assert_eq!(live.call(a, &put).await.unwrap().status, 200);
+    let got = live.call(a, &Call::get("/cas/wb/k")).await.unwrap();
+    assert_eq!((got.status, got.text()), (200, "bytes".to_owned()));
+    assert_eq!(live.call(b, &Call::get("/cas/wb/k")).await.unwrap().status, 404);
+    let upstream = Call::get("/cas/wb/k").unsigned();
+    assert_eq!(live.call(Target::Upstream, &upstream).await.unwrap().status, 404);
+    assert!(live.alive());
+    live.stop().await.unwrap();
+
+    let (dir, _) = scratch("live-calls-one");
+    let mut one = setup(dir.path(), None);
+    one.fs = false;
+    let mut live = Live::start(one, stand_in(dir.path(), &[])).await.unwrap();
+    let refused = live.call(b, &put).await.unwrap_err();
+    assert_eq!(refused, "this rig has no second node");
     live.stop().await.unwrap();
 }

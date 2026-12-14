@@ -20,6 +20,7 @@ fn node(cache: &Path) -> Node {
         uid: 1000,
         gid: 1001,
         tuning: Tuning::default(),
+        ownership: None,
     }
 }
 
@@ -254,4 +255,84 @@ fn a_free_port_is_one_the_system_chose() {
     for _ in 0..2 {
         assert_ne!(free_port().unwrap(), 0);
     }
+}
+
+/// Asserts the part of a node file of the write-behind cases: the cache writes through, the
+/// outbox has its directory, a budget and the `state_prefix`, the peer keys are there for a node
+/// that has the peer channel and left out for one that has not, the cold store does the
+/// conditional delete, and the policy of `wb/` has `writers = "node"`, one claim segment and
+/// `ack = "disk"`; and that a node with none has the file it had.
+#[test]
+fn a_write_behind_node_has_its_outbox_its_peer_keys_and_its_policy() {
+    let paths = Paths::of(Path::new("/s/wb"));
+    let mut node = node(Path::new("/s/wb/cache"));
+    let plain = node.text(&paths);
+    node.fs = false;
+    node.ownership = Some(Ownership { peers: true });
+    let text = node.text(&paths);
+    assert!(text.contains(
+        r#"[local_cache]
+path   = "/s/wb/cache"
+budget = "256MiB"
+write_through = true
+
+[local_cache.outbox]
+path         = "/s/wb/outbox"
+budget       = "16MiB"
+state_prefix = "state/"
+peer_listen  = "127.0.0.1:0"
+peer_key     = "/s/wb/peer.key"
+
+[cold_store]
+kind             = "s3"
+bucket           = "cas"
+endpoint         = "http://127.0.0.1:4567"
+credentials_file = "/s/wb/upstream.key"
+conditional_delete = true
+
+[[policy]]
+prefix = "cas/"
+cache  = true
+
+[[policy]]
+prefix         = "wb/"
+writers        = "node"
+claim_segments = 1
+ack            = "disk"
+"#
+    ));
+    assert!(text.ends_with("ack            = \"disk\"\n"));
+    node.ownership = Some(Ownership { peers: false });
+    let alone = node.text(&paths);
+    assert!(alone.contains("state_prefix = \"state/\"\n\n[cold_store]\n"));
+    assert!(!alone.contains("peer_"));
+    node.ownership = None;
+    node.fs = true;
+    assert_eq!(node.text(&paths), plain);
+    assert!(!plain.contains("outbox") && !plain.contains("conditional_delete"));
+}
+
+/// Asserts that a node with the peer channel gets the peer key file, owner-only, with the id and
+/// the secret of [`PEER_KEY`], and that one without gets none; and that the upstream's id and
+/// secret are those of its key file.
+#[test]
+fn the_peer_key_file_is_written_for_a_node_that_has_the_peer_channel() {
+    let dir = TestDir::under(std::env::temp_dir(), "blackbox-peer-key");
+    let mut node = node(&dir.path().join("cache"));
+    node.fs = false;
+    node.ownership = Some(Ownership { peers: true });
+    let paths = Paths::of(&dir.path().join("peers"));
+    node.write(&paths).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&paths.peer_key).unwrap(),
+        "blackbox-peer\nblackbox-peer-secret-of-the-test\n"
+    );
+    let mode = std::fs::metadata(&paths.peer_key).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    node.ownership = Some(Ownership { peers: false });
+    let alone = Paths::of(&dir.path().join("alone"));
+    node.write(&alone).unwrap();
+    assert!(!alone.peer_key.exists());
+    assert_eq!(UPSTREAM_KEY, format!("{}\n{}\n", UPSTREAM.0, UPSTREAM.1));
+    assert_eq!(paths.outbox, dir.path().join("peers/outbox"));
 }

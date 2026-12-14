@@ -11,6 +11,12 @@
 //!   cache that loses its lock stops the outbox for the rest of the process, and writes no floor
 //!   and removes no lane file from then on (`Outbox::lose`). An outbox whose open ends after the
 //!   cache let its lock go is not attached (`LocalCache::attach_outbox`).
+//! - The peer channel of the settings (`peer_listen`, `peer_key`; `server::peer`) is opened with
+//!   the outbox (its key file read, its socket bound with `SO_REUSEPORT`, so that the process that
+//!   takes the lock at a hand-over can bind the address while the one before still holds it) and
+//!   served while the outbox runs: it closes when the run ends, at a stop, a hand-over or a lost
+//!   lock. A key file that cannot be read, or an address that cannot be bound, fails the open as
+//!   any other open failure does.
 //! - A process whose cache does not own an outbox that takes writes, while its settings have one,
 //!   writes no key under an open prefix ([`LocalCache::unowned_open`]): the S3 front answers
 //!   `503 SlowDown`, since the outbox's owner may hold a record of the key that the write would
@@ -37,6 +43,7 @@ use crate::server::outbox::conditions::probe_conditions;
 use crate::server::outbox::files::{DirLaneFiles, LaneFiles};
 use crate::server::outbox::node::{OpenPrefix, Outbox};
 use crate::server::outbox::node_id::NodeId;
+use crate::server::peer;
 use crate::{Backend, SystemClock, TokioSleeper, blocking};
 
 /// What is left of a file system of `total` bytes for an outbox beside a cache of `cache_budget`
@@ -94,7 +101,7 @@ impl LocalCache {
     /// cannot be listed or replayed, its floor file does not read, or the upstream lacks a
     /// condition a prefix with claim segments needs (the error names it).
     pub(in crate::server) async fn open_outbox(&self, manager: Manager) -> Result<(), LaneError> {
-        let Some(settings) = self.config().outbox.clone() else {
+        let Some(mut settings) = self.config().outbox.clone() else {
             return Ok(());
         };
         if self.mode() != Mode::ReadWrite {
@@ -137,6 +144,10 @@ impl LocalCache {
             let key = format!("{state}probe/{name}");
             probe_conditions(&*store, &key).await?;
         }
+        // The peer key is read and the peer socket bound last, so that no socket is held while
+        // an earlier step can still fail; a socket bound with no `peer_advertise` names the
+        // address it got.
+        let channel = peer::open(&mut settings.peer).await?;
         let opened = blocking::work(move || {
             let (clock, sleeper) = (Arc::new(SystemClock), Arc::new(TokioSleeper));
             Outbox::open(files, &settings, upstream, clock, sleeper, manager)
@@ -146,6 +157,7 @@ impl LocalCache {
         let outbox = opened.map_err(|error| LaneError::Dir {
             source: std::io::Error::other(error.to_string()),
         })??;
+        outbox.peers().install(channel);
         outbox.adopt_claims(self.take_handed_claims());
         // Refused, and said on stderr, when the cache handed its lock over or lost it meanwhile.
         let _ = self.attach_outbox(Arc::new(outbox));
@@ -227,6 +239,7 @@ impl LocalCache {
         tokio::select! {
             () = outbox.run(halt) => {}
             () = losing => {}
+            () = peer::serve(self, &outbox) => {}
         }
     }
 

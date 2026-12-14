@@ -58,6 +58,8 @@ clap.workspace = true
 # The pieces of a streamed body and the drain of a read (`tierstore-bench`).
 futures.workspace = true
 hex.workspace = true
+# The SigV4 signature of the cases' calls to a node and to an upstream (`src/sigv4.rs`).
+hmac.workspace = true
 http-body-util.workspace = true
 # The client of the provider's gRPC (HTTP/2, on its Unix socket) and of the node's and the
 # upstream's HTTP (`/metricz`, the PUTs of the trees).
@@ -73,6 +75,7 @@ prost.workspace = true
 rustix = { workspace = true, features = ["event", "fs", "net", "param", "process"] }
 # The frames of a Debian package's `data.tar.zst` (`deb-unzstd`).
 ruzstd.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 # The tree lists the trees are written as: the version 2 list and its key (no feature: the
 # format alone, no server).
