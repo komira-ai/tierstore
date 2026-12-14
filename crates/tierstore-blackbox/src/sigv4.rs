@@ -7,8 +7,7 @@
 //! sends (`host`, `x-amz-content-sha256`, `x-amz-date` and the headers the caller names) and the
 //! SHA-256 of its body.
 
-use hmac::{Hmac, KeyInit, Mac};
-use sha2::{Digest, Sha256};
+use tierstore::TreeDigest;
 
 /// The region of the scope: the node's own and the upstream's default.
 pub(crate) const REGION: &str = "us-east-1";
@@ -69,18 +68,27 @@ pub(crate) fn canonical_query(query: &[(String, String)]) -> String {
 fn block_key(key: &[u8]) -> [u8; BLOCK] {
     let mut block = [0_u8; BLOCK];
     if key.len() > BLOCK {
-        let hashed = Sha256::digest(key);
-        block[..hashed.len()].copy_from_slice(&hashed);
+        block[..32].copy_from_slice(sha256(key).as_slice());
     } else {
         block[..key.len()].copy_from_slice(key);
     }
     block
 }
 
+/// The SHA-256 of `bytes`.
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    *TreeDigest::of(bytes).as_bytes()
+}
+
+/// HMAC-SHA-256 of `data` under `key`, as RFC 2104 defines it: the hash of the key padded and
+/// XORed with `0x5c`, followed by the hash of the key XORed with `0x36` and the data.
 fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
-    let mut mac = <Hmac<Sha256> as KeyInit>::new(&block_key(key).into());
-    mac.update(data);
-    mac.finalize().into_bytes().to_vec()
+    let block = block_key(key);
+    let mut inner: Vec<u8> = block.iter().map(|byte| byte ^ 0x36).collect();
+    inner.extend_from_slice(data);
+    let mut outer: Vec<u8> = block.iter().map(|byte| byte ^ 0x5c).collect();
+    outer.extend_from_slice(&sha256(&inner));
+    sha256(&outer).to_vec()
 }
 
 /// `YYYYMMDDTHHMMSSZ` of `unix` seconds since 1970-01-01 UTC, the `x-amz-date` form.
@@ -114,7 +122,7 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 pub(crate) fn sign(key: (&str, &str), request: &Signed<'_>, unix: u64) -> Vec<(String, String)> {
     let (id, secret) = key;
     let amz = amz_date(unix);
-    let payload = hex::encode(Sha256::digest(request.body));
+    let payload = hex::encode(sha256(request.body));
     let mut headers: Vec<(String, String)> = request
         .headers
         .iter()
@@ -145,7 +153,7 @@ pub(crate) fn sign(key: (&str, &str), request: &Signed<'_>, unix: u64) -> Vec<(S
     let scope = format!("{date}/{REGION}/s3/aws4_request");
     let to_sign = format!(
         "AWS4-HMAC-SHA256\n{amz}\n{scope}\n{}",
-        hex::encode(Sha256::digest(canonical.as_bytes()))
+        hex::encode(sha256(canonical.as_bytes()))
     );
     let k_date = hmac(format!("AWS4{secret}").as_bytes(), date.as_bytes());
     let k_region = hmac(&k_date, REGION.as_bytes());
