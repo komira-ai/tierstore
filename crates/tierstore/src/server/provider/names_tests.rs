@@ -4,7 +4,7 @@
 use tierstore_trees_api::provider::v1::Source;
 
 use super::ProviderError;
-use super::names::{MAX_NAME_BYTES, ROOT, SourceId, agent_dir, source_of};
+use super::names::{MAX_NAME_BYTES, ROOT, SourceId, agent_dir, source_at, source_of};
 use crate::server::local_cache::trees::Location;
 
 fn id(agent: &str, run: &str, index: u32) -> SourceId {
@@ -158,5 +158,39 @@ fn only_an_attempts_own_path_is_read_back_to_it() {
         format!("{run}/a12/3/4"),
     ] {
         assert_eq!(source_of(&path, "agent-1"), None, "{path}");
+    }
+}
+
+/// Asserts that `source_at` reads a source back from its path alone, whatever its agent, with and
+/// without an attempt, and reads nothing from a path that is not one a source is placed at: not
+/// under the root, an agent or a run not in hex or not text, no index, an attempt not so named, or
+/// a path that names the source another way than its own path does.
+#[test]
+fn a_path_alone_reads_back_its_source_and_any_other_path_nothing() {
+    let first = id("agent-1", "js.7", 3);
+    assert_eq!(source_at(&first.path()), Some(first));
+    let attempt = SourceId {
+        attempt: 4,
+        ..id("other", "js.8", 0)
+    };
+    assert_eq!(
+        attempt.path(),
+        "mount-provider/6f74686572/6a732e38/a4/0".to_owned()
+    );
+    assert_eq!(source_at(&attempt.path()), Some(attempt));
+    for path in [
+        "job-a/0",
+        "mount-provider",
+        "mount-providerx/61/62/0",
+        "mount-provider/zz/62/0",
+        "mount-provider/ff/62/0",
+        "mount-provider/61/zz/0",
+        "mount-provider/61/62",
+        "mount-provider/61/62/x",
+        "mount-provider/61/62/b1/0",
+        "mount-provider/61/62/a0/0",
+        "mount-provider/61/62/00",
+    ] {
+        assert_eq!(source_at(path), None, "{path}");
     }
 }
