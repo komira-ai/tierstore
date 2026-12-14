@@ -109,7 +109,7 @@ use super::cli_heartbeat::HeartbeatFlags;
 pub(super) use super::cli_oci::{DEFAULT_OCI_PREFIX, oci_setup, oci_setup_of};
 pub use super::cli_serve::{Addresses, HandingError, run, run_handing, run_serving};
 pub(crate) use super::cli_text::parse_duration;
-pub(super) use super::cli_text::probe_run_id;
+pub(super) use super::cli_text::{COMMANDS_HELP, probe_run_id};
 use super::combined_cli::serve_combined_until_signalled;
 use super::config::{Settings, keys_for_flags};
 use super::config_entry::EntryTuning;
@@ -162,11 +162,11 @@ pub(super) const DEFAULT_PUT_MIN_BYTES_PER_SEC: u64 = 1024;
 /// The signing region of an S3 tier whose region is not given.
 pub(super) const DEFAULT_REGION: &str = "us-east-1";
 
-/// What `tierstore` is started with: the flags of one run. Everything that describes the data
-/// path is in the file `--config` names (see [`config`](super::config)); a flag that used to
-/// hold a setting of it is refused with the key that replaces it.
+/// The flags of a start of the tierstore node, an S3 server in front of a small, fast store and a
+/// large, cheap one. Everything that describes the data path is in the file `--config` names; a
+/// flag that used to hold a setting of it is refused with the key that replaces it.
 #[derive(Clone, Debug, PartialEq, Parser)]
-#[command(name = "tierstore", version = RELEASE_VERSION)]
+#[command(name = "tierstore", version = RELEASE_VERSION, after_help = COMMANDS_HELP)]
 pub struct Args {
     /// The configuration file: a TOML file that holds the interfaces, the tiers, the key files
     /// and the limits (`docs/configuration.md` lists every key). A start without it is refused

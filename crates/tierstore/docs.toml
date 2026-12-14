@@ -105,9 +105,12 @@ name = "tierstore"
 use_when = "Configure, run and check tierstore, an S3 server in front of a hot and a cold tier. Use when the user mentions tierstore, a hot and cold S3 cache, or needs a tierstore.toml."
 text = "crates/tierstore/skills/tierstore/skill.md"
 compatibility = "Needs a tierstore binary on PATH. Linux or macOS."
+# The command reference, as `references/cli.md` of the bundle.
+include = ["cli"]
 
-# The program of the command reference: the bound tool `tierstore`. The pinned docs tools write no command reference yet, and the skill
-# does not include one (`include = ["cli"]`) until docs_site gives `skillbundle assemble` that page (`--cli`), which it does not yet.
+# The command reference, /reference/cli/ and its raw twin reference/cli.md: written by the build from the `--help` of the tool
+# `tierstore`, the program itself and each command its help's `Commands:` block lists, and theirs (buildrules' cli_reference). It is an
+# output of the build, never a file of the tree; a changed help is a changed page.
 [api]
 cli = "tierstore"
 
