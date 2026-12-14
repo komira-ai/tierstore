@@ -47,6 +47,9 @@ pub(crate) struct Account {
     budget: AtomicU64,
     /// The thousandths of `budget` this process has (less than 1000 during a hand-over).
     share: AtomicU32,
+    /// A limit that is the process's own, which no share splits: the budget used is at most this
+    /// less the carve-outs (`u64::MAX`: none).
+    process_limit: AtomicU64,
     /// The thousandths of the effective budget a reservation may fill.
     admit: AtomicU32,
     /// The sum of the carve-outs taken from the budget.
@@ -105,6 +108,7 @@ impl Account {
         Account {
             budget: AtomicU64::new(budget),
             share: AtomicU32::new(WHOLE),
+            process_limit: AtomicU64::new(u64::MAX),
             admit: AtomicU32::new(admit.min(WHOLE)),
             carved: AtomicU64::new(0),
             cannot_go: AtomicU64::new(0),
@@ -137,6 +141,12 @@ impl Account {
     pub(crate) fn set_share(&self, permille: u32) {
         self.share.store(permille.min(WHOLE), Ordering::Release);
         self.unstick();
+    }
+
+    /// Sets the limit that is the process's own (see the field). Called before anything is
+    /// charged.
+    pub(crate) fn set_process_limit(&self, n: u64) {
+        self.process_limit.store(n, Ordering::Release);
     }
 
     pub(crate) fn set_carved(&self, n: u64) {
@@ -183,11 +193,15 @@ impl Account {
         }
     }
 
-    /// The budget used: the share of the budget, less the carve-outs.
+    /// The budget used: the share of the budget or the process's own limit, whichever is lower,
+    /// less the carve-outs.
     pub(crate) fn effective(&self) -> u64 {
         let budget = self.budget.load(Ordering::Acquire);
         let share = self.share.load(Ordering::Acquire);
-        permille(budget, share).saturating_sub(self.carved.load(Ordering::Acquire))
+        let own = self.process_limit.load(Ordering::Acquire);
+        permille(budget, share)
+            .min(own)
+            .saturating_sub(self.carved.load(Ordering::Acquire))
     }
 
     /// The most a reservation may bring `held` to (on an account of holds, what reservations

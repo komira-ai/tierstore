@@ -8,11 +8,13 @@
 //!   (`soft_was`, `soft`, `soft_stop`); a raise that is refused keeps the soft limit it had, and
 //!   the budget's source then says `rlimit (not raised: <why>)`. The total is that soft limit,
 //!   lowered on macOS to `kern.maxfilesperproc` and on Linux to the lower of `fs.file-max` and
-//!   `fs.nr_open` when one is below it, and to the process's share of the machine's table of open
-//!   files (`kern.maxfiles` on macOS, `fs.file-max` on Linux), which every process shares: a
-//!   quarter, half of it for tierstore and that half split between the two processes of a
-//!   hand-over, so that the jobs and the system keep the other half (source `table-share`; the line
-//!   logs `file_table` and `share`). Out of it come the carve-outs, the users whose descriptors are
+//!   `fs.nr_open` when one is below it, and to tierstore's part of the machine's table of open
+//!   files (`kern.maxfiles` on macOS, `fs.file-max` on Linux), which every process shares: half of
+//!   it, so that the jobs and the system keep the other half (source `table-share`; the line logs
+//!   `file_table` and `share`). That part is the machine's: while the two processes of a hand-over
+//!   run at once, each budgets from half of it (`handoff/limits.rs`), and both together stay within
+//!   it; the rest of the total (the soft limit and the per-process caps) is each process's own and
+//!   is not split. Out of it come the carve-outs, the users whose descriptors are
 //!   bounded by a constant and never let go: two per S3 connection slot (one in flight, one idle in
 //!   the pool), the S3 front's connections and the OCI front's, the hand-off's sessions and the put
 //!   directory's staged files. Then a headroom of 1% (256 at least) for what no account models (a
@@ -93,8 +95,6 @@ pub(in crate::server) const MOST_STAGED: u64 = 131_072;
 pub(in crate::server) const BUDGET: &str = "tierstore_resource_budget";
 /// The family of the carve-outs on `/metricz`: `tierstore_limits::CARVED`, spelled out likewise.
 pub(in crate::server) const CARVED: &str = "tierstore_resource_carved";
-/// The tierstore processes that can run at once on a machine: the two of a hand-over.
-pub(in crate::server) const PROCESSES_AT_ONCE: u64 = 2;
 
 /// The part of the memory budget that the tree lists of the mount provider's preparations may
 /// hold: an eighth.
@@ -298,7 +298,7 @@ pub(in crate::server) enum Source {
     MaxFilesPerProc,
     /// `fs.file-max` or `fs.nr_open`.
     FileMax,
-    /// The process's share of the machine's table of open files ([`share`]).
+    /// Tierstore's part (half) of the machine's table of open files ([`share`]).
     TableShare,
     /// The cgroup's memory limit.
     Cgroup,
@@ -513,6 +513,10 @@ pub(in crate::server) struct Read {
 pub(in crate::server) struct Machine {
     /// The descriptors: total, budget of the elastic pool, source.
     pub(in crate::server) descriptors: Read,
+    /// The total of the descriptors before tierstore's part of the machine's table of open files
+    /// lowers it: the soft limit and the per-process caps, the process's own (a hand-over does
+    /// not split it).
+    pub(in crate::server) own: u64,
     /// The carve-outs from the descriptors, by user, in the order they are logged.
     pub(in crate::server) carves: Vec<(&'static str, u64)>,
     /// The descriptors left out for what is not modelled.
@@ -559,6 +563,7 @@ pub(in crate::server) fn read(os: &dyn Os, fixed: &Fixed) -> Machine {
     };
     let total = lower(soft, os.max_files_per_proc(), Source::MaxFilesPerProc);
     let total = lower(total, os.system_file_cap(), Source::FileMax);
+    let own = total.0;
     let file_table = os.file_table();
     let (total, source) = lower(total, file_table.map(share), Source::TableShare);
     let sessions = count(crate::server::handoff::MOST_SESSIONS);
@@ -594,6 +599,7 @@ pub(in crate::server) fn read(os: &dyn Os, fixed: &Fixed) -> Machine {
             budget,
             source,
         },
+        own,
         carves,
         headroom,
         memory: Read {
@@ -606,11 +612,11 @@ pub(in crate::server) fn read(os: &dyn Os, fixed: &Fixed) -> Machine {
     }
 }
 
-/// The share of a machine's table of open files of `table` that one tierstore process budgets
-/// from: half of the table for tierstore, split between the [`PROCESSES_AT_ONCE`] processes of a
-/// hand-over, so that both together leave the other half to the jobs and the system.
+/// The part of a machine's table of open files of `table` that tierstore budgets from: half, so
+/// that the other half is left to the jobs and the system. The two processes of a hand-over split
+/// it while both run (the manager's `begin_overlap`).
 pub(in crate::server) fn share(table: u64) -> u64 {
-    table / TABLE_PART / PROCESSES_AT_ONCE
+    table / TABLE_PART
 }
 
 impl Machine {
@@ -629,7 +635,7 @@ impl Machine {
     /// and each carve-out, and a warning when the carve-outs take
     /// more than half of the descriptors. The line of the descriptors also says the raise of the
     /// soft limit (before, after, and what stopped it there) and the machine's table of open files
-    /// with this process's share of it.
+    /// with tierstore's part of it.
     pub(in crate::server) fn log(&self) {
         let d = &self.descriptors;
         let raise = self.raise.as_ref();
@@ -693,17 +699,26 @@ impl Machine {
         }
     }
 
-    /// The manager of these budgets, with the carve-outs taken.
+    /// The budget of the elastic pool of a total of `total` descriptors as the manager is given
+    /// it: less the headroom, the floor kept, with the carve-outs, which the manager takes out of
+    /// the budget it is given itself.
+    fn given(&self, total: u64) -> u64 {
+        let floor = self.carved().saturating_add(DESCRIPTORS_FLOOR);
+        total.saturating_sub(self.headroom).max(floor)
+    }
+
+    /// The manager of these budgets, with the carve-outs taken. The descriptors' budget is
+    /// tierstore's part of the machine's table of open files, which a hand-over splits, and their
+    /// process's own limit is the rest of the total, which it does not: alone, the budget used is
+    /// that of the elastic pool ([`Read::budget`]).
     pub(in crate::server) fn manager(&self) -> Manager {
         let d = &self.descriptors;
-        // The manager takes the carve-outs out of the budget it is given, so it is given them
-        // back on top: what is left is the budget of the elastic pool, floor included.
+        let table = self
+            .file_table
+            .map_or(u64::MAX, |table| self.given(share(table)));
         let manager = Manager::builder()
-            .budget(
-                Resource::Descriptors,
-                d.budget.saturating_add(self.carved()),
-                d.source.to_string(),
-            )
+            .budget(Resource::Descriptors, table, d.source.to_string())
+            .process_limit(Resource::Descriptors, self.given(self.own))
             .budget(
                 Resource::Memory,
                 self.memory.budget,

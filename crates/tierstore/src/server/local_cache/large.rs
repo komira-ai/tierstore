@@ -102,6 +102,8 @@ mod named_tests;
 #[cfg(test)]
 mod open_bound_tests;
 #[cfg(test)]
+mod overlap_tests;
+#[cfg(test)]
 mod pass_tests;
 #[cfg(test)]
 mod placement_holds_tests;
