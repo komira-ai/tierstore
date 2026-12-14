@@ -229,10 +229,6 @@ pub(in crate::server) fn check_policy_levels(
         );
         return Err(invalid(&format!("{key}.ack"), why));
     }
-    if writers.is_some() {
-        let why = "no prefix is open to write-behind in this release: it waits for the node claims of docs/design/write-behind-ownership.md (slices C1 to C4); leave it out";
-        return Err(invalid(&format!("{key}.writers"), why));
-    }
     if writers.is_some() && policy.claim_segments.is_none() {
         let why = "required with writers = \"node\": a prefix is written behind only under a claimable prefix, the policy's prefix and this many more segments of a key";
         return Err(invalid(&format!("{key}.claim_segments"), why));

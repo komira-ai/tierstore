@@ -43,9 +43,6 @@ use super::outbox::claims::{ClaimObject, claim_key};
 use super::outbox::node::{Outbox, PeerSettings};
 use crate::{Error, blocking};
 
-/// Whether the channel answers and a miss asks the claimants: off until the slice turns it on.
-pub(crate) const ANSWERING: bool = false;
-
 /// The path the channel is served under: the key follows, percent-encoded.
 pub(crate) const PATH: &str = "/_tierstore/v1/peer/";
 

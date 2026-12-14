@@ -123,10 +123,6 @@ pub(super) fn respond(
     parts: &Parts,
     id: &str,
 ) -> Answer {
-    if !super::ANSWERING {
-        let off = S3Error::unsupported("the peer channel is off");
-        return off.into_answer(parts.uri.path(), id);
-    }
     answered(cache, config, parts).unwrap_or_else(|error| error.into_answer(parts.uri.path(), id))
 }
 

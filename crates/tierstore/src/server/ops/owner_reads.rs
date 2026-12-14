@@ -40,9 +40,6 @@ impl Server {
         key: &str,
         body: bool,
     ) -> Result<Option<Answer>, S3Error> {
-        if !crate::server::peer::ANSWERING {
-            return Ok(None);
-        }
         let Some(outbox) = self.outbox() else {
             return Ok(None);
         };
