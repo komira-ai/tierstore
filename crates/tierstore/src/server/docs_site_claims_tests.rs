@@ -53,6 +53,7 @@ const EXPORTERS: &[&str] = &[
     "server/local_cache/provider_unavailable.rs",
     "server/local_cache/requests.rs",
     "server/local_cache/runs.rs",
+    "server/local_cache/served/holders.rs",
     "server/local_cache/starts.rs",
     "server/local_cache/tree_lists.rs",
     "server/local_cache/trees/budget.rs",

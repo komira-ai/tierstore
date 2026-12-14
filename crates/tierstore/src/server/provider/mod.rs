@@ -104,7 +104,7 @@ pub(super) mod config;
 mod listener;
 mod lists;
 mod missing;
-mod names;
+pub(in crate::server) mod names;
 mod prepare;
 mod roots;
 mod service;
