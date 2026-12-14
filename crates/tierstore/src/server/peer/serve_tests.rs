@@ -3,6 +3,7 @@
 //! or a request of another shape is answered.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full};
@@ -13,6 +14,7 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 
 use super::respond;
+use crate::Op;
 use crate::server::ServerConfig;
 use crate::server::auth::{Signer, UNRESERVED, encode, sign};
 use crate::server::local_cache::testing::Rig;
@@ -140,8 +142,12 @@ async fn a_peer_call_without_the_peer_key_is_403() {
 async fn a_record_a_delete_and_nothing_are_answered_from_the_outbox() {
     let (node, at, now) = serving("peer-serve-answers");
     let host = at.to_string();
-    let puts = node.rig.tamper.hold_puts();
-    let deletes = node.rig.tamper.hold_deletes();
+    node.rig.put("wb/t1/gone", b"old").await;
+    // The copies to the upstream do not end in the test: the records stay in the outbox.
+    let held = Some(Duration::from_secs(24 * 3600));
+    for op in [Op::Put, Op::Delete, Op::DeleteIfMatch] {
+        node.rig.upstream.set_delay(op, held);
+    }
     node.put("wb/t1/a/b", &[DISK], b"0123456789").await;
     let uri = format!("/{BUCKET}/wb/t1/gone");
     let reply = node
@@ -185,8 +191,6 @@ async fn a_record_a_delete_and_nothing_are_answered_from_the_outbox() {
         (none.status, none.header(ANSWER)),
         (StatusCode::NOT_FOUND, "none")
     );
-    puts.add_permits(100);
-    deletes.add_permits(100);
     node.stop().await;
 }
 

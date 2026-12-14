@@ -103,7 +103,8 @@ async fn a_miss_reads_the_writers_uncopied_record() {
     assert_eq!(got.body, "0123456789");
     assert_eq!(got.header("x-tierstore-ack"), "disk");
     assert_eq!(got.header("etag"), own.header("etag"));
-    assert_eq!(got.header("content-length"), "10");
+    // The length is set on the wire (`peer::serve::tests` reads it there); the front gives the body.
+    assert_eq!(got.body.len(), 10);
 
     let head = send(&b, "HEAD", "wb/t1/k", &[]).await;
     assert_eq!(head.status, StatusCode::OK);
@@ -347,9 +348,17 @@ async fn a_miss_whose_claimants_do_not_answer_is_the_upstreams_404() {
     // A claimant that answers: a delete not yet copied, and a key it has nothing of. The read
     // deadline is held again, so that the answers are what decide.
     deadline.hold();
-    let (a, r2, _) = pair("owner-reads-404-answers", &deadline);
+    let rig = Rig::writing("owner-reads-404-answers-w");
+    let beside = rig.beside("owner-reads-404-answers-r");
+    // The writer's claims go through a link of its own, so that its copies can be held there.
+    let link = Arc::new(FaultyBackend::new(rig.upstream.clone()));
+    let store: Arc<dyn Backend> = link.clone();
+    let boot_clock: Arc<dyn Clock> = boot.clone();
+    let a = Node::peering(rig, Arc::new(Never), segments, Some((store, boot_clock)));
+    let r2 = reader(beside, &boot, &deadline);
     claim(&a, 1).await;
-    let deletes = a.rig.tamper.hold_deletes();
+    // A delete's copy reads the key's tag first: held, the delete's record stays in the outbox.
+    link.set_delay(Op::Head, Some(Duration::from_secs(24 * 3600)));
     let uri = format!("/{BUCKET}/wb/t1/deleted");
     let sent = a
         .answer(sign(&a.config, "DELETE", &uri, &[DISK], b""))
@@ -376,7 +385,6 @@ async fn a_miss_whose_claimants_do_not_answer_is_the_upstreams_404() {
     let unreadable = send(&r2, "GET", "wb/t1/never", &[]).await;
     assert_eq!(unreadable.status, StatusCode::NOT_FOUND);
     assert_eq!(counts(&r2), [0, 1, 1, 1]);
-    deletes.add_permits(100);
     a.stop().await;
     r2.stop().await;
 }
