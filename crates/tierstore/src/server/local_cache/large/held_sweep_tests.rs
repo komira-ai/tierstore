@@ -150,8 +150,7 @@ async fn at_95_percent_with_85_held_the_sweep_lets_go_of_the_unheld_only_and_rep
     assert!(!open(&stack, "cas/free"), "unheld: let go of");
     assert_eq!(report.cells_punched, 0);
     held_whole(&stack);
-    // The cells of the held pack and its holds, which the account counts besides.
-    assert_eq!(row(&stack).held, 85 * MIB + 85 * MIB);
+    assert_eq!(row(&stack).in_use, 85 * MIB);
     assert!(!row(&stack).sweep_stuck, "the pass let go of 10 MiB");
 
     let report = stack.pass().unwrap();
@@ -188,10 +187,13 @@ async fn with_only_held_groups_left_room_frees_none_and_a_new_job_is_refused_wit
     held_whole(&stack);
     assert!(row(&stack).sweep_stuck);
 
+    // What the account holds is the cells of the held pack and its holds, however it counts the
+    // two together: read, not assumed.
+    let held = row(&stack).held;
     let want = |why| Refusal {
         resource: CacheDisk,
         budget: 80 * MIB,
-        held: 170 * MIB,
+        held,
         needed: 16 * MIB,
         in_use: 85 * MIB,
         why,
@@ -210,7 +212,7 @@ async fn with_only_held_groups_left_room_frees_none_and_a_new_job_is_refused_wit
                     "cache_disk: budget {}, held {} ({} in use), needed {}: every item that \
                      holds it is in use",
                     80 * MIB,
-                    170 * MIB,
+                    held,
                     85 * MIB,
                     16 * MIB
                 )

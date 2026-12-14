@@ -155,8 +155,8 @@ impl Evicting {
     /// high mark of a budget down to its low mark: of the cache's bytes, through this evictor (its
     /// [`Shedder`]), so a pass that finds them at or under 90 percent of the budget removes and
     /// evicts nothing; the evictor then says what cannot go is nothing when it let go of nothing
-    /// since the last pass ([`DiskBudget::end_pass`]). Then `tierstore_closed_bytes` is set. What
-    /// the shedder's last eviction since
+    /// since the last pass, unless the sweep of those bytes backs off ([`DiskBudget::end_pass`]).
+    /// Then `tierstore_closed_bytes` is set. What the shedder's last eviction since
     /// the last pass did (of this pass's sweep, or of a room made or another sweep of the manager
     /// meanwhile; an empty report when it made none), or `None` when this process does not hold
     /// the lock.

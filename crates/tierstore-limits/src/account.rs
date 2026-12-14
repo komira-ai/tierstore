@@ -124,9 +124,12 @@ impl Account {
         }
     }
 
+    /// Sets the budget; a change ends the sweep's back-off, and the value it has already does not
+    /// (the cache's pass sets its budget at every pass).
     pub(crate) fn set_budget(&self, n: u64) {
-        self.budget.store(n, Ordering::Release);
-        self.unstick();
+        if self.budget.swap(n, Ordering::AcqRel) != n {
+            self.unstick();
+        }
     }
 
     pub(crate) fn set_admit(&self, permille: u32) {
@@ -158,10 +161,13 @@ impl Account {
     }
 
     /// Sets what of the resource cannot be let go of and no reservation holds: the admission limit
-    /// is lowered by it.
+    /// is lowered by it. Less than before ends the sweep's back-off (something that could not go
+    /// may go now); as much or more does not, so a shedder that measures it in the pass that finds
+    /// nothing to let go of leaves the sweep backing off.
     pub(crate) fn set_cannot_go(&self, n: u64) {
-        self.cannot_go.store(n, Ordering::Release);
-        self.unstick();
+        if self.cannot_go.swap(n, Ordering::AcqRel) > n {
+            self.unstick();
+        }
     }
 
     /// What the admission limit bounds: what is held, or, on an account of holds, what

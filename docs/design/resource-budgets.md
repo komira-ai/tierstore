@@ -134,7 +134,8 @@ Entry points:
   stops at the cap leaves the resource marked, and the calls after it go on down to the low mark,
   though the resource is under the high mark by then (with 400,000 items, 12 calls from 91% to
   80%). A resource whose items are all in use is not scanned again
-  until a release, an item that turns unused, a budget change or a new item; it is exported as
+  until a release, an item that turns unused, a budget change (a budget set to the value it has
+  is none), a fall of what cannot go (section 5a.4) or a new item; it is exported as
   stuck (`tierstore_resource_sweep_stuck`). The existing loops (the 1 s pass of the cache, the sweep thread of the put directory)
   call it, and the crossing of 90% wakes it once.
 - `snapshot()` and `render()`: the families `tierstore_resource_budget`, `_held`, `_in_use`,
