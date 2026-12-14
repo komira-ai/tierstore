@@ -196,3 +196,11 @@ async fn any_other_answer_is_a_failed_ask() {
     let why = asked(&at, false, None).await.err().unwrap();
     assert!(why.starts_with("connecting: "), "{why}");
 }
+
+/// Asserts that a claimant address that makes no request (a claim object's `peer` with a line
+/// break in it) fails the ask before anything is connected to, with the signer's words.
+#[tokio::test]
+async fn an_address_that_makes_no_request_is_a_failed_ask() {
+    let why = asked("node-a\n:7000", false, None).await.err().unwrap();
+    assert_eq!(why, "not a request: failed to parse header value");
+}
