@@ -18,8 +18,11 @@
 //! what of its holds is on disk already ([`present`]) and says it to the manager
 //! ([`Manager::set_held_present`]), which takes it off what the account holds: the account holds
 //! what is on disk plus the held groups not present yet, and never less than the holds in use.
-//! The measure is made under the map of entries whenever the holds change (a hold, a holder's
-//! end, the open of a pack held by name) and when the evictor asks for it
+//! The measure is made under the map of entries whenever the holds change (a hold, after its
+//! charge; a holder's end, before the ledger gives its bytes back; the open of a pack held by
+//! name), so that what the account holds may read more than what is on disk plus the held groups
+//! not present for a moment, never less (a release that found it under the low mark would end
+//! the sweep's mark of a pass left above it), and when the evictor asks for it
 //! ([`InProcStore::measure_held`]: at each of its passes, before the sweep, and before the room
 //! a writer asks); a fill between two measures adds its cell to what is held until the next one.
 //! The evictor's own let-go reads the last measure ([`InProcStore::held_missing`]) and makes
