@@ -3,9 +3,10 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use futures::StreamExt;
 
 use crate::faulty::{FaultyBackend, Op};
-use crate::{Backend, Error, MemoryBackend};
+use crate::{Backend, Error, MemoryBackend, PartBody, PutCondition};
 
 fn counted() -> FaultyBackend {
     FaultyBackend::new(Arc::new(MemoryBackend::new()))
@@ -144,4 +145,35 @@ async fn a_stub_is_a_call_of_the_kind_of_its_condition_and_planned_failures_appl
         (Op::PutIfMatch, "a".to_owned()),
     ];
     assert_eq!(puts, want);
+}
+
+fn chunks(text: &'static str) -> PartBody<'static> {
+    futures::stream::iter(vec![Ok(bytes(text))]).boxed()
+}
+
+/// A put that writes a generation is a call of kind `Put` when it is create-only and of kind
+/// `PutIfMatch` on a tag; the backend under it keeps the generation, and a call made to fail
+/// writes nothing.
+#[tokio::test]
+async fn a_generation_put_is_counted_by_its_condition_and_can_be_made_to_fail() {
+    let backend = counted();
+    let absent = PutCondition::Absent;
+    let made = backend.put_stream_generation("k", Some(1), chunks("1"), absent, 3);
+    let tag = made.await.unwrap();
+    assert_eq!(backend.head("k").await.unwrap().generation, Some(3));
+    let on_tag = PutCondition::Tag(&tag);
+    let swapped = backend.put_stream_generation("k", None, chunks("2"), on_tag, 4);
+    swapped.await.unwrap();
+    assert_eq!(backend.head("k").await.unwrap().generation, Some(4));
+    assert_eq!(
+        (backend.calls(Op::Put), backend.calls(Op::PutIfMatch)),
+        (1, 1)
+    );
+
+    backend.fail_next(Op::PutIfMatch, 1);
+    let tag = backend.head("k").await.unwrap().tag;
+    let failed = backend.put_stream_generation("k", None, chunks("3"), PutCondition::Tag(&tag), 5);
+    assert!(failed.await.is_err());
+    assert_eq!(backend.head("k").await.unwrap().generation, Some(4));
+    assert_eq!(backend.calls_on(Op::PutIfMatch, "k"), 2);
 }

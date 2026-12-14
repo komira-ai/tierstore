@@ -867,6 +867,7 @@ impl Inner {
                 modified: answer.modified.unwrap_or(arrived),
                 write_token: None,
                 stub: None,
+                generation: None,
             },
             None => match Self::before(deadline, self.upstream_head(key)).await? {
                 Ok(meta) if meta.size == size => meta,

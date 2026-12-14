@@ -114,6 +114,8 @@ mod stack_gauges_tests;
 #[cfg(test)]
 mod stack_tests;
 #[cfg(test)]
+mod sweep_tests;
+#[cfg(test)]
 pub(in crate::server) mod testing;
 #[cfg(test)]
 mod upstream_tests;
@@ -565,6 +567,7 @@ impl Known {
             modified: self.modified,
             write_token: None,
             stub: None,
+            generation: None,
         }
     }
 }

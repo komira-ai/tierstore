@@ -364,6 +364,7 @@ impl Queue {
             Passed::Deleted => &mut self.counts.deleted,
             Passed::Lost => &mut self.counts.lost,
             Passed::Dropped => &mut self.counts.dropped,
+            Passed::Fenced(_) => &mut self.counts.fenced,
         };
         *count += 1;
         self.passed.push((seq, how));

@@ -43,7 +43,8 @@ fn a_retried_attempt_is_counted_by_its_answer() {
 }
 
 /// Asserts the reason of an attempt that kept its record: a conflict is `exists`, a refusal
-/// `refused`, a body that does not read back `read_back`.
+/// `refused`, a body that does not read back `read_back`, and a record the node lists as fenced
+/// `refused` too.
 #[test]
 fn a_kept_attempt_is_counted_by_why_it_is_kept() {
     let error = || Error::Denied("a".to_owned());
@@ -53,4 +54,9 @@ fn a_kept_attempt_is_counted_by_why_it_is_kept() {
         Failure::of_kept(&Kept::ReadBack(error())),
         Failure::ReadBack
     );
+    let fenced = Kept::Fenced {
+        generation: 3,
+        higher: 4,
+    };
+    assert_eq!(Failure::of_kept(&fenced), Failure::Refused);
 }

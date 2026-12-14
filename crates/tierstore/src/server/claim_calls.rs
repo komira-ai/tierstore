@@ -28,7 +28,11 @@
 //!   same; `409 NotClaimed` when it holds `p` at another generation.
 //! - `GET /_tierstore/v1/claims/<p>` (`p` percent-encoded): `200 {"prefix", "state",
 //!   "generation", "unpassed"}`, `state` one of `held`, `lapsed`, `released` and `none`,
-//!   `generation` the one the node holds or held (`null` for `none`).
+//!   `generation` the one the node holds or held (`null` for `none`). When the node learned that
+//!   a higher generation took the claim (a claim refused naming it, a record fenced by it, or
+//!   the claim object read at the first copy after the claim lapsed), the answer also has
+//!   `"superseded"`, that generation; the claim is then `released`, and a renewal is `409
+//!   NotClaimed`.
 //!
 //! `400 InvalidRequest` for a body that is not the shape, a prefix that is not a claimable prefix
 //! of a prefix open on the node (a policy's prefix and exactly its `claim_segments` more segments,
@@ -245,20 +249,25 @@ impl Server {
         signed: &Signed,
         prefix: &str,
     ) -> Result<Answer, S3Error> {
-        let (state, generation, unpassed) = match self.outbox_to_call(signed)? {
+        let (state, generation, unpassed, superseded) = match self.outbox_to_call(signed)? {
             Some(outbox) => {
                 claimable(&outbox, prefix)?;
-                let (state, generation) = outbox.claims().state(prefix);
-                (state, generation, outbox.unpassed_under(prefix))
+                let claims = outbox.claims();
+                let (state, generation) = claims.state(prefix);
+                let superseded = claims.superseded(prefix);
+                (state, generation, outbox.unpassed_under(prefix), superseded)
             }
-            None => (ClaimState::None, None, 0),
+            None => (ClaimState::None, None, 0, None),
         };
-        let body = json!({
+        let mut body = json!({
             "prefix": prefix,
             "state": state.label(),
             "generation": generation,
             "unpassed": unpassed,
         });
+        if let Some(higher) = superseded {
+            body["superseded"] = json!(higher);
+        }
         Ok(json_answer(StatusCode::OK, &body))
     }
 }

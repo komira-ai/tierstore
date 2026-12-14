@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::backend::{part_page, upload_page};
 use crate::{
     Backend, BodyDigests, ByteRange, Clock, Error, Listed, Meta, OpenUpload, Opened, PartBody,
-    PutAnswer, PutKind, Span, Stub, UploadedPart, UploadsAfter, Window,
+    PutAnswer, PutCondition, PutKind, Span, Stub, UploadedPart, UploadsAfter, Window,
 };
 
 /// A clock a test sets by hand, for the times a [`MemoryBackend`] gives its objects. It starts
@@ -53,16 +53,19 @@ impl Clock for TestClock {
 }
 
 /// An object held in memory, with the time it was written, the write token it was written with,
-/// if its put named one, and what it stands for if it is a stub.
+/// if its put named one, what it stands for if it is a stub, and the generation it was written at
+/// if its put named one.
 struct Stored {
     body: Bytes,
     modified: u64,
     token: Option<String>,
     stub: Option<Stub>,
+    generation: Option<u64>,
 }
 
-/// An object as a read finds it: its bytes, its time, its write token and its stub.
-type Found = (Bytes, u64, Option<String>, Option<Stub>);
+/// An object as a read finds it: its bytes, its time, its write token, its stub and its
+/// generation.
+type Found = (Bytes, u64, Option<String>, Option<Stub>, Option<u64>);
 
 /// The content tag of a body: the hex of its SHA-256, or its first 32 digits where `short`.
 fn tag_of(body: &Bytes, short: bool) -> String {
@@ -156,15 +159,16 @@ impl MemoryBackend {
     }
 
     fn object(&self, key: &str) -> Result<(Bytes, u64), Error> {
-        let (body, modified, _, _) = self.named_object(key)?;
+        let (body, modified, ..) = self.named_object(key)?;
         Ok((body, modified))
     }
 
-    /// The object of `key` with the write token it was written with and its stub.
+    /// The object of `key` with the write token it was written with, its stub and its generation.
     fn named_object(&self, key: &str) -> Result<Found, Error> {
         let found = self.objects().get(key).map(|stored| {
             let (body, token) = (stored.body.clone(), stored.token.clone());
-            (body, stored.modified, token, stored.stub.clone())
+            let (stub, generation) = (stored.stub.clone(), stored.generation);
+            (body, stored.modified, token, stub, generation)
         });
         found.ok_or_else(|| Error::NotFound(key.to_owned()))
     }
@@ -186,6 +190,7 @@ impl MemoryBackend {
             modified,
             token,
             stub: None,
+            generation: None,
         };
         objects.insert(key.to_owned(), stored);
         Ok(())
@@ -199,6 +204,7 @@ impl MemoryBackend {
             modified,
             token,
             stub: None,
+            generation: None,
         };
         self.objects().insert(key.to_owned(), stored);
     }
@@ -230,6 +236,7 @@ impl MemoryBackend {
             modified,
             token,
             stub: None,
+            generation: None,
         };
         objects.insert(key.to_owned(), stored);
         Ok(tag)
@@ -403,6 +410,43 @@ impl Backend for MemoryBackend {
             modified,
             token: None,
             stub: Some(stub.clone()),
+            generation: None,
+        };
+        objects.insert(key.to_owned(), stored);
+        Ok(tag)
+    }
+
+    /// Collects the chunks, then creates or replaces under `condition` as
+    /// [`Backend::put_tagged`] and [`Backend::put_if_match`] do, the object kept with the
+    /// generation, under one lock of the map. Any other write of the key leaves it without one.
+    async fn put_stream_generation(
+        &self,
+        key: &str,
+        _len: Option<u64>,
+        mut body: PartBody<'_>,
+        condition: PutCondition<'_>,
+        generation: u64,
+    ) -> Result<String, Error> {
+        let whole = collect(&mut body).await?;
+        let modified = self.clock.now();
+        let tag = tag_of(&whole, self.short_tags);
+        let mut objects = self.objects();
+        match (objects.get(key), condition) {
+            (Some(_), PutCondition::Absent) => return Err(Error::AlreadyExists(key.to_owned())),
+            (None, PutCondition::Tag(_)) => return Err(Error::NotFound(key.to_owned())),
+            (Some(current), PutCondition::Tag(etag))
+                if tag_of(&current.body, self.short_tags) != etag =>
+            {
+                return Err(Error::PreconditionFailed(key.to_owned()));
+            }
+            _ => {}
+        }
+        let stored = Stored {
+            body: whole,
+            modified,
+            token: None,
+            stub: None,
+            generation: Some(generation),
         };
         objects.insert(key.to_owned(), stored);
         Ok(tag)
@@ -444,13 +488,14 @@ impl Backend for MemoryBackend {
 
     /// The meta and the bytes of one object, read under one look at the key.
     async fn open_read(&self, key: &str, span: Option<Span>) -> Result<Opened, Error> {
-        let (body, modified, write_token, stub) = self.named_object(key)?;
+        let (body, modified, write_token, stub, generation) = self.named_object(key)?;
         let meta = Meta {
             size: body.len() as u64,
             tag: tag_of(&body, self.short_tags),
             modified,
             write_token,
             stub,
+            generation,
         };
         let window = Window::of(span, meta.size);
         let read = window.slice(&body);
@@ -459,13 +504,14 @@ impl Backend for MemoryBackend {
     }
 
     async fn head(&self, key: &str) -> Result<Meta, Error> {
-        let (body, modified, write_token, stub) = self.named_object(key)?;
+        let (body, modified, write_token, stub, generation) = self.named_object(key)?;
         Ok(Meta {
             size: body.len() as u64,
             tag: tag_of(&body, self.short_tags),
             modified,
             write_token,
             stub,
+            generation,
         })
     }
 

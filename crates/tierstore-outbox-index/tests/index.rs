@@ -21,6 +21,14 @@ fn put(key: &str, seq: u64, location: Location) -> Record {
         seq: Seq(seq),
         kind: Kind::Put,
         location,
+        generation: 0,
+    }
+}
+
+fn put_at(key: &str, seq: u64, location: Location, generation: u64) -> Record {
+    Record {
+        generation,
+        ..put(key, seq, location)
     }
 }
 
@@ -86,6 +94,7 @@ fn a_lane_file_is_freed_when_its_records_pass_and_compacted_when_few_remain() {
             seq: Seq(4),
             kind: Kind::Put,
             location: at(3, 100, 4_000),
+            generation: 0,
             state: State::Kept,
         })
     );
@@ -526,6 +535,14 @@ fn every_refusal_names_what_it_refused() {
             "record 5 is kept, not copying",
         ),
         (
+            IndexError::WrongState {
+                seq: Seq(5),
+                state: State::Fenced,
+                wanted: State::Waiting,
+            },
+            "record 5 is fenced, not waiting",
+        ),
+        (
             IndexError::OutOfKeyOrder {
                 seq: Seq(9),
                 key: "a/b".to_string(),
@@ -549,4 +566,271 @@ fn every_refusal_names_what_it_refused() {
     for (error, message) in cases {
         assert_eq!(error.to_string(), message);
     }
+}
+
+/// A record carries the generation of the claim it was written under, which `get` shows whatever
+/// state the record is in and wherever compaction moved it; one written under no claim shows 0.
+#[test]
+fn a_record_keeps_its_generation_and_get_shows_it() {
+    let mut ix = index();
+    ix.insert(put_at("k/a", 1, at(1, 0, 10), 7)).unwrap();
+    ix.insert(put("k/b", 2, at(1, 10, 10))).unwrap();
+    ix.restore(put_at("k/c", 3, at(1, 20, 10), u64::MAX))
+        .unwrap();
+    let generation = |ix: &OutboxIndex, seq| ix.get(Seq(seq)).map(|r| r.generation);
+    assert_eq!(generation(&ix, 1), Some(7));
+    assert_eq!(generation(&ix, 2), Some(0));
+    assert_eq!(generation(&ix, 3), Some(u64::MAX));
+    assert_eq!(generation(&ix, 4), None);
+
+    ix.start_copy(Seq(1)).unwrap();
+    assert_eq!(generation(&ix, 1), Some(7));
+    ix.keep(Seq(1)).unwrap();
+    assert_eq!(generation(&ix, 1), Some(7));
+    ix.fence(Seq(3)).unwrap();
+    assert_eq!(generation(&ix, 3), Some(u64::MAX));
+
+    ix.seal(LaneId(1), 1_600).unwrap();
+    ix.plan_compaction().unwrap();
+    ix.finish_compaction(vec![(Seq(1), at(2, 0, 10)), (Seq(3), at(2, 10, 10))])
+        .unwrap();
+    assert_eq!(generation(&ix, 1), Some(7));
+    assert_eq!(generation(&ix, 3), Some(u64::MAX));
+    assert_eq!(ix.get(Seq(3)).map(|r| r.location), Some(at(2, 10, 10)));
+}
+
+/// A record is fenced from waiting or from being copied, and `get` then shows it fenced; a
+/// fenced record, a kept one and one the index does not hold refuse it, naming the state it is
+/// in and the one the fence needs, and are left as they were. A fenced record is not copied.
+#[test]
+fn a_waiting_or_copying_record_is_fenced_and_no_other_is() {
+    let mut ix = index();
+    for seq in 1..=4 {
+        ix.insert(put(&format!("k/{seq}"), seq, at(1, seq * 10, 10)))
+            .unwrap();
+    }
+    assert_eq!(ix.fence(Seq(1)), Ok(()));
+    assert_eq!(ix.get(Seq(1)).map(|r| r.state), Some(State::Fenced));
+    assert_eq!(State::Fenced.to_string(), "fenced");
+
+    ix.start_copy(Seq(2)).unwrap();
+    assert_eq!(ix.fence(Seq(2)), Ok(()));
+    assert_eq!(ix.get(Seq(2)).map(|r| r.state), Some(State::Fenced));
+
+    ix.start_copy(Seq(3)).unwrap();
+    ix.keep(Seq(3)).unwrap();
+    for (seq, state) in [(1, State::Fenced), (2, State::Fenced), (3, State::Kept)] {
+        assert_eq!(
+            ix.fence(Seq(seq)),
+            Err(IndexError::WrongState {
+                seq: Seq(seq),
+                state,
+                wanted: State::Waiting,
+            })
+        );
+        assert_eq!(ix.get(Seq(seq)).map(|r| r.state), Some(state));
+    }
+    assert_eq!(
+        ix.fence(Seq(9)),
+        Err(IndexError::UnknownSeq { seq: Seq(9) })
+    );
+
+    // A fenced record is not copied, and nothing else about the record changes.
+    assert_eq!(
+        ix.start_copy(Seq(1)),
+        Err(IndexError::WrongState {
+            seq: Seq(1),
+            state: State::Fenced,
+            wanted: State::Waiting,
+        })
+    );
+    let not_copying = Err(IndexError::WrongState {
+        seq: Seq(1),
+        state: State::Fenced,
+        wanted: State::Copying,
+    });
+    assert_eq!(ix.fail_copy(Seq(1)), not_copying.clone());
+    assert_eq!(ix.keep(Seq(1)), not_copying);
+    assert_eq!(ix.get(Seq(1)).map(|r| r.location), Some(at(1, 10, 10)));
+    assert_eq!(ix.get(Seq(4)).map(|r| r.state), Some(State::Waiting));
+}
+
+/// A key's lookup, and a listing, skip a fenced newest record and answer with the key's older
+/// record that is not fenced, a tombstone too, or with nothing when every record of the key is
+/// fenced; a fenced record older than the newest changes nothing; other keys are unaffected.
+#[test]
+fn a_fenced_record_is_never_served_and_the_key_falls_back_to_an_older_one_or_to_none() {
+    let mut ix = index();
+    ix.insert(put("k/a", 1, at(1, 0, 10))).unwrap();
+    ix.insert(put("k/a", 2, at(1, 10, 10))).unwrap();
+    ix.insert(delete("k/b", 3, at(1, 20, 5))).unwrap();
+    ix.insert(put("k/b", 4, at(1, 25, 10))).unwrap();
+    ix.insert(put("k/c", 5, at(1, 35, 10))).unwrap();
+    ix.insert(put("k/d", 6, at(1, 45, 10))).unwrap();
+    ix.insert(put("k/d", 7, at(1, 55, 10))).unwrap();
+    ix.insert(put("k/d", 8, at(1, 65, 10))).unwrap();
+
+    // The newest of k/a is fenced: the key reads as its older put.
+    ix.fence(Seq(2)).unwrap();
+    assert_eq!(ix.lookup("k/a"), live(1, at(1, 0, 10)));
+    // The newest of k/b is fenced: the key reads as its older delete, a tombstone.
+    ix.fence(Seq(4)).unwrap();
+    assert_eq!(ix.lookup("k/b"), Some(Lookup::Tombstone { seq: Seq(3) }));
+    // The only record of k/c is fenced: the key reads as none.
+    ix.fence(Seq(5)).unwrap();
+    assert_eq!(ix.lookup("k/c"), None);
+    // The records of k/d: the middle one is fenced, and the newest still answers.
+    ix.fence(Seq(7)).unwrap();
+    assert_eq!(ix.lookup("k/d"), live(8, at(1, 65, 10)));
+    // The newest two are fenced: the oldest answers, past the fenced ones in between.
+    ix.fence(Seq(8)).unwrap();
+    assert_eq!(ix.lookup("k/d"), live(6, at(1, 45, 10)));
+
+    let listed: Vec<_> = ix.range("k/", None).collect();
+    assert_eq!(
+        listed,
+        vec![
+            (
+                "k/a",
+                Lookup::Live {
+                    seq: Seq(1),
+                    location: at(1, 0, 10)
+                }
+            ),
+            ("k/b", Lookup::Tombstone { seq: Seq(3) }),
+            (
+                "k/d",
+                Lookup::Live {
+                    seq: Seq(6),
+                    location: at(1, 45, 10)
+                }
+            ),
+        ]
+    );
+    assert_eq!(keys(&ix, "k/", Some("k/a")), vec!["k/b", "k/d"]);
+    assert_eq!(keys(&ix, "k/", Some("k/b")), vec!["k/d"]);
+    assert_eq!(keys(&ix, "k/c", None), Vec::<&str>::new());
+    assert_eq!(keys(&ix, "", None), vec!["k/a", "k/b", "k/d"]);
+
+    // Every record of k/d fenced: the key is not listed, and reads as none.
+    ix.fence(Seq(6)).unwrap();
+    assert_eq!(ix.lookup("k/d"), None);
+    assert_eq!(keys(&ix, "k/", None), vec!["k/a", "k/b"]);
+}
+
+/// A fenced record does not hold back the records of its key behind it: a newer record passes
+/// while an older one is fenced, though one that is not fenced and has not passed still holds
+/// it back. The operator's drop passes a fenced record itself, whichever of its key's records are
+/// fenced, and it leaves the index.
+#[test]
+fn a_fenced_record_does_not_hold_back_the_records_behind_it_and_can_be_passed() {
+    let mut ix = index();
+    ix.insert(put("k", 1, at(1, 0, 10))).unwrap();
+    ix.insert(put("k", 2, at(1, 10, 10))).unwrap();
+    ix.insert(put("k", 3, at(1, 20, 10))).unwrap();
+    ix.insert(put("k", 4, at(1, 30, 10))).unwrap();
+    ix.fence(Seq(1)).unwrap();
+    ix.fence(Seq(2)).unwrap();
+    // Seq 3 is behind only fenced records: it passes. Seq 4 is behind seq 3, which has not.
+    assert_eq!(
+        ix.pass(Seq(4)),
+        Err(IndexError::OutOfKeyOrder {
+            seq: Seq(4),
+            key: "k".to_string(),
+            older: Seq(3),
+        })
+    );
+    assert_eq!(ix.pass(Seq(3)), Ok(None));
+    assert_eq!(ix.pass(Seq(4)), Ok(None));
+    assert_eq!(ix.lookup("k"), None);
+    // The records left are the two fenced ones, which the operator drops in either order.
+    assert_eq!(ix.len(), 2);
+    assert_eq!(ix.pass(Seq(2)), Ok(None));
+    assert_eq!(ix.get(Seq(2)), None);
+    assert_eq!(ix.pass(Seq(1)), Ok(None));
+    assert!(ix.is_empty());
+    assert_eq!(ix.records_under(""), 0);
+
+    // A fenced record whose key's older record is also fenced, and a fenced record alone.
+    ix.insert(put("a", 5, at(1, 40, 10))).unwrap();
+    ix.insert(put("a", 6, at(1, 50, 10))).unwrap();
+    ix.insert(put("b", 7, at(1, 60, 10))).unwrap();
+    ix.fence(Seq(5)).unwrap();
+    ix.fence(Seq(6)).unwrap();
+    ix.fence(Seq(7)).unwrap();
+    assert_eq!(ix.pass(Seq(7)), Ok(None));
+    assert_eq!(ix.pass(Seq(6)), Ok(None));
+    assert_eq!(ix.pass(Seq(5)), Ok(None));
+    assert!(ix.is_empty());
+}
+
+/// A fenced record has not passed: the records under a prefix count it, as they count a kept one,
+/// until it is passed.
+#[test]
+fn the_records_under_a_prefix_count_a_fenced_record_until_it_passes() {
+    let mut ix = index();
+    ix.insert(put("t/p/a", 1, at(1, 0, 10))).unwrap();
+    ix.insert(put("t/p/a", 2, at(1, 10, 10))).unwrap();
+    ix.insert(put("t/p/b", 3, at(1, 20, 10))).unwrap();
+    ix.insert(put("t/q/a", 4, at(1, 30, 10))).unwrap();
+    assert_eq!(ix.records_under("t/p/"), 3);
+    ix.fence(Seq(1)).unwrap();
+    ix.fence(Seq(3)).unwrap();
+    assert_eq!(ix.records_under("t/p/"), 3);
+    assert_eq!(ix.records_under("t/"), 4);
+    // The key whose only record is fenced is not served, and is still counted.
+    assert_eq!(ix.lookup("t/p/b"), None);
+    assert_eq!(ix.pass(Seq(3)), Ok(None));
+    assert_eq!(ix.records_under("t/p/"), 2);
+    assert_eq!(ix.pass(Seq(1)), Ok(None));
+    assert_eq!(ix.pass(Seq(2)), Ok(None));
+    assert_eq!(ix.records_under("t/p/"), 0);
+    assert_eq!(ix.records_under("t/"), 1);
+}
+
+/// A sealed lane whose live records are fenced, or kept and fenced, is compacted, whatever its
+/// share of the file, as one of kept records is; a lane with one record that is neither, taking
+/// more than its share, is not; and a fenced record is written forward with the rest.
+#[test]
+fn a_sealed_lane_of_fenced_records_is_compacted_as_one_of_kept_records_is() {
+    let file = 1_600;
+    let few = file / COMPACT_LIVE_DIVISOR;
+
+    let mut ix = index();
+    ix.insert(put("a", 1, at(1, 0, few + 1))).unwrap();
+    ix.insert(put("b", 2, at(1, few + 1, few + 1))).unwrap();
+    ix.seal(LaneId(1), file).unwrap();
+    assert_eq!(ix.plan_compaction(), None);
+    ix.fence(Seq(1)).unwrap();
+    // One record is waiting: the live bytes are over the share, and not all are kept or fenced.
+    assert_eq!(ix.plan_compaction(), None);
+    ix.start_copy(Seq(2)).unwrap();
+    ix.keep(Seq(2)).unwrap();
+    assert_eq!(
+        ix.plan_compaction(),
+        Some(Compaction {
+            lane: LaneId(1),
+            records: vec![
+                (Seq(1), at(1, 0, few + 1)),
+                (Seq(2), at(1, few + 1, few + 1))
+            ],
+        })
+    );
+    assert_eq!(
+        ix.finish_compaction(vec![
+            (Seq(1), at(2, 0, few + 1)),
+            (Seq(2), at(2, few + 1, few + 1)),
+        ]),
+        Ok(Some(LaneId(1)))
+    );
+    assert_eq!(ix.get(Seq(1)).map(|r| r.state), Some(State::Fenced));
+    assert_eq!(ix.get(Seq(1)).map(|r| r.location), Some(at(2, 0, few + 1)));
+
+    // A lane of a fenced record alone.
+    let mut ix = index();
+    ix.insert(put("a", 1, at(1, 0, file))).unwrap();
+    ix.seal(LaneId(1), file).unwrap();
+    assert_eq!(ix.plan_compaction(), None);
+    ix.fence(Seq(1)).unwrap();
+    assert_eq!(ix.plan_compaction().map(|c| c.lane), Some(LaneId(1)));
 }

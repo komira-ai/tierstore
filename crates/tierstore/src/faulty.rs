@@ -10,7 +10,7 @@ use bytes::Bytes;
 
 use crate::{
     Backend, BodyDigests, ByteRange, Error, Listed, Meta, OpenUpload, Opened, PartBody, PutAnswer,
-    PutClaim, PutKind, ReadBody, Span, Stub, UploadedPart, UploadsAfter,
+    PutClaim, PutCondition, PutKind, ReadBody, Span, Stub, UploadedPart, UploadsAfter,
 };
 
 /// The kinds of call a [`FaultyBackend`] tells apart.
@@ -506,6 +506,27 @@ impl Backend for FaultyBackend {
         };
         self.enter(op, key).await?;
         self.inner.put_stub(key, stub, if_match).await
+    }
+
+    /// A put on a tag is a call of kind [`Op::PutIfMatch`], and a create-only one a call of kind
+    /// [`Op::Put`], as the writes of bytes are.
+    async fn put_stream_generation(
+        &self,
+        key: &str,
+        len: Option<u64>,
+        body: PartBody<'_>,
+        condition: PutCondition<'_>,
+        generation: u64,
+    ) -> Result<String, Error> {
+        let op = match condition {
+            PutCondition::Tag(_) => Op::PutIfMatch,
+            PutCondition::Absent => Op::Put,
+        };
+        self.enter(op, key).await?;
+        let put = self
+            .inner
+            .put_stream_generation(key, len, body, condition, generation);
+        put.await
     }
 
     async fn delete_if_match(&self, key: &str, etag: &str) -> Result<(), Error> {

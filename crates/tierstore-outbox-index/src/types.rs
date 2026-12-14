@@ -53,6 +53,10 @@ pub enum State {
     Copying,
     /// Kept as a conflict or a refusal until the operator drops it; never copied again by itself.
     Kept,
+    /// Fenced: a HEAD of its key showed an object written at a higher generation than the
+    /// record's (`docs/design/write-behind-ownership.md` 5.2). It is never copied and never
+    /// served, and is kept until the operator drops it.
+    Fenced,
 }
 
 impl fmt::Display for State {
@@ -61,6 +65,7 @@ impl fmt::Display for State {
             State::Waiting => "waiting",
             State::Copying => "copying",
             State::Kept => "kept",
+            State::Fenced => "fenced",
         })
     }
 }
@@ -76,6 +81,8 @@ pub struct Record {
     pub kind: Kind,
     /// Where it lies.
     pub location: Location,
+    /// The generation of the claim it was written under, or 0 for none.
+    pub generation: u64,
 }
 
 /// A record in the index, as [`crate::OutboxIndex::get`] shows it.
@@ -89,11 +96,13 @@ pub struct RecordView<'a> {
     pub kind: Kind,
     /// Where it lies now: in a later lane once compaction moved it.
     pub location: Location,
+    /// The generation of the claim it was written under, or 0 for none.
+    pub generation: u64,
     /// Its state.
     pub state: State,
 }
 
-/// What the outbox says of a key: its newest record that has not passed.
+/// What the outbox says of a key: its newest record that has not passed and is not fenced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lookup {
     /// A put not yet passed: the key is served from this record.
