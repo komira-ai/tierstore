@@ -66,7 +66,7 @@ use super::attach::Failure;
 use super::config::LEAST_TREE_LIST_RAM_BYTES;
 use super::core::{AttachError, Core};
 use crate::server::local_cache::fs_holders::Holder;
-use crate::server::local_cache::served::Most;
+use crate::server::local_cache::served::{Most, answer_most};
 
 /// The longest request, in bytes: a `detach-all-except` of about a thousand runs.
 const MAX_LINE: usize = 64 * 1024;
@@ -87,6 +87,9 @@ pub(super) const MOST_HOLDERS: usize = LISTED.holders;
 /// The most sources `holders` names, all holders together; the others are counted
 /// (`sources_omitted` of each holder).
 pub(super) const MOST_SOURCES: usize = LISTED.sources;
+
+// The longest answer at the bounds, its newline included, fits: the build fails otherwise.
+const _: () = assert!(answer_most(MOST_HOLDERS, MOST_SOURCES) < MAX_ANSWER);
 
 /// The most connections served at once, a thread each. A node has about 150 runs at a time and a
 /// run holds a connection only while it attaches or detaches; 256 is those and the connections of

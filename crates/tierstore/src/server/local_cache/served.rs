@@ -113,7 +113,7 @@ use tierstore_tree::{Image, ImageOptions, Recency, TouchMetrics, Tree, TreeConfi
 
 use crate::TreeDigest;
 
-pub(in crate::server) use holders::{HoldersList, Most, render_held_by_kind};
+pub(in crate::server) use holders::{HoldersList, Most, answer_most, render_held_by_kind};
 #[cfg(target_os = "linux")]
 use image::{image_error, image_file};
 #[cfg(any(target_os = "macos", test))]

@@ -1,4 +1,4 @@
-//! The store of the measurement (`server::held_bench`): the sessions each entry is held by, the
+//! The store of the measurement (`server::local_cache::held_bench`): the sessions each entry is held by, the
 //! holders its two reads find, one more session's hold and end, and the stores it cannot make.
 //!
 //! Catches: a bench whose entries are held by fewer sessions than its shape says, or by a session

@@ -41,7 +41,8 @@ pub(super) struct Ledger {
     pub(super) held: Option<Reservation>,
     /// The bytes counted to each holder: each held group once, to the holder of the lowest id
     /// that holds it ([`HeldBy::bytes`]), a holder with none left out. They sum to `held`'s
-    /// charge of `cache_disk`.
+    /// charge of `cache_disk` but after [`InProcStore::with_limits`], which drops the charge and
+    /// keeps the holds (and these bytes) as they are.
     counted: BTreeMap<HolderId, u64>,
 }
 

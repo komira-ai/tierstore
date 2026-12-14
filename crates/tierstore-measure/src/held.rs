@@ -1,5 +1,5 @@
 //! How long the reads of what each holder of the cache holds keep the in-process store's locks,
-//! on a store the size of a busy node's (`tierstore::server::held_bench::HeldBench`): the walk of
+//! on a store the size of a busy node's (`tierstore::server::local_cache::held_bench::HeldBench`): the walk of
 //! every open entry that the control socket's `holders` makes, with the store's ledger and its map
 //! of entries locked for the whole walk, and the read of the bytes the store keeps for each
 //! holder that a scrape of `/metricz` makes, with the ledger alone locked. Each read is timed
@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Serialize;
-use tierstore::server::held_bench::{GROUP_BYTES, HeldBench, Shape};
+use tierstore::server::local_cache::held_bench::{GROUP_BYTES, HeldBench, Shape};
 
 use crate::Error;
 use crate::clock::Clock;
