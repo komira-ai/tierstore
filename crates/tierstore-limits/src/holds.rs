@@ -45,7 +45,10 @@ impl Manager {
     /// cache: cells being fetched for no holder, files another process has open), read like a
     /// budget whenever it is measured: the admission limit of `resource` is lowered by it, so that
     /// what is held in use and it stay within the limit. A raise of the limit is granted to the
-    /// waiting requests it lets fit, as [`Manager::set_budget`] grants it.
+    /// waiting requests it lets fit, as [`Manager::set_budget`] grants it. A measure lower than the
+    /// last ends the back-off of the sweep of `resource` (something that could not go may go
+    /// now); one as high or higher leaves it, so that a shedder that measures it in its own pass
+    /// and frees nothing makes the sweep back off.
     pub fn set_cannot_go(&self, resource: Resource, n: u64) {
         self.shared.account(resource).set_cannot_go(n);
         self.shared.kick();
