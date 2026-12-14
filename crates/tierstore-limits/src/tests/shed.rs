@@ -425,24 +425,3 @@ fn a_shedder_that_says_what_cannot_go_and_frees_nothing_backs_off() {
     assert_eq!(disk.calls().len(), 2);
     drop(pinned);
 }
-
-/// The budget set again to the value it has (as the cache's pass sets it at every pass) leaves
-/// the sweep backing off; a budget that changes ends the back-off, and the next sweep asks the
-/// shedder again. Catches a back-off ended at every pass of the cache, so that a cache full of
-/// held groups is listed every second and its stuck flag is 0 between two passes.
-#[test]
-fn the_budget_set_to_the_value_it_has_leaves_the_sweep_backing_off() {
-    let m = cache();
-    let disk = Disk::on(&m, 0, 10);
-    let pinned = m.fixed(Charge::of(CacheDisk, 950));
-    assert_eq!(m.sweep().stuck, [CacheDisk]);
-    m.set_budget(CacheDisk, 1000);
-    assert!(m.row(CacheDisk).sweep_stuck);
-    assert_eq!(m.sweep().stuck, [CacheDisk]);
-    assert_eq!(disk.calls().len(), 1);
-    m.set_budget(CacheDisk, 990);
-    assert!(!m.row(CacheDisk).sweep_stuck);
-    assert_eq!(m.sweep().stuck, [CacheDisk]);
-    assert_eq!(disk.calls().len(), 2);
-    drop(pinned);
-}

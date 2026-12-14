@@ -124,12 +124,9 @@ impl Account {
         }
     }
 
-    /// Sets the budget; a change ends the sweep's back-off, and the value it has already does not
-    /// (the cache's pass sets its budget at every pass).
     pub(crate) fn set_budget(&self, n: u64) {
-        if self.budget.swap(n, Ordering::AcqRel) != n {
-            self.unstick();
-        }
+        self.budget.store(n, Ordering::Release);
+        self.unstick();
     }
 
     pub(crate) fn set_admit(&self, permille: u32) {

@@ -2,7 +2,7 @@
 //! `docs/design/resource-budgets.md`, step H6): the sweep from 90% and the room made inline let
 //! go of the unheld cells only, down to what the holds keep, and let go of no held group; once
 //! only held groups are left above the low mark the sweep reports `cache_disk` stuck
-//! (`tierstore_resource_sweep_stuck`) and backs off, pass after pass, until a holder ends; a new
+//! (`tierstore_resource_sweep_stuck`), pass after pass, until a holder ends; a new
 //! job's hold is refused with the numbers, or waits in the queue of the cache's bytes and is
 //! refused with them when it gives up.
 //!
@@ -92,7 +92,10 @@ fn held_whole(stack: &Stack) {
     let entry = stack.store().entry(&pack("cas/held")).unwrap();
     assert!((0..6).all(|group| entry.group_held(group)));
     let info = stack.store().entries();
-    let held = info.iter().find(|info| info.pack == pack("cas/held")).unwrap();
+    let held = info
+        .iter()
+        .find(|info| info.pack == pack("cas/held"))
+        .unwrap();
     assert_eq!(held.counts.used(), u64::from(HELD_CELLS));
     assert_eq!(held.counts.present, HELD_CELLS);
 }
@@ -105,14 +108,25 @@ async fn ninety_five_of_a_hundred(dir: &Path) -> (Stack, Arc<AtomicU64>) {
     let stack = shared(dir, &beside).await;
     let _ = written(&stack, "cas/held", HELD_CELLS);
     let _ = written(&stack, "cas/free", FREE_CELLS);
-    stack.store().entry(&pack("cas/free")).unwrap().touch(1_000, 0);
-    stack.store().entry(&pack("cas/held")).unwrap().touch(2_000, 0);
+    stack
+        .store()
+        .entry(&pack("cas/free"))
+        .unwrap()
+        .touch(1_000, 0);
+    stack
+        .store()
+        .entry(&pack("cas/held"))
+        .unwrap()
+        .touch(2_000, 0);
     let spec = EntrySpec {
         pack: pack("cas/held"),
         size: u64::from(HELD_CELLS) * MIB,
     };
     let groups = [0, 1, 2, 3, 4, 5];
-    assert_eq!(stack.store().hold_groups(HOLDER, &spec, &groups).unwrap(), 6);
+    assert_eq!(
+        stack.store().hold_groups(HOLDER, &spec, &groups).unwrap(),
+        6
+    );
     assert_eq!(row(&stack).in_use, 85 * MIB);
     (stack, beside)
 }
@@ -134,11 +148,11 @@ async fn stuck_at_85(dir: &Path) -> Stack {
 /// of down to the held amount and no further: the first pass removes the unheld pack (10 MiB) and
 /// punches no cell of a held group, though the cache is still 5 percent above the low mark, and
 /// is not stuck (it let go of something); the second pass asks the evictor once, which lets go of
-/// nothing, and reports the cache's bytes stuck, on the row and on `/metricz`; the third asks
-/// nothing (the sweep backs off) and the cache is still stuck. Catches a sweep that punches held
-/// groups to reach the low mark, one that never reports stuck because the evictor's own measure
-/// of what cannot go ends the back-off of the pass that measures it, and one whose back-off ends
-/// at every pass because the pass sets the budget it already has.
+/// nothing, and reports the cache's bytes stuck, on the row and on `/metricz`; the third (each
+/// pass sets the budget again, so the sweep looks once more) asks once, lets go of nothing, and
+/// leaves the cache stuck. Catches a sweep that punches held groups to reach the low mark, and one
+/// that never reports stuck because the evictor's own measure of what cannot go ends the back-off
+/// of the pass that measures it.
 #[tokio::test]
 async fn at_95_percent_with_85_held_the_sweep_lets_go_of_the_unheld_only_and_reports_stuck() {
     let dir = TestDir::under(std::env::temp_dir(), "tsheld-sweep-95");
@@ -161,8 +175,9 @@ async fn at_95_percent_with_85_held_the_sweep_lets_go_of_the_unheld_only_and_rep
     let metricz = stack.store().limits().render();
     assert!(metricz.contains(STUCK_LINE), "{metricz}");
 
-    assert!(stack.pass().is_some());
-    assert!(stack.take_steps().is_empty(), "the sweep backs off");
+    let report = stack.pass().unwrap();
+    assert_eq!(stack.take_steps(), shed_times(1));
+    assert_eq!((report.entries_removed, report.cells_punched), (0, 0));
     held_whole(&stack);
     assert!(row(&stack).sweep_stuck);
 }
@@ -203,7 +218,10 @@ async fn with_only_held_groups_left_room_frees_none_and_a_new_job_is_refused_wit
         size: 16 * MIB,
     };
     match stack.store().hold_groups(NEXT, &spec, &[0]) {
-        Err(EntryError::Budget { pack: refused, refusal }) => {
+        Err(EntryError::Budget {
+            pack: refused,
+            refusal,
+        }) => {
             assert_eq!(refused, pack("cas/next"));
             assert_eq!(*refusal, want(Why::Full));
             assert_eq!(
@@ -238,7 +256,11 @@ async fn with_only_held_groups_left_room_frees_none_and_a_new_job_is_refused_wit
     })
     .await;
     assert!(!job.is_finished());
-    assert_eq!(row(&stack).in_use, 85 * MIB, "the waiting job holds nothing");
+    assert_eq!(
+        row(&stack).in_use,
+        85 * MIB,
+        "the waiting job holds nothing"
+    );
     give_up.send(()).unwrap();
     let refused = job.await.unwrap().unwrap_err();
     assert_eq!(refused, want(Why::WaitedOut));

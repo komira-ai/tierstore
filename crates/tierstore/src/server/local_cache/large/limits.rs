@@ -218,16 +218,9 @@ impl DiskBudget {
     /// Ends a pass of the evictor: when the evictor let go of nothing since the last (the bytes
     /// were at or under the high mark, so nothing had to go), what it last said cannot go is
     /// said to be nothing, so that an entry stuck then and freed since (its holder ended) lowers
-    /// the held limit no longer. Not while the sweep of the cache's bytes backs off: then the
-    /// evictor was not asked because nothing changed since it measured, and its measure stands
-    /// (said to be nothing, it would raise the held limit and end the back-off, every other pass).
-    /// What it measured changes only with what ends the back-off already: a holder's end (a
-    /// release), the other process of a hand-over gone (the share), cells landing (a charge).
+    /// the held limit no longer.
     pub(super) fn end_pass(&self) {
-        if !self.measured.swap(false, Ordering::AcqRel)
-            && self.stuck.load(Ordering::Acquire) > 0
-            && !self.limits.row(Resource::CacheDisk).sweep_stuck
-        {
+        if !self.measured.swap(false, Ordering::AcqRel) && self.stuck.load(Ordering::Acquire) > 0 {
             self.cannot_go(0);
             self.measured.store(false, Ordering::Release);
         }

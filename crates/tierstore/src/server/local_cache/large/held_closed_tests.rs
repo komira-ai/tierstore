@@ -303,14 +303,12 @@ async fn what_cannot_go_is_nothing_again_after_a_pass_with_nothing_to_let_go() {
 
 /// Asserts that a pass that can remove nothing of the one closed entry, held by name, past the
 /// high mark reports the cache's bytes stuck, having asked the evictor once, and lowers the held
-/// limit by what cannot go; that the passes after it ask the evictor nothing (the sweep backs
-/// off), stay stuck and keep the held limit lowered, since nothing changed; and that once the
-/// holder ends, the next pass removes the entry and is stuck no more.
+/// limit by what cannot go; that the passes after it, each asking the evictor once more, stay
+/// stuck and keep the held limit lowered, since nothing changed; and that once the holder ends,
+/// the next pass removes the entry and is stuck no more.
 ///
-/// Catches: a sweep never reported stuck because the evictor's measure of what cannot go ends the
-/// back-off of the pass that measures it; a pass that, finding the sweep backing off, says that
-/// nothing cannot go (the held limit would rise to the whole low mark and the back-off end, every
-/// other pass).
+/// Catches: a sweep never reported stuck because the evictor's measure of what cannot go, the same
+/// at each pass, ends the back-off of the pass that measures it.
 #[tokio::test]
 async fn a_closed_entry_held_by_name_keeps_the_sweep_stuck_pass_after_pass_until_its_holder_ends() {
     use super::pass::Step::{CommitNow, Evict, RemoveClosed, TakeLock};
@@ -342,7 +340,10 @@ async fn a_closed_entry_held_by_name_keeps_the_sweep_stuck_pass_after_pass_until
 
     for _ in 0..2 {
         assert!(stack.pass().is_some());
-        assert!(stack.take_steps().is_empty(), "the sweep backs off");
+        assert_eq!(
+            stack.take_steps(),
+            [TakeLock, CommitNow, RemoveClosed, Evict]
+        );
         assert!(limits.row(CacheDisk).sweep_stuck);
         assert_eq!(limits.try_reserve(&all).unwrap_err().budget, lowered);
     }

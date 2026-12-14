@@ -372,8 +372,7 @@ impl Manager {
 
     /// Sets the budget of `resource` (before its share and its carve-outs). The room a budget
     /// change frees is granted to the waiting requests it lets fit, and every queue's head tries
-    /// again to make room. A change ends the back-off of the sweep of `resource`; the budget set
-    /// to the value it has does not.
+    /// again to make room.
     pub fn set_budget(&self, resource: Resource, n: u64) {
         self.shared.account(resource).set_budget(n);
         self.shared.check_pressure(resource);
