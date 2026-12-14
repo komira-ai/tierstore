@@ -14,8 +14,10 @@
 //! files' syncs overlap and a store of tens of thousands of entries is made in minutes; each
 //! session holds every group of each of its packs.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use tierstore_entry::StoreError;
 use tierstore_entry::inproc::InProcStore;
@@ -90,6 +92,15 @@ pub enum HeldBenchError {
     },
 }
 
+/// The error of `what` (`an open` or `a hold`) of `pack` that the store refused.
+fn refused(what: &'static str, pack: String) -> impl FnOnce(EntryError) -> HeldBenchError {
+    move |source| HeldBenchError::Entry {
+        what,
+        pack,
+        source: Box::new(source),
+    }
+}
+
 /// The pack of the entry `entry`.
 fn pack(entry: u64) -> PackId {
     PackId {
@@ -159,36 +170,34 @@ impl HeldBench {
         open_files_for(shape.descriptors().saturating_add(1_024))?;
         let store = InProcStore::new(cache, None)?;
         let next = AtomicU64::new(0);
-        let failed = std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..threads.max(1))
-                .map(|_| scope.spawn(|| open_some(&store, &shape, &next)))
-                .collect();
-            workers.into_iter().find_map(|worker| match worker.join() {
-                Ok(opened) => opened.err(),
-                Err(panic) => std::panic::resume_unwind(panic),
-            })
+        // A worker that panicked panics the scope as it ends; a refusal is kept for the caller.
+        let failed = Mutex::new(None);
+        std::thread::scope(|scope| {
+            for _ in 0..threads.max(1) {
+                scope.spawn(|| {
+                    if let Err(e) = open_some(&store, &shape, &next) {
+                        *failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(e);
+                    }
+                });
+            }
         });
-        if let Some(failed) = failed {
+        if let Some(failed) = failed.into_inner().unwrap_or_else(PoisonError::into_inner) {
             return Err(failed);
         }
-        let mut packs = vec![Vec::new(); usize::try_from(shape.sessions).unwrap_or(0)];
         let all_groups: Vec<u32> = (0..shape.groups).collect();
+        let mut packs: BTreeMap<u64, Vec<_>> = BTreeMap::new();
         for entry in 0..shape.entries {
             for session in shape.sessions_of(entry) {
-                if let Some(held) = usize::try_from(session).ok().and_then(|i| packs.get_mut(i)) {
-                    held.push((spec(&shape, entry), all_groups.clone()));
-                }
+                let held = packs.entry(session).or_default();
+                held.push((spec(&shape, entry), all_groups.clone()));
             }
         }
-        for (session, held) in (0u64..).zip(&packs) {
+        for (session, held) in &packs {
             let paid = store.limits().empty_reservation();
+            let pack = format!("the {} packs of session {session}", held.len());
             store
-                .hold_tree(HolderId(session), held, paid)
-                .map_err(|source| HeldBenchError::Entry {
-                    what: "a hold",
-                    pack: format!("the {} packs of session {session}", held.len()),
-                    source: Box::new(source),
-                })?;
+                .hold_tree(HolderId(*session), held, paid)
+                .map_err(refused("a hold", pack))?;
         }
         Ok(Self { store, shape })
     }
@@ -224,14 +233,11 @@ impl HeldBench {
             .map(|entry| (spec(&self.shape, entry), groups.clone()))
             .collect();
         let paid = self.store.limits().empty_reservation();
+        let pack = format!("the {} packs of the late session", held.len());
         self.store
             .hold_tree(HolderId(LATE), &held, paid)
             .map(drop)
-            .map_err(|source| HeldBenchError::Entry {
-                what: "a hold",
-                pack: format!("the {} packs of the late session", held.len()),
-                source: Box::new(source),
-            })
+            .map_err(refused("a hold", pack))
     }
 
     /// The end of that session on the first `packs` entries, as a mount's end ends its holds. How
@@ -251,11 +257,8 @@ fn open_some(store: &InProcStore, shape: &Shape, next: &AtomicU64) -> Result<(),
             return Ok(());
         }
         let spec = spec(shape, entry);
-        drop(store.open(&spec).map_err(|source| HeldBenchError::Entry {
-            what: "an open",
-            pack: spec.pack.key.0.clone(),
-            source: Box::new(source),
-        })?);
+        let pack = spec.pack.key.0.clone();
+        drop(store.open(&spec).map_err(refused("an open", pack))?);
     }
 }
 
