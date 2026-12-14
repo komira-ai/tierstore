@@ -25,6 +25,9 @@ struct Disk {
     most: AtomicUsize,
     calls: Mutex<Vec<(Resource, u64)>>,
     hook: Mutex<Option<Hook>>,
+    /// What it says cannot go at each ask, as the cache's evictor measures it
+    /// ([`Manager::set_cannot_go`]); none: it says nothing.
+    cannot_go: Mutex<Option<u64>>,
 }
 
 impl Disk {
@@ -37,6 +40,7 @@ impl Disk {
             most: AtomicUsize::new(usize::MAX),
             calls: Mutex::new(Vec::new()),
             hook: Mutex::new(None),
+            cannot_go: Mutex::new(None),
         });
         disk.add(n, bytes);
         m.shed_with(CacheDisk, weak(&disk));
@@ -63,6 +67,9 @@ impl Shedder for Disk {
         let hook = self.hook.lock().unwrap().take();
         if let Some(hook) = hook {
             hook();
+        }
+        if let Some(n) = *self.cannot_go.lock().unwrap() {
+            self.m.set_cannot_go(resource, n);
         }
         let answer = *self.answer.lock().unwrap();
         if answer != LetGo::Gone {
@@ -391,4 +398,51 @@ fn a_reservation_on_an_account_of_holds_has_the_room_its_bytes_lack_made_first()
     assert_eq!(disk.calls(), [(CacheDisk, 900)]);
     assert_eq!((held(&m, CacheDisk), m.row(CacheDisk).in_use), (1000, 120));
     drop((fits, reserved));
+}
+
+/// A shedder that, like the cache's evictor, says at each ask what it cannot let go of, and frees
+/// nothing, makes the sweep back off all the same: the sweep reports it stuck, and the next does
+/// not ask it. What cannot go said lower again ends the back-off (something that could not go may
+/// go now): the next sweep asks once more, the shedder says it higher again, and the sweep backs
+/// off again. Catches a back-off ended by the measure the shedder makes in the pass it backs off
+/// from (a cache full of held groups would never be reported stuck, and would be listed at every
+/// sweep), and a lowered measure that leaves the sweep backing off.
+#[test]
+fn a_shedder_that_says_what_cannot_go_and_frees_nothing_backs_off() {
+    let m = holds();
+    let disk = Disk::on(&m, 0, 10);
+    *disk.cannot_go.lock().unwrap() = Some(30);
+    let pinned = m.fixed(Charge::of(CacheDisk, 950));
+    assert_eq!(m.sweep().stuck, [CacheDisk]);
+    assert!(m.row(CacheDisk).sweep_stuck);
+    assert_eq!(m.sweep().stuck, [CacheDisk]);
+    assert_eq!(disk.calls().len(), 1);
+    m.set_cannot_go(CacheDisk, 20);
+    assert!(!m.row(CacheDisk).sweep_stuck);
+    assert_eq!(m.sweep().stuck, [CacheDisk]);
+    assert_eq!(disk.calls().len(), 2);
+    assert_eq!(m.sweep().stuck, [CacheDisk]);
+    assert_eq!(disk.calls().len(), 2);
+    drop(pinned);
+}
+
+/// The budget set again to the value it has (as the cache's pass sets it at every pass) leaves
+/// the sweep backing off; a budget that changes ends the back-off, and the next sweep asks the
+/// shedder again. Catches a back-off ended at every pass of the cache, so that a cache full of
+/// held groups is listed every second and its stuck flag is 0 between two passes.
+#[test]
+fn the_budget_set_to_the_value_it_has_leaves_the_sweep_backing_off() {
+    let m = cache();
+    let disk = Disk::on(&m, 0, 10);
+    let pinned = m.fixed(Charge::of(CacheDisk, 950));
+    assert_eq!(m.sweep().stuck, [CacheDisk]);
+    m.set_budget(CacheDisk, 1000);
+    assert!(m.row(CacheDisk).sweep_stuck);
+    assert_eq!(m.sweep().stuck, [CacheDisk]);
+    assert_eq!(disk.calls().len(), 1);
+    m.set_budget(CacheDisk, 990);
+    assert!(!m.row(CacheDisk).sweep_stuck);
+    assert_eq!(m.sweep().stuck, [CacheDisk]);
+    assert_eq!(disk.calls().len(), 2);
+    drop(pinned);
 }
