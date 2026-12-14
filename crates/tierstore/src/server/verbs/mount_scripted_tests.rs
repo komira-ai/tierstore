@@ -402,7 +402,10 @@ async fn a_placement_again_that_is_refused_ends_the_mount_with_the_refusal() {
     );
     assert_eq!(
         fake.calls(),
-        [Call::Bind(DIR.into(), at.clone()), Call::Unmount(at.clone())]
+        [
+            Call::Bind(DIR.into(), at.clone()),
+            Call::Unmount(at.clone())
+        ]
     );
     let shown = at.display();
     assert_eq!(
