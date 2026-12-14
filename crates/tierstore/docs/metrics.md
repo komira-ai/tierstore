@@ -818,7 +818,11 @@ limit waits in the manager's queue or is refused with the manager's refusal,
 `admission_refusals_total{reason="budget"}`. `tierstore_resource_held_bytes_by_kind` splits that in
 use by the kind of holder: `session`, a tree's session, and `other`, a holder no session
 registered; each group is counted once, to the holder of the lowest id that holds it, so the kinds
-sum to the in use, but for a mount between its admission and its holds. No label names a holder:
+sum to the in use, but for a mount between its admission and its holds. The store keeps each
+holder's bytes as its holds change (each hold, and each end of holds, recounts the packs it
+touches), so a scrape reads them with the budget's ledger locked for a copy of one number per
+holder and walks no entry of the cache; the walk of every open entry, with the map of entries
+locked, is made only by the control socket's `holders`. No label names a holder:
 the control socket's `holders` lists them, each with its tree, its sources, its bytes and its age
 (see [the control socket](operations.md#the-virtual-build-file-system)).
 
