@@ -8,16 +8,10 @@ use super::claims_upstream::keys_of;
 use super::model::Model;
 use super::owner_reads::{LATER, PREFIX, SEGMENT, claim_body, path_of, segment};
 use super::*;
-use crate::rig::{Call, Member, Rig as _, Target};
+use crate::rig::{Call, Member, Target};
 
 async fn against(case: Case, model: &mut Model) -> Outcome {
     run(case, model, &Params::defaults()).await
-}
-
-fn failed_with(out: &Outcome, start: &str) -> bool {
-    out.failures
-        .iter()
-        .any(|failure| failure.starts_with(start))
 }
 
 /// Asserts the names and the shape of the two cases: they are named in the run that selects them,

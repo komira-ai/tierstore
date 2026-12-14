@@ -69,7 +69,7 @@ impl ClaimCache {
         if entries.len() >= self.most && !entries.contains_key(prefix) {
             let oldest = entries.iter().min_by_key(|(_, entry)| entry.at);
             let oldest = oldest.map(|(prefix, _)| prefix.clone());
-            for prefix in oldest {
+            if let Some(prefix) = oldest {
                 entries.remove(&prefix);
             }
         }

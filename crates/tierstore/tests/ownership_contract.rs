@@ -13,7 +13,9 @@
     reason = "an integration test: a failed unwrap or expect is the failure it reports"
 )]
 
+#[path = "ownership_contract/schedule.rs"]
 mod schedule;
+#[path = "ownership_contract/world.rs"]
 mod world;
 
 use schedule::{NODES, PREFIXES, Rule, Run, Stats, THRESHOLD_MS};
