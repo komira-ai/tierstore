@@ -384,8 +384,13 @@ impl Run {
             let Some(node) = world.node(target) else {
                 continue;
             };
+            let what = format!(
+                "seed {} step {step}: the put of {key} (create-only {create_only}) to node {target}, \
+                 its link to the store cut {}",
+                self.seed, self.store_cut[target]
+            );
             let reply = world
-                .drive("a put", put(node, &key, create_only, &body))
+                .drive(&what, put(node, &key, create_only, &body))
                 .await;
             let Some(level) = answered_at(&reply) else {
                 continue;

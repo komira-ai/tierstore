@@ -221,7 +221,10 @@ async fn writers_node_loads_and_two_nodes_never_both_answer_a_put_of_one_key_bef
     world.cut_store(0, true);
     let (shared, held) = (format!("{prefix}k1"), format!("{prefix}k2"));
     let first = world
-        .drive("a put", put(a, &shared, true, b"one key, one set of bytes"))
+        .drive(
+            "A's put of k1 at disk, its link cut",
+            put(a, &shared, true, b"one key, one set of bytes"),
+        )
         .await;
     assert_eq!(
         answered_at(&first).as_deref(),
@@ -235,7 +238,10 @@ async fn writers_node_loads_and_two_nodes_never_both_answer_a_put_of_one_key_bef
         "the store has not got it"
     );
     let second = world
-        .drive("a put", put(b, &shared, true, b"one key, one set of bytes"))
+        .drive(
+            "B's put of k1, which it holds no claim of",
+            put(b, &shared, true, b"one key, one set of bytes"),
+        )
         .await;
     assert_eq!(
         answered_at(&second).as_deref(),
@@ -249,7 +255,10 @@ async fn writers_node_loads_and_two_nodes_never_both_answer_a_put_of_one_key_bef
     );
 
     let kept = world
-        .drive("a put", put(a, &held, true, b"only on A"))
+        .drive(
+            "A's put of k2 at disk, its link cut",
+            put(a, &held, true, b"only on A"),
+        )
         .await;
     assert_eq!(
         answered_at(&kept).as_deref(),
@@ -283,7 +292,10 @@ async fn writers_node_loads_and_two_nodes_never_both_answer_a_put_of_one_key_bef
     assert_eq!(moved.status, 200, "{}", moved.text());
     let (late, new) = (format!("{prefix}k3"), format!("{prefix}k4"));
     let old_owner = world
-        .drive("a put", put(a, &late, true, b"after the move"))
+        .drive(
+            "A's put of k3 after it released",
+            put(a, &late, true, b"after the move"),
+        )
         .await;
     assert_ne!(
         answered_at(&old_owner).as_deref(),
@@ -292,7 +304,10 @@ async fn writers_node_loads_and_two_nodes_never_both_answer_a_put_of_one_key_bef
         old_owner.text()
     );
     let new_owner = world
-        .drive("a put", put(b, &new, true, b"after the move"))
+        .drive(
+            "B's put of k4 after its claim",
+            put(b, &new, true, b"after the move"),
+        )
         .await;
     assert_eq!(
         answered_at(&new_owner).as_deref(),
