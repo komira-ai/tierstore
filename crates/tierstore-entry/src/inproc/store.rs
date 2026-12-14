@@ -233,8 +233,9 @@ pub struct InProcStore {
     beyond_pool: AtomicU64,
     /// What the entries are charged on ([`InProcStore::with_limits`]).
     limits: Limits,
-    /// The charge of the held groups, and the turn of the holds (`store_charged.rs`).
-    charged: Mutex<Option<Reservation>>,
+    /// The charge of the held groups and the bytes counted to each holder: the turn of the holds
+    /// (`store_charged.rs`).
+    charged: Mutex<charged::Ledger>,
     /// What of the held groups was on disk at the last measure (`store_charged.rs`).
     present: AtomicU64,
     #[cfg(test)]
@@ -267,7 +268,7 @@ impl InProcStore {
             refused: AtomicU64::new(0),
             beyond_pool: AtomicU64::new(0),
             limits,
-            charged: Mutex::new(None),
+            charged: Mutex::new(charged::Ledger::default()),
             present: AtomicU64::new(0),
             #[cfg(test)]
             hooks: FoldHooks::default(),
@@ -287,7 +288,7 @@ impl InProcStore {
     pub fn with_limits(mut self, manager: Manager) -> Self {
         self.map.lock().closed.charge_on(manager.clone());
         self.limits = Limits::new(manager, &self.map);
-        *lock(&self.charged) = None;
+        lock(&self.charged).held = None;
         self
     }
 
@@ -555,11 +556,21 @@ impl InProcStore {
 
     /// Forgets `holder` on the entry `e`, which a drop of the holder visits; whether the entry
     /// had a region or a hold of it. Adds to `freed` the bytes of the groups whose last holder it
-    /// was.
-    fn forget(&self, e: &InProcEntry, holder: HolderId, freed: &mut u64) -> bool {
+    /// was, and moves in `ledger` what is counted to the holders of the groups it held.
+    fn forget(
+        &self,
+        ledger: &mut charged::Ledger,
+        e: &InProcEntry,
+        holder: HolderId,
+        freed: &mut u64,
+    ) -> bool {
         #[cfg(test)]
         self.hooks.saw(Step::Forgets(e.pack().clone()));
+        let before = e.holds_groups(holder).then(|| charged::held_by_entry(e));
         let (had, groups) = e.release_holder(holder);
+        if let Some(before) = before {
+            ledger.shift(&before, &charged::held_by_entry(e));
+        }
         *freed = freed.saturating_add(groups_bytes(e.size(), &groups));
         had
     }
@@ -904,7 +915,10 @@ impl EntryStore for InProcStore {
         let mut ledger = lock(&self.charged);
         let (entries, not_open, mut freed) = {
             let mut map = self.map.lock();
+            let by_name = map.held.named.packs_of(holder);
+            let before = charged::held_by_name(&map, &by_name);
             let (not_open, freed) = map.held.release(holder);
+            ledger.shift(&before, &charged::held_by_name(&map, &by_name));
             (
                 map.open.values().cloned().collect::<Vec<_>>(),
                 not_open,
@@ -914,10 +928,10 @@ impl EntryStore for InProcStore {
         // One entry per pack; a store does not hold 2^32 of them.
         let open = entries
             .iter()
-            .filter(|e| self.forget(e, holder, &mut freed))
+            .filter(|e| self.forget(&mut ledger, e, holder, &mut freed))
             .count() as u32;
         self.measure_under(&self.map.lock());
-        Self::release_held(&mut ledger, freed);
+        ledger.release(freed);
         drop(ledger);
         // An entry the holder let go of may be what a mount that waits for room lacks.
         self.limits.manager.0.note_unused();
@@ -938,16 +952,18 @@ impl EntryStore for InProcStore {
         let mut ledger = lock(&self.charged);
         let released = {
             let mut map = self.map.lock();
+            let before = charged::held_by_name(&map, packs);
             let by_name = map.held.named.release_on(holder, packs);
+            ledger.shift(&before, &charged::held_by_name(&map, packs));
             let mut freed = by_name.iter().map(Released::bytes).sum::<u64>();
             let released = packs
                 .iter()
                 .filter_map(|pack| map.open.get(pack))
-                .filter(|e| self.forget(e, holder, &mut freed))
+                .filter(|e| self.forget(&mut ledger, e, holder, &mut freed))
                 .count();
             // Measured before the ledger gives the bytes back, as `drop_holder` does.
             self.measure_under(&map);
-            Self::release_held(&mut ledger, freed);
+            ledger.release(freed);
             // At most one entry per pack named; a mount does not open 2^32 packs.
             (released as u32).saturating_add(by_name.len() as u32)
         };

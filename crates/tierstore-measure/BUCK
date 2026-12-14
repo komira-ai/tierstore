@@ -13,3 +13,23 @@ ts_measure_run(
     nonce = read_config("ts_measure", "nonce", ""),
     verb = "ack",
 )
+
+# The time the reads of what each holder of the cache holds keep the in-process store's locks (`ts-measure held`): the walk of the control
+# socket's `holders` and the read of a scrape of `/metricz`, on a store of 12,000 open entries (the most a node was read holding in a burst,
+# crates/tierstore/docs/limits.md) and of 57,000, each held by 8 of 200 sessions. In no aggregate; run each by hand with a new nonce:
+#   buck2 build -c ts_measure.nonce=<n> //crates/tierstore-measure:held_12k --out <dir>
+ts_measure_run(
+    name = "held_12k",
+    args = ["--entries", "12000"],
+    bins = ":release",
+    nonce = read_config("ts_measure", "nonce", ""),
+    verb = "held",
+)
+
+ts_measure_run(
+    name = "held_57k",
+    args = ["--entries", "57000"],
+    bins = ":release",
+    nonce = read_config("ts_measure", "nonce", ""),
+    verb = "held",
+)
