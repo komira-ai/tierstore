@@ -131,13 +131,14 @@ async fn the_bucket_is_made_and_a_write_and_a_delete_are_answered() {
     let mut process = waiting(&address, dir.path());
     let made = prepare_bucket(&address, &mut process, Stopwatch::start(), WEED_WAIT).await;
     assert_eq!(made, Ok(()));
+    // The fake records each request with its query, empty here.
     let seen = s3.requests();
     assert!(
-        seen.contains(&"PUT /cas/ready-check".to_owned()),
+        seen.contains(&"PUT /cas/ready-check?".to_owned()),
         "{seen:?}"
     );
     assert!(
-        seen.contains(&"DELETE /cas/ready-check".to_owned()),
+        seen.contains(&"DELETE /cas/ready-check?".to_owned()),
         "{seen:?}"
     );
     drop(process.kill());

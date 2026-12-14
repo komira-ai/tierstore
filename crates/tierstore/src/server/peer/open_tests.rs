@@ -71,7 +71,7 @@ async fn open_fails_for_an_unreadable_key_and_an_address_in_use() {
         ..PeerSettings::default()
     };
     let why = words(open(&mut settings).await.err().expect("an error"));
-    assert!(why.contains("local_cache.outbox.peer_key"), "{why}");
+    assert!(why.contains("local_cache.outbox.peer_key_file"), "{why}");
     assert!(why.contains(missing.to_str().unwrap()), "{why}");
 
     let plain = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

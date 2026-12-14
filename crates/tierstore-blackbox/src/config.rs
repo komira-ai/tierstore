@@ -57,8 +57,8 @@ pub(crate) struct Paths {
     pub logs: PathBuf,
     /// `local_cache.outbox.path`, of a node that writes behind.
     pub outbox: PathBuf,
-    /// `local_cache.outbox.peer_key`, the peer key's file.
-    pub peer_key: PathBuf,
+    /// `local_cache.outbox.peer_key_file`, the peer key's file.
+    pub peer_key_file: PathBuf,
 }
 
 impl Paths {
@@ -72,7 +72,7 @@ impl Paths {
             mountpoint: dir.join("fs"),
             logs: dir.join("logs"),
             outbox: dir.join("outbox"),
-            peer_key: dir.join("peer.key"),
+            peer_key_file: dir.join("peer.key"),
         }
     }
 }
@@ -110,7 +110,7 @@ impl Ownership {
         let peers = if self.peers {
             format!(
                 "peer_listen  = \"127.0.0.1:0\"\npeer_key     = \"{}\"\n",
-                paths.peer_key.display()
+                paths.peer_key_file.display()
             )
         } else {
             String::new()
@@ -319,7 +319,7 @@ cache  = true
         secret(&paths.dir.join("upstream.key"), UPSTREAM_KEY)?;
         if self.ownership.is_some_and(|own| own.peers) {
             secret(
-                &paths.peer_key,
+                &paths.peer_key_file,
                 &format!("{}\n{}\n", PEER_KEY.0, PEER_KEY.1),
             )?;
         }

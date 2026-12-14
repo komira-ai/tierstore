@@ -192,7 +192,7 @@ path         = "{dir}/outbox"
 budget       = 1073741824
 state_prefix = "{STATE_PREFIX}"
 peer_listen  = "127.0.0.1:0"
-peer_key     = "{dir}/{PEER_KEY_FILE}"
+peer_key_file = "{dir}/{PEER_KEY_FILE}"
 
 [cold_store]
 kind = "memory"

@@ -20,7 +20,7 @@
 //! earlier_max  = 8                 # the earlier claimants a claim object lists (left out: 8)
 //! peer_listen  = "192.0.2.10:9100" # where the node serves the peer channel (left out: it serves none)
 //! peer_advertise = "192.0.2.10:9100" # the address written in its claim objects (left out: the bound address)
-//! peer_key     = "/etc/tierstore/peer-key" # the key file the peer channel is signed with
+//! peer_key_file = "/etc/tierstore/peer-key" # the key file the peer channel is signed with
 //! peer_read_wait = "1s"            # the most a read waits for the nodes it asks (left out: 1s)
 //! claim_cache  = "1s"              # how long a claim object read for such a read is kept (left out: 1s)
 //!
@@ -67,11 +67,11 @@
 //!
 //! The peer channel (`docs/design/write-behind-ownership.md` 9; `server::peer`) is
 //! `peer_listen`, a socket address `ip:port` the node serves it at (port 0: the system picks one),
-//! `peer_key`, the path of the key file every node of a cluster signs it with, `peer_advertise`,
+//! `peer_key_file`, the path of the key file every node of a cluster signs it with, `peer_advertise`,
 //! the `host:port` the node writes as its `peer` in its claim objects (left out: the address
 //! `peer_listen` is bound to), `peer_read_wait` and `claim_cache`, durations above zero (1 s each).
-//! `peer_listen` needs `peer_key`, `peer_advertise` needs `peer_listen`, and a `peer_listen` with
-//! an unspecified address (`0.0.0.0`, `::`) needs `peer_advertise`; `peer_key` alone makes a node
+//! `peer_listen` needs `peer_key_file`, `peer_advertise` needs `peer_listen`, and a `peer_listen` with
+//! an unspecified address (`0.0.0.0`, `::`) needs `peer_advertise`; `peer_key_file` alone makes a node
 //! that asks other nodes and serves none.
 
 use std::net::SocketAddr;
@@ -156,7 +156,7 @@ pub(in crate::server) struct OutboxTable {
     pub peer_advertise: Option<String>,
     /// The key file the peer channel is signed with, the same on every node of a cluster.
     #[serde(default)]
-    pub peer_key: Option<PathBuf>,
+    pub peer_key_file: Option<PathBuf>,
     /// The most a read waits for the nodes it asks (`1s` if left out).
     #[serde(default)]
     pub peer_read_wait: Option<Dur>,
@@ -404,7 +404,7 @@ fn is_host_port(text: &str) -> bool {
 }
 
 /// The settings of the peer channel that the keys of `outbox` give (see the module): the rules
-/// between `peer_listen`, `peer_advertise` and `peer_key`, and the two durations above zero.
+/// between `peer_listen`, `peer_advertise` and `peer_key_file`, and the two durations above zero.
 fn check_peer(outbox: &OutboxTable) -> Result<PeerSettings, ConfigError> {
     let mut peer = PeerSettings::default();
     let listen = format!("{OUTBOX}.peer_listen");
@@ -412,8 +412,8 @@ fn check_peer(outbox: &OutboxTable) -> Result<PeerSettings, ConfigError> {
     if let Some(text) = &outbox.peer_listen {
         let why = "must be a socket address, ip:port (port 0 lets the system pick one)";
         let addr: SocketAddr = text.parse().map_err(|_| invalid(&listen, why))?;
-        if outbox.peer_key.is_none() {
-            let why = "needs peer_key: the peer channel is signed with it";
+        if outbox.peer_key_file.is_none() {
+            let why = "needs peer_key_file: the peer channel is signed with it";
             return Err(invalid(&listen, why));
         }
         peer.listen = Some(addr);
@@ -437,7 +437,7 @@ fn check_peer(outbox: &OutboxTable) -> Result<PeerSettings, ConfigError> {
         }
         _ => peer.advertise.clone_from(&outbox.peer_advertise),
     }
-    peer.key_file.clone_from(&outbox.peer_key);
+    peer.key_file.clone_from(&outbox.peer_key_file);
     if let Some(Dur(wait)) = outbox.peer_read_wait {
         if wait.is_zero() {
             let why = "must be above zero: a read waits this long for the nodes it asks";

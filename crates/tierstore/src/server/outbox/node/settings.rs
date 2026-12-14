@@ -53,7 +53,7 @@ pub(crate) struct OutboxSettings {
     pub(crate) peer: PeerSettings,
 }
 
-/// The settings of the peer channel (`peer_listen`, `peer_advertise`, `peer_key`,
+/// The settings of the peer channel (`peer_listen`, `peer_advertise`, `peer_key_file`,
 /// `peer_read_wait` and `claim_cache` of `[local_cache.outbox]`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PeerSettings {

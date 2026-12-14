@@ -11,7 +11,7 @@
 //!   cache that loses its lock stops the outbox for the rest of the process, and writes no floor
 //!   and removes no lane file from then on (`Outbox::lose`). An outbox whose open ends after the
 //!   cache let its lock go is not attached (`LocalCache::attach_outbox`).
-//! - The peer channel of the settings (`peer_listen`, `peer_key`; `server::peer`) is opened with
+//! - The peer channel of the settings (`peer_listen`, `peer_key_file`; `server::peer`) is opened with
 //!   the outbox (its key file read, its socket bound with `SO_REUSEPORT`, so that the process that
 //!   takes the lock at a hand-over can bind the address while the one before still holds it) and
 //!   served while the outbox runs: it closes when the run ends, at a stop, a hand-over or a lost

@@ -13,13 +13,13 @@ fn tombstone() -> Slot {
 }
 
 fn is(verdict: Option<Verdict>, name: &str) -> bool {
-    match (verdict, name) {
-        (Some(Verdict::Nothing), "nothing") => true,
-        (Some(Verdict::Unreachable), "unreachable") => true,
-        (Some(Verdict::Tombstone), "tombstone") => true,
-        (None, "undecided") => true,
-        _ => false,
-    }
+    matches!(
+        (verdict, name),
+        (Some(Verdict::Nothing), "nothing")
+            | (Some(Verdict::Unreachable), "unreachable")
+            | (Some(Verdict::Tombstone), "tombstone")
+            | (None, "undecided")
+    )
 }
 
 /// Asserts that a decisive answer at a rank waits for every rank before it, and decides as soon

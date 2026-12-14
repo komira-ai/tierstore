@@ -393,7 +393,7 @@ fn an_outbox_needs_write_through_a_path_apart_from_the_cache_and_a_budget() {
 /// Asserts the warnings of a file with the new keys: this release knows `ack`, `writers` and
 /// `order` of a policy, `upstream_level` and the table `[local_cache.outbox]` with its `path`,
 /// `budget`, `barrier_wait`, `state_prefix`, `report_interval`, `report_keys` and the keys of the peer
-/// channel (`peer_listen`, `peer_advertise`, `peer_key`, `peer_read_wait`, `claim_cache`), and names a key
+/// channel (`peer_listen`, `peer_advertise`, `peer_key_file`, `peer_read_wait`, `claim_cache`), and names a key
 /// of that table it does not know by its table, once.
 #[test]
 fn a_key_of_the_outbox_this_release_does_not_know_is_named_by_its_table() {
@@ -414,7 +414,7 @@ fn a_key_of_the_outbox_this_release_does_not_know_is_named_by_its_table() {
 }
 
 /// Asserts the keys of the peer channel of `[local_cache.outbox]`: left out, no channel and waits
-/// of one second; given, the values written; `peer_key` alone loads (a node that asks and does not
+/// of one second; given, the values written; `peer_key_file` alone loads (a node that asks and does not
 /// serve); and each rule between the keys is a refusal that names the key.
 #[test]
 fn the_peer_channel_keys_are_read_and_refused_out_of_shape() {
@@ -434,7 +434,7 @@ fn the_peer_channel_keys_are_read_and_refused_out_of_shape() {
         (Duration::from_secs(1), Duration::from_secs(1))
     );
 
-    let keyed = peer("peer_key = \"/k\"").unwrap();
+    let keyed = peer("peer_key_file = \"/k\"").unwrap();
     assert_eq!(keyed.key_file.as_deref(), Some(std::path::Path::new("/k")));
     assert_eq!(keyed.listen, None);
 
@@ -455,7 +455,7 @@ fn the_peer_channel_keys_are_read_and_refused_out_of_shape() {
         ),
         (
             "peer_listen = \"127.0.0.1:0\"",
-            "local_cache.outbox.peer_listen: needs peer_key: the peer channel is signed with it",
+            "local_cache.outbox.peer_listen: needs peer_key_file: the peer channel is signed with it",
         ),
         (
             "peer_advertise = \"h:1\"",

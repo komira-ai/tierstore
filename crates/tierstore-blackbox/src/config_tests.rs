@@ -281,7 +281,7 @@ path         = "/s/wb/outbox"
 budget       = "16MiB"
 state_prefix = "state/"
 peer_listen  = "127.0.0.1:0"
-peer_key     = "/s/wb/peer.key"
+peer_key_file = "/s/wb/peer.key"
 
 [cold_store]
 kind             = "s3"
@@ -324,10 +324,10 @@ fn the_peer_key_file_is_written_for_a_node_that_has_the_peer_channel() {
     let paths = Paths::of(&dir.path().join("peers"));
     node.write(&paths).unwrap();
     assert_eq!(
-        std::fs::read_to_string(&paths.peer_key).unwrap(),
+        std::fs::read_to_string(&paths.peer_key_file).unwrap(),
         "blackbox-peer\nblackbox-peer-secret-of-the-test\n"
     );
-    let mode = std::fs::metadata(&paths.peer_key)
+    let mode = std::fs::metadata(&paths.peer_key_file)
         .unwrap()
         .permissions()
         .mode();
@@ -335,7 +335,7 @@ fn the_peer_key_file_is_written_for_a_node_that_has_the_peer_channel() {
     node.ownership = Some(Ownership { peers: false });
     let alone = Paths::of(&dir.path().join("alone"));
     node.write(&alone).unwrap();
-    assert!(!alone.peer_key.exists());
+    assert!(!alone.peer_key_file.exists());
     assert_eq!(UPSTREAM_KEY, format!("{}\n{}\n", UPSTREAM.0, UPSTREAM.1));
     assert_eq!(paths.outbox, dir.path().join("peers/outbox"));
 }

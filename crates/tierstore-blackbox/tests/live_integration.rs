@@ -461,7 +461,10 @@ async fn a_call_goes_to_the_node_or_the_upstream_it_names() {
     });
     let mut live = Live::start(own, stand_in(dir.path(), &[])).await.unwrap();
     let file = std::fs::read_to_string(dir.path().join("b").join("node.toml")).unwrap();
-    assert!(file.contains("writers = \"node\""), "{file}");
+    let writers = file
+        .lines()
+        .any(|line| line.split_whitespace().collect::<String>() == "writers=\"node\"");
+    assert!(writers, "{file}");
     assert!(dir.path().join("b").join("peer.key").exists());
     let (a, b) = (Target::Node(Member::A), Target::Node(Member::B));
     let put = Call::put("/cas/wb/k", b"bytes".to_vec());

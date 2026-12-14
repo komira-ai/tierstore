@@ -4,7 +4,7 @@
 //! - **Serving** ([`serve`]). A node with `peer_listen` serves `GET` and `HEAD` of
 //!   `/_tierstore/v1/peer/<key>` (the key percent-encoded as SigV4 encodes a path segment, `/`
 //!   included) on a socket bound when its outbox opens ([`open`]) and served for as long as the
-//!   outbox runs. A request is checked as an S3 request is, against the key file `peer_key`: one
+//!   outbox runs. A request is checked as an S3 request is, against the key file `peer_key_file`: one
 //!   with no signature, or another key's, is `403`. The answer comes from the outbox of the
 //!   process that holds the cache lock and from nothing else (never the cache, never the upstream,
 //!   never another peer): a live record is `200`, `206` or `416` with the headers the front gives
@@ -54,7 +54,7 @@ pub(crate) const PATH: &str = "/_tierstore/v1/peer/";
 pub(crate) const ANSWER: &str = "x-tierstore-peer";
 
 /// The name the key file of the channel goes by in what the node says of it.
-const KEY_FLAG: &str = "local_cache.outbox.peer_key";
+const KEY_FLAG: &str = "local_cache.outbox.peer_key_file";
 
 /// The region of the credential scope the channel is signed for.
 pub(crate) const REGION: &str = "us-east-1";

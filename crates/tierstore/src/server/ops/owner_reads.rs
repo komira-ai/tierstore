@@ -4,7 +4,7 @@
 //! A `GET` or `HEAD` whose key neither the cache nor the upstream has, under a prefix open to
 //! write-behind with claim segments, asks the nodes that hold or held the claim of the key's
 //! claimable prefix (`Server::read_claimants`), when the node has an outbox with a
-//! `state_prefix` and a `peer_key`; a node without either asks no one and counts nothing. The
+//! `state_prefix` and a `peer_key_file`; a node without either asks no one and counts nothing. The
 //! claim object of the prefix is read from the upstream and kept for `claim_cache`
 //! (`Peers::claim_of`), the read and the asks within one `peer_read_wait`; its current claimant and the earlier ones it lists (at most
 //! `earlier_max`) are asked over the peer channel, leaving out this node and every entry with no
