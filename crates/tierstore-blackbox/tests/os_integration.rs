@@ -165,10 +165,22 @@ fn a_program_started_at_an_address_has_it_and_no_start_line() {
         Process::start_at(fake(&control), "fake-s3", dir.path(), "127.0.0.1:9").unwrap();
     assert_eq!(process.listen(), "127.0.0.1:9");
     assert_eq!(process.line(), "");
-    assert!(process.alive());
+    // Nothing waited for the program: its log has its start line once it serves, and its
+    // control socket is there from then on.
+    let log = dir.path().join("fake-s3.out");
+    let printed = || std::fs::read_to_string(&log).unwrap_or_default();
+    let mut looks = 0;
+    while !printed().ends_with('\n') {
+        looks += 1;
+        assert!(looks < 6000, "fake-s3 printed nothing: {}", printed());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        printed().starts_with("fake-s3 listen=127.0.0.1:"),
+        "{}",
+        printed()
+    );
     stop(&control, &mut process);
-    let out = std::fs::read_to_string(dir.path().join("fake-s3.out")).unwrap();
-    assert!(out.starts_with("fake-s3 listen=127.0.0.1:"), "{out}");
 
     let missing = Command::new(dir.path().join("no-such-program"));
     let refused = Process::start_at(missing, "none", dir.path(), "127.0.0.1:9")
