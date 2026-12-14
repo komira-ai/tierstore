@@ -327,7 +327,10 @@ fn the_peer_key_file_is_written_for_a_node_that_has_the_peer_channel() {
         std::fs::read_to_string(&paths.peer_key).unwrap(),
         "blackbox-peer\nblackbox-peer-secret-of-the-test\n"
     );
-    let mode = std::fs::metadata(&paths.peer_key).unwrap().permissions().mode();
+    let mode = std::fs::metadata(&paths.peer_key)
+        .unwrap()
+        .permissions()
+        .mode();
     assert_eq!(mode & 0o777, 0o600);
     node.ownership = Some(Ownership { peers: false });
     let alone = Paths::of(&dir.path().join("alone"));

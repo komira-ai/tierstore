@@ -94,7 +94,11 @@ fn reply(status: u16, body: &str) -> Reply {
 fn generation_of(body: &[u8]) -> u64 {
     let text = String::from_utf8_lossy(body);
     text.split_once("\"generation\":")
-        .map(|(_, rest)| rest.chars().take_while(char::is_ascii_digit).collect::<String>())
+        .map(|(_, rest)| {
+            rest.chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+        })
         .and_then(|digits| digits.parse().ok())
         .unwrap_or_default()
 }

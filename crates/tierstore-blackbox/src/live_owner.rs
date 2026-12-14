@@ -84,7 +84,12 @@ pub(super) fn identities() -> String {
 /// The command that runs `weed` as a single-node server on `ports` (master, volume, filer, S3)
 /// of the loopback, its data in `data` and its identities in `identities`, after printing the start
 /// line that names its S3 address ([`START`]).
-pub(super) fn weed_command(weed: &Path, ports: [u16; 4], data: &Path, identities: &Path) -> Command {
+pub(super) fn weed_command(
+    weed: &Path,
+    ports: [u16; 4],
+    data: &Path,
+    identities: &Path,
+) -> Command {
     let mut command = Command::new("sh");
     command
         .args(["-c", START, "weed-start"])
@@ -157,15 +162,17 @@ pub(super) async fn prepare_bucket(
     ];
     for (call, good) in steps {
         loop {
-            let said = match crate::http::request(address, &call, Some(UPSTREAM), unix_seconds())
-                .await
-            {
-                Ok(reply) if good.contains(&reply.status) => break,
-                Ok(reply) => format!("answered {}: {}", reply.status, reply.text()),
-                Err(why) => why,
-            };
+            let said =
+                match crate::http::request(address, &call, Some(UPSTREAM), unix_seconds()).await {
+                    Ok(reply) if good.contains(&reply.status) => break,
+                    Ok(reply) => format!("answered {}: {}", reply.status, reply.text()),
+                    Err(why) => why,
+                };
             if let Some(status) = process.ended() {
-                return Err(format!("weed ended {status} before it took {}: {said}", call.path));
+                return Err(format!(
+                    "weed ended {status} before it took {}: {said}",
+                    call.path
+                ));
             }
             if clock.elapsed() >= wait {
                 return Err(format!(

@@ -468,9 +468,15 @@ async fn a_call_goes_to_the_node_or_the_upstream_it_names() {
     assert_eq!(live.call(a, &put).await.unwrap().status, 200);
     let got = live.call(a, &Call::get("/cas/wb/k")).await.unwrap();
     assert_eq!((got.status, got.text()), (200, "bytes".to_owned()));
-    assert_eq!(live.call(b, &Call::get("/cas/wb/k")).await.unwrap().status, 404);
+    assert_eq!(
+        live.call(b, &Call::get("/cas/wb/k")).await.unwrap().status,
+        404
+    );
     let upstream = Call::get("/cas/wb/k").unsigned();
-    assert_eq!(live.call(Target::Upstream, &upstream).await.unwrap().status, 404);
+    assert_eq!(
+        live.call(Target::Upstream, &upstream).await.unwrap().status,
+        404
+    );
     assert!(live.alive());
     live.stop().await.unwrap();
 

@@ -14,7 +14,10 @@ use super::*;
 /// A process that prints a start line naming `address` and then waits to be killed.
 fn waiting(address: &str, dir: &Path) -> Process {
     let mut command = Command::new("sh");
-    command.args(["-c", &format!("echo \"stand-in listen={address}\"; exec sleep 600")]);
+    command.args([
+        "-c",
+        &format!("echo \"stand-in listen={address}\"; exec sleep 600"),
+    ]);
     Process::start(command, "stand-in", dir, Duration::from_secs(30)).unwrap()
 }
 
@@ -93,8 +96,7 @@ fn the_start_script_names_the_address_and_runs_the_program() {
     let logs = dir.path().join("logs");
     std::fs::create_dir_all(&logs).unwrap();
     let mut command = Command::new("sh");
-    command
-        .args(["-c", START, "weed-start", "127.0.0.1:9", "sleep", "600"]);
+    command.args(["-c", START, "weed-start", "127.0.0.1:9", "sleep", "600"]);
     let process = Process::start(command, "stand-in", &logs, Duration::from_secs(30)).unwrap();
     assert_eq!(process.listen(), "127.0.0.1:9");
     drop(process.kill());
@@ -113,7 +115,10 @@ fn a_private_file_is_new_and_the_owners_alone() {
         0o600
     );
     let again = private_file(&file, "other").unwrap_err();
-    assert!(again.starts_with(&format!("{}: ", file.display())), "{again}");
+    assert!(
+        again.starts_with(&format!("{}: ", file.display())),
+        "{again}"
+    );
 }
 
 /// Asserts that the bucket is prepared over a store that takes it, a write and a delete, and that
@@ -127,8 +132,14 @@ async fn the_bucket_is_made_and_a_write_and_a_delete_are_answered() {
     let made = prepare_bucket(&address, &mut process, Stopwatch::start(), WEED_WAIT).await;
     assert_eq!(made, Ok(()));
     let seen = s3.requests();
-    assert!(seen.contains(&"PUT /cas/ready-check".to_owned()), "{seen:?}");
-    assert!(seen.contains(&"DELETE /cas/ready-check".to_owned()), "{seen:?}");
+    assert!(
+        seen.contains(&"PUT /cas/ready-check".to_owned()),
+        "{seen:?}"
+    );
+    assert!(
+        seen.contains(&"DELETE /cas/ready-check".to_owned()),
+        "{seen:?}"
+    );
     drop(process.kill());
 }
 
@@ -162,7 +173,9 @@ async fn a_store_that_does_not_take_the_bucket_is_named() {
         .await
         .unwrap_err();
     assert!(
-        said.starts_with(&format!("weed ended {ended} before it took /cas: PUT http://")),
+        said.starts_with(&format!(
+            "weed ended {ended} before it took /cas: PUT http://"
+        )),
         "{said}"
     );
 }

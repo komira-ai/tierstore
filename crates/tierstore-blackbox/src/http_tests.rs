@@ -57,7 +57,9 @@ async fn a_call_is_sent_with_its_headers_and_signature_and_answered_with_its_hea
     assert_eq!(reply.status, 200);
     assert!(reply.header("etag").is_some(), "{:?}", reply.headers);
     assert_eq!(reply.header("no-such-header"), None);
-    let got = request(&address, &Call::get("/cas/wb/k"), key, 0).await.unwrap();
+    let got = request(&address, &Call::get("/cas/wb/k"), key, 0)
+        .await
+        .unwrap();
     assert_eq!((got.status, got.text()), (200, "bytes".to_owned()));
     let missing = request(&address, &Call::get("/cas/none").unsigned(), None, 0)
         .await
@@ -68,7 +70,11 @@ async fn a_call_is_sent_with_its_headers_and_signature_and_answered_with_its_hea
         .with_query("list-type", "2");
     let listed = request(&address, &listing, key, 0).await.unwrap();
     assert_eq!(listed.status, 200);
-    assert!(listed.text().contains("<Key>wb/k</Key>"), "{}", listed.text());
+    assert!(
+        listed.text().contains("<Key>wb/k</Key>"),
+        "{}",
+        listed.text()
+    );
     let seen = s3.requests();
     assert!(
         seen.contains(&"GET /cas?list-type=2&prefix=wb%2F".to_owned()),
@@ -89,11 +95,11 @@ async fn a_call_that_cannot_be_made_names_itself() {
         refused.starts_with(&format!("GET http://{dead}/metricz: ")),
         "{refused}"
     );
-    let refused = request("127.0.0.1:1", &Call::put("/a b", Vec::new()), None, 0)
+    let refused = request(&dead, &Call::put("/a b", Vec::new()), None, 0)
         .await
         .unwrap_err();
     assert!(
-        refused.starts_with("PUT http://127.0.0.1:1/a b: "),
+        refused.starts_with(&format!("PUT http://{dead}/a b: ")),
         "{refused}"
     );
 }

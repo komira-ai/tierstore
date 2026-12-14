@@ -15,7 +15,9 @@ async fn against(case: Case, model: &mut Model) -> Outcome {
 }
 
 fn failed_with(out: &Outcome, start: &str) -> bool {
-    out.failures.iter().any(|failure| failure.starts_with(start))
+    out.failures
+        .iter()
+        .any(|failure| failure.starts_with(start))
 }
 
 /// Asserts the names and the shape of the two cases: they are named in the run that selects them,
@@ -63,7 +65,10 @@ fn the_segment_the_claims_and_the_path_are_as_the_case_sends_them() {
         claim_body(2, true),
         "{\"prefix\":\"wb/p0/\",\"generation\":2,\"valid_for_ms\":600000}"
     );
-    assert_eq!(claim_body(1, false), "{\"prefix\":\"wb/p0/\",\"generation\":1}");
+    assert_eq!(
+        claim_body(1, false),
+        "{\"prefix\":\"wb/p0/\",\"generation\":1}"
+    );
     assert_eq!(path_of(SEGMENT), "/cas/wb/p0/seg-1");
     assert!(SEGMENT.starts_with(PREFIX) && LATER.starts_with(PREFIX));
 }
@@ -271,12 +276,21 @@ async fn the_model_of_the_nodes_answers_the_claims_and_the_reads_it_is_asked() {
     let claim = |generation| Call::post("/_tierstore/v1/claim", &claim_body(generation, true));
     assert_eq!(model.call(a, &claim(1)).await.unwrap().status, 200);
     assert_eq!(model.call(b, &claim(1)).await.unwrap().status, 409);
-    let release = |generation| Call::post("/_tierstore/v1/claim/release", &claim_body(generation, false));
+    let release = |generation| {
+        Call::post(
+            "/_tierstore/v1/claim/release",
+            &claim_body(generation, false),
+        )
+    };
     assert_eq!(model.call(a, &release(2)).await.unwrap().status, 409);
     assert_eq!(model.call(b, &release(1)).await.unwrap().status, 200);
     assert_eq!(model.call(a, &release(1)).await.unwrap().status, 200);
     assert_eq!(
-        model.call(a, &Call::post("/no/such", "{}")).await.unwrap().status,
+        model
+            .call(a, &Call::post("/no/such", "{}"))
+            .await
+            .unwrap()
+            .status,
         404
     );
     let missing = Call::get(&path_of("wb/p0/none"));
@@ -289,8 +303,14 @@ async fn the_model_of_the_nodes_answers_the_claims_and_the_reads_it_is_asked() {
         .await
         .unwrap();
     let hung = model.call(b, &missing).await.unwrap_err();
-    assert_eq!(hung, "the read of wb/p0/none is held by the stalled upstream");
-    let outside = model.call(a, &Call::put("/other/x", Vec::new())).await.unwrap_err();
+    assert_eq!(
+        hung,
+        "the read of wb/p0/none is held by the stalled upstream"
+    );
+    let outside = model
+        .call(a, &Call::put("/other/x", Vec::new()))
+        .await
+        .unwrap_err();
     assert_eq!(outside, "a put outside the bucket");
     let outside = model.call(b, &Call::get("/other/x")).await.unwrap_err();
     assert_eq!(outside, "a read outside the bucket");
@@ -303,8 +323,14 @@ async fn the_model_of_the_nodes_answers_the_claims_and_the_reads_it_is_asked() {
 #[tokio::test]
 async fn claims_upstream_passes_when_the_node_is_ready_with_its_outbox_and_cleans_up() {
     let mut model = Model::healthy();
-    model.cluster.store.insert("state/nodes/n/report/1".to_owned(), b"r".to_vec());
-    model.cluster.store.insert("other/key".to_owned(), b"o".to_vec());
+    model
+        .cluster
+        .store
+        .insert("state/nodes/n/report/1".to_owned(), b"r".to_vec());
+    model
+        .cluster
+        .store
+        .insert("other/key".to_owned(), b"o".to_vec());
     let out = against(Case::ClaimsUpstream, &mut model).await;
     assert!(out.passed(), "{:?}", out.failures);
     assert_eq!(
@@ -329,7 +355,10 @@ async fn claims_upstream_names_what_the_node_or_the_upstream_got_wrong() {
     let mut model = Model::healthy();
     model.ready = 503;
     let out = against(Case::ClaimsUpstream, &mut model).await;
-    assert_eq!(out.failures, ["/readyz answered 503 for 60s: ready read-cache"]);
+    assert_eq!(
+        out.failures,
+        ["/readyz answered 503 for 60s: ready read-cache"]
+    );
     assert!(model.cluster.bucket_removed);
 
     let mut model = Model::healthy();
@@ -341,7 +370,10 @@ async fn claims_upstream_names_what_the_node_or_the_upstream_got_wrong() {
     );
 
     let mut model = Model::healthy();
-    model.cluster.store.insert("state/probe/n".to_owned(), b"probe".to_vec());
+    model
+        .cluster
+        .store
+        .insert("state/probe/n".to_owned(), b"probe".to_vec());
     let out = against(Case::ClaimsUpstream, &mut model).await;
     assert_eq!(
         out.failures,
@@ -377,10 +409,7 @@ async fn claims_upstream_names_what_the_node_or_the_upstream_got_wrong() {
     let mut model = Model::healthy();
     model.cluster.bucket_status = Some(409);
     let out = against(Case::ClaimsUpstream, &mut model).await;
-    assert_eq!(
-        out.failures,
-        ["the bucket was not removed: answered 409: "]
-    );
+    assert_eq!(out.failures, ["the bucket was not removed: answered 409: "]);
 
     let mut model = Model::healthy();
     model.cluster.store.insert("k".to_owned(), b"k".to_vec());
@@ -388,7 +417,8 @@ async fn claims_upstream_names_what_the_node_or_the_upstream_got_wrong() {
     let out = against(Case::ClaimsUpstream, &mut model).await;
     assert!(out.passed(), "{:?}", out.failures);
     assert!(
-        out.notes.contains(&"the bucket's 8 keys and the bucket were removed".to_owned()),
+        out.notes
+            .contains(&"the bucket's 8 keys and the bucket were removed".to_owned()),
         "{:?}",
         out.notes
     );

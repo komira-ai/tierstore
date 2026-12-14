@@ -267,7 +267,8 @@ impl Live {
             uid: rustix::process::getuid().as_raw(),
             gid: rustix::process::getgid().as_raw(),
             tuning: setup.tuning.clone(),
-            ownership: (setup.ownership.as_ref()).map(|own| crate::config::Ownership { peers: own.peers }),
+            ownership: (setup.ownership.as_ref())
+                .map(|own| crate::config::Ownership { peers: own.peers }),
         };
         let file = if setup.farm {
             let place = farm::Place {
@@ -873,7 +874,10 @@ impl Rig for Live {
 
     fn alive(&mut self) -> bool {
         self.settle();
-        let second = self.second.as_mut().is_none_or(|second| second.process.alive());
+        let second = self
+            .second
+            .as_mut()
+            .is_none_or(|second| second.process.alive());
         self.units[self.current].runs() && second
     }
 
@@ -916,10 +920,13 @@ impl Rig for Live {
                 None => node.terminate(STOP_GRACE),
             })
             .collect();
-        let second = self.second.take().map(|mut second| match second.process.ended() {
-            Some(status) => Ok(status),
-            None => second.process.terminate(STOP_GRACE),
-        });
+        let second = self
+            .second
+            .take()
+            .map(|mut second| match second.process.ended() {
+                Some(status) => Ok(status),
+                None => second.process.terminate(STOP_GRACE),
+            });
         let upstream = self.upstream.terminate(STOP_GRACE);
         if let Some(second) = second {
             ended_as_asked(Some(second.map_err(|e| e.to_string())?))?;

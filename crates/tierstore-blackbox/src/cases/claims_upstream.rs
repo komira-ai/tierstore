@@ -118,7 +118,10 @@ async fn remove<R: Rig>(rig: &mut R, out: &mut Outcome) -> Result<(), String> {
         }
         for key in keys {
             let gone = rig
-                .call(upstream, &Call::delete(&format!("/{BUCKET}/{}", key_path(&key))))
+                .call(
+                    upstream,
+                    &Call::delete(&format!("/{BUCKET}/{}", key_path(&key))),
+                )
                 .await?;
             if !(200..300).contains(&gone.status) {
                 out.fail(format!("the delete of {key} answered {}", gone.status));

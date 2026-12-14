@@ -57,7 +57,7 @@ use bytes::Bytes;
 
 pub(crate) use boot::BootClock;
 pub(crate) use lost::LostFrom;
-pub(crate) use object::{ClaimObject, Claimant, Unreadable, claim_key};
+pub(crate) use object::{ClaimObject, Unreadable, claim_key};
 pub(crate) use prefix::{claimable, is_claimable};
 
 use super::lock;

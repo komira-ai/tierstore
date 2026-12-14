@@ -3,8 +3,8 @@
 //!
 //! Each claimant is asked over a connection of its own, a `GET` or a `HEAD` of
 //! `/_tierstore/v1/peer/<key>` signed with the peer key, with the client's `Range` on a `GET`.
-//! The asks share one deadline, the outbox's `sleeper` for `peer_read_wait`, which a test releases
-//! by hand. The claimants are ranked, the current claimant first and then the earlier ones in the
+//! The asks share one deadline, the outbox's `sleeper` for `peer_read_wait`, begun before the
+//! claim object of the prefix is read (`Server::read_claimants`), which a test releases by hand. The claimants are ranked, the current claimant first and then the earlier ones in the
 //! order of the claim object, and decide as follows:
 //!
 //! - a record or a delete at rank `r` decides as soon as every rank below `r` has answered that
@@ -19,8 +19,6 @@
 //! drives a connection ends with the guard it is held by ([`Link`]). A chosen record keeps its
 //! connection until its body ends or is dropped, and the body is passed on as it arrives.
 
-use std::time::Duration;
-
 use bytes::Bytes;
 use futures::StreamExt as _;
 use futures::stream::FuturesUnordered;
@@ -32,8 +30,8 @@ use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 
 use super::{ANSWER, PATH, REGION};
-use crate::server::ack::HEADER;
 use crate::server::auth::{Signer, UNRESERVED, encode};
+use crate::server::ops::ack::HEADER;
 use crate::server::outbox::node::Outbox;
 use crate::server::time::parse_http_date;
 use crate::{Error, ReadBody};
@@ -255,13 +253,14 @@ async fn ask_one(
 }
 
 /// Asks every claimant of `targets` (`host:port`, best first) for the key of `question`, signed
-/// with `key`, and gives the verdict of the module's rules: the deadline is the outbox's sleeper
+/// with `key`, and gives the verdict of the module's rules by `deadline`, the outbox's sleeper
 /// for the channel's `read_wait`. With no target the verdict is [`Verdict::Nothing`].
 pub(crate) async fn ask(
     outbox: &Outbox,
     key: (&str, &str),
     question: &Question<'_>,
     targets: &[String],
+    deadline: &mut (impl Future<Output = ()> + Unpin),
 ) -> Verdict {
     let now = outbox.clock().now();
     let mut asks: FuturesUnordered<_> = targets
@@ -270,8 +269,6 @@ pub(crate) async fn ask(
         .map(|(rank, target)| async move { (rank, ask_one(target, key, now, question).await) })
         .collect();
     let mut slots: Vec<Slot> = targets.iter().map(|_| Slot::Waiting).collect();
-    let wait: Duration = outbox.peers().read_wait();
-    let mut deadline = outbox.sleeper().sleep(wait);
     loop {
         if let Some(verdict) = decide(&mut slots, false) {
             return verdict;
@@ -288,7 +285,7 @@ pub(crate) async fn ask(
                     }
                 };
             }
-            () = &mut deadline => {
+            () = &mut *deadline => {
                 return decide(&mut slots, true).unwrap_or(Verdict::Unreachable);
             }
         }

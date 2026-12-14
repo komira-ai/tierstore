@@ -6,6 +6,7 @@
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use hyper::StatusCode;
@@ -18,7 +19,7 @@ use crate::server::local_cache::testing::Rig;
 use crate::server::outbox::claims::claim_key;
 use crate::server::outbox::node::OutboxSettings;
 use crate::server::testing::{BUCKET, Never, Reply};
-use crate::{Backend, Clock, Mono};
+use crate::{Backend, Clock, FaultyBackend, Mono, Op};
 
 const MINUTE: u64 = 60_000;
 
@@ -169,12 +170,59 @@ async fn a_miss_asks_earlier_claimants_after_the_current_one() {
     }
 }
 
-/// Asserts that every claimant is asked at once and that a rank decides without waiting for the
-/// deadline when the ranks before it have answered: a current claimant whose address takes the
-/// connection and never answers does not stop the earlier one from being asked, and the read
-/// ends at the deadline with the earlier claimant's record; and that the claim object is read
-/// once for the reads within `claim_cache` (it is gone from the upstream and the next read still
-/// asks), and again after it (the read then finds no claim object).
+/// A loopback address whose connections are counted as they are taken and held unanswered until
+/// `close` is set, then closed (and every later one closed as it is taken).
+fn silent_claimant(close: &tokio::sync::watch::Sender<bool>) -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let at = listener.local_addr().unwrap();
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    let taken = Arc::new(AtomicUsize::new(0));
+    let (counted, mut closed) = (taken.clone(), close.subscribe());
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let _ = counted.fetch_add(1, Ordering::SeqCst);
+            let _ = closed.wait_for(|closed| *closed).await;
+            drop(stream);
+        }
+    });
+    (at, taken)
+}
+
+/// A loopback address that passes its connections to `to` once it is known, counting them as
+/// they are taken: the address a claimant advertises, so that a test sees it asked.
+fn counted_relay() -> (
+    SocketAddr,
+    Arc<AtomicUsize>,
+    tokio::sync::oneshot::Sender<SocketAddr>,
+) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let at = listener.local_addr().unwrap();
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    let taken = Arc::new(AtomicUsize::new(0));
+    let (target, known) = tokio::sync::oneshot::channel::<SocketAddr>();
+    let counted = taken.clone();
+    tokio::spawn(async move {
+        let to = known.await.unwrap();
+        while let Ok((mut client, _)) = listener.accept().await {
+            let _ = counted.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut server = tokio::net::TcpStream::connect(to).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            });
+        }
+    });
+    (at, taken, target)
+}
+
+/// Asserts that every claimant is asked at once: the current claimant takes the connection and
+/// does not answer, and the earlier one is asked while it holds it (both connections are taken
+/// before either is answered, and the read is still waiting); once the current claimant's
+/// connection closes, the earlier claimant's record is the answer, with no deadline passed. And
+/// that the claim object is read once for the reads within `claim_cache` (it is gone from the
+/// upstream and the next read still asks), and again after it (the read then finds no claim
+/// object and asks no one).
 #[tokio::test]
 async fn a_miss_asks_claimants_at_once_and_uses_the_cached_claim() {
     let deadline = Deadline::holding(READ_WAIT);
@@ -182,10 +230,22 @@ async fn a_miss_asks_claimants_at_once_and_uses_the_cached_claim() {
     let first = Rig::writing("owner-reads-once-a");
     let second = first.beside("owner-reads-once-c");
     let third = first.beside("owner-reads-once-r");
-    let a = writer(first, &boot);
-    // The current claimant advertises an address that takes connections and never answers.
-    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let silent_at: SocketAddr = silent.local_addr().unwrap();
+    let (relay_at, relayed, relay_to) = counted_relay();
+    let relayed_by = move |settings: &mut OutboxSettings| {
+        segments(settings);
+        settings.peer.advertise = Some(relay_at.to_string());
+    };
+    let store: Arc<dyn Backend> = first.upstream.clone();
+    let boot_clock: Arc<dyn Clock> = boot.clone();
+    let a = Node::peering(
+        first,
+        Arc::new(Never),
+        relayed_by,
+        Some((store, boot_clock)),
+    );
+    relay_to.send(a.peer.unwrap()).unwrap();
+    let close = tokio::sync::watch::channel(false).0;
+    let (silent_at, held) = silent_claimant(&close);
     let store: Arc<dyn Backend> = second.upstream.clone();
     let boot_clock: Arc<dyn Clock> = boot.clone();
     let hang = move |settings: &mut OutboxSettings| {
@@ -206,31 +266,31 @@ async fn a_miss_asks_claimants_at_once_and_uses_the_cached_claim() {
         let uri = format!("/{BUCKET}/wb/t1/k");
         tokio::spawn(async move {
             let request = sign(&config, "GET", &uri, &[], b"");
-            let response = r_front.handle(request).await;
-            response.status()
+            r_front.handle(request).await.status()
         })
     };
-    crate::server::local_cache::testing::wait_until("the read waits", || deadline.begun() == 1)
-        .await;
-    assert!(!asked.is_finished(), "the silent claimant holds the read");
-    deadline.release();
+    crate::server::local_cache::testing::wait_until("both claimants are asked", || {
+        held.load(Ordering::SeqCst) == 1 && relayed.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert!(!asked.is_finished(), "the current claimant holds the read");
+    close.send_replace(true);
     assert_eq!(asked.await.unwrap(), StatusCode::OK);
     assert_eq!(counts(&r), [1, 0, 0, 0]);
-    // Later reads wait for their answers again.
-    deadline.hold();
 
     // The claim object is gone from the upstream: a read within `claim_cache` still asks.
     upstream.delete(&claim_key(STATE, PREFIX)).await.unwrap();
     let again = send(&r, "GET", "wb/t1/k", &[]).await;
     assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+    assert_eq!(relayed.load(Ordering::SeqCst), 2);
     // After it, the object is read again: it is not there, so nobody is asked.
     r.rig.clock.advance(2_000);
     let later = send(&r, "GET", "wb/t1/k", &[]).await;
     assert_eq!(later.status, StatusCode::NOT_FOUND);
     assert_eq!(later.code(), "NoSuchKey");
     assert_eq!(counts(&r), [2, 0, 1, 0]);
+    assert_eq!(relayed.load(Ordering::SeqCst), 2, "nobody asked");
     gate.add_permits(100);
-    drop(silent);
     for node in [a, c, r] {
         node.stop().await;
     }
@@ -269,8 +329,15 @@ async fn a_miss_whose_claimants_do_not_answer_is_the_upstreams_404() {
                 .status()
         })
     };
-    crate::server::local_cache::testing::wait_until("the read waits", || deadline.begun() == 1)
-        .await;
+    silent.set_nonblocking(true).unwrap();
+    let mut taken = Vec::new();
+    crate::server::local_cache::testing::wait_until("the claimant is asked", || {
+        if let Ok((stream, _)) = silent.accept() {
+            taken.push(stream);
+        }
+        taken.len() == 1 && deadline.begun() == 1
+    })
+    .await;
     deadline.release();
     assert_eq!(silent_read.await.unwrap(), StatusCode::NOT_FOUND);
     assert_eq!(counts(&r), [0, 0, 0, 1]);
@@ -354,4 +421,43 @@ async fn a_miss_asks_no_one_without_a_key_an_address_or_another_node() {
     assert_eq!(shallow.status, StatusCode::NOT_FOUND);
     assert_eq!(counts(&solo), [0, 0, 1, 0]);
     solo.stop().await;
+}
+
+/// Asserts that the claim object's read is within the read's deadline: a read whose claim object
+/// has not come when the deadline passes is the upstream's `404`, counted unreachable, and asks
+/// no one.
+#[tokio::test]
+async fn a_claim_object_not_read_by_the_deadline_is_unreachable() {
+    let deadline = Deadline::holding(READ_WAIT);
+    let boot = Arc::new(Mono::new());
+    let rig = Rig::writing("owner-reads-late-w");
+    let beside = rig.beside("owner-reads-late-r");
+    let a = writer(rig, &boot);
+    claim(&a, 1).await;
+    // The reader's claim objects come from a store whose reads do not end in the test.
+    let slow = Arc::new(FaultyBackend::new(beside.upstream.clone()));
+    let store: Arc<dyn Backend> = slow.clone();
+    let boot_clock: Arc<dyn Clock> = boot.clone();
+    let sleeper = deadline.clone();
+    let r = Node::peering(beside, sleeper, segments, Some((store, boot_clock)));
+    slow.set_delay(Op::Get, Some(Duration::from_secs(24 * 3600)));
+    let object = claim_key(STATE, PREFIX);
+    let read = {
+        let (front, config) = (r.server.clone(), r.config.clone());
+        let uri = format!("/{BUCKET}/wb/t1/k");
+        tokio::spawn(async move {
+            let request = sign(&config, "GET", &uri, &[], b"");
+            front.handle(request).await.status()
+        })
+    };
+    crate::server::local_cache::testing::wait_until("the claim object is asked for", || {
+        slow.calls_on(Op::Get, &object) == 1 && deadline.begun() == 1
+    })
+    .await;
+    assert!(!read.is_finished(), "the claim object holds the read");
+    deadline.release();
+    assert_eq!(read.await.unwrap(), StatusCode::NOT_FOUND);
+    assert_eq!(counts(&r), [0, 0, 0, 1]);
+    a.stop().await;
+    r.stop().await;
 }

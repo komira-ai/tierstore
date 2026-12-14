@@ -13,7 +13,10 @@ const KEY: (&str, &str) = (
 const DATE: u64 = 1_789_430_400;
 
 fn signature(headers: &[(String, String)]) -> String {
-    let (_, auth) = headers.iter().find(|(name, _)| name == "authorization").unwrap();
+    let (_, auth) = headers
+        .iter()
+        .find(|(name, _)| name == "authorization")
+        .unwrap();
     auth.rsplit_once("Signature=").unwrap().1.to_owned()
 }
 
@@ -39,7 +42,10 @@ fn the_documented_get_object_example_is_signed_as_documented() {
         "5f0cc341a46713548d4459bb9c05ac8f883cda9186e8a3a45907d191a073a971"
     );
     let names: Vec<&str> = signed.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(names, ["x-amz-date", "x-amz-content-sha256", "authorization"]);
+    assert_eq!(
+        names,
+        ["x-amz-date", "x-amz-content-sha256", "authorization"]
+    );
     assert_eq!(signed[0].1, "20260915T000000Z");
     assert_eq!(
         signed[1].1,
@@ -141,5 +147,9 @@ fn the_body_and_the_headers_change_the_signature() {
     assert_ne!(signature(&base), signature(&request(b"two", "disk")));
     assert_ne!(signature(&base), signature(&request(b"one", "hot")));
     assert_eq!(signature(&base), signature(&request(b"one", " disk ")));
-    assert!(base[2].1.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-tierstore-ack,"));
+    assert!(
+        base[2]
+            .1
+            .contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-tierstore-ack,")
+    );
 }

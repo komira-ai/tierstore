@@ -689,8 +689,7 @@ fn the_seaweed_program_and_the_rig_of_each_ownership_case() {
     );
     let rooted = Args::try_parse_from(["tierstore-blackbox", "/r"]).unwrap();
     assert_eq!(rooted.weed(), Some(PathBuf::from("/r/usr/bin/weed")));
-    let flagged =
-        Args::try_parse_from(["tierstore-blackbox", "/r", "--weed", "/w/weed"]).unwrap();
+    let flagged = Args::try_parse_from(["tierstore-blackbox", "/r", "--weed", "/w/weed"]).unwrap();
     assert_eq!(flagged.weed(), Some(PathBuf::from("/w/weed")));
 
     let dir = tierstore_testkit::dir::TestDir::under(std::env::temp_dir(), "blackbox-weed");

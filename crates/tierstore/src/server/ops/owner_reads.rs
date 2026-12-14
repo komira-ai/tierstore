@@ -6,7 +6,7 @@
 //! claimable prefix (`Server::read_claimants`), when the node has an outbox with a
 //! `state_prefix` and a `peer_key`; a node without either asks no one and counts nothing. The
 //! claim object of the prefix is read from the upstream and kept for `claim_cache`
-//! (`Peers::claim_of`); its current claimant and the earlier ones it lists (at most
+//! (`Peers::claim_of`), the read and the asks within one `peer_read_wait`; its current claimant and the earlier ones it lists (at most
 //! `earlier_max`) are asked over the peer channel, leaving out this node and every entry with no
 //! peer address ([`ask`]). A record is answered as the front answers one it has, its conditions
 //! and `response-*` overrides judged and its body streamed through; a delete not yet copied, and
@@ -20,7 +20,7 @@ use hyper::http::request::Parts;
 use super::{conditional, object_headers, overridden, overrides, read_answer};
 use crate::Meta;
 use crate::server::Server;
-use crate::server::ack::HEADER;
+use crate::server::ops::ack::HEADER;
 use crate::server::peer::{Question, Read, Record, Shape, Verdict, ask};
 use crate::server::reply::{Answer, S3Error, answer};
 use crate::server::request::{Query, header};
@@ -52,7 +52,12 @@ impl Server {
             return Ok(None);
         };
         let claims = outbox.claims();
-        let object = match peers.claim_of(outbox, state_prefix, prefix).await {
+        let mut deadline = outbox.sleeper().sleep(peers.read_wait());
+        let read = tokio::select! {
+            read = peers.claim_of(outbox, state_prefix, prefix) => read,
+            () = &mut deadline => Err(format!("the claim object of {prefix} did not come in time")),
+        };
+        let object = match read {
             Ok(object) => object,
             Err(why) => {
                 tracing::warn!("tierstore: peer: {why}");
@@ -77,7 +82,8 @@ impl Server {
             head: !body,
             range,
         };
-        let verdict = ask(outbox, (id.as_str(), secret.as_str()), &question, &targets).await;
+        let key = (id.as_str(), secret.as_str());
+        let verdict = ask(outbox, key, &question, &targets, &mut deadline).await;
         match verdict {
             Verdict::Record(record) => {
                 peers.count(Read::Record);

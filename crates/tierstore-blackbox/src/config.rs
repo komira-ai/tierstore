@@ -28,7 +28,8 @@ const UPSTREAM_KEY: &str = "blackbox-upstream\nblackbox-upstream-secret-of-the-t
 
 /// The id and the secret of [`UPSTREAM_KEY`], for a request to an upstream that checks its keys
 /// (SeaweedFS in the case `claims-upstream`).
-pub(crate) const UPSTREAM: (&str, &str) = ("blackbox-upstream", "blackbox-upstream-secret-of-the-test");
+pub(crate) const UPSTREAM: (&str, &str) =
+    ("blackbox-upstream", "blackbox-upstream-secret-of-the-test");
 
 /// The id and the secret of the peer key every node of a case of write-behind ownership signs
 /// the peer channel with.
@@ -283,7 +284,9 @@ cache  = true
             } else {
                 ""
             },
-            policy = self.ownership.map_or_else(String::new, |_| Ownership::policy()),
+            policy = self
+                .ownership
+                .map_or_else(String::new, |_| Ownership::policy()),
         );
         let trees = [
             self.max_placements
@@ -315,7 +318,10 @@ cache  = true
         secret(&paths.dir.join("access.key"), ACCESS_KEY)?;
         secret(&paths.dir.join("upstream.key"), UPSTREAM_KEY)?;
         if self.ownership.is_some_and(|own| own.peers) {
-            secret(&paths.peer_key, &format!("{}\n{}\n", PEER_KEY.0, PEER_KEY.1))?;
+            secret(
+                &paths.peer_key,
+                &format!("{}\n{}\n", PEER_KEY.0, PEER_KEY.1),
+            )?;
         }
         std::fs::write(&paths.file, self.text(paths))
             .map_err(|why| format!("{}: {why}", paths.file.display()))?;
