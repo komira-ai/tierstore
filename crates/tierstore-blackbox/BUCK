@@ -434,7 +434,6 @@ archive_member_package(
     member = "weed",
     dest = "usr/bin/weed",
     max_output = 1 << 29,
-    tar_gz = True,
 )
 
 blackbox_test(
