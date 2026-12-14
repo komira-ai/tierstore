@@ -4,7 +4,7 @@
 //! holds or fails the making of stage files ([`StageCreates`]); the upstream gives its pieces
 //! when the test lets it, so nothing is timed.
 //!
-//! [`StageCreates`]: crate::server::local_cache::testing::StageCreates
+//! [`StageCreates`]: crate::server::local_cache::testing_gate::StageCreates
 
 use std::sync::atomic::Ordering;
 

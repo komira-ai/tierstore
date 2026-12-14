@@ -25,6 +25,7 @@ fn record(seq: u64, key: &str, action: Action) -> Record {
         key: key.to_owned(),
         group: Group("g".to_owned()),
         action,
+        generation: 0,
     }
 }
 
@@ -451,4 +452,29 @@ fn each_failed_attempt_is_counted_once_by_its_reason() {
     }
     assert_eq!(counts.failed_attempts, 5);
     assert_eq!(counts.created, 1);
+}
+
+/// A record that passes as fenced is counted as fenced, leaves the queue with no failure counted
+/// and nothing kept, moves the group's watermark, and lets the next record of its key start; the
+/// upstream's answer (a `HEAD`) was not a refusal.
+#[test]
+fn a_fenced_record_passes_and_lets_the_next_record_of_its_key_start() {
+    let mut queue = queue(10);
+    queue.commit(put(1, "a")).unwrap();
+    queue.commit(put(2, "k")).unwrap();
+    queue.commit(put(3, "k")).unwrap();
+    assert_eq!(seqs(&queue.start(0, 2)), [1, 2]);
+    queue.finish(Seq(1), retry(), 0, MIN, MAX);
+    assert!(queue.refusing());
+
+    queue.finish(Seq(2), Attempt::Passed(Passed::Fenced(4)), 0, MIN, MAX);
+    assert!(!queue.refusing());
+    let counts = queue.counts();
+    assert_eq!((counts.fenced, counts.created), (1, 0));
+    assert_eq!(counts.failures.iter().sum::<u64>(), 1);
+    assert_eq!(queue.take_passed(), vec![(Seq(2), Passed::Fenced(4))]);
+    assert!(queue.kept().is_empty());
+    assert_eq!(seqs(&queue.start(0, 16)), [3]);
+    queue.finish(Seq(3), Attempt::Passed(Passed::Created), 0, MIN, MAX);
+    assert_eq!(queue.unpassed(), 1);
 }

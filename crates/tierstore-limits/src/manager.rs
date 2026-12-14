@@ -18,6 +18,7 @@ use crate::pool::Owner;
 use crate::queue::{Blocking, Inline, Line, QUEUE_LIMIT, Queues};
 use crate::refusal::Over;
 use crate::resource::Resource;
+use crate::shed::Shedder;
 use crate::snapshot::{Row, Snapshot};
 use crate::sweep::{HIGH_PERMILLE, LOW_PERMILLE};
 
@@ -64,6 +65,9 @@ pub(crate) struct Shared {
     pub(crate) blocking: Arc<dyn Blocking>,
     /// The most requests one queue holds.
     pub(crate) queue_limit: u64,
+    /// The shedder of each resource let go of in bulk ([`Manager::shed_with`]), kept weak: a lock
+    /// of its own, so that a sweep or a room looks its resource's up without taking `inner`.
+    shedders: Mutex<BTreeMap<Resource, Weak<dyn Shedder>>>,
     /// How many times `inner` was taken (the tests that prove a path takes no lock).
     #[cfg(test)]
     pub(crate) inner_locks: AtomicU64,
@@ -178,6 +182,19 @@ impl Shared {
             .iter()
             .map(|registered| Arc::clone(&registered.kind))
             .collect()
+    }
+
+    /// Makes `shedder` the one that lets go of `resource` ([`Manager::shed_with`]).
+    pub(crate) fn set_shedder(&self, resource: Resource, shedder: Weak<dyn Shedder>) {
+        let mut shedders = self.shedders.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = shedders.insert(resource, shedder);
+    }
+
+    /// The shedder of `resource`, while it is alive, copied out so that it is not called with the
+    /// lock held.
+    pub(crate) fn shedder(&self, resource: Resource) -> Option<Arc<dyn Shedder>> {
+        let shedders = self.shedders.lock().unwrap_or_else(PoisonError::into_inner);
+        shedders.get(&resource).and_then(Weak::upgrade)
     }
 
     /// Takes dead slots off the list when they are many.
@@ -321,6 +338,7 @@ impl Builder {
                 line: Line::new(),
                 blocking: self.blocking,
                 queue_limit: self.queue_limit as u64,
+                shedders: Mutex::new(BTreeMap::new()),
                 #[cfg(test)]
                 inner_locks: AtomicU64::new(0),
             }),

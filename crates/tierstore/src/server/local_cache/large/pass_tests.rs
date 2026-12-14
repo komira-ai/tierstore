@@ -14,7 +14,7 @@ use tierstore_testkit::dir::TestDir;
 use super::super::testing::FakeDisk;
 use super::pass::Step::{self, CommitNow, Evict, RemoveClosed, TakeLock};
 use super::stack::{self, Stack};
-use super::stack_tests::{disk, holding, parts};
+use super::stack_tests::{disk, holding, parts, written};
 use super::testing::MIB;
 
 /// The steps of the eviction of a process that holds the lock, in their order.
@@ -46,12 +46,14 @@ fn stack_rs_is_under_900_lines() {
     assert!(lines < 900, "stack.rs has {lines} lines");
 }
 
-/// Asserts that a pass of the evictor makes its steps in the order the read path has always made
-/// them: the lock, the commit, the removal of closed entries, the eviction of open ones; that the
-/// first take of the lock at the start records none (it is not a pass); and that a second pass,
-/// with the lock held already, makes the same four. Catches a commit moved after the removal (a
-/// round of the committer would then write the journal of a removed entry), and a removal of
-/// closed entries moved after the eviction of open ones (a cell a read may want would go first).
+/// Asserts that a pass of the evictor that finds the cache's bytes past 90 percent of the budget
+/// makes its steps in the order the read path has always made them: the lock, the commit, the
+/// removal of closed entries, the eviction of open ones; that the first take of the lock at the
+/// start records none (it is not a pass); that a second pass past 90 percent, with the lock held
+/// already, makes the same four; and that a pass under it makes none. Catches a commit moved after
+/// the removal (a round of the committer would then write the journal of a removed entry), and a
+/// removal of closed entries moved after the eviction of open ones (a cell a read may want would
+/// go first).
 #[tokio::test]
 async fn a_pass_runs_the_same_sequence_before_and_after() {
     let dir = TestDir::under(std::env::temp_dir(), "tspass-order");
@@ -59,10 +61,14 @@ async fn a_pass_runs_the_same_sequence_before_and_after() {
     let stack = pass_on(dir.path(), 8 * MIB, clock, disk(1 << 40, 1 << 39)).await;
     assert!(stack.is_evictor());
     assert!(stack.take_steps().is_empty());
+    let _ = (written(&stack, "cas/a", 4), written(&stack, "cas/b", 4));
+    assert!(stack.pass().is_some());
+    assert_eq!(stack.take_steps(), HOLDER);
+    let _ = written(&stack, "cas/c", 4);
     assert!(stack.pass().is_some());
     assert_eq!(stack.take_steps(), HOLDER);
     assert!(stack.pass().is_some());
-    assert_eq!(stack.take_steps(), HOLDER);
+    assert!(stack.take_steps().is_empty(), "under 90 percent");
 }
 
 /// Asserts that the room a writer asks for runs the eviction of a pass, with the same steps in

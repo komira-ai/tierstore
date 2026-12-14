@@ -14,9 +14,12 @@
 //! "more_kept": n, "lost": [{"seq", "key", "why"}, ...], "more_lost": n}`. `unpassed` is the records
 //! not passed, kept ones included. `kept` is the records kept for the operator, in sequence
 //! order: `why` is `conflict` (a create-only copy found other bytes upstream), `refused` (the upstream refused the copy for
-//! good) or `read_back` (the body does not read back, and the record is lost at the next
-//! settling), `detail` says it in words. `lost` names the first losses the node has made, with
-//! `why` as the lost counter has it (`sync_failed`, `read_back`, `missing_at_start`, `dropped`).
+//! good), `read_back` (the body does not read back, and the record is lost at the next
+//! settling) or `fenced` (a `HEAD` showed an object of a higher generation under its key, so the
+//! record is never copied or read; `detail` names both generations; it was counted lost when it was
+//! fenced), `detail` says it in words. `lost` names the first losses the node has made, with
+//! `why` as the lost counter has it (`sync_failed`, `read_back`, `missing_at_start`, `dropped`,
+//! `fenced`).
 //! Each list is cut at the outbox's `report_keys`, and `more_kept` and `more_lost` count the rest.
 //! A node with no outbox lists nothing: `{"unpassed": 0, "kept": [], "more_kept": 0,
 //! "lost": [], "more_lost": 0}`.
@@ -24,7 +27,7 @@
 //! `POST /_tierstore/v1/outbox/drop` with the JSON body `{"seq": n}` drops the record `n`, which
 //! the node keeps for the operator: it is never copied, it is counted lost (`dropped`), named in
 //! the node's log, its ledger and its report, and the records of its key and the barriers of its
-//! group go on. It answers `200 {"dropped": {"seq", "key", "why", "detail"}}` (the entry of the
+//! group go on; a fenced record is not counted again, and the floor moves past it. It answers `200 {"dropped": {"seq", "key", "why", "detail"}}` (the entry of the
 //! list); `404 NoSuchRecord` when no record `n` has not passed, or the node has no outbox;
 //! `409 NotKept` when the record has not passed and is not kept: only a kept record is dropped;
 //! `400 InvalidRequest` for a body that is not the shape.
@@ -159,6 +162,12 @@ fn why_kept(kept: &Kept) -> (&'static str, String) {
         ),
         Kept::Refused(error) => ("refused", format!("the upstream refused the copy: {error}")),
         Kept::ReadBack(error) => ("read_back", format!("the body does not read back: {error}")),
+        Kept::Fenced { generation, higher } => (
+            "fenced",
+            format!(
+                "an object of generation {higher} is upstream, above the record's generation {generation}: it is not copied or read"
+            ),
+        ),
     }
 }
 
@@ -283,10 +292,17 @@ impl Server {
             ));
         };
         match outbox.drop_kept(seq) {
-            Ok(record) => Ok(json_answer(
-                StatusCode::OK,
-                &json!({"dropped": kept_entry(&record)}),
-            )),
+            Ok(record) => {
+                if matches!(record.why, Kept::Fenced { .. }) {
+                    // No step of the copier follows the drop of a fenced record: settle it here,
+                    // so the floor moves past it.
+                    outbox.settle().await;
+                }
+                Ok(json_answer(
+                    StatusCode::OK,
+                    &json!({"dropped": kept_entry(&record)}),
+                ))
+            }
             Err(DropError::NotHeld) => Err(S3Error::new(
                 StatusCode::NOT_FOUND,
                 "NoSuchRecord",

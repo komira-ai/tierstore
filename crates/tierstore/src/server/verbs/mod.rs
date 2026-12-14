@@ -15,7 +15,7 @@
 //! tierstore tree gc [--config <node file>] [--key-file <key file>] [--apply]
 //! tierstore mount [--config <node file>] <id> <path>
 //! tierstore unmount [--config <node file>] <path>
-//! tierstore outbox list [--conflicts] [--config <node file>]
+//! tierstore outbox list [--conflicts | --fenced] [--config <node file>]
 //! tierstore outbox drop <seq> [--config <node file>]
 //! tierstore command-helper
 //! ```

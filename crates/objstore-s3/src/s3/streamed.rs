@@ -21,7 +21,7 @@ use futures::stream::{self, BoxStream};
 use reqwest::{Response, StatusCode};
 
 use super::multipart::{Rule, base64_of};
-use super::tagged::{PutAnswer, header, retrying};
+use super::tagged::{GENERATION_META, PutAnswer, header, retrying};
 use super::{Conn, S3Store, SINGLE_PUT_MAX, cut_put, failure, multipart, times, transport};
 use crate::body::Unsized;
 use crate::{BodyStream, ByteRange, ObjectKey, ObjectStoreError};
@@ -269,6 +269,51 @@ impl S3Store {
         } else {
             let rule = if_match.map_or(Rule::Create, Rule::Match);
             multipart::put(&self.conn, key, len, body, rule, (None, Some(&token))).await?
+        };
+        done.ok_or_else(|| bad(key, "the answer carries no ETag"))
+    }
+
+    /// [`put_stream_new_tagged`](Self::put_stream_new_tagged) without `if_match`, and
+    /// [`put_stream_if_match`](Self::put_stream_if_match) on the tag `if_match` with it, whose
+    /// object is written with the generation `generation` as its metadata
+    /// `x-amz-meta-tierstore-generation` (on the PUT, or on the CreateMultipartUpload, the
+    /// completion carrying the condition), which a HEAD gives back in
+    /// [`ObjectHead::generation`](super::ObjectHead::generation). Gives the tag of the new object
+    /// as the store sends it. The write is sent once.
+    ///
+    /// # Errors
+    /// As the call it stands for, and [`ObjectStoreError::Unsupported`] without `if_match` on a
+    /// store that does not claim [`Capabilities::conditional_put`](crate::Capabilities::conditional_put):
+    /// without the header the write would replace an object that exists. A 409 is an
+    /// [`ObjectStoreError::Service`] with that status, as for any conditional write.
+    pub async fn put_stream_generation(
+        &self,
+        key: &ObjectKey,
+        len: u64,
+        body: BodyStream,
+        if_match: Option<&str>,
+        generation: u64,
+    ) -> Result<String, ObjectStoreError> {
+        if if_match.is_none() && !self.conn.capabilities.conditional_put {
+            return Err(ObjectStoreError::Unsupported(
+                "a create-only write on a store without conditional puts",
+            ));
+        }
+        let done = if self.sends_whole(len) {
+            let named = (GENERATION_META, generation.to_string());
+            let condition = match if_match {
+                Some(etag) => ("if-match", etag.to_owned()),
+                None => ("if-none-match", "*".to_owned()),
+            };
+            let headers = vec![named, condition];
+            let answer = self.put_whole_with(key, len, body, headers, if_match.is_none());
+            answer.await?.etag
+        } else {
+            let rule = if_match.map_or(Rule::Create, Rule::Match);
+            let marks = (None, None);
+            let stamp = Some(generation);
+            let sent = multipart::put_stamped(&self.conn, key, len, body, rule, marks, stamp);
+            sent.await?
         };
         done.ok_or_else(|| bad(key, "the answer carries no ETag"))
     }

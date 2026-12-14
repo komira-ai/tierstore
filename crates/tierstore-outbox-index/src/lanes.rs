@@ -23,7 +23,7 @@ pub(crate) struct Lane {
 pub(crate) struct Live {
     /// How many there are.
     pub(crate) records: usize,
-    /// How many of them are kept.
+    /// How many of them are kept or fenced.
     pub(crate) kept: usize,
     /// Whether a copy of one is in flight, reading the lane.
     pub(crate) copying: bool,

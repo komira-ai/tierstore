@@ -381,7 +381,10 @@ async fn a_node_that_learns_from_a_refused_claim_that_its_claim_has_gone_drains(
         matches!(refused, ClaimError::Conflict { generation: 2, .. }),
         "{refused:?}"
     );
-    assert_eq!(a.state(PREFIX), (ClaimState::Lapsed, Some(1)));
+    // The refusal names a generation above the claim this node learned it held (slice C3, 5.3):
+    // the claim is ended, and it still owes its drain.
+    assert_eq!(a.state(PREFIX), (ClaimState::Released, Some(1)));
+    assert_eq!(a.superseded(PREFIX), Some(2));
     assert_eq!(a.due(), vec![PREFIX.to_owned()]);
     assert_eq!(a.drain(PREFIX, INTERVAL).await, Drained::Out);
     assert_eq!(earlier(store.as_ref(), PREFIX).await, listed(&[]));
@@ -396,19 +399,21 @@ async fn a_node_that_learns_from_a_refused_claim_that_its_claim_has_gone_drains(
 
     let other = "wb/t2/";
     let a = claims_on("node-a", store.clone(), &boot);
-    a.claim(other, Asked::At(1), MINUTE).await.unwrap();
+    a.claim(other, Asked::At(2), MINUTE).await.unwrap();
+    // The stored claim is of a generation below the node's own (so the refusal does not end it,
+    // slice C3), of another node, and lists this node.
     let mut later = listing.clone();
     later["prefix"] = json!(other);
-    later["generation"] = json!(3);
+    later["generation"] = json!(1);
     put_object(store.as_ref(), &later).await;
-    a.claim(other, Asked::At(2), MINUTE).await.unwrap_err();
+    a.claim(other, Asked::At(1), MINUTE).await.unwrap_err();
     assert_eq!(
         a.state(other),
-        (ClaimState::Held, Some(1)),
+        (ClaimState::Held, Some(2)),
         "still live in memory"
     );
     assert_eq!(a.due(), Vec::<String>::new());
-    a.release(other, 1).unwrap();
+    a.release(other, 2).unwrap();
     assert_eq!(a.due(), vec![other.to_owned()]);
 }
 

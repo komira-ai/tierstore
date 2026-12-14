@@ -117,7 +117,7 @@ enum Command {
 // The arguments of `tree put` (a plain comment: the variant's doc is the subcommand's help).
 #[derive(Debug, clap::Args)]
 struct PutArgs {
-    /// The node's configuration file, whose `s3` interface, `[server]` bucket, region and key and `[content_addressed]` folder the put uses; by default /etc/tierstore/config.toml on Linux and /usr/local/tierstore/etc/tierstore.toml on macOS.
+    /// The node's configuration file, whose `s3` interface, `[server]` bucket, region and key and `[content_addressed]` folder the put uses; by default the package's node file (on Linux etc/tierstore/config.toml, on macOS usr/local/tierstore/etc/tierstore.toml, each from the root directory).
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
     /// The key file the requests are signed with, in place of the node's own key (`server.access_key_file`): a scoped key needs to read and write the folder.
@@ -134,7 +134,7 @@ struct PutArgs {
 // The arguments of `tree delete`.
 #[derive(Debug, clap::Args)]
 struct DeleteArgs {
-    /// The node's configuration file, whose `s3` interface, `[server]` bucket, region and key and `[content_addressed]` folder the delete uses; by default /etc/tierstore/config.toml on Linux and /usr/local/tierstore/etc/tierstore.toml on macOS.
+    /// The node's configuration file, whose `s3` interface, `[server]` bucket, region and key and `[content_addressed]` folder the delete uses; by default the package's node file (on Linux etc/tierstore/config.toml, on macOS usr/local/tierstore/etc/tierstore.toml, each from the root directory).
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
     /// The key file the requests are signed with, in place of the node's own key (`server.access_key_file`): the key needs to read, write and delete in the folder.
@@ -148,7 +148,7 @@ struct DeleteArgs {
 // The arguments of `tree gc`.
 #[derive(Debug, clap::Args)]
 struct GcArgs {
-    /// The node's configuration file, whose `s3` interface, `[server]` bucket, region and key and `[content_addressed]` folder the collection uses; by default /etc/tierstore/config.toml on Linux and /usr/local/tierstore/etc/tierstore.toml on macOS.
+    /// The node's configuration file, whose `s3` interface, `[server]` bucket, region and key and `[content_addressed]` folder the collection uses; by default the package's node file (on Linux etc/tierstore/config.toml, on macOS usr/local/tierstore/etc/tierstore.toml, each from the root directory).
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
     /// The key file the requests are signed with, in place of the node's own key (`server.access_key_file`): the key needs to list, read, write and delete in the folder.

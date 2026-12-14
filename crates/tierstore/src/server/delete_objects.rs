@@ -7,6 +7,8 @@
 //! `SlowDown` when the barrier gives up. A key with a record in the outbox whose delete is neither
 //! is `SlowDown`: its delete through would go around the record. So is the delete of a key under
 //! an open prefix in a process that does not own the outbox (it does not hold the cache lock).
+//! A key whose claimable prefix the node holds a live claim on is deleted through under the claim's
+//! generation, as a single delete of it is (`ops::generation`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -27,6 +29,7 @@ use super::detached::detached;
 use super::digests::Algorithm;
 use super::ops::ack::{AckLevel, Barrier, WriteBehind, counting, route_of};
 use super::ops::behind::{gave_up, not_owner, through_after_barrier};
+use super::ops::generation::delete_through;
 use super::ops::placed::read_only;
 use super::outbox::node::{Outbox, Reserve, Slot, Wrote, held_back};
 use super::reply::{Answer, S3Error, xml_answer};
@@ -79,8 +82,9 @@ async fn delete_one(
         Way::Behind(write, _) => Some(AckLevel::from(write.behind.level)),
         _ => None,
     };
+    let node = acks.map(|(outbox, _)| outbox);
     let deleted = match way {
-        Way::Through => backend.delete(key).await,
+        Way::Through => delete_through(node, backend, key).await,
         Way::Behind(write, slot) => {
             let behind = &write.behind;
             match write.outbox.delete_or_void(slot, behind, key).await {
@@ -102,7 +106,7 @@ async fn delete_one(
             let wait = outbox.barrier_wait();
             let scope = Scope::Group(barrier.group);
             match outbox.barrier(&scope, Some(key), upto, wait).await {
-                Ok(_) => backend.delete(key).await,
+                Ok(_) => delete_through(node, backend, key).await,
                 Err(gave) => return told(&gave_up(key, &gave, wait)),
             }
         }

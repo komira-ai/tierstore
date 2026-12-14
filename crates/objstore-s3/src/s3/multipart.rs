@@ -31,6 +31,7 @@ use bytes::Bytes;
 use reqwest::{Method, Response, StatusCode};
 use sha2::{Digest as _, Sha256};
 
+use super::tagged::GENERATION_META;
 use super::{AnswerKind, Conn, cut_put, failure, xml};
 use crate::body::{Parts, Unsized};
 use crate::{BodyStream, ObjectKey, ObjectStoreError};
@@ -113,12 +114,26 @@ pub(super) async fn put(
     len: u64,
     body: BodyStream,
     rule: Rule<'_>,
+    marks: (Option<&[u8; 32]>, Option<&[u8; 16]>),
+) -> Result<Option<String>, ObjectStoreError> {
+    put_stamped(conn, key, len, body, rule, marks, None).await
+}
+
+/// [`put`], with `generation` as the object's metadata `x-amz-meta-tierstore-generation` when
+/// given (on the CreateMultipartUpload: the completion carries the condition only).
+pub(super) async fn put_stamped(
+    conn: &Arc<Conn>,
+    key: &ObjectKey,
+    len: u64,
+    body: BodyStream,
+    rule: Rule<'_>,
     (sha256, token): (Option<&[u8; 32]>, Option<&[u8; 16]>),
+    generation: Option<u64>,
 ) -> Result<Option<String>, ObjectStoreError> {
     let size = part_size_of(len, conn.tuning.part_bytes).ok_or(ObjectStoreError::Unsupported(
         "an object larger than 10,000 parts of 5 GiB",
     ))?;
-    let upload = create(conn, key, sha256, token).await?;
+    let upload = create(conn, key, sha256, token, generation).await?;
     let sent = send(&upload, len, size, body, rule).await;
     settle(upload, sent).await
 }
@@ -137,7 +152,7 @@ pub(super) async fn put_unsized(
     rest: Unsized,
     etag: &str,
 ) -> Result<Option<String>, ObjectStoreError> {
-    let upload = create(conn, key, None, None).await?;
+    let upload = create(conn, key, None, None, None).await?;
     let sent = send_unsized(&upload, first, rest, etag).await;
     settle(upload, sent).await
 }
@@ -225,12 +240,13 @@ async fn create_id_with(
 /// CreateMultipartUpload, as an upload that aborts itself if it is dropped open; one whose parts
 /// carry SHA-256 checksums, and that records `sha256` as the object's metadata, if it is given;
 /// and that records `token` as the object's write token (`x-amz-meta-write-token`), if it is
-/// given.
+/// given, and `generation` as its generation (`x-amz-meta-tierstore-generation`), if it is given.
 async fn create(
     conn: &Arc<Conn>,
     key: &ObjectKey,
     sha256: Option<&[u8; 32]>,
     token: Option<&[u8; 16]>,
+    generation: Option<u64>,
 ) -> Result<Upload, ObjectStoreError> {
     let mut headers = match sha256 {
         Some(digest) => vec![
@@ -240,6 +256,7 @@ async fn create(
         None => Vec::new(),
     };
     headers.extend(token.map(|token| (cut_put::TOKEN_META, hex::encode(token))));
+    headers.extend(generation.map(|number| (GENERATION_META, number.to_string())));
     let id = create_id_with(conn, key, headers).await?;
     Ok(Upload {
         conn: Arc::clone(conn),

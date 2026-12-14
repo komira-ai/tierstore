@@ -204,6 +204,23 @@ impl Account {
             .is_some_and(|total| total <= self.limit())
     }
 
+    /// The most `held` may be brought to: the admission limit, or, on an account of holds (whose
+    /// limit bounds the holds alone), the budget used.
+    pub(crate) fn bytes_limit(&self) -> u64 {
+        if self.is_holds() {
+            self.effective()
+        } else {
+            self.limit()
+        }
+    }
+
+    /// How much `n` more would take `held` past [`Account::bytes_limit`] now (0 when it fits).
+    pub(crate) fn bytes_short(&self, n: u64) -> u64 {
+        self.held()
+            .saturating_add(n)
+            .saturating_sub(self.bytes_limit())
+    }
+
     /// How much `n` more would take what the limit bounds past it now (0 when it fits).
     pub(crate) fn short(&self, n: u64) -> u64 {
         self.bounded()
@@ -343,7 +360,12 @@ impl Account {
 
     /// How much `held` is above `mark` thousandths of the budget used (0 when it is not).
     pub(crate) fn excess(&self, mark: u32) -> u64 {
-        self.held().saturating_sub(permille(self.effective(), mark))
+        self.held().saturating_sub(self.at(mark))
+    }
+
+    /// `mark` thousandths of the budget used: what a sweep down to that mark brings `held` to.
+    pub(crate) fn at(&self, mark: u32) -> u64 {
+        permille(self.effective(), mark)
     }
 
     /// Whether this charge took `held` above `high` thousandths of the budget used while the

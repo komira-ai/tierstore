@@ -6,7 +6,9 @@
 //! A record kept because its body does not read back is lost at the next settling
 //! ([`Outbox::lose_read_back`]): the copier cannot send it and nothing the operator could do to
 //! it would, so it is dropped from the copier and named lost `read_back`. A record kept as a
-//! conflict or a refusal is the operator's to drop ([`Outbox::drop_kept`]).
+//! conflict or a refusal is the operator's to drop ([`Outbox::drop_kept`]); so is a record fenced
+//! by a higher generation ([`super::fenced`]), which the node keeps beside the copier's kept
+//! ones, and which was counted lost when it was fenced.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -53,11 +55,14 @@ pub(crate) struct Replayed {
 }
 
 /// What kept a record, for the log.
-fn kept_text(kept: &Kept) -> String {
+pub(super) fn kept_text(kept: &Kept) -> String {
     match kept {
         Kept::Conflict => "its key holds other bytes upstream".to_owned(),
         Kept::Refused(error) => format!("the upstream refused it: {error}"),
         Kept::ReadBack(error) => format!("the read of its body failed: {error}"),
+        Kept::Fenced { generation, higher } => {
+            format!("its generation {generation} is below the generation {higher} upstream")
+        }
     }
 }
 
@@ -69,19 +74,27 @@ struct Totals {
 }
 
 impl Outbox {
-    /// The records kept for the operator, in sequence order.
+    /// The records kept for the operator, in sequence order: the copier's, and the fenced ones
+    /// ([`Kept::Fenced`]).
     pub(crate) fn kept(&self) -> Vec<KeptRecord> {
-        self.copier.kept()
+        let mut kept = self.copier.kept();
+        kept.extend(self.fenced_kept());
+        kept.sort_by_key(|record| record.seq);
+        kept
     }
 
     /// Drops the record `seq`, which is kept for the operator: it is never copied, counted lost
     /// `dropped`, named in the log, the ledger and the report, and the records of its key and of
-    /// its group behind it go on.
+    /// its group behind it go on. A fenced record was counted lost `fenced` when it was fenced, and
+    /// is not counted again.
     ///
     /// # Errors
     /// [`DropError::NotHeld`] when no record `seq` has not passed; [`DropError::NotKept`] when it
     /// has, and it is not kept.
     pub(crate) fn drop_kept(&self, seq: u64) -> Result<KeptRecord, DropError> {
+        if let Some(dropped) = self.drop_fenced(seq) {
+            return Ok(dropped);
+        }
         let dropped = self.copier.drop_kept(Seq(seq))?;
         self.lost_kept(
             &dropped,
@@ -232,7 +245,7 @@ impl Outbox {
                 counts.deleted,
             ],
             failures: counts.failures,
-            kept_records: u64::try_from(self.copier.kept().len()).unwrap_or(u64::MAX),
+            kept_records: u64::try_from(self.kept().len()).unwrap_or(u64::MAX),
             written_through: Through::ALL.map(|why| self.written_through(why)),
             barrier_waits: counted.waited,
             dropped_torn: counted.torn,

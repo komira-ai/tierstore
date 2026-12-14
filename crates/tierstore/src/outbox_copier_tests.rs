@@ -241,6 +241,7 @@ impl Rig {
             key: key.to_owned(),
             group: group(group_name),
             action,
+            generation: 0,
         };
         self.copier.commit(record).unwrap();
     }
@@ -739,6 +740,7 @@ async fn a_copier_whose_loop_is_cut_or_never_ran_is_stopped_at_once() {
         key: "t/2".to_owned(),
         group: group("g"),
         action: put_of("one", WriteMode::Create),
+        generation: 0,
     };
     idle.commit(record).unwrap();
     idle.stop();

@@ -8,7 +8,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 
 use crate::faulty::{FaultyBackend, Op};
-use crate::{Backend, Error, Gate, GateBackend, MemoryBackend, PartBody, Phase};
+use crate::{Backend, Error, Gate, GateBackend, MemoryBackend, PartBody, Phase, PutCondition};
 
 /// A memory bucket, a counter over it, and a gate wrapper over the counter, so that a test sees
 /// whether the store has been reached.
@@ -529,4 +529,44 @@ async fn a_backend_that_does_not_write_stubs_answers_unsupported() {
     assert!(matches!(refused, Err(Error::Unsupported(_))), "{refused:?}");
     let refused = Overrides.put_stub("k", &stub, Some("tag")).await;
     assert!(matches!(refused, Err(Error::Unsupported(_))), "{refused:?}");
+}
+
+/// Asserts that a put that writes a generation waits at the gate of its kind (a create-only one at
+/// `Put`, one on a tag at `PutIfMatch`), reaches the store only when released, and then writes the
+/// generation, which a HEAD gives.
+#[tokio::test]
+async fn a_generation_put_waits_at_the_gate_of_its_kind_and_then_reaches_the_store() {
+    let rig = rig();
+    let gated = &rig.gated;
+
+    let gate = gated.gate(Op::Put, "n", Phase::Pre);
+    let absent = PutCondition::Absent;
+    let mut create = Box::pin(gated.put_stream_generation("n", Some(3), chunks("abc"), absent, 4));
+    until_parked(&gate, &mut create).await;
+    assert_eq!(rig.store.calls(Op::Put), 0);
+    assert!(gate.release());
+    let tag = create.await.unwrap();
+    let head = rig.memory.head("n").await.unwrap();
+    assert_eq!(
+        (head.tag.as_str(), head.generation),
+        (tag.as_str(), Some(4))
+    );
+
+    let on_tag = PutCondition::Tag(&tag);
+    let swap = gated.put_stream_generation("n", None, chunks("abd"), on_tag, 5);
+    held(gated, Op::PutIfMatch, swap).await;
+    assert_eq!(rig.memory.head("n").await.unwrap().generation, Some(5));
+    assert_eq!(rig.store.calls(Op::PutIfMatch), 1);
+}
+
+/// Asserts that a backend that does not override the call answers a put that writes a generation
+/// with `Unsupported`, for either condition: it must refuse rather than write without it.
+#[tokio::test]
+async fn a_backend_that_keeps_no_generation_answers_unsupported() {
+    for condition in [PutCondition::Absent, PutCondition::Tag("tag")] {
+        let refused = Overrides
+            .put_stream_generation("k", Some(3), chunks("abc"), condition, 1)
+            .await;
+        assert!(matches!(refused, Err(Error::Unsupported(_))), "{refused:?}");
+    }
 }

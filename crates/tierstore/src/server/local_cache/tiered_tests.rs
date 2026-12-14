@@ -158,6 +158,7 @@ fn meta(size: u64, tag: &str) -> Meta {
         modified: 0,
         write_token: None,
         stub: None,
+        generation: None,
     }
 }
 

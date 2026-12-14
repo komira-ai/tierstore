@@ -55,6 +55,13 @@
 //!   answered, also with an error, as for a plain put, and keeps no copy: the next read fills
 //!   the object. The call counts as a plain put among the puts of the object that run at once
 //!   (see [`Writing`]), so that a put of the object beside it keeps no copy either.
+//! - **A put that writes a generation, and a delete on a tag**
+//!   ([`generation_through`](Inner::generation_through) and
+//!   [`delete_if_match_through`](Inner::delete_if_match_through)): sent to the upstream's own call
+//!   ([`put_stream_generation`](crate::Backend::put_stream_generation),
+//!   [`delete_if_match`](crate::Backend::delete_if_match)), with the key forgotten before the call
+//!   and when the upstream has answered, also with an error. The put is registered and counted as a
+//!   put that replaces on a tag is, and keeps no copy.
 //!
 //! The keys under `_journal/` and `_tiering/` belong to a storage node and are refused with
 //! [`Error::Reserved`], as a storage node does.
@@ -68,7 +75,7 @@ use futures::StreamExt as _;
 use futures::stream;
 
 use crate::journal::is_reserved;
-use crate::{CopyTarget, Error, PartBody, PutAnswer, StoreCopy};
+use crate::{CopyTarget, Error, PartBody, PutAnswer, PutCondition, StoreCopy};
 
 use super::calls::counting;
 use super::keep::Sent;
@@ -197,6 +204,39 @@ impl Inner {
         add(&self.counters.upstream_put_bytes, passed.into_inner());
         bump(&self.counters.writes_through);
         Ok(tag)
+    }
+
+    /// A put that writes the generation `generation` under `condition`, sent to the upstream as it
+    /// is; gives the tag of the new object. See the module docs.
+    pub(super) async fn generation_through(
+        self: &Arc<Self>,
+        key: &str,
+        len: Option<u64>,
+        body: PartBody<'_>,
+        condition: PutCondition<'_>,
+        generation: u64,
+    ) -> Result<String, Error> {
+        self.writable(key)?;
+        let passed = AtomicU64::new(0);
+        let counted = counting(body, &passed);
+        let put = self
+            .upstream
+            .put_stream_generation(key, len, counted, condition, generation);
+        let tag = self.swapping(key, put).await?;
+        add(&self.counters.upstream_put_bytes, passed.into_inner());
+        bump(&self.counters.writes_through);
+        Ok(tag)
+    }
+
+    /// Deletes the object if it has the tag `etag`: the entry first, then the upstream's, as
+    /// [`delete_through`](Self::delete_through) does.
+    pub(super) async fn delete_if_match_through(&self, key: &str, etag: &str) -> Result<(), Error> {
+        self.writable(key)?;
+        self.forget(key);
+        let deleted = self.upstream.delete_if_match(key, etag).await;
+        // Also on an error, as for a delete: the object may have been deleted all the same.
+        self.forget(key);
+        deleted
     }
 
     /// The completion of an upload that replaces the object only if it has the tag `etag`; as

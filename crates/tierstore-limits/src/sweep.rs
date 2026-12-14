@@ -60,7 +60,9 @@ impl Manager {
     /// frees nothing makes the sweep of the resource back off until a release, an item turning
     /// unused ([`Manager::note_unused`]), a budget change or a new item. A resource another sweep
     /// is already letting go of is passed over. Dead slots are taken off the list first when they
-    /// are many.
+    /// are many. A resource with a shedder ([`Manager::shed_with`]) is let go of by it instead of
+    /// by its items: asked to bring the account to the low mark, at most
+    /// [`SHED_ROUNDS`](crate::SHED_ROUNDS) times.
     ///
     /// Each call ends by asking the request at the head of each queue of waiting requests to try
     /// again to make room for itself (see [`Manager::admit`]).
@@ -81,7 +83,10 @@ impl Manager {
             }
             if account.begin_sweep() {
                 let _sweeping = Sweeping(account);
-                self.pass(resource, &mut report);
+                match self.shared.shedder(resource) {
+                    Some(shedder) => self.shed_pass(resource, &shedder, &mut report),
+                    None => self.pass(resource, &mut report),
+                }
             }
         }
         // Each sweep is a tick at which the heads of the queues try again to make room.

@@ -24,6 +24,8 @@
 //! - [`claims`]: the claims of `docs/design/write-behind-ownership.md` (slice C1): a key under a
 //!   prefix with claim segments is written behind only while this node holds a live claim on its
 //!   claimable prefix, and its record ends void at a trailer that finds the claim gone.
+//! - [`conditions`]: the check at the start that the upstream does what the claims and the fence of
+//!   generations need (slice C3).
 //!
 //! The files are reached through [`files::LaneFiles`]: a directory of the local disk
 //! ([`files::DirLaneFiles`]), or in the tests `tierstore_journal::fake::MemFs`, which keeps the durable
@@ -33,6 +35,9 @@ pub(crate) mod claims;
 pub(crate) mod commit;
 #[cfg(test)]
 mod commit_tests;
+pub(crate) mod conditions;
+#[cfg(test)]
+mod conditions_tests;
 #[cfg(test)]
 mod crash_tests;
 #[cfg(test)]
@@ -153,6 +158,10 @@ pub(crate) enum LaneError {
         /// What is left for the outbox.
         room: u64,
     },
+    /// The upstream does not do a condition a prefix with claim segments needs: the start does not
+    /// go on over it (`docs/design/write-behind-ownership.md` 5.2).
+    #[error("outbox: a prefix with claim segments needs a condition the upstream does not do: {0}")]
+    Conditions(#[from] conditions::MissingCondition),
     /// A body read back does not check.
     #[error("outbox: the body in lane file {file} at {offset}: {fault}")]
     Body {

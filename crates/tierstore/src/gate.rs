@@ -10,7 +10,8 @@ use tokio::sync::{oneshot, watch};
 
 use crate::{
     Backend, BodyDigests, ByteRange, Error, ListCursor, Listed, ListedPage, Meta, Op, OpenUpload,
-    PartBody, PutAnswer, PutClaim, PutKind, ReadBody, Stub, UploadedPart, UploadsAfter,
+    PartBody, PutAnswer, PutClaim, PutCondition, PutKind, ReadBody, Stub, UploadedPart,
+    UploadsAfter,
 };
 
 /// Where in a call a [`Gate`] parks it.
@@ -357,6 +358,25 @@ impl Backend for GateBackend {
             Op::Put
         };
         let call = self.inner.put_stub(key, stub, if_match);
+        self.through(op, key, call).await
+    }
+
+    /// A put on a tag is a call of kind [`Op::PutIfMatch`], a create-only one of kind [`Op::Put`].
+    async fn put_stream_generation(
+        &self,
+        key: &str,
+        len: Option<u64>,
+        body: PartBody<'_>,
+        condition: PutCondition<'_>,
+        generation: u64,
+    ) -> Result<String, Error> {
+        let op = match condition {
+            PutCondition::Tag(_) => Op::PutIfMatch,
+            PutCondition::Absent => Op::Put,
+        };
+        let call = self
+            .inner
+            .put_stream_generation(key, len, body, condition, generation);
         self.through(op, key, call).await
     }
 
