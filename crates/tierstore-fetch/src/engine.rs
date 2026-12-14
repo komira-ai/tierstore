@@ -188,13 +188,17 @@ impl State {
         mask
     }
 
-    /// Forgets fill `seq` when nothing of it is in progress or wanted.
+    /// Ends the hold of fill `seq` on its entry when nothing of it is in progress or wanted, and
+    /// forgets it then unless it is lost (a lost fill is remembered until `lost_ttl`; a new life
+    /// holds the entry again, `resolve::resolving`). A lost fill keeps its hold while an op of its
+    /// earlier life may still publish into the entry.
     pub(crate) fn retire(&mut self, seq: u64) {
-        let idle = self
-            .fills
-            .get(&seq)
-            .is_some_and(|fs| fs.idle() && fs.phase != Phase::Lost);
-        if idle {
+        let idle = self.fills.get(&seq).filter(|fs| fs.idle());
+        for fs in idle.iter() {
+            fs.fill.set_hold(None);
+        }
+        let forget = idle.is_some_and(|fs| fs.phase != Phase::Lost);
+        if forget {
             for fs in self.fills.remove(&seq).into_iter() {
                 self.by_pack.remove(&fs.fill.spec.id);
             }
