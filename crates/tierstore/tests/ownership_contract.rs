@@ -204,9 +204,13 @@ async fn writers_node_loads_and_two_nodes_never_both_answer_a_put_of_one_key_bef
     );
     let (a, b) = (world.node(0).unwrap(), world.node(1).unwrap());
     let prefix = PREFIXES[0];
-    let granted = claim_call(a, "claim", prefix, 1).await;
+    let granted = world
+        .drive("a claim call", claim_call(a, "claim", prefix, 1))
+        .await;
     assert_eq!(granted.status, 200, "{}", granted.text());
-    let refused = claim_call(b, "claim", prefix, 1).await;
+    let refused = world
+        .drive("a claim call", claim_call(b, "claim", prefix, 1))
+        .await;
     assert_eq!(
         refused.status,
         409,
@@ -216,7 +220,9 @@ async fn writers_node_loads_and_two_nodes_never_both_answer_a_put_of_one_key_bef
 
     world.cut_store(0, true);
     let (shared, held) = (format!("{prefix}k1"), format!("{prefix}k2"));
-    let first = put(a, &shared, true, b"one key, one set of bytes").await;
+    let first = world
+        .drive("a put", put(a, &shared, true, b"one key, one set of bytes"))
+        .await;
     assert_eq!(
         answered_at(&first).as_deref(),
         Some("disk"),
@@ -228,7 +234,9 @@ async fn writers_node_loads_and_two_nodes_never_both_answer_a_put_of_one_key_bef
         None,
         "the store has not got it"
     );
-    let second = put(b, &shared, true, b"one key, one set of bytes").await;
+    let second = world
+        .drive("a put", put(b, &shared, true, b"one key, one set of bytes"))
+        .await;
     assert_eq!(
         answered_at(&second).as_deref(),
         Some("hot"),
@@ -240,7 +248,9 @@ async fn writers_node_loads_and_two_nodes_never_both_answer_a_put_of_one_key_bef
         "B answered once the store had the key"
     );
 
-    let kept = put(a, &held, true, b"only on A").await;
+    let kept = world
+        .drive("a put", put(a, &held, true, b"only on A"))
+        .await;
     assert_eq!(
         answered_at(&kept).as_deref(),
         Some("disk"),
@@ -260,20 +270,30 @@ async fn writers_node_loads_and_two_nodes_never_both_answer_a_put_of_one_key_bef
         "{metrics}"
     );
 
+    // The claim object is written at the release, so A's link to the store is restored first.
+    world.cut_store(0, false);
     world.step();
-    let released = claim_call(a, "claim/release", prefix, 1).await;
+    let released = world
+        .drive("a claim call", claim_call(a, "claim/release", prefix, 1))
+        .await;
     assert_eq!(released.status, 200, "{}", released.text());
-    let moved = claim_call(b, "claim", prefix, 2).await;
+    let moved = world
+        .drive("a claim call", claim_call(b, "claim", prefix, 2))
+        .await;
     assert_eq!(moved.status, 200, "{}", moved.text());
     let (late, new) = (format!("{prefix}k3"), format!("{prefix}k4"));
-    let old_owner = put(a, &late, true, b"after the move").await;
+    let old_owner = world
+        .drive("a put", put(a, &late, true, b"after the move"))
+        .await;
     assert_ne!(
         answered_at(&old_owner).as_deref(),
         Some("disk"),
         "{}",
         old_owner.text()
     );
-    let new_owner = put(b, &new, true, b"after the move").await;
+    let new_owner = world
+        .drive("a put", put(b, &new, true, b"after the move"))
+        .await;
     assert_eq!(
         answered_at(&new_owner).as_deref(),
         Some("disk"),

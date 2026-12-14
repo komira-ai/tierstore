@@ -375,12 +375,10 @@ async fn a_miss_whose_claimants_do_not_answer_is_the_upstreams_404() {
 
     // A claim object that does not read: counted unreachable, nobody asked.
     let key = claim_key(STATE, PREFIX);
-    a.rig
-        .tamper
-        .memory
-        .put(&key, bytes::Bytes::from_static(b"not json"))
-        .await
-        .unwrap();
+    let memory = &a.rig.tamper.memory;
+    memory.delete(&key).await.unwrap();
+    let garbled = bytes::Bytes::from_static(b"not json");
+    memory.put(&key, garbled).await.unwrap();
     r2.rig.clock.advance(2_000);
     let unreadable = send(&r2, "GET", "wb/t1/never", &[]).await;
     assert_eq!(unreadable.status, StatusCode::NOT_FOUND);

@@ -170,13 +170,16 @@ impl Coordinator {
         };
         let (prefix, generation) = (PREFIXES[at], self.assigns[at].generation);
         if self.assigns[at].claimed {
-            let renewed = claim_call(node, "claim/renew", prefix, generation).await;
+            let renew = claim_call(node, "claim/renew", prefix, generation);
+            let renewed = world.drive("a renewal", renew).await;
             if renewed.status == 200 {
                 self.assigns[at].last_heard = self.now;
                 return;
             }
         }
-        let claimed = claim_call(node, "claim", prefix, generation).await;
+        let claimed = world
+            .drive("a claim", claim_call(node, "claim", prefix, generation))
+            .await;
         if claimed.status == 200 {
             self.assigns[at].claimed = true;
             self.assigns[at].last_heard = self.now;
@@ -196,7 +199,8 @@ impl Coordinator {
             && assign.claimed
             && let Some(node) = world.node(owner).filter(|_| !self.cut[owner])
         {
-            let released = claim_call(node, "claim/release", PREFIXES[at], assign.generation).await;
+            let release = claim_call(node, "claim/release", PREFIXES[at], assign.generation);
+            let released = world.drive("a release", release).await;
             if released.status == 200 {
                 return true;
             }
@@ -275,7 +279,6 @@ impl Run {
     /// and the generations of the answers of a prefix never go back.
     pub async fn go(mut self, world: &mut World, strict: bool) -> Stats {
         for step in 0..STEPS {
-            eprintln!("seed {} step {step}", self.seed);
             world.step();
             let wanted = self.events(world, step).await;
             self.coordinator.tend(world, &mut self.rng, &wanted).await;
@@ -381,7 +384,9 @@ impl Run {
             let Some(node) = world.node(target) else {
                 continue;
             };
-            let reply = put(node, &key, create_only, &body).await;
+            let reply = world
+                .drive("a put", put(node, &key, create_only, &body))
+                .await;
             let Some(level) = answered_at(&reply) else {
                 continue;
             };

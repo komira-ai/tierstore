@@ -2,8 +2,10 @@
 //! that returns only when the test ticks it, and nodes, each with its own boot clock and its own
 //! link to the store that the test can cut.
 
-use std::future::Future;
+use std::future::{Future, poll_fn};
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -131,9 +133,7 @@ impl World {
             sleeper,
         };
         let text = node_file(slot.dir.path());
-        eprintln!("node {at}: start");
         let opened = ClaimNode::open(slot.dir.path(), &text, wiring).await;
-        eprintln!("node {at}: started");
         let node = opened.unwrap_or_else(|error| panic!("node {at} does not open: {error}"));
         slot.id = node.id().to_owned();
         slot.node = Some(node);
@@ -142,9 +142,7 @@ impl World {
     /// Stops node `at` as a kill of its process does, and drops it.
     pub async fn stop(&mut self, at: usize) {
         if let Some(node) = self.slots[at].node.take() {
-            eprintln!("node {at}: stop");
-            node.stop().await;
-            eprintln!("node {at}: stopped");
+            self.drive("a stop", node.stop()).await;
         }
     }
 
@@ -193,6 +191,23 @@ impl World {
         panic!("after {TURNS} turns of the scheduler, this never happened: {what}");
     }
 
+    /// Waits for `call`, a call to a node, ticking the sleeper now and then while it has not
+    /// answered: a wait of the node on its sleeper (a retry, a barrier, the deadline of a read)
+    /// ends as it would when time passes, as it does in [`World::wait_for`].
+    pub async fn drive<T>(&self, what: &str, call: impl Future<Output = T>) -> T {
+        let mut call = pin!(call);
+        for turn in 0..TURNS {
+            if let Poll::Ready(answer) = poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await {
+                return answer;
+            }
+            if turn % TICK_EVERY == 0 {
+                self.ticks.tick();
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("after {TURNS} turns of the scheduler, this was never answered: {what}");
+    }
+
     /// Gives the other tasks some turns.
     pub async fn turns(&self, count: u32) {
         for _ in 0..count {
@@ -225,9 +240,7 @@ impl World {
 
 /// The JSON answer of a signed `GET` of `path` on `node`.
 pub async fn get(node: &ClaimNode, path: &str) -> Value {
-    eprintln!("{}: GET {path}", node.id());
     let reply = node.send("GET", path, &[], b"").await.expect("a request");
-    eprintln!("{}: GET {path}: {}", node.id(), reply.status);
     assert_eq!(reply.status, 200, "GET {path}: {}", reply.text());
     serde_json::from_slice(&reply.body).expect("a JSON answer")
 }
@@ -235,13 +248,9 @@ pub async fn get(node: &ClaimNode, path: &str) -> Value {
 /// A `POST` of the JSON `body` to the call `path` of `node`.
 pub async fn post(node: &ClaimNode, path: &str, body: &Value) -> Reply {
     let text = body.to_string();
-    eprintln!("{}: POST {path} {text}", node.id());
-    let reply = node
-        .send("POST", path, &[], text.as_bytes())
+    node.send("POST", path, &[], text.as_bytes())
         .await
-        .expect("a request");
-    eprintln!("{}: POST {path}: {}", node.id(), reply.status);
-    reply
+        .expect("a request")
 }
 
 /// The call of the claim API `call` (`claim`, `claim/renew`, `claim/release`) for `prefix` at
@@ -269,18 +278,9 @@ pub async fn put(node: &ClaimNode, key: &str, create_only: bool, body: &[u8]) ->
         extra.push(("if-none-match", "*"));
     }
     let uri = format!("/{BUCKET}/{key}");
-    eprintln!("{}: PUT {uri} create-only {create_only}", node.id());
-    let reply = node
-        .send("PUT", &uri, &extra, body)
+    node.send("PUT", &uri, &extra, body)
         .await
-        .expect("a request");
-    eprintln!(
-        "{}: PUT {uri}: {} {:?}",
-        node.id(),
-        reply.status,
-        answered_at(&reply)
-    );
-    reply
+        .expect("a request")
 }
 
 /// The level a put was answered at, if it was answered 200.
