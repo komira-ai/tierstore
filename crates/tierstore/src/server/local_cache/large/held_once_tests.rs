@@ -199,10 +199,14 @@ const BESIDE: u64 = 20 * MIB;
 /// pass lets go of the unheld pack and is not stuck; the second lets go of nothing and reports
 /// stuck, on the row and on `/metricz`, the account at 96 MiB: the 75 MiB on disk and the 21 MiB
 /// missing, as much as the holds in use. A new job's hold of 16 MiB is refused with those numbers.
-/// Once the holder ends, the back-off ends and the account holds the 75 MiB of cells alone.
+/// Then 5 MiB more of the held pack arrive: a sweep outside a pass lets go of nothing and stays
+/// stuck, and the next pass, which measures them present, still reads 96 MiB (80 on disk, 16
+/// missing). Once the holder ends, the back-off ends and the account holds the 80 MiB of cells
+/// alone.
 ///
 /// Catches a sweep that reports stuck with a held amount of the cells plus every hold (171 MiB of
-/// a disk holding 75), and a refusal that prints it.
+/// a disk holding 75), a refusal that prints it, and a fill measured within a sweep counted as a
+/// let-go, which ends the back-off with nothing let go of.
 #[tokio::test]
 async fn only_held_groups_above_the_low_mark_report_stuck_with_disk_plus_missing() {
     let dir = TestDir::under(std::env::temp_dir(), "tsheld-once-stuck");
@@ -276,8 +280,21 @@ async fn only_held_groups_above_the_low_mark_report_stuck_with_disk_plus_missing
         other => panic!("a hold past the held limit: {other:?}"),
     }
 
+    // A fill into the held group between two passes: a sweep then, outside a pass, finds the
+    // account past the low mark by the held groups alone, lets go of nothing, and stays stuck;
+    // the next pass measures the fill as present, and the numbers add up again.
+    published(&stack, "cas/held", 96, &[(75, 5)]);
+    let _ = store.limits().sweep();
+    assert!(row(&stack).sweep_stuck, "a fill is not a let-go");
+    assert!(store.packs().contains(&pack("cas/held")));
+    let _ = stack.pass().unwrap();
+    let filled = row(&stack);
+    assert!(filled.sweep_stuck);
+    assert_eq!(on_disk(&stack), 80 * MIB);
+    assert_eq!((filled.held, filled.in_use), (96 * MIB, 96 * MIB));
+
     assert_eq!(store.drop_holder(HOLDER), 1);
     let ended = row(&stack);
     assert!(!ended.sweep_stuck);
-    assert_eq!((ended.held, ended.in_use), (75 * MIB, 0));
+    assert_eq!((ended.held, ended.in_use), (80 * MIB, 0));
 }

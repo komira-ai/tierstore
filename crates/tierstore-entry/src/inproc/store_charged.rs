@@ -12,8 +12,26 @@
 //!
 //! What each holder holds is read under the same turn ([`InProcStore::held_now`]), so that the list
 //! of holders an operator reads and the charge it sums to are of one moment.
+//!
+//! **Counted once.** A held group whose cells are on disk is charged twice on `cache_disk`: as the
+//! cells of its entry (or the files of its closed entry) and as its hold. So the store measures
+//! what of its holds is on disk already ([`present`]) and says it to the manager
+//! ([`Manager::set_held_present`]), which takes it off what the account holds: the account holds
+//! what is on disk plus the held groups not present yet, and never less than the holds in use.
+//! The measure is made under the map of entries whenever the holds change (a hold, a holder's
+//! end, the open of a pack held by name) and when the evictor asks for it
+//! ([`InProcStore::measure_held`]: at each of its passes, before the sweep, and before the room
+//! a writer asks); a fill between two measures adds its cell to what is held until the next one.
+//! The evictor's own let-go reads the last measure ([`InProcStore::held_missing`]) and makes
+//! none, so what the account holds moves within a sweep only by what is let go of. Each measure
+//! looks at the cells of the held groups of every open entry and at the holds by name, under the
+//! map's lock.
+//!
+//! [`Manager::set_held_present`]: tierstore_limits::Manager::set_held_present
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::atomic::Ordering;
 
 use tierstore_fetch_api::entry::{Entry, EntryError, EntrySpec};
 use tierstore_fetch_api::holds::{HeldBy, check_groups, groups_bytes};
@@ -22,6 +40,7 @@ use tierstore_limits::{Charge, Reservation, Resource, Why};
 
 use super::super::lock;
 use super::{Entries, InProcStore};
+use crate::layout::entry_dir;
 
 /// One pack of a tree's hold: the entry asked for and the groups of it to hold.
 pub type PackHold = (EntrySpec, Vec<u32>);
@@ -127,6 +146,7 @@ impl InProcStore {
         let new_groups = packs.iter().fold(0u32, |n, (spec, groups)| {
             n.saturating_add(hold(&mut map, holder, spec, groups))
         });
+        self.measure_under(&map);
         match ledger.as_mut() {
             // Both of the store's manager: the ledger is dropped when the manager is replaced.
             Some(held) => {
@@ -142,6 +162,38 @@ impl InProcStore {
         if let Some(held) = ledger.as_mut() {
             held.refund(&Charge::of(Resource::CacheDisk, bytes));
         }
+    }
+
+    /// Measures what of the holds is on disk, keeps it and says it to the store's manager (module
+    /// docs), the map of entries `map` locked by the caller: after a hold, a holder's end, and the
+    /// open of a pack held by name.
+    pub(super) fn measure_under(&self, map: &Entries) {
+        let n = present(map, &self.dir);
+        self.present.store(n, Ordering::Release);
+        self.limits
+            .manager
+            .0
+            .set_held_present(Resource::CacheDisk, n);
+    }
+
+    /// Measures now what of the holds is on disk and says it to the store's manager (module
+    /// docs), under the turn of the holds and the map's lock: what the evictor does at each of its
+    /// passes, before the sweep, so that a fill since the last measure counts once from then on.
+    pub fn measure_held(&self) {
+        let _turn = lock(&self.charged);
+        self.measure_under(&self.map.lock());
+    }
+
+    /// What the account of `cache_disk` holds for the holds of groups beyond what is on disk: what
+    /// the store charges for them less what of them was present at the last measure, the one the
+    /// account takes off (module docs); so what the account holds less it is the bytes on disk,
+    /// nothing present taken off twice. Measures nothing: what the evictor lets go of the cache's
+    /// bytes by.
+    #[must_use]
+    pub fn held_missing(&self) -> u64 {
+        let ledger = lock(&self.charged);
+        let present = self.present.load(Ordering::Acquire);
+        charged_of(ledger.as_ref()).saturating_sub(present)
     }
 
     /// What each holder holds now, of the open entries and by name, and what the store charges for
@@ -166,6 +218,25 @@ impl InProcStore {
     pub fn held_bytes(&self) -> u64 {
         charged_of(lock(&self.charged).as_ref())
     }
+}
+
+/// What of the held groups of the store whose packs are in `packs` is on disk, its map of entries
+/// `map` locked: of each open entry, the cells of its held groups that count as use
+/// (`InProcEntry::held_present`); of each pack held by name whose closed entry is counted, the
+/// bytes of its held groups, at most what the entry is counted with (which cells its files hold
+/// is not read, so the held groups are taken to be among them: what is held then errs low by the
+/// held groups' cells its files lack, and is never below what is on disk nor below what is in
+/// use).
+fn present(map: &Entries, packs: &Path) -> u64 {
+    let open = map
+        .open
+        .values()
+        .fold(0u64, |sum, entry| sum.saturating_add(entry.held_present()));
+    map.held.named.held_bytes().fold(open, |sum, (pack, held)| {
+        let (dir, stem) = entry_dir(packs, pack);
+        let closed = map.closed.bytes_of(&dir.join(stem));
+        sum.saturating_add(held.min(closed))
+    })
 }
 
 /// What the ledger `ledger` charges (on `cache_disk`).

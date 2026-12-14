@@ -285,6 +285,19 @@ impl NamedHolds {
         }
     }
 
+    /// Each pack held by name and the bytes of its groups held, each group once at
+    /// [`group_bytes`], in the order of the packs: what a store that charges what is held
+    /// charges for the pack.
+    pub fn held_bytes(&self) -> impl Iterator<Item = (&PackId, u64)> {
+        self.packs.iter().map(|(pack, named)| {
+            let groups: BTreeSet<u32> = named.by_holder.values().flatten().copied().collect();
+            let bytes = groups.into_iter().fold(0u64, |sum, g| {
+                sum.saturating_add(group_bytes(named.size, g))
+            });
+            (pack, bytes)
+        })
+    }
+
     /// Whether a holder holds a group of `pack`.
     #[must_use]
     pub fn is_held(&self, pack: &PackId) -> bool {
