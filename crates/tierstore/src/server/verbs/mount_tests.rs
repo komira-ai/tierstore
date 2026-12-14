@@ -788,8 +788,9 @@ async fn an_unmount_from_another_shell_ends_the_mount() {
     served.stop().await;
 }
 
-/// Asserts that a bind that cannot be removed at the stop keeps the source (the path never shows a
-/// placement that is gone), exits 1 and says how to finish it.
+/// Asserts that a bind that cannot be removed, at the stop or after a failure, keeps the source
+/// (the path never shows a placement that is gone), exits 1 and says how to finish it, after the
+/// failure when there is one.
 #[tokio::test]
 async fn a_bind_that_cannot_be_removed_keeps_the_source() {
     let served = Served::start("mount-stuck").await;
@@ -808,6 +809,23 @@ async fn a_bind_that_cannot_be_removed_keeps_the_source() {
         said.done,
         Err(format!(
             "cannot unmount {shown}: Device or resource busy (os error 16); the tree is kept until `tierstore unmount {shown}` releases it"
+        ))
+    );
+    assert_eq!(
+        served.service().mount(&source_of(&at)).await.unwrap(),
+        dir_of(&at)
+    );
+    served.service().release(&source_of(&at)).await.unwrap();
+
+    // A mount ended by a failure (here the mount table, unreadable at the first look at the path)
+    // whose bind cannot be removed either says both, the failure first, and keeps the source.
+    let fake = Fake::refusing_unmount(16);
+    fake.0.lock().unwrap().unreadable_at = Some(2);
+    let said = mounting(&node, id, &at, &fake, &Steps::default(), Arc::default()).await;
+    assert_eq!(
+        said.done,
+        Err(format!(
+            "cannot read the mount table: Input/output error (os error 5); cannot unmount {shown}: Device or resource busy (os error 16); the tree is kept until `tierstore unmount {shown}` releases it"
         ))
     );
     assert_eq!(

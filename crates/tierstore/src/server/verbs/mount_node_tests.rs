@@ -55,8 +55,9 @@ cache  = true
 }
 
 /// Asserts what the verbs read of a node file: the provider's socket, `trees.ttl_max` and the
-/// folder; and that a file with no provider and one that is not there are refused naming the
-/// file, and one that does not load naming the key it refuses.
+/// folder; and that a file with no provider, one whose `[content_addressed]` folder is refused,
+/// and one that is not there are refused naming the file, and one that does not load naming the
+/// key it refuses.
 #[test]
 fn the_node_file_gives_the_socket_the_lease_and_the_folder() {
     let dir = TestDir::under(std::env::temp_dir(), "mount-node");
@@ -96,6 +97,14 @@ kind = "memory"
     let text = cache_text("", "");
     let settings = settings_from_text(&text, DEFAULTS).unwrap();
     assert_eq!(Node::of(&file, settings, cas()), Err(refused));
+
+    let folder = format!(
+        "{}\n[content_addressed]\nprefix = \"/\"\n",
+        node_text(&socket, "")
+    );
+    std::fs::write(&file, &folder).unwrap();
+    let why = crate::server::config_load::content::content_addressed_of(&folder).unwrap_err();
+    assert_eq!(Node::read(&file), Err(format!("{}: {why}", file.display())));
 
     std::fs::write(&file, "[server]\nbucket = 3\n").unwrap();
     let refused = Node::read(&file).unwrap_err();

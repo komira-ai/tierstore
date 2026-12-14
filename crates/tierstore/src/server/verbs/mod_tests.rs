@@ -34,6 +34,15 @@ fn the_operator_verbs_are_answered_by_name() {
     assert_eq!(format!("{outbox:?}"), status(0));
 }
 
+/// Asserts that `config-hook`, the hook of a package of configuration files, is answered by name
+/// as the hook and not by a start's flags: with no step it is the hook's refusal of its
+/// arguments, status 1.
+#[test]
+fn the_config_hook_is_answered_by_name() {
+    let hook = answer(&args(&["config-hook"])).unwrap();
+    assert_eq!(format!("{hook:?}"), status(1));
+}
+
 /// Asserts that `mcp`, a verb of earlier releases, is no verb: `mcp --help` and the server entry an
 /// MCP client had (`mcp stdio --socket <socket>`) are left to the flags of a start, which refuse
 /// them. It would catch the verb, or an answer by its name, brought back.

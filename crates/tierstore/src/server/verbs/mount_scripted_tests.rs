@@ -372,6 +372,49 @@ async fn a_stop_while_the_tree_is_placed_again_releases_it_and_binds_nothing() {
     assert_eq!(service.calls().last(), Some(&"Release"));
 }
 
+/// Asserts that a placement again after a failed renewal that the service refuses ends the mount
+/// with the refusal: the bind removed already, the source released, nothing bound again.
+#[tokio::test]
+async fn a_placement_again_that_is_refused_ends_the_mount_with_the_refusal() {
+    let service = Scripted::start(
+        "mount-again-refused",
+        script(
+            vec![
+                Ok(()),
+                Ok(()),
+                Err(Status::failed_precondition("the store refuses it")),
+            ],
+            vec![Ok(DIR.to_owned()), Err(Status::internal("a bug"))],
+            vec![],
+        ),
+    );
+    let at = service.at();
+    let (fake, steps) = (Fake::default(), Steps::default());
+    let node = service.node(3 * WATCH);
+    let said = mounting(&node, id(), &at, &fake, &steps, Arc::default()).await;
+    assert_eq!(
+        said.done,
+        Err(format!("tree {} is refused: the store refuses it", id()))
+    );
+    assert_eq!(
+        service.calls(),
+        ["Prepare", "Prepare", "Mount", "Mount", "Prepare", "Release"]
+    );
+    assert_eq!(
+        fake.calls(),
+        [Call::Bind(DIR.into(), at.clone()), Call::Unmount(at.clone())]
+    );
+    let shown = at.display();
+    assert_eq!(
+        said.err,
+        format!(
+            "{}tierstore mount: the renewal of {shown} was answered {}; mounting it again\n",
+            mounted_line(&id(), &at),
+            service.answered("Internal", "a bug"),
+        )
+    );
+}
+
 /// Asserts that a path that is a mount already is refused naming the tree its source holds: the
 /// other tree a `Prepare` refusal names, this tree at another refusal, and the service's answer
 /// when it answers otherwise; and that none of them releases the running mount's source.
