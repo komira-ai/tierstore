@@ -29,6 +29,7 @@ impl Manager {
         if self.shared.overlapping.swap(true, Ordering::AcqRel) {
             return None;
         }
+        self.share_split(true);
         Some(self.sweep())
     }
 
@@ -39,6 +40,7 @@ impl Manager {
         if !self.shared.overlapping.swap(false, Ordering::AcqRel) {
             return false;
         }
+        self.share_split(false);
         true
     }
 
@@ -54,6 +56,15 @@ impl Manager {
         match resource.overlap() {
             Overlap::Split(share) if self.overlapping() => share,
             _ => WHOLE,
+        }
+    }
+
+    /// Sets the share of every resource the machine has once: its split share, or the whole.
+    fn share_split(&self, split: bool) {
+        for resource in Resource::ALL {
+            if let Overlap::Split(share) = resource.overlap() {
+                self.set_share(resource, if split { share } else { WHOLE });
+            }
         }
     }
 }
