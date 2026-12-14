@@ -797,8 +797,8 @@ shows what they hold of three resources: each open entry holds its descriptors (
 data file, the read-only descriptor it passes to mounts and its state memfd; one on macOS) and the
 memory of its cells, and is charged a whole cell (1 MiB) of `cache_disk` for each cell that counts as
 use (`present`, `claimed`, `recheck`); each closed entry is charged the bytes of its files, until its
-pack is opened again or it is removed. An entry a mount holds is in use exactly; one held only by a
-reference (a fill, a read) is counted in use at the manager's last census; the rest is unused, what
+pack is opened again or it is removed. An entry a mount or a fill holds is in use exactly; one held only
+by a reference (a read) is counted in use at the manager's last census; the rest is unused, what
 the entry's let-go would free. That is so of the descriptors and the memory; `cache_disk` is an
 account of holds: what is in use of it is the groups of 16 cells the mounts hold, each once
 however many mounts hold it, at its size (the last group of a pack by what is left of the pack),
@@ -808,7 +808,8 @@ the same families as the accounts below. The budget of `cache_disk` is the budge
 (`cache_budget_bytes`) at the start; each pass of the evictor then sets it to the target the pass
 keeps the store under (that budget, less what the local cache holds when the two share it, less
 what the file system lacks of `local_cache.free_floor`), and a move of more than one percent is
-said on stderr. On Linux a mount's tree is admitted with its holds: the holds may take 800
+said on stderr. A tree's session (a mount's on Linux, a tree read in this process on macOS) is
+admitted with its holds, the groups its ranges read and those its Prepare ensures: the holds may take 800
 thousandths of the budget (the low mark), less what the pass found cannot be let go of (the closed
 entries another process has open, the cells being fetched or rechecked); every tree of a job (the
 sources of one agent's run and attempt) is admitted together or not at all, and a job past the
@@ -826,10 +827,10 @@ locked, is made only by the control socket's `holders`. No label names a holder:
 the control socket's `holders` lists them, each with its tree, its sources, its bytes and its age
 (see [the control socket](operations.md#the-virtual-build-file-system)).
 
-The read path's trees read in this process (macOS) charge a fourth resource, `cache_reserved`: the
-bytes a tree reserves (the cells it needs less those present), held until the tree is released, all
-in use. Its budget is the budget of `packs-v2/`, and reservations may hold 900 thousandths of it; a
-tree past that is refused with the manager's refusal,
+The read path's object sessions (the files of a tree of folder records, each read whole) charge a
+fourth resource, `cache_reserved`: the bytes of each object a session reads, held while its file is
+kept, all in use. Its budget is the budget of `packs-v2/`, and reservations may hold 900 thousandths
+of it; an object past that is refused with the manager's refusal,
 `cache_reserved: budget <n>, held <n> (<n> in use), needed <n>: every item that holds it is in use`, counted in
 `tierstore_resource_refusals_total{resource="cache_reserved"}` as well as in the cache's
 `admission_refusals_total{reason="budget"}`.

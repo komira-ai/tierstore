@@ -5,9 +5,9 @@
 //! The store keeps each hold by its holder's id alone
 //! ([`InProcStore::held_now`](tierstore_entry::inproc::InProcStore::held_now)); what an
 //! operator reads of a holder is what this process knows of it: a tree's session registers its
-//! holder here, with its tree and when its holds were taken on the trees' clock, as its mount is
-//! admitted, and unregisters it as the session ends ([`Holders`]), so the registry holds at most
-//! one record for each session. A holder the store knows and no session registered (a hold taken
+//! holder here, with its tree and when its holds were taken on the trees' clock, as its mount (or
+//! its tree read in this process) is admitted, and unregisters it as the session ends
+//! ([`Holders`]), so the registry holds at most one record for each session. A holder the store knows and no session registered (a hold taken
 //! through the store's own [`EntryStore::hold_groups`]) is of the kind `other`.
 //!
 //! Each held group is counted once, to the holder of the lowest id that holds it (the other
@@ -53,7 +53,8 @@ pub(in crate::server) const HELD_BY_KIND: &str = "tierstore_resource_held_bytes_
 /// resource, so its series are a fixed set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::server) enum HolderKind {
-    /// A tree's session: a mount's holder, for every source of its tree.
+    /// A tree's session: a mount's holder, or a tree's read in this process, for every source of
+    /// its tree.
     Session,
     /// A holder no session registered.
     Other,
@@ -88,19 +89,11 @@ pub(in crate::server) struct Holders {
 
 impl Holders {
     /// Registers `holder`, a session's, of `tree`, whose holds are taken at `since_ms`.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        expect(dead_code, reason = "only the FUSE front's sessions hold groups")
-    )]
     pub(super) fn add(&self, holder: HolderId, tree: TreeDigest, since_ms: u64) {
         lock(&self.by_id).insert(holder, Record { tree, since_ms });
     }
 
     /// Unregisters `holder`, whose session ended.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        expect(dead_code, reason = "only the FUSE front's sessions hold groups")
-    )]
     pub(super) fn remove(&self, holder: HolderId) {
         lock(&self.by_id).remove(&holder);
     }
