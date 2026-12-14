@@ -15,7 +15,7 @@ use tierstore_fetch_api::entry::{
     CellCounts, ClaimedCell, CommitReport, Entry, EntryError, EntryFds, EntrySpec, EvictStep,
     HolderCounters, PunchReport, ReaderCounters, Settle, StateView,
 };
-use tierstore_fetch_api::holds::GroupHolds;
+use tierstore_fetch_api::holds::{GroupHolds, HeldBy};
 use tierstore_fetch_api::ids::{CellRun, HolderId, PackId};
 use tierstore_fetch_api::page::{
     CELL_SHIFT, CounterRegion, GROUP_CELLS, StatePageLayout, epoch_of,
@@ -354,6 +354,12 @@ impl InProcEntry {
     /// Which of `groups` no holder holds now.
     pub(crate) fn unheld(&self, groups: &[u32]) -> Vec<u32> {
         self.groups.unheld(groups)
+    }
+
+    /// Adds to `into` what each holder holds of the entry's groups, each group counted to the
+    /// holder of the lowest id that holds it ([`GroupHolds::held_by`]).
+    pub(crate) fn held_by(&self, into: &mut BTreeMap<HolderId, HeldBy>) {
+        self.groups.held_by(self.size(), into);
     }
 
     /// Holds `groups` (checked by the store) for `holder`: how many no holder held before.

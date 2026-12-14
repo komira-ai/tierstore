@@ -18,6 +18,9 @@
 //! at its size ([`group_bytes`]) when its first holder holds it, asking first which groups no
 //! holder holds ([`GroupHolds::unheld`], [`NamedHolds::unheld`]), and releases it when its last
 //! holder ends ([`GroupHolds::release`], [`NamedHolds::release`], [`NamedHolds::release_on`]).
+//! What each holder holds is told the same way ([`GroupHolds::held_by`], [`NamedHolds::held_by`]):
+//! each group is counted to the holder of the lowest id that holds it, so what the holders are
+//! told they hold sums to what such a store charges.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -51,6 +54,38 @@ pub fn groups_bytes(size: u64, groups: &[u32]) -> u64 {
     groups
         .iter()
         .fold(0u64, |sum, &g| sum.saturating_add(group_bytes(size, g)))
+}
+
+/// What one holder holds of the groups of some packs ([`GroupHolds::held_by`],
+/// [`NamedHolds::held_by`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HeldBy {
+    /// The bytes of the groups counted to the holder: those it holds that no holder of a lower id
+    /// holds, each at [`group_bytes`]. Summed over the holders, each held group once.
+    pub bytes: u64,
+    /// The bytes of the groups it holds that a holder of a lower id holds too, counted to that
+    /// holder.
+    pub shared: u64,
+    /// The number of groups it holds, shared or not.
+    pub groups: u32,
+}
+
+/// Adds to `into` what each holder of `by_holder` holds of a pack of `size` bytes: each group
+/// counted to the first holder, by id, that holds it.
+fn add_held_by(into: &mut BTreeMap<HolderId, HeldBy>, size: u64, by_holder: &ByHolder) {
+    let mut counted = BTreeSet::new();
+    for (holder, groups) in by_holder {
+        let held = into.entry(*holder).or_default();
+        for &group in groups {
+            let bytes = group_bytes(size, group);
+            if counted.insert(group) {
+                held.bytes = held.bytes.saturating_add(bytes);
+            } else {
+                held.shared = held.shared.saturating_add(bytes);
+            }
+            held.groups = held.groups.saturating_add(1);
+        }
+    }
 }
 
 /// Checks that each of `groups` is a group of `pack`, a pack of `size` bytes: a group past the
@@ -158,6 +193,12 @@ impl GroupHolds {
             .is_some_and(|c| c.load(Ordering::SeqCst) > 0)
     }
 
+    /// Adds to `into` what each holder holds of the entry, a pack of `size` bytes: each group
+    /// counted to the holder of the lowest id that holds it (module docs).
+    pub fn held_by(&self, size: u64, into: &mut BTreeMap<HolderId, HeldBy>) {
+        add_held_by(into, size, &lock(&self.by_holder));
+    }
+
     /// How many holders hold a group of the entry and are not `counted` already: an entry's
     /// holders are those of its hold and those of its groups, each once.
     #[must_use]
@@ -233,6 +274,14 @@ impl NamedHolds {
                 .into_iter()
                 .filter(|g| !named.by_holder.values().any(|held| held.contains(g)))
                 .collect(),
+        }
+    }
+
+    /// Adds to `into` what each holder holds by name: of each pack, each group counted to the
+    /// holder of the lowest id that holds it (module docs).
+    pub fn held_by(&self, into: &mut BTreeMap<HolderId, HeldBy>) {
+        for named in self.packs.values() {
+            add_held_by(into, named.size, &named.by_holder);
         }
     }
 
