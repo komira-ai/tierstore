@@ -1,6 +1,8 @@
-//! The world the contract runs nodes in: one shared store, a wall clock nobody moves, a sleeper
-//! that returns only when the test ticks it, and nodes, each with its own boot clock and its own
-//! link to the store that the test can cut.
+//! The world the contract runs nodes in: one shared store, a wall clock that moves a step at each
+//! step of the schedule and a little at each tick while a call waits, a sleeper that returns only
+//! when the test ticks it, and nodes, each with its own boot clock and its own link to the store
+//! that the test can cut. The claims run on the boot clocks; the wall clock times the waits the
+//! nodes measure by it (the retries of a copy, a barrier's `barrier_wait`).
 
 use std::future::{Future, poll_fn};
 use std::pin::pin;
@@ -21,13 +23,16 @@ pub const VALID_FOR_MS: u64 = 10_000;
 /// The time a step takes on the coordinator's clock.
 pub const STEP_MS: u64 = 1_000;
 
+/// The time the wall clock moves at a tick of a call that waits (see [`World::drive`]).
+const TICK_MS: u64 = 100;
+
 /// The turns of the scheduler a wait gives an event before it fails the test.
 const TURNS: u32 = 2_000_000;
 
 /// The turns between two ticks of the sleeper in a wait.
 const TICK_EVERY: u32 = 16;
 
-/// The time the wall clock stands at: 2027-01-15 08:00:00 UTC.
+/// The time the wall clock starts at: 2027-01-15 08:00:00 UTC.
 const NOW: u64 = 1_800_000_000_000;
 
 /// A sleeper whose sleeps end when the test ticks it, not before: the retries of a copy, the
@@ -153,6 +158,7 @@ impl World {
 
     /// Moves every node's boot clock by its own step, and ends the sleeps that wait for a tick.
     pub fn step(&self) {
+        self.wall.advance(STEP_MS);
         for slot in &self.slots {
             slot.boot.advance(Duration::from_millis(slot.step_ms));
         }
@@ -173,7 +179,8 @@ impl World {
         }
     }
 
-    /// Waits, giving up the thread and ticking the sleeper now and then, until `done` says so.
+    /// Waits, giving up the thread, and moving the wall clock on by [`TICK_MS`] and ticking the
+    /// sleeper now and then, until `done` says so.
     pub async fn wait_for<F, Fut>(&self, what: &str, mut done: F)
     where
         F: FnMut() -> Fut,
@@ -184,6 +191,7 @@ impl World {
                 return;
             }
             if turn % TICK_EVERY == 0 {
+                self.wall.advance(TICK_MS);
                 self.ticks.tick();
             }
             tokio::task::yield_now().await;
@@ -191,9 +199,9 @@ impl World {
         panic!("after {TURNS} turns of the scheduler, this never happened: {what}");
     }
 
-    /// Waits for `call`, a call to a node, ticking the sleeper now and then while it has not
-    /// answered: a wait of the node on its sleeper (a retry, a barrier, the deadline of a read)
-    /// ends as it would when time passes, as it does in [`World::wait_for`].
+    /// Waits for `call`, a call to a node, moving the wall clock on by [`TICK_MS`] and ticking the
+    /// sleeper now and then while it has not answered: a wait of the node (a retry, a barrier)
+    /// ends as it would when time passes.
     pub async fn drive<T>(&self, what: &str, call: impl Future<Output = T>) -> T {
         let mut call = pin!(call);
         for turn in 0..TURNS {
@@ -201,6 +209,7 @@ impl World {
                 return answer;
             }
             if turn % TICK_EVERY == 0 {
+                self.wall.advance(TICK_MS);
                 self.ticks.tick();
             }
             tokio::task::yield_now().await;
