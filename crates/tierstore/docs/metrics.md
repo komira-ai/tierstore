@@ -816,7 +816,12 @@ sources of one agent's run and attempt) is admitted together or not at all, and 
 limit waits in the manager's queue or is refused with the manager's refusal,
 `cache_disk: budget <n>, held <n> (<n> in use), needed <n>: <why>`, counted in
 `tierstore_resource_refusals_total{resource="cache_disk"}` as well as in the cache's
-`admission_refusals_total{reason="budget"}`.
+`admission_refusals_total{reason="budget"}`. `tierstore_resource_held_bytes_by_kind` splits that in
+use by the kind of holder: `session`, a tree's session, and `other`, a holder no session
+registered; each group is counted once, to the holder of the lowest id that holds it, so the kinds
+sum to the in use, but for a mount between its admission and its holds. No label names a holder:
+the control socket's `holders` lists them, each with its tree, its sources, its bytes and its age
+(see [the control socket](operations.md#the-virtual-build-file-system)).
 
 The read path's object sessions (the files of a tree of folder records, each read whole) charge a
 fourth resource, `cache_reserved`: the bytes of each object a session reads, held while its file is
@@ -832,6 +837,7 @@ of it; an object past that is refused with the manager's refusal,
 | `tierstore_resource_carved` | gauge | `resource` (`descriptors`), `user` (`s3`, `front`, `oci_front`, `handoff`, `staged_files`, `fs_core`) | what is taken out of the budget for the user; a user the process does not have has no series; `fs_core` is what the fs core holds open at its last look around |
 | `tierstore_resource_held` | gauge | `resource` (every resource but `descriptors` and `memory`, and those two on a node with a read path) | what is charged against the budget, or read from its holders at this scrape: the read path's pack entries (descriptors, memory and `cache_disk` in bytes, on a node with a read path), the bytes the trees it admitted reserve (`cache_reserved`), the places of the S3 pools taken, the fronts' open connections, the placements the tree store holds, the sources of the provider's table, the attachments of runs, and the rest as above |
 | `tierstore_resource_in_use` | gauge | `resource` | what of `held` cannot be let go: for the pack entries' descriptors and memory, exact for the closed ones and those a mount holds, sampled at the last census for those held through a reference; for `cache_disk`, the bytes of the groups the mounts hold, each counted once (an account of holds); all of it for the connections, these three and the rest, but the spans of closed pack files and the idle tree bytes |
+| `tierstore_resource_held_bytes_by_kind` | gauge | `resource` (`cache_disk`), `kind` (`session`, `other`) | the bytes of the groups the holders hold, by the kind of holder that each group is counted to (the holder of the lowest id that holds it), so the kinds sum to `tierstore_resource_in_use{resource="cache_disk"}`; both 0 on a node with no read path |
 | `tierstore_resource_in_use_peak` | gauge | `resource` | the highest `in_use` since the start, as seen at a scrape or, for `fetch_buffer_bytes`, recorded by the engine |
 | `tierstore_resource_refusals_total` | counter | `resource` | the requests refused for want of the resource: an S3 request not sent for want of a connection (`queue_full` and `waited_out` together), a create of a placement, a `Prepare` of a new source, an attach of a run, a detached call, a GET for want of a read permit, a span or a pin not kept, a create of a tree of records, a job whose holds do not fit under the held limit of `packs-v2/` (`cache_disk`), a tree's reservation past 900 thousandths of the budget of `packs-v2/` (`cache_reserved`), an open of a pack entry whose descriptors or memory do not fit while every entry that holds them is in use (`descriptors` or `memory`); the fronts refuse none |
 | `tierstore_resource_sweep_stuck` | gauge | `resource` | 1 while the sweep of the resource backs off, having let go of nothing; always 0 for the resources read from their holders and these three, which have no sweep, and for the pack entries' resources, whose sweep nothing runs yet |

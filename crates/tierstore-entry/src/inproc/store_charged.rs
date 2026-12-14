@@ -9,11 +9,14 @@
 //! does a holder's end, so that which groups are new to a hold is worked out and held in one step
 //! against every other change of the holds (the lock order is the ledger, the map of entries, an
 //! entry, the manager).
+//!
+//! What each holder holds is read under the same turn ([`InProcStore::held_now`]), so that the list
+//! of holders an operator reads and the charge it sums to are of one moment.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use tierstore_fetch_api::entry::{Entry, EntryError, EntrySpec};
-use tierstore_fetch_api::holds::{check_groups, groups_bytes};
+use tierstore_fetch_api::holds::{HeldBy, check_groups, groups_bytes};
 use tierstore_fetch_api::ids::{HolderId, PackId};
 use tierstore_limits::{Charge, Reservation, Resource, Why};
 
@@ -22,6 +25,17 @@ use super::{Entries, InProcStore};
 
 /// One pack of a tree's hold: the entry asked for and the groups of it to hold.
 pub type PackHold = (EntrySpec, Vec<u32>);
+
+/// What each holder holds now, and what the store charges for the holds, read at one moment
+/// ([`InProcStore::held_now`]): the bytes counted to the holders sum to `in_use`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeldNow {
+    /// Each holder that holds a group, open or by name, and what it holds: each group counted to
+    /// the holder of the lowest id that holds it ([`HeldBy`]).
+    pub by_holder: BTreeMap<HolderId, HeldBy>,
+    /// What the store charges for its holds (on `cache_disk`), as [`InProcStore::held_bytes`].
+    pub in_use: u64,
+}
 
 impl InProcStore {
     /// The bytes that holding `packs` would charge now: the groups of each that no holder holds,
@@ -130,13 +144,33 @@ impl InProcStore {
         }
     }
 
+    /// What each holder holds now, of the open entries and by name, and what the store charges for
+    /// the holds, read under the turn of the holds so that no hold or end comes between them.
+    #[must_use]
+    pub fn held_now(&self) -> HeldNow {
+        let ledger = lock(&self.charged);
+        let map = self.map.lock();
+        let mut by_holder = BTreeMap::new();
+        map.held.named.held_by(&mut by_holder);
+        for entry in map.open.values() {
+            entry.held_by(&mut by_holder);
+        }
+        HeldNow {
+            by_holder,
+            in_use: charged_of(ledger.as_ref()),
+        }
+    }
+
     /// What the store charges for its holds now (on `cache_disk`).
     #[must_use]
     pub fn held_bytes(&self) -> u64 {
-        lock(&self.charged)
-            .as_ref()
-            .map_or(0, |held| held.charge().get(Resource::CacheDisk))
+        charged_of(lock(&self.charged).as_ref())
     }
+}
+
+/// What the ledger `ledger` charges (on `cache_disk`).
+fn charged_of(ledger: Option<&Reservation>) -> u64 {
+    ledger.map_or(0, |held| held.charge().get(Resource::CacheDisk))
 }
 
 /// `packs` with each pack once, its groups those of every time it is named, each once: a tree

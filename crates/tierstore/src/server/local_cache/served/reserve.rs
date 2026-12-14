@@ -54,8 +54,10 @@ use tierstore_list::TreeListL2;
 use tierstore_plan::config::PlanConfig;
 use tierstore_plan::plan::{Backlog, Needed, Plan, PlanError, PlanInput, plan};
 
+use super::holders::Holders;
 use super::jobs::{Member, NotAdmitted};
 use super::{ServeError, ServedTrees};
+use crate::TreeDigest;
 
 /// The descriptors the mount client of this process keeps for each pack of a tree it opened: the
 /// read-only descriptor of the pack's data file and its state memfd, which `open-pack` passes and
@@ -88,16 +90,19 @@ pub(in crate::server) struct Held {
     _holds: (Holding, Member),
 }
 
-/// The holds of a session's holder in the store: dropped, the holder ends there
-/// ([`EntryStore::drop_holder`]), which releases each group it was the last holder of.
+/// The holds of a session's holder in the store, registered among the holders an operator lists
+/// (`holders.rs`): dropped, the holder ends there ([`EntryStore::drop_holder`]), which releases
+/// each group it was the last holder of, and then leaves the registry.
 pub(in crate::server) struct Holding {
     store: Arc<InProcStore>,
+    holders: Arc<Holders>,
     holder: HolderId,
 }
 
 impl Drop for Holding {
     fn drop(&mut self) {
         self.store.drop_holder(self.holder);
+        self.holders.remove(self.holder);
     }
 }
 
@@ -256,11 +261,11 @@ impl ServedTrees {
         self.timer.sleep_until(deadline)
     }
 
-    /// Admits a mount of a tree whose holds are `holds`, for `holder` with `client` descriptors of
-    /// a mount client's view of each pack (none for a tree read in this process), as part of its
-    /// job `job` (`jobs.rs`), waiting until `deadline` at most (module docs): what the session
-    /// keeps (the tree's holds among them), and the pool the mount's opens draw on until it is
-    /// dropped.
+    /// Admits a session of the tree `digest`, whose holds are `holds`, for `holder` with `client`
+    /// descriptors of a mount client's view of each pack (none for a tree read in this process), as
+    /// part of its job `job` (`jobs.rs`), waiting until `deadline` at most (module docs): what the
+    /// session keeps (the tree's holds among them), and the pool the mount's opens draw on until it
+    /// is dropped.
     ///
     /// # Errors
     /// [`ServeError::Refused`] when the manager refuses the bytes of the tree's holds
@@ -271,7 +276,7 @@ impl ServedTrees {
     pub(super) async fn admit_mount(
         &self,
         holds: Vec<PackHold>,
-        (holder, client): (HolderId, u64),
+        (holder, client, digest): (HolderId, u64, &TreeDigest),
         (deadline, job): (u64, Option<&str>),
     ) -> Result<(Held, Pooled), ServeError> {
         let manager = self.store.limits().clone();
@@ -293,8 +298,12 @@ impl ServedTrees {
         let client = Charge::of(Resource::Descriptors, client * sizes.len() as u64);
         let client = admitted.split(&client);
         let paid = admitted.take(Resource::CacheDisk);
+        // Registered before its holds are taken, so the list never shows a hold of the session
+        // as another holder's; a refused hold leaves the registry as the holding drops.
+        self.holders.add(holder, *digest, self.clock.now_ms());
         let holding = Holding {
             store: self.store.clone(),
+            holders: self.holders.clone(),
             holder,
         };
         // What the estimate over-charged (a group another holder held meanwhile) goes back now;

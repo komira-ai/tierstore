@@ -25,7 +25,7 @@ pub(super) const MAX_NAME_BYTES: usize = 120;
 
 /// One source of one run of one agent.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) struct SourceId {
+pub(in crate::server) struct SourceId {
     /// The agent's instance.
     pub agent: String,
     /// The run, `js.<run id>`.
@@ -119,4 +119,15 @@ pub(super) fn source_of(path: &str, agent: &str) -> Option<SourceId> {
         attempt,
     };
     (id.path() == path).then_some(id)
+}
+
+/// The source whose path is `path`, whatever its agent, if it is a path [`SourceId::path`] makes:
+/// what an operator is told of a source the cache knows by its path alone (`served/holders.rs`).
+pub(in crate::server) fn source_at(path: &str) -> Option<SourceId> {
+    let (agent, _) = path
+        .strip_prefix(ROOT)?
+        .strip_prefix('/')?
+        .split_once('/')?;
+    let agent = String::from_utf8(hex::decode(agent).ok()?).ok()?;
+    source_of(path, &agent)
 }

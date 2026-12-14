@@ -65,6 +65,9 @@
 #[cfg(target_os = "linux")]
 mod connect;
 mod hand;
+pub(in crate::server) mod holders;
+#[cfg(target_os = "linux")]
+mod image;
 #[cfg(any(target_os = "macos", test))]
 mod in_process;
 mod jobs;
@@ -74,13 +77,9 @@ mod objects;
 mod reserve;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-#[cfg(target_os = "linux")]
-use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-#[cfg(target_os = "linux")]
-use rustix::fs::{MemfdFlags, SealFlags};
 use tierstore_entry::inproc::InProcStore;
 use tierstore_evict::{Admission, ReserveError, Room};
 use tierstore_fetch::timer::{Timer, TokioTimer as Waits};
@@ -108,10 +107,13 @@ use tierstore_mount_client::{Config as ClientConfig, PackClient, TokioTimer};
 use tierstore_mount_server::{Config as ServerConfig, MountServer, Parts, random_epoch};
 use tierstore_plan::config::PlanConfig;
 #[cfg(target_os = "linux")]
-use tierstore_tree::{Image, ImageOptions, Recency, TouchMetrics, Tree, TreeConfig, TreeError};
+use tierstore_tree::{Image, ImageOptions, Recency, TouchMetrics, Tree, TreeConfig};
 
 use crate::TreeDigest;
 
+pub(in crate::server) use holders::{HoldersList, Most, render_held_by_kind};
+#[cfg(target_os = "linux")]
+use image::{image_error, image_file};
 #[cfg(any(target_os = "macos", test))]
 pub(in crate::server) use in_process::{InProcTree, ReadFailure};
 pub(in crate::server) use objects::{ObjectError, ObjectFile, ObjectSession};
@@ -235,6 +237,7 @@ pub(in crate::server) struct ServedTrees {
     jobs: jobs::Jobs,
     plan: PlanConfig,
     state: Arc<Mutex<State>>,
+    holders: Arc<holders::Holders>,
     next: AtomicU64,
 }
 
@@ -288,30 +291,6 @@ fn spec_of(list: &Arc<TreeListL2<Vec<u8>>>, pack: u32) -> Option<PackSpec> {
             pack,
         }),
     })
-}
-
-/// The bytes `list` holds, in a sealed memfd: the file the tree's image is mapped from. Sealed
-/// against writes, shrinking and growing, so its mapping never faults.
-#[cfg(target_os = "linux")]
-fn image_file(list: &TreeListL2<Vec<u8>>) -> std::io::Result<std::fs::File> {
-    let flags = MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING;
-    let fd = rustix::fs::memfd_create("tierstore-tree-list", flags)?;
-    let mut file = std::fs::File::from(fd);
-    file.write_all(list.bytes())?;
-    let seals = SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL;
-    rustix::fs::fcntl_add_seals(&file, seals)?;
-    Ok(file)
-}
-
-/// Why the image of a tree's list could not be opened (`error`): the file could not be read or
-/// mapped ([`ServeError::Image`], which may pass), or the list is not an image of the tree
-/// ([`ServeError::List`]).
-#[cfg(target_os = "linux")]
-fn image_error(error: TreeError) -> ServeError {
-    match error {
-        TreeError::Io { .. } => ServeError::Image(error.to_string()),
-        other => ServeError::List(other.to_string()),
-    }
 }
 
 /// What a session reads its tree's packs through ([`Reads`]).
@@ -521,6 +500,7 @@ impl ServedTrees {
             jobs: jobs::Jobs::default(),
             plan: PlanConfig::default(),
             state: Arc::new(Mutex::new(State::default())),
+            holders: Arc::default(),
             next: AtomicU64::new(0),
         }
     }
@@ -752,7 +732,7 @@ impl ServedTrees {
                 // The reads in this process count no first touches: nothing is timed from it.
                 let _ = prepared_ms;
                 let reads = (store, clock);
-                self.in_process_tree(list, reads, (holder, client), (deadline, job))
+                self.in_process_tree(list, reads, (holder, client, digest), (deadline, job))
                     .await?
             }
         };
@@ -797,8 +777,10 @@ impl ServedTrees {
         let image =
             Image::open(file, list.tree_id(), ImageOptions::default()).map_err(image_error)?;
         let holds = reserve::holds_of(list, &self.plan);
-        let client_fds = (holder, reserve::CLIENT_FDS_PER_PACK);
-        let (reserved, pool) = self.admit_mount(holds, client_fds, (deadline, job)).await?;
+        let admitted_as = (holder, reserve::CLIENT_FDS_PER_PACK, digest);
+        let (reserved, pool) = self
+            .admit_mount(holds, admitted_as, (deadline, job))
+            .await?;
         let pack_client = PackClient::start(
             holder,
             Arc::new(connect::InProcess {
@@ -834,22 +816,23 @@ impl ServedTrees {
         Ok((reader, reserved))
     }
 
-    /// The tree of `list` with every pack's entry opened in the store and held by `holder`, read
-    /// for `client` at `clock`, once it is admitted as a whole with the other trees of its job
-    /// `job`, waiting until `deadline` at most (`reserve.rs`): its holds, and the descriptors and
-    /// memory of every pack's entry, which its opens draw on. The entries are opened in the work
-    /// lane of the blocking calls.
+    /// The tree `digest` of `list` with every pack's entry opened in the store and held by
+    /// `holder`, read for `client` at `clock`, once it is admitted as a whole with the other trees
+    /// of its job `job`, waiting until `deadline` at most (`reserve.rs`): its holds, and the
+    /// descriptors and memory of every pack's entry, which its opens draw on. The entries are
+    /// opened in the work lane of the blocking calls.
     #[cfg(any(target_os = "macos", test))]
     async fn in_process_tree(
         &self,
         list: &Arc<TreeListL2<Vec<u8>>>,
         (store, clock): (&Arc<InProcStore>, &Arc<dyn Clock>),
-        (holder, client): (HolderId, ClientId),
+        (holder, client, digest): (HolderId, ClientId, &TreeDigest),
         (deadline, job): (u64, Option<&str>),
     ) -> Result<(Reader, reserve::Held), ServeError> {
         let holds = reserve::holds_of(list, &self.plan);
+        let admitted_as = (holder, 0, digest);
         let (reserved, pool) = self
-            .admit_mount(holds, (holder, 0), (deadline, job))
+            .admit_mount(holds, admitted_as, (deadline, job))
             .await?;
         let parts = in_process::TreeParts {
             list: list.clone(),
@@ -964,6 +947,9 @@ impl ServedTrees {
 #[cfg(all(test, target_os = "linux"))]
 #[path = "served/held_tests.rs"]
 mod held_tests;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "served/holders_tests.rs"]
+mod holders_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "served/image_tests.rs"]
 mod image_tests;

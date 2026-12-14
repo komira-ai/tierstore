@@ -81,7 +81,7 @@ mod holds;
 #[path = "store_left.rs"]
 mod left;
 
-pub use charged::PackHold;
+pub use charged::{HeldNow, PackHold};
 
 /// The stem of the file [`punches_inside_a_file`] tries a punch on, in the entries' directory.
 /// It is not 64 hex digits, so it never names an entry.
