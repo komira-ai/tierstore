@@ -4,8 +4,8 @@
 //!
 //! SeaweedFS is started as the farm's job would start it, by `weed server -s3` on loopback ports
 //! of its own, with a data directory and an identities file in the case's directory, and its S3
-//! front the upstream's address. `weed` prints no start line the rig reads, so the program is run
-//! by a shell that prints one, `weed listen=<S3 address>`, and then replaces itself with `weed`.
+//! front the upstream's address. `weed` prints no start line the rig reads, so it is started at the
+//! S3 address the rig chose for it ([`Process::start_at`]), and the rig asks it whether it serves.
 //! The rig makes the bucket the node's cold store names with a signed `PUT`, and tries a write
 //! and a delete of one object (the first write after a start waits for a volume), asking until
 //! both are answered: the nodes then start over a store that takes writes.
@@ -21,7 +21,7 @@ use crate::config::{BUCKET, FRONT_KEY, UPSTREAM, free_port};
 use crate::os::Process;
 use crate::rig::{Call, Member, Reply, Target};
 
-/// How long a SeaweedFS may take to take a bucket and a write after its start line.
+/// How long a SeaweedFS may take to take a bucket and a write after it is started.
 pub(super) const WEED_WAIT: Duration = Duration::from_secs(120);
 
 /// The offset of a SeaweedFS server's gRPC port from its HTTP port.
@@ -32,10 +32,6 @@ const MOST_TRIES: usize = 64;
 
 /// The object the rig writes and deletes to see that the store takes writes.
 const READY_OBJECT: &str = "ready-check";
-
-/// The shell script that prints the start line (`$1` the S3 address) and runs the rest of its
-/// arguments in its place.
-const START: &str = "echo \"weed listen=$1\"; shift; exec \"$@\"";
 
 /// What the second node of a rig is, once started: its process and its S3 address.
 pub(super) struct Second {
@@ -87,19 +83,15 @@ pub(super) fn identities() -> String {
 }
 
 /// The command that runs `weed` as a single-node server on `ports` (master, volume, filer, S3)
-/// of the loopback, its data in `data` and its identities in `identities`, after printing the start
-/// line that names its S3 address ([`START`]).
+/// of the loopback, its data in `data` and its identities in `identities`.
 pub(super) fn weed_command(
     weed: &Path,
     ports: [u16; 4],
     data: &Path,
     identities: &Path,
 ) -> Command {
-    let mut command = Command::new("sh");
+    let mut command = Command::new(weed);
     command
-        .args(["-c", START, "weed-start"])
-        .arg(format!("127.0.0.1:{}", ports[3]))
-        .arg(weed)
         .args(["server", "-s3", "-ip=127.0.0.1", "-ip.bind=127.0.0.1"])
         .arg(format!("-dir={}", data.display()))
         .args(["-volume.max=4", "-master.volumeSizeLimitMB=256"])
@@ -128,7 +120,7 @@ fn private_file(path: &Path, text: &str) -> Result<(), String> {
 /// object are answered.
 ///
 /// # Errors
-/// A file or a port the SeaweedFS needs, the program that does not start or ends, or a store that
+/// A file or a port the SeaweedFS needs, the program that cannot be started or ends, or a store that
 /// does not take the bucket and a write within [`WEED_WAIT`].
 pub(super) async fn start_weed(
     weed: &Path,
@@ -139,10 +131,11 @@ pub(super) async fn start_weed(
     std::fs::create_dir_all(&data).map_err(|why| format!("{}: {why}", data.display()))?;
     let file = dir.join("weed-identities.json");
     private_file(&file, &identities())?;
-    let command = weed_command(weed, weed_ports()?, &data, &file);
+    let ports = weed_ports()?;
+    let address = format!("127.0.0.1:{}", ports[3]);
+    let command = weed_command(weed, ports, &data, &file);
     let mut process =
-        Process::start(command, "weed", logs, START_WAIT).map_err(|why| why.to_string())?;
-    let address = process.listen().to_owned();
+        Process::start_at(command, "weed", logs, &address).map_err(|why| why.to_string())?;
     prepare_bucket(&address, &mut process, Stopwatch::start(), WEED_WAIT).await?;
     Ok((process, address))
 }

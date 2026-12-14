@@ -12,7 +12,9 @@
 //! standard output: a process the program left behind may hold that open long after. What the
 //! program wrote before it ended is in the pipe when its pidfd reports the end, so the rig reads
 //! that much more and then knows whether it printed its start line. A program that closes its
-//! standard output and runs on has not ended: it is killed when its time is up.
+//! standard output and runs on has not ended: it is killed when its time is up. A program that
+//! prints no start line (SeaweedFS's `weed`) is started at the address its starter chose for it
+//! ([`Process::start_at`]), its standard output going to its log as it comes.
 
 use std::fs::File;
 use std::io::{self, Write};
@@ -95,6 +97,19 @@ pub struct Process {
     listen: String,
 }
 
+/// The log file `<logs>/<name>.<end>` of a started program, opened to append.
+fn log_file(logs: &Path, name: &str, end: &str) -> Result<File, OsError> {
+    let path = logs.join(format!("{name}.{end}"));
+    File::options()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|source| OsError::Io {
+            what: path.display().to_string(),
+            source,
+        })
+}
+
 /// The first line that is not blank in the file at `path` from the byte `from` on, after `": "`;
 /// empty when there is none.
 fn first_line(path: &Path, from: u64) -> String {
@@ -137,18 +152,7 @@ impl Process {
         wait: Duration,
         stdin: Stdio,
     ) -> Result<Self, OsError> {
-        let log = |end: &str| {
-            let path = logs.join(format!("{name}.{end}"));
-            File::options()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .map_err(|source| OsError::Io {
-                    what: path.display().to_string(),
-                    source,
-                })
-        };
-        let (out, err) = (log("out")?, log("err")?);
+        let (out, err) = (log_file(logs, name, "out")?, log_file(logs, name, "err")?);
         let err_from = err.metadata().map_or(0, |meta| meta.len());
         let spawned = command
             .stdin(stdin)
@@ -209,6 +213,32 @@ impl Process {
             child,
             line,
             listen,
+        })
+    }
+
+    /// Starts `command` as `name`, its output in `logs`, for a program that prints no start line
+    /// (SeaweedFS's `weed`): it serves at `listen`, the address its starter chose for it, and its
+    /// starter asks the program itself when it serves. Its start line is empty.
+    ///
+    /// # Errors
+    /// [`OsError`]: a log file that cannot be opened, or a program that cannot be started.
+    pub fn start_at(
+        mut command: Command,
+        name: &str,
+        logs: &Path,
+        listen: &str,
+    ) -> Result<Self, OsError> {
+        let (out, err) = (log_file(logs, name, "out")?, log_file(logs, name, "err")?);
+        let spawned = command.stdin(Stdio::null()).stdout(out).stderr(err).spawn();
+        let child = spawned.map_err(|source| OsError::Spawn {
+            name: name.to_owned(),
+            source,
+        })?;
+        Ok(Self {
+            name: name.to_owned(),
+            child,
+            line: String::new(),
+            listen: listen.to_owned(),
         })
     }
 

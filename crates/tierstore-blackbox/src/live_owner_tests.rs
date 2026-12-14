@@ -71,18 +71,18 @@ fn the_identities_are_the_upstream_key_with_the_five_actions() {
     assert_eq!(text.matches("\"name\"").count(), 1);
 }
 
-/// Asserts the command that starts the SeaweedFS: a shell that prints the start line naming the S3
-/// address and runs the program in its place, with the arguments of the conformance run on the
-/// loopback, its data and identities where it was told, and the four ports in their flags.
+/// Asserts the command that starts the SeaweedFS: the program itself, with the arguments of the
+/// conformance run on the loopback, its data and identities where it was told, and the four ports
+/// in their flags.
 #[test]
-fn the_weed_command_prints_its_start_line_and_runs_weed_on_the_loopback() {
+fn the_weed_command_runs_weed_on_the_loopback() {
     let command = weed_command(
         Path::new("/w/weed"),
         [11, 12, 13, 14],
         Path::new("/d/weed"),
         Path::new("/d/ids.json"),
     );
-    assert_eq!(command.get_program(), "sh");
+    assert_eq!(command.get_program(), "/w/weed");
     let args: Vec<String> = command
         .get_args()
         .map(|arg| arg.to_string_lossy().into_owned())
@@ -90,11 +90,6 @@ fn the_weed_command_prints_its_start_line_and_runs_weed_on_the_loopback() {
     assert_eq!(
         args,
         [
-            "-c",
-            START,
-            "weed-start",
-            "127.0.0.1:14",
-            "/w/weed",
             "server",
             "-s3",
             "-ip=127.0.0.1",
@@ -109,20 +104,6 @@ fn the_weed_command_prints_its_start_line_and_runs_weed_on_the_loopback() {
             "-s3.config=/d/ids.json",
         ]
     );
-}
-
-/// Asserts that the start script prints the line a rig reads and runs the rest of its arguments:
-/// the process comes up with the address it printed, and what it ran is a program that waits.
-#[test]
-fn the_start_script_names_the_address_and_runs_the_program() {
-    let dir = TestDir::under(std::env::temp_dir(), "blackbox-weed-start");
-    let logs = dir.path().join("logs");
-    std::fs::create_dir_all(&logs).unwrap();
-    let mut command = Command::new("sh");
-    command.args(["-c", START, "weed-start", "127.0.0.1:9", "sleep", "600"]);
-    let process = Process::start(command, "stand-in", &logs, Duration::from_secs(30)).unwrap();
-    assert_eq!(process.listen(), "127.0.0.1:9");
-    drop(process.kill());
 }
 
 /// Asserts that a private file is made with the text, readable by its owner alone, and is not
@@ -258,10 +239,11 @@ async fn a_store_that_answers_badly_is_asked_again() {
     drop(process.kill());
 }
 
-/// Asserts that a SeaweedFS that ends after its start line is named, with what it was given in
-/// the case's directory: its data directory and its identities file.
+/// Asserts that a SeaweedFS that ends before it takes the bucket is named, with what it was given
+/// in the case's directory: its data directory and its identities file; and that one that cannot
+/// be started is named.
 #[tokio::test]
-async fn a_weed_that_ends_after_its_start_line_is_named() {
+async fn a_weed_that_ends_or_cannot_start_is_named() {
     let dir = TestDir::under(std::env::temp_dir(), "blackbox-weed-ends");
     let logs = dir.path().join("logs");
     std::fs::create_dir_all(&logs).unwrap();
@@ -271,7 +253,15 @@ async fn a_weed_that_ends_after_its_start_line_is_named() {
     assert!(ended.starts_with("weed ended "), "{ended}");
     assert!(dir.path().join("weed").is_dir());
     let file = dir.path().join("weed-identities.json");
-    assert_eq!(std::fs::read_to_string(file).unwrap(), identities());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), identities());
+
+    std::fs::remove_file(&file).unwrap();
+    let absent = dir.path().join("absent");
+    let refused = start_weed(&absent, dir.path(), &logs).await.unwrap_err();
+    assert!(
+        refused.starts_with("weed could not be started: "),
+        "{refused}"
+    );
 }
 
 /// Asserts that the second node's directory is the `b` of the case's.
