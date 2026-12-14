@@ -43,11 +43,11 @@ pub(super) struct Second {
     pub(super) address: String,
 }
 
-/// A port of the loopback that a SeaweedFS server may take: one whose gRPC port, ten thousand
-/// above it, is a port too and is free.
-fn weed_port() -> Result<u16, String> {
+/// A port of the loopback that a SeaweedFS server may take, from the free ports `next` gives: one
+/// whose gRPC port, ten thousand above it, is a port too and is free.
+fn weed_port(next: &mut impl FnMut() -> Result<u16, String>) -> Result<u16, String> {
     for _ in 0..MOST_TRIES {
-        let port = free_port()?;
+        let port = next()?;
         let grpc = port.checked_add(GRPC_OFFSET);
         if grpc.is_some_and(|grpc| std::net::TcpListener::bind(("127.0.0.1", grpc)).is_ok()) {
             return Ok(port);
@@ -62,9 +62,14 @@ fn weed_port() -> Result<u16, String> {
 /// Four different ports for the master, the volume server, the filer and the S3 front of a
 /// SeaweedFS, in that order.
 pub(super) fn weed_ports() -> Result<[u16; 4], String> {
+    weed_ports_from(&mut free_port)
+}
+
+/// Four different ports, as [`weed_ports`], from the free ports `next` gives.
+fn weed_ports_from(next: &mut impl FnMut() -> Result<u16, String>) -> Result<[u16; 4], String> {
     let mut ports = Vec::new();
     while ports.len() < 4 {
-        let port = weed_port()?;
+        let port = weed_port(next)?;
         if !ports.contains(&port) {
             ports.push(port);
         }

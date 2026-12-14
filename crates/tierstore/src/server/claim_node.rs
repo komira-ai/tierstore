@@ -367,14 +367,9 @@ impl ClaimNode {
 
     /// The text of `GET /metricz`.
     pub async fn metricz(&self) -> String {
-        let request = Request::builder()
-            .method("GET")
-            .uri("/metricz")
-            .body(Full::new(Bytes::new()));
-        match request {
-            Ok(request) => self.answer(request).await.text(),
-            Err(error) => error.to_string(),
-        }
+        let mut request = Request::new(Full::new(Bytes::new()));
+        *request.uri_mut() = hyper::Uri::from_static("/metricz");
+        self.answer(request).await.text()
     }
 
     /// What the front answers to `request`, read whole.
@@ -426,3 +421,7 @@ impl Drop for ClaimNode {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "claim_node_tests.rs"]
+mod tests;

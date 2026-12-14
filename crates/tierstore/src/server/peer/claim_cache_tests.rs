@@ -61,3 +61,14 @@ fn the_cache_holds_at_most_its_bound_dropping_expired_then_oldest() {
     cache.keep("d/", None, 1_300);
     assert_eq!(cache.prefixes(), ["c/", "d/"]);
 }
+
+/// Asserts that a cache bounded at none still keeps the prefix it was given last, alone: there is
+/// no oldest entry to drop when it holds none.
+#[test]
+fn a_cache_bounded_at_none_keeps_the_last_prefix_alone() {
+    let cache = ClaimCache::bounded(KEEP, 0);
+    cache.keep("a/", None, 0);
+    assert_eq!(cache.prefixes(), ["a/"]);
+    cache.keep("b/", None, 100);
+    assert_eq!(cache.prefixes(), ["b/"]);
+}

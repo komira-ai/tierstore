@@ -445,3 +445,36 @@ fn the_keys_of_a_listing_are_its_key_elements() {
     assert_eq!(keys_of(xml), ["a/b", "x&y<z>\"q\"'"]);
     assert!(keys_of("<ListBucketResult></ListBucketResult>").is_empty());
 }
+
+/// Asserts the model's claims and reads that the cases do not reach: its holder claims again at
+/// its generation and keeps the claim, the other node claims over it at a higher generation, and
+/// node A reads the upstream alone, an object it has and a `404` for one it lacks, counting no
+/// peer read.
+#[test]
+fn the_model_grants_a_holder_again_and_a_higher_generation_and_reads_on_a_from_the_upstream() {
+    let mut model = super::cluster_model::ClusterModel::default();
+    let claim = |generation| {
+        let mut call = Call::new("POST", "/_tierstore/v1/claim");
+        call.body = claim_body(generation, true).into_bytes();
+        call
+    };
+    let status = |model: &mut super::cluster_model::ClusterModel, member, call: &Call| {
+        model.call(Target::Node(member), call).unwrap().status
+    };
+    assert_eq!(status(&mut model, Member::A, &claim(1)), 200);
+    assert_eq!(status(&mut model, Member::A, &claim(1)), 200, "its holder");
+    assert_eq!(status(&mut model, Member::B, &claim(1)), 409, "not over it");
+    assert_eq!(
+        status(&mut model, Member::B, &claim(2)),
+        200,
+        "a higher one"
+    );
+
+    model.store.insert("wb/p0/k".to_owned(), b"bytes".to_vec());
+    let found = model.call(Target::Node(Member::A), &Call::get(&path_of("wb/p0/k")));
+    let found = found.unwrap();
+    assert_eq!((found.status, found.body), (200, b"bytes".to_vec()));
+    let missing = Call::get(&path_of("wb/p0/none"));
+    assert_eq!(status(&mut model, Member::A, &missing), 404);
+    assert_eq!(model.reads, [0, 0, 0, 0]);
+}

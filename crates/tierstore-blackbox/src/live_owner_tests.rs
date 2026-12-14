@@ -32,6 +32,29 @@ fn the_four_ports_of_a_seaweedfs_are_different_and_have_their_grpc_ports() {
     }
 }
 
+/// Asserts that a port whose gRPC port would be out of the range is never taken, and that the
+/// tries end, named, when no port the source gives will do; and that a source that fails is named
+/// as it said.
+#[test]
+fn a_port_whose_grpc_port_is_out_of_range_is_never_taken() {
+    let tried = weed_ports_from(&mut || Ok(u16::MAX)).unwrap_err();
+    assert_eq!(
+        tried,
+        "no loopback port below 55535 whose gRPC port 10000 above is free, in 64 tries"
+    );
+    let failed = weed_ports_from(&mut || Err("no port".to_owned())).unwrap_err();
+    assert_eq!(failed, "no port");
+}
+
+/// Asserts that a port the source gives twice is taken once, the next one in its place.
+#[test]
+fn a_port_given_twice_is_taken_once() {
+    let free = weed_ports().unwrap();
+    let mut given = [free[0], free[0], free[1], free[2], free[3]].into_iter();
+    let ports = weed_ports_from(&mut || given.next().ok_or_else(|| "no more".to_owned()));
+    assert_eq!(ports, Ok(free));
+}
+
 /// Asserts that the identities file names the upstream's key and the five actions of the
 /// conformance run, and is a JSON object with one identity.
 #[test]
@@ -179,6 +202,76 @@ async fn a_store_that_does_not_take_the_bucket_is_named() {
         )),
         "{said}"
     );
+}
+
+/// Asserts that the bucket's preparation asks again after a store that answers but does not take
+/// the call: the first answer (`503`) is not taken, and the store that takes the next three is
+/// ready.
+#[tokio::test]
+async fn a_store_that_answers_badly_is_asked_again() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let served = tokio::spawn(async move {
+        let mut said = Vec::new();
+        for n in 0..4 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 4096];
+            // The request's head, then as much of its body as its content length says.
+            let length = loop {
+                let read = stream.read(&mut chunk).await.unwrap();
+                request.extend_from_slice(&chunk[..read]);
+                let text = String::from_utf8_lossy(&request).to_lowercase();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let length = text
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length: "))
+                        .map_or(0, |n| n.trim().parse::<usize>().unwrap());
+                    break end + 4 + length;
+                }
+            };
+            while request.len() < length {
+                let read = stream.read(&mut chunk).await.unwrap();
+                request.extend_from_slice(&chunk[..read]);
+            }
+            let line = String::from_utf8_lossy(&request);
+            said.push(line.lines().next().unwrap().to_owned());
+            let status = if n == 0 { "503 Busy" } else { "200 OK" };
+            let answer =
+                format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+            stream.write_all(answer.as_bytes()).await.unwrap();
+        }
+        said
+    });
+    let dir = TestDir::under(std::env::temp_dir(), "blackbox-bucket-again");
+    let mut process = waiting(&address, dir.path());
+    let made = prepare_bucket(&address, &mut process, Stopwatch::start(), WEED_WAIT).await;
+    assert_eq!(made, Ok(()));
+    let said = served.await.unwrap();
+    let methods: Vec<&str> = said
+        .iter()
+        .map(|line| line.split(' ').next().unwrap())
+        .collect();
+    assert_eq!(methods, ["PUT", "PUT", "PUT", "DELETE"], "{said:?}");
+    drop(process.kill());
+}
+
+/// Asserts that a SeaweedFS that ends after its start line is named, with what it was given in
+/// the case's directory: its data directory and its identities file.
+#[tokio::test]
+async fn a_weed_that_ends_after_its_start_line_is_named() {
+    let dir = TestDir::under(std::env::temp_dir(), "blackbox-weed-ends");
+    let logs = dir.path().join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let ended = start_weed(Path::new("false"), dir.path(), &logs)
+        .await
+        .unwrap_err();
+    assert!(ended.starts_with("weed ended "), "{ended}");
+    assert!(dir.path().join("weed").is_dir());
+    let file = dir.path().join("weed-identities.json");
+    assert_eq!(std::fs::read_to_string(file).unwrap(), identities());
 }
 
 /// Asserts that the second node's directory is the `b` of the case's.

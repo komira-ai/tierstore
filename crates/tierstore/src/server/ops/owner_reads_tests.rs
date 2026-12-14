@@ -467,3 +467,33 @@ async fn a_claim_object_not_read_by_the_deadline_is_unreachable() {
     a.stop().await;
     r.stop().await;
 }
+
+/// Asserts that a claim object the store fails to give (not a `404`: the store is down) is the
+/// upstream's `404` for the read, counted unreachable, and asks no one.
+#[tokio::test]
+async fn a_claim_object_the_store_fails_to_give_is_unreachable() {
+    let deadline = Deadline::holding(READ_WAIT);
+    let boot = Arc::new(Mono::new());
+    let rig = Rig::writing("owner-reads-down-w");
+    let beside = rig.beside("owner-reads-down-r");
+    let a = writer(rig, &boot);
+    claim(&a, 1).await;
+    let down = Arc::new(FaultyBackend::new(beside.upstream.clone()));
+    let store: Arc<dyn Backend> = down.clone();
+    let boot_clock: Arc<dyn Clock> = boot.clone();
+    let r = Node::peering(
+        beside,
+        deadline.clone(),
+        segments,
+        Some((store, boot_clock)),
+    );
+    down.set_down(true);
+    let request = sign(&r.config, "GET", &format!("/{BUCKET}/wb/t1/k"), &[], b"");
+    assert_eq!(
+        r.server.handle(request).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(counts(&r), [0, 0, 0, 1]);
+    a.stop().await;
+    r.stop().await;
+}

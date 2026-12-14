@@ -467,6 +467,22 @@ fn the_peer_channel_keys_are_read_and_refused_out_of_shape() {
             "local_cache.outbox.peer_advertise: must be host:port, the address other nodes reach the peer channel at",
         ),
         (
+            "peer_listen = \"127.0.0.1:7000\"\npeer_key_file = \"/k\"\npeer_advertise = \":7000\"",
+            "local_cache.outbox.peer_advertise: must be host:port, the address other nodes reach the peer channel at",
+        ),
+        (
+            "peer_listen = \"127.0.0.1:7000\"\npeer_key_file = \"/k\"\npeer_advertise = \"node a:7000\"",
+            "local_cache.outbox.peer_advertise: must be host:port, the address other nodes reach the peer channel at",
+        ),
+        (
+            "peer_listen = \"127.0.0.1:7000\"\npeer_key_file = \"/k\"\npeer_advertise = \"node/a:7000\"",
+            "local_cache.outbox.peer_advertise: must be host:port, the address other nodes reach the peer channel at",
+        ),
+        (
+            "peer_listen = \"127.0.0.1:7000\"\npeer_key_file = \"/k\"\npeer_advertise = \"node-a:port\"",
+            "local_cache.outbox.peer_advertise: must be host:port, the address other nodes reach the peer channel at",
+        ),
+        (
             "peer_listen = \"127.0.0.1:0\"\npeer_key_file = \"/k\"\npeer_advertise = \"h:7000\"",
             "local_cache.outbox.peer_advertise: cannot be given with port 0 in peer_listen: the port the system picks is known only once it is bound, and is the one written",
         ),
