@@ -128,6 +128,8 @@ enum Verb {
     },
     /// A: write the region files (`a-<i>.dat`) on each drive.
     HddPrep(Hdd),
+    /// The time the reads of what each holder holds keep the in-process store's locks.
+    Held(crate::held::Args),
     /// A: the raw HDD grid.
     Hdd(Hdd),
     /// B: the cache device.
@@ -512,6 +514,14 @@ pub fn run(cli: Cli, env: &Env<'_>, stdout: &mut dyn Write) -> Result<(), Error>
                 out.record(r)?;
             }
             out.tables(&crate::ack::tables(&rows))?;
+        }
+        Verb::Held(a) => {
+            let out = Out::new(&a.out, "held")?;
+            let rows = crate::held::verb(&a, env.clock)?;
+            for r in &rows {
+                out.record(r)?;
+            }
+            out.tables(&crate::held::tables(&rows))?;
         }
         Verb::Facts {
             common,

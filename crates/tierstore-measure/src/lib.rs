@@ -1,8 +1,9 @@
 //! The farm measurements that set the constants of tierstore's fetch, cache and cold-tier
 //! design (`docs/measurements/2026-11-t0.md` holds the results and the constants they decide).
 //!
-//! One binary, `ts-measure`, runs every arm but `ack` on a build node drained of jobs; `ack` runs as
-//! a build action on the farm (`measure.bzl`, the target `:ack_levels`). Each arm writes one
+//! One binary, `ts-measure`, runs every arm but `ack` and `held` on a build node drained of jobs;
+//! those two run as build actions on the farm (`measure.bzl`, the targets `:ack_levels` and
+//! `:held_*`). Each arm writes one
 //! JSON line per cell and a Markdown table to its `--out` directory; the results document is
 //! assembled from those tables. Nothing here is part of tierstore itself.
 //!
@@ -21,8 +22,10 @@
 //! - The ack levels ([`ack`]): the latency of a put answered at `page`, `disk` and `hot`, and of
 //!   an 8 MiB create-only put at `disk` and `hot`, on an in-process tierstore node
 //!   (slice 10 of `docs/design/ack-levels.md`).
+//! - The holds ([`held`]): how long the reads of what each holder of the cache holds keep the
+//!   in-process store's locks, on a store the size of a busy node's.
 //!
-//! The arms are Linux only (all but `ack` read block devices, /proc and /sys, and they use
+//! The arms are Linux only (all but `ack` and `held` read block devices, /proc and /sys, and they use
 //! `O_DIRECT`, `posix_fadvise`, `fdatasync`, hole punching and `sendfile`). On another system the
 //! crate has only [`cli::main`], which says so and exits 2 (`src/unsupported.rs`).
 
@@ -55,6 +58,8 @@ pub mod facts;
 pub mod guard;
 #[cfg(target_os = "linux")]
 pub mod hdd;
+#[cfg(target_os = "linux")]
+pub mod held;
 #[cfg(target_os = "linux")]
 pub mod io;
 #[cfg(target_os = "linux")]

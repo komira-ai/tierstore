@@ -362,6 +362,11 @@ impl InProcEntry {
         self.groups.held_by(self.size(), into);
     }
 
+    /// Whether `holder` holds a group of the entry ([`GroupHolds::holds`]).
+    pub(crate) fn holds_groups(&self, holder: HolderId) -> bool {
+        self.groups.holds(holder)
+    }
+
     /// Holds `groups` (checked by the store) for `holder`: how many no holder held before.
     pub(crate) fn hold_groups(&self, holder: HolderId, groups: &[u32]) -> u32 {
         let holders = lock(&self.holders);
