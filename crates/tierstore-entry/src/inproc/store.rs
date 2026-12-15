@@ -930,8 +930,7 @@ impl EntryStore for InProcStore {
             .filter(|e| self.forget(&mut ledger, e, holder, &mut freed));
         let before = touched.len();
         touched.extend(forgotten.map(|e| e.pack().clone()));
-        // One entry per pack; a store does not hold 2^32 of them.
-        let open = (touched.len() - before) as u32;
+        let open = (touched.len() - before) as u32; // One entry per pack; never 2^32 of them.
         self.measure_packs(&mut self.map.lock(), &touched);
         ledger.release(freed);
         drop(ledger);

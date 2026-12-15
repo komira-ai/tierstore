@@ -30,7 +30,8 @@
 //! sweep's mark of a pass left above it); and for every pack when the evictor asks for it
 //! ([`InProcStore::measure_held`]: at each of its passes, before the sweep, and before the room a
 //! writer asks); a fill between two measures of its pack adds its cell to what is held until the
-//! next one. The evictor's own let-go reads the last measure ([`InProcStore::held_missing`]) and
+//! next one, as does a closed entry of a held pack counted or forgotten by other than a change of
+//! the holds (a hand-over's count). The evictor's own let-go reads the last measure ([`InProcStore::held_missing`]) and
 //! makes none, so what the account holds moves within a sweep only by what is let go of.
 //!
 //! A change measures the packs it touches alone, each a look at the held groups of its entry or

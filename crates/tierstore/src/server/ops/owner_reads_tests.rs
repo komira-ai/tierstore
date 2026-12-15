@@ -387,11 +387,14 @@ async fn a_miss_whose_claimants_do_not_answer_is_the_upstreams_404() {
     r2.stop().await;
 }
 
-/// A loopback address nothing listens on: that of a claimant between its old process and its new
-/// one, whose connections are refused at once.
-fn restarting_claimant() -> SocketAddr {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap()
+/// A loopback address bound and not listened on, kept bound by the socket returned so no other
+/// test takes its port: that of a claimant between its old process and its new one, whose
+/// connections are refused at once.
+fn restarting_claimant() -> (tokio::net::TcpSocket, SocketAddr) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let at = socket.local_addr().unwrap();
+    (socket, at)
 }
 
 /// Asserts that a miss whose claimants all restart at once (the current one and the one it
@@ -406,8 +409,10 @@ async fn a_miss_whose_claimants_all_restart_is_answered_without_the_deadline() {
     let first = Rig::writing("owner-reads-restart-a");
     let second = first.beside("owner-reads-restart-c");
     let third = first.beside("owner-reads-restart-r");
-    let restarting = |rig: Rig| {
-        let at = restarting_claimant();
+    let mut bound = Vec::new();
+    let mut restarting = |rig: Rig| {
+        let (socket, at) = restarting_claimant();
+        bound.push(socket);
         let store: Arc<dyn Backend> = rig.upstream.clone();
         let boot_clock: Arc<dyn Clock> = boot.clone();
         let down = move |settings: &mut OutboxSettings| {
@@ -443,6 +448,7 @@ async fn a_miss_whose_claimants_all_restart_is_answered_without_the_deadline() {
     for node in [a, c, r] {
         node.stop().await;
     }
+    drop(bound);
 }
 
 /// Asserts that a node with no peer key asks no one and counts nothing, a claimant with no peer
