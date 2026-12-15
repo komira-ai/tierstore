@@ -1,10 +1,11 @@
 //! What the crate's tests count of the costly steps of the in-process store, on the thread that
 //! takes them (each test runs on a thread of its own, so no test sees another's counts): the
 //! acquisitions of the lock of a store's map of entries, the looks at the sizes of an entry's files
-//! made while that lock is held, the folds of an entry's journal, and the calls of an entry that
-//! make something durable. A test reads the counts before and after the step it measures
-//! ([`Costs::since`]), and may run a step of its own at each look at an entry's files
-//! ([`at_look`]). Built only into the tests: nothing is counted in a build of the crate.
+//! made while that lock is held, the folds of an entry's journal, the calls of an entry that make
+//! something durable, and the packs a measure of the held bytes on disk looks at. A test reads the
+//! counts before and after the step it measures ([`Costs::since`]), and may run a step of its own
+//! at each look at an entry's files ([`at_look`]). Built only into the tests: nothing is counted
+//! in a build of the crate.
 
 use std::cell::{Cell, RefCell};
 use std::path::Path;
@@ -22,6 +23,9 @@ pub(crate) struct Costs {
     /// Calls of an entry that make something durable: a fold, a commit of a batch, the record of
     /// a punch, and an open's directory syncs and journal open (each of which syncs).
     pub(crate) syncs: u64,
+    /// Packs a measure of what of the holds is on disk looked at (`store_charged.rs`): each open
+    /// entry and each pack held by name it read the held bytes of.
+    pub(crate) measured: u64,
 }
 
 impl Costs {
@@ -31,6 +35,7 @@ impl Costs {
         stats_under_map: 0,
         folds: 0,
         syncs: 0,
+        measured: 0,
     };
 
     /// What was counted since `before`, the counts of the same thread then.
@@ -40,6 +45,7 @@ impl Costs {
             stats_under_map: self.stats_under_map - before.stats_under_map,
             folds: self.folds - before.folds,
             syncs: self.syncs - before.syncs,
+            measured: self.measured - before.measured,
         }
     }
 }

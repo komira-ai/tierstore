@@ -316,11 +316,14 @@ impl InProcStore {
 /// held groups' cells its files lack, and is never below what is on disk nor below what is in
 /// use).
 fn present(map: &Entries, packs: &Path) -> u64 {
-    let open = map
-        .open
-        .values()
-        .fold(0u64, |sum, entry| sum.saturating_add(entry.held_present()));
+    let open = map.open.values().fold(0u64, |sum, entry| {
+        #[cfg(test)]
+        super::super::cost::count(|c| c.measured += 1);
+        sum.saturating_add(entry.held_present())
+    });
     map.held.named.held_bytes().fold(open, |sum, (pack, held)| {
+        #[cfg(test)]
+        super::super::cost::count(|c| c.measured += 1);
         let (dir, stem) = entry_dir(packs, pack);
         let closed = map.closed.bytes_of(&dir.join(stem));
         sum.saturating_add(held.min(closed))

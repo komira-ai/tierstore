@@ -21,10 +21,10 @@ use super::{MIB, open, pack, publish, scratch, spec};
 use crate::inproc::{InProcEntry, InProcStore};
 
 /// A group's bytes.
-const GROUP: u64 = 16 * MIB;
+pub(super) const GROUP: u64 = 16 * MIB;
 
 /// A manager whose `cache_disk` budget is `groups` groups and counts holds.
-fn disk(groups: u64) -> Manager {
+pub(super) fn disk(groups: u64) -> Manager {
     let m = Manager::builder()
         .budget(CacheDisk, groups * GROUP, "test")
         .build();
@@ -33,19 +33,19 @@ fn disk(groups: u64) -> Manager {
 }
 
 /// What `m` holds of `cache_disk`, and what of it is in use (the holds).
-fn held_in_use(m: &Manager) -> (u64, u64) {
+pub(super) fn held_in_use(m: &Manager) -> (u64, u64) {
     let row = m.row(CacheDisk);
     (row.held, row.in_use)
 }
 
 /// Publishes the cells `first..first + count` of `e`.
-fn fill(e: &InProcEntry, first: u32, count: u32) {
+pub(super) fn fill(e: &InProcEntry, first: u32, count: u32) {
     (first..first + count).for_each(|cell| publish(e, cell, 7));
 }
 
 /// Makes the entry of `name`, of `groups` groups, with the cells `first..first + count` published
 /// and committed, and lets it go of: closed, counted by the bytes of its files. Those bytes.
-fn closed(s: &InProcStore, name: &str, groups: u64, (first, count): (u32, u32)) -> u64 {
+pub(super) fn closed(s: &InProcStore, name: &str, groups: u64, (first, count): (u32, u32)) -> u64 {
     let before = s.closed_bytes();
     let e = open(s, name, groups * GROUP);
     fill(&e, first, count);
