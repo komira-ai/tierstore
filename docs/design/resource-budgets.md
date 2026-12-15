@@ -340,8 +340,11 @@ no hold of the fill in the way.
   held is never below in use. The store that keeps the holds measures what of them is present
   (the cells of held groups that count as use in open entries; for a pack held by name whose
   closed entry is counted, its held bytes up to that entry's bytes, since which cells its files
-  hold is not read) whenever the holds change and at each pass of the evictor before its sweep,
-  and the account takes that off what is charged (`Manager::set_held_present`); the evictor's
+  hold is not read), by pack: a hold, a holder's end and the open of a pack held by name measure
+  again the packs they change, and each pass of the evictor measures every pack before its sweep
+  (a fill opens its pack's entry under the store's lock, so a measure of every pack at each open
+  would walk the whole cache per fill after a hand-over); the account takes the sum off what is
+  charged (`Manager::set_held_present`); the evictor's
   bytes on the volume are the account less the held groups not present by that same last
   measure, and its let-go measures nothing, so within a sweep what is held moves only by what is
   let go of. Holds replace the whole-tree reservation, so a tree is not charged twice for the

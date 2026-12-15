@@ -2,9 +2,9 @@
 //! `cache_disk` takes off what is charged (`store_charged.rs`, section 5a.4 of
 //! `docs/design/resource-budgets.md`): a held group counts once, by its cells that count as use
 //! and by its hold for the rest, so what is held is what is on disk plus the held groups not
-//! present yet. The measure is made again at each hold, each holder's end (on every pack or on
-//! some), each open of a pack held by name, and when the evictor asks for it (`measure_held`);
-//! `held_missing` reads the last one.
+//! present yet. The measure is made again of the packs each hold, each holder's end (on every
+//! pack or on some) and each open of a pack held by name changes, and of every pack when the
+//! evictor asks for it (`measure_held`); `held_missing` reads the last one.
 //!
 //! Catches a held group counted by its cells and its hold both; the cells of a group no holder
 //! holds taken off what the holds count; a measure left from before a holder's end (what is held
