@@ -10,11 +10,11 @@
 //! level it asked for (`server::ops::behind`). On a node with an outbox, a `PUT` or `DELETE` of
 //! an object at `hot` or `cold`, or at no level, is a barrier: it is sent upstream only once the
 //! records of its order group, and of its key, written behind before it have passed
-//! (`server::outbox::node::barrier`). No prefix is open while `writers = "node"` is
-//! refused at load, so in this release every write the front takes reaches the node's upstream
-//! before it is answered, as before, and the level a write reaches is the node's own: `cold` on a
-//! cache node whose `local_cache.upstream_level` says its upstream is the final store, and `hot`
-//! on every other node. A `page`, `disk` or `hot` ask is answered at that level.
+//! (`server::outbox::node::barrier`). A write under a prefix that no policy opens with
+//! `writers = "node"` reaches the node's upstream before it is answered, as before, and the level
+//! it reaches is the node's own: `cold` on a cache node whose `local_cache.upstream_level` says
+//! its upstream is the final store, and `hot` on every other node. A `page`, `disk` or `hot` ask
+//! of such a write is answered at that level.
 //!
 //! Before the body is read, a header whose value is not a level (or that is given twice) is 400
 //! `InvalidArgument`, and a level above the node's own is 501 `NotImplemented`, naming both

@@ -36,6 +36,9 @@
 //!   prefix have all passed, it reads the object and takes itself out of `earlier` with `If-Match`.
 //!   A claim refused over an object that lists this node in `earlier` owes one too: the node
 //!   learned from the object that its claim has gone.
+//! - **The peer** (4.4, 9; slice C4). A claim that is written names this node's peer address
+//!   ([`Claims::with_peer`]) as the object's `peer`, and the claimant it moves to `earlier` keeps
+//!   the address it had; a reader asks the addresses of [`ClaimObject::claimants`].
 //!
 //! The lock of the claims is taken after the outbox's state lock and the lanes' sequence lock,
 //! never before them.
@@ -262,8 +265,11 @@ enum Decision {
     Conflict(u64, String),
 }
 
-/// What a claim of `asked` by `node` decides over the stored claim `stored`, if there is one.
-fn decide(stored: Option<&ClaimObject>, asked: Asked, node: &str) -> Decision {
+/// What a claim of `asked` by `node`, which serves its peer channel at `peer`, decides over the
+/// stored claim `stored`, if there is one. The stored claim of this node at the generation is
+/// granted with no write only if it names `peer`: a node that started again at another address
+/// writes its claim again, at the same generation, so that readers ask the address it has now.
+fn decide(stored: Option<&ClaimObject>, asked: Asked, node: &str, peer: &str) -> Decision {
     let target = match asked {
         Asked::At(generation) => generation,
         Asked::Next => stored.map_or(0, |s| s.generation).saturating_add(1),
@@ -272,7 +278,7 @@ fn decide(stored: Option<&ClaimObject>, asked: Asked, node: &str) -> Decision {
         Some(s) if s.generation > target || (s.generation == target && s.node != node) => {
             Decision::Conflict(s.generation, s.node.clone())
         }
-        Some(s) if s.generation == target => Decision::Granted(target),
+        Some(s) if s.generation == target && s.peer == peer => Decision::Granted(target),
         _ => Decision::Write(target),
     }
 }
@@ -283,6 +289,9 @@ pub(crate) struct Claims {
     node: String,
     /// The most earlier claimants a claim of this node lets an object list (`earlier_max`).
     earlier_max: usize,
+    /// The address this node writes as its `peer` in the claim objects it makes: empty for a node
+    /// that serves no peer channel.
+    peer: String,
     /// Told when a drain may be owed now: a release, or a claim refused over an object that lists
     /// this node.
     wake: tokio::sync::Notify,
@@ -312,6 +321,7 @@ impl Claims {
         Self {
             node,
             earlier_max: EARLIER_MAX,
+            peer: String::new(),
             wake: tokio::sync::Notify::new(),
             state_prefix,
             store,
@@ -329,6 +339,17 @@ impl Claims {
             earlier_max,
             ..self
         }
+    }
+
+    /// The same claims, whose objects name `peer` as the address of this node's peer channel.
+    #[must_use]
+    pub(crate) fn with_peer(self, peer: String) -> Self {
+        Self { peer, ..self }
+    }
+
+    /// The address this node writes as its `peer` in the claim objects it makes.
+    pub(crate) fn peer(&self) -> &str {
+        &self.peer
     }
 
     /// The node's id in the objects it writes.
@@ -469,7 +490,7 @@ impl Claims {
         for _ in 0..ROUNDS {
             let stored = self.read(&key, prefix).await?;
             let (object, tag) = stored.map_or((None, None), |(o, t)| (Some(o), Some(t)));
-            match decide(object.as_ref(), asked, &self.node) {
+            match decide(object.as_ref(), asked, &self.node, &self.peer) {
                 Decision::Conflict(generation, node) => {
                     self.learned(prefix, object.as_ref());
                     return Err(ClaimError::Conflict {
@@ -483,7 +504,8 @@ impl Claims {
                 }
                 Decision::Write(generation) => {
                     let listed = object.as_ref().map_or(0, |object| object.earlier.len());
-                    let next = ClaimObject::next(object, prefix, generation, &self.node);
+                    let next =
+                        ClaimObject::next(object, prefix, generation, &self.node, &self.peer);
                     // Only a claim that makes the list longer is refused at the bound: one over a
                     // list a node with a higher bound left long, that adds no entry, is not.
                     if next.earlier.len() > self.earlier_max && next.earlier.len() > listed {

@@ -95,6 +95,47 @@ impl Gauges {
     }
 }
 
+/// The reads of a key that missed, by what the claimants answered: a node's
+/// `tierstore_peer_reads_total{outcome}`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeerReads {
+    /// A claimant had the key's record.
+    pub record: u64,
+    /// A claimant had a delete of the key not yet copied.
+    pub tombstone: u64,
+    /// Every claimant answered, and none had the key (or there were none).
+    pub none: u64,
+    /// None had it, and one did not answer.
+    pub unreachable: u64,
+}
+
+/// The counter of the reads of a key that missed.
+pub const PEER_READS: &str = "tierstore_peer_reads_total";
+
+/// The peer reads of `text`, each outcome its own series; none when the text has none of the four
+/// (a node with no outbox shows none), and an outcome whose series is missing or does not read
+/// counts 0.
+#[must_use]
+pub fn peer_reads_of(text: &str) -> Option<PeerReads> {
+    let outcome = |label: &str| -> Option<u64> {
+        let series = format!("{PEER_READS}{{outcome=\"{label}\"}} ");
+        let line = text.lines().find_map(|line| line.strip_prefix(&series))?;
+        line.trim().parse().ok()
+    };
+    let reads = [
+        outcome("record"),
+        outcome("tombstone"),
+        outcome("none"),
+        outcome("unreachable"),
+    ];
+    reads.iter().any(Option::is_some).then(|| PeerReads {
+        record: reads[0].unwrap_or_default(),
+        tombstone: reads[1].unwrap_or_default(),
+        none: reads[2].unwrap_or_default(),
+        unreachable: reads[3].unwrap_or_default(),
+    })
+}
+
 /// The sum of the series of the metric `name` in `text`, rounded down; none when it has none.
 fn value(text: &str, name: &str) -> Option<u64> {
     let series = text.lines().filter(|line| !line.starts_with('#'));

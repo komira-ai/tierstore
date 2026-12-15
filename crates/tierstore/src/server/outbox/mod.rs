@@ -1,9 +1,9 @@
 //! The outbox (`docs/design/ack-levels.md`, sections 6 to 8): the lane files (slice 1 of section
 //! 16: the record format, the lanes, the group commit, void records, and the replay with its cut
 //! rule), and the node's outbox that joins them with the index and the copier for the S3 front's
-//! write and read paths (slice 5). No prefix is open to write-behind while `writers = "node"` is
-//! refused at load, so a policy or header asking `page` or `disk` is still answered at the node's
-//! own level; the tests open prefixes themselves.
+//! write and read paths (slice 5). A prefix is open to write-behind when a policy gives it
+//! `writers = "node"`; a policy or header asking `page` or `disk` for a key under no open prefix
+//! is answered at the node's own level.
 //!
 //! - [`format`]: a record is a header, the body as chunks of up to 1 MiB with a CRC32C each, and
 //!   a trailer with the sequence number, the body's length and SHA-256, the outcome (`live` or
@@ -162,6 +162,10 @@ pub(crate) enum LaneError {
     /// go on over it (`docs/design/write-behind-ownership.md` 5.2).
     #[error("outbox: a prefix with claim segments needs a condition the upstream does not do: {0}")]
     Conditions(#[from] conditions::MissingCondition),
+    /// The peer channel cannot be opened: its key file does not read, or its address cannot be
+    /// bound (`docs/design/write-behind-ownership.md` 9).
+    #[error("outbox: the peer channel: {0}")]
+    Peer(String),
     /// A body read back does not check.
     #[error("outbox: the body in lane file {file} at {offset}: {fault}")]
     Body {
