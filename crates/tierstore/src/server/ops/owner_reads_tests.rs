@@ -387,6 +387,70 @@ async fn a_miss_whose_claimants_do_not_answer_is_the_upstreams_404() {
     r2.stop().await;
 }
 
+/// A loopback address bound and not listened on, kept bound by the socket returned so no other
+/// test takes its port: that of a claimant between its old process and its new one, whose
+/// connections are refused at once.
+fn restarting_claimant() -> (tokio::net::TcpSocket, SocketAddr) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let at = socket.local_addr().unwrap();
+    (socket, at)
+}
+
+/// Asserts that a miss whose claimants all restart at once (the current one and the one it
+/// replaced, each advertising an address that refuses its connection, as when every node of a
+/// rollout restarts together) is the upstream's `404` as soon as the refusals come, counted
+/// unreachable, with the read's deadline begun and never passed: the read does not wait
+/// `peer_read_wait` for a claimant that refused it.
+#[tokio::test]
+async fn a_miss_whose_claimants_all_restart_is_answered_without_the_deadline() {
+    let deadline = Deadline::holding(READ_WAIT);
+    let boot = Arc::new(Mono::new());
+    let first = Rig::writing("owner-reads-restart-a");
+    let second = first.beside("owner-reads-restart-c");
+    let third = first.beside("owner-reads-restart-r");
+    let mut bound = Vec::new();
+    let mut restarting = |rig: Rig| {
+        let (socket, at) = restarting_claimant();
+        bound.push(socket);
+        let store: Arc<dyn Backend> = rig.upstream.clone();
+        let boot_clock: Arc<dyn Clock> = boot.clone();
+        let down = move |settings: &mut OutboxSettings| {
+            segments(settings);
+            settings.peer.advertise = Some(at.to_string());
+        };
+        Node::peering(rig, Arc::new(Never), down, Some((store, boot_clock)))
+    };
+    let (a, c) = (restarting(first), restarting(second));
+    let r = reader(third, &boot, &deadline);
+    claim(&a, 1).await;
+    claim(&c, 2).await;
+
+    let read = {
+        let (front, config) = (r.server.clone(), r.config.clone());
+        let uri = format!("/{BUCKET}/wb/t1/k");
+        tokio::spawn(async move {
+            front
+                .handle(sign(&config, "GET", &uri, &[], b""))
+                .await
+                .status()
+        })
+    };
+    crate::server::local_cache::testing::wait_until("the read is answered", || read.is_finished())
+        .await;
+    assert_eq!(
+        deadline.begun(),
+        1,
+        "the deadline began and was never passed"
+    );
+    assert_eq!(read.await.unwrap(), StatusCode::NOT_FOUND);
+    assert_eq!(counts(&r), [0, 0, 0, 1]);
+    for node in [a, c, r] {
+        node.stop().await;
+    }
+    drop(bound);
+}
+
 /// Asserts that a node with no peer key asks no one and counts nothing, a claimant with no peer
 /// address is left out, and the node's own claim is not asked: each read is the upstream's
 /// `404`, and the claimants with an address are the only ones counted as asked (none).

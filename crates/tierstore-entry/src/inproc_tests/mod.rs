@@ -31,6 +31,7 @@ mod closed_tests;
 mod descriptor_tests;
 mod drop_holder_tests;
 mod entry_tests;
+mod held_measure_tests;
 mod held_now_tests;
 mod held_present_tests;
 mod holes_tests;

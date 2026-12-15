@@ -145,6 +145,8 @@ pub(super) struct Entries {
     pub(super) closed: Closed,
     /// The holds that name packs not open, which keep their closed entries (`held.rs`).
     held: Held,
+    /// What of each held pack's holds was on disk at its last measure (`store_charged.rs`).
+    measured: charged::Measured,
 }
 
 impl Entries {
@@ -155,6 +157,7 @@ impl Entries {
             closing: BTreeMap::new(),
             closed: Closed::new(manager),
             held: Held::default(),
+            measured: charged::Measured::default(),
         }
     }
 }
@@ -761,7 +764,7 @@ impl InProcStore {
         Self::put_open(&mut map, spec.pack.clone(), entry.clone());
         if held {
             // Its holds by name, counted by its closed entry, are counted by its cells now.
-            self.measure_under(&map);
+            self.measure_packs(&mut map, [&spec.pack]);
         }
         Ok(entry)
     }
@@ -907,30 +910,28 @@ impl EntryStore for InProcStore {
     /// Forgets the holder's counters first, so an [`EntryStore::attach`] that starts after can no
     /// longer find them, then its regions and holds on every entry, and its holds of packs that
     /// are not open (of groups, and of whole packs); then measures again, under one more hold of
-    /// the map's lock, what of the holds left is on disk (`store_charged.rs`), before the ledger
-    /// gives back the bytes of the groups no holder holds now, so what the account holds never
-    /// reads less than what is on disk between the two.
+    /// the map's lock, what of the holds left of the packs it held is on disk (`store_charged.rs`),
+    /// before the ledger gives back the bytes of the groups no holder holds now, so what the
+    /// account holds never reads less than what is on disk between the two.
     fn drop_holder(&self, holder: HolderId) -> u32 {
         lock(&self.holders).remove(&holder);
         let mut ledger = lock(&self.charged);
-        let (entries, not_open, mut freed) = {
+        let (entries, mut touched, not_open, mut freed) = {
             let mut map = self.map.lock();
             let by_name = map.held.named.packs_of(holder);
             let before = charged::held_by_name(&map, &by_name);
             let (not_open, freed) = map.held.release(holder);
             ledger.shift(&before, &charged::held_by_name(&map, &by_name));
-            (
-                map.open.values().cloned().collect::<Vec<_>>(),
-                not_open,
-                freed,
-            )
+            let entries = map.open.values().cloned().collect::<Vec<_>>();
+            (entries, by_name, not_open, freed)
         };
-        // One entry per pack; a store does not hold 2^32 of them.
-        let open = entries
+        let forgotten = entries
             .iter()
-            .filter(|e| self.forget(&mut ledger, e, holder, &mut freed))
-            .count() as u32;
-        self.measure_under(&self.map.lock());
+            .filter(|e| self.forget(&mut ledger, e, holder, &mut freed));
+        let before = touched.len();
+        touched.extend(forgotten.map(|e| e.pack().clone()));
+        let open = (touched.len() - before) as u32; // One entry per pack; never 2^32 of them.
+        self.measure_packs(&mut self.map.lock(), &touched);
         ledger.release(freed);
         drop(ledger);
         // An entry the holder let go of may be what a mount that waits for room lacks.
@@ -943,10 +944,9 @@ impl EntryStore for InProcStore {
     /// entries, and its holds by name of each named pack that is not open: no other entry is
     /// visited or referenced, so an idle entry of another holder keeps the map's reference alone
     /// ([`unused`]) while a mount closes, and the work is the holder's packs, not every open entry,
-    /// but for the measure, under the same hold of the lock, of what of the holds is on disk (a
-    /// look at the held groups of each open entry, `store_charged.rs`). The lock is not held across
-    /// file work: forgetting a holder changes the entry's maps and the use of its charge, nothing
-    /// on disk.
+    /// the measure of what of their holds is on disk included (`store_charged.rs`), under the same
+    /// hold of the lock. The lock is not held across file work: forgetting a holder changes the
+    /// entry's maps and the use of its charge, nothing on disk.
     fn drop_holder_on(&self, holder: HolderId, packs: &[PackId]) -> u32 {
         lock(&self.holders).remove(&holder);
         let mut ledger = lock(&self.charged);
@@ -962,7 +962,7 @@ impl EntryStore for InProcStore {
                 .filter(|e| self.forget(&mut ledger, e, holder, &mut freed))
                 .count();
             // Measured before the ledger gives the bytes back, as `drop_holder` does.
-            self.measure_under(&map);
+            self.measure_packs(&mut map, packs);
             ledger.release(freed);
             // At most one entry per pack named; a mount does not open 2^32 packs.
             (released as u32).saturating_add(by_name.len() as u32)

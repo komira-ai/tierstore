@@ -19,20 +19,27 @@
 //!
 //! **Counted once.** A held group whose cells are on disk is charged twice on `cache_disk`: as the
 //! cells of its entry (or the files of its closed entry) and as its hold. So the store measures
-//! what of its holds is on disk already ([`present`]) and says it to the manager
+//! what of its holds is on disk already ([`present_of`]) and says it to the manager
 //! ([`Manager::set_held_present`]), which takes it off what the account holds: the account holds
 //! what is on disk plus the held groups not present yet, and never less than the holds in use.
-//! The measure is made under the map of entries whenever the holds change (a hold, after its
-//! charge; a holder's end, before the ledger gives its bytes back; the open of a pack held by
-//! name), so that what the account holds may read more than what is on disk plus the held groups
-//! not present for a moment, never less (a release that found it under the low mark would end
-//! the sweep's mark of a pass left above it), and when the evictor asks for it
-//! ([`InProcStore::measure_held`]: at each of its passes, before the sweep, and before the room
-//! a writer asks); a fill between two measures adds its cell to what is held until the next one.
-//! The evictor's own let-go reads the last measure ([`InProcStore::held_missing`]) and makes
-//! none, so what the account holds moves within a sweep only by what is let go of. Each measure
-//! looks at the cells of the held groups of every open entry and at the holds by name, under the
-//! map's lock.
+//! The measure is kept by pack in the map of entries ([`Measured`]), under its lock, and made
+//! again for the packs a change of the holds touches when they change (a hold, after its charge;
+//! a holder's end, before the ledger gives its bytes back; the open of a pack held by name), so
+//! that what the account holds may read more than what is on disk plus the held groups not
+//! present for a moment, never less (a release that found it under the low mark would end the
+//! sweep's mark of a pass left above it); and for every pack when the evictor asks for it
+//! ([`InProcStore::measure_held`]: at each of its passes, before the sweep, and before the room a
+//! writer asks); a fill between two measures of its pack adds its cell to what is held until the
+//! next one, as does a closed entry of a held pack counted or forgotten by other than a change of
+//! the holds (a hand-over's count). The evictor's own let-go reads the last measure ([`InProcStore::held_missing`]) and
+//! makes none, so what the account holds moves within a sweep only by what is let go of.
+//!
+//! A change measures the packs it touches alone, each a look at the held groups of its entry or
+//! at its holds by name: a fill opens its pack's entry under the map's lock, and a store just
+//! handed over to opens the packs the mounts placed before it hold by name, one fill at a time,
+//! so a measure of every pack at each open would be a walk of every open entry and every hold by
+//! name per fill, with every other open, hold and put waiting on the lock. Only the evictor's
+//! measure, once a pass, looks at them all.
 //!
 //! [`Manager::set_held_present`]: tierstore_limits::Manager::set_held_present
 
@@ -138,6 +145,30 @@ pub struct HeldNow {
     pub in_use: u64,
 }
 
+/// What of each held pack's holds was on disk at its last measure, and their sum, which the
+/// account takes off what is charged (module docs). Kept in the map of entries, under its lock;
+/// a pack whose measure is 0 (nobody holds it, or nothing of its holds is on disk) is left out.
+#[derive(Debug, Default)]
+pub(super) struct Measured {
+    by_pack: BTreeMap<PackId, u64>,
+    sum: u64,
+}
+
+impl Measured {
+    /// Sets the measure of `pack` to `now`, and the sum with it.
+    fn set(&mut self, pack: &PackId, now: u64) {
+        let was = if now == 0 {
+            self.by_pack.remove(pack)
+        } else {
+            self.by_pack.insert(pack.clone(), now)
+        };
+        self.sum = self
+            .sum
+            .saturating_sub(was.unwrap_or(0))
+            .saturating_add(now);
+    }
+}
+
 impl InProcStore {
     /// The bytes that holding `packs` would charge now: the groups of each that no holder holds,
     /// at their sizes. An estimate for an admission that charges the hold before it takes it
@@ -230,8 +261,8 @@ impl InProcStore {
         let new_groups = packs.iter().fold(0u32, |n, (spec, groups)| {
             n.saturating_add(hold(&mut map, holder, spec, groups))
         });
-        ledger.shift(&before, &held_by_packs(&map, touched));
-        self.measure_under(&map);
+        ledger.shift(&before, &held_by_packs(&map, touched.clone()));
+        self.measure_packs(&mut map, touched);
         match ledger.held.as_mut() {
             // Both of the store's manager: the ledger is dropped when the manager is replaced.
             Some(held) => {
@@ -242,24 +273,41 @@ impl InProcStore {
         Ok((paid, new_groups))
     }
 
-    /// Measures what of the holds is on disk, keeps it and says it to the store's manager (module
-    /// docs), the map of entries `map` locked by the caller: after a hold, a holder's end, and the
-    /// open of a pack held by name.
-    pub(super) fn measure_under(&self, map: &Entries) {
-        let n = present(map, &self.dir);
+    /// Measures again what of the holds of each of `packs` is on disk, keeps it in the map of
+    /// entries `map`, locked by the caller, and says what of every pack's holds is on disk to the
+    /// store's manager (module docs): after a hold, a holder's end, and the open of a pack held by
+    /// name, on the packs each changes. The other packs keep their last measure.
+    pub(super) fn measure_packs<'a>(
+        &self,
+        map: &mut Entries,
+        packs: impl IntoIterator<Item = &'a PackId>,
+    ) {
+        for pack in packs.into_iter().collect::<BTreeSet<_>>() {
+            let now = present_of(map, &self.dir, pack);
+            map.measured.set(pack, now);
+        }
+        self.say_present(map.measured.sum);
+    }
+
+    /// Measures now what of the holds of every pack is on disk and says it to the store's manager
+    /// (module docs), under the turn of the holds and the map's lock: what the evictor does at
+    /// each of its passes, before the sweep, so that a fill since the last measure counts once
+    /// from then on.
+    pub fn measure_held(&self) {
+        let _turn = lock(&self.charged);
+        let mut map = self.map.lock();
+        let measured = present(&map, &self.dir);
+        map.measured = measured;
+        self.say_present(map.measured.sum);
+    }
+
+    /// Keeps `n`, what of the holds is on disk, and says it to the store's manager.
+    fn say_present(&self, n: u64) {
         self.present.store(n, Ordering::Release);
         self.limits
             .manager
             .0
             .set_held_present(Resource::CacheDisk, n);
-    }
-
-    /// Measures now what of the holds is on disk and says it to the store's manager (module
-    /// docs), under the turn of the holds and the map's lock: what the evictor does at each of its
-    /// passes, before the sweep, so that a fill since the last measure counts once from then on.
-    pub fn measure_held(&self) {
-        let _turn = lock(&self.charged);
-        self.measure_under(&self.map.lock());
     }
 
     /// What the account of `cache_disk` holds for the holds of groups beyond what is on disk: what
@@ -308,23 +356,53 @@ impl InProcStore {
     }
 }
 
-/// What of the held groups of the store whose packs are in `packs` is on disk, its map of entries
-/// `map` locked: of each open entry, the cells of its held groups that count as use
-/// (`InProcEntry::held_present`); of each pack held by name whose closed entry is counted, the
-/// bytes of its held groups, at most what the entry is counted with (which cells its files hold
-/// is not read, so the held groups are taken to be among them: what is held then errs low by the
-/// held groups' cells its files lack, and is never below what is on disk nor below what is in
-/// use).
-fn present(map: &Entries, packs: &Path) -> u64 {
-    let open = map
-        .open
+/// What of the holds of every pack of the store whose packs are in `packs` is on disk, by pack,
+/// its map of entries `map` locked: of each open entry, the cells of its held groups that count as
+/// use (`InProcEntry::held_present`); of each pack held by name, [`named_present`].
+fn present(map: &Entries, packs: &Path) -> Measured {
+    let mut measured = Measured::default();
+    for (pack, entry) in &map.open {
+        #[cfg(test)]
+        super::super::cost::count(|c| c.measured += 1);
+        measured.set(pack, entry.held_present());
+    }
+    for (pack, held) in map.held.named.held_bytes() {
+        #[cfg(test)]
+        super::super::cost::count(|c| c.measured += 1);
+        measured.set(pack, named_present(map, packs, pack, held));
+    }
+    measured
+}
+
+/// What of the holds of `pack` is on disk, the map of entries `map` locked (the store's packs in
+/// `packs`): of an open entry, the cells of its held groups that count as use
+/// (`InProcEntry::held_present`); of a pack held by name, [`named_present`]; nothing of a pack
+/// nobody holds. What [`present`] measures of the pack.
+fn present_of(map: &Entries, packs: &Path, pack: &PackId) -> u64 {
+    #[cfg(test)]
+    super::super::cost::count(|c| c.measured += 1);
+    if let Some(entry) = map.open.get(pack) {
+        return entry.held_present();
+    }
+    let mut by = BTreeMap::new();
+    map.held.named.held_by_of(pack, &mut by);
+    // Each held group is counted to one holder: the sum is each group once.
+    let held = by
         .values()
-        .fold(0u64, |sum, entry| sum.saturating_add(entry.held_present()));
-    map.held.named.held_bytes().fold(open, |sum, (pack, held)| {
-        let (dir, stem) = entry_dir(packs, pack);
-        let closed = map.closed.bytes_of(&dir.join(stem));
-        sum.saturating_add(held.min(closed))
-    })
+        .fold(0u64, |sum, held| sum.saturating_add(held.bytes));
+    named_present(map, packs, pack, held)
+}
+
+/// What of `held`, the bytes of the groups of `pack` held by name, is on disk: at most what its
+/// closed entry is counted with, 0 when it is not counted (which cells its files hold is not
+/// read, so the held groups are taken to be among them: what is held then errs low by the held
+/// groups' cells its files lack, and is never below what is on disk nor below what is in use).
+fn named_present(map: &Entries, packs: &Path, pack: &PackId, held: u64) -> u64 {
+    if held == 0 {
+        return 0;
+    }
+    let (dir, stem) = entry_dir(packs, pack);
+    held.min(map.closed.bytes_of(&dir.join(stem)))
 }
 
 /// What the ledger `ledger` charges (on `cache_disk`).
