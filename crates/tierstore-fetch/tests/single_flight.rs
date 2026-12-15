@@ -14,7 +14,8 @@
 //! entry, so the entry of a pack being filled is removed whole under its parts; a hold the fill
 //! never gives back, or that ends other holders' holds with its own; a lost fill that keeps its
 //! entry held though nothing more is fetched into it, or that lets go of it while a part of its
-//! earlier life may still publish into it.
+//! earlier life may still publish into it; a wait answered while the op that settled its cells
+//! has not ended, which leaves the fill's hold on the entry after the answer.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -26,6 +27,7 @@ mod support;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use support::gated::GatedStore;
 use support::{MIB, Pack, Rig, Script, SendStep, cold, drive, generation, hot, location};
 use tierstore_fetch::plan::{PlanInput, plan};
 use tierstore_fetch::{EngineConfig, GetKind, TimerKind};
@@ -33,7 +35,8 @@ use tierstore_fetch_api::budget::Budget;
 use tierstore_fetch_api::cell::CellState;
 use tierstore_fetch_api::engine::{Engine, WaitOutcome};
 use tierstore_fetch_api::entry::{EntrySpec, EntryStore};
-use tierstore_fetch_api::ids::{CellRun, Class, ClientId, HolderId, Rank};
+use tierstore_fetch_api::fake::MemEntryStore;
+use tierstore_fetch_api::ids::{ByteRange, CellRun, Class, ClientId, HolderId, Rank};
 use tierstore_fetch_api::upstream::DeviceRef;
 use tierstore_format::ids::NodeId;
 use tokio::sync::Semaphore;
@@ -718,4 +721,78 @@ async fn a_fill_lost_with_a_part_in_flight_holds_its_entry_until_the_part_ends()
         "the lost fill is remembered"
     );
     assert!(rig.store.remove(&pack.spec.id).unwrap());
+}
+
+// A wait's answer comes after the op that settled its cells has ended (`Engine::wait`): the
+// fill's hold of its entry is gone by the time the waiter hears its answer, when nothing else of
+// the fill is in progress or wanted. Each waiter below runs as a task of the test's
+// single-threaded runtime, which runs woken tasks in the order they were woken: the publish that
+// settles the last cell wakes the waiter before its own end wakes the op, so a waiter answered
+// on that wake looks at the entry before the op ends.
+
+/// What a waiter of `pack` on `range`, run as its own task, saw as it was answered: its outcome,
+/// the holders of the entry, and whether the entry could be removed, all read before it yields.
+async fn answered(rig: &Arc<Rig>, pack: &Pack, range: ByteRange) -> (WaitOutcome, u32, bool) {
+    let (rig, spec) = (rig.clone(), pack.spec.clone());
+    let waiter = tokio::spawn(async move {
+        let outcome = rig.engine.wait(&spec, range, HELD_CLIENT).await;
+        let entry = rig.store.get(&spec.id).expect("the fill opened the entry");
+        let removed = rig.store.remove(&spec.id).unwrap();
+        (outcome, entry.holders(), removed)
+    });
+    waiter.await.unwrap()
+}
+
+/// A wait answered `ready` for every cell of a pack nothing else wants finds the entry held by
+/// nobody: the fill let go of it before the answer, and the entry can be removed at once.
+#[tokio::test]
+async fn a_wait_answered_ready_finds_the_entry_unheld_by_a_fill_nothing_else_wants() {
+    let pack = Pack::new("held/answered", 2 * MIB, 9);
+    let rig = Arc::new(rig_for(&pack, 64, EngineConfig::default()));
+    let seen = answered(&rig, &pack, pack.all()).await;
+    assert_eq!(seen, (WaitOutcome::Ready, 0, true));
+    assert_eq!(rig.engine.stats().fills_held, 0, "the fill is forgotten");
+}
+
+/// A wait answered `eio` (the publish of its cell failed) finds the entry unheld too: the failed
+/// cell's op ended before the answer.
+#[tokio::test]
+async fn a_wait_answered_eio_finds_the_entry_unheld_by_a_fill_nothing_else_wants() {
+    let mem = Arc::new(MemEntryStore::new());
+    let store = Arc::new(GatedStore::new(mem.clone()));
+    let gate = store.gate.clone();
+    let rig = Arc::new(Rig::with_store(64, EngineConfig::default(), store, mem));
+    let pack = Pack::new("held/eio", MIB, 10);
+    rig.upstream
+        .add(&pack, location(generation(1), MIB, vec![hot(1, MIB)]));
+    gate.pass(&pack.key());
+    gate.fail(&pack.key(), 0);
+    let seen = answered(&rig, &pack, pack.all()).await;
+    assert_eq!(seen, (WaitOutcome::Eio { cell: 0 }, 0, true));
+}
+
+/// A wait answered while another part of the fill is still fetching is not held back for it: the
+/// waiter of the first part's cells hears `ready` with the entry still held by the fill, whose
+/// second part may still publish into it; once that part lands the fill lets go.
+#[tokio::test]
+async fn a_wait_answered_while_another_part_fetches_finds_the_entry_held_by_the_fill() {
+    let pack = Pack::new("held/answered-in-flight", 4 * MIB, 11);
+    let size = pack.spec.size;
+    let rig = Arc::new(Rig::default_rig());
+    let two_extents = location(
+        generation(1),
+        size,
+        vec![cold(1, 1, 0, 2 * MIB), cold(2, 2, 2 * MIB, 2 * MIB)],
+    );
+    rig.upstream.add(&pack, two_extents);
+    let gate = Arc::new(Semaphore::new(0));
+    rig.upstream
+        .script(drive(2, 2), Script::Gated(gate.clone()));
+    ensure_all(&rig, &pack);
+    let seen = answered(&rig, &pack, pack.range(0, 2 * MIB)).await;
+    assert_eq!(seen, (WaitOutcome::Ready, 1, false));
+
+    gate.add_permits(64);
+    let seen = answered(&rig, &pack, pack.all()).await;
+    assert_eq!(seen, (WaitOutcome::Ready, 0, true));
 }
