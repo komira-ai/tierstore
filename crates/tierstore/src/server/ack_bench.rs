@@ -4,9 +4,9 @@
 //! write-behind, [`OPEN_PREFIX`].
 //!
 //! It is a measurement's node, not a way to run one: nothing of the `tierstore` binary or its
-//! configuration reaches it. No configuration file can open a prefix in this release: `writers = "node"` is refused at load
-//! until the claim slices land. The node here opens the prefix in code, with no claim, as the
-//! tests of the front do. It serves no socket: only the requests of its caller reach it, one
+//! configuration reaches it. A configuration file opens a prefix with `writers = "node"`, which
+//! needs claims; the node here opens the prefix in code, with no claim, as the tests of the front
+//! do. It serves no socket: only the requests of its caller reach it, one
 //! [`AckBench::send`] at a time, so the time a call takes is the time of the front, the cache and
 //! the outbox, with no connection in it.
 //!

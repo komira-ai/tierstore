@@ -26,6 +26,25 @@ const ACCESS_KEY: &str = "blackbox\nblackbox-front-secret-of-the-test\n";
 pub(crate) const FRONT_KEY: (&str, &str) = ("blackbox", "blackbox-front-secret-of-the-test");
 const UPSTREAM_KEY: &str = "blackbox-upstream\nblackbox-upstream-secret-of-the-test\n";
 
+/// The id and the secret of [`UPSTREAM_KEY`], for a request to an upstream that checks its keys
+/// (SeaweedFS in the case `claims-upstream`).
+pub(crate) const UPSTREAM: (&str, &str) =
+    ("blackbox-upstream", "blackbox-upstream-secret-of-the-test");
+
+/// The id and the secret of the peer key every node of a case of write-behind ownership signs
+/// the peer channel with.
+pub(crate) const PEER_KEY: (&str, &str) = ("blackbox-peer", "blackbox-peer-secret-of-the-test");
+
+/// The prefix of the keys the write-behind cases open to write-behind: the policy's prefix; a
+/// claimable prefix is it and one more segment (`claim_segments = 1`).
+pub(crate) const WRITE_BEHIND_PREFIX: &str = "wb/";
+
+/// The prefix of the keys of the upstream the node keeps its claims and its report under.
+pub(crate) const STATE_PREFIX: &str = "state/";
+
+/// The bucket of the server and of the cold store of every node file.
+pub(crate) const BUCKET: &str = "cas";
+
 /// The files of a node in its case's directory.
 #[derive(Clone, Debug)]
 pub(crate) struct Paths {
@@ -36,6 +55,10 @@ pub(crate) struct Paths {
     pub handoff: PathBuf,
     pub mountpoint: PathBuf,
     pub logs: PathBuf,
+    /// `local_cache.outbox.path`, of a node that writes behind.
+    pub outbox: PathBuf,
+    /// `local_cache.outbox.peer_key_file`, the peer key's file.
+    pub peer_key_file: PathBuf,
 }
 
 impl Paths {
@@ -48,6 +71,8 @@ impl Paths {
             handoff: dir.join("handoff.sock"),
             mountpoint: dir.join("fs"),
             logs: dir.join("logs"),
+            outbox: dir.join("outbox"),
+            peer_key_file: dir.join("peer.key"),
         }
     }
 }
@@ -66,6 +91,42 @@ pub struct Tuning {
     pub put: bool,
     /// `trees.prepare_prefetch = "none"`: a Prepare reads none of the tree's files.
     pub lazy_trees: bool,
+}
+
+/// The part of a node file of the cases of write-behind ownership: an outbox with a
+/// `state_prefix`, and a policy of the prefix [`WRITE_BEHIND_PREFIX`] with `writers = "node"`, one
+/// claim segment and `ack = "disk"`, over a cold store that does the conditional delete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Ownership {
+    /// Whether the node serves the peer channel on a loopback port of the system's choosing and
+    /// asks the claimants of a key it misses (it has the peer key); otherwise it has no key and
+    /// does neither.
+    pub peers: bool,
+}
+
+impl Ownership {
+    /// The `[local_cache.outbox]` table of the node file at `paths`, with its blank line before.
+    fn outbox_table(self, paths: &Paths) -> String {
+        let peers = if self.peers {
+            format!(
+                "peer_listen  = \"127.0.0.1:0\"\npeer_key_file = \"{}\"\n",
+                paths.peer_key_file.display()
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "\n[local_cache.outbox]\npath         = \"{}\"\nbudget       = \"16MiB\"\nstate_prefix = \"{STATE_PREFIX}\"\n{peers}",
+            paths.outbox.display()
+        )
+    }
+
+    /// The policy that opens [`WRITE_BEHIND_PREFIX`] to write-behind, with its blank line before.
+    fn policy() -> String {
+        format!(
+            "\n[[policy]]\nprefix         = \"{WRITE_BEHIND_PREFIX}\"\nwriters        = \"node\"\nclaim_segments = 1\nack            = \"disk\"\n"
+        )
+    }
 }
 
 /// What a node file says beyond its paths.
@@ -98,6 +159,8 @@ pub(crate) struct Node {
     pub gid: u32,
     /// The keys the cases of the mount during an update set.
     pub tuning: Tuning,
+    /// The part of the cases of write-behind ownership; none for every other case.
+    pub ownership: Option<Ownership>,
 }
 
 impl Node {
@@ -155,7 +218,7 @@ owner        = "{uid}:{gid}"
     /// node.
     fn cache_tuning(&self) -> String {
         let lines = [
-            self.write_through
+            (self.write_through || self.ownership.is_some())
                 .then(|| "write_through = true".to_owned()),
             self.max_concurrent_fills
                 .map(|n| format!("max_concurrent_fills = {n}")),
@@ -195,17 +258,17 @@ drain_deadline  = "10s"
 [local_cache]
 path   = "{cache}"
 budget = "{budget}MiB"
-{tuning}
+{tuning}{outbox}
 [cold_store]
 kind             = "s3"
 bucket           = "cas"
 endpoint         = "http://{upstream}"
 credentials_file = "{dir}/upstream.key"
-
+{cold_extra}
 [[policy]]
 prefix = "cas/"
 cache  = true
-"#,
+{policy}"#,
             port = self.s3_port,
             handoff = self.handoff_line(paths),
             mounts = self.mount_interfaces(paths),
@@ -213,6 +276,17 @@ cache  = true
             budget = self.budget_mib,
             upstream = self.upstream,
             tuning = self.cache_tuning(),
+            outbox = self
+                .ownership
+                .map_or_else(String::new, |own| own.outbox_table(paths)),
+            cold_extra = if self.ownership.is_some() {
+                "conditional_delete = true\n"
+            } else {
+                ""
+            },
+            policy = self
+                .ownership
+                .map_or_else(String::new, |_| Ownership::policy()),
         );
         let trees = [
             self.max_placements
@@ -243,6 +317,12 @@ cache  = true
             .map_err(|why| format!("{}: {why}", paths.logs.display()))?;
         secret(&paths.dir.join("access.key"), ACCESS_KEY)?;
         secret(&paths.dir.join("upstream.key"), UPSTREAM_KEY)?;
+        if self.ownership.is_some_and(|own| own.peers) {
+            secret(
+                &paths.peer_key_file,
+                &format!("{}\n{}\n", PEER_KEY.0, PEER_KEY.1),
+            )?;
+        }
         std::fs::write(&paths.file, self.text(paths))
             .map_err(|why| format!("{}: {why}", paths.file.display()))?;
         Ok(paths.file.clone())

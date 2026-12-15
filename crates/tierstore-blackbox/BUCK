@@ -396,3 +396,49 @@ filegroup(
     srcs = [],
     target_compatible_with = [":waiting_on_mac_root_jobs"],
 )
+
+# The driver of `:owner_reads`: the same two programs, the one case `owner-reads` (`--case owner-reads`, written beside the driver).
+blackbox_driver(
+    name = "owner_reads_driver",
+    bins = ":bin",
+    cases = ["owner-reads"],
+)
+
+# Write-behind ownership across two nodes (README.md, "Write-behind ownership"): two nodes of `:tierstore_node_deb` over one `fake-s3`, each with an outbox,
+# the peer channel and a prefix with `writers = "node"`; node A claims a prefix and writes a segment at `disk` while the upstream stalls its copy, releases,
+# node B claims at the next generation and reads the segment, and a put at `disk` on A with no claim is answered `hot`. It mounts nothing, so it asks for
+# no device and runs on the farm today. It takes the package of this commit, not a release's (no `"candidate"`), so it is not in the release's gate.
+blackbox_test(
+    name = "owner_reads",
+    image = "docker://docker.io/library/ubuntu@sha256:f610ab94648195aa356059f5b41d6085c9d4d903c072430cdd1af7bdb646106b",
+    packages = [":tierstore_node_deb"],
+    driver = ":owner_reads_driver",
+)
+
+# The driver of `:claims_upstream`: the same two programs, the one case `claims-upstream`.
+blackbox_driver(
+    name = "claims_upstream_driver",
+    bins = ":bin",
+    cases = ["claims-upstream"],
+)
+
+# The start probe of a prefix with claim segments, against SeaweedFS (README.md, "Write-behind ownership"): the driver starts `weed server -s3` on the
+# loopback with a bucket and a scratch directory of its own, and one node of `:tierstore_node_deb` whose cold store is that SeaweedFS. The node's start
+# runs `probe_conditions`; the case passes when the node is ready with its outbox open, or says which condition SeaweedFS refused. Nothing is written
+# outside the bucket the job makes and removes. It takes the package of this commit, so it is not in the release's gate.
+archive_member_package(
+    name = "seaweedfs_linux_amd64",
+    url = "https://github.com/seaweedfs/seaweedfs/releases/download/4.54/linux_amd64.tar.gz",
+    sha256 = "e7424a82eee327809bfa449fda4924c9a0f42f6669a01288eebb1b79674c8196",
+    size = 48705323,
+    member = "weed",
+    dest = "usr/bin/weed",
+    max_output = 1 << 29,
+)
+
+blackbox_test(
+    name = "claims_upstream",
+    image = "docker://docker.io/library/ubuntu@sha256:f610ab94648195aa356059f5b41d6085c9d4d903c072430cdd1af7bdb646106b",
+    packages = [":tierstore_node_deb", ":seaweedfs_linux_amd64"],
+    driver = ":claims_upstream_driver",
+)

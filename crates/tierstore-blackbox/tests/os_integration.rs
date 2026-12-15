@@ -155,6 +155,52 @@ fn a_program_that_does_not_start_says_why() {
     );
 }
 
+/// Asserts that a program started at an address its starter chose runs at once, with that
+/// address and no start line, its standard output in its log as it comes; and that one that
+/// cannot be started, or whose log cannot be opened, says so.
+#[test]
+fn a_program_started_at_an_address_has_it_and_no_start_line() {
+    let (dir, control) = scratch("os-start-at");
+    let mut process =
+        Process::start_at(fake(&control), "fake-s3", dir.path(), "127.0.0.1:9").unwrap();
+    assert_eq!(process.listen(), "127.0.0.1:9");
+    assert_eq!(process.line(), "");
+    // Nothing waited for the program: its log has its start line once it serves, and its
+    // control socket is there from then on.
+    let log = dir.path().join("fake-s3.out");
+    let printed = || std::fs::read_to_string(&log).unwrap_or_default();
+    let mut looks = 0;
+    while !printed().ends_with('\n') {
+        looks += 1;
+        assert!(looks < 6000, "fake-s3 printed nothing: {}", printed());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        printed().starts_with("fake-s3 listen=127.0.0.1:"),
+        "{}",
+        printed()
+    );
+    stop(&control, &mut process);
+
+    let missing = Command::new(dir.path().join("no-such-program"));
+    let refused = Process::start_at(missing, "none", dir.path(), "127.0.0.1:9")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.starts_with("none could not be started: "),
+        "{refused}"
+    );
+
+    let logs = dir.path().join("no-logs");
+    let refused = Process::start_at(fake(&control), "fake-s3", &logs, "127.0.0.1:9")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.starts_with(&format!("{}: ", logs.join("fake-s3.out").display())),
+        "{refused}"
+    );
+}
+
 /// Asserts that the size of the test's file system is read, that of a path that is not there is
 /// an error naming it, and that a fill that cannot make its file says so (a fill of a real disk
 /// is the case `disk-full`, on a disk of its own).

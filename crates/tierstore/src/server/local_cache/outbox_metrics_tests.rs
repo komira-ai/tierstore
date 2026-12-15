@@ -36,13 +36,15 @@ fn counted() -> OutboxMetrics {
         lost: [1, 2, 3, 4, 5],
         claims: [1, 2, 3],
         claim_answers: [4, 5, 6],
+        peer_reads: [7, 8, 9, 10],
     }
 }
 
 /// Asserts the text of a snapshot, in full: each family has its `# TYPE` line before its samples,
 /// a sample for every value of its label in the order of the values, the age of the oldest in
 /// seconds, and the copy times as a histogram with cumulative buckets, the sum in seconds and the
-/// count, whose `+Inf` bucket holds the time above the last bound.
+/// count, whose `+Inf` bucket holds the time above the last bound; the reads that asked the
+/// claimants are counted by outcome, `record`, `tombstone`, `none` and `unreachable`.
 #[test]
 fn a_snapshot_is_written_as_the_families_of_the_design() {
     let want = "\
@@ -123,6 +125,11 @@ tierstore_claims{state=\"released_unpassed\"} 3
 tierstore_claim_answers_total{outcome=\"granted\"} 4
 tierstore_claim_answers_total{outcome=\"renewed\"} 5
 tierstore_claim_answers_total{outcome=\"refused\"} 6
+# TYPE tierstore_peer_reads_total counter
+tierstore_peer_reads_total{outcome=\"record\"} 7
+tierstore_peer_reads_total{outcome=\"tombstone\"} 8
+tierstore_peer_reads_total{outcome=\"none\"} 9
+tierstore_peer_reads_total{outcome=\"unreachable\"} 10
 ";
     assert_eq!(render(&counted()), want);
 }
@@ -181,7 +188,7 @@ fn every_family_has_one_type_line_of_its_kind_and_a_sample_for_each_label_value(
         };
         assert_eq!(*kind, want, "{name}");
     }
-    assert_eq!(found.len(), 15, "{text}");
+    assert_eq!(found.len(), 16, "{text}");
     let labelled = [
         ("tierstore_outbox_acks_total", "level", 4),
         ("tierstore_outbox_passed_total", "outcome", 4),
@@ -192,6 +199,7 @@ fn every_family_has_one_type_line_of_its_kind_and_a_sample_for_each_label_value(
         ("tierstore_outbox_lost_records_total", "why", 5),
         ("tierstore_claims", "state", 3),
         ("tierstore_claim_answers_total", "outcome", 3),
+        ("tierstore_peer_reads_total", "outcome", 4),
     ];
     for (name, label, values) in labelled {
         let (_, _, samples) = found.iter().find(|(n, _, _)| n == name).expect(name);
@@ -219,6 +227,7 @@ async fn a_node_without_an_outbox_shows_none_of_the_families_and_one_with_shows_
     let without = Rig::new("tsoutbox-metrics-none");
     let none = without.cache.metrics();
     assert!(!none.contains("tierstore_outbox_") && !none.contains("tierstore_claim"));
+    assert!(!none.contains("tierstore_peer_"));
 
     let with = Rig::with("tsoutbox-metrics-some", |config| {
         config.write_through = true;
@@ -231,7 +240,8 @@ async fn a_node_without_an_outbox_shows_none_of_the_families_and_one_with_shows_
         .lines()
         .filter(|line| {
             let line = line.trim_start_matches("# TYPE ");
-            line.starts_with("tierstore_outbox_") || line.starts_with("tierstore_claim")
+            let ours = line.starts_with("tierstore_outbox_") || line.starts_with("tierstore_claim");
+            ours || line.starts_with("tierstore_peer_")
         })
         .collect();
     let at_rest = OutboxMetrics {
@@ -250,6 +260,7 @@ async fn a_node_without_an_outbox_shows_none_of_the_families_and_one_with_shows_
         lost: [0; 5],
         claims: [0; 3],
         claim_answers: [0; 3],
+        peer_reads: [0; 4],
     };
     let want = render(&at_rest);
     assert_eq!(ours, want.lines().collect::<Vec<_>>(), "{text}");

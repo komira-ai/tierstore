@@ -54,6 +54,7 @@ pub(super) mod generation;
 mod landed;
 #[path = "outbox_calls.rs"]
 pub(super) mod outbox_calls;
+mod owner_reads;
 #[cfg(test)]
 mod pins_keys_tests;
 pub(super) mod placed;
@@ -171,7 +172,7 @@ pub(crate) fn asked(range: Option<&str>) -> Option<Span> {
 }
 
 /// The headers that describe an object.
-fn object_headers(meta: &Meta) -> Vec<(&'static str, String)> {
+pub(super) fn object_headers(meta: &Meta) -> Vec<(&'static str, String)> {
     vec![
         ("etag", format!("\"{}\"", meta.tag)),
         ("last-modified", http_date(meta.modified)),
@@ -183,7 +184,7 @@ fn object_headers(meta: &Meta) -> Vec<(&'static str, String)> {
 /// The answer to a read of `len` bytes: the chunks of `body` as they come, which end the
 /// connection without a clean end unless they are exactly `len` bytes. (A body of no bytes is
 /// held whole: there is nothing to stream.)
-fn read_answer(
+pub(super) fn read_answer(
     status: StatusCode,
     headers: &[(&'static str, String)],
     len: u64,
@@ -600,7 +601,13 @@ impl Server {
         }
         let set = overrides(query)?;
         let span = asked(header(&parts.headers, "range"));
-        let Opened { meta, window, body } = self.backend.open_read(key, span).await?;
+        let opened = self.backend.open_read(key, span).await;
+        if let Err(Error::NotFound(_)) = &opened
+            && let Some(found) = self.read_claimants(parts, query, key, true).await?
+        {
+            return Ok(found);
+        }
+        let Opened { meta, window, body } = opened?;
         if let Some(early) = conditional(parts, key, &meta)? {
             return Ok(early);
         }
@@ -638,7 +645,13 @@ impl Server {
             return Ok(placed);
         }
         let set = overrides(query)?;
-        let meta = self.backend.head(key).await?;
+        let head = self.backend.head(key).await;
+        if let Err(Error::NotFound(_)) = &head
+            && let Some(found) = self.read_claimants(parts, query, key, false).await?
+        {
+            return Ok(found);
+        }
+        let meta = head?;
         if let Some(early) = conditional(parts, key, &meta)? {
             return Ok(early);
         }

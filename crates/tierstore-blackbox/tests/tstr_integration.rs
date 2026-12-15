@@ -236,6 +236,7 @@ async fn start(name: &str) -> Option<Rig> {
         farm: false,
         job: Vec::new(),
         tuning: Tuning::default(),
+        ownership: None,
     };
     let command = Box::new(move |file: &Path| {
         let mut command = Command::new(&binary);

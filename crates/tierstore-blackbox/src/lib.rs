@@ -54,6 +54,8 @@ pub mod os;
 pub mod provider;
 #[cfg(target_os = "linux")]
 pub mod rig;
+#[cfg(target_os = "linux")]
+mod sigv4;
 mod start_line;
 pub mod tree;
 

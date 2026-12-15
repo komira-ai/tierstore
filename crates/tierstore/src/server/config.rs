@@ -966,8 +966,8 @@ fn drain_part(
 }
 
 #[cfg(test)]
-pub(super) use super::config_load::{from_text, load, settings_from_text};
-pub(super) use super::config_load::{keys_for_flags, load_noting, removed};
+pub(super) use super::config_load::{from_text, load};
+pub(super) use super::config_load::{keys_for_flags, load_noting, removed, settings_from_text};
 
 #[cfg(test)]
 #[path = "config_tests.rs"]

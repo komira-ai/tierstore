@@ -105,7 +105,8 @@ fn the_cases_run_in_order_and_disk_full_needs_a_small_disk() {
         Ok(vec![Case::Cycles, Case::Restart])
     );
     let every = args(&["--small-disk", "/d"]).unwrap().cases();
-    assert_eq!(every, Ok(Case::ALL.to_vec()));
+    let unnamed: Vec<Case> = Case::ALL.into_iter().filter(|c| !c.named_only()).collect();
+    assert_eq!(every, Ok(unnamed));
     let refused = "the case disk-full needs --small-disk, a file system of its own that it fills; give one, or name the other cases with --case";
     assert_eq!(args(&[]).unwrap().cases(), Err(refused.to_owned()));
     assert_eq!(
@@ -142,7 +143,9 @@ fn a_root_stands_for_the_packages_binary_the_fake_beside_the_driver_and_its_scra
         assert_eq!(rooted.programs(Ok(PathBuf::from("/b/d"))), Ok(want.clone()));
         assert!(want.scratch.is_dir());
     }
-    assert_eq!(rooted.cases(), Ok(vec![Case::NoFs]));
+    let under_root = rooted.cases().unwrap();
+    assert!(under_root.contains(&Case::NoFs), "{under_root:?}");
+    assert!(!under_root.contains(&Case::OwnerReads), "{under_root:?}");
     let named = Args::try_parse_from(["tierstore-blackbox", root, "--case", "t1-cycles"]).unwrap();
     assert_eq!(named.cases(), Ok(vec![Case::Cycles]));
 
@@ -636,4 +639,102 @@ fn the_fuse_cases_tune_their_node() {
     };
     assert_eq!(tuning(Case::FuseStalled, &params), stalled);
     assert_eq!(tuning(Case::FuseLostReply, &params), stalled);
+}
+
+/// Asserts that the cases of write-behind ownership run only when they are named: a run of every
+/// case and a run under a root leave them out, and `--case` names them (with any other case).
+#[test]
+fn the_ownership_cases_run_only_when_named() {
+    let named = args(&[
+        "--small-disk",
+        "/d",
+        "--case",
+        "claims-upstream",
+        "--case",
+        "owner-reads",
+    ])
+    .unwrap();
+    assert_eq!(
+        named.cases(),
+        Ok(vec![Case::OwnerReads, Case::ClaimsUpstream])
+    );
+    let every = args(&["--small-disk", "/d"]).unwrap().cases().unwrap();
+    assert!(!every.contains(&Case::OwnerReads) && !every.contains(&Case::ClaimsUpstream));
+    let rooted = Args::try_parse_from(["tierstore-blackbox", "/r"]).unwrap();
+    let under_root = rooted.cases().unwrap();
+    assert!(under_root.contains(&Case::NoFs), "{under_root:?}");
+    assert!(!under_root.contains(&Case::OwnerReads), "{under_root:?}");
+    let owned =
+        Args::try_parse_from(["tierstore-blackbox", "/r", "--case", "owner-reads"]).unwrap();
+    assert_eq!(owned.cases(), Ok(vec![Case::OwnerReads]));
+    // They need no namespace: they mount nothing.
+    assert!(!needs_namespace(
+        &[Case::OwnerReads, Case::ClaimsUpstream],
+        false,
+        false
+    ));
+}
+
+/// Asserts that the SeaweedFS program is the flag's, or `usr/bin/weed` of the root, or none;
+/// that a flag that names a program that is not there is refused by name like the other binaries;
+/// and that each ownership case gets the rig it needs: `owner-reads` a second node and the peer
+/// channel, `claims-upstream` the program, or a refusal that says what to give without one, and
+/// every other case none.
+#[test]
+fn the_seaweed_program_and_the_rig_of_each_ownership_case() {
+    assert_eq!(args(&[]).unwrap().weed(), None);
+    assert_eq!(
+        args(&["--weed", "/w/weed"]).unwrap().weed(),
+        Some(PathBuf::from("/w/weed"))
+    );
+    let rooted = Args::try_parse_from(["tierstore-blackbox", "/r"]).unwrap();
+    assert_eq!(rooted.weed(), Some(PathBuf::from("/r/usr/bin/weed")));
+    let flagged = Args::try_parse_from(["tierstore-blackbox", "/r", "--weed", "/w/weed"]).unwrap();
+    assert_eq!(flagged.weed(), Some(PathBuf::from("/w/weed")));
+
+    let dir = tierstore_testkit::dir::TestDir::under(std::env::temp_dir(), "blackbox-weed");
+    let (there, gone) = (dir.path().join("there"), dir.path().join("gone"));
+    std::fs::write(&there, b"x").unwrap();
+    let missing = Args::try_parse_from([
+        "tierstore-blackbox",
+        "--tierstore",
+        there.to_str().unwrap(),
+        "--fake-s3",
+        "/f",
+        "--scratch",
+        "/s",
+        "--weed",
+        gone.to_str().unwrap(),
+    ])
+    .unwrap();
+    let refused = missing.binaries().unwrap_err();
+    assert_eq!(
+        refused,
+        format!(
+            "--weed {}: No such file or directory (os error 2)",
+            gone.display()
+        )
+    );
+
+    assert_eq!(ownership_of(Case::Cycles, None), Ok(None));
+    assert_eq!(
+        ownership_of(Case::OwnerReads, None),
+        Ok(Some(Ownership {
+            second: true,
+            peers: true,
+            weed: None
+        }))
+    );
+    assert_eq!(
+        ownership_of(Case::ClaimsUpstream, Some(PathBuf::from("/w/weed"))),
+        Ok(Some(Ownership {
+            second: false,
+            peers: false,
+            weed: Some(PathBuf::from("/w/weed"))
+        }))
+    );
+    assert_eq!(
+        ownership_of(Case::ClaimsUpstream, None),
+        Err("the case claims-upstream needs the SeaweedFS program: give --weed, or a root that has usr/bin/weed".to_owned())
+    );
 }

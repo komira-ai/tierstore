@@ -123,33 +123,64 @@ fn a_write_behind_policy_without_writers_node_is_refused_at_load() {
     }
 }
 
-/// Asserts that `writers = "node"`, the one value, is refused in every shape whatever the `ack`
-/// beside it, since no prefix is open to write-behind in this release: a policy may not ask for
-/// `page` or `disk` by any route, and a file that loads now has no key a later release reads as
-/// the claim of a prefix.
+/// The refusal of a policy with `writers = "node"` on a node whose outbox cannot hold it.
+const NEEDS_OUTBOX: &str = "needs [local_cache.outbox] with a state_prefix: a prefix is written behind into the node's outbox, whose claims and report are kept under the state_prefix";
+
+/// The keys of an outbox that has what a prefix open to write-behind needs.
+const OUTBOX_KEYS: &str = "path = \"/o\"\nbudget = 10\nstate_prefix = \"s/\"";
+
+/// Asserts that `writers = "node"` loads on a cache node with an outbox that has a `state_prefix`,
+/// at every `ack`, and opens the prefix with its order group and `claim_segments`; and that it
+/// is refused, naming the key, without `claim_segments`, on a node with no outbox (in every shape),
+/// and on an outbox with no `state_prefix`.
 #[test]
-fn writers_node_is_refused_while_no_prefix_is_open_to_write_behind() {
+fn writers_node_loads_with_claim_segments_and_a_state_prefix() {
+    for ack in ["", "ack = \"page\"", "ack = \"disk\"", "ack = \"hot\""] {
+        let keys = format!("writers = \"node\"\nclaim_segments = 2\norder = \"g\"\n{ack}");
+        let text = with_outbox(&with_policy(BUILD, &keys), OUTBOX_KEYS);
+        assert_eq!(loads(&text), Ok(()), "{ack:?}");
+        let outbox = outbox_settings(&text);
+        assert_eq!(outbox.open.len(), 1, "{ack:?}");
+        assert_eq!(outbox.open[0].prefix, "tables/");
+        assert_eq!(outbox.open[0].order.as_deref(), Some("g"));
+        assert_eq!(outbox.open[0].claim_segments.map(|k| k.get()), Some(2));
+    }
+    let plain = outbox_settings(&with_outbox(BUILD, OUTBOX_KEYS));
+    assert!(plain.open.is_empty(), "no policy writes behind");
+
     for (shape, text, at) in shapes() {
-        for ack in ["", "ack = \"page\"", "ack = \"disk\"", "ack = \"hot\""] {
-            let why = refusal(&with_policy(&text, &format!("writers = \"node\"\n{ack}")));
+        let why = refusal(&with_policy(&text, "writers = \"node\""));
+        assert_eq!(
+            why,
+            format!(
+                "policy[{at}].claim_segments: required with writers = \"node\": a prefix is written behind only under a claimable prefix, the policy's prefix and this many more segments of a key"
+            ),
+            "{shape}"
+        );
+        for ack in ["", "ack = \"page\"", "ack = \"hot\""] {
+            let keys = format!("writers = \"node\"\nclaim_segments = 1\n{ack}");
+            let why = refusal(&with_policy(&text, &keys));
             assert_eq!(
                 why,
-                format!(
-                    "policy[{at}].writers: no prefix is open to write-behind in this release: it waits for the node claims of docs/design/write-behind-ownership.md (slices C1 to C4); leave it out"
-                ),
+                format!("policy[{at}].writers: {NEEDS_OUTBOX}"),
                 "{shape}: {ack:?}"
             );
         }
     }
+    let keys = "writers = \"node\"\nclaim_segments = 1";
+    let bare = with_outbox(&with_policy(BUILD, keys), "path = \"/o\"\nbudget = 10");
+    assert_eq!(
+        refusal(&bare),
+        "policy[1].writers: needs local_cache.outbox.state_prefix: the node's claims and report are kept under it"
+    );
 }
 
 /// Asserts the rules of `claim_segments` at load: at least 1 (0 is refused naming the key), on a
 /// policy of any shape with or without `writers`; and every policy of an order group that has a
 /// `writers = "node"` policy gives the same value (none against a value is a difference), a
 /// difference refused naming both policies, both values and the group; a group that writes
-/// nothing behind may differ. A file whose group agrees is still refused for `writers = "node"`,
-/// as in slice 8: this release opens no prefix from the file. A value that is not a count is a
-/// syntax error naming the key.
+/// nothing behind may differ. A file whose group agrees loads when the node has the outbox a prefix
+/// open to write-behind needs. A value that is not a count is a syntax error naming the key.
 #[test]
 fn claim_segments_rules_are_checked_at_load() {
     for (shape, text, at) in shapes() {
@@ -192,11 +223,13 @@ fn claim_segments_rules_are_checked_at_load() {
         loads(&group("claim_segments = 1", "claim_segments = 2", false)),
         Ok(())
     );
-    let agreed = refusal(&group("claim_segments = 1", "claim_segments = 1", true));
-    assert!(
-        agreed.starts_with("policy[1].writers: no prefix is open to write-behind"),
-        "{agreed}"
+    let agreed = group("claim_segments = 1", "claim_segments = 1", true);
+    assert_eq!(
+        refusal(&agreed),
+        format!("policy[1].writers: {NEEDS_OUTBOX}"),
+        "a group that agrees is judged as any: it needs the outbox"
     );
+    assert_eq!(loads(&with_outbox(&agreed, OUTBOX_KEYS)), Ok(()));
 }
 
 /// Asserts which `ack` of a policy each shape takes: `hot` everywhere; `cold` only on a cache node
@@ -359,7 +392,8 @@ fn an_outbox_needs_write_through_a_path_apart_from_the_cache_and_a_budget() {
 
 /// Asserts the warnings of a file with the new keys: this release knows `ack`, `writers` and
 /// `order` of a policy, `upstream_level` and the table `[local_cache.outbox]` with its `path`,
-/// `budget`, `barrier_wait`, `state_prefix`, `report_interval` and `report_keys`, and names a key
+/// `budget`, `barrier_wait`, `state_prefix`, `report_interval`, `report_keys` and the keys of the peer
+/// channel (`peer_listen`, `peer_advertise`, `peer_key_file`, `peer_read_wait`, `claim_cache`), and names a key
 /// of that table it does not know by its table, once.
 #[test]
 fn a_key_of_the_outbox_this_release_does_not_know_is_named_by_its_table() {
@@ -377,6 +411,97 @@ fn a_key_of_the_outbox_this_release_does_not_know_is_named_by_its_table() {
             "tierstore: config key local_cache.outbox.lanes is not known to this release and is ignored"
         ]
     );
+}
+
+/// Asserts the keys of the peer channel of `[local_cache.outbox]`: left out, no channel and waits
+/// of one second; given, the values written; `peer_key_file` alone loads (a node that asks and does not
+/// serve); and each rule between the keys is a refusal that names the key.
+#[test]
+fn the_peer_channel_keys_are_read_and_refused_out_of_shape() {
+    let peer = |keys: &str| {
+        let text = with_outbox(BUILD, &format!("{OUTBOX_KEYS}\n{keys}"));
+        settings_from_text(&text, DEFAULTS)
+            .map(|settings| settings.into_cache().unwrap().cache.outbox.unwrap().peer)
+            .map_err(|error| error.to_string())
+    };
+    let none = peer("").unwrap();
+    assert_eq!(
+        (none.listen, none.advertise, none.key_file),
+        (None, None, None)
+    );
+    assert_eq!(
+        (none.read_wait, none.claim_cache),
+        (Duration::from_secs(1), Duration::from_secs(1))
+    );
+
+    let keyed = peer("peer_key_file = \"/k\"").unwrap();
+    assert_eq!(keyed.key_file.as_deref(), Some(std::path::Path::new("/k")));
+    assert_eq!(keyed.listen, None);
+
+    let all = "peer_listen = \"127.0.0.1:7000\"\npeer_key_file = \"/k\"\npeer_advertise = \"node-a.example:7000\"\npeer_read_wait = \"250ms\"\nclaim_cache = \"2s\"";
+    let given = peer(all).unwrap();
+    assert_eq!(given.listen, Some("127.0.0.1:7000".parse().unwrap()));
+    assert_eq!(given.advertise.as_deref(), Some("node-a.example:7000"));
+    assert_eq!(given.read_wait, Duration::from_millis(250));
+    assert_eq!(given.claim_cache, Duration::from_secs(2));
+    assert!(
+        peer("peer_listen = \"[::1]:7000\"\npeer_key_file = \"/k\"\npeer_advertise = \"h:1\"")
+            .is_ok()
+    );
+
+    let refused = [
+        (
+            "peer_listen = \"nowhere\"\npeer_key_file = \"/k\"",
+            "local_cache.outbox.peer_listen: must be a socket address, ip:port (port 0 lets the system pick one)",
+        ),
+        (
+            "peer_listen = \"127.0.0.1:0\"",
+            "local_cache.outbox.peer_listen: needs peer_key_file: the peer channel is signed with it",
+        ),
+        (
+            "peer_advertise = \"h:1\"",
+            "local_cache.outbox.peer_advertise: needs peer_listen: it is the address the node serves the peer channel at",
+        ),
+        (
+            "peer_listen = \"127.0.0.1:7000\"\npeer_key_file = \"/k\"\npeer_advertise = \"no port\"",
+            "local_cache.outbox.peer_advertise: must be host:port, the address other nodes reach the peer channel at",
+        ),
+        (
+            "peer_listen = \"127.0.0.1:7000\"\npeer_key_file = \"/k\"\npeer_advertise = \":7000\"",
+            "local_cache.outbox.peer_advertise: must be host:port, the address other nodes reach the peer channel at",
+        ),
+        (
+            "peer_listen = \"127.0.0.1:7000\"\npeer_key_file = \"/k\"\npeer_advertise = \"node a:7000\"",
+            "local_cache.outbox.peer_advertise: must be host:port, the address other nodes reach the peer channel at",
+        ),
+        (
+            "peer_listen = \"127.0.0.1:7000\"\npeer_key_file = \"/k\"\npeer_advertise = \"node/a:7000\"",
+            "local_cache.outbox.peer_advertise: must be host:port, the address other nodes reach the peer channel at",
+        ),
+        (
+            "peer_listen = \"127.0.0.1:7000\"\npeer_key_file = \"/k\"\npeer_advertise = \"node-a:port\"",
+            "local_cache.outbox.peer_advertise: must be host:port, the address other nodes reach the peer channel at",
+        ),
+        (
+            "peer_listen = \"127.0.0.1:0\"\npeer_key_file = \"/k\"\npeer_advertise = \"h:7000\"",
+            "local_cache.outbox.peer_advertise: cannot be given with port 0 in peer_listen: the port the system picks is known only once it is bound, and is the one written",
+        ),
+        (
+            "peer_listen = \"0.0.0.0:7000\"\npeer_key_file = \"/k\"",
+            "local_cache.outbox.peer_advertise: needed when peer_listen is an unspecified address (0.0.0.0 or ::): other nodes cannot connect to that",
+        ),
+        (
+            "peer_read_wait = \"0s\"",
+            "local_cache.outbox.peer_read_wait: must be above zero: a read waits this long for the nodes it asks",
+        ),
+        (
+            "claim_cache = \"0s\"",
+            "local_cache.outbox.claim_cache: must be above zero: a claim object is kept this long",
+        ),
+    ];
+    for (keys, why) in refused {
+        assert_eq!(peer(keys), Err(why.to_owned()), "{keys}");
+    }
 }
 
 /// The bounds of an outbox: left out, a high water of 80 percent of the budget, 1,000,000 records

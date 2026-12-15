@@ -228,7 +228,7 @@ impl Front {
 }
 
 /// Asserts that a `page` or `disk` header under a prefix that is not open to write-behind (no
-/// policy says `writers = "node"`; none can in this release) is answered at the level the node's
+/// policy says `writers = "node"`) is answered at the level the node's
 /// writes reach, `hot`: the object is at the upstream when the answer comes, and the answer's
 /// `x-tierstore-ack` says `hot`, under a prefix with no policy level and under one whose policy
 /// sets `ack = "hot"` alike; and that a delete that asks for `page` is answered the same way.

@@ -16,7 +16,9 @@ use crate::outbox_copier::CopierConfig;
 use crate::server::outbox::files::{LaneFiles, LaneName};
 use crate::server::outbox::format::Level;
 use crate::server::outbox::lanes::LaneConfig;
-use crate::server::outbox::node::{Behind, Found, OpenPrefix, Outbox, OutboxSettings, Reserve};
+use crate::server::outbox::node::{
+    Behind, Found, OpenPrefix, Outbox, OutboxSettings, PeerSettings, Reserve,
+};
 use crate::{Backend, Error, MemoryBackend, TestClock, TokioSleeper};
 
 fn open_prefix() -> OpenPrefix {
@@ -52,6 +54,7 @@ fn outbox(fs: &MemFs<LaneName>) -> Arc<Outbox> {
         report_interval: OutboxSettings::REPORT_INTERVAL,
         report_keys: OutboxSettings::REPORT_KEYS,
         earlier_max: OutboxSettings::EARLIER_MAX,
+        peer: PeerSettings::default(),
     };
     let files: Arc<dyn LaneFiles> = Arc::new(fs.clone());
     let upstream: Arc<dyn Backend> = Arc::new(MemoryBackend::new());

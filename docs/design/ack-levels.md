@@ -404,7 +404,7 @@ Choices this page makes, each with its reason:
 
 ## 16. Slices, in build order (one pull request each)
 
-Until slice 8, a policy or header asking `page` or `disk` is refused at load or answered `hot`, so nothing a user runs depends on a half-built outbox; each slice's tests build the outbox directly.
+Until C4 of write-behind-ownership.md, a policy asking `page` or `disk` was refused at load and a header asking it was answered `hot`, so nothing a user runs depends on a half-built outbox; each slice's tests build the outbox directly.
 
 1. **Lane files**: the record format, lanes, group commit, void records, replay and its cut rule, on the fault-injecting file system; `docs/stored-formats.md` row and fixture. A library; no server change.
 2. **The index**: the ordered index, tombstones, `max_records`, freeing and compaction of lane files. A library.
@@ -413,14 +413,14 @@ Until slice 8, a policy or header asking `page` or `disk` is refused at load or 
 5. **The server's write and read paths**: puts and deletes into the outbox, reads, ranges and listings from the index (8.1), replay at start, the copier running; behind the refusal.
 6. **Hand-over and the lock**: 6.5, the downgrade steps of 6.6 in the operations doc.
 7. **Back-pressure and a failed sync**: the bounds and the budget of 7.3, the start's budget check, 6.2's failed sync.
-8. **Reports, losses and the operator's verbs; `writers = "node"` enabled**: `state_prefix`, plain and create-only copies and the read-back of 7.4, the report (written when changed), fenced records, `writers = "node"` after the claims of write-behind-ownership.md (slices C1 to C4), the start-time check of section 9, `outbox list`, `drop` and `lost`, the metrics of section 10, and the operations, configuration and limits docs. The first slice a user can run (shuffle and spill blocks).
+8. **Reports, losses and the operator's verbs**: `state_prefix`, plain and create-only copies and the read-back of 7.4, the report (written when changed), fenced records, the start-time check of section 9, `outbox list`, `drop` and `lost`, the metrics of section 10, and the operations, configuration and limits docs. The first slice a user can run (shuffle and spill blocks).
 9. **Order groups, barriers and the flush call**: 5.2 and 5.3, with order per claimable prefix (write-behind-ownership.md, 4.1).
 10. **Measurement**: the `page`, `disk` and `hot` rows of 2.2 on the farm, and an 8 MiB create-only put at `disk` and at `hot` against S3 Standard and Express One Zone (write-behind-ownership.md, 2.2), as a Buck2 target of a measurement crate of this repository run there (one that reads only the S3 API of the store, not the formats of the build service that writes into it), recorded in `docs/measurements/`.
 11. **`cold` through a two-tier upstream**: the proxy's wait for a key's copy and a wake-up of its reconciler (configuration C), and a storage node's `x-tierstore-ack: cold` answer. It changes the proxy and the reconciler, so it gets a short design of its own first (B22).
 
-The claims are built by slices C1 to C4 of write-behind-ownership.md (section 14.3), which replace the static claims that slice 8 carried before.
+The claims are built by slices C1 to C4 of write-behind-ownership.md (section 14.3), which replace the static claims that slice 8 carried before. The enable of `writers = "node"` is C4's, not slice 8's.
 
-Slices 1, 2 and 3 are independent of one another; 4 needs none of them; 5 needs 1 to 4; 6 and 7 need 5; 9 needs 5 and C1; 8 needs 7 and C4; 10 needs 8; 11 needs 4.
+Slices 1, 2 and 3 are independent of one another; 4 needs none of them; 5 needs 1 to 4; 6 and 7 need 5; 9 needs 5 and C1; 8 needs 7; the enable of `writers = "node"` needs C4; 10 needs 8; 11 needs 4.
 
 ## 17. Open questions
 
