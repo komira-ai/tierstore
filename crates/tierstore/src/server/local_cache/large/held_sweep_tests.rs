@@ -50,7 +50,7 @@ const HELD_CELLS: u32 = 85;
 const FREE_CELLS: u32 = 10;
 
 /// The line of `/metricz` that says the sweep of the cache's bytes backs off.
-const STUCK_LINE: &str = "tierstore_resource_sweep_stuck{resource=\"cache_disk\"} 1\n";
+pub(super) const STUCK_LINE: &str = "tierstore_resource_sweep_stuck{resource=\"cache_disk\"} 1\n";
 
 /// The pack of `key`.
 fn pack(key: &str) -> PackId {
@@ -68,13 +68,13 @@ fn open(stack: &Stack, key: &str) -> bool {
 }
 
 /// The steps of `n` evictions, one after the other.
-fn shed_times(n: usize) -> Vec<Step> {
+pub(super) fn shed_times(n: usize) -> Vec<Step> {
     SHED.repeat(n)
 }
 
 /// A read path at `dir/new` sharing a budget of [`FULL`] with a local cache beside it that holds
 /// what `beside` says, on a volume of 1 TiB that is half free, past its first take of the lock.
-async fn shared(dir: &Path, beside: &Arc<AtomicU64>) -> Stack {
+pub(super) async fn shared(dir: &Path, beside: &Arc<AtomicU64>) -> Stack {
     let (root, legacy) = (dir.join("new"), dir.join("cache"));
     let mut stack_parts = parts(&root, FULL, &legacy, &holding(&[]));
     let held: Held = {

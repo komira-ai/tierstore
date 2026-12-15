@@ -175,9 +175,10 @@ async fn closed_entries_a_pass_leaves_lower_nothing_of_the_held_limit() {
 /// Asserts that what a pass wants and cannot remove lowers the held limit by that much: the one
 /// closed entry, its 17 MiB of data written before the let-go, is counted closed by the blocks its
 /// files take (the data, its journal and its snapshot: at least 17 MiB) in a cache of 16 MiB, and a
-/// holder holds it by name (its second group, its last MiB), so the pass, past the high mark,
-/// wants removed what the cache's bytes are past the low mark (80% of the budget; the bytes are
-/// the closed bytes, the account less the hold, whose MiB the entry counts), removes none of it,
+/// holder holds it by name (its second group, its last MiB), so the account holds the closed bytes
+/// alone (the held MiB is among the entry's files, counted once) with the MiB in use; the pass,
+/// past the high mark, wants removed what the cache's bytes are past the low mark (80% of the
+/// budget; the bytes are the closed bytes, no held group missing), removes none of it,
 /// and measures all of it as what cannot go; holds are then admitted up to the low mark less those
 /// bytes and less the group held, a byte more refused with those numbers. Once the holder ends,
 /// the next pass removes the entry and the whole low mark is admitted again.
@@ -208,7 +209,11 @@ async fn what_a_pass_cannot_remove_lowers_the_held_limit_until_it_can() {
         in_use, MIB,
         "the group held, the entry's last MiB, is in use"
     );
-    assert_eq!(limits.row(CacheDisk).held, closed_bytes + in_use);
+    assert_eq!(
+        limits.row(CacheDisk).held,
+        closed_bytes,
+        "the held MiB is among the entry's files: counted once"
+    );
     assert!(stack.pass().is_some());
     assert!(kept(&older), "held by name");
     assert_eq!(
@@ -217,8 +222,8 @@ async fn what_a_pass_cannot_remove_lowers_the_held_limit_until_it_can() {
         "nothing removed"
     );
 
-    // What the pass wanted removed: what the bytes (the closed bytes alone: the account less the
-    // hold) were past the low mark, no entry open.
+    // What the pass wanted removed: what the bytes (the closed bytes alone: the account, no held
+    // group missing) were past the low mark, no entry open.
     let row = limits.row(CacheDisk);
     assert_eq!(row.budget, budget);
     let low = row.budget * 800 / 1000;
@@ -252,10 +257,11 @@ async fn what_a_pass_cannot_remove_lowers_the_held_limit_until_it_can() {
 
 /// Asserts that what cannot go is said to be nothing again by the first pass that has nothing to
 /// let go of: the file system 2 MiB short of its floor lowers the budget of a 64 MiB cache to
-/// its bytes less 2 MiB (the one closed entry of 17 MiB, its last MiB held by name: the account
-/// less that hold), which the account passes by more than 10 percent, so the pass wants some of the entry
-/// removed, cannot, and lowers the held limit under the low mark of that budget; once the file system has its floor again, the budget is 64 MiB, the
-/// entry is under its high mark, the pass lets go of nothing, and holds are admitted up to the
+/// its bytes less 2 MiB (the one closed entry of 17 MiB, its last MiB held by name and among its
+/// files: the account), which the account passes by more than 10 percent, so the pass wants some
+/// of the entry removed, cannot, and lowers the held limit under the low mark of that budget; once
+/// the file system has its floor again, the budget is 64 MiB, the entry is under its high mark,
+/// the pass lets go of nothing, and holds are admitted up to the
 /// whole low mark (80% of 64 MiB) again.
 ///
 /// Catches: a measure of what cannot go that only a pass that lets go of something can change,
@@ -281,8 +287,8 @@ async fn what_cannot_go_is_nothing_again_after_a_pass_with_nothing_to_let_go() {
     let bytes = stack.store().closed_bytes();
     assert_eq!(
         limits.row(CacheDisk).held,
-        bytes + MIB,
-        "the bytes and the hold"
+        bytes,
+        "the bytes, the held MiB among them counted once"
     );
     space.set_space(1000 * MIB, 98 * MIB);
     assert!(stack.pass().is_some());

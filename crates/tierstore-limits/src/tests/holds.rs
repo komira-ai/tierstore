@@ -91,6 +91,41 @@ fn what_cannot_go_lowers_the_limit_and_its_fall_admits_a_waiting_hold() {
     drop((first, second));
 }
 
+/// What of the holds is charged as items too, as the holder measured it, is counted once: 300 of
+/// cells kept and a hold of 400, 250 of whose bytes are those cells, hold 450 (300 on disk and the
+/// 150 of the hold not present yet), with the hold's 400 in use; a refusal names those numbers;
+/// the measure frees nothing (in use and the limit stay) and wakes no waiting hold; and a measure
+/// of more than is charged reads as nothing held, not a wrap. Catches a held group counted by its
+/// cells and its hold both, and a measure that admits a waiting hold.
+#[test]
+fn the_present_part_of_the_holds_is_held_once() {
+    let m = holds();
+    let cells = m.fixed(disk(300));
+    let hold = m.try_reserve(&disk(400)).unwrap();
+    assert_eq!((held(&m, CacheDisk), in_use(&m)), (700, 400));
+    m.set_held_present(CacheDisk, 250);
+    assert_eq!((held(&m, CacheDisk), in_use(&m)), (450, 400));
+    let rest = m.try_reserve(&disk(400)).unwrap();
+    let one = disk(1);
+    let mut waiting = Task::new(m.admit(&one, never()));
+    waiting.pending();
+    m.set_held_present(CacheDisk, 300);
+    assert_eq!(waiting.wakes(), 0);
+    let over = m.try_reserve(&disk(1)).unwrap_err();
+    let want = Over {
+        resource: CacheDisk,
+        budget: 800,
+        held: 800,
+        needed: 1,
+        in_use: 800,
+    };
+    assert_eq!(over, want);
+    m.set_held_present(CacheDisk, 10_000);
+    assert_eq!((held(&m, CacheDisk), in_use(&m)), (0, 800));
+    drop(waiting);
+    drop((hold, rest, cells));
+}
+
 /// On an account of holds, a listed lease marked in use, a census and a reservation made a fixed
 /// lease count held and not in use; on any other account the same three count in use, as before.
 /// Catches cells of a held entry, or a census of open entries, counted as holds, and holds a

@@ -15,7 +15,7 @@ use tierstore_fetch_api::entry::{
     CellCounts, ClaimedCell, CommitReport, Entry, EntryError, EntryFds, EntrySpec, EvictStep,
     HolderCounters, PunchReport, ReaderCounters, Settle, StateView,
 };
-use tierstore_fetch_api::holds::{GroupHolds, HeldBy};
+use tierstore_fetch_api::holds::{GroupHolds, HeldBy, group_bytes};
 use tierstore_fetch_api::ids::{CellRun, HolderId, PackId};
 use tierstore_fetch_api::page::{
     CELL_SHIFT, CounterRegion, GROUP_CELLS, StatePageLayout, epoch_of,
@@ -268,6 +268,24 @@ impl InProcEntry {
     /// What the entry is charged now.
     pub(crate) fn charge(&self) -> Charge {
         self.charged.charge()
+    }
+
+    /// The bytes of the cells of the held groups that count as use (`present + claimed +
+    /// recheck`, a whole cell each, as the entry's charge counts them), each group at most its
+    /// size ([`group_bytes`]): what of the holds of the entry its charge of the cache's bytes
+    /// counts already. Each cell of a held group is loaded once; a group no holder holds is not
+    /// looked at.
+    pub(crate) fn held_present(&self) -> u64 {
+        (0..self.group_count())
+            .filter(|&group| self.groups.is_held(group))
+            .fold(0u64, |sum, group| {
+                let first = group.saturating_mul(GROUP_CELLS);
+                let used = (first..first.saturating_add(GROUP_CELLS))
+                    .filter(|&cell| counts_as_use(self.state_of(cell)))
+                    .count() as u64;
+                let bytes = (used << CELL_SHIFT).min(group_bytes(self.size, group));
+                sum.saturating_add(bytes)
+            })
     }
 
     /// Releases the entry's charge of the cache's bytes, before it is counted closed.

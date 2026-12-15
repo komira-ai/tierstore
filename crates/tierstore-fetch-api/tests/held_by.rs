@@ -152,3 +152,28 @@ fn the_packs_a_holder_holds_by_name_are_named_in_order_and_none_once_it_ended() 
     assert_eq!(named.forget(HolderId(5)), 2);
     assert!(named.packs_of(HolderId(5)).is_empty());
 }
+
+/// The bytes each pack held by name holds, each group once whoever holds it and a short last group
+/// by what is left of the pack, and no pack once its last holder ended: what a store measures of
+/// the holds of packs that are not open. Catches a shared group counted once per holder, and a
+/// pack with no holder left still counted.
+#[test]
+fn the_held_bytes_of_each_pack_held_by_name_count_each_group_once() {
+    let mut named = NamedHolds::default();
+    assert_eq!(named.held_bytes().count(), 0);
+    let size = 40 * MIB;
+    named.hold(HolderId(1), &pack("a"), size, &[0, 2]).unwrap();
+    named.hold(HolderId(2), &pack("a"), size, &[2]).unwrap();
+    named.hold(HolderId(2), &pack("b"), GROUP, &[0]).unwrap();
+    let bytes: Vec<(PackId, u64)> = named
+        .held_bytes()
+        .map(|(pack, bytes)| (pack.clone(), bytes))
+        .collect();
+    assert_eq!(bytes, [(pack("a"), GROUP + 8 * MIB), (pack("b"), GROUP)]);
+    assert_eq!(named.forget(HolderId(2)), 2);
+    let bytes: Vec<(PackId, u64)> = named
+        .held_bytes()
+        .map(|(pack, bytes)| (pack.clone(), bytes))
+        .collect();
+    assert_eq!(bytes, [(pack("a"), GROUP + 8 * MIB)]);
+}

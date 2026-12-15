@@ -19,7 +19,7 @@ use tierstore_testkit::dir::TestDir;
 use super::super::super::large::stack::{self, Stack, StackParts};
 use super::super::super::large::testing::{MIB, hot};
 use super::super::super::large::upstream::STORE;
-use super::super::super::testing::FakeDisk;
+use super::super::super::testing::{FakeDisk, until};
 use super::{FILES_KEPT, ObjectError, ObjectFile, ObjectSession, RECORD_LIMIT};
 
 /// The generation every object of these tests is stored at.
@@ -302,7 +302,7 @@ async fn a_file_that_does_not_hash_is_refused_when_its_entry_cannot_be_removed()
     ));
     assert!(rig.session.kept("cas/l/b").is_none());
     assert!(store.get(&id).is_some(), "the entry is still listed");
-    assert_eq!((holders(&rig, "cas/l/b"), reserved(&rig.stack)), (0, 0));
+    assert_eq!(let_go(&rig, "cas/l/b").await, 0);
 
     std::fs::remove_dir_all(&blocker).unwrap();
     let refused = rig.session.file("cas/l/b", 5, &want).await;
@@ -519,6 +519,17 @@ fn holders(rig: &Rig, key: &str) -> u32 {
     entry.map_or(0, |entry| entry.holders())
 }
 
+/// The bytes the sessions of the read path of `rig` reserve from its admission once the entry of
+/// the object `key` has no holder: the session lets go of its hold as its read ends, and the
+/// fill's hold of the entry goes when the engine forgets the fill, which may be after the read
+/// woke on its last cell (the cell's publish wakes it, the op's end retires the fill). A hold
+/// that is never let go of fails the test ([`until`]).
+async fn let_go(rig: &Rig, key: &str) -> u64 {
+    let what = format!("the entry of {key} held by no holder");
+    until(&what, || holders(rig, key) == 0).await;
+    reserved(&rig.stack)
+}
+
 /// The bytes the sessions of the read path of `stack` reserve from its admission now.
 fn reserved(stack: &Stack) -> u64 {
     stack.served().reserved()
@@ -620,12 +631,12 @@ async fn a_record_read_and_a_failed_check_hold_nothing_after() {
         .record("trees/r", &digest(record))
         .await
         .unwrap();
-    assert_eq!((holders(&rig, "trees/r"), reserved(&rig.stack)), (0, 0));
+    assert_eq!(let_go(&rig, "trees/r").await, 0);
 
     rig.put("cas/l/b", b"other");
     let refused = rig.session.file("cas/l/b", 5, &digest(b"right")).await;
     assert!(matches!(refused, Err(ObjectError::Mismatch { .. })));
-    assert_eq!((holders(&rig, "cas/l/b"), reserved(&rig.stack)), (0, 0));
+    assert_eq!(let_go(&rig, "cas/l/b").await, 0);
 
     rig.put("cas/l/l", b"lost");
     let key = PackKey("cas/l/l".to_owned());
@@ -640,7 +651,7 @@ async fn a_record_read_and_a_failed_check_hold_nothing_after() {
     rig.upstream.script_locate(key, Ok(Located::DefinitiveMiss));
     let lost = rig.session.file("cas/l/l", 4, &digest(b"lost")).await;
     assert!(matches!(lost, Err(ObjectError::Read { .. })));
-    assert_eq!((holders(&rig, "cas/l/l"), reserved(&rig.stack)), (0, 0));
+    assert_eq!(let_go(&rig, "cas/l/l").await, 0);
 
     rig.put_sized("cas/l/huge", b"", 9 * MIB);
     let refused = rig.session.file("cas/l/huge", 9 * MIB, &[0; 32]).await;

@@ -802,8 +802,11 @@ by a reference (a read) is counted in use at the manager's last census; the rest
 the entry's let-go would free. That is so of the descriptors and the memory; `cache_disk` is an
 account of holds: what is in use of it is the groups of 16 cells the mounts hold, each once
 however many mounts hold it, at its size (the last group of a pack by what is left of the pack),
-whether its cells are on disk yet or not, and its `held` is the cells and the closed entries'
-files besides. The read path adopts the three resources, so their accounts are shown whole under
+whether its cells are on disk yet or not, and its `held` is what is on disk (the cells and the
+closed entries' files) plus the held groups whose cells are not on disk yet: a held group counts
+once, by its cells as they arrive and by its hold for the rest, so `held` is never below the in
+use and never twice the disk. The read path adopts the three resources, so their accounts are
+shown whole under
 the same families as the accounts below. The budget of `cache_disk` is the budget of `packs-v2/`
 (`cache_budget_bytes`) at the start; each pass of the evictor then sets it to the target the pass
 keeps the store under (that budget, less what the local cache holds when the two share it, less

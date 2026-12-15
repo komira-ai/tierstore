@@ -333,9 +333,16 @@ disk, so it charges nothing more.
   last group of a pack by its length), whether its cells are present yet or not, so the admission
   of a hold keeps room for the cells it will fetch. `CacheDisk` held is what is on disk (cells of
   open entries and the blocks of closed ones) plus the bytes of held groups not present yet, so
-  held is never below in use. Holds replace the whole-tree reservation, so a tree is not charged
-  twice for the same bytes: nothing charges `CacheReserved` any more (it stays in the closed list
-  of section 3, and a resource nothing charges is not exported), and the `Oversize` and `Enospc`
+  held is never below in use. The store that keeps the holds measures what of them is present
+  (the cells of held groups that count as use in open entries; for a pack held by name whose
+  closed entry is counted, its held bytes up to that entry's bytes, since which cells its files
+  hold is not read) whenever the holds change and at each pass of the evictor before its sweep,
+  and the account takes that off what is charged (`Manager::set_held_present`); the evictor's
+  bytes on the volume are the account less the held groups not present by that same last
+  measure, and its let-go measures nothing, so within a sweep what is held moves only by what is
+  let go of. Holds replace the whole-tree reservation, so a tree is not charged twice for the
+  same bytes: nothing charges `CacheReserved` any more (it stays in the closed list of section 3,
+  and a resource nothing charges is not exported), and the `Oversize` and `Enospc`
   checks of `Admission::reserve` become checks of the hold's charge. A tree whose session is open
   already adds no bytes: its groups are held.
 - **The held limit is not a chosen percentage.** It is the low mark (80% of the budget) less
