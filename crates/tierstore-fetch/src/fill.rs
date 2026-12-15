@@ -16,7 +16,7 @@ use futures::future::{BoxFuture, Shared};
 use tierstore_fetch_api::cell::CellState;
 use tierstore_fetch_api::engine::PackSpec;
 use tierstore_fetch_api::entry::{Entry, StateView};
-use tierstore_fetch_api::ids::{Class, ClientId, HolderId, PackRoot, Rank};
+use tierstore_fetch_api::ids::{CellRun, Class, ClientId, HolderId, PackRoot, Rank};
 use tierstore_fetch_api::upstream::{Location, Source};
 use tierstore_format::ids::Generation;
 use tokio::sync::watch;
@@ -465,6 +465,15 @@ impl FillSched {
         self.ops
             .keys()
             .any(|op| !owning.contains(op) || self.ending.contains(op))
+    }
+
+    /// Whether an op still owns a cell of `run`. For a run whose cells are all present, that is a
+    /// cell whose publish made it present but whose op has not yet heard the publish returned
+    /// (`op::published`, which wakes the waiters again): a `ready` answer waits for it, as any
+    /// answer waits for an op that is ending.
+    pub(crate) fn owns_any(&self, run: CellRun) -> bool {
+        let end = run.first.saturating_add(run.count);
+        self.owner.range(run.first..end).next().is_some()
     }
 
     /// Whether nothing of the fill is in progress or wanted, so the engine may forget it.

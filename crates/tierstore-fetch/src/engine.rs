@@ -572,12 +572,18 @@ fn check(
     let mut guard = inner.lock();
     let st = &mut *guard;
     // A waiter keeps its fill: the fill is not forgotten while the wait runs. Its answer waits
-    // for an op that is ending, whose end wakes it again: the answer then finds the op gone, and
-    // the waiter's own end retires the fill (`WaiterGuard`) before the answer is returned.
+    // for an op that is ending, and a `ready` one for an op that owns a cell of the run still
+    // (its publish made the cell present before the op heard it returned), whose next step wakes
+    // it again: the answer then finds the op gone, and the waiter's own end retires the fill
+    // (`WaiterGuard`) before the answer is returned.
     let found = st
         .fills
         .get_mut(&fill.seq)
         .map(|fs| match look(inner, fs, run, client, since) {
+            Look::Done(WaitOutcome::Ready) if fs.owns_any(run) => Look::Pending {
+                start: false,
+                refresh: false,
+            },
             Look::Done(_) if fs.op_ending() => Look::Pending {
                 start: false,
                 refresh: false,

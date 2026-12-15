@@ -477,7 +477,9 @@ async fn a_whole_read_ensures_only_a_window_ahead_and_serves_the_rest_when_read(
 }
 
 /// Asserts that the entry is held once by the front's holder while a read's body is alive and
-/// has served a piece, and released when the body is read to its end.
+/// has served a piece, and released when the body is read to its end. The body asks for the cells
+/// ahead of it, whose fill holds the entry too while it fetches them: the holds are counted once
+/// the engine has forgotten that fill ([`filled`]).
 #[tokio::test]
 async fn the_entry_is_held_while_the_body_is_read_and_released_at_its_end() {
     let rig = LargeRig::new("cells-hold-end");
@@ -485,9 +487,9 @@ async fn the_entry_is_held_while_the_body_is_read_and_released_at_its_end() {
     rig.stored("cas/held", &bytes, g);
     let mut opened = rig.open("cas/held", None).await.unwrap();
     let entry = rig.entry("cas/held", g).unwrap();
-    assert_eq!(entry.holders(), 1);
     let second = opened.body.next().await.unwrap().unwrap();
     assert!(!second.is_empty());
+    filled(&rig).await;
     assert_eq!(entry.holders(), 1);
     while let Some(piece) = opened.body.next().await {
         piece.unwrap();
@@ -496,7 +498,14 @@ async fn the_entry_is_held_while_the_body_is_read_and_released_at_its_end() {
     assert_eq!(entry.holders(), 0);
 }
 
-/// Asserts that a body dropped part way releases the entry it held.
+/// Waits until the engine of `rig` has forgotten every fill, each of which let go of its entry as
+/// it ended: the progress event it bumps after each change, no poll.
+async fn filled(rig: &LargeRig) {
+    rig.engine.until(|s| s.fills_held == 0).await;
+}
+
+/// Asserts that a body dropped part way releases the entry it held, once the fill of the cells it
+/// asked for ahead has ended ([`filled`]).
 #[tokio::test]
 async fn a_body_dropped_part_way_releases_the_entry() {
     let rig = LargeRig::new("cells-hold-drop");
@@ -505,6 +514,7 @@ async fn a_body_dropped_part_way_releases_the_entry() {
     let mut opened = rig.open("cas/dropped", None).await.unwrap();
     let entry = rig.entry("cas/dropped", g).unwrap();
     opened.body.next().await.unwrap().unwrap();
+    filled(&rig).await;
     assert_eq!(entry.holders(), 1);
     drop(opened);
     assert_eq!(entry.holders(), 0);

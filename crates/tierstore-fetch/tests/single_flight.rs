@@ -839,3 +839,38 @@ async fn a_wait_answered_lost_by_the_locate_of_a_404_finds_the_entry_unheld() {
     assert_eq!(seen, (WaitOutcome::Lost, 0, true));
     assert_eq!(rig.engine.stats().packs_lost, 1);
 }
+
+/// A wait that starts once its cell is present in the entry, while the publish that wrote it has
+/// not returned to its op (held at the gate after the write), is not answered until the publish
+/// returns and the op ends: then it hears `ready` with the entry unheld. The waiter runs its first
+/// look before the gate opens (the test yields to it on the single-threaded runtime).
+#[tokio::test]
+async fn a_wait_on_a_cell_written_before_its_publish_returned_is_answered_after_the_op() {
+    let mem = Arc::new(MemEntryStore::new());
+    let store = Arc::new(GatedStore::new(mem.clone()));
+    let gate = store.gate.clone();
+    let rig = Arc::new(Rig::with_store(64, EngineConfig::default(), store, mem));
+    let pack = Pack::new("held/written-first", MIB, 14);
+    rig.upstream
+        .add(&pack, location(generation(1), MIB, vec![hot(1, MIB)]));
+    gate.write_first(&pack.key());
+    ensure_all(&rig, &pack);
+    gate.until(|_| {
+        rig.store.get(&pack.spec.id).is_some() && rig.cells(&pack) == [CellState::Present]
+    })
+    .await;
+
+    let (waiting, spec, all) = (rig.clone(), pack.spec.clone(), pack.all());
+    let waiter = tokio::spawn(async move {
+        let outcome = waiting.engine.wait(&spec, all, HELD_CLIENT).await;
+        let entry = waiting
+            .store
+            .get(&spec.id)
+            .expect("the fill opened the entry");
+        let removed = waiting.store.remove(&spec.id).unwrap();
+        (outcome, entry.holders(), removed)
+    });
+    tokio::task::yield_now().await;
+    gate.open();
+    assert_eq!(waiter.await.unwrap(), (WaitOutcome::Ready, 0, true));
+}
