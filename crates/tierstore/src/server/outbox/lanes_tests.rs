@@ -98,6 +98,40 @@ fn a_lane_past_lane_bytes_moves_to_a_spare_made_ahead_and_prepare_makes_more() {
     assert_eq!(fs.count(Op::SyncDir, None), 3);
 }
 
+/// Asserts that a live record's lane file is among the files a sync of those written covers by
+/// the time its committer is told of the record (`then`, where the outbox frees the write's slot
+/// and a hand-over waiting for the slots goes on to sync): a sync made there keeps the `page`
+/// record through a power loss. Catches a lane file marked written only after the committer was
+/// told, which a hand-over syncing in between misses, passing the cache lock with the record
+/// only in the page cache. A void record (its claim lapsed) is counted among none: nothing of it
+/// is synced.
+#[test]
+fn a_sync_once_the_committer_is_told_of_a_record_keeps_it_through_a_power_loss() {
+    let fs = MemFs::<LaneName>::default();
+    let (lanes, _) = Lanes::open(fs.clone(), config(1, 1 << 30)).unwrap();
+    let mut void = lanes.begin(&put("void", Level::Page)).unwrap();
+    void.write(b"body").unwrap();
+    let mut dirty = None;
+    void.commit_gated(
+        || false,
+        |_, live| dirty = Some((live, lanes.commit().dirty())),
+    )
+    .unwrap();
+    assert_eq!(dirty, Some((false, 0)));
+    let mut writer = lanes.begin(&put("told", Level::Page)).unwrap();
+    writer.write(b"body").unwrap();
+    let mut synced = None;
+    writer
+        .commit_gated(
+            || true,
+            |_, live| synced = Some((live, lanes.sync_written())),
+        )
+        .unwrap();
+    assert!(matches!(synced, Some((true, Ok(())))));
+    let after = fs.crash(Crash::Power(Keep::Nothing));
+    assert_eq!(keys(&reopen(&after).1), ["told"]);
+}
+
 /// Asserts that a body that fails leaves a `void` record (12.1): given up, dropped with its
 /// client gone, longer or shorter than its request declared, or a delete given a body; none is
 /// replayed or takes a sequence number, and the next record follows it in the lane.
