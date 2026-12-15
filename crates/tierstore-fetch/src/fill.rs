@@ -16,7 +16,7 @@ use futures::future::{BoxFuture, Shared};
 use tierstore_fetch_api::cell::CellState;
 use tierstore_fetch_api::engine::PackSpec;
 use tierstore_fetch_api::entry::{Entry, StateView};
-use tierstore_fetch_api::ids::{Class, ClientId, HolderId, PackRoot, Rank};
+use tierstore_fetch_api::ids::{CellRun, Class, ClientId, HolderId, PackRoot, Rank};
 use tierstore_fetch_api::upstream::{Location, Source};
 use tierstore_format::ids::Generation;
 use tokio::sync::watch;
@@ -188,6 +188,11 @@ pub(crate) struct FillSched {
     pub owner: BTreeMap<u32, u64>,
     /// Ops in flight and their class.
     pub ops: BTreeMap<u64, Class>,
+    /// Ops waiting for the `LOCATE` they asked again (`op::Op::relocate`), until it is answered.
+    pub relocating: BTreeSet<u64>,
+    /// Ops that fetch nothing more and have not yet left `ops`: the `LOCATE` they asked again
+    /// lost or failed the fill, or they found no copy. What they still do waits on no fetch.
+    pub ending: BTreeSet<u64>,
     /// Items picked and waiting for a permit, and their class.
     pub dispatching: Vec<(u64, Class)>,
     /// The spans of the demand sub-ranges last queued, by first cell.
@@ -228,6 +233,8 @@ impl FillSched {
             book,
             owner: BTreeMap::new(),
             ops: BTreeMap::new(),
+            relocating: BTreeSet::new(),
+            ending: BTreeSet::new(),
             dispatching: Vec::new(),
             subs: BTreeMap::new(),
             failures: Vec::new(),
@@ -445,6 +452,28 @@ impl FillSched {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Whether an op of the fill is ending: it owns no cell (every cell it claimed is published
+    /// or failed) or it fetches nothing more (`ending`), and it has not yet left `ops`. Such an op
+    /// waits on no fetch: only for the publishes it handed over, then it ends, which retires the
+    /// fill and wakes its waiters. A wait's answer waits for it (`Engine::wait`), so the fill's
+    /// hold of its entry, when nothing else of the fill is in progress or wanted, is gone by the
+    /// answer.
+    pub(crate) fn op_ending(&self) -> bool {
+        let owning: BTreeSet<u64> = self.owner.values().copied().collect();
+        self.ops
+            .keys()
+            .any(|op| !owning.contains(op) || self.ending.contains(op))
+    }
+
+    /// Whether an op still owns a cell of `run`. For a run whose cells are all present, that is a
+    /// cell whose publish made it present but whose op has not yet heard the publish returned
+    /// (`op::published`, which wakes the waiters again): a `ready` answer waits for it, as any
+    /// answer waits for an op that is ending.
+    pub(crate) fn owns_any(&self, run: CellRun) -> bool {
+        let end = run.first.saturating_add(run.count);
+        self.owner.range(run.first..end).next().is_some()
     }
 
     /// Whether nothing of the fill is in progress or wanted, so the engine may forget it.

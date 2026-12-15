@@ -307,7 +307,11 @@ transfer from Prepare to `Mount`, and no gap. A hold never ends "when the ensure
 from the open of the entry until the engine forgets the fill, or, for a lost pack, until no part
 of the fill is in flight (nothing more is fetched into it; a new life holds it again), released in
 `Drop` as the range fills' `Holding` is. Its cells are already counted on the
-disk, so it charges nothing more.
+disk, so it charges nothing more. A reader's `wait` is answered only after the publishes of its
+cells have returned to their op and every op of the fill that fetches nothing more has ended (an op whose cells are all published or failed, or one the
+`LOCATE` it asked again lost or failed), so when nothing else of the fill is fetched or waited
+for, its hold is gone by the answer: the reader that removes an entry whose bytes it refused finds
+no hold of the fill in the way.
 
 **A hold ends with its holder, once, and on nothing else:**
 
