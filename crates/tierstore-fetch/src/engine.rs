@@ -571,11 +571,19 @@ fn check(
 ) -> Option<WaitOutcome> {
     let mut guard = inner.lock();
     let st = &mut *guard;
-    // A waiter keeps its fill: the fill is not forgotten while the wait runs.
+    // A waiter keeps its fill: the fill is not forgotten while the wait runs. Its answer waits
+    // for an op that is ending, whose end wakes it again: the answer then finds the op gone, and
+    // the waiter's own end retires the fill (`WaiterGuard`) before the answer is returned.
     let found = st
         .fills
         .get_mut(&fill.seq)
-        .map(|fs| look(inner, fs, run, client, since));
+        .map(|fs| match look(inner, fs, run, client, since) {
+            Look::Done(_) if fs.op_ending() => Look::Pending {
+                start: false,
+                refresh: false,
+            },
+            look => look,
+        });
     let (start, refresh) = match found.unwrap_or(Look::Done(WaitOutcome::Lost)) {
         Look::Done(outcome) => return Some(outcome),
         Look::Pending { start, refresh } => (start, refresh),

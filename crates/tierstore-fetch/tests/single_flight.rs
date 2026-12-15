@@ -14,7 +14,8 @@
 //! entry, so the entry of a pack being filled is removed whole under its parts; a hold the fill
 //! never gives back, or that ends other holders' holds with its own; a lost fill that keeps its
 //! entry held though nothing more is fetched into it, or that lets go of it while a part of its
-//! earlier life may still publish into it; a wait answered while the op that settled its cells
+//! earlier life may still publish into it; a wait answered while an op that settled its cells,
+//! or that fetches nothing more (no copy left, or the fill lost by the `LOCATE` it asked again),
 //! has not ended, which leaves the fill's hold on the entry after the answer.
 #![allow(
     clippy::unwrap_used,
@@ -37,7 +38,7 @@ use tierstore_fetch_api::engine::{Engine, WaitOutcome};
 use tierstore_fetch_api::entry::{EntrySpec, EntryStore};
 use tierstore_fetch_api::fake::MemEntryStore;
 use tierstore_fetch_api::ids::{ByteRange, CellRun, Class, ClientId, HolderId, Rank};
-use tierstore_fetch_api::upstream::DeviceRef;
+use tierstore_fetch_api::upstream::{DeviceRef, Located, UpstreamError};
 use tierstore_format::ids::NodeId;
 use tokio::sync::Semaphore;
 
@@ -795,4 +796,46 @@ async fn a_wait_answered_while_another_part_fetches_finds_the_entry_held_by_the_
     gate.add_permits(64);
     let seen = answered(&rig, &pack, pack.all()).await;
     assert_eq!(seen, (WaitOutcome::Ready, 0, true));
+}
+
+/// The `NotFound` a GET of `pack` from hot node 1 is answered with.
+fn gone(pack: &Pack) -> UpstreamError {
+    UpstreamError::NotFound {
+        key: pack.key(),
+        device: hot(1, 0).device,
+    }
+}
+
+/// A wait answered `eio` because no copy is left (the only one answered 404, and the `LOCATE`
+/// that 404 asked again named it still) finds the entry unheld: the op that found no copy owned
+/// its cells still, and ended before the answer.
+#[tokio::test]
+async fn a_wait_answered_eio_for_no_copy_finds_the_entry_unheld() {
+    let pack = Pack::new("held/no-copy", 2 * MIB, 12);
+    let rig = Arc::new(rig_for(&pack, 64, EngineConfig::default()));
+    rig.upstream
+        .script(hot(1, 0).device, Script::Fail(gone(&pack)));
+    let seen = answered(&rig, &pack, pack.all()).await;
+    assert_eq!(seen, (WaitOutcome::Eio { cell: 0 }, 0, true));
+    let s = rig.engine.stats();
+    assert_eq!((s.locates, s.fills_failed), (2, 1));
+}
+
+/// A wait answered `lost` because the `LOCATE` an op asked again after a 404 found nothing finds
+/// the entry unheld: that op owned its cells still, fetches nothing more, and ended before the
+/// answer.
+#[tokio::test]
+async fn a_wait_answered_lost_by_the_locate_of_a_404_finds_the_entry_unheld() {
+    let pack = Pack::new("held/lost-on-404", 2 * MIB, 13);
+    let rig = Arc::new(rig_for(&pack, 64, EngineConfig::default()));
+    let found = location(generation(1), pack.spec.size, vec![hot(1, pack.spec.size)]);
+    rig.upstream
+        .script_locate(&pack.key(), Ok(Located::Found(found)));
+    rig.upstream
+        .script_locate(&pack.key(), Ok(Located::DefinitiveMiss));
+    rig.upstream
+        .script(hot(1, 0).device, Script::Fail(gone(&pack)));
+    let seen = answered(&rig, &pack, pack.all()).await;
+    assert_eq!(seen, (WaitOutcome::Lost, 0, true));
+    assert_eq!(rig.engine.stats().packs_lost, 1);
 }

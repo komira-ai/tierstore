@@ -68,11 +68,17 @@ async fn run(inner: Arc<Inner>, fill: Arc<Fill>, class: Class) -> Resolved {
     // A resolving fill is not forgotten (`resolving` is set until here).
     let resolved = st.fills.get_mut(&fill.seq).map_or(Resolved::Failed, |fs| {
         fs.resolving = None;
+        // The ops that asked this `LOCATE` again go on if it found the pack; else they end
+        // without fetching more, and a waiter's answer waits for them (`FillSched::op_ending`).
+        let asked = std::mem::take(&mut fs.relocating);
         let resolved = match found {
             Found::At(location) => accept(&inner, fs, location, part_size),
             Found::Lost => Resolved::Lost,
             Found::Failed => Resolved::Failed,
         };
+        if resolved != Resolved::Found {
+            fs.ending.extend(asked);
+        }
         match resolved {
             Resolved::Found => {
                 fs.phase = Phase::Ready;

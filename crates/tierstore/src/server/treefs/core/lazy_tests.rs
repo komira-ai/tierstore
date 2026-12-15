@@ -623,9 +623,9 @@ fn reserved(rig: &Rig) -> u64 {
 /// once no request has named it for `fs.tree_idle_secs`, and that this lets go of the hold and the
 /// bytes of every file it kept; and that a file still open then is held until its close, and let
 /// go at it. The holds of a file are read as its open returns: the fill of its entry let go of
-/// it before the engine answered the open's read (`Engine::wait`). Catches a hold or a reservation that outlives
-/// the tree, which would keep the file's entry from the evictor and its bytes from the admission
-/// for as long as the process runs.
+/// it before the engine answered the open's read (`Engine::wait`). Catches a hold or a
+/// reservation that outlives the tree, which would keep the file's entry from the evictor and its
+/// bytes from the admission for as long as the process runs.
 #[test]
 fn a_lazy_tree_lets_go_of_the_holds_and_bytes_of_its_files_when_it_leaves_memory() {
     let (rig, tree) = rig("tfs-lazy-no-leak");
@@ -638,10 +638,7 @@ fn a_lazy_tree_lets_go_of_the_holds_and_bytes_of_its_files_when_it_leaves_memory
     let fh = open_cached(&rig.core, c_ino, false).unwrap();
     assert_eq!(&*rig.core.read(fh, 0, 100).unwrap(), C);
     let again = open_cached(&rig.core, c_ino, false).unwrap();
-    assert_eq!(
-        (holds(&rig, &c), reserved(&rig)),
-        (1, C.len() as u64)
-    );
+    assert_eq!((holds(&rig, &c), reserved(&rig)), (1, C.len() as u64));
     rig.core.release(fh);
     rig.core.release(again);
     assert_eq!(
@@ -651,10 +648,7 @@ fn a_lazy_tree_lets_go_of_the_holds_and_bytes_of_its_files_when_it_leaves_memory
     );
     let open = open_cached(&rig.core, one_ino, false).unwrap();
     let both = (C.len() + ONE.len()) as u64;
-    assert_eq!(
-        (holds(&rig, &one), reserved(&rig)),
-        (1, both)
-    );
+    assert_eq!((holds(&rig, &one), reserved(&rig)), (1, both));
 
     assert!(rig.core.detach("run-1").is_some());
     assert_eq!(rig.core.trees_in_memory(), 1, "its lookups are counted");
