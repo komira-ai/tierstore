@@ -18,15 +18,17 @@
 )]
 
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::Parser;
-use tierstore::server::cli::{Args, Cli};
+use tierstore::server::cli::Args;
+#[path = "packaging/example.rs"]
+mod example;
 #[path = "packaging/unit_checks.rs"]
 mod unit_checks;
 
+use example::{defaults, example_file_in};
 use unit_checks::{
     INSTALL_BINARY_LINE, MOUNT_NAMESPACE_OPTIONS, grants_cap_sys_admin_alone,
     mount_namespace_options, values, with_service_line,
@@ -57,13 +59,6 @@ const LINUX_DRAIN: (Duration, Duration) = (Duration::from_secs(10), Duration::fr
 /// The drain of a process on macOS that is given no part of it, which the plist's `ExitTimeOut` is
 /// above (`MACOS_DRAIN_SECS` in the xtask test of the package).
 const MACOS_DRAIN: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(60));
-
-/// The settings of the example storage node's file, whose drain is the defaults.
-fn defaults() -> Cli {
-    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/config.toml");
-    let text = std::fs::read_to_string(file).expect("the example file");
-    Cli::from_config_text(&text).expect("the example file loads")
-}
 
 /// The systemd template.
 const TEMPLATE: &str = "tierstore@.service";
@@ -224,41 +219,12 @@ fn the_template_runs_the_installed_binary_with_flags_the_binary_parses() {
     assert_eq!(args.drain_deadline, None);
 }
 
-/// The example file `packaging/config.toml` copied into `scratch`, with each file it names under
-/// `/etc/tierstore` (the key files) made in `scratch` (a key of the form the process reads, mode
-/// 0600, each with an access key id of its own) and named there instead; the path of the copy.
-fn example_file_in(scratch: &Path) -> PathBuf {
-    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/config.toml");
-    let mut text = std::fs::read_to_string(example).expect("the example file");
-    let names = [
-        "access.key",
-        "daemons.key",
-        "hot.credentials",
-        "cold.credentials",
-    ];
-    for (index, name) in names.into_iter().enumerate() {
-        let on_host = format!("/etc/tierstore/{name}");
-        assert!(text.contains(&on_host), "{on_host}");
-        let key = scratch.join(name);
-        std::fs::write(&key, format!("KEYID{index}\nsecret-{name}-0123456789\n")).unwrap();
-        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
-        text = text.replace(&on_host, &key.display().to_string());
-    }
-    let left: Vec<&str> = text
-        .lines()
-        .filter(|line| !line.trim_start().starts_with('#') && line.contains("/etc/tierstore/"))
-        .collect();
-    assert_eq!(left, Vec::<&str>::new(), "every file it names is made");
-    let file = scratch.join("config.toml");
-    std::fs::write(&file, text).unwrap();
-    file
-}
-
 /// Asserts that the binary itself takes the command line of both templates (hostkeeper's and the
 /// deb and rpm packages') and the example file: run with the words of `ExecStart=` after the
 /// program, the file `--config` names replaced by a copy of `packaging/config.toml` with its key
-/// files, and `--check-config` (which reads the file and the key files and binds nothing), it
-/// exits 0 and says nothing. And that a word of the command line the binary does not take fails
+/// files, cache directory and account ([`example_file_in`]), and `--check-config` (which reads the
+/// file and the key files, looks the account up, and binds nothing), it exits 0 and says nothing:
+/// the example, a cache node with its `s3`, `fs` and `mount-provider` interfaces, loads. And that a word of the command line the binary does not take fails
 /// the same run (status 2, naming it). It would catch a flag or a file the binary refuses, with
 /// which every start of an instance fails at the file check of its `ExecStartPre=`.
 #[test]

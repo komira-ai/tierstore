@@ -58,15 +58,20 @@ fn exec_start(unit: &str) -> Vec<String> {
         .collect()
 }
 
+/// The example of the file the unit is placed with, `/etc/tierstore/config.toml` on the host: a
+/// storage node's. The unit's hardening (`ProtectSystem=strict`, no capability) leaves no
+/// writable cache directory and no FUSE mount, so the packages' example `config.toml`, a cache
+/// node's with an `fs` interface, is the template's (`packaging_hostkeeper.rs` checks it).
+const UNIT_FILE: &str = "storage-node.toml";
+
 /// The settings a command line stands for (the program name first): its flags parsed as the
-/// binary parses them, and the file `--config` names, read from `packaging` in place of its
-/// place on the host, `/etc/tierstore/<name>`.
+/// binary parses them, and the file `--config` names, `/etc/tierstore/config.toml`, read from its
+/// example in `packaging`, [`UNIT_FILE`].
 fn settings(words: Vec<String>) -> Cli {
     let args = Args::try_parse_from(&words).expect("the unit's flags");
     let on_host = args.config.expect("--config");
-    assert!(on_host.starts_with("/etc/tierstore"), "{on_host:?}");
-    let name = on_host.file_name().and_then(|name| name.to_str());
-    let text = read(name.expect("a file name"));
+    assert_eq!(on_host, Path::new("/etc/tierstore/config.toml"));
+    let text = read(UNIT_FILE);
     assert_eq!(args.drain_lb_wait, None, "the drain is the file's keys");
     assert_eq!(args.drain_deadline, None, "the drain is the file's keys");
     Cli::from_config_text(&text).expect("the unit's file")
@@ -78,8 +83,8 @@ fn parse(unit: &str) -> Cli {
 }
 
 /// Asserts that the command line of the unit runs the binary of the release as `tierstore`, that
-/// it parses with the flags the binary has, and that the file it names (`config.toml`) is one
-/// the binary's loader takes and describes two different S3 tiers, each with an endpoint, and
+/// it parses with the flags the binary has, and that the file it names (its example,
+/// [`UNIT_FILE`]) is one the binary's loader takes and describes two different S3 tiers, each with an endpoint, and
 /// four key files of absolute paths that are not the same file: the full key, one read-only key
 /// (the daemons') and the key of each tier.
 #[test]
@@ -117,11 +122,15 @@ fn the_command_line_is_the_binarys_flags_for_two_s3_tiers() {
 /// Asserts that no secret is on the command line, in the file it names or in the environment of
 /// the unit: no flag's name speaks of a key, a secret, a credential, a token or a password, the
 /// keys of the file whose names do are the four that name a file (`_file` or `_files`), and the
-/// unit sets no environment variable and reads no environment file.
+/// unit sets no environment variable and reads no environment file. And that the packages'
+/// example, `config.toml`, a cache node's, names its three keys by their files too, beside the
+/// flags of the template that reads it.
 #[test]
 fn no_secret_is_on_the_command_line_or_in_the_environment() {
     let unit = read("tierstore.service");
-    assert_no_secret_in_the_flags_or_the_file(&exec_start(&unit), &read("config.toml"));
+    assert_no_secret_in_the_flags_or_the_file(&exec_start(&unit), &read(UNIT_FILE), 4);
+    let template = exec_start(&read("tierstore@.service"));
+    assert_no_secret_in_the_flags_or_the_file(&template, &read("config.toml"), 3);
     let lines = unit.lines();
     let environment = lines.filter(|line| line.starts_with("Environment"));
     assert_eq!(environment.count(), 0);
