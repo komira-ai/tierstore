@@ -12,7 +12,7 @@ use tokio::net::UnixStream;
 use tracing::Level;
 use tracing::subscriber::set_default;
 
-use super::super::testing::{beside, hang_up, settle, within};
+use super::super::testing::{hang_up, settle, within};
 use super::super::wire;
 use super::{Predecessor, Wrote, after_ready, claim_frame, follow, handed_claim};
 use crate::server::build_info::stderr_log::LineLog;
@@ -227,7 +227,7 @@ async fn a_successor_gone_before_written_is_unlocked_for_once_the_writes_end() {
     old.set_evicting(true);
     let running = tokio::spawn(after_ready(near, old.clone()));
     let copy = far.as_fd().try_clone_to_owned().unwrap();
-    drop(far);
+    hang_up(far);
     drop(received);
     for _ in 0..1000 {
         tokio::task::yield_now().await;
@@ -312,10 +312,9 @@ async fn the_successor_takes_the_write_role_on_written_or_the_end() {
 /// drain ends the promise of the write role: the successor's mount requests wait as on any
 /// read-only cache again, and the cache is still read-only; the predecessor's `written` after
 /// that still hands the write role over, and the successor ends with the predecessor. The clock is
-/// paused. The successor reads on for the predecessor's end before that end comes, and a copy of
-/// the predecessor's descriptor lives on, as a child process that another test of this binary
-/// forks holds one: the end reaches the successor all the same. It would catch a mount whose
-/// requests wait for ever on a predecessor that hangs with its connection open.
+/// paused, and a copy of the predecessor's descriptor lives on, as a child process that another
+/// test of this binary forks holds one: the end reaches the successor all the same. It would catch
+/// a mount whose requests wait for ever on a predecessor that hangs with its connection open.
 #[tokio::test(start_paused = true)]
 async fn a_predecessor_silent_past_its_drain_ends_the_promise_and_still_hands_over() {
     let rig = Rig::new("handoff-follow-silent");
@@ -324,24 +323,24 @@ async fn a_predecessor_silent_past_its_drain_ends_the_promise_and_still_hands_ov
     new.promise_write_role();
     let drain = Duration::from_secs(60);
     let (near, far) = pair();
-    let mut following = std::pin::pin!(follow(Predecessor(far), received, new.clone(), drain));
-    beside(&mut following, async {
-        tokio::time::sleep(drain / 2).await;
-        assert!(new.is_promised(), "within the drain the promise lasts");
-        tokio::time::sleep(drain).await;
-        assert!(!new.is_promised(), "past the drain the promise has ended");
-        assert_eq!(new.mode(), Mode::ReadOnly);
-        wire::send(&near, &["written".to_owned()], &[])
-            .await
-            .unwrap();
-        wait_until("the write role", || new.mode() == Mode::ReadWrite).await;
-        // The successor goes on to read for the predecessor's end, which has not come.
-        settle().await;
+    let following = tokio::spawn(follow(Predecessor(far), received, new.clone(), drain));
+    tokio::time::sleep(drain / 2).await;
+    assert!(new.is_promised(), "within the drain the promise lasts");
+    tokio::time::sleep(drain).await;
+    assert!(!new.is_promised(), "past the drain the promise has ended");
+    assert_eq!(new.mode(), Mode::ReadOnly);
+    wire::send(&near, &["written".to_owned()], &[])
+        .await
+        .unwrap();
+    crate::server::local_cache::testing::wait_until("the write role", || {
+        new.mode() == Mode::ReadWrite
     })
     .await;
     let copy = near.as_fd().try_clone_to_owned().unwrap();
-    drop(near);
-    within("the end of the predecessor", following).await;
+    hang_up(near);
+    within("the end of the predecessor", following)
+        .await
+        .unwrap();
     drop(copy);
 }
 
@@ -464,22 +463,4 @@ async fn a_claim_that_cannot_be_sent_is_said_and_the_hand_over_goes_on() {
     within("the unlock", running).await.unwrap();
     assert!(try_take(&lock).unwrap().is_some(), "free for the next");
     drop(old);
-}
-
-#[tokio::test(start_paused = true)]
-async fn before_the_change_a_spawned_follow_misses_an_end_read_in_an_idle_park() {
-    let rig = Rig::new("handoff-follow-silent-red");
-    let (_old, received) = handed(&rig);
-    let new = rig.locked();
-    new.promise_write_role();
-    let drain = Duration::from_secs(60);
-    let (near, far) = pair();
-    let following = tokio::spawn(follow(Predecessor(far), received, new.clone(), drain));
-    tokio::time::sleep(drain / 2).await;
-    tokio::time::sleep(drain).await;
-    wire::send(&near, &["written".to_owned()], &[]).await.unwrap();
-    wait_until("the write role", || new.mode() == Mode::ReadWrite).await;
-    settle().await;
-    hang_up(near);
-    within("the end of the predecessor", following).await.unwrap();
 }

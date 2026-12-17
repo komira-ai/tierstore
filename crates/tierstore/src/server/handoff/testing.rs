@@ -30,22 +30,6 @@ pub(crate) async fn within<F: Future>(step: impl Display, waiting: F) -> F::Outp
     waited.map_err(hung).expect("every step of a test ends")
 }
 
-/// Runs `steps` and gives what they give, polling `running` beside them in this test's own
-/// future; fails the test if `running` ends first. A test on a paused clock that later waits with
-/// [`within`] for `running` to end polls it itself, rather than as a task of its own: tokio
-/// advances a paused clock in a park that found no task to run even when that park also read the
-/// I/O event that wakes a task, and then polls the test's own future before any task, so a
-/// [`within`] around a task's handle fails when that task's last step waits on such an event (the
-/// end of a connection). Polled here, `running` reads its event in the same poll as [`within`]'s
-/// deadline is looked at, and the step ends first.
-pub(crate) async fn beside<R: Future + Unpin, S: Future>(running: &mut R, steps: S) -> S::Output {
-    tokio::select! {
-        biased;
-        given = steps => given,
-        _ = running => panic!("what the test runs beside its steps ended before them"),
-    }
-}
-
 /// Ends `stream`, one side of a conversation, as the exit of the process that holds it does: the
 /// other side reads the end at once. A drop closes only this descriptor of the connection, and the
 /// other side reads the end once every descriptor of it is closed: a child process that another
@@ -228,30 +212,14 @@ async fn a_step_that_never_ends_fails_with_its_name() {
     within("a step that never ends", std::future::pending::<()>()).await;
 }
 
-/// Asserts that a test fails, naming what happened, when what it runs beside its steps ends
-/// before them: the steps would otherwise go on without the work they were to run beside.
-#[tokio::test]
-#[should_panic(expected = "what the test runs beside its steps ended before them")]
-async fn what_ends_before_the_steps_it_runs_beside_fails_the_test() {
-    let mut running = std::pin::pin!(std::future::ready(()));
-    beside(&mut running, std::future::pending::<()>()).await;
-}
-
-/// Asserts that the steps' answer is given while what runs beside them goes on, and that a
-/// connection hung up ends for the other side at once while a copy of the descriptor of the side
-/// that hung up lives, as a child process that another test forks holds one: the other side reads
-/// the end, on a paused clock, before [`within`]'s bound.
+/// Asserts that a connection hung up ends for the other side at once while a copy of the
+/// descriptor of the side that hung up lives, as a child process that another test forks holds
+/// one: the other side reads the end, on a paused clock, before [`within`]'s bound.
 #[tokio::test(start_paused = true)]
 async fn a_connection_hung_up_ends_for_the_other_side_while_a_copy_of_its_descriptor_lives() {
     let (near, far) = UnixStream::pair().expect("a pair");
     let copy = near.as_fd().try_clone_to_owned().expect("a copy");
-    let mut running = std::pin::pin!(std::future::pending::<()>());
-    let given = beside(&mut running, async {
-        drop(near);
-        7
-    })
-    .await;
-    assert_eq!(given, 7);
+    hang_up(near);
     let ended = within("the end of the connection", wire::recv(&far)).await;
     assert_eq!(ended.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
     drop(copy);
