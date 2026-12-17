@@ -240,7 +240,8 @@ They are red on the farm while it does not pass `/dev/fuse` to a job, as `:switc
 workflow; `:fuse_during_update_released` waits in the release's gate (below).
 
 The runner of a `blackbox_test` gives the driver its root alone, so a driver of chosen cases or flags (`:switch_driver`, `:fuse_driver`, `:fuse_driver_64`) has them
-written into `tierstore-blackbox.args` beside it (`blackbox.bzl`), one per line, which the driver reads before the root when it is given the root alone. The driver's other form
+written into `tierstore-blackbox.args` beside it (`blackbox.bzl`), one per line, which the driver reads before the root when it is given the root alone; a bench's flags
+(`--pass heap`, `--pass crash`) go the same way into `tierstore-bench.args`, which the bench reads. The driver's other form
 names its programs and its scratch, for a host that can mount:
 
 ```sh

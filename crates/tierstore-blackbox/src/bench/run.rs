@@ -1,8 +1,9 @@
 //! The run: the upstream and the node started, the header printed, the passes (or the heap pass) run,
 //! both stopped.
 
+use std::ffi::OsString;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +16,7 @@ use super::heap::{Machine, run_heap};
 use super::passes::{Targets, run_all};
 use super::procfs;
 use super::sample::Probes;
-use crate::driver::budget_mib;
+use crate::driver::{budget_mib, with_args_file};
 use crate::live::{Live, NodeCommand, Setup, Tuning, front_store};
 use crate::os;
 use crate::rig::Rig as _;
@@ -23,16 +24,50 @@ use crate::rig::Rig as _;
 /// The `local_cache.max_concurrent_fills` of the bench's node.
 const FILLS: u32 = 16;
 
+/// The file of further arguments a `blackbox_driver` (blackbox.bzl) puts beside the bench, one per
+/// line: the runner of a `blackbox_test` gives the bench the root alone.
+pub(crate) const ARGS_FILE: &str = "tierstore-bench.args";
+
+/// The flags of a run whose command line is `argv` (the program's name first) and whose program is
+/// at `exe`, with [`ARGS_FILE`]'s before a root given alone (`with_args_file`); a refusal is said
+/// on `out` (help) or `err`, and is the status to exit with.
+fn parse(
+    argv: Vec<OsString>,
+    exe: &std::io::Result<PathBuf>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Result<Args, ExitCode> {
+    let mut argv = argv.into_iter();
+    let program = argv.next().unwrap_or_default();
+    let given = with_args_file(argv.collect(), exe, ARGS_FILE).map_err(|why| {
+        let _ = writeln!(err, "tierstore-bench: {why}");
+        ExitCode::from(2)
+    })?;
+    Args::try_parse_from(std::iter::once(program).chain(given)).map_err(|refused| {
+        let to = if refused.use_stderr() {
+            err as &mut dyn Write
+        } else {
+            out
+        };
+        let _ = write!(to, "{}", refused.render());
+        ExitCode::from(u8::try_from(refused.exit_code()).unwrap_or(2))
+    })
+}
+
 /// The program: the flags, then the run; 0 when it passed.
 pub fn main() -> ExitCode {
-    let args = match Args::try_parse() {
+    let exe = std::env::current_exe();
+    let parsed = parse(
+        std::env::args_os().collect(),
+        &exe,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    );
+    let args = match parsed {
         Ok(args) => args,
-        Err(refused) => {
-            let _ = refused.print();
-            return ExitCode::from(u8::try_from(refused.exit_code()).unwrap_or(2));
-        }
+        Err(status) => return status,
     };
-    let programs = match args.programs(std::env::current_exe()) {
+    let programs = match args.programs(exe) {
         Ok(programs) => programs,
         Err(why) => {
             let _ = writeln!(std::io::stderr(), "tierstore-bench: {why}");
