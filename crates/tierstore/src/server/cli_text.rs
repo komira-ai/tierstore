@@ -20,6 +20,8 @@ Commands:
   gc             Garbage collection of a cache node's cache directory
   stub-backfill  Give every key held only in the cold tier its stub in the hot tier, so that a create-only put of it is refused by the hot store's own write
   tree           The trees of the node's store: a folder put as a tree, named by its id
+  mount          Mount a tree of the node's store at a path, read-only, and stay in the foreground until Ctrl-C, SIGTERM or `tierstore unmount <path>`; its source names the agent tierstore-mount, so no host may be called that
+  unmount        Remove the mount `tierstore mount` made at a path and release its tree; it succeeds also when the tree was released already
   outbox         The outbox of a node that writes behind: the records it keeps for the operator, the drop of one, and the node's claims
 
 Each command answers `tierstore <command> --help`.";

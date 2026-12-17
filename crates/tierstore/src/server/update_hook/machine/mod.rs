@@ -39,6 +39,11 @@ pub use launchd::{
     kill_args, print_args,
 };
 pub use markers::MarkerFiles;
+/// The call of a provider over a connection, its frames and its bounds, which `tierstore mount`
+/// asks the node's provider with too (`verbs/mount_service.rs`).
+pub(in crate::server) use provider::{
+    MOUNT_TIMEOUT, PREPARE_TIMEOUT, RELEASE_TIMEOUT, ask_over, framed, unframed,
+};
 pub use provider::{ProviderSocket, ProviderTimes};
 pub use runner::{Call, Output, RunError, Runner, SystemRunner};
 pub use state::{CONFIG_STATE_FILE, LOCK_FILE, STATE_FILE, StateFiles};

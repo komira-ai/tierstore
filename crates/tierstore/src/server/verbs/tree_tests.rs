@@ -175,6 +175,8 @@ struct Setup {
     limits: Limits,
     /// Whether its stdout refuses every write.
     full_out: bool,
+    /// Whether its stderr refuses every write.
+    full_err: bool,
 }
 
 const PLAIN: Setup = Setup {
@@ -186,6 +188,7 @@ const PLAIN: Setup = Setup {
         max_bytes: 32 << 30,
     },
     full_out: false,
+    full_err: false,
 };
 
 /// A sleeper that moves the clock by each wait at once, but never ends the wait between two
@@ -220,9 +223,14 @@ async fn verb(words: &[&str], setup: Setup) -> Ran {
         let mut all = vec!["tree"];
         all.extend(words.iter().map(String::as_str));
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let mut full: &mut [u8] = &mut [];
+        let (mut full, mut full_err): (&mut [u8], &mut [u8]) = (&mut [], &mut []);
         let stdout: &mut dyn std::io::Write = if setup.full_out { &mut full } else { &mut out };
-        let code = run_with(&args(&all), stdout, &mut err, &knobs);
+        let stderr: &mut dyn std::io::Write = if setup.full_err {
+            &mut full_err
+        } else {
+            &mut err
+        };
+        let code = run_with(&args(&all), stdout, stderr, &knobs);
         Ran {
             code: format!("{code:?}"),
             out: String::from_utf8(out).unwrap(),
@@ -713,6 +721,48 @@ async fn tree_delete_then_tree_gc_delete_a_tree_and_without_apply_change_nothing
         assert_eq!(applied.out, printed);
         assert_eq!(applied.err, "trees 1, in use 0, expired 1; deleted 4 keys\n");
         assert!(rig.keys(FOLDER).await.is_empty());
+    })
+    .await;
+}
+
+/// Asserts that a delete and a collection whose output cannot be written fail with status 1 after
+/// doing their work: a delete whose stderr refuses the line saying the tree expired (the tree is
+/// expired all the same), and a collection whose stdout refuses the first key, which says
+/// `writing the output:` with the reason on stderr. It would catch a lost line reported as a
+/// success.
+#[tokio::test]
+async fn a_delete_and_a_collection_that_cannot_write_their_output_exit_1() {
+    let rig = &Rig::new("tree-verb-closed");
+    let dir = small("tree-verb-closed-folder");
+    let tree = tree_from_folder(dir.path(), &folder()).unwrap();
+    let id = tree.id.to_string();
+    rig.serving(|file, _| async move {
+        let config = file.to_str().unwrap();
+        let put = verb(&put_words(&file, &[], dir.path()), PLAIN).await;
+        assert_eq!(put.code, status(0), "{put:?}");
+        let silent = Setup {
+            now: TWO_HOURS,
+            full_err: true,
+            ..PLAIN
+        };
+        let deleted = verb(&["delete", "--config", config, &id], silent).await;
+        assert_eq!(deleted.code, status(1), "{deleted:?}");
+        let roots = format!("{FOLDER}roots/{id}/");
+        let zero = format!("{roots}00000000000000000000");
+        assert_eq!(rig.keys(&roots).await, [zero]);
+        let full = Setup {
+            now: TWO_HOURS,
+            full_out: true,
+            ..PLAIN
+        };
+        let collected = verb(&["gc", "--config", config], full).await;
+        assert_eq!(collected.code, status(1), "{collected:?}");
+        assert!(
+            collected
+                .err
+                .starts_with("tierstore tree gc: writing the output: "),
+            "{collected:?}"
+        );
     })
     .await;
 }
