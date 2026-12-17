@@ -62,7 +62,7 @@ The exit status is 0 when the tree is in the store, 2 for a command line it cann
 
 ## Mount a tree
 
-The path must be an empty directory. The command needs root (Linux):
+On Linux the path must be an empty directory, and the command needs root:
 
 ```text
 $ sudo tierstore mount fdb3f472ea0f5663e6f79b02ad0dbd7cee41edcf7a0ff8fab8b50ec3ff890722 /mnt/model
@@ -85,7 +85,7 @@ tierstore mount: no tree 1111111111111111111111111111111111111111111111111111111
 
 That exits 1 and leaves `/mnt/model` as it was. So do a tree whose time to live has passed (`tree <id> has expired`, below), any other refusal of the node (`tree <id> is refused: <reason>`), a path that is not an empty directory, and a path where another tree is mounted (`<path> has tree <id> mounted; unmount it first`). [Operations](operations.md) says how the node serves a mount.
 
-A Mac has no bind mount: there the command releases the tree and says so.
+A Mac has no bind mount. There the path must be a path where nothing is, and the command makes it a symbolic link to the tree's directory in the node's mount and says `mounted <id> at <path> (read-only, a link to <directory>)`; `tierstore unmount` removes the link. It needs no root, only the right to write in the path's folder and to use the node's mount service.
 
 ## Keep a tree for a while
 
