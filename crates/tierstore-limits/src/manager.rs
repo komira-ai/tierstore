@@ -6,7 +6,7 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::mem;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use crate::account::{Account, How, WHOLE};
@@ -68,6 +68,9 @@ pub(crate) struct Shared {
     /// The shedder of each resource let go of in bulk ([`Manager::shed_with`]), kept weak: a lock
     /// of its own, so that a sweep or a room looks its resource's up without taking `inner`.
     shedders: Mutex<BTreeMap<Resource, Weak<dyn Shedder>>>,
+    /// Whether this process shares the machine with the other process of a hand-over now
+    /// ([`Manager::begin_overlap`]).
+    pub(crate) overlapping: AtomicBool,
     /// How many times `inner` was taken (the tests that prove a path takes no lock).
     #[cfg(test)]
     pub(crate) inner_locks: AtomicU64,
@@ -267,6 +270,7 @@ impl Shared {
 /// and its admission limit.
 pub struct Builder {
     budgets: [u64; Resource::COUNT],
+    process_limits: [u64; Resource::COUNT],
     sources: Vec<String>,
     admit: [u32; Resource::COUNT],
     pressure: Pressure,
@@ -281,6 +285,18 @@ impl Builder {
     pub fn budget(mut self, resource: Resource, n: u64, source: impl Into<String>) -> Builder {
         self.budgets[resource.index()] = n;
         self.sources[resource.index()] = source.into();
+        self
+    }
+
+    /// Sets a limit of `resource` that is this process's own, beside its budget, which is then the
+    /// machine's part: the budget used is the lower of the two (less the carve-outs), and the
+    /// share of a hand-over ([`Manager::begin_overlap`]) splits the machine's part alone. For the
+    /// descriptors, whose own limit is the process's `RLIMIT_NOFILE` and whose machine's part is
+    /// the process's part of the machine's table of open files. Unless set there is none, and the
+    /// share splits the whole budget.
+    #[must_use]
+    pub fn process_limit(mut self, resource: Resource, n: u64) -> Builder {
+        self.process_limits[resource.index()] = n;
         self
     }
 
@@ -319,7 +335,11 @@ impl Builder {
 
     /// The manager.
     pub fn build(self) -> Manager {
-        let accounts = std::array::from_fn(|i| Account::new(self.budgets[i], self.admit[i]));
+        let accounts = std::array::from_fn(|i| {
+            let account = Account::new(self.budgets[i], self.admit[i]);
+            account.set_process_limit(self.process_limits[i]);
+            account
+        });
         Manager {
             shared: Arc::new(Shared {
                 accounts,
@@ -339,6 +359,7 @@ impl Builder {
                 blocking: self.blocking,
                 queue_limit: self.queue_limit as u64,
                 shedders: Mutex::new(BTreeMap::new()),
+                overlapping: AtomicBool::new(false),
                 #[cfg(test)]
                 inner_locks: AtomicU64::new(0),
             }),
@@ -357,6 +378,7 @@ impl Manager {
     pub fn builder() -> Builder {
         Builder {
             budgets: [u64::MAX; Resource::COUNT],
+            process_limits: [u64::MAX; Resource::COUNT],
             sources: vec![String::from("unlimited"); Resource::COUNT],
             admit: Resource::ALL.map(default_admit),
             pressure: Arc::new(|_: Resource| {}),

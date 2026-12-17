@@ -26,7 +26,8 @@ pub const SWEEP_STUCK: &str = "tierstore_resource_sweep_stuck";
 pub struct Row {
     /// The resource.
     pub resource: Resource,
-    /// The budget used: the budget times this process's share, less the carve-outs.
+    /// The budget used: the budget times this process's share, at most the process's own limit
+    /// ([`Builder::process_limit`](crate::Builder::process_limit)), less the carve-outs.
     pub budget: u64,
     /// Where the budget was read.
     pub source: String,

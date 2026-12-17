@@ -56,7 +56,7 @@ fn folder(shared: &Shared, digest: &TreeDigest) -> String {
 }
 
 /// The refusal of a tree whose every root is past.
-pub(super) fn expired(digest: &TreeDigest) -> String {
+pub(in crate::server) fn expired(digest: &TreeDigest) -> String {
     format!("tree {digest} has expired")
 }
 

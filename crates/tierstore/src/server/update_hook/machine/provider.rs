@@ -45,11 +45,11 @@ use super::nfs_read;
 use crate::server::provider::check::{AGENT, RUN};
 
 /// The longest a `Prepare` may take, as jobscheduler's agent bounds it.
-pub(super) const PREPARE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(in crate::server) const PREPARE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest a `Mount` may take: the provider answers "not ready" within 25 s.
-pub(super) const MOUNT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(in crate::server) const MOUNT_TIMEOUT: Duration = Duration::from_secs(30);
 /// The longest a `Release` may take.
-pub(super) const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(in crate::server) const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The longest the read of a tree may take.
 pub(super) const READ_TREE_TIMEOUT: Duration = Duration::from_secs(30);
 /// The most paths a tree read through the mount may have.
@@ -138,7 +138,7 @@ impl ProviderSocket {
 }
 
 /// The gRPC frame of `message`: no compression, its length, its bytes.
-pub(super) fn framed(message: &impl Message) -> Result<Bytes, String> {
+pub(in crate::server) fn framed(message: &impl Message) -> Result<Bytes, String> {
     let bytes = message.encode_to_vec();
     let len = u32::try_from(bytes.len()).map_err(|_| "a request too large".to_owned())?;
     let mut frame = Vec::with_capacity(bytes.len() + 5);
@@ -149,7 +149,7 @@ pub(super) fn framed(message: &impl Message) -> Result<Bytes, String> {
 }
 
 /// The message of the one frame `data` holds.
-pub(super) fn unframed<A: Message + Default>(data: &[u8]) -> Result<A, String> {
+pub(in crate::server) fn unframed<A: Message + Default>(data: &[u8]) -> Result<A, String> {
     let Some((head, body)) = data.split_first_chunk::<5>() else {
         return Err(format!("an answer of {} bytes, not a frame", data.len()));
     };
@@ -170,6 +170,16 @@ async fn ask(at: &Path, path: &str, frame: Bytes) -> Result<(Status, Bytes), Str
     let stream = UnixStream::connect(at)
         .await
         .map_err(|error| format!("{}: {error}", at.display()))?;
+    ask_over(stream, path, frame).await
+}
+
+/// Sends `frame` as the call `path` over `stream`, a connection to a provider's socket: the call's
+/// status and the bytes of its answer.
+pub(in crate::server) async fn ask_over(
+    stream: UnixStream,
+    path: &str,
+    frame: Bytes,
+) -> Result<(Status, Bytes), String> {
     let (mut sender, connection) = http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
         .await
         .map_err(|error| format!("no HTTP/2 connection: {error}"))?;
