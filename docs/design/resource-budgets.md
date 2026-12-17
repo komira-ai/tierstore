@@ -492,8 +492,9 @@ it to the most the machine allows: the hard limit, lowered on macOS to `kern.max
 (macOS refuses a soft limit above it, and an infinite one) and on Linux to the lower of
 `fs.file-max` and `fs.nr_open`; a soft limit already there or above is kept, and a raise that is
 refused keeps the old soft limit, named in the budget's source. The total is also lowered to
-the process's share of the machine's table of open files (`kern.maxfiles`, `fs.file-max`): a
-quarter, half of the table for tierstore split between the two processes of a hand-over. The
+tierstore's part of the machine's table of open files (`kern.maxfiles`, `fs.file-max`): half,
+which the two processes of a hand-over split while both run (section 8), so a process alone
+budgets from half of the table and each of the two from a quarter. The
 launchd job allows a million and the kernel holds each process to `kern.maxfilesperproc`
 (245,760 on the farm's Macs), so two processes at that limit would take `kern.maxfiles`
 (491,520), the whole table, and leave nothing to the jobs. So the budgets do not depend on
@@ -539,7 +540,7 @@ During a live hand-over two processes share one volume, one machine and one kern
 | Resource | Overlap |
 |---|---|
 | `Memory` | split 500/500 |
-| `Descriptors` | the rlimit part is per process; tierstore takes half of the machine's table of open files and splits it 500/500, so each process budgets from the lower of the rlimit part and a quarter of the table (`table-share`), and the jobs and the system keep the other half |
+| `Descriptors` | the rlimit part is per process and is not split; tierstore's part of the machine's table of open files is half of it (`table-share`), which `begin_overlap` splits 500/500, so in the overlap each process budgets from the lower of its rlimit part and a quarter of the table, and the jobs and the system keep the other half |
 | `S3Connections`, `FrontConnections`, the put tables, `Placements`, `Sources`, `Attachments`, `TreeLists` | per process |
 | `CacheDisk`, `CacheReserved` | the volume's |
 | `OutboxBytes` | the volume's |
@@ -547,8 +548,10 @@ During a live hand-over two processes share one volume, one machine and one kern
 
 `Manager::begin_overlap` applies the splits, and the process sweeps its unused items down to them.
 The successor ends the overlap when the predecessor exits (the same event that gives it the write
-role). The predecessor restores its full shares when the taker dies before it is ready. An
-`overlap` gauge shows a split that an unclean exit left behind.
+role). The predecessor restores its full shares when the taker dies before it is ready. A split
+shows as the halved `tierstore_resource_budget` of the memory and the descriptors, and each end
+logs each budget it splits and makes whole, so that a split an unclean exit left behind can be
+seen.
 
 What is not enforced: during the overlap each process's cache account counts only its own open
 entries and the closed entries it can lock, so the two together can reach up to two times the byte
@@ -675,7 +678,7 @@ carve-outs); that
 - Head-of-line blocking in the admit FIFO: a large mount at the head blocks smaller ones behind it until it fits or times out. Chosen on purpose (no starvation); the queue limit and the timeout bound it. Watch waits_total and refusals_total after step 9 and consider a bounded skip-ahead only if measured.
 - Lock order: Inner is last and never held across a callback, but put-side callers hold the table or state lock. Only try_reserve and Lease::drop may be called under those locks; make_room, reserve, admit and sweep re-enter owner locks. A future caller that breaks this deadlocks; steps 2, 15 and 17 add re-entering-Kind tests that run the real call paths.
 - Let-go cost: relief frees descriptors by dropping entries without a fold (cheap), but background folds (idle age, long journal) are fsyncs; they are capped at 64 per pass and run on up to 4 blocking threads. If step 10's farm numbers show fold time dominating, lower the cap or raise parallelism; do not fold inline.
-- Hand-over: the system file cap and RAM are split 500/500 only while two processes exist; each end must restore. A successor that crashes before the predecessor exits leaves the predecessor on halved shares until begin/end are matched; step 14 tests the dead-taker path, but a stuck 'overlap' flag after an unclean exit should be visible in the export (an `overlap` gauge) so that it can be seen.
+- Hand-over: tierstore's part of the machine's table of open files and RAM are split 500/500 only while two processes exist; each end must restore. A successor that crashes before the predecessor exits leaves the predecessor on halved shares until it exits; step 14 tests the dead-taker path, and a split left behind shows as the halved `tierstore_resource_budget` of the memory and the descriptors, beside each end's log of each budget it split and made whole.
 - Volume bytes are not enforced across both processes during the overlap beyond the statvfs free floor (up to 2x the byte budget for minutes). Stated plainly in docs and tested; a stronger guard would need a shared counter file and is not planned.
 - Carve-outs make the elastic descriptor pool smaller than the soft limit by a known amount (S3 slots x 2, front 8,192, staged files up to 131,072, and so on). If settings are raised later without the carve-out following, an assertion test (step 18) fails; if the carve-outs exceed half the limit step 4 logs a warning. On a node with a low rlimit set by hand (1,024) the pool falls to the 64 floor and the start log says so.
 - The memory share of 500 permille and the per-item memory estimates for put tables are documented guesses. The gauge is for trend; only entries have an exact layout charge. Revise after measuring a node.
