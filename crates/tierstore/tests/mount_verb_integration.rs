@@ -9,10 +9,10 @@
 //! An integration target of real OS adapters (`/dev/fuse`, the node's FUSE mount and the bind
 //! mount, which need root), so it is ignored in a plain run. CI's `test` job runs it, and it alone,
 //! as root on its hosted runner (`.github/workflows/ci.yml`, the step after every other test:
-//! `--run-ignored only` of this binary, with `sudo -E` as Cargo's runner of the test binary). By
-//! hand: `cargo test -p tierstore --test mount_verb_integration --config
-//! "target.'cfg(unix)'.runner = 'sudo -E'" -- --ignored`. Run without root or without `/dev/fuse`
-//! it fails and says which, since a run that asks for it is a run that needs its answer.
+//! `--run-ignored only` of this binary, with sudo as Cargo's runner of the test binary). By hand:
+//! `cargo test -p tierstore --test mount_verb_integration --config "target.'cfg(unix)'.runner =
+//! 'sudo'" -- --ignored`. Run without root or without `/dev/fuse` it fails and says which, since a
+//! run that asks for it is a run that needs its answer.
 //!
 //! Everything it makes is in a scratch directory. No assertion is about time: each wait is on the
 //! event it waits for (the node's start line once its fronts listen, the provider's socket named
