@@ -15,10 +15,10 @@ use objstore_s3::{
 };
 use tierstore_testkit::dir::TestDir;
 
-use super::Drained;
-use super::cache_cli_tests::{KEY_ID, Node, SECRET, client, serving};
-use super::local_cache::Disk;
-use super::local_cache::testing::FakeDisk;
+use super::{KEY_ID, Node, SECRET, client, serving};
+use crate::server::Drained;
+use crate::server::local_cache::Disk;
+use crate::server::local_cache::testing::FakeDisk;
 use crate::{Backend, DirBackend};
 
 /// A body of one chunk holding `bytes`.

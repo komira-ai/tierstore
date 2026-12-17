@@ -778,8 +778,7 @@ impl Backend for LocalCache {
         self.inner.put_through_checked(key, len, body, sha256).await
     }
 
-    /// A plain `PUT`: sent to the upstream as its plain put, and the cache keeps the new copy
-    /// and forgets the old one (see `put_through`, in `keep`). The answer is the upstream's.
+    /// A plain `PUT`, the upstream's plain put: the new copy is kept, the old forgotten (`keep`).
     async fn put_stream_replacing(
         &self,
         key: &str,
@@ -840,10 +839,9 @@ impl Backend for LocalCache {
         condition: PutCondition<'_>,
         generation: u64,
     ) -> Result<String, Error> {
-        let put = self
-            .inner
-            .generation_through(key, len, body, condition, generation);
-        put.await
+        self.inner
+            .generation_through(key, len, body, condition, generation)
+            .await
     }
 
     /// The upstream's own conditional delete; the cache forgets the key (see
@@ -895,7 +893,6 @@ impl Backend for LocalCache {
         self.inner.complete_through(key, id, parts).await
     }
 
-    /// As `put_stream_replacing`, for a completion (see `complete_replacing_through`, in `write`).
     async fn complete_upload_replacing(
         &self,
         key: &str,
