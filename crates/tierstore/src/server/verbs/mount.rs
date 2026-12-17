@@ -1,6 +1,7 @@
-//! The verbs `tierstore mount` and `tierstore unmount` on Linux: a tree of the node's store shown
-//! at a path by its id, through the node's mount service and a bind mount
-//! (`docs/design/trees-for-users.md`, sections 4.1 to 4.4).
+//! The verbs `tierstore mount` and `tierstore unmount`: a tree of the node's store shown at a path
+//! by its id, through the node's mount service and, on Linux, a bind mount, or on macOS, which has
+//! no bind mounts, a symbolic link to the tree's directory ([`Mounter::way`];
+//! `docs/design/trees-for-users.md`, sections 4.1 to 4.4).
 //!
 //! ```text
 //! tierstore mount [--config <node file>] <id> <path>
@@ -20,36 +21,41 @@
 //!
 //! **`mount`**, in this order:
 //!
-//! 1. `<path>` must be a directory, not a link to one, or the verb says `<path> does not exist`,
-//!    `<path> is a link; ...` or `<path> is not a directory` and asks the service nothing. A path
-//!    that is a mount already is refused, `<path> has tree <id> mounted; unmount it first`, after
+//! 1. For a bind, `<path>` must be a directory, not a link to one, or the verb says `<path> does
+//!    not exist`, `<path> is a link; ...` or `<path> is not a directory` and asks the service
+//!    nothing. For a link, nothing must be at `<path>`, or the verb says `<path> exists; ...` and
+//!    asks the service nothing; a link at `<path>` is taken as a mount. A path that is a mount
+//!    already is refused, `<path> has tree <id> mounted; unmount it first`, after
 //!    one `Prepare` that names the tree its source holds, and nothing is released whatever that
 //!    answers: the source is the running mount's.
 //! 2. `Prepare` of the source with the ref `<folder>l/<id>`, read-only, asked again while it
 //!    answers `UNAVAILABLE`. A source prepared with another tree's ref is refused by the service,
 //!    and the verb says `<path> has tree <other id> mounted; unmount it first`, releasing nothing.
-//! 3. A path that is not empty is refused, `<path> is not an empty directory`, and the source
-//!    released.
+//! 3. For a bind, a path that is not empty is refused, `<path> is not an empty directory`, and
+//!    the source released.
 //! 4. `Prepare` and `Mount` again while either answers `UNAVAILABLE`, saying on standard error each
 //!    new reason it waits on, until `Mount` answers the tree's directory under the node's mount.
 //!    A refusal (`FAILED_PRECONDITION`) releases the source and leaves `<path>` as it was: a tree
 //!    the store has no list of is `no tree <id> in this store`, an expired tree `tree <id> has
 //!    expired`, any other `tree <id> is refused: <reason>`.
-//! 5. The directory is bound at `<path>` ([`Mounter::bind`]); a bind refused releases the source
-//!    and says `cannot mount at <path>: <error>`. Then it says `mounted <id> at <path>
-//!    (read-only); stop with Ctrl-C or `tierstore unmount <path>``.
+//! 5. The directory is bound at `<path>`, or `<path>` made a link to it ([`Mounter::bind`]; a
+//!    link is refused by the system if something was put at `<path>` meanwhile); a bind refused
+//!    releases the source and says `cannot mount at <path>: <error>`. Then it says `mounted <id>
+//!    at <path> (read-only); stop with Ctrl-C or `tierstore unmount <path>`` (for a link,
+//!    `(read-only, a link to <directory>)`).
 //! 6. In the foreground: every [`WATCH`] it looks whether `<path>` is still mounted, and every
 //!    third of `trees.ttl_max` it asks `Mount` again, which renews the placement's lease. A
 //!    renewal not answered with the directory the bind shows removes the bind, says so, places the
 //!    source again as in 4 and binds again, so the path never shows a placement that is gone. A
-//!    path no longer mounted (`tierstore unmount` from another shell), at a look or after a
-//!    renewal that failed, releases the source and ends.
+//!    path no longer mounted (`tierstore unmount` from another shell, or a link removed), at a
+//!    look or after a renewal that failed, releases the source and ends.
 //! 7. SIGTERM or SIGINT, at any step after 1: the bind, if made, is removed, the source released,
 //!    and the verb says `unmounted <path>`. A bind that cannot be removed keeps the source, and
 //!    the verb says so and exits 1: `tierstore unmount <path>` finishes it.
 //!
-//! **`unmount`** removes the mount at `<path>` if there is one, then releases the source of the
-//! path, which succeeds also when the source was released already, and says `unmounted <path>`.
+//! **`unmount`** removes the mount (or the link, and nothing that is not a link) at `<path>` if
+//! there is one, then releases the source of the path, which succeeds also when the source was
+//! released already, and says `unmounted <path>`.
 //!
 //! Every message is on standard error, after `tierstore mount: ` or `tierstore unmount: `. The exit
 //! status is 0 when the verb did what it says (a stop included), 2 for a command line it cannot
@@ -74,7 +80,7 @@ use tierstore_trees_api::provider::v1::Source;
 use tonic::Code;
 
 use super::mount_service::{Fault, Service};
-use super::mount_system::Mounter;
+use super::mount_system::{Mounter, Way};
 use super::parsed;
 use super::tree::{config_path, runtime};
 use crate::server::config::{Host, PerRun, Settings};
@@ -112,7 +118,7 @@ pub(super) struct MountArgs {
     /// The tree's id: 64 lower-case hex digits.
     #[arg(value_name = "ID", value_parser = parse_id)]
     id: TreeDigest,
-    /// An empty directory, where the tree is shown.
+    /// Where the tree is shown: on Linux an empty directory, bind-mounted; on macOS a path where nothing is, made a link to the tree.
     #[arg(value_name = "PATH")]
     path: PathBuf,
 }
@@ -241,7 +247,7 @@ pub(super) fn refusal(id: &TreeDigest, why: &str) -> String {
 pub(super) struct Rig<'r> {
     /// The node's mount service.
     pub service: &'r Service,
-    /// The bind mounts.
+    /// The bind mounts or links.
     pub mounter: &'r dyn Mounter,
     /// The waits: between the looks at the path, and before the service is asked again.
     pub sleeper: &'r dyn Sleeper,
@@ -253,7 +259,7 @@ enum Failure {
     Occupied(String),
     /// The source is released, and this is said.
     Released(String),
-    /// The source is kept, for a bind is left at the path, and this is said.
+    /// The source is kept, for a bind or a link is left at the path, and this is said.
     Kept(String),
 }
 
@@ -464,10 +470,13 @@ impl Mounting<'_, '_> {
         }
     }
 
-    /// The tree placed and bound at the path: the directory bound.
+    /// The tree placed and bound at the path: the directory bound. A link needs no check of the
+    /// path here: it is made only where nothing is.
     async fn mount(&self) -> Result<PathBuf, Failure> {
         self.prepare(&mut String::new()).await?;
-        self.check_path().await?;
+        if self.rig.mounter.way() == Way::Bind {
+            self.check_path().await?;
+        }
         let dir = self.place().await?;
         self.bind(&dir).await?;
         Ok(dir)
@@ -535,6 +544,30 @@ impl Mounting<'_, '_> {
     }
 }
 
+/// Why the absolute path `path` cannot be where a tree is shown in the way `way`, asking the
+/// service nothing: a bind needs a directory (not a link to one), a link a path where nothing is,
+/// or a link, which the verb takes as a mount and checks as one.
+fn unfit(way: Way, path: &Path) -> Option<String> {
+    let shown = path.display();
+    let meta = std::fs::symlink_metadata(path);
+    match (way, meta) {
+        (Way::Bind, Ok(meta)) if meta.is_dir() => None,
+        (Way::Bind, Ok(meta)) if meta.is_symlink() => {
+            Some(format!("{shown} is a link; name the directory it links to"))
+        }
+        (Way::Bind, Ok(_)) => Some(format!("{shown} is not a directory")),
+        (Way::Bind, Err(why)) if why.kind() == std::io::ErrorKind::NotFound => {
+            Some(format!("{shown} does not exist"))
+        }
+        (Way::Link, Ok(meta)) if meta.is_symlink() => None,
+        (Way::Link, Ok(_)) => Some(format!(
+            "{shown} exists; name a path where nothing is, which is made a link to the tree"
+        )),
+        (Way::Link, Err(why)) if why.kind() == std::io::ErrorKind::NotFound => None,
+        (_, Err(why)) => Some(format!("{shown}: {why}")),
+    }
+}
+
 /// `tierstore mount` of the tree `id` at `path` on the node `node`, with `rig`, until `stop`:
 /// what it says on `err`, or why it failed.
 pub(super) async fn mount(
@@ -547,16 +580,8 @@ pub(super) async fn mount(
 ) -> Result<(), String> {
     let path = absolute(path)?;
     let shown = path.display();
-    match std::fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(meta) if meta.is_symlink() => {
-            return Err(format!("{shown} is a link; name the directory it links to"));
-        }
-        Ok(_) => return Err(format!("{shown} is not a directory")),
-        Err(why) if why.kind() == std::io::ErrorKind::NotFound => {
-            return Err(format!("{shown} does not exist"));
-        }
-        Err(why) => return Err(format!("{shown}: {why}")),
+    if let Some(why) = unfit(rig.mounter.way(), &path) {
+        return Err(why);
     }
     let err = RefCell::new(err);
     let mounting = Mounting {
@@ -584,8 +609,12 @@ pub(super) async fn mount(
         mounted = mounting.mount() => mounted,
     };
     let dir = mounted.map_err(|failure| mounting.told(failure))?;
+    let how = match rig.mounter.way() {
+        Way::Bind => String::new(),
+        Way::Link => format!(", a link to {}", dir.display()),
+    };
     mounting.say(&format!(
-        "mounted {id} at {shown} (read-only); stop with Ctrl-C or `tierstore unmount {shown}`"
+        "mounted {id} at {shown} (read-only{how}); stop with Ctrl-C or `tierstore unmount {shown}`"
     ));
     mounting.hold(dir, node.ttl_max / 3, stop).await
 }
@@ -618,7 +647,7 @@ pub(super) async fn unmount(
 
 /// What a run of either verb is given besides its arguments: its mounts, its waits and its stop.
 pub(super) struct Knobs<'k, S> {
-    /// The bind mounts.
+    /// The bind mounts or links.
     pub mounter: &'k dyn Mounter,
     /// The waits.
     pub sleeper: &'k dyn Sleeper,
