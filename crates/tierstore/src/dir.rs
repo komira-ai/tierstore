@@ -162,10 +162,10 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 /// because a release already wrote its objects under it.
 ///
 /// The backend counts on being the only writer of its directory but for other backends over the
-/// same directory (several proxies over one cold directory are fine: every change is atomic, every
-/// put they make is create-only, and the temporary files of two backends never have one name,
-/// since a name holds the process id, the time the backend was opened and its number in the
-/// process);
+/// same directory (several proxies over one cold directory are fine: every change is atomic, a
+/// create-only put never replaces, a plain put or completion replaces and two of one key leave the
+/// last rename, and the temporary files of two backends never have one name, since a name holds
+/// the process id, the time the backend was opened and its number in the process);
 /// [`Backend::put_if_match`] and [`Backend::delete_if_match`] are atomic among the calls of one
 /// backend only, but for the keys under `_entries/`, and so is the replacement of a part by
 /// another of its number: the parts of one upload should be taken by one backend.

@@ -39,7 +39,8 @@
 //!   goes to the upstream's completion that replaces
 //!   ([`complete_upload_replacing`](crate::Backend::complete_upload_replacing)) and is handled
 //!   as a completion on a tag is (below), with no tag: the key is replaced where the upstream
-//!   replaces, and an upstream that creates only passes its `AlreadyExists` on.
+//!   replaces, and an upstream that creates only passes its `AlreadyExists` on; the key is
+//!   forgotten either way, as for a plain put.
 //! - **Delete** ([`delete_through`](Inner::delete_through)): the entry is dropped, then the
 //!   upstream deletes. A fill that is running for the key does not keep the object it read (see
 //!   [`forget`](Inner::forget)).
