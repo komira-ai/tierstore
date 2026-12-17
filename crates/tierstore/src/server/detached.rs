@@ -83,10 +83,10 @@ impl DetachedSlots {
     /// A slot, if one is free, held until it is dropped; none is counted as a refusal.
     pub(crate) fn take(&self) -> Option<OwnedSemaphorePermit> {
         let slot = Arc::clone(&self.slots).try_acquire_owned().ok();
-        if slot.is_none() {
-            if let Some(manager) = self.limits.get() {
-                manager.note_refusal(Resource::DetachedSlots);
-            }
+        if slot.is_none()
+            && let Some(manager) = self.limits.get()
+        {
+            manager.note_refusal(Resource::DetachedSlots);
         }
         slot
     }
