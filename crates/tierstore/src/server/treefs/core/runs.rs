@@ -95,7 +95,6 @@ impl Core {
                 Ok(added) => (added, state.attachments.snapshot()),
                 Err(full) => {
                     drop(state);
-                    self.report_attachments();
                     return Err(AttachError::Attachments(full.0));
                 }
             }

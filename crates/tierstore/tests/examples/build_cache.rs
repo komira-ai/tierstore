@@ -6,8 +6,8 @@ use crate::{keeping_nothing, run_example, scratch};
 
 /// Asserts the example's report is its expected.txt, line for line: the second build is all
 /// sccache hits and tierstore answers its 31 reads from the cache with no request and no byte to
-/// the cold tier, the objects are those of the first build, the store lists them, and the
-/// refused rewrite of `.sccache_check` (komira-ai/tierstore#599) is still refused.
+/// the cold tier, the objects are those of the first build, the store lists them, and the third
+/// build's rewrite of `.sccache_check` replaces the object, with no put refused.
 #[test]
 fn the_build_cache_example_gives_its_expected_output() {
     let dir = scratch("example-build-cache");

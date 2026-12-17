@@ -530,7 +530,7 @@ fn a_root_alone_takes_its_flags_from_the_file_beside_the_driver() {
     let dir = tierstore_testkit::dir::TestDir::under(std::env::temp_dir(), "blackbox-args-file");
     let exe = dir.path().join("tierstore-blackbox");
     let root = OsString::from("/root");
-    let none = with_args_file(vec![root.clone()], &Ok(exe.clone())).unwrap();
+    let none = with_args_file(vec![root.clone()], &Ok(exe.clone()), ARGS_FILE).unwrap();
     assert_eq!(none, vec![root.clone()]);
 
     std::fs::write(
@@ -551,10 +551,13 @@ fn a_root_alone_takes_its_flags_from_the_file_beside_the_driver() {
     assert_eq!(args.root, Some(PathBuf::from("/root")));
 
     let two = vec![OsString::from("--case"), OsString::from("switch")];
-    assert_eq!(with_args_file(two.clone(), &Ok(exe.clone())).unwrap(), two);
+    assert_eq!(
+        with_args_file(two.clone(), &Ok(exe.clone()), ARGS_FILE).unwrap(),
+        two
+    );
     let unknown = Err(std::io::Error::other("gone"));
     assert_eq!(
-        with_args_file(vec![root.clone()], &unknown).unwrap(),
+        with_args_file(vec![root.clone()], &unknown, ARGS_FILE).unwrap(),
         vec![root.clone()]
     );
 

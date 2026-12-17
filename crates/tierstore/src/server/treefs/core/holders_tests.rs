@@ -1,8 +1,9 @@
 //! What the core tells the node of the failures a tree keeps for its attachments: nothing while
 //! every failure is kept, and the most held and the count not kept once one is past the bound; of
-//! the attachments of runs and the attach refused at the most; and of the tree numbers given.
+//! the tree numbers given; and that the attachments of runs and the attach refused at the most are
+//! the resource manager's to show.
 
-use tierstore_limits::Refusal;
+use tierstore_limits::{Refusal, Resource};
 
 use super::super::super::attach::{Failure, MOST_FAILURES};
 use super::super::AttachError;
@@ -74,11 +75,12 @@ fn new_tree(rig: &Rig, content: &str) -> String {
 }
 
 /// Asserts that an attach of a run's new tree at the most attachments is answered with the attach
-/// error (nothing attached, nothing in the file), the node is told the attachments, the most and
-/// the refusal at once; that an attach of a tree the run has is answered at the most; and that room
+/// error (nothing attached, nothing in the file), the attachments' row of the resource manager
+/// shows the attachments held, the most and the refusal at once, and the node is told no holder
+/// row of them; that an attach of a tree the run has is answered at the most; and that room
 /// made by a detach is taken again.
 #[test]
-fn an_attach_past_the_most_attachments_is_refused_and_the_node_is_told() {
+fn an_attach_past_the_most_attachments_is_refused_and_the_resource_row_says_so() {
     let rig = Rig::new("tfs-holders-attachments", sample());
     let core = &rig.core;
     core.state().attachments.set_most(2);
@@ -89,10 +91,8 @@ fn an_attach_past_the_most_attachments_is_refused_and_the_node_is_told() {
     );
     assert!(core.attach(&a, "run-1").is_ok());
     assert!(core.attach(&b, "run-1").is_ok());
-    assert_eq!(
-        holder_line(&rig, "tierstore_fs_holder_refused_total", "attachments"),
-        None
-    );
+    let row = || core.state().attachments.limits().row(Resource::Attachments);
+    assert_eq!(row().refusals, 0);
     // The run has this tree: the attach is answered, and counted as none.
     assert!(core.attach(&b, "run-1").is_ok());
     let why = core.attach(&c, "run-2").unwrap_err();
@@ -116,21 +116,16 @@ fn an_attach_past_the_most_attachments_is_refused_and_the_node_is_told() {
     assert_eq!(core.attachments().len(), 2);
     let text = std::fs::read_to_string(rig.runtime.join("attachments")).unwrap();
     assert_eq!(text.lines().count(), 2);
-    let family = |name: &str| holder_line(&rig, name, "attachments");
-    assert_eq!(family("tierstore_fs_holder_held"), Some("2".to_owned()));
-    assert_eq!(family("tierstore_fs_holder_limit"), Some("2".to_owned()));
+    let (held, budget, refusals) = (row().held, row().budget, row().refusals);
+    assert_eq!((held, budget, refusals), (2, 2, 1));
     assert_eq!(
-        family("tierstore_fs_holder_refused_total"),
-        Some("1".to_owned())
+        holder_line(&rig, "tierstore_fs_holder_held", "attachments"),
+        None
     );
     assert!(core.detach("run-1").is_some());
     assert!(core.attach(&c, "run-2").is_ok());
-    core.report_attachments();
-    assert_eq!(family("tierstore_fs_holder_held"), Some("1".to_owned()));
-    assert_eq!(
-        family("tierstore_fs_holder_refused_total"),
-        Some("1".to_owned())
-    );
+    let (held, refusals) = (row().held, row().refusals);
+    assert_eq!((held, refusals), (1, 1));
 }
 
 /// Asserts that the node is told the tree numbers the table has given and the numbers there are,

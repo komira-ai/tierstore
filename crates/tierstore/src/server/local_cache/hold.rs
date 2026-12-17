@@ -704,12 +704,25 @@ impl LocalCache {
     /// saved index, as the cache gives up the lock. A tick runs on a thread of the blocking pool
     /// (the work lane), so nothing waits on the lock inside a request or on the runtime.
     /// What a tick changed, and what went wrong, is said on stderr.
+    ///
+    /// The first tick comes one `interval` after the call, but for a cache that holds the lock it
+    /// took at its open and left for its first tick (`CacheConfig::defer_take`, a start after a
+    /// crash): its first tick runs at once, so that the write role, which only that tick takes,
+    /// is not a further `interval` away. A `halt` notified before the call still ends the loop
+    /// before any tick.
     pub async fn hold(&self, interval: Duration, halt: Arc<Notify>) {
+        let mut at_once = self.holds_deferred();
         loop {
+            // No timer for a tick at once: one of no length still waits for the next millisecond.
+            let pause = (!std::mem::take(&mut at_once)).then_some(interval);
             tokio::select! {
                 biased;
                 () = halt.notified() => break,
-                () = tokio::time::sleep(interval) => {}
+                () = async {
+                    if let Some(pause) = pause {
+                        tokio::time::sleep(pause).await;
+                    }
+                } => {}
             }
             let inner = Arc::clone(&self.inner);
             let ticking = crate::blocking::work(move || {

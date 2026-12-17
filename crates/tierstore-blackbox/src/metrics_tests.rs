@@ -8,15 +8,20 @@ use tierstore_testkit::dir::TestDir;
 
 use super::*;
 
-/// Asserts that each gauge is read from its own series, summed over its labels, whatever its
-/// help and type lines and the metrics around it, with a gauge the text lacks left none.
+/// Asserts that each gauge is read from its own series, summed over its labels when its name has
+/// none, and the one series with exactly the labels its name has (the sources are the row of the
+/// resource `sources` of `tierstore_resource_held`, not the row of any other resource),
+/// whatever its help and type lines and the metrics around it, with a gauge the text lacks left
+/// none.
 #[test]
 fn each_gauge_is_the_sum_of_its_series() {
     let text = "\
-# HELP tierstore_provider_sources Sources.
-# TYPE tierstore_provider_sources gauge
-tierstore_provider_sources 1048576
-tierstore_provider_sources_total 5
+# HELP tierstore_resource_held What is charged against each resource.
+# TYPE tierstore_resource_held gauge
+tierstore_resource_held{resource=\"memory\"} 7
+tierstore_resource_held{resource=\"sources\"} 1048576
+tierstore_resource_held{resource=\"sources_other\"} 9
+tierstore_provider_preparing_total 5
 tierstore_provider_preparing{class=\"a\"} 3
 tierstore_provider_preparing{class=\"b\"} 4
 tierstore_cache_bytes 99
@@ -95,8 +100,8 @@ async fn a_fresh_node_s_own_page_shows_every_gauge_and_is_idle() {
 fn a_bounded_gauge_is_judged_by_the_limit_the_node_shows() {
     let text = "\
 tierstore_provider_preparing 9
-tierstore_provider_sources 16385
-tierstore_provider_sources_limit 16384
+tierstore_resource_held{resource=\"sources\"} 16385
+tierstore_resource_budget{resource=\"sources\"} 16384
 tierstore_blocking_threads 64
 ";
     let gauges = Gauges::of(text);
@@ -115,13 +120,13 @@ tierstore_blocking_threads 64
         gauges.over(),
         [
             format!("{SOURCES} 16385, over its limit 16384"),
-            format!("{BLOCKING_THREADS}_limit not shown"),
+            "tierstore_blocking_threads_limit not shown".to_owned(),
         ]
     );
     let within = Gauges::of(
         "tierstore_provider_preparing 12\n\
-         tierstore_provider_sources 3000\n\
-         tierstore_provider_sources_limit 16384\n\
+         tierstore_resource_held{resource=\"sources\"} 3000\n\
+         tierstore_resource_budget{resource=\"sources\"} 16384\n\
          tierstore_blocking_threads 12\n\
          tierstore_blocking_threads_limit 64\n",
     );

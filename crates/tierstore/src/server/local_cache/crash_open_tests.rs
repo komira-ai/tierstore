@@ -8,13 +8,22 @@
 //! read waits for a writer. The writer says when it got a reader, and the opener says when the
 //! open returned, both on one channel: an open that reads the manifests is seen at the gate
 //! before it returns; one that reads none returns while the writer still waits.
+//!
+//! The lock loop (`LocalCache::hold`) runs on tokio's paused clock, which moves only when every
+//! task waits for a timer: the time of the clock at the end of the loop's first tick says how
+//! long the loop waited before it, exactly.
 
 use std::io::Write as _;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rustix::fs::{CWD, FileType, Mode as FileMode, OFlags};
+use tokio::sync::Notify;
+use tokio::time::Instant;
 
+use super::hold::Trace;
 use super::layout::{meta_path, name_of};
 use super::metrics::read;
 use super::saved_index::{self, Loaded, stage_stamp};
@@ -241,4 +250,97 @@ async fn a_start_after_a_stop_loads_the_saved_index_read_write() {
     assert_eq!(cache.mode(), Mode::ReadWrite);
     assert!(!cache.holds_deferred());
     assert_eq!(cache.held(), (30 * (SAVED as u64 + 1), SAVED + 1));
+}
+
+/// The lock interval of the loops the tests run on the paused clock.
+const INTERVAL: Duration = Duration::from_secs(1);
+
+/// Runs the lock loop of `cache` with [`INTERVAL`] on the paused clock until its first tick has
+/// ended, halts it, and gives how far the clock had moved from the start of the loop to the end
+/// of that tick.
+async fn first_tick_of_the_loop(cache: &LocalCache) -> Duration {
+    let ticked = Arc::new(Notify::new());
+    let at = Arc::new(Mutex::new(Vec::new()));
+    let (on_tick, ends) = (Arc::clone(&ticked), Arc::clone(&at));
+    cache.inner.set_trace(Trace {
+        after_tick: Some(Arc::new(move || {
+            ends.lock().unwrap().push(Instant::now());
+            on_tick.notify_one();
+        })),
+        ..Trace::default()
+    });
+    let halt = Arc::new(Notify::new());
+    let start = Instant::now();
+    let looping = {
+        let (cache, halt) = (cache.clone(), Arc::clone(&halt));
+        tokio::spawn(async move { cache.hold(INTERVAL, halt).await })
+    };
+    ticked.notified().await;
+    halt.notify_one();
+    looping.await.unwrap();
+    let ends = at.lock().unwrap();
+    assert_eq!(ends.len(), 1, "one tick before the halt");
+    ends[0] - start
+}
+
+/// Asserts that the lock loop of a cache that left its take for the first tick (a start after a
+/// crash) runs that tick at once: the paused clock has not moved when the tick ends, and the tick
+/// took the write role, reading the directory (the object of the last fill is held). Catches a
+/// first tick that comes one lock interval after the start, the time calls that need the write
+/// role waited after a crash in komira-ai/tierstore#893.
+#[tokio::test(start_paused = true)]
+async fn the_first_tick_after_a_crash_takes_the_write_role_without_waiting_a_lock_interval() {
+    let rig = crashed("tscache-crash-open-first-tick").await;
+    let (_, cache) = open_gated(&rig, true).await;
+    assert!(cache.holds_deferred());
+    assert_eq!(
+        first_tick_of_the_loop(&cache).await,
+        Duration::ZERO,
+        "the first tick waited"
+    );
+    assert_eq!(cache.mode(), Mode::ReadWrite);
+    assert!(!cache.holds_deferred());
+    assert_eq!(cache.held(), (30 * (SAVED as u64 + 1), SAVED + 1));
+}
+
+/// Asserts that the lock loop of a cache that waits for another holder's lock (no lock kept at
+/// its open) first tries it one lock interval after the loop starts, as before, and stays
+/// read-only. Catches a loop that runs every first tick at once, so that each read-only start
+/// tries the lock it was just refused.
+#[tokio::test(start_paused = true)]
+async fn the_first_tick_of_a_cache_waiting_for_another_holder_comes_after_a_lock_interval() {
+    let rig = crashed("tscache-crash-open-first-tick-waiting").await;
+    let holder = rig.locked();
+    assert_eq!(holder.mode(), Mode::ReadWrite);
+    let waiter = rig.locked();
+    assert_eq!(waiter.mode(), Mode::ReadOnly);
+    assert!(!waiter.holds_deferred());
+    assert_eq!(first_tick_of_the_loop(&waiter).await, INTERVAL);
+    assert_eq!(waiter.mode(), Mode::ReadOnly);
+}
+
+/// Asserts that a lock loop halted before it starts ends without a tick, even for a cache that
+/// left its take for the first tick: the cache stays read-only, keeps the lock, and nothing in
+/// the directory changed. Catches a first tick at once that skips the halt and reads the
+/// directory of a process that is stopping.
+#[tokio::test(start_paused = true)]
+async fn a_loop_halted_before_its_first_tick_after_a_crash_takes_nothing() {
+    let rig = crashed("tscache-crash-open-first-tick-halted").await;
+    let (_, cache) = open_gated(&rig, true).await;
+    let before = tree(&rig.config.path);
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let counting = Arc::clone(&ticks);
+    cache.inner.set_trace(Trace {
+        after_tick: Some(Arc::new(move || {
+            let _ = counting.fetch_add(1, Ordering::SeqCst);
+        })),
+        ..Trace::default()
+    });
+    let halt = Arc::new(Notify::new());
+    halt.notify_one();
+    cache.hold(INTERVAL, halt).await;
+    assert_eq!(ticks.load(Ordering::SeqCst), 0);
+    assert_eq!(cache.mode(), Mode::ReadOnly);
+    assert!(cache.holds_deferred());
+    assert_eq!(tree(&rig.config.path), before);
 }

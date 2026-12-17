@@ -1,6 +1,6 @@
 -- The refresh of the last day: its partition is rebuilt with 10,000 late events and written
--- over the old file, through tierstore and then in dataset/. The write through tierstore is a
--- plain PUT of a key that exists, which tierstore refuses today (komira-ai/tierstore#599).
+-- over the old file, through tierstore and then in dataset/. The write through tierstore has no
+-- condition, so it replaces the object of the key, which exists.
 SET autoinstall_known_extensions = false;
 SET threads = 1;
 CREATE TABLE rebuilt AS

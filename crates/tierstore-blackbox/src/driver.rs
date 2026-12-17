@@ -563,16 +563,18 @@ fn rerun_here(command: &mut Command) -> ExitCode {
 pub(crate) const ARGS_FILE: &str = "tierstore-blackbox.args";
 
 /// The arguments of a run, without the program's name: `args`, and when they are one (a root
-/// alone) the lines of [`ARGS_FILE`] beside `exe` before it, if that file is there.
+/// alone) the lines of the file `name` beside `exe` before it, if that file is there: this
+/// driver's [`ARGS_FILE`], or another program's of this crate (the bench's).
 ///
 /// # Errors
 /// Text: the file is there and cannot be read.
-fn with_args_file(
+pub(crate) fn with_args_file(
     args: Vec<OsString>,
     exe: &std::io::Result<PathBuf>,
+    name: &str,
 ) -> Result<Vec<OsString>, String> {
     let file = match (args.len(), exe) {
-        (1, Ok(exe)) => exe.with_file_name(ARGS_FILE),
+        (1, Ok(exe)) => exe.with_file_name(name),
         _ => return Ok(args),
     };
     match std::fs::read_to_string(&file) {
@@ -598,7 +600,7 @@ fn parse(
 ) -> Result<(Args, Vec<OsString>), ExitCode> {
     let mut argv = argv.into_iter();
     let program = argv.next().unwrap_or_default();
-    let given = with_args_file(argv.collect(), exe).map_err(|why| {
+    let given = with_args_file(argv.collect(), exe, ARGS_FILE).map_err(|why| {
         let _ = writeln!(err, "tierstore-blackbox: {why}");
         ExitCode::from(2)
     })?;

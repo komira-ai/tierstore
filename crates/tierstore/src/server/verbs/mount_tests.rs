@@ -22,7 +22,7 @@ use tokio::task::JoinHandle;
 use tonic::Code;
 
 use super::super::mount_service::{Fault, Service};
-use super::super::mount_system::Mounter;
+use super::super::mount_system::{Mounter, Way};
 use super::{
     AGAIN, AGENT, Knobs, MOUNT, Node, Rig as Verb, UNMOUNT, WATCH, absolute, mount, refusal,
     run_mount, run_mount_with, run_unmount, run_unmount_with, source_of, unmount,
@@ -33,6 +33,8 @@ use crate::server::provider::testing::Rig;
 use crate::server::provider::{NOT_PREPARED_HERE, serve};
 use crate::{ContentAddressed, ContentHash, Sleeper, TreeDigest};
 
+#[path = "mount_link_tests.rs"]
+mod link;
 #[path = "mount_node_tests.rs"]
 mod node;
 #[path = "mount_scripted_tests.rs"]
@@ -105,6 +107,10 @@ impl Fake {
 }
 
 impl Mounter for Fake {
+    fn way(&self) -> Way {
+        Way::Bind
+    }
+
     fn bind(&self, from: &Path, at: &Path) -> io::Result<()> {
         let mut mounts = self.0.lock().unwrap();
         if let Some(errno) = mounts.refuse_bind {

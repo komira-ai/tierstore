@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
 
+use super::crash::Crash;
 use super::heap::Heap;
 use super::plan::Plan;
 use crate::driver::PACKAGED_BINARY;
@@ -19,13 +20,15 @@ enum Pass {
     Passthrough,
     /// The heap pass: reads replayed over a warm cache for a long time, the node's memory sampled.
     Heap,
+    /// The crash pass: the node killed and started again over caches of the sizes asked for.
+    Crash,
 }
 
 /// The flags of `tierstore-bench`.
 #[derive(Clone, Debug, Parser)]
 #[command(
     name = "tierstore-bench",
-    about = "The passthrough bench: a client through a tierstore node and the same client straight to its upstream, on one machine; with --pass heap, reads replayed over a warm cache with the node's memory sampled"
+    about = "The passthrough bench: a client through a tierstore node and the same client straight to its upstream, on one machine; with --pass heap, reads replayed over a warm cache with the node's memory sampled; with --pass crash, the node's restart after a kill over caches of the sizes asked for"
 )]
 pub struct Args {
     /// The root the package under test was unpacked onto, in place of the three flags below.
@@ -61,7 +64,8 @@ pub struct Args {
     /// The milliseconds `fake-s3` holds each answer: an upstream's first-byte time.
     #[arg(long, default_value_t = 10)]
     upstream_delay_ms: u64,
-    /// What the run does: the passthrough passes, or the heap pass (the flags below it).
+    /// What the run does: the passthrough passes, the heap pass (the `heap` flags below it), or
+    /// the crash pass (the `crash` flags).
     #[arg(long, value_enum, default_value_t = Pass::Passthrough)]
     pass: Pass,
     /// The minutes the heap pass replays reads for (0: the baseline sample only).
@@ -82,6 +86,29 @@ pub struct Args {
         value_parser = clap::value_parser!(u32).range(1..)
     )]
     heap_readers: Vec<u32>,
+    /// The objects the cache holds at each crash of the crash pass, comma-separated, in
+    /// increasing order: one cache grows from one crash to the next.
+    #[arg(
+        long,
+        value_delimiter = ',',
+        default_values_t = [20_000u32, 80_000],
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    crash_objects: Vec<u32>,
+    /// The size of each object of the crash pass, in bytes.
+    #[arg(long, default_value_t = 1024, value_parser = clap::value_parser!(u32).range(1..=1_048_576))]
+    crash_object_bytes: u32,
+    /// The readers that fill the cache at once in the crash pass.
+    #[arg(long, default_value_t = 16, value_parser = clap::value_parser!(u32).range(1..))]
+    crash_lanes: u32,
+    /// The seconds the crash pass waits after its fills and before the one fill before the
+    /// kill: longer than the node's 30 s between two writes of its saved index, so that the
+    /// file holds the fills.
+    #[arg(long, default_value_t = 35)]
+    crash_settle_secs: u64,
+    /// The most seconds the crash pass waits after a kill for the node to take the write role.
+    #[arg(long, default_value_t = 600)]
+    crash_wait_secs: u64,
 }
 
 /// The programs a run starts and its directory.
@@ -97,7 +124,8 @@ pub struct Programs {
 
 impl Args {
     /// What the run does. The heap pass puts and misses nothing, reads no round of its own and
-    /// can do with one object, so its plan is the objects alone, which a small cache cuts.
+    /// can do with one object, so its plan is the objects alone, which a small cache cuts. The
+    /// crash pass has its own sizes ([`crash`](Self::crash)): its plan is one object.
     pub(super) fn plan(&self) -> Plan {
         let object_bytes = u64::from(self.object_mib) << 20;
         match self.pass {
@@ -117,7 +145,26 @@ impl Args {
                 hit_rounds: 0,
                 object_bytes,
             },
+            Pass::Crash => Plan {
+                put_count: 0,
+                miss_count: 0,
+                objects: 1,
+                readers: 1,
+                hit_rounds: 0,
+                object_bytes: u64::from(self.crash_object_bytes),
+            },
         }
+    }
+
+    /// The crash pass's tunables; none when the run is another pass.
+    pub(super) fn crash(&self) -> Option<Crash> {
+        (self.pass == Pass::Crash).then(|| Crash {
+            objects: self.crash_objects.clone(),
+            object_bytes: u64::from(self.crash_object_bytes),
+            lanes: self.crash_lanes,
+            settle: Duration::from_secs(self.crash_settle_secs),
+            wait: Duration::from_secs(self.crash_wait_secs),
+        })
     }
 
     /// The heap pass's tunables; none when the run is the passthrough passes.

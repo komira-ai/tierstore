@@ -303,10 +303,14 @@ these series:
 | `tierstore_oci_digest_mismatches_total` | counter | none | objects whose bytes were not the digest they are named by |
 | `tierstore_oci_tag_recheck_failures_total` | counter | none | a pull of a stored tag whose re-check against the upstream registry failed or took longer than `recheck_timeout`, so the stored tag was served (see [configuration](configuration.md#paramsupstream)); 0 on a front with no `upstream` |
 | `tierstore_oci_front_info` | gauge | `mode`: `https`, `http` | always 1; the label is the mode the front runs in |
-| `tierstore_oci_detached_in_flight` | gauge | none | the calls of the OCI front's pushes and pulls that run on a task of their own and hold one of its 1024 slots now (a chunk, the end of an upload, a manifest, a blob filled from the upstream); a task holds its slot until its call ends, even if its client has left |
-| `tierstore_oci_detached_refused_total` | counter | none | requests answered 503 `UNAVAILABLE` with `Retry-After: 1` because every slot of the detached calls was taken; nothing was stored |
 | `tierstore_oci_upload_chunks_most` | gauge | none | the most chunks an upload has been seen to hold, at a `PATCH` or at its end; at 50000 a further `PATCH` is refused |
 | `tierstore_oci_upload_chunks_refused_total` | counter | none | `PATCH` requests answered 400 `BLOB_UPLOAD_INVALID` because their upload held 50000 chunks; the chunk was not stored and the upload can be ended with a `PUT` |
+
+The calls of the OCI front's pushes and pulls that run on a task of their own (a chunk, the end of an
+upload, a manifest, a blob filled from the upstream) hold one of its 1024 slots, in the row
+`detached_slots` of [the resource families](metrics.md#the-budgets-of-the-resources); a request
+answered 503 `UNAVAILABLE` with `Retry-After: 1` because every slot was taken is a refusal there, and
+nothing was stored.
 
 ### The drain
 
@@ -414,9 +418,7 @@ mount holds the entry of every pack of its tree for as long as it is mounted. Th
 charged on the process's budgets of descriptors and memory instead ([the budgets of the
 resources](metrics.md#the-budgets-of-the-resources)): an open whose entry does not fit lets go of the least
 recently used entries nothing uses and waits for a close in flight, and is refused only when every
-entry holding the budget is in use. The limit shows the entries the budget of descriptors holds:
-the budget over the descriptors of an entry (three on Linux, one on macOS); a cache with no read
-path shows the families at 0, with the limit its budget would give. An entry nothing uses stays
+entry holding the budget is in use. An entry nothing uses stays
 open until the budget of descriptors or memory passes its high mark (90%), where the manager's
 sweep lets go of the least recently used down to 80%; the evictor's pass folds in place, and keeps
 open, the entries nothing uses that have been idle for 10 minutes or whose journal is long, at most
@@ -425,15 +427,16 @@ A refused open is logged as a warning, the first and each after it whose count i
 (`a pack's entry was not opened: <pack>: not opened: descriptors: budget <n>, held <n> (<n> in use), needed <n>: every item that holds it is in use`,
 with the count, `refused`, as a field).
 
-| name | type | labels | value |
-|---|---|---|---|
-| `tierstore_cache_entries_open` | gauge | none | the entries whose data file is open now, those a let-go is still closing included |
-| `tierstore_cache_entries_open_limit` | gauge | none | the entries the budget of descriptors holds: the budget over the descriptors of an open entry (three on Linux, one on macOS); the store has no bound of the count of its own |
-| `tierstore_cache_entries_open_refused_total` | counter | none | the opens refused at the budget because every open entry holding it was in use |
+The open entries are the main holders of `tierstore_resource_held{resource="descriptors"}` (each
+holds three descriptors on Linux, one on macOS), beside the client view a FUSE mount has of its
+packs, against `tierstore_resource_budget{resource="descriptors"}`. An open refused because every
+entry holding the budget was in use counts in `tierstore_resource_refusals_total` under the
+resource that did not fit: `descriptors`, or `memory` when the memory of its cells is what does
+not fit (the resource families below). A cache with no read path holds no descriptors of entries.
 
 ```promql ignore (queries need a live Prometheus)
 # Opens refused for want of room: reads hold every entry open at once.
-increase(tierstore_cache_entries_open_refused_total[5m]) > 0
+increase(tierstore_resource_refusals_total{resource=~"descriptors|memory"}[5m]) > 0
 ```
 
 ### v1: changes in the next release
@@ -546,22 +549,22 @@ preparation holds its tree's list whole (at most 256 MiB) and the walk of it whi
 and makes the tree, so it does that only once admitted by the list's bytes in the account of the
 tree lists (`resource="tree_lists"` of the resource families below: its budget, the bytes held, the
 waits and the refusals); the others wait for admission, and a `Mount` of their source waits for
-them as for any preparation.
+them as for any preparation. The sources the provider holds are
+`tierstore_resource_held{resource="sources"}`, the most it holds `tierstore_resource_budget{resource="sources"}`
+(`trees.max_sources` as the node started with it), and the `Prepare` calls of a new source refused
+because the provider held that many `tierstore_resource_refusals_total{resource="sources"}`.
 
 | name | type | labels | value |
 |---|---|---|---|
-| `tierstore_provider_sources` | gauge | none | the sources the provider holds now |
-| `tierstore_provider_sources_limit` | gauge | none | the most it holds, `trees.max_sources` as the node started with it |
 | `tierstore_provider_preparing` | gauge | none | the preparations admitted that read their list or make their tree now |
-| `tierstore_provider_prepare_refused_total` | counter | none | the `Prepare` calls of a new source refused because the provider held `trees.max_sources` |
 
-The limit is shown once the node's mount provider has started; a node with no `[trees]` table
-has none. The preparations have no limit of their number,
+The budget of the sources is shown once the node's mount provider has started; a node with no
+`[trees]` table has none. The preparations have no limit of their number,
 so no gauge of one is shown: what bounds them is the budget of `tree_lists` above.
 
 ```promql ignore (queries need a live Prometheus)
 # Sources that jobs prepare and never release or sweep: the table fills toward its bound.
-tierstore_provider_sources > 0.8 * tierstore_provider_sources_limit
+tierstore_resource_held{resource="sources"} > 0.8 * tierstore_resource_budget{resource="sources"}
 # Preparations waiting for the admission of their list: Mounts wait for them.
 increase(tierstore_resource_waits_total{resource="tree_lists"}[10m]) > 0
 ```
@@ -653,28 +656,33 @@ The S3 front holds at most `server.max_connections` connections open (past it, i
 until one closes), streams at most `server.max_concurrent_reads` GETs of objects at once (past it,
 a GET is answered 503 `SlowDown`), and takes at most `server.max_concurrent_puts` request bodies
 at once, streamed or read whole (past it, a body waits for a slot, and is answered 503
-`SlowDown` once `server.put_permit_wait` passes with no slot freed). Every process with an S3 front has these series.
+`SlowDown` once `server.put_permit_wait` passes with no slot freed). The first two, and the
+calls that run on a task of their own, are rows of the resource families below; the bodies have
+the series of this table. Every process with an S3 front has them.
 
 | name | type | labels | value |
 |---|---|---|---|
-| `tierstore_s3_connections_open` | gauge | none | the connections of the S3 front open now, those waiting for a request included |
-| `tierstore_s3_connections_limit` | gauge | none | the most that may be open, `server.max_connections` as the process started with it |
-| `tierstore_s3_reads_in_flight` | gauge | none | the GETs of objects whose answers hold a permit now, from before the object is opened until the answer is over |
-| `tierstore_s3_reads_limit` | gauge | none | the most that may hold one, `server.max_concurrent_reads` as the process started with it |
-| `tierstore_s3_reads_refused_total` | counter | none | the GETs answered 503 `SlowDown` because every permit of the reads was taken |
 | `tierstore_s3_bodies_in_flight` | gauge | none | the request bodies, streamed or read whole, that hold a permit now |
 | `tierstore_s3_bodies_waiting` | gauge | none | the request bodies that wait for a permit now, with no byte of them read (a refused put is counted in `tierstore_s3_put_failures_total{reason="busy"}`) |
 | `tierstore_s3_bodies_limit` | gauge | none | the most that may hold one, `server.max_concurrent_puts` as the process started with it |
-| `tierstore_s3_detached_in_flight` | gauge | none | the calls (DeleteObject, DeleteObjects, CompleteMultipartUpload, copy) that run on a task of their own and hold one of the 1024 slots now; a task holds its slot until its call ends, even if its client has left |
-| `tierstore_s3_detached_refused_total` | counter | none | requests answered 503 `SlowDown` with `Retry-After: 1` because every slot of the detached calls was taken; nothing was called |
+
+The connections of the fronts are `tierstore_resource_held{resource="front_connections"}` against
+its budget (the row sums the S3 and OCI fronts, and its budget sums their bounds, `server.max_connections`
+for the S3 front). The GETs of objects are `concurrent_read_bytes`, in bytes: the permits taken times 16 MiB, against `server.max_concurrent_reads`
+times 16 MiB, and a GET answered 503 `SlowDown` is a refusal. The calls of the S3 and OCI fronts that run
+on a task of their own and hold one of the 1024 slots of their front (`detached_slots`, summed
+over the two fronts, with a budget of 1,024 for each front): a request answered 503 because every slot was taken is a refusal, and nothing was
+called or stored; a task holds its slot until its call ends, even if its client has left.
 
 ```promql ignore (queries need a live Prometheus)
 # Reads refused for want of a permit: raise server.max_concurrent_reads, or add nodes.
-increase(tierstore_s3_reads_refused_total[5m]) > 0
+increase(tierstore_resource_refusals_total{resource="concurrent_read_bytes"}[5m]) > 0
 # Reads near their bound: the next GETs will be refused.
-tierstore_s3_reads_in_flight > 0.9 * tierstore_s3_reads_limit
+tierstore_resource_held{resource="concurrent_read_bytes"} > 0.9 * tierstore_resource_budget{resource="concurrent_read_bytes"}
 # Connections near their bound: new clients wait in the listen queue.
-tierstore_s3_connections_open > 0.9 * tierstore_s3_connections_limit
+tierstore_resource_held{resource="front_connections"} > 0.9 * tierstore_resource_budget{resource="front_connections"}
+# Detached calls refused for want of a slot.
+increase(tierstore_resource_refusals_total{resource="detached_slots"}[5m]) > 0
 # Bodies near their bound: the next puts wait for a permit.
 tierstore_s3_bodies_in_flight > 0.9 * tierstore_s3_bodies_limit
 # Bodies queued for a permit: puts take longer; they are refused only if none ends for the wait.
@@ -781,8 +789,13 @@ first, and a span not kept at the bound is a refusal. The directories the fs cor
 its bound, which is no refusal (`tierstore_fs_known_dirs_cleared_total` counts it). The reads of
 placed trees of records (`tree_reads`, 32 permits): a read that waits for a permit is a wait. The bytes
 of the trees nothing holds (`idle_tree_bytes`, 4 GiB): what the fs core last summed, all unused;
-a tree taken out for the bound is not a refusal (`tierstore_fs_holder_refused_total` counts it).
-The put directory's record of the directories let go of (`let_go_record`, 524,288). The tree
+a tree taken out for the bound is not a refusal, and the held bytes near the budget are how a
+node that takes trees out shows.
+The put directory's record of the directories let go of (`let_go_record`, 524,288): the records
+kept, each for 48 hours; a directory let go of is no refusal.
+The runs' attachments (`attachments`, 65,536): the trees a run has attached, and an attach refused
+because the limit was reached is a refusal (the control socket answers `ok: false` with the reason;
+an attach of a tree the run has is never refused). The tree
 store's trees of records (`record_bytes`, 4 GiB): the account of
 `tierstore_trees_record_bytes`, read from it, and a create refused for it is a refusal. The fetch
 engine's cell buffers (`fetch_buffer_bytes`, the engine's pool): the buffers in use, and as
@@ -1122,7 +1135,7 @@ provider.
 
 | name | type | labels | what it says |
 |---|---|---|---|
-| `tierstore_provider_unavailable_total` | counter | `reason`: `no_fs`, `not_ready`, `not_prepared_here`, `tree_gone`, `read_failed`, `store_failed`, `not_released` | the provider's answers `UNAVAILABLE`: a `Prepare` or `Mount` of a provider whose mount no process serves (`no_fs`; a file with a mount provider and no `fs` interface is refused at load, so a node that started does not count it); a `Mount` whose tree was not placed within its wait, or a call during a live update asked of the instance that handed the node over or of a successor that did not take the cache's write role within the call's wait (`not_ready`), of a source this process has no preparation and finds no placement of, as after a restart between the agent's `Prepare` and `Mount` (`not_prepared_here`), whose placement ended without a release (`tree_gone`), whose preparation could not read the tree's sidecar or list (`read_failed`) or whose tree the store could not make now, such as at `trees.max_placements` (`store_failed`); a `Release` or `Sweep` whose placement the store could not remove now (`not_released`). A `Prepare` refused at `trees.max_sources` is counted in `tierstore_provider_prepare_refused_total` instead |
+| `tierstore_provider_unavailable_total` | counter | `reason`: `no_fs`, `not_ready`, `not_prepared_here`, `tree_gone`, `read_failed`, `store_failed`, `not_released` | the provider's answers `UNAVAILABLE`: a `Prepare` or `Mount` of a provider whose mount no process serves (`no_fs`; a file with a mount provider and no `fs` interface is refused at load, so a node that started does not count it); a `Mount` whose tree was not placed within its wait, or a call during a live update asked of the instance that handed the node over or of a successor that did not take the cache's write role within the call's wait (`not_ready`), of a source this process has no preparation and finds no placement of, as after a restart between the agent's `Prepare` and `Mount` (`not_prepared_here`), whose placement ended without a release (`tree_gone`), whose preparation could not read the tree's sidecar or list (`read_failed`) or whose tree the store could not make now, such as at `trees.max_placements` (`store_failed`); a `Release` or `Sweep` whose placement the store could not remove now (`not_released`). A `Prepare` refused at `trees.max_sources` is counted in `tierstore_resource_refusals_total{resource="sources"}` instead |
 
 What it does not count: a start the agent fails on its own look at the directory the provider
 answered (the agent's failure text says so), and the waits a `Mount` ends with its directory.
@@ -1308,10 +1321,12 @@ gauge of its own.
 ### Cache node: the trees in memory
 
 `tierstore fs` keeps the trees it has read in memory, and bounds two of what they hold: the
-heap bytes of the trees that no run holds (those only a lookup attached included) and the spans a tree
-keeps of the files it opened. It also reports the trees in
-memory, their bytes and the tree numbers given, which are not bounded. The mount reports them at
-each look for idle trees, in the three
+heap bytes of the trees that no run holds (those only a lookup attached included), the resource
+`idle_tree_bytes`, and the spans a tree keeps of the files it opened, `tree_spans`; both are rows of
+[the resource families](metrics.md#the-budgets-of-the-resources), and the holder table below has
+neither. It also reports the trees in
+memory, their bytes, the bytes only a lookup attached and the tree numbers given, which the manager
+has no row for. The mount reports them at each look for idle trees, in the three
 families it reports every holder it bounds by a count in, `tierstore_fs_holder_held` and
 `tierstore_fs_holder_limit` (gauges) and `tierstore_fs_holder_refused_total` (a counter, grown by
 what each process's total grew by), each with the labels `mount`, the mount's id, and `holder`. The
@@ -1319,32 +1334,33 @@ node keeps at most 64 mounts.
 
 | `holder` | `held` | `limit` | `refused_total` |
 |---|---|---|---|
-| `idle_tree_bytes` | the bytes of the trees in memory that no run has attached and no request is on, with the spans they record (those only a lookup attached included) | the bound of the idle trees, 4 GiB | the trees taken out of memory for the bound, the one named longest ago first |
-| `implicit_tree_bytes` | the part of `idle_tree_bytes` held by trees that only a lookup attached | the bound of the idle trees, 4 GiB | the trees only a lookup attached that were taken out of memory for the bound, their attachment ended (a subset of `idle_tree_bytes`' count) |
-| `tree_heap_bytes` | the bytes of every tree in memory, a run's included, as `idle_tree_bytes` counts them | 0: no limit, what runs attach is bounded by the `attachments` limit | always 0 |
+| `implicit_tree_bytes` | the part of the idle tree bytes (`tierstore_resource_held{resource="idle_tree_bytes"}`) held by trees that only a lookup attached | the bound of the idle trees, 4 GiB | the trees only a lookup attached that were taken out of memory for the bound, their attachment ended |
+| `tree_heap_bytes` | the bytes of every tree in memory, a run's included, as the idle tree bytes count them | 0: no limit, what runs attach is bounded by the budget of the `attachments` resource | always 0 |
 | `tree_numbers` | the tree numbers the table has given (an attach or a lookup of a tree new to the mount gives one) | 549755813887 (2^39 - 1), the numbers there are | always 0: no number is taken back |
-| `tree_spans` | the most spans kept by one tree in memory | 65536 | the spans not kept because a tree's map was full (the next open of the file asks the node for the span again) |
 | `trees_in_memory` | the trees in memory | 0: no limit | always 0 |
 
 A tree taken out for the bound is read again by the next request that names it, as after the
 sweep; one that only a lookup attached has that attachment ended, as at the sweep, and is attached
 again by the next lookup. A tree a run has attached, one a request is on, or one a request named
-within the last 60 seconds is never taken out for it, so `held` of `idle_tree_bytes` is at or under
-`limit` after a sweep, but for the trees of that window, while what runs attach is not counted in
-it. The numbers of `tree_numbers` are inode numbers the kernel and NFS clients may hold as long as
+within the last 60 seconds is never taken out for it, so `tierstore_resource_held{resource="idle_tree_bytes"}`
+is at or under its budget after a sweep, but for the trees of that window, while what runs attach is
+not counted in it. A tree taken out for the bound is not a refusal, and nothing counts those but the
+trees only a lookup attached (`implicit_tree_bytes`). The numbers of `tree_numbers` are inode numbers the kernel and NFS clients may hold as long as
 the mount lives, so none is taken back and the table is not bounded; the gauge shows how far it is
 from its end. A report that was lost makes a gauge up to a minute old.
 
-A mount that takes trees out of memory for the bound, over the last hour:
+A node whose idle trees came near their bound within the last hour, where the core takes trees out
+of memory to stay under it (the held bytes are back under the budget after each trim, so the
+query asks for 90 percent of it rather than all):
 
 ```promql ignore (queries need a live Prometheus)
-increase(tierstore_fs_holder_refused_total{holder="idle_tree_bytes"}[1h]) > 0
+max_over_time(tierstore_resource_held{resource="idle_tree_bytes"}[1h]) > 0.9 * tierstore_resource_budget{resource="idle_tree_bytes"}
 ```
 
 ### Cache node: the connections, threads, failures and commits of the mount
 
 `tierstore fs` bounds these holders by a count, and reports each to the node's cache whenever
-its count or its refusals change (`attach_failures`, whose count falls at a detach, at a look for idle trees and when a failure is not kept; `attachments`, when an attach is refused), in the families of
+its count or its refusals change (`attach_failures`, whose count falls at a detach, at a look for idle trees and when a failure is not kept), in the families of
 [the trees in memory](metrics.md#cache-node-the-trees-in-memory): `tierstore_fs_holder_held`,
 `tierstore_fs_holder_limit` and `tierstore_fs_holder_refused_total`, with the labels `mount` and
 `holder`.
@@ -1352,16 +1368,14 @@ its count or its refusals change (`attach_failures`, whose count falls at a deta
 | `holder` | `held` | `limit` | `refused_total` |
 |---|---|---|---|
 | `attach_failures` | the most failures any one tree holds for its attachments, of runs and of a lookup, which keep them once between them | 1000 | the failures not kept because the tree held the limit already, once for each attachment of the tree (a failure of a path it holds is replaced, not counted) |
-| `attachments` | the attachments of runs, a tree each | 65536 | the attaches refused because the limit was reached (the control socket answers `ok: false` with the reason; an attach of a tree the run has is never refused) |
 | `control_connections` | the connections of the control socket served now, a thread each | 256 | always 0: at the limit the socket accepts no more until a connection closes, and the next waits in the backlog |
 | `put_commits` | the commits of renames counted now, which run on a thread of their own | 256 | always 0: a rename past the limit runs on the thread of its request |
 | `put_committed` | the committed names the put directory's store shows until their TTL | 262144 | the committed names evicted, oldest first: for a commit at the limit (one and up to 16 more, never below 80 % of the limit), and at a sweep that finds more than 90 % of the limit (down to 80 %) (a commit is never refused; an evicted name is answered as an expired one) |
 | `put_dirs` | the directories the put directory has told the kernel of and neither the kernel forgot nor the put directory let go of | 65536 | the lookups of a new directory answered "not there" (`ENOENT`) and the `mkdir`s answered `EDQUOT` because the limit was held and none could go |
-| `put_dirs_let_go` | the directories the put directory let go of while the kernel may hold them (those no request named for the stage TTL, at a sweep; the least recently named that may go, at a sweep that finds `put_dirs` above 90 % of its limit, down to 80 %; and the least recently named that may go, one and up to 16 more, for a new one at the `put_dirs` limit) and keeps a record of, so that a request by number tells of them again; each is kept 48 hours | 524288 | every directory let go of |
 | `put_readdir_items` | the most entries one listing call of a put directory has given since the start (`.` and `..` included) | 4096 | the listing calls that gave the limit and stopped there, a short page that is not the end (the kernel asks again from the last position) |
 | `put_staged` | the staged files of the put directory's store, an open descriptor each | 131072, or the descriptors the process carved out for staged files when fewer | the creates refused with `EDQUOT` because the store held the limit, before any file or journal line was written |
 
-The put directory's holders (`put_committed`, `put_dirs`, `put_dirs_let_go`, `put_readdir_items` and `put_staged`) are told to the node when a
+The put directory's holders (`put_committed`, `put_dirs`, `put_readdir_items` and `put_staged`) are told to the node when a
 table refuses or evicts, when a listing sets a new most, after each commit and at each 60-second sweep, so a gauge may be up to a minute old. A mount whose
 put directory refused creates over the last hour:
 

@@ -21,7 +21,8 @@ Five programs:
   its code is `tierstore_examples::installed`.
 - `tierstore-bench`, the passthrough bench: one client through a node and the same client straight
   to its upstream ([The passthrough bench](#the-passthrough-bench)); with `--pass heap`, the heap
-  bench ([The heap bench](#the-heap-bench)).
+  bench ([The heap bench](#the-heap-bench)); with `--pass crash`, the crash bench
+  ([The crash bench](#the-crash-bench)).
 
 And one build step, not a driver: `deb-unzstd <in.deb> <out.deb>` copies a Debian package with its
 `data.tar.zst` decompressed into a `data.tar`, every other member as it is (`src/deb.rs`). The
@@ -106,7 +107,7 @@ later, by a Prepare and a Mount again, for at most the agent's budget for a tree
 | `t1-cycles` (T1) | 2,100 cycles, one after another, of Prepare, Mount, read, Release of a tree of 16 files of 4 KiB, at the node's defaults | every step of every cycle succeeds at its first ask; no placement is left 60 s after the last Release | placements that a Release does not free: the cycle after `trees.max_placements` (1,025) is refused |
 | `t2-placements` (T2) | 1,024 sources prepared, mounted and read (held, as running jobs hold their trees), then a burst of 64 more Prepares, a Mount of each, then the Releases of the held 1,024 | each Mount of the burst is "unavailable" for too many placements (none succeeds, none is a refusal that fails the job); within 60 s of the Releases every source of the burst has its tree; no placement is left 60 s after | a Release that leaves the place counted while the mount holds the tree (komira-ai/tierstore#619) |
 | `release-burst` | 1,024 sources (`max_placements`) prepared and mounted, a file of each held open, as a running job's process holds its input; every one released while its file is held; then a burst of 64 new sources, each asked for as the agent asks; then the files closed and the burst released | every source of the burst gets its tree, read as the tree, within the agent's budget (a count, no time is judged); no placement is left 60 s after the last Release | held trees whose places their Releases do not free, so that a burst after them is refused for too many placements |
-| `t3-stall` (T3) | the reads of every pack stalled for 300 s while 3,000 Prepares of new sources of one tree of 16,384 files arrive evenly over the first 60 s; the manifests are served, so the node places each tree, and the stall holds the reads of the packs of the trees it serves from its read path, which Prepare asks for | every 5 s under the stall, each bounded gauge the node shows is within the limit it shows beside it (`tierstore_provider_sources`, `tierstore_blocking_threads`, each with `<gauge>_limit`); the stall held requests of the node; the gauge of the preparations under way, `tierstore_provider_preparing`, is 0 within 120 s of the stall's end; once every source is released `tierstore_provider_sources` is 0, no bound is over its limit and no placement is left. No resident memory is judged: what the allocator keeps is not a bound of the node | a node whose sources or blocking threads pass the bound it shows, and a release that does not show a bound, which cannot be held to it |
+| `t3-stall` (T3) | the reads of every pack stalled for 300 s while 3,000 Prepares of new sources of one tree of 16,384 files arrive evenly over the first 60 s; the manifests are served, so the node places each tree, and the stall holds the reads of the packs of the trees it serves from its read path, which Prepare asks for | every 5 s under the stall, each bounded gauge the node shows is within the limit it shows beside it (the sources, `tierstore_resource_held{resource="sources"}` beside `tierstore_resource_budget{resource="sources"}`, and `tierstore_blocking_threads` beside `tierstore_blocking_threads_limit`); the stall held requests of the node; the gauge of the preparations under way, `tierstore_provider_preparing`, is 0 within 120 s of the stall's end; once every source is released `tierstore_resource_held{resource="sources"}` is 0, no bound is over its limit and no placement is left. No resident memory is judged: what the allocator keeps is not a bound of the node | a node whose sources or blocking threads pass the bound it shows, and a release that does not show a bound, which cannot be held to it |
 | `restart` | the node killed (SIGKILL) right after a Prepare's answer, and again after a second source's placement is on disk, each time started again on the same files | each source, asked again as the agent asks, gets its tree, read as the tree, within the agent's budget | a node that forgets or refuses a source it was asked to prepare before a crash |
 | `restart-held` | the node run as the two units of `switch`; 4 sources asked for and a file of each held open; then the node restarted (`systemctl restart`), and then crashed and started again, each with the descriptor its store kept | after each, every held file reads as its tree through the descriptor held, and a Prepare and a Mount of each source again (the agent asking as it does when its provider comes back, with no restart of the agent) get its tree within the agent's budget; no placement is left 60 s after the last Release | a node that, after a restart, loses the mounts a client holds or refuses the sources the client asks for again |
 | `fuse-handover` | the node run as the two units of `switch`, its cache filled (8 trees of 32,768 files of 64 B, each held mounted, and 20,000 trees of one file of 4 KiB read and released, as `switch` reads them), the put interface on (`cas/b/`), fs.threads 16 (`--fs-threads`); a load of 64 lanes on the mount (below) started, then 3 hand-overs, `a` to `b` to `a` and on | every call of the load is answered within 5 s of its start, with data or an error it may have, through each hand-over and between them; at least one call was made from the new instance's ack to the old one's bye; with the load held, the count of the mount's waiting requests is 0 within 5 s of bye; one instance runs at the end | a hand-over that leaves the mount without a reader from ack to bye while the old instance drains its fills (main before the bounded quiesce): the calls made then are answered only after bye, or with an error |
@@ -239,7 +240,8 @@ They are red on the farm while it does not pass `/dev/fuse` to a job, as `:switc
 workflow; `:fuse_during_update_released` waits in the release's gate (below).
 
 The runner of a `blackbox_test` gives the driver its root alone, so a driver of chosen cases or flags (`:switch_driver`, `:fuse_driver`, `:fuse_driver_64`) has them
-written into `tierstore-blackbox.args` beside it (`blackbox.bzl`), one per line, which the driver reads before the root when it is given the root alone. The driver's other form
+written into `tierstore-blackbox.args` beside it (`blackbox.bzl`), one per line, which the driver reads before the root when it is given the root alone; a bench's flags
+(`--pass heap`, `--pass crash`) go the same way into `tierstore-bench.args`, which the bench reads. The driver's other form
 names its programs and its scratch, for a host that can mount:
 
 ```sh
@@ -459,7 +461,7 @@ The flags, with the passthrough bench's `--objects` (32 by default), `--object-m
 
 | flag | default | meaning |
 |---|---|---|
-| `--pass <passthrough\|heap>` | `passthrough` | what the run does; the flags below `--pass` are read by `heap` alone |
+| `--pass <passthrough\|heap\|crash>` | `passthrough` | what the run does; the `--heap-*` flags and `--sample-secs` below are read by `heap` alone, the crash pass's are in its own table |
 | `--heap-minutes <n>` | 24 | how long waves are started for, from the baseline; 0 prints the baseline and the summary only |
 | `--heap-idle-secs <n>` | 15 | the rest after each wave, 1 or more |
 | `--sample-secs <n>` | 5 | the time between samples, 1 or more |
@@ -480,6 +482,64 @@ The tests of the pass run against `objstore_s3::s3::fake` services and a `/metri
 the test scripts, with a clock of the test's own that moves only when the pass rests, and with tiny
 sizes (`src/bench/heap_tests.rs`); `tests/bench_integration.rs` runs the pass against a node that
 forwards nothing.
+
+## The crash bench
+
+`tierstore-bench --pass crash` measures a cache node's restart after a kill, for caches of the sizes
+asked for: when the node is ready, and when it takes the write role, which calls that write to the
+cache wait for. A start after a kill finds the saved index (the cache's `index` file) behind the
+directory, serves read-only from it, and the first tick of its lock reads the directory and makes it
+read-write (`crates/tierstore/docs/operations.md`, the lock).
+
+It starts `fake-s3` and the node as the passthrough bench does (the same header, with the pass's own
+`PLAN` line), and then, for each size of `--crash-objects` in turn, on the same node and cache:
+
+1. **Fills** the objects the cache does not hold yet, of `--crash-object-bytes` bytes
+   (`cas/bench/crash/<i>`): each is written straight into `fake-s3` and read whole through the node,
+   which fills it into its cache, `--crash-lanes` readers at once; then prints
+   `FILL objects=<n> fill_ms=<ms>`.
+2. **Settles** `--crash-settle-secs`, longer than the node's 30 s between two writes of its saved
+   index, so that the file holds the fills.
+3. **Fills one object more** (`cas/bench/crash/last/<round>`), which the saved index does not hold:
+   the state a crash leaves.
+4. **Kills** the node (SIGKILL) and starts it again on the same files. From just before the kill the
+   pass reads the node's standard error every 10 ms and stamps each new line with the time since
+   the kill, until the node says `took the lock, read-write`, or fails after `--crash-wait-secs`.
+5. Prints each line the restarted node said, `LOG objects=<n> at_ms=<ms since the kill> <line>`,
+   and the summary, `CRASH objects=<n> deferred=<yes|no> ready_ms=<ms> seen_ready_ms=<ms>
+   seen_write_role_ms=<ms> write_role_after_ready_ms=<ms>`: whether the open left the read of the
+   directory to the first tick (it said `a fill ran since the saved index was written`), what the
+   node's ready line says its start took, when that line and the line of the write role were read
+   after the kill, and the time between the two; `n/a` for what the node did not say.
+6. Reads the object of step 3 through the restarted node and checks its bytes.
+
+The node's lines have no time of their own, so a stamp is late by up to 10 ms; the node's own
+figures are in its lines (`start: ready <ms> ms after the start began (opening the local cache
+<ms> ms, starting the read path <ms> ms, ...)`, `took the write role in <ms> ms: ...`). The bench
+judges no number: it exits 0 when every read was answered right and every restart took the write
+role, 1 otherwise, and 2 when its flags are refused.
+
+| flag | default | meaning |
+|---|---|---|
+| `--crash-objects <n>,<n>,...` | `20000,80000` | the objects the cache holds at each crash, in increasing order, each 1 or more |
+| `--crash-object-bytes <n>` | 1024 | the size of each object, 1 to 1,048,576 |
+| `--crash-lanes <n>` | 16 | the readers that fill the cache at once, 1 or more |
+| `--crash-settle-secs <n>` | 35 | the wait between the fills and the one fill before the kill |
+| `--crash-wait-secs <n>` | 600 | the longest wait after a kill for the write role |
+
+On the farm, by hand (it is not scheduled or in a workflow, and judges no number):
+
+```sh
+buck2 test //crates/tierstore-blackbox:crash_bench
+```
+
+`:crash_bench` is `:passthrough_bench` with `--pass crash` (`:crash_bench_driver`), the same
+`:tierstore_node_deb` on the same base image. A farm job's scratch is small (`SCRATCH` says its
+size), and each object takes two files in the cache.
+
+The tests of the pass run its parts against `objstore_s3::s3::fake` services and log files of the
+test's own (`src/bench/crash_tests.rs`); `tests/bench_integration.rs` runs the whole pass against a
+node that stands in for tierstore across a crash.
 
 ## The Mac check
 

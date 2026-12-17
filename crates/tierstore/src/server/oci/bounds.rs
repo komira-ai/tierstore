@@ -1,13 +1,13 @@
 //! What the OCI front may hold at once, how a request over a bound is answered, and the gauges of
-//! each bound on `/metricz`.
+//! the chunks of uploads on `/metricz`.
 //!
 //! - **Detached calls.** The store's calls of a push (a chunk, the end of an upload, a manifest)
 //!   and of the fill of a blob from the upstream run on a task of their own that a client's
 //!   leaving does not end. A request takes one of [`MAX_DETACHED`] slots before the task is
 //!   spawned and the task holds it until the call ends; a request that finds every slot taken is
-//!   answered 503 `UNAVAILABLE` with `Retry-After`, before anything is stored, and is counted.
-//!   Gauges: `tierstore_oci_detached_in_flight` and the counter
-//!   `tierstore_oci_detached_refused_total`.
+//!   answered 503 `UNAVAILABLE` with `Retry-After`, before anything is stored, and is counted. The
+//!   slots taken and the requests refused are exported in the resource manager's row of the
+//!   detached slots, when the listener reports to a manager (`OciListener::reporting_to`).
 //! - **Chunks of an upload.** An upload holds at most [`MAX_UPLOAD_CHUNKS`] chunks. The listing of
 //!   its chunks, which every `PATCH` and the end of the upload read whole, and the keys that the
 //!   end of the upload hands to its deletion, are so at most that many entries. A `PATCH` of an
@@ -38,12 +38,6 @@ use crate::server::detached::MAX_DETACHED;
 /// chunks are a blob of 250 GiB, and a client that sends the blob in one request or in larger
 /// chunks has far fewer.
 pub(super) const MAX_UPLOAD_CHUNKS: usize = 50_000;
-
-/// The gauge of the detached calls running.
-const DETACHED_IN_FLIGHT: &str = "tierstore_oci_detached_in_flight";
-
-/// The counter of the requests refused for want of a slot of the detached calls.
-const DETACHED_REFUSED: &str = "tierstore_oci_detached_refused_total";
 
 /// The gauge of the most chunks an upload has been seen to hold.
 const CHUNKS_MOST: &str = "tierstore_oci_upload_chunks_most";
@@ -78,12 +72,6 @@ impl OciBounds {
     /// The families of the bounds in the Prometheus text format.
     pub(super) fn render(&self) -> String {
         let mut text = String::new();
-        let running = self.slots.in_flight();
-        let refused = self.slots.refused();
-        let _ = writeln!(text, "# TYPE {DETACHED_IN_FLIGHT} gauge");
-        let _ = writeln!(text, "{DETACHED_IN_FLIGHT} {running}");
-        let _ = writeln!(text, "# TYPE {DETACHED_REFUSED} counter");
-        let _ = writeln!(text, "{DETACHED_REFUSED} {refused}");
         let _ = writeln!(text, "# TYPE {CHUNKS_MOST} gauge");
         let _ = writeln!(text, "{CHUNKS_MOST} {}", self.chunks_most());
         let _ = writeln!(text, "# TYPE {CHUNKS_REFUSED} counter");

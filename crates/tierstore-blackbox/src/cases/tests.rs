@@ -334,7 +334,7 @@ async fn t3_fails_an_unreached_stall_busy_queues_and_refused_prepares() {
             "2 of 3000 Prepares refused under the stall",
             "the Release of js.t3-0: Unavailable: later",
             "1 placements left 60s after the last Release",
-            "tierstore_provider_sources 1 once every source was released",
+            "tierstore_resource_held{resource=\"sources\"} 1 once every source was released",
         ]
     );
 }

@@ -72,7 +72,7 @@ fn not_ready() -> Result<std::path::PathBuf, ProviderError> {
 
 /// The preparations admitted that read their list or make their tree, as `/metricz` shows them.
 fn preparing(rig: &Rig) -> u64 {
-    rig.provider.shared.counts.counts().1
+    rig.provider.shared.counts.preparing()
 }
 
 /// The account of the tree lists of the rig's resource manager.

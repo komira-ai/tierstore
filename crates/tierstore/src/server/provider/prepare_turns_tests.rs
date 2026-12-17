@@ -4,16 +4,20 @@
 
 use super::testing::{READ_ONLY, Rig, source, unavailable};
 use crate::server::local_cache::trees::TreesConfig;
+use tierstore_limits::Resource;
 
-/// The sources held, the preparations admitted and the refusals, as `/metricz` shows them.
-fn counts(rig: &Rig) -> (u64, u64, u64) {
-    rig.provider.shared.counts.counts()
+/// The sources held and the `Prepare` calls refused at the bound, from the sources' row of the
+/// resource manager, as its `tierstore_resource_held` and `tierstore_resource_refusals_total` show
+/// them.
+fn counts(rig: &Rig) -> (u64, u64) {
+    let row = rig.bench.store.limits().row(Resource::Sources);
+    (row.held, row.refusals)
 }
 
 /// Asserts that the table holds no more sources than `trees.max_sources`: with a bound of two, a
 /// third new source is refused `UNAVAILABLE` with the numbers of the sources' account, and counted,
 /// while a `Prepare` of a source already held is still a success; once one is released, the third
-/// is taken. The gauge and the counter on `/metricz` say so.
+/// is taken. The sources' row of the resource manager (held and refusals) says so.
 #[tokio::test]
 async fn a_new_source_past_the_bound_of_the_table_is_unavailable_until_one_is_released() {
     let config = TreesConfig {
@@ -38,12 +42,12 @@ async fn a_new_source_past_the_bound_of_the_table_is_unavailable_until_one_is_re
         "too many sources: sources: budget 2, held 2 (2 in use), needed 1: every item that holds \
          it is in use (trees.max_sources): release one, or retry"
     );
-    assert_eq!((counts(&rig).0, counts(&rig).2), (2, 1));
+    assert_eq!(counts(&rig), (2, 1));
     assert!(provider.mount(source("js.3", 0)).await.is_err());
     provider
         .prepare(source("js.1", 0), &rig.key, READ_ONLY)
         .expect("a source held is prepared again");
-    assert_eq!((counts(&rig).0, counts(&rig).2), (2, 1));
+    assert_eq!(counts(&rig), (2, 1));
 
     provider.release(source("js.1", 0)).expect("released");
     assert_eq!(counts(&rig).0, 1);
@@ -54,10 +58,5 @@ async fn a_new_source_past_the_bound_of_the_table_is_unavailable_until_one_is_re
         provider.mount(source("js.3", 0)).await,
         Ok(Rig::path_of("js.3", 0))
     );
-    let text = rig.bench.rig.cache.metrics();
-    assert!(text.contains("\ntierstore_provider_sources 2\n"), "{text}");
-    assert!(
-        text.contains("\ntierstore_provider_prepare_refused_total 1\n"),
-        "{text}"
-    );
+    assert_eq!(counts(&rig), (2, 1));
 }

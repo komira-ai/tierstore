@@ -8,7 +8,8 @@ whatever DuckDB caches in memory is gone by the next run and every footer and ro
 fetched again. This example points DuckDB at tierstore's S3 front. What it shows: every
 process gets the results the same queries give over local files; tierstore answers every footer
 and row group read from its disk, with no request and no byte to the tier behind it; and the
-listings of the globs still go to that tier, since a listing is never cached.
+listings of the globs still go to that tier, since a listing is never cached; and a day written
+over again through tierstore is what the next process reads.
 
 The checks are of reads and of correct results only. The example claims nothing about speed.
 
@@ -152,8 +153,8 @@ corrects a day does.
 
 ```sql file=refresh.sql
 -- The refresh of the last day: its partition is rebuilt with 10,000 late events and written
--- over the old file, through tierstore and then in dataset/. The write through tierstore is a
--- plain PUT of a key that exists, which tierstore refuses today (komira-ai/tierstore#599).
+-- over the old file, through tierstore and then in dataset/. The write through tierstore has no
+-- condition, so it replaces the object of the key, which exists.
 SET autoinstall_known_extensions = false;
 SET threads = 1;
 CREATE TABLE rebuilt AS
@@ -192,8 +193,8 @@ the text of a pass's answers, every query's, with the local run's.
 # - pass1 and pass2 are two fresh processes with DuckDB's own cache of remote files off: every
 #   footer and row group they read is a request to tierstore, which answers each from its disk
 #   cache, with no read of the cold tier.
-# - refresh rewrites the last day's partition, which tierstore refuses
-#   (komira-ai/tierstore#599); pass3 then still reads the old day.
+# - refresh rewrites the last day's partition through tierstore and in the local files; pass3
+#   then reads the new day through tierstore, as the local run does.
 
 [client]
 program      = "duckdb"
@@ -231,12 +232,10 @@ commands = [
   { argv = ["duckdb", "-csv", "-c", ".read ${example}/dashboard.sql", "-c", ".read ${example}/queries.sql"], stdout = "pass2.csv" },
 ]
 
-# `.bail off`: DuckDB goes on past the refused write and exits 0, so that the run reaches its
-# checks; the refusal is in logs/refresh.log.
 [[step]]
 name     = "refresh"
 commands = [
-  { argv = ["duckdb", "-c", ".bail off", "-c", ".read ${example}/refresh.sql"] },
+  { argv = ["duckdb", "-c", ".read ${example}/refresh.sql"] },
   { argv = ["duckdb", "-csv", "-c", "SET VARIABLE events = 'dataset/*/*.parquet'", "-c", ".read ${example}/queries.sql"], stdout = "local-refreshed.csv" },
 ]
 
@@ -293,12 +292,10 @@ metric = { series = "tierstore_cache_upstream_reads_total{op=\"list\"}", step = 
 [[check]]
 name = "refresh.tierstore.rewrite_refused"
 metric = { series = "tierstore_cache_upstream_put_failures_total{reason=\"exists\"}", step = "refresh" }
-expected_failure = { issue = "komira-ai/tierstore#599", passing = "0" }
 
 [[check]]
 name = "pass3.results"
 same = { a = "local-refreshed.csv", b = "pass3.csv" }
-expected_failure = { issue = "komira-ai/tierstore#599", passing = "same, 1 files" }
 
 [[check]]
 name = "store.objects"
@@ -319,8 +316,8 @@ pass2.tierstore.upstream_gets 0
 pass2.tierstore.upstream_heads 0
 pass2.tierstore.upstream_bytes 0
 pass2.tierstore.upstream_lists 6
-refresh.tierstore.rewrite_refused 1 (expected failure: komira-ai/tierstore#599)
-pass3.results differ at local-refreshed.csv (expected failure: komira-ai/tierstore#599)
+refresh.tierstore.rewrite_refused 0
+pass3.results same, 1 files
 store.objects 8
 tierstore.stop exit status: 0
 ```
@@ -338,13 +335,11 @@ to 0, and its GETs and bytes from the cold tier rise to those of every read. The
 example that way too
 (`the_duckdb_example_over_a_cache_that_keeps_nothing_differs_at_tierstores_lines`).
 
-## The expected failure
+## The rewrite
 
-The refresh writes the last day's file over the old one with a plain PUT. Over a `dir` cold
-tier, tierstore refuses a plain put of a key that exists with 412 (komira-ai/tierstore#599), and
-DuckDB stops the write with `HTTP 412 Precondition Failed`; `.bail off` lets it go on to write
-the local copy. `refresh.tierstore.rewrite_refused` counts the refused put, and `pass3.results`
-shows that the queries through tierstore still read the old day while the local run reads the
-new one. When the put replaces the object, the count is 0 and the results are the same: the
-values the checks give once the issue is done (`passing`), and the run fails until they are made
-ordinary checks.
+The refresh writes the last day's file over the old one, through tierstore with no condition, as
+S3 takes it: the write replaces the object, and no write is refused
+(`refresh.tierstore.rewrite_refused 0`). The queries of the third pass, in a new process,
+then read the new day through tierstore and give what the local run gives over the refreshed
+files (`pass3.results same, 1 files`). Before komira-ai/tierstore#599 a `dir` cold tier refused
+that write with 412, and the third pass still read the old day.

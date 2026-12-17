@@ -2,14 +2,14 @@
 //! nothing uses stays open until the budget of descriptors passes its high mark, where a pass lets
 //! go of the least recently used down to the low mark; a pass folds in place, with no pressure, an
 //! entry idle for the idle age or with a long journal, so journals stay short; after the hand-over
-//! a pass lets go of every unused entry; and the limit the read path shows of its open entries is
-//! the descriptors' budget over an entry's descriptors. The evictor's clock is moved by hand.
+//! a pass lets go of every unused entry; and the manager's row of descriptors follows the
+//! descriptors' budget. The evictor's clock is moved by hand.
 //!
 //! Catches: a count of entries kept open when unused (1024 before), which closed and opened again
 //! every second the packs a node used now and then; a budget past its high mark that no pass brings
 //! down; an idle entry whose journal and last use stay unfolded for as long as it is open, so a
 //! crash replays them all; an idle fold that closes the entry; a hand-over whose later passes keep
-//! entries locked from the instance that took over; a limit shown that is not the budget's.
+//! entries locked from the instance that took over; a descriptors row that is not the budget's.
 
 use std::sync::Arc;
 
@@ -24,7 +24,7 @@ use tierstore_testkit::dir::TestDir;
 
 use super::super::testing::wait_until;
 use super::stack::{self, Stack};
-use super::stack_tests::{Front, holding, parts};
+use super::stack_tests::{holding, parts};
 use super::testing::{MIB, generation, pack_id};
 
 /// The time of the first use of these tests, on the evictor's clock.
@@ -230,29 +230,24 @@ async fn hand_over_pass_still_lets_go_of_every_unused_entry() {
     assert!(stack.store().packs().is_empty());
 }
 
-/// Asserts that the limit of the open entries on `/metricz` is the budget of descriptors over the
-/// descriptors of an entry, and follows the budget when it moves; the count of the open entries
-/// and of the opens refused are shown beside it.
+/// Asserts that the read path charges its open entries on the manager it was started with: its
+/// store's manager is that manager, whose descriptors row has the budget it was given and follows
+/// it when it moves, and an entry opened is held there by its descriptors.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_entries_open_limit_family_follows_the_descriptor_budget() {
+async fn the_descriptors_row_follows_the_descriptor_budget() {
     let limits = Manager::builder()
         .budget(Resource::Descriptors, 1_000 * FDS_PER_ENTRY, "test")
         .build();
     let clock = ManualClock::new();
     let (stack, _dir) = started("tsidle-limit", 8 * MIB, &limits, &clock).await;
-    let front = Front::over("tsidle-limit-front", &stack);
-    let page = front.page();
-    for line in [
-        "tierstore_cache_entries_open 0\n",
-        "tierstore_cache_entries_open_limit 1000\n",
-        "tierstore_cache_entries_open_refused_total 0\n",
-    ] {
-        assert!(page.contains(line), "{line} in {page}");
-    }
+    let row = || stack.store().limits().row(Resource::Descriptors);
+    assert_eq!((row().budget, row().held), (1_000 * FDS_PER_ENTRY, 0));
+    let entry = open(&stack, &nth(1), MIB);
+    assert_eq!(row().held, FDS_PER_ENTRY);
     limits.set_budget(Resource::Descriptors, 2_500 * FDS_PER_ENTRY);
-    let page = front.page();
-    assert!(
-        page.contains("tierstore_cache_entries_open_limit 2500\n"),
-        "{page}"
+    assert_eq!(
+        (row().budget, row().held),
+        (2_500 * FDS_PER_ENTRY, FDS_PER_ENTRY)
     );
+    drop(entry);
 }

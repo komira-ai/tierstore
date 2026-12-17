@@ -8,8 +8,8 @@
 # - pass1 and pass2 are two fresh processes with DuckDB's own cache of remote files off: every
 #   footer and row group they read is a request to tierstore, which answers each from its disk
 #   cache, with no read of the cold tier.
-# - refresh rewrites the last day's partition, which tierstore refuses
-#   (komira-ai/tierstore#599); pass3 then still reads the old day.
+# - refresh rewrites the last day's partition through tierstore and in the local files; pass3
+#   then reads the new day through tierstore, as the local run does.
 
 [client]
 program      = "duckdb"
@@ -47,12 +47,10 @@ commands = [
   { argv = ["duckdb", "-csv", "-c", ".read ${example}/dashboard.sql", "-c", ".read ${example}/queries.sql"], stdout = "pass2.csv" },
 ]
 
-# `.bail off`: DuckDB goes on past the refused write and exits 0, so that the run reaches its
-# checks; the refusal is in logs/refresh.log.
 [[step]]
 name     = "refresh"
 commands = [
-  { argv = ["duckdb", "-c", ".bail off", "-c", ".read ${example}/refresh.sql"] },
+  { argv = ["duckdb", "-c", ".read ${example}/refresh.sql"] },
   { argv = ["duckdb", "-csv", "-c", "SET VARIABLE events = 'dataset/*/*.parquet'", "-c", ".read ${example}/queries.sql"], stdout = "local-refreshed.csv" },
 ]
 
@@ -109,12 +107,10 @@ metric = { series = "tierstore_cache_upstream_reads_total{op=\"list\"}", step = 
 [[check]]
 name = "refresh.tierstore.rewrite_refused"
 metric = { series = "tierstore_cache_upstream_put_failures_total{reason=\"exists\"}", step = "refresh" }
-expected_failure = { issue = "komira-ai/tierstore#599", passing = "0" }
 
 [[check]]
 name = "pass3.results"
 same = { a = "local-refreshed.csv", b = "pass3.csv" }
-expected_failure = { issue = "komira-ai/tierstore#599", passing = "same, 1 files" }
 
 [[check]]
 name = "store.objects"

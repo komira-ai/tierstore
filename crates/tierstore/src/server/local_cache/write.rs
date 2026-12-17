@@ -34,7 +34,13 @@
 //!   is not to race the other tier's puts (a presigned put) passes through the cache as it is.
 //! - **Multipart** (create, part, complete, abort): passed to the upstream as they are and not
 //!   kept (the first read fills the object). A completion that succeeds drops the cache's entry
-//!   for the key, if it has one.
+//!   for the key, if it has one. A completion with no condition (S3's `CompleteMultipartUpload`
+//!   with no `If-None-Match`, [`complete_replacing_through`](Inner::complete_replacing_through))
+//!   goes to the upstream's completion that replaces
+//!   ([`complete_upload_replacing`](crate::Backend::complete_upload_replacing)) and is handled
+//!   as a completion on a tag is (below), with no tag: the key is replaced where the upstream
+//!   replaces, and an upstream that creates only passes its `AlreadyExists` on; the key is
+//!   forgotten either way, as for a plain put.
 //! - **Delete** ([`delete_through`](Inner::delete_through)): the entry is dropped, then the
 //!   upstream deletes. A fill that is running for the key does not keep the object it read (see
 //!   [`forget`](Inner::forget)).
@@ -253,9 +259,23 @@ impl Inner {
         self.swapping(key, sent).await
     }
 
-    /// Runs `call`, a write of the upstream that replaces `key` on a tag: registered as a plain
-    /// put of the object for its length, with the key forgotten before and after it. Counts the
-    /// write, or its failure.
+    /// The completion of an upload with no condition (S3's `CompleteMultipartUpload` with no
+    /// `If-None-Match`), sent to the upstream's completion that replaces the object where the
+    /// upstream replaces; as [`complete_swap_through`](Self::complete_swap_through), with no tag.
+    pub(super) async fn complete_replacing_through(
+        self: &Arc<Self>,
+        key: &str,
+        id: &str,
+        parts: &[(u32, String)],
+    ) -> Result<String, Error> {
+        self.writable(key)?;
+        let sent = self.upstream.complete_upload_replacing(key, id, parts);
+        self.swapping(key, sent).await
+    }
+
+    /// Runs `call`, a write of the upstream that replaces `key` (on a tag, or with no condition):
+    /// registered as a plain put of the object for its length, with the key forgotten before and
+    /// after it. Counts the write, or its failure.
     async fn swapping(
         self: &Arc<Self>,
         key: &str,

@@ -589,6 +589,22 @@ fn code() -> Code {
     let said = keys_for_flags(&source);
     source.push('\n');
     source.push_str(&said);
+    // The families of the process's resource manager, which `/metricz` renders through
+    // `tierstore-limits` (`limits.rs`): their names are that crate's, not this one's.
+    for family in [
+        tierstore_limits::BUDGET,
+        tierstore_limits::CARVED,
+        tierstore_limits::HELD,
+        tierstore_limits::IN_USE,
+        tierstore_limits::IN_USE_PEAK,
+        tierstore_limits::REFUSALS,
+        tierstore_limits::SWEEP_STUCK,
+        tierstore_limits::UNUSED,
+        tierstore_limits::WAITS,
+    ] {
+        source.push('\n');
+        source.push_str(family);
+    }
     Code {
         flags,
         keys,

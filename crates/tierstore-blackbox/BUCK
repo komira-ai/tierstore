@@ -90,6 +90,27 @@ blackbox_test(
     driver = ":heap_bench_driver",
 )
 
+# The driver of `:crash_bench`: the bench's two programs, run with `--pass crash` (the root the runner appends comes after the flags).
+blackbox_driver(
+    name = "crash_bench_driver",
+    bins = ":release",
+    programs = ["tierstore-bench", "fake-s3"],
+    main = "tierstore-bench",
+    flags = ["--pass", "crash"],
+)
+
+# The crash bench on the farm (README.md, "The crash bench"): the node built from this commit, filled to 20,000 and then 80,000 small objects and
+# killed and started again after each, with what the node said of each restart stamped with the time since the kill. Run by hand with
+# `buck2 test //crates/tierstore-blackbox:crash_bench`; not scheduled and in no workflow (it has no labels), and it judges no time: it passes when
+# every read was answered right and every restart took the write role.
+blackbox_test(
+    name = "crash_bench",
+    # The farm's one base image, as `released` has it.
+    image = "docker://docker.io/library/ubuntu@sha256:f610ab94648195aa356059f5b41d6085c9d4d903c072430cdd1af7bdb646106b",
+    packages = [":tierstore_node_deb"],
+    driver = ":crash_bench_driver",
+)
+
 # The driver of `:switch`: the same two programs, the one case `switch` (`--case switch`, written beside the driver for the root the runner gives).
 blackbox_driver(
     name = "switch_driver",
