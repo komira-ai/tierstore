@@ -155,10 +155,10 @@ async fn a_release_ends_a_sidecar_read_held_past_the_agents_wait() {
     let shared = &rig.provider.shared;
     let lists = || rig.bench.store.limits().row(Resource::TreeLists).held;
     assert!(lists() > 0);
-    assert_eq!(shared.counts.counts().1, 1);
+    assert_eq!(shared.counts.preparing(), 1);
     rig.provider.release(source("js.1", 0)).expect("released");
     until("the read is given up", || {
-        lists() == 0 && shared.counts.counts().1 == 0
+        lists() == 0 && shared.counts.preparing() == 0
     })
     .await;
     assert!(rig.bench.store.mount_paths().is_empty());

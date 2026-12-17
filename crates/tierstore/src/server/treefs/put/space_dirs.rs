@@ -172,7 +172,7 @@ impl PutSpace {
         state.dirs_said_recalled = state.dirs_recalled;
         let forgotten = state.let_go.forgotten() - state.dirs_said_forgotten;
         state.dirs_said_forgotten = state.let_go.forgotten();
-        let (held, kept) = (state.dirs.len(), state.let_go.gauge().held);
+        let (held, kept) = (state.dirs.len(), state.let_go.held());
         drop(state);
         let stuck = (before > high && held > low).then_some(held);
         let short = stuck.map_or_else(String::new, |stuck| {

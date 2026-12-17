@@ -15,8 +15,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tierstore_limits::{Manager, Resource};
 
-use super::bounds::Gauge;
-
 /// The most directories the record holds: 524,288. One is its path (about 60 bytes), its map entry
 /// and its place in the order of letting go, about 130 bytes in all, so about 65 MiB at the bound
 /// (inferred, not measured). At 300 job starts a minute, two directories each, the bound is about
@@ -58,8 +56,6 @@ pub(super) struct LetGo {
     seq: u64,
     /// The most places the order holds ([`MOST_LET_GO`]; a test lowers it).
     pub most: usize,
-    /// The directories let go of since the start.
-    let_go: u64,
     /// The directories forgotten since the start, for their age or the bound.
     forgotten: u64,
     /// The directories in the record, kept with it for the resource manager, which reads it at
@@ -81,7 +77,6 @@ impl LetGo {
             order: VecDeque::new(),
             seq: 0,
             most: MOST_LET_GO,
-            let_go: 0,
             forgotten: 0,
             held: Arc::default(),
         }
@@ -105,7 +100,6 @@ impl LetGo {
         };
         let _ = self.gone.insert(ino, gone);
         self.order.push_back((self.seq, ino));
-        self.let_go += 1;
         let past = self.order.len().saturating_sub(self.most);
         let firsts: Vec<(u64, u64)> = self.order.drain(..past).collect();
         for (seq, ino) in firsts {
@@ -181,14 +175,9 @@ impl LetGo {
         self.forgotten
     }
 
-    /// The gauge: the directories the record holds, its bound, and the directories let go of since
-    /// the start.
-    pub(super) fn gauge(&self) -> Gauge {
-        Gauge {
-            held: self.gone.len(),
-            limit: self.most,
-            refused: self.let_go,
-        }
+    /// The directories the record holds.
+    pub(super) fn held(&self) -> usize {
+        self.gone.len()
     }
 
     /// Keeps the count of the directories in the record, after a change of it.

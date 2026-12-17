@@ -330,7 +330,7 @@ use index::Index;
 use keep::Sent;
 use layout::{Name, name_in};
 use metrics::bump;
-pub(super) use preparations::{Preparations, Preparing, ProviderLimits};
+pub(super) use preparations::{Preparations, Preparing};
 use revalidate::Verdict;
 pub(super) use starts::prepare_times::Step as PrepareStep;
 pub(super) use starts::provider_unavailable::Unavailable;
@@ -479,7 +479,7 @@ pub(super) struct Inner {
     test_hook: Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
     /// The runs between request and start, and what the mounts report for `/metricz`.
     starts: starts::Starts,
-    /// The counts of the mount provider's sources and preparations (`preparations`).
+    /// The count of the mount provider's preparations (`preparations`).
     preparations: Arc<preparations::Preparations>,
     /// The size of the put ingest's queue (`ingest_gauges`).
     ingest_gauges: Arc<ingest_gauges::IngestGauges>,

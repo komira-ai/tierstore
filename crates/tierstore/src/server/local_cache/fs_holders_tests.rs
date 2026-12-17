@@ -49,7 +49,7 @@ fn the_families_render_each_mount_and_holder_in_order() {
     rig.cache
         .holder_reported(report("z\"", 1, Holder::PutCommits, (2, 256), 3));
     rig.cache
-        .holder_reported(report("a", 2, Holder::TreeSpans, (1, 8), 0));
+        .holder_reported(report("a", 2, Holder::TreeNumbers, (1, 8), 0));
     rig.cache
         .holder_reported(report("a", 2, Holder::ControlConnections, (4, 256), 7));
     assert_eq!(
@@ -57,15 +57,15 @@ fn the_families_render_each_mount_and_holder_in_order() {
         [
             "# TYPE tierstore_fs_holder_held gauge",
             "tierstore_fs_holder_held{mount=\"a\",holder=\"control_connections\"} 4",
-            "tierstore_fs_holder_held{mount=\"a\",holder=\"tree_spans\"} 1",
+            "tierstore_fs_holder_held{mount=\"a\",holder=\"tree_numbers\"} 1",
             "tierstore_fs_holder_held{mount=\"z\\\"\",holder=\"put_commits\"} 2",
             "# TYPE tierstore_fs_holder_limit gauge",
             "tierstore_fs_holder_limit{mount=\"a\",holder=\"control_connections\"} 256",
-            "tierstore_fs_holder_limit{mount=\"a\",holder=\"tree_spans\"} 8",
+            "tierstore_fs_holder_limit{mount=\"a\",holder=\"tree_numbers\"} 8",
             "tierstore_fs_holder_limit{mount=\"z\\\"\",holder=\"put_commits\"} 256",
             "# TYPE tierstore_fs_holder_refused_total counter",
             "tierstore_fs_holder_refused_total{mount=\"a\",holder=\"control_connections\"} 7",
-            "tierstore_fs_holder_refused_total{mount=\"a\",holder=\"tree_spans\"} 0",
+            "tierstore_fs_holder_refused_total{mount=\"a\",holder=\"tree_numbers\"} 0",
             "tierstore_fs_holder_refused_total{mount=\"z\\\"\",holder=\"put_commits\"} 3",
         ]
     );
@@ -119,13 +119,12 @@ fn the_cache_keeps_at_most_the_most_mounts() {
     assert_eq!(held, MOST_MOUNTS);
 }
 
-/// Asserts that the holders of the attachments, of the bytes of the trees a lookup attached, of the
-/// trees in memory and their bytes and of the tree numbers each render under their label.
+/// Asserts that the holders of the bytes of the trees a lookup attached, of the trees in memory and
+/// their bytes and of the tree numbers each render under their label.
 #[test]
-fn the_holders_of_the_attachments_the_trees_in_memory_and_the_numbers_have_their_labels() {
+fn the_holders_of_the_trees_in_memory_and_the_numbers_have_their_labels() {
     let rig = Rig::new("holders-labels");
     let holders = [
-        (Holder::Attachments, "attachments"),
         (Holder::ImplicitTreeBytes, "implicit_tree_bytes"),
         (Holder::TreeHeapBytes, "tree_heap_bytes"),
         (Holder::TreeNumbers, "tree_numbers"),

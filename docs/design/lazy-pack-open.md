@@ -152,8 +152,8 @@ listed.
 - On macOS, `InProcTree::open` (`served/in_process.rs`) opens the entry of every pack in order on
   a blocking thread and holds each. Nothing is passed over a socket. The read path has no
   bound on open entries (it had 1536 on macOS until it was taken off, as on Linux).
-- What is counted: `tierstore_cache_entries_open`, its limit and its refusals (for the whole
-  store); the tree's own `first_touch_total{ready}` and `first_read_seconds`. Nothing counts the
+- What is counted: the descriptors the open entries hold, their budget and the refusals, as the
+  resource manager's rows of `descriptors` (for the whole store); the tree's own `first_touch_total{ready}` and `first_read_seconds`. Nothing counts the
   packs of a tree, the packs a session read, the live sessions, or the time of an `open-pack`.
 
 ## 3. The design, layer by layer
@@ -408,7 +408,7 @@ nodes) under normal load before any other step starts.
   guide's `crates/tierstore/docs/metrics.md`, in the same pull request.
 - The report, in `docs/measurements/`, gives on each OS: the median, p90 and p99 of packs per
   session, of packs read per session, and of their ratio; the peak of `packs_held` against
-  `tierstore_cache_entries_open`; and the `open-pack` time, warm and cold.
+  `tierstore_resource_held{resource="descriptors"}`; and the `open-pack` time, warm and cold.
 
 **The gate.** Steps 2 and later are built only when both hold on Linux or on macOS:
 
@@ -417,7 +417,7 @@ nodes) under normal load before any other step starts.
    of section 4.
 2. Either the peak of `packs_held`, at 5 descriptors for each pack on Linux (an estimate: 3 for
    the entry and 2 for the view), reaches a quarter of the process's open-file limit (a guess), or
-   the Macs refuse opens (`tierstore_cache_entries_open_refused_total` rises).
+   the Macs refuse opens (`tierstore_resource_refusals_total{resource="descriptors"}` rises).
 
 If the gate fails, the report says so, and the eager open stays with whole-session admission of
 resource-budgets section 5. The latency numbers decide step 5's open on `OPEN`: if the cold

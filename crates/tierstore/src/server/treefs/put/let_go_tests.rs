@@ -2,7 +2,6 @@
 //! kernel's FORGET, and the two bounds that keep it small: the age of a directory and the most it
 //! holds.
 
-use super::bounds::Gauge;
 use super::let_go::{LET_GO_KEPT, LetGo, MOST_LET_GO};
 
 /// What the record gives back of the directory `ino`, taking it out.
@@ -13,33 +12,19 @@ fn taken(record: &mut LetGo, ino: u64) -> Option<(String, Option<u64>, bool)> {
 }
 
 /// Asserts that the record gives back a directory as it was let go of (its path, lookups and
-/// whether `mkdir` made it) once, says it was made only for its own path, and counts what it let go
-/// of in its gauge.
+/// whether `mkdir` made it) once, says it was made only for its own path, and counts the
+/// directories it holds.
 #[test]
 fn the_record_gives_back_a_directory_as_it_was_let_go_of_once() {
     let mut record = LetGo::default();
-    assert_eq!(
-        record.gauge(),
-        Gauge {
-            held: 0,
-            limit: MOST_LET_GO,
-            refused: 0
-        }
-    );
+    assert_eq!((record.held(), record.most), (0, MOST_LET_GO));
     record.note(1, ("cas/b/made", Some(2), true), 10);
     record.note(2, ("cas/b/found", None, false), 10);
     assert!(record.made(1, "cas/b/made"));
     assert!(!record.made(1, "cas/b/other"));
     assert!(!record.made(2, "cas/b/found"));
     assert!(!record.made(3, "cas/b/made"));
-    assert_eq!(
-        record.gauge(),
-        Gauge {
-            held: 2,
-            limit: MOST_LET_GO,
-            refused: 2
-        }
-    );
+    assert_eq!((record.held(), record.most), (2, MOST_LET_GO));
     assert_eq!(
         taken(&mut record, 1),
         Some(("cas/b/made".to_owned(), Some(2), true))
@@ -49,8 +34,7 @@ fn the_record_gives_back_a_directory_as_it_was_let_go_of_once() {
         taken(&mut record, 2),
         Some(("cas/b/found".to_owned(), None, false))
     );
-    assert_eq!(record.gauge().held, 0);
-    assert_eq!(record.gauge().refused, 2);
+    assert_eq!(record.held(), 0);
     assert_eq!(record.forgotten(), 0);
 }
 
@@ -116,20 +100,13 @@ fn past_the_most_it_holds_the_record_forgets_the_first_let_go_of() {
     record.note(1, ("cas/b/one", None, false), 0);
     record.note(2, ("cas/b/two", None, false), 0);
     record.note(3, ("cas/b/three", None, false), 0);
-    assert_eq!(record.gauge().held, 2);
+    assert_eq!(record.held(), 2);
     assert!(record.take(1).is_none());
     assert!(record.take(2).is_some());
     // The place of `two` is no longer its own: past the bound it is passed over.
     record.note(4, ("cas/b/four", None, false), 0);
     assert_eq!(record.forgotten(), 1);
-    assert_eq!(
-        record.gauge(),
-        Gauge {
-            held: 2,
-            limit: 2,
-            refused: 4
-        }
-    );
+    assert_eq!((record.held(), record.most), (2, 2));
     record.note(5, ("cas/b/five", None, false), 0);
     assert!(record.take(3).is_none());
     assert!(record.take(4).is_some());

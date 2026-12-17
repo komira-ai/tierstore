@@ -158,10 +158,10 @@ fn tree_reads_rows_report_budget_held_in_use() {
     assert_eq!((row.held, row.waits, row.refusals), (0, 1, 0));
 }
 
-/// Asserts that the idle trees' account is adopted, not doubled: its budget is the core's cap, what
-/// it holds is the very sum the core tells the node in its own family (which the node's page has
-/// once), none of it in use, and a tree taken out for the cap is not a refusal. Catches a second
-/// sum that drifts from the core's, idle bytes counted as in use, and evictions told as refusals.
+/// Asserts that the idle trees' account has the core's cap as its budget, holds the very sum the
+/// core last took of the idle trees, none of it in use, and that a tree taken out for the cap is
+/// not a refusal. Catches a second sum that drifts from the core's, idle bytes counted as in use,
+/// and evictions told as refusals.
 #[test]
 fn idle_tree_bytes_rows_report_budget_held_in_use() {
     let (rig, limits) = reported("tfs-limits-idle");
@@ -170,12 +170,8 @@ fn idle_tree_bytes_rows_report_budget_held_in_use() {
     assert!(core.detach("run-1").is_some());
     core.count(ino::of(1, 0));
     core.report_tree_memory();
-    let text = rig.node.metrics();
-    let want = "tierstore_fs_holder_held{mount=\"mount-1\",holder=\"idle_tree_bytes\"} ";
-    let lines: Vec<&str> = text.lines().filter(|l| l.starts_with(want)).collect();
-    assert_eq!(lines.len(), 1, "{text}");
-    let told: u64 = lines[0][want.len()..].parse().unwrap();
-    assert!(told > 0, "{text}");
+    let told = rig.core.trees.counts.idle_held.load(Ordering::Acquire);
+    assert!(told > 0);
     assert_eq!(
         numbers(&limits, Resource::IdleTreeBytes),
         (4 << 30, told, 0)
