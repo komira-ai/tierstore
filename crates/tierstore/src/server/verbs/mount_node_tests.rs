@@ -276,11 +276,11 @@ async fn each_failure_of_unmount_is_told() {
     let dir = served.placed(&at).await;
     let fake = Fake::refusing_unmount(16);
     fake.mounted_before(&dir, &at);
+    // EBUSY, in the system's words: "Device or resource busy" on Linux, "Resource busy" on macOS.
+    let busy = io::Error::from_raw_os_error(16);
     assert_eq!(
         unmount(&served.service(), &fake, &at, &mut err).await,
-        Err(format!(
-            "cannot unmount {shown}: Device or resource busy (os error 16)"
-        ))
+        Err(format!("cannot unmount {shown}: {busy}"))
     );
     assert_eq!(served.service().mount(&source_of(&at)).await.unwrap(), dir);
 

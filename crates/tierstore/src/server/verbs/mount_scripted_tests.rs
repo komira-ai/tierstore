@@ -96,9 +96,8 @@ struct Scripted {
 
 impl Scripted {
     fn start(name: &str, script: Script) -> Self {
-        let dir = TestDir::under(std::env::temp_dir(), name);
+        let (dir, socket) = scratch(name);
         std::fs::create_dir(dir.path().join("mnt")).unwrap();
-        let socket = dir.path().join("provider.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let script = Arc::new(Mutex::new(script));
         let service = MountProviderServer::new(Front(Arc::clone(&script)));

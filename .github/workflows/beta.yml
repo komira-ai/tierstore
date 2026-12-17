@@ -101,10 +101,13 @@ jobs:
             target
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
+  # The bounds, from the hosted runner's measured times: the build of the tests takes 11 to 25
+  # minutes whether or not the cache was found, and the tests 16 to 17 minutes, so the test step
+  # has 65 minutes, half again the slowest seen, and the job 10 more for the steps around it.
   beta-macos-arm64:
     if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 75
     permissions:
       contents: read
     steps:
@@ -129,9 +132,12 @@ jobs:
       - name: Give the runner the open-file limits of the farm's Macs
         run: sudo sysctl -w kern.maxfiles=491520 kern.maxfilesperproc=245760
       - name: The tests of the workspace, on macOS
+        timeout-minutes: 65
         run: cargo test --locked --workspace --features tierstore/s3 --no-fail-fast
+      # Saved also when a test failed or the test step ran out of its time (`always()`), so that
+      # the next run does not start from nothing again; the job's bound leaves the time for it.
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: ${{ github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        if: ${{ always() && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true' }}
         with:
           path: |
             ~/.cargo/registry
