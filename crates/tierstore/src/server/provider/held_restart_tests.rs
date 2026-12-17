@@ -12,7 +12,6 @@
 //! the test takes it; at a take, taken before the take begins its pass. The end of a pass is
 //! waited for by its effect, a removal that removes, never by a timer.
 
-
 #![expect(
     clippy::expect_used,
     reason = "test helpers: the module is cfg(all(test, linux)), which allow-expect-in-tests does not see"
@@ -126,14 +125,21 @@ async fn after_a_restart_every_group_of_a_placed_tree_is_held_with_no_read_and_n
     served.store.drop_unused();
     closed(&served, &other_spec(2 << 20));
     assert_eq!(removed_once_rebuilt(&served).await, 1);
-    assert!(served.store.closed_bytes() >= spec.size, "the held entry is kept");
+    assert!(
+        served.store.closed_bytes() >= spec.size,
+        "the held entry is kept"
+    );
 
     next.mount(source("js.1", 0)).await.expect("mounted");
     assert!(served.trees.at(&path).is_some(), "the session is open");
     assert_eq!(served.store.held_bytes(), spec.size, "charged once still");
 
     next.release(source("js.1", 0)).expect("released");
-    assert_eq!(served.store.held_bytes(), spec.size, "js.2 holds the session");
+    assert_eq!(
+        served.store.held_bytes(),
+        spec.size,
+        "js.2 holds the session"
+    );
     next.release(source("js.2", 0)).expect("released");
     until("the holds end with the last source", || {
         served.store.held_bytes() == 0

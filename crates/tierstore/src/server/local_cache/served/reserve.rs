@@ -90,13 +90,25 @@ pub(in crate::server) struct Held {
     _holds: (Holding, Member),
 }
 
-/// The holds of a session's holder in the store, registered among the holders an operator lists
-/// (`holders.rs`): dropped, the holder ends there ([`EntryStore::drop_holder`]), which releases
-/// each group it was the last holder of, and then leaves the registry.
+/// The holds of a session's holder in the store (or of a tree held by name, `rebuild.rs`),
+/// registered among the holders an operator lists (`holders.rs`): dropped, the holder ends there
+/// ([`EntryStore::drop_holder`]), which releases each group it was the last holder of, and then
+/// leaves the registry.
 pub(in crate::server) struct Holding {
     store: Arc<InProcStore>,
     holders: Arc<Holders>,
     holder: HolderId,
+}
+
+impl Holding {
+    /// The holds of `holder` in `store`, registered in `holders`.
+    pub(super) fn new(store: Arc<InProcStore>, holders: Arc<Holders>, holder: HolderId) -> Self {
+        Self {
+            store,
+            holders,
+            holder,
+        }
+    }
 }
 
 impl Drop for Holding {
@@ -301,11 +313,7 @@ impl ServedTrees {
         // Registered before its holds are taken, so the list never shows a hold of the session
         // as another holder's; a refused hold leaves the registry as the holding drops.
         self.holders.add(holder, *digest, self.clock.now_ms());
-        let holding = Holding {
-            store: self.store.clone(),
-            holders: self.holders.clone(),
-            holder,
-        };
+        let holding = Holding::new(self.store.clone(), self.holders.clone(), holder);
         // What the estimate over-charged (a group another holder held meanwhile) goes back now;
         // what it lacked (a group another holder let go of meanwhile) is charged within the limit.
         let _left = self

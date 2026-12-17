@@ -189,6 +189,7 @@ impl TreeStore {
             lists: Arc::default(),
             limits,
             pack_holds: Mutex::default(),
+            ended: Mutex::default(),
         });
         let store = Self { shared };
         if enabled {

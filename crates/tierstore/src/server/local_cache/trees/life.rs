@@ -83,13 +83,17 @@ impl Drop for ReadHold {
         let now = self.shared.now();
         self.shared.hold_placement(state, &self.id);
         self.shared.purge(state, now);
+        drop(guard);
+        self.shared.end_sources();
     }
 }
 
 impl Shared {
     /// Takes out of `state` the placements that nothing holds any longer, and then the trees that
     /// nothing reaches; gives how many of each. A store that may not change the directory takes
-    /// nothing away. The holds of the placements taken away on their packs end (`named.rs`).
+    /// nothing away. The holds of the placements taken away on their packs end (`named.rs`), and
+    /// the sources at the paths of those whose lease ended are kept for the read path to end once
+    /// the caller has dropped the lock ([`Shared::end_sources`]).
     pub(super) fn purge(&self, state: &mut State, now: u64) -> SweepReport {
         if !self.writable(state) {
             return SweepReport::default();
@@ -116,13 +120,17 @@ impl Shared {
         }
     }
 
-    /// Takes the locations and the file of `placement` away, if it was not released already.
+    /// Takes the locations and the file of `placement` away, if it was not released already: its
+    /// lease ended. Its paths under the mount are kept for the read path ([`Shared::end_sources`]).
     fn forget_placement(&self, state: &mut State, placement: &Placement) {
         if placement.released {
             return;
         }
         for location in &placement.locations {
             state.table.remove(&location.key());
+            if let Location::Fs { path } = location {
+                locked(&self.ended).push(path.clone());
+            }
         }
         let _ = std::fs::remove_file(placement_file(&self.root, &placement.id));
     }
@@ -134,7 +142,10 @@ impl TreeStore {
     pub fn sweep(&self) -> SweepReport {
         let mut guard = self.shared.lock();
         let now = self.shared.now();
-        self.shared.purge(&mut guard, now)
+        let swept = self.shared.purge(&mut guard, now);
+        drop(guard);
+        self.shared.end_sources();
+        swept
     }
 
     /// Removes the locations of the placement: its keys and paths stop appearing at once. It lasts
@@ -184,6 +195,8 @@ impl TreeStore {
         let _ = std::fs::remove_file(placement_file(&shared.root, id));
         shared.hold_placement(state, id);
         shared.purge(state, now);
+        drop(guard);
+        shared.end_sources();
         Ok(())
     }
 
@@ -244,6 +257,8 @@ impl TreeStore {
         let now = self.shared.now();
         self.shared.hold_placement(state, id);
         self.shared.purge(state, now);
+        drop(guard);
+        self.shared.end_sources();
         was
     }
 

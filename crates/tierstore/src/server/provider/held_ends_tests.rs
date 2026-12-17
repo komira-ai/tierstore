@@ -6,7 +6,6 @@
 //! the source holds it, ends the source, and checks that the same eviction now punches its cells.
 //! The lease is moved on the cache's injected clock; no test sleeps.
 
-
 #![expect(
     clippy::expect_used,
     reason = "test helpers: the module is cfg(all(test, linux)), which allow-expect-in-tests does not see"
@@ -161,3 +160,20 @@ async fn the_hand_over_at_ready_ends_the_holds_of_every_session() {
     assert_eq!(served.store.held_bytes(), 0);
 }
 
+/// Asserts that the read path ends a source whose placement's lease ended only if no placement is
+/// at its path again (a new preparation of the source made meanwhile keeps it, and its holds);
+/// once it ends the source, it no longer serves it. Catches an end of a lease that releases the
+/// source a new placement at the same path holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_end_of_a_lease_keeps_a_source_placed_again_at_its_path() {
+    let name = "prov-ends-again";
+    let (rig, served) = roomy(name).await;
+    let spec = held_and_filled(&rig, &served, name).await;
+    let path = Rig::place_of("js.1", 0);
+    assert!(!served.trees.end_source(&path, || false), "placed again");
+    assert!(served.trees.holds(&path));
+    assert_eq!(served.store.held_bytes(), spec.size);
+    assert!(served.trees.end_source(&path, || true));
+    assert!(!served.trees.holds(&path));
+    assert!(!served.trees.end_source(&path, || true), "ended once");
+}

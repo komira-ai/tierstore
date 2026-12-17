@@ -513,6 +513,12 @@ pub(super) async fn serve_front(
     #[cfg(target_os = "linux")]
     let mut stop: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(stop);
     let limits = super::runtime::limits::manager();
+    // A node with a mount provider (which has a tree store) rebuilds the holds of the trees
+    // placed before it in the read path: nothing is removed or evicted until its first pass has
+    // ended (`local_cache/served/rebuild.rs`).
+    if let (Some(_), Some(_), Some(served)) = (fronts.provider, &fronts.trees, cache.served()) {
+        served.rebuild_ahead();
+    }
     let trees = fronts
         .trees
         .map(|trees| TreeStore::open_with(cache.clone(), trees, limits.clone()))
