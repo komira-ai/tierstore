@@ -838,10 +838,12 @@ async fn a_bind_that_cannot_be_removed_keeps_the_source() {
     let node = served.node(Duration::from_secs(3600));
     let said = mounting(&node, id, &at, &fake, &steps, stop).await;
     let shown = at.display();
+    // EBUSY, in the system's words: "Device or resource busy" on Linux, "Resource busy" on macOS.
+    let busy = io::Error::from_raw_os_error(16);
     assert_eq!(
         said.done,
         Err(format!(
-            "cannot unmount {shown}: Device or resource busy (os error 16); the tree is kept until `tierstore unmount {shown}` releases it"
+            "cannot unmount {shown}: {busy}; the tree is kept until `tierstore unmount {shown}` releases it"
         ))
     );
     assert_eq!(
@@ -858,7 +860,7 @@ async fn a_bind_that_cannot_be_removed_keeps_the_source() {
     assert_eq!(
         said.done,
         Err(format!(
-            "cannot read the mount table: Input/output error (os error 5); cannot unmount {shown}: Device or resource busy (os error 16); the tree is kept until `tierstore unmount {shown}` releases it"
+            "cannot read the mount table: Input/output error (os error 5); cannot unmount {shown}: {busy}; the tree is kept until `tierstore unmount {shown}` releases it"
         ))
     );
     assert_eq!(
