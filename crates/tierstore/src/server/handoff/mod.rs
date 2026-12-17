@@ -83,6 +83,7 @@
 //! The same code runs on Linux and macOS: `SCM_RIGHTS` and Unix sockets are POSIX.
 
 mod exec;
+pub(crate) mod limits;
 mod mount;
 mod offer;
 mod sessions;
@@ -115,7 +116,7 @@ pub(crate) use take::offered;
 pub(crate) use take::take_service;
 pub(crate) use take::{Ask, Inherited, Offered, Ready, Want, offered_with, take};
 pub(crate) use turn::{Turn, end as end_turn};
-pub(crate) use written::{Predecessor, follow};
+pub(crate) use written::Predecessor;
 
 /// What an instance is told to do about a hand-off: where the control socket is, and how long a
 /// taker waits for the running instance.

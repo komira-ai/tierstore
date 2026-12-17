@@ -7,6 +7,7 @@ mod job;
 mod lease;
 mod list;
 mod noted;
+mod overlap;
 mod pool;
 mod queue;
 mod queue_edges;
