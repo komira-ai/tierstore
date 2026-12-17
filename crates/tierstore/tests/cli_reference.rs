@@ -136,6 +136,8 @@ fn cli_reference_lists_every_subcommand() {
             "tree put",
             "tree delete",
             "tree gc",
+            "mount",
+            "unmount",
             "outbox",
             "outbox list",
             "outbox drop",
