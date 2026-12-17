@@ -99,7 +99,7 @@ impl Mounter for System {
     fn bind(&self, from: &Path, at: &Path) -> io::Result<()> {
         use rustix::mount::{MountFlags, UnmountFlags, mount_bind, mount_remount, unmount};
         let flags = MountFlags::BIND | MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV;
-        let bind = || mount_bind(from, at);
+        let bind = || mount_bind(from.join("dir"), at);
         let remount = || mount_remount(at, flags, "");
         let detach = || unmount(at, UnmountFlags::DETACH);
         Ok(read_only_bind(bind, remount, detach)?)

@@ -236,6 +236,18 @@ jobs:
       # so a test that runs one installs its own.
       - name: Run every test under coverage
         run: cargo "+$COVERAGE_TOOLCHAIN" llvm-cov nextest --workspace --features tierstore/s3 --locked --branch --no-report --no-fail-fast
+      # The bind mount of `tierstore mount` and `tierstore unmount`
+      # (crates/tierstore/tests/mount_verb_integration.rs), which needs root and /dev/fuse, so it
+      # is `#[ignore]`d in the run above: this step runs that test binary alone, as root, with
+      # `sudo -E` as Cargo's runner of test binaries. The build is the one of the step above, made
+      # by the runner's user with the same flags, so nothing is built again and nothing is built
+      # as root; root runs only the test (and the `tierstore` it starts), whose coverage profiles
+      # the report below merges. The test fails, saying why, where it is not root or there is no
+      # /dev/fuse.
+      - name: Run the mount verb's bind mount test as root
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+        run: cargo "+$COVERAGE_TOOLCHAIN" llvm-cov nextest --workspace --features tierstore/s3 --locked --branch --no-report --run-ignored only -E 'package(tierstore) & binary(mount_verb_integration)'
       - name: Report
         env:
           LLVM_COV_FLAGS: -skip-functions
