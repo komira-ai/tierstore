@@ -2,6 +2,9 @@
 //! a run of each verb as the binary runs it.
 
 use super::*;
+use crate::server::config::{Host, PerRun, Settings};
+use crate::server::config_load::content::content_addressed_of;
+use crate::server::treefs::{Database, Found};
 
 /// A cache node's file whose mount provider listens on `socket`, with `trees` in its `[trees]`.
 fn node_text(socket: &Path, trees: &str) -> String {
@@ -294,4 +297,73 @@ async fn each_failure_of_unmount_is_told() {
     );
     served.assert_released(&at).await;
     served.stop().await;
+}
+
+/// The example node file the packages ship, `packaging/config.toml`: the file an operator places
+/// as `/etc/tierstore/config.toml`, which the verbs read when they are given no `--config` on
+/// Linux.
+const PACKAGED: &str = include_str!("../../../../../packaging/config.toml");
+
+/// The names of a host with the account the packages make (`packaging/tierstore.conf`): a user and
+/// a group named `tierstore`, id 990 here; every other name is unknown.
+fn with_the_account(_database: Database, name: &str) -> Found {
+    Ok((name == "tierstore").then_some(990))
+}
+
+/// The settings of the packaged node file, loaded as a start loads it on a host with the account.
+fn packaged() -> Settings {
+    let run = PerRun {
+        host: Host {
+            names: with_the_account,
+            ..Host::SYSTEM
+        },
+        ..DEFAULTS
+    };
+    settings_from_text(PACKAGED, run).unwrap()
+}
+
+/// Asserts that the packaged node file, placed as the file the verbs read by default, gives them
+/// the mount service: the socket of its `mount-provider` interface is
+/// `/var/lib/tierstore/provider.sock` (in the state directory of the packages' unit, and the socket
+/// jobscheduler's agent is given), the lease is the default `trees.ttl_max` of 24 hours, and the
+/// folder is `.tierstore/`. Catches an example that is a storage node, or a cache node with no
+/// `mount-provider` interface, with either of which `tierstore mount` with no `--config` is
+/// refused with `no mount service: /etc/tierstore/config.toml has no mount-provider interface`.
+#[test]
+fn the_packaged_node_file_has_the_mount_service_the_verbs_read_by_default() {
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        super::super::config_path(None),
+        PathBuf::from("/etc/tierstore/config.toml")
+    );
+    let folder = content_addressed_of(PACKAGED).unwrap();
+    let file = super::super::config_path(None);
+    let wanted = Node {
+        socket: PathBuf::from("/var/lib/tierstore/provider.sock"),
+        ttl_max: Duration::from_secs(24 * 3600),
+        folder: ContentAddressed::new(".tierstore/", ContentHash::Sha256).unwrap(),
+    };
+    assert_eq!(Node::of(&file, packaged(), folder), Ok(wanted));
+}
+
+/// Asserts that the packaged node file serves the trees its mount service answers and takes the
+/// writes of `tierstore tree put`: it is a cache node whose `fs` interface this process serves at
+/// `/run/tierstore/fs`, the mount the provider answers under, owned by the account (its control
+/// socket of the account's group, every entry reported as the account's user and group), and
+/// whose cache takes writes and sends them to the upstream. Catches an `fs` interface left out (the
+/// provider would answer every `Prepare` and `Mount` `UNAVAILABLE`, and the load refuses that file),
+/// a provider under another mount than the one served, and a read cache, which refuses every put
+/// of `tree put` through the node's S3 front with 403.
+#[test]
+fn the_packaged_node_file_serves_its_trees_and_takes_the_writes_of_tree_put() {
+    let Settings::Cache(cache) = packaged() else {
+        panic!("the packaged node file is not a cache node's");
+    };
+    let provider = cache.provider.as_ref().expect("a mount-provider interface");
+    let fs = cache.fs.as_ref().expect("an fs interface");
+    assert!(provider.served);
+    assert_eq!(fs.mountpoint, PathBuf::from("/run/tierstore/fs"));
+    assert_eq!(provider.mountpoint, fs.mountpoint);
+    assert_eq!((fs.client_group, fs.owner), (990, (990, 990)));
+    assert!(cache.cache.write_through);
 }

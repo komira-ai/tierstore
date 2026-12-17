@@ -32,7 +32,7 @@ use tokio::net::UnixStream;
 
 use crate::clock::Stopwatch;
 pub use crate::config::Tuning;
-use crate::config::{FRONT_KEY, Node, Paths, free_port};
+use crate::config::{FRONT_KEY, Node, Paths};
 use crate::during::calls::Marker;
 use crate::farm;
 use crate::held::{self, Held};
@@ -41,6 +41,7 @@ use crate::job::{Job, Seen};
 use crate::manager::{self, Manager};
 use crate::metrics::Gauges;
 use crate::os::{self, OsError, Process};
+use crate::port::Lent;
 use crate::provider::{Bounds, Provider, Refusal};
 use crate::rig::{Call, Reply, Rig, Switch, Target};
 use crate::tree::{Tree, TreeFault};
@@ -195,6 +196,9 @@ pub struct Live {
     bucket: &'static str,
     job: Vec<OsString>,
     held: Vec<Held>,
+    /// The ports the rig named to the programs it started, held for as long as it lives
+    /// ([`crate::port`]): the S3 port of a switch's units and the ports of a SeaweedFS.
+    _ports: Vec<Lent>,
     /// The load on the mount and the reading of the units' logs (`crate::during::Loads`).
     during: loads::State,
 }
@@ -240,13 +244,13 @@ impl Live {
                 .arg(setup.answer_delay_ms.to_string());
         }
         let weed = setup.ownership.as_ref().and_then(|own| own.weed.clone());
-        let (upstream, upstream_address) = match weed {
+        let (upstream, upstream_address, mut ports) = match weed {
             Some(weed) => owner::start_weed(&weed, &setup.dir, &paths.logs).await?,
             None => {
                 let fake = Process::start(fake, "fake-s3", &paths.logs, START_WAIT)
                     .map_err(|e| e.to_string())?;
                 let address = fake.listen().to_owned();
-                (fake, address)
+                (fake, address, Vec::new())
             }
         };
         let cache = match (&setup.small_disk, setup.farm) {
@@ -254,7 +258,16 @@ impl Live {
             (Some(disk), false) => disk.join("cache"),
             (None, false) => setup.dir.join("cache"),
         };
-        let s3_port = if setup.switching { free_port()? } else { 0 };
+        // The units of a switch bind the S3 port one after another, so it is named in the node file
+        // and held for as long as the rig lives.
+        let s3_port = if setup.switching {
+            let lent = Lent::new()?;
+            let port = lent.port();
+            ports.push(lent);
+            port
+        } else {
+            0
+        };
         let node = Node {
             cache: cache.clone(),
             budget_mib: setup.budget_mib,
@@ -310,6 +323,7 @@ impl Live {
             bucket: if setup.farm { farm::BUCKET } else { "cas" },
             job: setup.job,
             held: Vec::new(),
+            _ports: ports,
             during: loads::State::default(),
         };
         live.start_node().await?;
@@ -608,6 +622,14 @@ impl Live {
             self.units[self.current].process.as_ref().map(Process::pid),
             self.upstream.pid(),
         )
+    }
+
+    /// The standard error of the node's unit now, which each of its starts appends to.
+    #[must_use]
+    pub fn node_log(&self) -> PathBuf {
+        self.paths
+            .logs
+            .join(format!("{}.err", self.units[self.current].name))
     }
 
     /// The first line of the node's start (its version and addresses), empty while it is not

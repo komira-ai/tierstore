@@ -1,0 +1,45 @@
+# The configuration of a storage node for tierstore.service, the unit placed by hand, which runs
+# it as /etc/tierstore/config.toml, root:tierstore, mode 0640. That unit's hardening
+# (ProtectSystem=strict, no capability) leaves no writable cache directory and no FUSE mount, so it
+# serves a storage node: an S3 front over a hot and a cold tier of S3 stores. The packages' example,
+# config.toml beside this file, is a cache node's with the file system and the mount service, which
+# the template tierstore@.service runs. crates/tierstore/docs/configuration.md says what every key
+# does.
+#
+# Edit before use: the address of the s3 interface (192.0.2.10 is a documentation address), the
+# proxy id (keep it across restarts, and give each process over the same tiers one of its own), the
+# buckets, the endpoints (http://host[:port], no path) and the hot tier's budget (the bytes it is
+# meant to hold).
+#
+# The key files are owned by the account of the unit (User=), mode 0600; the process refuses one
+# that its group or others can read. The file holds no secret, only their paths.
+
+[[interface]]
+type   = "s3"
+params = { addresses = ["192.0.2.10:9000"] }
+
+[server]
+proxy_id            = "tierstore-1"
+bucket              = "tierstore"
+access_key_file     = "/etc/tierstore/access.key"
+read_only_key_files = ["/etc/tierstore/daemons.key"]
+
+[hot_store]
+kind             = "s3"
+bucket           = "tierstore-hot"
+endpoint         = "http://s3-hot.example:9000"
+credentials_file = "/etc/tierstore/hot.credentials"
+budget           = "1TiB"
+
+[cold_store]
+kind             = "s3"
+bucket           = "tierstore-cold"
+endpoint         = "http://s3-cold.example:9000"
+credentials_file = "/etc/tierstore/cold.credentials"
+
+# The folder tierstore stores its trees in by the content hash of their bytes
+# (crates/tierstore/docs/configuration.md, `[content_addressed]`): a private folder for a new
+# install. A file without the table means "cas/", the folder of the nodes installed before it.
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"

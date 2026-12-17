@@ -1,21 +1,31 @@
 //! The gauges of a node's `/metricz` (the Prometheus text format) that say how full its
 //! preparations, its sources and its pool of blocking threads are, each but the preparations beside
 //! the limit the node shows for it: what the case of a stalled upstream samples during the stall,
-//! and waits on after it.
+//! and waits on after it. The sources are the resource manager's row of the resource `sources`
+//! (`tierstore_resource_held` and, as its limit, `tierstore_resource_budget`); a name that has
+//! labels is read as that one series, a name without is the sum of its series.
 
 /// The preparations under way.
 pub(crate) const PREPARING: &str = "tierstore_provider_preparing";
 
-/// The sources the provider holds.
-pub(crate) const SOURCES: &str = "tierstore_provider_sources";
+/// The sources the provider holds: the series of the resource `sources` in
+/// `tierstore_resource_held`.
+pub(crate) const SOURCES: &str = "tierstore_resource_held{resource=\"sources\"}";
+
+/// The most sources the provider holds: the series of the resource `sources` in
+/// `tierstore_resource_budget`.
+pub(crate) const SOURCES_LIMIT: &str = "tierstore_resource_budget{resource=\"sources\"}";
 
 /// The threads of the node's pool of blocking threads.
 pub(crate) const BLOCKING_THREADS: &str = "tierstore_blocking_threads";
 
-/// The gauges a node shows beside a limit of its own, each named `<gauge>_limit`, in the order a
-/// report names them. The preparations are not among them: a node admits them by the bytes of
-/// their lists, not by a count, and shows no limit of their number.
-pub(crate) const BOUNDED: [&str; 2] = [SOURCES, BLOCKING_THREADS];
+/// The gauges a node shows beside a limit of its own, each with the series of its limit, in the
+/// order a report names them. The preparations are not among them: a node admits them by the bytes
+/// of their lists, not by a count, and shows no limit of their number.
+pub(crate) const BOUNDED: [(&str, &str); 2] = [
+    (SOURCES, SOURCES_LIMIT),
+    (BLOCKING_THREADS, "tierstore_blocking_threads_limit"),
+];
 
 /// A gauge and the limit the node shows for it; either is none when the text does not have it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -41,9 +51,9 @@ impl Gauges {
     pub fn of(text: &str) -> Self {
         Self {
             preparing: value(text, PREPARING),
-            bounded: BOUNDED.map(|name| Bounded {
+            bounded: BOUNDED.map(|(name, limit)| Bounded {
                 value: value(text, name),
-                limit: value(text, &format!("{name}_limit")),
+                limit: value(text, limit),
             }),
         }
     }
@@ -76,21 +86,23 @@ impl Gauges {
         BOUNDED
             .iter()
             .zip(self.bounded)
-            .filter_map(|(name, bounded)| match (bounded.value, bounded.limit) {
-                (Some(value), Some(limit)) if value > limit => {
-                    Some(format!("{name} {value}, over its limit {limit}"))
-                }
-                (Some(_), Some(_)) => None,
-                (None, _) => Some(format!("{name} not shown")),
-                (Some(_), None) => Some(format!("{name}_limit not shown")),
-            })
+            .filter_map(
+                |((name, limit), bounded)| match (bounded.value, bounded.limit) {
+                    (Some(value), Some(limit)) if value > limit => {
+                        Some(format!("{name} {value}, over its limit {limit}"))
+                    }
+                    (Some(_), Some(_)) => None,
+                    (None, _) => Some(format!("{name} not shown")),
+                    (Some(_), None) => Some(format!("{limit} not shown")),
+                },
+            )
             .collect()
     }
 
     /// The gauge of [`BOUNDED`] named `name`, if the node shows it.
     #[must_use]
     pub fn bounded(&self, name: &str) -> Option<u64> {
-        let at = BOUNDED.iter().position(|bounded| *bounded == name)?;
+        let at = BOUNDED.iter().position(|(bounded, _)| *bounded == name)?;
         self.bounded[at].value
     }
 }
@@ -136,12 +148,17 @@ pub fn peer_reads_of(text: &str) -> Option<PeerReads> {
     })
 }
 
-/// The sum of the series of the metric `name` in `text`, rounded down; none when it has none.
+/// The sum of the series of the metric `name` in `text`, rounded down; none when it has none. A
+/// `name` with labels (`metric{label="value"}`) is the one series that has exactly them.
 fn value(text: &str, name: &str) -> Option<u64> {
     let series = text.lines().filter(|line| !line.starts_with('#'));
     let values = series.filter_map(|line| {
-        let (metric, rest) = line.split_once([' ', '{'])?;
-        let number = rest.rsplit(' ').next()?;
+        let (key, number) = line.rsplit_once(' ')?;
+        let metric = if name.contains('{') {
+            key
+        } else {
+            key.split_once('{').map_or(key, |(metric, _)| metric)
+        };
         (metric == name)
             .then(|| number.parse::<f64>().ok())
             .flatten()

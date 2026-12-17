@@ -1,9 +1,11 @@
 //! The bounds of the OCI front at and past their limits: an upload holds at most
 //! `MAX_UPLOAD_CHUNKS` chunks, and a call of the store that a client's leaving would not end
-//! takes one of the detached slots. Each gauge is read from the text of the front's counters.
+//! takes one of the detached slots. The chunk counts are read from the text of the front's
+//! counters, the detached slots from the resource manager's row.
 
 use bytes::Bytes;
 use hyper::{Method, StatusCode};
+use tierstore_limits::{Manager, Resource};
 
 use super::bounds::MAX_UPLOAD_CHUNKS;
 use super::push_tests::{Rig, digest_of, full};
@@ -73,21 +75,21 @@ async fn a_chunk_past_the_most_an_upload_holds_is_refused_and_the_upload_can_be_
 }
 
 /// Asserts that a chunk and a monolithic upload that find every detached slot taken are answered
-/// 503 `UNAVAILABLE` with `Retry-After`, store nothing, and are counted; that the slots taken stay
-/// at the limit; and that once a slot is free a chunk is taken and gives the slot back.
+/// 503 `UNAVAILABLE` with `Retry-After`, store nothing, and are counted in the detached slots' row
+/// of the resource manager; that the slots held stay at the limit; and that once a slot is free a
+/// chunk is taken and gives the slot back.
 #[tokio::test]
 async fn a_push_over_the_detached_slots_is_refused_before_it_stores() {
     let rig = Rig::new();
     let id = rig.begin().await;
     let session = Rig::session(&id);
+    let manager = Manager::unlimited();
+    rig.metrics.bounds.slots.report_to(&manager);
+    let row = || manager.row(Resource::DetachedSlots);
     let mut held: Vec<_> = (0..MAX_DETACHED)
         .map(|_| rig.metrics.bounds.slots.take().expect("a free slot"))
         .collect();
-    assert!(shows(
-        &rig,
-        "tierstore_oci_detached_in_flight",
-        MAX_DETACHED
-    ));
+    assert_eq!(row().held, MAX_DETACHED as u64);
 
     let chunk = rig.ask(Method::PATCH, &session, &[], full(b"ab")).await;
     chunk.assert_error(StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE");
@@ -98,20 +100,12 @@ async fn a_push_over_the_detached_slots_is_refused_before_it_stores() {
     assert_eq!(whole.header("retry-after"), "1");
     assert_eq!(rig.staged().await.len(), 1, "only the session's begin");
     assert!(rig.blob(&digest_of(b"ab")).await.is_none());
-    assert!(shows(
-        &rig,
-        "tierstore_oci_detached_in_flight",
-        MAX_DETACHED
-    ));
-    assert!(shows(&rig, "tierstore_oci_detached_refused_total", 2));
+    assert_eq!(row().held, MAX_DETACHED as u64);
+    assert_eq!(row().refusals, 2);
 
     held.pop();
     let taken = rig.ask(Method::PATCH, &session, &[], full(b"ab")).await;
     assert_eq!(taken.status, StatusCode::ACCEPTED, "{}", taken.text());
-    assert!(shows(
-        &rig,
-        "tierstore_oci_detached_in_flight",
-        MAX_DETACHED - 1
-    ));
-    assert!(shows(&rig, "tierstore_oci_detached_refused_total", 2));
+    assert_eq!(row().held, MAX_DETACHED as u64 - 1);
+    assert_eq!(row().refusals, 2);
 }

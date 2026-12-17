@@ -27,8 +27,8 @@ use tokio::sync::Mutex;
 
 use crate::backend::{part_page, upload_page};
 use crate::{
-    Backend, ByteRange, Error, Listed, Meta, OpenUpload, Opened, PartBody, PutAnswer, ReadBody,
-    Span, Staged, UploadedPart, UploadsAfter, Window,
+    Backend, ByteRange, Error, Listed, Meta, OpenUpload, Opened, PartBody, PutAnswer, PutClaim,
+    ReadBody, Span, Staged, UploadedPart, UploadsAfter, Window,
 };
 
 #[path = "dir_commit.rs"]
@@ -127,6 +127,12 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 /// - A replacement of a held body ([`Backend::put_if_match`]) writes and syncs its temporary file
 ///   before it takes the locks, and holds them only for the tag check, the rename and the sync of
 ///   the directory.
+/// - A plain put ([`Backend::put_stream_replacing`], S3's `PUT` with no condition) replaces: it
+///   writes and syncs its temporary file as a streamed replacement does, and then, under the
+///   locks of [`Backend::put_if_match`] but with no tag to check, moves the file to the name,
+///   over the object if there is one, and syncs the directory. Its answer has the content tag.
+///   The completion of an upload with no condition ([`Backend::complete_upload_replacing`])
+///   does the same with the joined parts, and removes the upload.
 /// - A streamed read ([`Backend::get_stream`]) opens the file once and reads the range in chunks of
 ///   at most 64 KiB as they are asked for, so that a reader holds one chunk and not the object;
 ///   a replacement or a delete of the name meanwhile leaves it on the file it opened. A read with
@@ -156,8 +162,9 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 /// because a release already wrote its objects under it.
 ///
 /// The backend counts on being the only writer of its directory but for other backends over the
-/// same directory (several proxies over one cold directory are fine: every change is atomic and
-/// create-only, and the temporary files of two backends never have one name, since a name holds
+/// same directory (several proxies over one cold directory are fine: every change is atomic, a
+/// create-only put never replaces, a plain put or completion replaces and two of one key leave the
+/// last rename, and the temporary files of two backends never have one name, since a name holds
 /// the process id, the time the backend was opened and its number in the process);
 /// [`Backend::put_if_match`] and [`Backend::delete_if_match`] are atomic among the calls of one
 /// backend only, but for the keys under `_entries/`, and so is the replacement of a part by
@@ -676,8 +683,36 @@ impl Backend for DirBackend {
         let (temp, tag) = commit::stage(temp, header(key), &mut body).await?;
         let _entry = self.entry_lock(key).await?;
         let _replacing = self.replacing.lock().await;
-        self.install(temp, key, etag).await?;
+        self.install(temp, key, Some(etag)).await?;
         Ok(hex::encode(tag))
+    }
+
+    /// A plain put, which replaces: the chunks are written to a temporary file as they arrive,
+    /// outside the lock, as for [`Backend::put_stream_if_match`]; then, under the same locks, the
+    /// file is moved to the name, over the object's file if the key has one, and the directory
+    /// is synced. A key the previous release made under `_entries/` is written in place, as a
+    /// replacement by the tag writes it. The answer has the tag, as
+    /// [`Backend::put_stream_answered`]'s has. A body that fails and a call that is dropped half
+    /// way remove the temporary file and leave the object as it was. `claim` is not looked at: the
+    /// body is always written.
+    async fn put_stream_replacing(
+        &self,
+        key: &str,
+        _len: Option<u64>,
+        mut body: PartBody<'_>,
+        _claim: &PutClaim,
+    ) -> Result<Option<PutAnswer>, Error> {
+        self.path(key)?;
+        let temp = Scratch(self.temp(&self.root));
+        let (temp, tag) = commit::stage(temp, header(key), &mut body).await?;
+        let _entry = self.entry_lock(key).await?;
+        let _replacing = self.replacing.lock().await;
+        self.install(temp, key, None).await?;
+        let tag = hex::encode(tag);
+        Ok(Some(PutAnswer {
+            tag,
+            modified: None,
+        }))
     }
 
     async fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Bytes, Error> {
@@ -838,7 +873,29 @@ impl Backend for DirBackend {
         let tag = join_files(&temp.0, &header(key), &files, self.copy_chunk).await?;
         let _entry = self.entry_lock(key).await?;
         let _replacing = self.replacing.lock().await;
-        self.install(temp, key, etag).await?;
+        self.install(temp, key, Some(etag)).await?;
+        let _ = fs::remove_dir_all(&dir).await;
+        Ok(hex::encode(tag))
+    }
+
+    /// The completion with no condition, which replaces: the parts are joined into a temporary
+    /// file outside the lock, as [`Backend::complete_upload_if_match`] joins them; then, under the
+    /// same locks but with no tag to check, the file is moved to the name, over the object's file
+    /// if the key has one, and the upload is removed. A part that is not stored leaves the object
+    /// and the upload as they were and removes the temporary file.
+    async fn complete_upload_replacing(
+        &self,
+        key: &str,
+        id: &str,
+        parts: &[(u32, String)],
+    ) -> Result<String, Error> {
+        let dir = self.upload_dir(key, id).await?;
+        let files = named_part_files(&dir, parts).await?;
+        let temp = Scratch(self.temp(&self.root));
+        let tag = join_files(&temp.0, &header(key), &files, self.copy_chunk).await?;
+        let _entry = self.entry_lock(key).await?;
+        let _replacing = self.replacing.lock().await;
+        self.install(temp, key, None).await?;
         let _ = fs::remove_dir_all(&dir).await;
         Ok(hex::encode(tag))
     }
@@ -904,6 +961,10 @@ impl Backend for DirBackend {
 #[cfg(test)]
 #[path = "dir_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "dir_replace_tests.rs"]
+mod replace_tests;
 
 #[cfg(test)]
 #[path = "dir_stage_tests.rs"]

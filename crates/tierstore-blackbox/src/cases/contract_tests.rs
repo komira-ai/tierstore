@@ -602,9 +602,9 @@ async fn t3_fails_a_node_that_does_not_show_its_bounds() {
         out.failures,
         [
             "under the stall: tierstore_blocking_threads not shown",
-            "under the stall: tierstore_provider_sources not shown",
-            "tierstore_provider_sources not shown",
-            "after the Releases: tierstore_provider_sources not shown",
+            "under the stall: tierstore_resource_held{resource=\"sources\"} not shown",
+            "tierstore_resource_held{resource=\"sources\"} not shown",
+            "after the Releases: tierstore_resource_held{resource=\"sources\"} not shown",
             "after the Releases: tierstore_blocking_threads not shown",
         ]
     );
@@ -616,9 +616,10 @@ async fn t3_fails_a_node_that_keeps_its_sources_after_the_releases() {
     let mut model = Model::healthy();
     model.release_keeps_place = true;
     let out = against(Case::Stall, &mut model).await;
+    let failure =
+        "tierstore_resource_held{resource=\"sources\"} 1024 once every source was released";
     assert!(
-        out.failures
-            .contains(&"tierstore_provider_sources 1024 once every source was released".to_owned()),
+        out.failures.contains(&failure.to_owned()),
         "{:?}",
         out.failures
     );

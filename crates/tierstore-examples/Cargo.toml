@@ -17,8 +17,9 @@ description = "The runner of the examples in examples/: starts tierstore on a fr
 clap.workspace = true
 # The S3 client the `objects` check lists the bucket with, through tierstore's own front.
 objstore-s3.workspace = true
-# SIGTERM to the tierstore the runner started, so that it drains and exits.
-rustix = { workspace = true, features = ["process"] }
+# SIGTERM to the tierstore the runner started, so that it drains and exits; the sockets that hold
+# the ports of `${port:NAME}` until the run has ended (`port`).
+rustix = { workspace = true, features = ["net", "process"] }
 serde.workspace = true
 # The JSON a client writes (sccache's statistics), read by the `json` check.
 serde_json.workspace = true

@@ -2,6 +2,7 @@
 //! holding every rank after it until the deadline.
 
 use futures::StreamExt as _;
+use tierstore_testkit::port::dead_addr;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 
@@ -190,9 +191,8 @@ async fn any_other_answer_is_a_failed_ask() {
     let garbage = fake("not http at all\r\n\r\n").await;
     assert!(asked(&garbage, false, None).await.is_err());
 
-    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let at = closed.local_addr().unwrap().to_string();
-    drop(closed);
+    // A port held for the whole test binary, so that no other test's listener answers on it.
+    let at = dead_addr().to_string();
     let why = asked(&at, false, None).await.err().unwrap();
     assert!(why.starts_with("connecting: "), "{why}");
 }

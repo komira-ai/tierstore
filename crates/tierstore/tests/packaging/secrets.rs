@@ -22,10 +22,11 @@ fn secret_keys(table: &toml::Table, found: &mut Vec<String>) {
     }
 }
 
-/// Asserts that no flag of `words` speaks of a secret, and that the keys of the file `name`
-/// that do are the four that name a file (`_file` or `_files`): the full key, the read-only
-/// keys and the credentials of the two tiers.
-pub fn assert_no_secret_in_the_flags_or_the_file(words: &[String], file: &str) {
+/// Asserts that no flag of `words` speaks of a secret, and that the keys of the file `file`
+/// that do are `files` keys, each of which names a file (`_file` or `_files`): for a storage node
+/// the four of the full key, the read-only keys and the credentials of the two tiers; for a cache
+/// node the three of the full key, the read-only keys and the upstream's credentials.
+pub fn assert_no_secret_in_the_flags_or_the_file(words: &[String], file: &str, files: usize) {
     for flag in words.iter().filter(|word| word.starts_with("--")) {
         assert!(
             !SECRET_WORDS.iter().any(|secret| flag.contains(secret)),
@@ -35,7 +36,7 @@ pub fn assert_no_secret_in_the_flags_or_the_file(words: &[String], file: &str) {
     let file: toml::Table = file.parse().expect("TOML");
     let mut keys = Vec::new();
     secret_keys(&file, &mut keys);
-    assert_eq!(keys.len(), 4, "{keys:?}");
+    assert_eq!(keys.len(), files, "{keys:?}");
     for key in keys {
         assert!(
             key.ends_with("_file") || key.ends_with("_files"),

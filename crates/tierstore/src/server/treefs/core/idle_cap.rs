@@ -1,6 +1,5 @@
 //! The bound on the trees in memory that no run holds (`MOST_IDLE_TREE_BYTES`), and what the
-//! mount tells the node of it, of the trees in memory and of the bound of a tree's spans
-//! (`core/loaded.rs`).
+//! mount tells the node of the trees in memory and of the trees a lookup attached.
 //!
 //! A tree is *idle* here when no run has it attached and no request is in flight on it: the map of
 //! the trees and the look hold it, and at most a lookup's attachment (an implicit one,
@@ -37,7 +36,6 @@ use crate::tree_manifest::TreeDigest;
 
 use super::super::attach::Failure;
 use super::implicit::ended_with;
-use super::loaded::MOST_SPANS;
 use super::memory::Gone;
 use super::{Core, Loaded, locked};
 
@@ -61,16 +59,12 @@ pub(super) struct Trimmed<'a> {
 /// What the trees in memory hold, as the mount tells the node.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct TreeMemory {
-    /// The bytes of the idle trees.
-    idle: u64,
     /// The bytes of those of them that only a lookup attached.
     implicit: u64,
     /// The trees in memory.
     trees: usize,
     /// The bytes of every tree in memory.
     bytes: u64,
-    /// The most spans any tree holds.
-    spans: usize,
 }
 
 impl Core {
@@ -230,7 +224,8 @@ impl Core {
         self.finish_trim(trimmed)
     }
 
-    /// What the trees in memory hold now.
+    /// What the trees in memory hold now; the bytes of the idle trees are left in
+    /// `counts.idle_held`, which the resource manager reads (`core/limits.rs`).
     fn tree_memory(&self) -> TreeMemory {
         let all = self.trees.all();
         let idle = self.idle_trees(&all);
@@ -244,33 +239,22 @@ impl Core {
         let idle: u64 = idle.iter().map(|(_, loaded)| loaded.held_bytes()).sum();
         self.trees.counts.idle_held.store(idle, Ordering::Release);
         TreeMemory {
-            idle,
             implicit,
             trees: all.len(),
             bytes: all.iter().map(|(_, loaded)| loaded.held_bytes()).sum(),
-            spans: all
-                .iter()
-                .map(|(_, loaded)| loaded.span_count())
-                .max()
-                .unwrap_or(0),
         }
     }
 
-    /// Tells the node the bytes of the idle trees against their bound and the trees taken out for
-    /// it, those of the bytes that only a lookup attached and the trees of them taken out, the
-    /// trees in memory and their bytes (which no bound holds: what a run attaches is bounded by
-    /// the attachments), and the most spans one tree holds against their bound with those not
-    /// kept (`local_cache/fs_holders.rs`).
+    /// Tells the node the bytes of the idle trees that only a lookup attached against the bound
+    /// of the idle trees and the trees of them taken out, and the trees in memory and their bytes
+    /// (which no bound holds: what a run attaches is bounded by the attachments)
+    /// (`local_cache/fs_holders.rs`). The bytes of the idle trees and the spans of a tree are shown
+    /// by the resource manager (`core/limits.rs`).
     pub(super) fn report_tree_memory(&self) {
         let memory = self.tree_memory();
         let counts = &self.trees.counts;
         let cap = usize::try_from(self.trees.idle_cap()).unwrap_or(usize::MAX);
         let bytes = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
-        self.report_holder(
-            Holder::IdleTreeBytes,
-            (bytes(memory.idle), cap),
-            counts.evicted.load(Ordering::Acquire),
-        );
         self.report_holder(
             Holder::ImplicitTreeBytes,
             (bytes(memory.implicit), cap),
@@ -278,11 +262,6 @@ impl Core {
         );
         self.report_holder(Holder::TreeHeapBytes, (bytes(memory.bytes), 0), 0);
         self.report_holder(Holder::TreesInMemory, (memory.trees, 0), 0);
-        self.report_holder(
-            Holder::TreeSpans,
-            (memory.spans, MOST_SPANS),
-            counts.spans_skipped.load(Ordering::Acquire),
-        );
     }
 }
 

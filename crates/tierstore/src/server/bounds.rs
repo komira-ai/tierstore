@@ -1,28 +1,28 @@
 //! What the requests of the S3 front may hold in memory at once, how a request over a bound is
-//! answered, and the gauges of each bound on `/metricz`.
+//! answered, and where each bound shows on `/metricz`: the connections, the reads and the detached
+//! calls as rows of the process's resource manager (`tierstore_resource_*`, `limits.rs`), the
+//! bodies as gauges of their own.
 //!
 //! - **Connections.** At most [`ServerConfig::max_connections`] (`server.max_connections`) are
 //!   open at once. The accept loop takes the next connection only once fewer than that are open,
 //!   so a client over the bound waits in the listening socket's queue (`server.listen_backlog`),
 //!   as for a process that is slow to accept; nothing is refused or reset. Each open connection
 //!   holds its task, hyper's buffers and the request on it. The connections that the closing door
-//!   of a drain takes are not held to the bound: it closes them. Gauge:
-//!   `tierstore_s3_connections_open`. With the process's resource manager (`config.limits`), the
-//!   open connections are also what the manager shows held, all in use, of the front connections
-//!   (`tierstore_resource_held{resource="front_connections"}`), read when `/metricz` is rendered,
-//!   and each time the accept loop finds the most open and waits is counted there as a wait
-//!   (`tierstore_resource_waits_total`), never as a refusal. The OCI front reports into the same
-//!   account (`oci/listener.rs`).
+//!   of a drain takes are not held to the bound: it closes them. With the process's resource
+//!   manager (`config.limits`), the open connections are what the manager shows held, all in use,
+//!   of the front connections (`tierstore_resource_held{resource="front_connections"}`), read when
+//!   `/metricz` is rendered, and each time the accept loop finds the most open and waits is
+//!   counted there as a wait (`tierstore_resource_waits_total`), never as a refusal. The OCI front
+//!   reports into the same account (`oci/listener.rs`).
 //! - **Reads.** At most [`ServerConfig::max_concurrent_reads`] (`server.max_concurrent_reads`)
 //!   GETs of an object hold a permit at once, from before the object is opened until the body of
 //!   the answer ends, fails or is dropped with its connection. A read holds what its backend
 //!   streams it by, up to two chunks (on a cache node, two of `fill_chunk`, 8 MiB each). A GET
 //!   that finds every permit taken is answered 503 `SlowDown` with `Retry-After`, nothing is
-//!   opened, and it is counted. Gauges: `tierstore_s3_reads_in_flight`, and the counter
-//!   `tierstore_s3_reads_refused_total`. With the process's resource manager, the reads are also
-//!   the bytes of [`Resource::ConcurrentReadBytes`]: the budget is the permits times
-//!   [`READ_BYTES`], what is held the permits taken times it, read when `/metricz` is rendered, and
-//!   a GET refused is counted there as a refusal.
+//!   opened. With the process's resource manager, the reads are the bytes of
+//!   [`Resource::ConcurrentReadBytes`]: the budget is the permits times [`READ_BYTES`], what is
+//!   held the permits taken times it, read when `/metricz` is rendered, and a GET refused is
+//!   counted there as a refusal.
 //! - **Bodies held whole.** A body that is not streamed to the backend (that of a completion of
 //!   an upload, a DeleteObjects, a copy, a CreateBucket, a read or a delete) is at
 //!   most [`WHOLE_BODY_LIMIT`](super::ops::WHOLE_BODY_LIMIT) bytes (DeleteObjects:
@@ -39,13 +39,13 @@
 //!   on a task of their own that a client's leaving does not end. A request takes one of
 //!   [`MAX_DETACHED`](super::detached::MAX_DETACHED) slots before the task is spawned, and the
 //!   task holds it until the call ends. A request that finds every slot taken is answered 503
-//!   `SlowDown` with `Retry-After`, before anything is called, and is counted. Gauges:
-//!   `tierstore_s3_detached_in_flight`, and the counter `tierstore_s3_detached_refused_total`.
+//!   `SlowDown` with `Retry-After`, before anything is called. With the process's resource
+//!   manager, the slots taken are what it shows held of [`Resource::DetachedSlots`] and a request
+//!   refused is counted there as a refusal (`detached.rs`).
 //!
-//! Each bound's limit, as the server was started with it, is a gauge beside the one of what is
-//! held now, so that a use near its limit shows before a refusal: `tierstore_s3_connections_limit`
-//! (`server.max_connections`), `tierstore_s3_reads_limit` (`server.max_concurrent_reads`) and
-//! `tierstore_s3_bodies_limit` (`server.max_concurrent_puts`).
+//! The limit of the bodies, as the server was started with it, is a gauge beside the one of what is
+//! held now, so that a use near its limit shows before a refusal: `tierstore_s3_bodies_limit`
+//! (`server.max_concurrent_puts`).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -80,35 +80,14 @@ pub const MAX_CONCURRENT_READS: usize = 512;
 /// or of an object smaller than a chunk, holds less, and no read is measured.
 pub(super) const READ_BYTES: u64 = 2 * FILL_CHUNK;
 
-/// The gauge of the connections open.
-const CONNECTIONS_OPEN: &str = "tierstore_s3_connections_open";
-
-/// The gauge of the reads that hold a permit.
-const READS_IN_FLIGHT: &str = "tierstore_s3_reads_in_flight";
-
-/// The counter of the reads refused for want of a permit.
-const READS_REFUSED: &str = "tierstore_s3_reads_refused_total";
-
 /// The gauge of the bodies, streamed or held whole, that hold a permit.
 const BODIES_IN_FLIGHT: &str = "tierstore_s3_bodies_in_flight";
 
 /// The gauge of the bodies that wait for a permit.
 const BODIES_WAITING: &str = "tierstore_s3_bodies_waiting";
 
-/// The gauge of the most connections open at once.
-const CONNECTIONS_LIMIT: &str = "tierstore_s3_connections_limit";
-
-/// The gauge of the most reads that hold a permit at once.
-const READS_LIMIT: &str = "tierstore_s3_reads_limit";
-
 /// The gauge of the most bodies that hold a permit at once.
 const BODIES_LIMIT: &str = "tierstore_s3_bodies_limit";
-
-/// The gauge of the detached calls running.
-const DETACHED_IN_FLIGHT: &str = "tierstore_s3_detached_in_flight";
-
-/// The counter of the requests refused for want of a slot of the detached calls.
-const DETACHED_REFUSED: &str = "tierstore_s3_detached_refused_total";
 
 impl Server {
     /// Resolves once fewer than [`ServerConfig::max_connections`] connections are open, so that
@@ -130,11 +109,11 @@ impl Server {
         }
     }
 
-    /// The permit of a GET of an object, held by the body of its answer: 503 `SlowDown`, counted,
-    /// if every one of [`ServerConfig::max_concurrent_reads`] is taken.
+    /// The permit of a GET of an object, held by the body of its answer: 503 `SlowDown`, counted
+    /// as a refusal of the manager when the server has one, if every one of
+    /// [`ServerConfig::max_concurrent_reads`] is taken.
     pub(super) fn read_permit(&self) -> Result<OwnedSemaphorePermit, S3Error> {
         Arc::clone(&self.reads).try_acquire_owned().map_err(|_| {
-            self.counts.reads_refused.fetch_add(1, Ordering::Relaxed);
             if let Some(manager) = &self.config.limits {
                 manager.note_refusal(Resource::ConcurrentReadBytes);
             }
@@ -163,33 +142,16 @@ impl Server {
     }
 
     /// The families of the front on `/metricz` after the late requests of a drain (which
-    /// `metricz.rs` prints): the failed puts, and the gauges of the bounds and of their limits
+    /// `metricz.rs` prints): the failed puts, and the gauges of the bodies and of their limit
     /// (module docs).
     pub(super) fn front_families(&self) -> String {
         let mut text = self.put_failure_family();
-        let taken = |most: usize, free: usize| most.saturating_sub(free);
-        let reads = taken(
-            self.config.max_concurrent_reads,
-            self.reads.available_permits(),
-        );
-        let bodies = (
-            taken(self.config.max_concurrent_puts, self.puts.free_count()),
-            self.puts.waiting(),
-        );
-        let refused = self.counts.reads_refused.load(Ordering::Relaxed);
-        text.push_str(&bound_families(
-            self.open_connections(),
-            reads,
-            refused,
-            bodies,
-        ));
-        text.push_str(&limit_families(
-            self.config.max_connections,
-            self.config.max_concurrent_reads,
-            self.config.max_concurrent_puts,
-        ));
-        let (running, turned_away) = self.detached_counts();
-        text.push_str(&detached_families(running, turned_away));
+        let held = self
+            .config
+            .max_concurrent_puts
+            .saturating_sub(self.puts.free_count());
+        text.push_str(&bound_families(held, self.puts.waiting()));
+        text.push_str(&limit_families(self.config.max_concurrent_puts));
         text
     }
 }
@@ -250,41 +212,18 @@ pub(in crate::server) fn note_accept_wait(manager: Option<&Manager>) {
     }
 }
 
-/// The text of the families of the bounds: the connections `open`, the `reads` that hold a
-/// permit, gauges, the reads `refused`, a counter, and the `bodies` that hold a slot and that
-/// wait for one, gauges.
-pub(super) fn bound_families(
-    open: usize,
-    reads: usize,
-    refused: u64,
-    (held, waiting): (usize, usize),
-) -> String {
+/// The text of the gauges of the bodies: those that hold a slot (`held`) and those that wait for
+/// one (`waiting`).
+pub(super) fn bound_families(held: usize, waiting: usize) -> String {
     format!(
-        "# TYPE {CONNECTIONS_OPEN} gauge\n{CONNECTIONS_OPEN} {open}\n\
-         # TYPE {READS_IN_FLIGHT} gauge\n{READS_IN_FLIGHT} {reads}\n\
-         # TYPE {READS_REFUSED} counter\n{READS_REFUSED} {refused}\n\
-         # TYPE {BODIES_IN_FLIGHT} gauge\n{BODIES_IN_FLIGHT} {held}\n\
+        "# TYPE {BODIES_IN_FLIGHT} gauge\n{BODIES_IN_FLIGHT} {held}\n\
          # TYPE {BODIES_WAITING} gauge\n{BODIES_WAITING} {waiting}\n"
     )
 }
 
-/// The text of the gauges of the limits of the bounds: the most `connections` open, the most
-/// `reads` and the most `bodies` that hold a permit.
-pub(super) fn limit_families(connections: usize, reads: usize, bodies: usize) -> String {
-    format!(
-        "# TYPE {CONNECTIONS_LIMIT} gauge\n{CONNECTIONS_LIMIT} {connections}\n\
-         # TYPE {READS_LIMIT} gauge\n{READS_LIMIT} {reads}\n\
-         # TYPE {BODIES_LIMIT} gauge\n{BODIES_LIMIT} {bodies}\n"
-    )
-}
-
-/// The text of the families of the detached calls: the calls `running`, a gauge, and the requests
-/// `refused` for want of a slot, a counter.
-pub(super) fn detached_families(running: usize, refused: u64) -> String {
-    format!(
-        "# TYPE {DETACHED_IN_FLIGHT} gauge\n{DETACHED_IN_FLIGHT} {running}\n\
-         # TYPE {DETACHED_REFUSED} counter\n{DETACHED_REFUSED} {refused}\n"
-    )
+/// The text of the gauge of the limit of the bodies: the most `bodies` that hold a permit.
+pub(super) fn limit_families(bodies: usize) -> String {
+    format!("# TYPE {BODIES_LIMIT} gauge\n{BODIES_LIMIT} {bodies}\n")
 }
 
 #[cfg(test)]

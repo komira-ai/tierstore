@@ -247,16 +247,6 @@ fn a_node_of_a_switch_has_its_port_and_its_handover_socket() {
     assert_eq!(paths.handoff, Path::new("/s/switch/handoff.sock"));
 }
 
-/// Asserts that a free port is one the system chose for a loopback listener, never 0 (which a
-/// node file would read as "any port", so that two instances could not share it). The port is
-/// not bound again here: another test running beside this one may take it once it is freed.
-#[test]
-fn a_free_port_is_one_the_system_chose() {
-    for _ in 0..2 {
-        assert_ne!(free_port().unwrap(), 0);
-    }
-}
-
 /// Asserts the part of a node file of the write-behind cases: the cache writes through, the
 /// outbox has its directory, a budget and the `state_prefix`, the peer keys are there for a node
 /// that has the peer channel and left out for one that has not, the cold store does the

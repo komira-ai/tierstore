@@ -1,11 +1,12 @@
-//! The mount table as `tierstore mount` reads it: the mount point of each line, its escapes undone.
+//! The mount table as `tierstore mount` reads it: the mount point of each line, its escapes undone;
+//! the steps of a read-only bind; and the link that stands for a bind on macOS, which is ordinary
+//! file code and is tested on every system.
 
 use std::cell::RefCell;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 
-#[cfg(target_os = "linux")]
-use super::{Mounter as _, System};
-use super::{mount_points, read_only_bind};
+use super::{Link, Mounter as _, System, Way, mount_points, read_only_bind};
 
 /// Asserts that the mount point is the fifth field of each line of a `mountinfo` table, with the
 /// kernel's octal escapes of a space, a tab, a new line and a backslash undone, and that a `\` not
@@ -38,6 +39,7 @@ short line
 #[test]
 fn the_linux_mounter_finds_no_mount_at_a_plain_directory_and_refuses_what_it_cannot_do() {
     let dir = tierstore_testkit::dir::TestDir::under(std::env::temp_dir(), "mount-system");
+    assert_eq!(System.way(), Way::Bind);
     assert!(!System.mounted(dir.path()).unwrap());
     assert!(System.unmount(dir.path()).is_err());
     assert!(System.bind(&dir.path().join("absent"), dir.path()).is_err());
@@ -87,4 +89,61 @@ fn a_bind_whose_remount_is_refused_is_removed_before_the_error_is_given() {
         step("detach", Ok(())),
     );
     assert_eq!((bound, steps.take()), (Ok(()), vec!["bind", "remount"]));
+}
+
+/// Asserts that the system's mounter on macOS is the link.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn the_mounter_of_macos_makes_links() {
+    assert_eq!(System.way(), Way::Link);
+}
+
+/// Asserts what the link does: it is made only where nothing is (a path that is a link already, or
+/// a directory, is refused and left as it was), to a directory that need not be there (the node's
+/// mount may be away); a path is mounted while it is a link, also one that points at nothing; an
+/// unmount removes a link and refuses anything else, leaving it; and a path that cannot be looked
+/// at is an error, not "not mounted".
+#[test]
+fn a_link_is_made_only_where_nothing_is_and_only_a_link_is_removed() {
+    let dir = tierstore_testkit::dir::TestDir::under(std::env::temp_dir(), "mount-link-system");
+    assert_eq!(Link.way(), Way::Link);
+    let (at, from) = (dir.path().join("tree"), dir.path().join("absent/tree"));
+    assert!(!Link.mounted(&at).unwrap());
+    Link.bind(&from, &at).unwrap();
+    assert_eq!(std::fs::read_link(&at).unwrap(), from);
+    assert!(Link.mounted(&at).unwrap());
+    let again = Link.bind(&dir.path().join("other"), &at).unwrap_err();
+    assert_eq!(again.kind(), ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read_link(&at).unwrap(), from);
+    Link.unmount(&at).unwrap();
+    assert!(std::fs::symlink_metadata(&at).is_err());
+    assert!(!Link.mounted(&at).unwrap());
+    let absent = Link.unmount(&at).unwrap_err();
+    assert_eq!(
+        (absent.kind(), absent.to_string()),
+        (ErrorKind::InvalidInput, "not a link".to_owned())
+    );
+
+    let held = dir.path().join("held");
+    std::fs::create_dir(&held).unwrap();
+    assert!(!Link.mounted(&held).unwrap());
+    let refused = Link.bind(&from, &held).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::AlreadyExists);
+    assert_eq!(
+        Link.unmount(&held).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert!(std::fs::metadata(&held).unwrap().is_dir());
+
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"x").unwrap();
+    let below = file.join("inner");
+    assert_eq!(
+        Link.mounted(&below).unwrap_err().kind(),
+        ErrorKind::NotADirectory
+    );
+    assert_eq!(
+        Link.unmount(&below).unwrap_err().kind(),
+        ErrorKind::NotADirectory
+    );
 }

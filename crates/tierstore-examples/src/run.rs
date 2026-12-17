@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
-use std::net::{SocketAddr, TcpListener};
+use std::net::SocketAddr;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -16,6 +16,7 @@ use crate::error::{Error, invalid_at, io_at};
 use crate::generate::generate;
 use crate::metrics::scrape;
 use crate::page;
+use crate::port::Lent;
 use crate::report::Report;
 use crate::server::Tierstore;
 use crate::spec::{CONFIG_FILE, EXPECTED_FILE, Example, SPEC_FILE, expand, port_names};
@@ -67,14 +68,14 @@ pub fn run(options: &Options) -> Result<Report, Error> {
         ("access_key_id".to_owned(), ACCESS_KEY_ID.to_owned()),
         ("secret_access_key".to_owned(), SECRET_ACCESS_KEY.to_owned()),
     ]);
-    // Every port is held until all are picked, so no two names get one port.
+    // Every port is held until the run has ended, so no two names get one port and no other
+    // program takes one before the example's program that is to bind it does.
     let mut held = Vec::new();
     for name in port_names(&spec.expanded_texts()) {
-        let (port, listener) = free_port(&work)?;
-        vars.insert(format!("port:{name}"), port.to_string());
-        held.push(listener);
+        let lent = Lent::new().map_err(io_at(&work))?;
+        vars.insert(format!("port:{name}"), lent.port().to_string());
+        held.push(lent);
     }
-    drop(held);
     let config_path = options
         .config
         .clone()
@@ -203,13 +204,6 @@ fn prepare(work: &Path) -> Result<PathBuf, Error> {
         fs::create_dir(&path).map_err(io_at(&path))?;
     }
     Ok(work)
-}
-
-/// A free loopback port, and the listener that holds it until it is dropped.
-fn free_port(work: &Path) -> Result<(u16, TcpListener), Error> {
-    let listener = TcpListener::bind("127.0.0.1:0").map_err(io_at(work))?;
-    let port = listener.local_addr().map_err(io_at(work))?.port();
-    Ok((port, listener))
 }
 
 /// The `server.bucket` of a tierstore configuration.

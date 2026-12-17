@@ -96,6 +96,12 @@ impl Files {
         )
     }
 
+    /// The arguments of a start with the OCI front on HTTPS at `listen`, with this rig's
+    /// certificate and key.
+    pub fn tls_at(&self, listen: &str) -> Vec<String> {
+        self.start_with("tierstore.toml", Some((listen, self.tls().as_str())))
+    }
+
     /// The arguments of a start with the OCI front on plain HTTP at `listen`: no certificate, no key.
     pub fn plain(&self, listen: &str) -> Vec<String> {
         self.start_with("plain.toml", Some((listen, "")))

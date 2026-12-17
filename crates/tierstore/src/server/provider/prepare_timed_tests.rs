@@ -109,7 +109,7 @@ async fn each_step_of_a_tree_with_a_sidecar_is_timed_and_answered() {
     clock.advance(7);
     drop(full);
     until("the preparation is admitted", || {
-        shared.counts.counts().1 == 1
+        shared.counts.preparing() == 1
     })
     .await;
     clock.advance(11);

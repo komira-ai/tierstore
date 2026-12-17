@@ -791,11 +791,9 @@ impl PutSpace {
                 refused: state.dirs_refused,
             }
         };
-        let let_go = locked(&self.state).let_go.gauge();
         self.report_bound(Holder::PutStaged, staged);
         self.report_bound(Holder::PutCommitted, committed);
         self.report_bound(Holder::PutDirs, dirs);
-        self.report_bound(Holder::PutDirsLetGo, let_go);
         self.report_bound(Holder::PutReaddirItems, self.listings.gauge());
     }
 

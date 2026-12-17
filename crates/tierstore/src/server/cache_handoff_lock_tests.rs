@@ -185,6 +185,37 @@ async fn counts(at: SocketAddr) -> (u64, u64, u64) {
     )
 }
 
+/// The lines of `/metricz` that [`whose`] reports: the build line, with the slot of the instance
+/// that answered, and the mode, size, hits and misses of its cache.
+const WHOSE: [&str; 5] = [
+    "tierstore_build_info{",
+    "tierstore_cache_mode",
+    "tierstore_cache_objects ",
+    "tierstore_cache_hits_total ",
+    "tierstore_cache_misses_total ",
+];
+
+/// What the instance behind the relay at `at` says of itself after a read through it, for the
+/// message of a check of that read: the slot of its build line (which instance answered), the
+/// mode and the size of the index it serves, its hits and misses and its `/readyz`; and whether
+/// the old instance has ended (`old_ended` holds its word). A read of an object that the old
+/// instance published, answered by the successor while it is read-only, is a miss; one answered
+/// by the old instance, or by a successor that took the lock or whose index already knew the key,
+/// is a hit.
+async fn whose(at: SocketAddr, old_ended: &oneshot::Receiver<()>) -> String {
+    let (_, text) = probe(at, "/metricz").await;
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| WHOSE.iter().any(|name| line.starts_with(name)))
+        .collect();
+    let (status, ready) = probe(at, "/readyz").await;
+    format!(
+        "the instance behind {at}: {}; /readyz {status} {ready:?}; the old instance has ended: {}",
+        lines.join("; "),
+        !old_ended.is_empty()
+    )
+}
+
 /// Reads all of `key` through the node at `at`.
 async fn read(at: SocketAddr, key: &str) -> Bytes {
     let key = ObjectKey::new(key).unwrap();
@@ -514,7 +545,13 @@ async fn a_cache_node_successor_over_a_warm_directory_writes_nothing_until_the_o
             // successor's index is the one of its open, so what the old one published is a miss.
             let gets = upstream.calls_on(Op::Get, "cas/late");
             assert_eq!(read(new, "cas/late").await, body);
-            assert_eq!(upstream.calls_on(Op::Get, "cas/late"), gets + 1);
+            let answered = whose(new, &pair.old_ended).await;
+            assert!(answered.contains(",slot=\"9412\"}"), "{answered}");
+            assert_eq!(
+                upstream.calls_on(Op::Get, "cas/late"),
+                gets + 1,
+                "a hit where a miss was due: {answered}"
+            );
             assert_eq!(read(new, "cas/warm1").await, body);
             assert_eq!(counts(new).await, (2, 2, 0));
             assert_eq!(
@@ -716,7 +753,9 @@ async fn a_storage_node_successor_over_a_warm_directory_writes_nothing_until_the
             // successor's index is the one of its open, so what the old one published is a miss.
             assert_eq!(read(new, "cas/late").await, body);
             assert_eq!(read(new, "cas/warm1").await, body);
-            assert_eq!(counts(new).await, (2, 2, 0));
+            let answered = whose(new, &pair.old_ended).await;
+            assert!(answered.contains(",slot=\"9422\"}"), "{answered}");
+            assert_eq!(counts(new).await, (2, 2, 0), "{answered}");
             assert_eq!(
                 tree(&root),
                 published,

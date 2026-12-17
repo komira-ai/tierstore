@@ -230,6 +230,10 @@ async fn reserved_keys_are_refused_by_every_write() {
                 .complete_upload(key, "id", &[(1, "t".to_owned())])
                 .await
                 .map(|_| ()),
+            cache
+                .complete_upload_replacing(key, "id", &[(1, "t".to_owned())])
+                .await
+                .map(|_| ()),
             cache.abort_upload(key, "id").await,
         ];
         for result in results {

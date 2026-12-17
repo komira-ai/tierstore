@@ -403,9 +403,9 @@ fn the_counters_count_and_render() {
         "{plain}"
     );
     // Six routes by thirteen outcomes, six counters' type lines, four totals, the mode, and the
-    // two bound families of the front (detached calls, and chunks of an upload: a gauge and a
-    // counter each, a type line and a value line apiece, so eight lines).
-    assert_eq!(text.lines().count(), 6 * 13 + 6 + 4 + 1 + 8);
+    // bound family of the front's uploads (their chunks: a gauge and a counter, a type line and a
+    // value line apiece, so four lines); the detached calls are the resource manager's row.
+    assert_eq!(text.lines().count(), 6 * 13 + 6 + 4 + 1 + 4);
 }
 
 /// Asserts a header value that cannot be one is replaced by an empty value, not a panic.

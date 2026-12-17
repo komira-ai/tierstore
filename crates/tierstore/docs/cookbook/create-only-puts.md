@@ -59,7 +59,7 @@ cd create-only-puts && cargo run -- http://127.0.0.1:9400 /srv/tierstore-example
 The program prints the lines of [expected.txt](../../examples/cookbook/create-only-puts/expected.txt).
 
 - The first put with `If-None-Match: *` creates the key. The second is 412 `PreconditionFailed` and writes nothing: a get still returns the first body.
-- A put with no condition is create-only here too: it creates `config/v2.json`, and for `config/v1.json`, which exists, it is 412 and the body is unchanged. Only a store on the marker format replaces a key on a plain put ([limits](../limits.md)).
+- A put with no condition is create-only here too: it creates `config/v2.json`, and for `config/v1.json`, which exists, it is 412 and the body is unchanged. Over two tiers, only a store on the marker format replaces a key on a plain put ([limits](../limits.md)).
 - `If-None-Match` with a tag, and `If-Match` together with `If-None-Match`, are 501 `NotImplemented`: the front serves only `If-None-Match: *` beside no `If-Match`.
 - The last two lines are the pattern: the program puts with `If-None-Match: *` and takes a 412 as "already there", so the first try writes the key and the second finds it. Any other failure is returned as an error.
 

@@ -2,7 +2,9 @@
 //! unopened and counted, a body held whole waits for a permit of the bodies and is refused without
 //! one, a body over its limit is refused, a put whose conditions are not served is refused unread,
 //! the documents that are parsed whole have a bounded tree, and the accept loop takes no
-//! connection while the most are open. Each gauge is read from the text of `/metricz`.
+//! connection while the most are open. The bodies' gauges are read from the text of `/metricz`;
+//! the connections, the reads and the detached slots from the rows of the process's resource
+//! manager.
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -21,7 +23,7 @@ use super::super::testing::{BUCKET, Rig};
 use super::super::xml::{
     COMPLETE_NODES, CREATE_NODES, DELETE_NODES, parse_complete, parse_create, parse_delete,
 };
-use super::{bound_families, limit_families};
+use super::{READ_BYTES, bound_families, limit_families};
 use crate::Backend as _;
 use crate::server::admission::Client;
 
@@ -36,19 +38,13 @@ fn tier_calls(rig: &Rig) -> usize {
     rig.hot.call_log().len() + rig.cold.call_log().len()
 }
 
-/// Asserts the text of the families of the bounds in full: four gauges and a counter, each with
+/// Asserts the text of the families of the bounds in full: the two gauges of the bodies, each with
 /// its type line.
 #[test]
-fn the_families_are_four_gauges_and_the_counter_of_refused_reads() {
+fn the_families_are_the_two_gauges_of_the_bodies() {
     assert_eq!(
-        bound_families(3, 2, 7, (1, 4)),
-        "# TYPE tierstore_s3_connections_open gauge\n\
-         tierstore_s3_connections_open 3\n\
-         # TYPE tierstore_s3_reads_in_flight gauge\n\
-         tierstore_s3_reads_in_flight 2\n\
-         # TYPE tierstore_s3_reads_refused_total counter\n\
-         tierstore_s3_reads_refused_total 7\n\
-         # TYPE tierstore_s3_bodies_in_flight gauge\n\
+        bound_families(1, 4),
+        "# TYPE tierstore_s3_bodies_in_flight gauge\n\
          tierstore_s3_bodies_in_flight 1\n\
          # TYPE tierstore_s3_bodies_waiting gauge\n\
          tierstore_s3_bodies_waiting 4\n"
@@ -57,10 +53,18 @@ fn the_families_are_four_gauges_and_the_counter_of_refused_reads() {
 
 /// Asserts that a GET that finds every permit of the reads taken is answered 503 `SlowDown` with
 /// `Retry-After`, makes no call to either tier and is counted; that the read in flight holds its
-/// permit until the body of its answer is dropped, unread; and that the next GET then reads.
+/// permit until the body of its answer is dropped, unread; and that the next GET then reads. The
+/// permits held and the refusals are read from the manager's row of the bytes of the reads.
 #[tokio::test]
 async fn a_get_over_the_reads_in_flight_is_refused_unopened_until_a_read_ends() {
-    let rig = Rig::with(1 << 20, |config| config.max_concurrent_reads = 1).await;
+    let manager = tierstore_limits::Manager::unlimited();
+    let limits = manager.clone();
+    let rig = Rig::with(1 << 20, move |config| {
+        config.max_concurrent_reads = 1;
+        config.limits = Some(limits);
+    })
+    .await;
+    let row = || manager.row(tierstore_limits::Resource::ConcurrentReadBytes);
     assert_eq!(rig.put("obj", b"abcd").await.status, StatusCode::OK);
     let uri = format!("/{BUCKET}/obj");
     let first = rig
@@ -68,7 +72,7 @@ async fn a_get_over_the_reads_in_flight_is_refused_unopened_until_a_read_ends() 
         .handle(sign(&rig.config, "GET", &uri, &[], b""))
         .await;
     assert_eq!(first.status(), StatusCode::OK);
-    assert!(shows(&rig, "tierstore_s3_reads_in_flight", 1));
+    assert_eq!(row().held, READ_BYTES);
 
     let calls = tier_calls(&rig);
     let over = rig.get("obj", None).await;
@@ -76,19 +80,18 @@ async fn a_get_over_the_reads_in_flight_is_refused_unopened_until_a_read_ends() 
     assert_eq!(over.code(), "SlowDown");
     assert_eq!(over.header("retry-after"), "1");
     assert_eq!(tier_calls(&rig), calls);
-    assert!(shows(&rig, "tierstore_s3_reads_refused_total", 1));
-    assert!(shows(&rig, "tierstore_s3_reads_in_flight", 1));
+    assert_eq!((row().refusals, row().held), (1, READ_BYTES));
 
     drop(first);
-    assert!(shows(&rig, "tierstore_s3_reads_in_flight", 0));
+    assert_eq!(row().held, 0);
     let next = rig.get("obj", None).await;
     assert_eq!((next.status, next.body.as_str()), (StatusCode::OK, "abcd"));
-    assert!(shows(&rig, "tierstore_s3_reads_in_flight", 0));
-    assert!(shows(&rig, "tierstore_s3_reads_refused_total", 1));
+    assert_eq!((row().refusals, row().held), (1, 0));
 }
 
 /// Asserts that a HEAD and an answer held whole hold no permit of the reads: with the bound at
-/// one and the only permit taken by a read in flight, a HEAD is answered.
+/// one and the only permit taken by a read in flight, a HEAD is answered, while a GET is still
+/// answered 503 `SlowDown` by a server that has no resource manager to tell of the refusal.
 #[tokio::test]
 async fn a_head_takes_no_permit_of_the_reads() {
     let rig = Rig::with(1 << 20, |config| config.max_concurrent_reads = 1).await;
@@ -101,6 +104,9 @@ async fn a_head_takes_no_permit_of_the_reads() {
     let head = rig.send("HEAD", &uri, &[], b"").await;
     assert_eq!(head.status, StatusCode::OK);
     assert_eq!(head.header("content-length"), "4");
+    let over = rig.get("obj", None).await;
+    assert_eq!(over.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(over.code(), "SlowDown");
     drop(held);
 }
 
@@ -276,13 +282,25 @@ fn a_create_bucket_of_more_nodes_than_its_elements_take_is_refused() {
 
 /// Asserts that the accept loop waits for room while the most connections are open: with a bound
 /// of one and one connection open, the wait for room stays pending, and it ends once that
-/// connection closes.
+/// connection closes. The connections open are read from the manager's row of the front
+/// connections.
 #[tokio::test(start_paused = true)]
 async fn the_room_for_a_connection_waits_while_the_most_are_open() {
-    let rig = Rig::with(1 << 20, |config| config.max_connections = 1).await;
+    let manager = front_manager(1);
+    let limits = manager.clone();
+    let rig = Rig::with(1 << 20, move |config| {
+        config.max_connections = 1;
+        config.limits = Some(limits);
+    })
+    .await;
+    let held = || {
+        manager
+            .row(tierstore_limits::Resource::FrontConnections)
+            .held
+    };
     let client = attach(&rig.server);
     until(&rig.server, |server| server.open_connections() == 1).await;
-    assert!(shows(&rig, "tierstore_s3_connections_open", 1));
+    assert_eq!(held(), 1);
     let room = rig.server.room_for_a_connection();
     let mut room = std::pin::pin!(room);
     assert!(futures::poll!(room.as_mut()).is_pending());
@@ -290,7 +308,7 @@ async fn the_room_for_a_connection_waits_while_the_most_are_open() {
     drop(client);
     room.await;
     assert_eq!(rig.server.open_connections(), 0);
-    assert!(shows(&rig, "tierstore_s3_connections_open", 0));
+    assert_eq!(held(), 0);
 }
 
 /// Asserts that the accept loop never has more connections open than the bound: three clients
@@ -318,38 +336,47 @@ async fn the_accept_loop_holds_no_more_connections_than_the_bound() {
     }
 }
 
-/// Asserts the text of the gauges of the limits in full: three gauges, each with its type line.
+/// Asserts the text of the gauge of the limit of the bodies in full: one gauge, with its type
+/// line.
 #[test]
-fn the_limits_are_three_gauges_each_with_its_type() {
+fn the_limit_is_one_gauge_with_its_type() {
     assert_eq!(
-        limit_families(8192, 512, 32),
-        "# TYPE tierstore_s3_connections_limit gauge\n\
-         tierstore_s3_connections_limit 8192\n\
-         # TYPE tierstore_s3_reads_limit gauge\n\
-         tierstore_s3_reads_limit 512\n\
-         # TYPE tierstore_s3_bodies_limit gauge\n\
+        limit_families(32),
+        "# TYPE tierstore_s3_bodies_limit gauge\n\
          tierstore_s3_bodies_limit 32\n"
     );
 }
 
 /// Asserts that `/metricz` shows each limit as the server was started with it, beside what is
-/// held: a GET in flight holds one of the two reads, so the reads held stand at one under a limit
-/// of two while its answer is open, and at none once it is dropped, while the limit stays.
+/// held: the limit of the bodies as a gauge; the budget of the bytes of the reads as the permits
+/// times a read's bytes, and the front connections' as the manager was given it; and a GET in
+/// flight holds one of the two reads, so the reads held stand at one read's bytes under a budget
+/// of two while its answer is open, and at none once it is dropped, while the budget stays.
 #[tokio::test]
 async fn metricz_shows_each_limit_beside_what_is_held() {
-    let rig = Rig::with(1 << 20, |config| {
+    let manager = front_manager(7);
+    let limits = manager.clone();
+    let rig = Rig::with(1 << 20, move |config| {
         config.max_connections = 7;
         config.max_concurrent_reads = 2;
         config.max_concurrent_puts = 5;
+        config.limits = Some(limits);
     })
     .await;
     assert_eq!(rig.put("obj", b"abcd").await.status, StatusCode::OK);
+    let budget = format!(
+        "\ntierstore_resource_budget{{resource=\"concurrent_read_bytes\"}} {}\n",
+        2 * READ_BYTES
+    );
+    let held = |bytes: u64| {
+        format!("\ntierstore_resource_held{{resource=\"concurrent_read_bytes\"}} {bytes}\n")
+    };
     let text = rig.server.metrics_probe();
     for line in [
-        "\ntierstore_s3_connections_limit 7\n",
-        "\ntierstore_s3_reads_limit 2\n",
+        "\ntierstore_resource_budget{resource=\"front_connections\"} 7\n",
         "\ntierstore_s3_bodies_limit 5\n",
-        "\ntierstore_s3_reads_in_flight 0\n",
+        budget.as_str(),
+        held(0).as_str(),
     ] {
         assert!(text.contains(line), "{line:?} not in:\n{text}");
     }
@@ -359,19 +386,13 @@ async fn metricz_shows_each_limit_beside_what_is_held() {
         .handle(sign(&rig.config, "GET", &uri, &[], b""))
         .await;
     assert_eq!(open.status(), StatusCode::OK);
-    let held = rig.server.metrics_probe();
-    assert!(
-        held.contains("\ntierstore_s3_reads_in_flight 1\n"),
-        "{held}"
-    );
-    assert!(held.contains("\ntierstore_s3_reads_limit 2\n"), "{held}");
+    let during = rig.server.metrics_probe();
+    assert!(during.contains(&held(READ_BYTES)), "{during}");
+    assert!(during.contains(&budget), "{during}");
     drop(open);
     let after = rig.server.metrics_probe();
-    assert!(
-        after.contains("\ntierstore_s3_reads_in_flight 0\n"),
-        "{after}"
-    );
-    assert!(after.contains("\ntierstore_s3_reads_limit 2\n"), "{after}");
+    assert!(after.contains(&held(0)), "{after}");
+    assert!(after.contains(&budget), "{after}");
 }
 
 /// A manager of the process's resources whose budget of front connections is `most`.
@@ -472,9 +493,9 @@ async fn concurrent_read_bytes_export_the_bound() {
 
 /// Asserts that what the bytes of the reads hold is the permits taken times a read's bytes, all in
 /// use, read at each scrape: a GET in flight holds them until its body is dropped, a GET refused
-/// for want of a permit is counted as a refusal of the manager beside the front's own counter, and
-/// a server dropped reads as holding none. Catches a count read once, a refusal not told to the
-/// manager, and a manager that keeps a dropped server's permits alive.
+/// for want of a permit is counted as a refusal of the manager, and a server dropped reads as
+/// holding none. Catches a count read once, a refusal not told to the manager, and a manager that
+/// keeps a dropped server's permits alive.
 #[tokio::test]
 async fn concurrent_read_bytes_rows_report_budget_held_in_use() {
     let manager = tierstore_limits::Manager::unlimited();
@@ -498,7 +519,6 @@ async fn concurrent_read_bytes_rows_report_budget_held_in_use() {
     );
     let over = rig.get("obj", None).await;
     assert_eq!(over.status, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(shows(&rig, "tierstore_s3_reads_refused_total", 1));
     assert_eq!((row().held, row().refusals), (16 << 20, 1));
     drop(first);
     assert_eq!(row().held, 0);
@@ -507,10 +527,10 @@ async fn concurrent_read_bytes_rows_report_budget_held_in_use() {
 }
 
 /// Asserts that the detached slots' account is the slots taken, all in use, read at each scrape,
-/// that a call refused for want of a slot is counted as a refusal of the manager beside the
-/// front's own counter, that slots dropped read as none taken, and that the S3 front's slots
-/// report to the server's manager. Catches a count read once, a refusal not told to the manager,
-/// and a front whose slots never reach it.
+/// that a call refused for want of a slot is counted as a refusal of the manager, that slots
+/// dropped read as none taken, and that the S3 front's slots report to the server's manager.
+/// Catches a count read once, a refusal not told to the manager, and a front whose slots never
+/// reach it.
 #[tokio::test]
 async fn detached_slots_rows_report_budget_held_in_use() {
     use super::super::detached::DetachedSlots;
@@ -522,7 +542,7 @@ async fn detached_slots_rows_report_budget_held_in_use() {
     assert!(taken.iter().all(Option::is_some));
     assert_eq!((row().held, row().in_use, row().refusals), (2, 2, 0));
     assert!(slots.take().is_none());
-    assert_eq!((slots.refused(), row().refusals), (1, 1));
+    assert_eq!(row().refusals, 1);
     drop(taken);
     assert_eq!(row().held, 0);
     drop(slots);

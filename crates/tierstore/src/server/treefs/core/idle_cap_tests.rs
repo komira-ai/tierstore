@@ -1,12 +1,14 @@
 //! The bound on the trees in memory that no run holds, end to end through the core: the idle trees,
 //! those that only a lookup attached included, leave oldest first when they hold more heap bytes
 //! than the bound, at the sweep and after a read, a tree a run has attached or one a request holds
-//! never leaves for it, and the node is told the idle bytes and the trees taken out. The use stamps
+//! never leaves for it, and the resource manager shows the idle bytes. The use stamps
 //! are set by the tests, so that they never tie.
 
 use std::sync::atomic::Ordering;
 
 use std::time::Duration;
+
+use tierstore_limits::{Manager, Resource};
 
 use super::super::Looked;
 use super::{Core, RECENT_MS};
@@ -38,6 +40,12 @@ fn attached(name: &str, count: u64) -> Rig {
     // The window in which a tree just named is kept has passed for every tree.
     rig.clock.advance(Duration::from_millis(RECENT_MS + 1_000));
     rig
+}
+
+/// The bytes of the idle trees the core sums now, which the resource manager's row of them reads.
+fn idle_bytes(core: &Core) -> u64 {
+    let _ = core.tree_memory();
+    core.trees.counts.idle_held.load(Ordering::Acquire)
 }
 
 /// Says the tree `number` was last named at `used`.
@@ -77,7 +85,7 @@ fn the_sweep_takes_the_idle_trees_named_longest_ago_until_the_rest_fit() {
     assert_eq!(core.drop_idle(u64::MAX), 3);
     assert_eq!(in_memory(core), [4, 5, 6]);
     assert_eq!(core.trees.counts.evicted.load(Ordering::Acquire), 3);
-    assert!(core.tree_memory().idle <= newest);
+    assert!(idle_bytes(core) <= newest);
     assert_eq!(core.drop_idle(u64::MAX), 0);
     assert_eq!(in_memory(core), [4, 5, 6]);
 }
@@ -157,10 +165,11 @@ fn a_read_of_a_tree_takes_out_the_idle_trees_over_the_bound() {
     drop(read);
 }
 
-/// Asserts that the node's metrics say the idle bytes against the bound and the trees taken out of
-/// memory for it, and the most spans of a tree against their bound.
+/// Asserts that the resource manager's rows say the idle bytes against the bound and the most spans
+/// of a tree against their bound, and that the core counts the trees taken out of memory for the
+/// bound: three idle trees, a bound that holds the newest, two taken out.
 #[test]
-fn the_node_is_told_the_idle_bytes_and_the_trees_taken_out() {
+fn the_idle_bytes_and_the_spans_are_shown_by_the_resource_manager() {
     let rig = attached("tfs-idle-cap-gauge", 3);
     let core = &rig.core;
     for number in 1..=3 {
@@ -168,30 +177,50 @@ fn the_node_is_told_the_idle_bytes_and_the_trees_taken_out() {
     }
     let newest = heap_of(core, 3);
     core.trees.set_idle_cap(newest);
+    let limits = Manager::unlimited();
+    core.use_limits(limits.clone());
     assert_eq!(core.trim_idle(), 2);
     core.report_tree_memory();
+    let idle = limits.row(Resource::IdleTreeBytes);
+    assert_eq!((idle.held, idle.budget), (newest, newest));
+    assert_eq!(core.trees.counts.evicted.load(Ordering::Acquire), 2);
+    let spans = limits.row(Resource::TreeSpans);
+    assert_eq!((spans.held, spans.budget), (0, 65_536));
+}
+
+/// Asserts that the core's report to the node leaves out the holders the process's resource
+/// manager shows (`core/limits.rs`, `core/holders.rs`): after the idle trees are trimmed and the
+/// core reports everything it bounds, the node shows no holder row of the attachments, the bytes
+/// of the idle trees or the spans of a tree, and still shows those no resource row has: the bytes
+/// only lookups attached, the bytes of every tree, the trees in memory, the tree numbers given
+/// and the failures of the attachments.
+#[test]
+fn the_node_is_told_only_the_holders_no_resource_row_shows() {
+    let rig = attached("tfs-idle-cap-no-twice", 3);
+    let core = &rig.core;
+    for number in 1..=3 {
+        assert!(core.detach(&run_of(number)).is_some());
+    }
+    core.trees.set_idle_cap(heap_of(core, 3));
+    assert_eq!(core.trim_idle(), 2);
+    core.report_tree_lists();
     let text = rig.node.metrics();
-    let line = |name: &str, holder: &str| -> String {
-        let want = format!("{name}{{mount=\"mount-1\",holder=\"{holder}\"}} ");
-        text.lines()
-            .find_map(|line| line.strip_prefix(&want))
-            .unwrap_or_else(|| panic!("no line {want}"))
-            .to_owned()
-    };
+    let holders: std::collections::BTreeSet<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("tierstore_fs_holder_held{mount=\"mount-1\""))
+        .filter_map(|line| line.split("holder=\"").nth(1))
+        .filter_map(|rest| rest.split('"').next())
+        .collect();
     assert_eq!(
-        line("tierstore_fs_holder_held", "idle_tree_bytes"),
-        newest.to_string()
+        holders,
+        std::collections::BTreeSet::from([
+            "attach_failures",
+            "implicit_tree_bytes",
+            "tree_heap_bytes",
+            "tree_numbers",
+            "trees_in_memory",
+        ])
     );
-    assert_eq!(
-        line("tierstore_fs_holder_limit", "idle_tree_bytes"),
-        newest.to_string()
-    );
-    assert_eq!(
-        line("tierstore_fs_holder_refused_total", "idle_tree_bytes"),
-        "2"
-    );
-    assert_eq!(line("tierstore_fs_holder_held", "tree_spans"), "0");
-    assert_eq!(line("tierstore_fs_holder_limit", "tree_spans"), "65536");
 }
 
 /// Asserts that an idle tree named within the recent window is not taken out for the bound, even at
@@ -291,7 +320,7 @@ fn the_trees_a_lookup_attached_leave_oldest_first_under_the_bound() {
     let newest: u64 = (4..=6).map(|number| heap_of(core, number)).sum();
     let all: u64 = (1..=6).map(|number| heap_of(core, number)).sum();
     assert_eq!(core.tree_memory().implicit, all);
-    assert_eq!(core.tree_memory().idle, all);
+    assert_eq!(idle_bytes(core), all);
     core.trees.set_idle_cap(newest);
     assert_eq!(core.drop_idle(u64::MAX), 3);
     assert_eq!(in_memory(core), [4, 5, 6]);
@@ -301,7 +330,7 @@ fn the_trees_a_lookup_attached_leave_oldest_first_under_the_bound() {
         core.trees.counts.implicit_evicted.load(Ordering::Acquire),
         3
     );
-    assert_eq!(core.tree_memory().idle, newest);
+    assert_eq!(idle_bytes(core), newest);
     assert_eq!(core.tree_memory().implicit, newest);
     assert_eq!(core.drop_idle(u64::MAX), 0);
     // The tree numbered 1 is read and attached again, and is kept: it was just named.
@@ -398,7 +427,6 @@ fn the_node_is_told_the_bytes_of_the_trees_a_lookup_attached_and_the_trees_in_me
     let newest = heap_of(core, 3).to_string();
     let family = "tierstore_fs_holder_held";
     assert_eq!(holder_line(&rig, family, "implicit_tree_bytes"), newest);
-    assert_eq!(holder_line(&rig, family, "idle_tree_bytes"), newest);
     assert_eq!(holder_line(&rig, family, "tree_heap_bytes"), newest);
     assert_eq!(holder_line(&rig, family, "trees_in_memory"), "1");
     let limit = "tierstore_fs_holder_limit";
@@ -406,7 +434,8 @@ fn the_node_is_told_the_bytes_of_the_trees_a_lookup_attached_and_the_trees_in_me
     assert_eq!(holder_line(&rig, limit, "trees_in_memory"), "0");
     let refused = "tierstore_fs_holder_refused_total";
     assert_eq!(holder_line(&rig, refused, "implicit_tree_bytes"), "2");
-    assert_eq!(holder_line(&rig, refused, "idle_tree_bytes"), "2");
+    assert_eq!(core.trees.counts.evicted.load(Ordering::Acquire), 2);
+    assert_eq!(idle_bytes(core).to_string(), newest);
 }
 
 /// Asserts that a tree a lookup alone attached, under which an open failed, leaves for the bound

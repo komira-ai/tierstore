@@ -96,10 +96,10 @@ fn files_under(dir: &Path) -> Vec<std::path::PathBuf> {
 /// Asserts that a node started from a file whose cold store holds an object larger than its
 /// `whole_fill_limit` serves a ranged GET of it through the engine: the bytes of the range, of the
 /// GETs the cold store saw of the object the front's own first one ranged with no `If-Match` and
-/// every other a ranged one with `If-Match` of the object's tag, no file
-/// of the object in `obj/`, its pack under `packs-v2/`, and the families of the read path on
-/// `/metricz`, with the bounds of its open entries and of the upstream's connections, of the one
-/// endpoint, none in use once the GET is answered, and the budget of the read path (see
+/// every other a ranged one with `If-Match` of the object's tag, no file of the object in `obj/`,
+/// its pack under `packs-v2/`, and the families of the read path on `/metricz`, with the budget of
+/// descriptors its open entries are charged on and the bounds of the upstream's connections, of the
+/// one endpoint, none in use once the GET is answered, and the budget of the read path (see
 /// [`budget_shown`]).
 #[tokio::test]
 async fn s3_get_of_a_large_object_goes_through_the_engine_in_a_started_server() {
@@ -165,10 +165,10 @@ async fn s3_get_of_a_large_object_goes_through_the_engine_in_a_started_server() 
         1,
         "{page}"
     );
-    let limit = format!(
-        "tierstore_cache_entries_open_limit {}\n",
-        tierstore_entry::inproc::entries_limit(crate::server::runtime::limits::manager())
-    );
+    let budget = crate::server::runtime::limits::manager()
+        .row(tierstore_limits::Resource::Descriptors)
+        .budget;
+    let limit = format!("tierstore_resource_budget{{resource=\"descriptors\"}} {budget}\n");
     assert!(page.contains(&limit), "{page}");
     assert!(
         page.contains("tierstore_upstream_connections_limit 64\n"),
@@ -219,9 +219,8 @@ fn sample(page: &str, series: &str) -> u64 {
 /// Asserts that a node started from its file charges the entries of its read path on the
 /// process's resource manager, the one whose budgets its `/metricz` shows: after a large GET, the
 /// page's descriptor budget is that manager's, and the descriptors it shows held are at least
-/// [`FDS_PER_ENTRY`](tierstore_entry::inproc::FDS_PER_ENTRY) for each entry it shows open (exactly
-/// that in a process of its own, as the test runner gives each test; the manager is the process's,
-/// which another test in the same process may charge too), under one family of held. Catches a
+/// [`FDS_PER_ENTRY`](tierstore_entry::inproc::FDS_PER_ENTRY), those of the entry the GET opened,
+/// under one family of held. Catches a
 /// read path whose store charges a manager no gauge of the page shows, and a family shown twice.
 #[tokio::test]
 async fn large_stack_starts_with_the_real_descriptor_budget() {
@@ -260,14 +259,12 @@ async fn large_stack_starts_with_the_real_descriptor_budget() {
     let budget = manager.row(tierstore_limits::Resource::Descriptors).budget;
     let series = "tierstore_resource_budget{resource=\"descriptors\"}";
     assert_eq!(sample(&page, series), budget, "{page}");
-    let open = sample(&page, "tierstore_cache_entries_open");
-    assert!(open >= 1, "{page}");
     let families = page.matches("# TYPE tierstore_resource_held gauge").count();
     assert_eq!(families, 1, "one family of held, the process's: {page}");
     let held = sample(&page, "tierstore_resource_held{resource=\"descriptors\"}");
     assert!(
-        held >= tierstore_entry::inproc::FDS_PER_ENTRY * open,
-        "{page}"
+        held >= tierstore_entry::inproc::FDS_PER_ENTRY,
+        "at least one open entry's descriptors are held: {page}"
     );
 }
 

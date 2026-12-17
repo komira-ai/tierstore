@@ -152,16 +152,17 @@ async fn until_draining(ready: &str) {
     assert!(waited.is_ok());
 }
 
-/// Asserts that the binary prints one start line with its version and the address it is bound
-/// to, serves S3 calls with the key of its key file, answers `/readyz` 200, and on SIGTERM
-/// stops answering `/readyz` 200 (it says 503, or takes no connection once the wait is over) and
-/// exits with status 0. The test waits for the drain to begin and for the exit, and asserts nothing about
-/// how long either takes; that the server goes on serving through the wait is asserted in the
-/// crate (`src/server/drain_tests.rs`).
+/// Asserts that the binary prints one start line with its version and the address it is bound to
+/// (a port lent until the test ends, so no other test's listener answers on it), serves S3 calls
+/// with its key file's key, answers `/readyz` 200, and on SIGTERM stops answering it 200 (503, or
+/// no connection once the wait is over) and exits 0, however long that takes (that it serves
+/// through the wait is asserted in the crate, `src/server/drain_tests.rs`).
 #[tokio::test]
 async fn it_announces_serves_and_drains_on_sigterm() {
     let files = Files::new("bin-sigterm");
+    let lent = tierstore_testkit::port::Lent::new();
     let tables = Tables {
+        listen: vec![lent.addr().to_string()],
         hot: "kind = \"memory\"\nbudget = 1048576\nlease_ttl = \"1s\"".to_owned(),
         ..Tables::default()
     };

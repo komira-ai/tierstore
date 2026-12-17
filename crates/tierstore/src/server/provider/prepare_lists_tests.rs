@@ -101,7 +101,7 @@ fn at_gate(rig: &Rig) -> u64 {
 
 /// The preparations that read their list or make their tree now, as `/metricz` shows them.
 fn preparing(rig: &Rig) -> u64 {
-    rig.provider.shared.counts.counts().1
+    rig.provider.shared.counts.preparing()
 }
 
 /// Waits until the preparation `begun` ends, and asserts the stage it ends on.

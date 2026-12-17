@@ -1,37 +1,29 @@
-//! What `/metricz` shows of the provider's bounds: the bound of the sources, and no family of a
-//! queue of reads, which a preparation no longer makes.
+//! What the provider shows of its bounds: the bound of the sources in the resource manager's row,
+//! and no family of a queue of reads, which a preparation no longer makes.
+
+use tierstore_limits::Resource;
 
 use super::testing::Rig;
 
-/// The sample `name` of the cache's block of `/metricz` on the rig's node.
-fn sample(rig: &Rig, name: &str) -> u64 {
-    let text = rig.bench.rig.cache.metrics();
-    let prefix = format!("\n{name} ");
-    let at = text
-        .find(&prefix)
-        .unwrap_or_else(|| panic!("no {name} in:\n{text}"));
-    let rest = &text[at + prefix.len()..];
-    rest[..rest.find('\n').expect("a line")]
-        .parse()
-        .expect("a number")
-}
-
-/// Asserts that `/metricz` shows the bound of the sources from the start, and, before and after a
-/// source is prepared and mounted, none of the three families of the reads a preparation queued
-/// (the bytes they held, the bound on those bytes, and the sources whose reads did not fit): a
-/// preparation queues no read.
+/// Asserts that the resource manager's row of the sources has `trees.max_sources` as its budget
+/// from the start and holds one source once one is prepared and mounted, and that `/metricz` shows,
+/// before and after, none of the three families of the reads a preparation queued (the bytes they
+/// held, the bound on those bytes, and the sources whose reads did not fit) and none of the
+/// families the row replaced: a preparation queues no read.
 #[tokio::test]
-async fn metricz_shows_the_bound_of_the_sources_and_no_family_of_queued_reads() {
+async fn the_sources_row_shows_the_bound_and_no_family_of_queued_reads() {
     let rig = Rig::new("prov-bound-metricz").await;
     let config = rig.bench.store.config().clone();
-    assert_eq!(
-        sample(&rig, "tierstore_provider_sources_limit"),
-        config.max_sources as u64
-    );
+    let row = |rig: &Rig| rig.bench.store.limits().row(Resource::Sources);
+    assert_eq!(row(&rig).budget, config.max_sources as u64);
+    assert_eq!(row(&rig).held, 0);
     let gone = [
         "tierstore_provider_prefetch_queued_bytes",
         "tierstore_provider_prefetch_queued_bytes_limit",
         "tierstore_provider_prefetch_skipped_total",
+        "tierstore_provider_sources",
+        "tierstore_provider_sources_limit",
+        "tierstore_provider_prepare_refused_total",
     ];
     let absent = |rig: &Rig| {
         let text = rig.bench.rig.cache.metrics();
@@ -39,6 +31,6 @@ async fn metricz_shows_the_bound_of_the_sources_and_no_family_of_queued_reads() 
     };
     assert_eq!(absent(&rig), 0);
     rig.mounted("js.1", 0).await;
-    assert_eq!(sample(&rig, "tierstore_provider_sources"), 1);
+    assert_eq!(row(&rig).held, 1);
     assert_eq!(absent(&rig), 0);
 }

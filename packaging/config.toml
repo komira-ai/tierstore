@@ -1,14 +1,24 @@
 # /etc/tierstore/config.toml: the configuration of tierstore on a Linux host, root:tierstore, mode
-# 0640. Both units read it: tierstore.service, placed by hand, and tierstore@.service, which the
-# deb and rpm packages install. The packages ship this file only as an example,
+# 0640, as the template tierstore@.service runs it (the deb and rpm packages install it, and
+# hostkeeper's package has its own copy). The packages ship this file only as an example,
 # /usr/share/doc/tierstore/examples/config.toml, which nothing reads; they never write
 # /etc/tierstore/config.toml. crates/tierstore/docs/configuration.md says what every key does.
 #
+# A cache node over an S3 store: one process serves the S3 front, keeps a cache on the host's disk,
+# serves the trees of the store as a file system (a FUSE mount at /run/tierstore/fs, the `fs`
+# interface) and answers the mount service on a Unix socket (the `mount-provider` interface), so
+# that `tierstore tree put <dir>` puts a folder into the store through this node and
+# `tierstore mount <id> <path>` mounts it, both with no --config, since this is the file they read
+# by default. The cache takes writes and sends each to the store (write_through). The unit placed by
+# hand, tierstore.service, cannot serve this file (its hardening leaves no writable cache directory
+# and no FUSE mount): its example is storage-node.toml, a storage node's.
+#
 # Edit before use: the address of the s3 interface (192.0.2.10 is a documentation address; under
-# the update hook it serves port 9300 on an address that includes 127.0.0.1, which the hook and
-# hostkeeper's health check ask, http://127.0.0.1:9300/readyz), the proxy id (keep it across
-# restarts, and give each process over the same tiers one of its own), the buckets, the endpoints
-# (http://host[:port], no path) and the hot tier's budget (the bytes it is meant to hold).
+# the update hook it serves port 9300, which the hook and hostkeeper's health check ask on
+# 127.0.0.1, http://127.0.0.1:9300/readyz, and a cache node serves its port on 127.0.0.1 too), the
+# proxy id (keep it across restarts, and give each process one of its own), the bucket, the store's
+# endpoint (http://host[:port], no path) and the cache's budget (the bytes it may hold on the disk
+# of local_cache.path).
 #
 # The key files are owned by the account of the unit (User=), mode 0600; the process refuses one
 # that its group or others can read. The file holds no secret, only their paths.
@@ -17,23 +27,39 @@
 type   = "s3"
 params = { addresses = ["192.0.2.10:9000"] }
 
+# The trees of the store as a file system, served by this process at `mountpoint` (in the unit's
+# runtime directory /run/tierstore). `client_group` is the group of its control socket; `owner` is
+# the user and group every entry of every tree reports: the account the packages make
+# (packaging/tierstore.conf), whose names the process looks up when it loads the file.
+[[interface]]
+type   = "fs"
+params = { mountpoint = "/run/tierstore/fs", client_group = "tierstore", owner = "tierstore:tierstore" }
+
+# The mount service that `tierstore mount` and jobscheduler's agent ask for a tree: a Unix socket,
+# mode 0600 and owned by the account, in the unit's state directory /var/lib/tierstore. It answers
+# with trees under the mount of the `fs` interface above, whose `mountpoint` it is.
+[[interface]]
+type   = "mount-provider"
+params = { socket = "/var/lib/tierstore/provider.sock", mountpoint = "/run/tierstore/fs" }
+
 [server]
 proxy_id            = "tierstore-1"
 bucket              = "tierstore"
 access_key_file     = "/etc/tierstore/access.key"
 read_only_key_files = ["/etc/tierstore/daemons.key"]
 
-[hot_store]
-kind             = "s3"
-bucket           = "tierstore-hot"
-endpoint         = "http://s3-hot.example:9000"
-credentials_file = "/etc/tierstore/hot.credentials"
-budget           = "1TiB"
+# The cache, in the unit's state directory, which systemd makes for the account; a node takes
+# writes (`tree put` writes through it) and sends each to the store before it answers.
+[local_cache]
+path          = "/var/lib/tierstore/cache"
+budget        = "100GiB"
+write_through = true
 
+# The store: an S3 bucket, and a key of it that may read and write.
 [cold_store]
 kind             = "s3"
-bucket           = "tierstore-cold"
-endpoint         = "http://s3-cold.example:9000"
+bucket           = "tierstore"
+endpoint         = "http://s3.example:9000"
 credentials_file = "/etc/tierstore/cold.credentials"
 
 # The folder tierstore stores its trees in by the content hash of their bytes
@@ -42,3 +68,8 @@ credentials_file = "/etc/tierstore/cold.credentials"
 [content_addressed]
 prefix = ".tierstore/"
 hash   = "sha256"
+
+# The trees' objects, kept by the cache.
+[[policy]]
+prefix = ".tierstore/"
+cache  = true
