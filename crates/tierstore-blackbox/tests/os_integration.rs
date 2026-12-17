@@ -41,9 +41,34 @@ fn fake(control: &Path) -> Command {
     command
 }
 
-/// Sends `stop` to the fake at `control`, and waits for `process` to end.
+/// The names in the directory of `path`, sorted, or why they cannot be read: what a failed
+/// connection to a control socket is reported with.
+fn listing(path: &Path) -> String {
+    let dir = path.parent().unwrap_or(path);
+    let names = std::fs::read_dir(dir).and_then(|entries| {
+        entries
+            .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+            .collect::<std::io::Result<Vec<String>>>()
+    });
+    match names {
+        Ok(mut names) => {
+            names.sort();
+            format!("{} holds {names:?}", dir.display())
+        }
+        Err(error) => format!("{}: {error}", dir.display()),
+    }
+}
+
+/// Sends `stop` to the fake at `control`, and waits for `process` to end. A connection that
+/// fails names the socket and what its directory holds.
 fn stop(control: &Path, process: &mut Process) {
-    let mut stream = UnixStream::connect(control).unwrap();
+    let mut stream = UnixStream::connect(control).unwrap_or_else(|error| {
+        panic!(
+            "the control socket {}: {error}; {}",
+            control.display(),
+            listing(control)
+        )
+    });
     stream.write_all(b"stop\n").unwrap();
     let mut answer = String::new();
     BufReader::new(stream).read_line(&mut answer).unwrap();
