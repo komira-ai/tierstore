@@ -227,7 +227,7 @@ async fn a_successor_gone_before_written_is_unlocked_for_once_the_writes_end() {
     old.set_evicting(true);
     let running = tokio::spawn(after_ready(near, old.clone()));
     let copy = far.as_fd().try_clone_to_owned().unwrap();
-    hang_up(far);
+    drop(far);
     drop(received);
     for _ in 0..1000 {
         tokio::task::yield_now().await;
@@ -340,7 +340,7 @@ async fn a_predecessor_silent_past_its_drain_ends_the_promise_and_still_hands_ov
     })
     .await;
     let copy = near.as_fd().try_clone_to_owned().unwrap();
-    hang_up(near);
+    drop(near);
     within("the end of the predecessor", following).await;
     drop(copy);
 }
@@ -464,4 +464,22 @@ async fn a_claim_that_cannot_be_sent_is_said_and_the_hand_over_goes_on() {
     within("the unlock", running).await.unwrap();
     assert!(try_take(&lock).unwrap().is_some(), "free for the next");
     drop(old);
+}
+
+#[tokio::test(start_paused = true)]
+async fn before_the_change_a_spawned_follow_misses_an_end_read_in_an_idle_park() {
+    let rig = Rig::new("handoff-follow-silent-red");
+    let (_old, received) = handed(&rig);
+    let new = rig.locked();
+    new.promise_write_role();
+    let drain = Duration::from_secs(60);
+    let (near, far) = pair();
+    let following = tokio::spawn(follow(Predecessor(far), received, new.clone(), drain));
+    tokio::time::sleep(drain / 2).await;
+    tokio::time::sleep(drain).await;
+    wire::send(&near, &["written".to_owned()], &[]).await.unwrap();
+    wait_until("the write role", || new.mode() == Mode::ReadWrite).await;
+    settle().await;
+    hang_up(near);
+    within("the end of the predecessor", following).await.unwrap();
 }

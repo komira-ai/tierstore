@@ -247,7 +247,7 @@ async fn a_connection_hung_up_ends_for_the_other_side_while_a_copy_of_its_descri
     let copy = near.as_fd().try_clone_to_owned().expect("a copy");
     let mut running = std::pin::pin!(std::future::pending::<()>());
     let given = beside(&mut running, async {
-        hang_up(near);
+        drop(near);
         7
     })
     .await;
