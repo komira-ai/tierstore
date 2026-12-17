@@ -8,12 +8,11 @@
 //! `Prepare` of a new source when every slot is held is refused `UNAVAILABLE` with the numbers of
 //! the account. The table is empty at a start: a source prepared before a restart is found
 //! through the tree store by its path (module `names`), not made again in the table, so a start
-//! charges nothing here. The cache's gauge of the bound, `tierstore_provider_sources_limit`, is
-//! the account's budget, so the two are one number.
+//! charges nothing here. The rows of the resource `sources` in the manager's families
+//! (`tierstore_resource_*`) show what is held, the budget and the refusals.
 
 use tierstore_limits::{Charge, Lease, Refusal, Reservation, Resource, Why};
 
-use crate::server::local_cache::ProviderLimits;
 use crate::server::local_cache::trees::TreeStore;
 
 /// The charge of one source: one slot of [`Resource::Sources`].
@@ -22,14 +21,11 @@ fn one() -> Charge {
 }
 
 /// Makes `trees.max_sources` of `store`'s settings the budget of the sources in the store's
-/// resource manager, and gives the bound the cache's counts show: that budget.
-pub(super) fn budget(store: &TreeStore) -> ProviderLimits {
+/// resource manager, and exports the account from the provider's start.
+pub(super) fn budget(store: &TreeStore) {
     let limits = store.limits();
     limits.set_budget(Resource::Sources, store.config().max_sources as u64);
     limits.adopt(Resource::Sources);
-    ProviderLimits {
-        sources: limits.row(Resource::Sources).budget,
-    }
 }
 
 /// The slot of a new source, or the refusal with the numbers of the account when every slot is

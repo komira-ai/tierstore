@@ -1,7 +1,6 @@
 //! What the core tells the node of the holders it bounds by a count: the connections of the
-//! control socket, the failures a tree keeps for its attachments, the
-//! attachments of runs and the commits of renames that run, and the numbers the table of trees has
-//! given (`local_cache/fs_holders.rs`).
+//! control socket, the failures a tree keeps for its attachments and the commits of renames that
+//! run, and the numbers the table of trees has given (`local_cache/fs_holders.rs`).
 
 use tierstore_limits::Manager;
 
@@ -56,20 +55,6 @@ impl Core {
         if omitted > 0 {
             self.report_holder(Holder::AttachFailures, (held, MOST_FAILURES), total);
         }
-    }
-
-    /// Tells the node the attachments of runs there are, the most there may be, and the attaches
-    /// refused since the start for want of room (`Attachments::add`).
-    pub(in crate::server::treefs) fn report_attachments(&self) {
-        let (held, most, refused) = {
-            let state = self.state();
-            (
-                state.attachments.count(),
-                state.attachments.most(),
-                state.attachments.refused(),
-            )
-        };
-        self.report_holder(Holder::Attachments, (held, most), refused);
     }
 
     /// Tells the node the tree numbers the table has given and how many there are. No number is

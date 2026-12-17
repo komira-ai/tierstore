@@ -49,16 +49,9 @@ const SERIES: &[&str] = &[
     "tierstore_s3_put_failures_total{reason=\"exists\"}",
     "tierstore_s3_put_failures_total{reason=\"upstream\"}",
     "tierstore_s3_put_failures_total{reason=\"other\"}",
-    "tierstore_s3_connections_open",
-    "tierstore_s3_reads_in_flight",
-    "tierstore_s3_reads_refused_total",
     "tierstore_s3_bodies_in_flight",
     "tierstore_s3_bodies_waiting",
-    "tierstore_s3_connections_limit",
-    "tierstore_s3_reads_limit",
     "tierstore_s3_bodies_limit",
-    "tierstore_s3_detached_in_flight",
-    "tierstore_s3_detached_refused_total",
 ];
 
 async fn metricz(rig: &Rig) -> Reply {
@@ -154,8 +147,8 @@ async fn cold_only(key: &str, body: &'static [u8]) -> Rig {
 }
 
 /// Asserts that `/metricz` answers without a signature with every series, labels included, at
-/// zero before any read, and the gauges of the limits of the front's bounds at the defaults of
-/// their settings. It would catch a renamed or
+/// zero before any read, and the gauge of the limit of the front's bodies at the default of its
+/// setting. It would catch a renamed or
 /// dropped series, a label that changed, and a probe that asks for a key.
 #[tokio::test]
 async fn metricz_lists_every_series_with_its_labels() {
@@ -165,8 +158,6 @@ async fn metricz_lists_every_series_with_its_labels() {
     assert_eq!(reply.header("content-type"), "text/plain");
     for &series in SERIES {
         let want = match series {
-            "tierstore_s3_connections_limit" => 8192,
-            "tierstore_s3_reads_limit" => 512,
             "tierstore_s3_bodies_limit" => 32,
             _ => 0,
         };
@@ -310,12 +301,11 @@ async fn metricz_without_a_source_is_the_line_naming_them_and_the_servers_own_se
         "{}",
         reply.body
     );
-    let bounds = super::bounds::bound_families(0, 0, 0, (0, 0));
-    let limits = super::bounds::limit_families(8192, 512, 32);
-    let detached = super::bounds::detached_families(0, 0);
-    // The source line, two of the drain, nine of the failed puts, then the bounds, the limits and
-    // the detached calls.
-    let own = 12 + bounds.lines().count() + limits.lines().count() + detached.lines().count();
+    let bounds = super::bounds::bound_families(0, 0);
+    let limits = super::bounds::limit_families(32);
+    // The source line, two of the drain, nine of the failed puts, then the bodies' gauges and
+    // their limit.
+    let own = 12 + bounds.lines().count() + limits.lines().count();
     assert_eq!(lines.len(), own, "{}", reply.body);
     for name in ["proxy", "OCI read front", "local cache"] {
         assert!(
@@ -344,7 +334,7 @@ async fn metricz_without_a_source_is_the_line_naming_them_and_the_servers_own_se
         let want = format!("tierstore_s3_put_failures_total{{reason=\"{reason}\"}} 0");
         assert_eq!(*line, want);
     }
-    assert_eq!(lines[12..].join("\n") + "\n", bounds + &limits + &detached);
+    assert_eq!(lines[12..].join("\n") + "\n", bounds + &limits);
 }
 
 /// Asserts that a server with a proxy and an OCI front shows both blocks, the proxy's first, each

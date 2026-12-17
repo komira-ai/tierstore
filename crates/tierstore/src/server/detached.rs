@@ -8,7 +8,6 @@
 //! requests are at most the slots, whatever the rate of requests and the time the store takes.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use hyper::StatusCode;
@@ -29,13 +28,12 @@ use crate::Error;
 /// slots hold at most a few hundred MiB in the worst case and a few MiB in practice.
 pub(crate) const MAX_DETACHED: usize = 1024;
 
-/// The slots of the detached calls of one front, how many are taken, and how many requests found
-/// none free.
+/// The slots of the detached calls of one front; the resource manager, once given, reads how many
+/// are taken and counts the requests that found none free.
 #[derive(Debug)]
 pub(crate) struct DetachedSlots {
     slots: Arc<Semaphore>,
     most: usize,
-    refused: AtomicU64,
     /// The process's resource manager the slots report to, once given ([`DetachedSlots::report_to`]).
     limits: OnceLock<Manager>,
 }
@@ -52,7 +50,6 @@ impl DetachedSlots {
         Self {
             slots: Arc::new(Semaphore::new(most)),
             most,
-            refused: AtomicU64::new(0),
             limits: OnceLock::new(),
         }
     }
@@ -87,7 +84,6 @@ impl DetachedSlots {
     pub(crate) fn take(&self) -> Option<OwnedSemaphorePermit> {
         let slot = Arc::clone(&self.slots).try_acquire_owned().ok();
         if slot.is_none() {
-            self.refused.fetch_add(1, Ordering::Relaxed);
             if let Some(manager) = self.limits.get() {
                 manager.note_refusal(Resource::DetachedSlots);
             }
@@ -95,14 +91,11 @@ impl DetachedSlots {
         slot
     }
 
-    /// The slots taken now.
+    /// The slots taken now, for the tests (the manager reads them through
+    /// [`DetachedSlots::report_to`]).
+    #[cfg(test)]
     pub(crate) fn in_flight(&self) -> usize {
         self.most.saturating_sub(self.slots.available_permits())
-    }
-
-    /// The requests that found no slot free.
-    pub(crate) fn refused(&self) -> u64 {
-        self.refused.load(Ordering::Relaxed)
     }
 }
 
@@ -114,11 +107,6 @@ impl Server {
             let text = "The server is finishing as many calls as it can; retry after a moment.";
             S3Error::new(StatusCode::SERVICE_UNAVAILABLE, "SlowDown", text).with("retry-after", "1")
         })
-    }
-
-    /// The detached calls running now and the requests refused for want of a slot.
-    pub(super) fn detached_counts(&self) -> (usize, u64) {
-        (self.detached.in_flight(), self.detached.refused())
     }
 }
 

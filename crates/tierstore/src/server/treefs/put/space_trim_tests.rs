@@ -81,7 +81,7 @@ fn a_sweep_walks_past_the_directories_that_may_not_go_so_a_new_one_is_told_of() 
     }
     // The node is shown the table as the sweep left it, with nothing refused.
     assert_eq!(shown(&rig), (80, MOST as u64, 0));
-    assert_eq!(shown_let_go(&rig), (20, MOST_LET_GO as u64, 20));
+    assert_eq!(shown_let_go(&rig), (20, MOST_LET_GO as u64, 0));
     assert_eq!(said(&lines), [line((0, 20, 0, 0), 0, (MOST, 80, 20), None)]);
 }
 

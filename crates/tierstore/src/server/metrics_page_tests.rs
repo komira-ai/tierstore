@@ -12,7 +12,6 @@ use http_body_util::Full;
 use hyper::{Request, StatusCode};
 
 use super::docs_tests::metrics_in;
-use super::local_cache::ProviderLimits;
 use super::local_cache::large::testing::cache_with_large;
 use super::oci::OciMetrics;
 use super::outbox::files::{DirLaneFiles, LaneFiles};
@@ -48,11 +47,17 @@ const RETIRED: &[(&str, &str)] = &[
 
 /// The pages of the crate that name series of `/metricz`, as the crate ships them.
 const PAGES: &[(&str, &str)] = &[
-    ("configuration.md", include_str!("../../docs/configuration.md")),
+    (
+        "configuration.md",
+        include_str!("../../docs/configuration.md"),
+    ),
     ("limits.md", include_str!("../../docs/limits.md")),
     ("metrics.md", PAGE),
     ("operations.md", include_str!("../../docs/operations.md")),
-    ("troubleshooting.md", include_str!("../../docs/troubleshooting.md")),
+    (
+        "troubleshooting.md",
+        include_str!("../../docs/troubleshooting.md"),
+    ),
 ];
 
 /// The families of a `/metricz` text: the name of each `# TYPE` line and of each sample.
@@ -88,7 +93,7 @@ fn drift(page: &str, metricz: &str) -> Vec<String> {
 }
 
 /// The `/metricz` of a server with a proxy, the OCI front and a local cache with its path of large
-/// objects and an outbox, whose mount provider has said its bounds, started from a file (so it
+/// objects and an outbox, started from a file (so it
 /// shows the file's digest), with the lanes of the blocking calls of a process and the manager of
 /// its resources.
 async fn every_block() -> String {
@@ -108,10 +113,6 @@ async fn every_block() -> String {
         Manager::unlimited(),
     );
     assert!(cache.cache.attach_outbox(Arc::new(outbox.unwrap())));
-    cache
-        .cache
-        .preparations()
-        .set_limits(ProviderLimits { sources: 16_384 });
     let rig = Rig::with(1 << 20, |config| {
         config.oci_metrics = Some(Arc::new(OciMetrics::default()));
         config.cache = Some(cache.cache.clone());
@@ -195,7 +196,11 @@ async fn metrics_docs_list_exactly_the_families_the_server_renders() {
 async fn no_resource_is_exported_twice() {
     let metricz = every_block().await;
     let shown = families(&metricz);
-    for resource in ["concurrent_read_bytes", "detached_slots", "front_connections"] {
+    for resource in [
+        "concurrent_read_bytes",
+        "detached_slots",
+        "front_connections",
+    ] {
         let row = format!("\ntierstore_resource_held{{resource=\"{resource}\"}} ");
         assert!(metricz.contains(&row), "no row of {resource}: {metricz}");
     }

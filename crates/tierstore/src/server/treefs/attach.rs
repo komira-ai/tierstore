@@ -209,11 +209,13 @@ impl Attachments {
     }
 
     /// How many attachments of runs there are.
+    #[cfg(test)]
     pub(super) fn count(&self) -> usize {
         self.runs.values().map(BTreeMap::len).sum()
     }
 
     /// The most attachments of runs there may be: the budget of the account.
+    #[cfg(test)]
     pub(super) fn most(&self) -> usize {
         let budget = self.limits.row(Resource::Attachments).budget;
         usize::try_from(budget).unwrap_or(usize::MAX)
@@ -235,6 +237,7 @@ impl Attachments {
     }
 
     /// The attaches refused since the start for want of room.
+    #[cfg(test)]
     pub(super) fn refused(&self) -> u64 {
         self.refused
     }
@@ -289,7 +292,7 @@ impl Attachments {
     ///
     /// # Errors
     /// [`Full`] for a new attachment while every slot of the account is held (at most
-    /// [`MOST_ATTACHMENTS`]): it is counted ([`Attachments::refused`]) and nothing is changed.
+    /// [`MOST_ATTACHMENTS`]): it is counted (`Attachments::refused`) and nothing is changed.
     pub(super) fn add(&mut self, run: &str, number: u64, digest: TreeDigest) -> Result<bool, Full> {
         self.insert(run, number, digest, false)
     }

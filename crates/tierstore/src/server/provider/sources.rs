@@ -144,7 +144,7 @@ pub(super) struct Shared {
     pub stop: watch::Sender<bool>,
     /// The places of the preparations in the queue of the tree lists, in the order they join it.
     pub places: AtomicU64,
-    /// The counts of the sources and the preparations (`local_cache/preparations.rs`).
+    /// The count of the preparations (`local_cache/preparations.rs`).
     pub counts: Arc<Preparations>,
     /// The trees whose L2 sidecar the store did not have (module `missing`).
     pub missing: Missing,
@@ -216,10 +216,10 @@ impl Provider {
         Self::with_sleeper(store, cache, settings, Arc::new(TokioSleeper))
     }
 
-    /// The same, waiting between the tries of a renewal's root on `sleeper`. It tells the cache's
-    /// counts its bounds, which `/metricz` shows beside what is held, and tells the read path of
-    /// the trees placed before this process, now and at each take of the cache's write role for
-    /// as long as the provider lives ([`resume`]), on the runtime it is called on.
+    /// The same, waiting between the tries of a renewal's root on `sleeper`. It makes
+    /// `trees.max_sources` the budget of the sources in the resource manager, and tells the read
+    /// path of the trees placed before this process, now and at each take of the cache's write
+    /// role for as long as the provider lives ([`resume`]), on the runtime it is called on.
     pub(super) fn with_sleeper(
         store: TreeStore,
         cache: LocalCache,
@@ -227,8 +227,7 @@ impl Provider {
         sleeper: Arc<dyn Sleeper>,
     ) -> Self {
         let counts = cache.preparations();
-        counts.set_sources(0);
-        counts.set_limits(slots::budget(&store));
+        slots::budget(&store);
         lists::adopt(&store);
         let missing = Missing::new(settings.most_missing);
         let provider = Self {
@@ -367,10 +366,8 @@ impl Provider {
             self.again_if_failed(&id, held);
             return Ok(());
         }
-        let slot = slots::charge(&self.shared.store).map_err(|refusal| {
-            self.shared.counts.refuse();
-            ProviderError::Unavailable(slots::refused(&refusal))
-        })?;
+        let slot = slots::charge(&self.shared.store)
+            .map_err(|refusal| ProviderError::Unavailable(slots::refused(&refusal)))?;
         let held = Held {
             key: reference.to_owned(),
             digest,
@@ -382,7 +379,6 @@ impl Provider {
         };
         self.start(&id, &held);
         sources.insert(id, held);
-        self.shared.counts.set_sources(sources.len());
         Ok(())
     }
 
@@ -405,7 +401,6 @@ impl Provider {
         let job = self.job(&id, &held);
         let mut sources = self.lock();
         sources.insert(id, held);
-        self.shared.counts.set_sources(sources.len());
         (job, seen)
     }
 
@@ -709,12 +704,7 @@ impl Provider {
     /// Releases `id`: whether there was anything to release.
     fn release_id(&self, id: &SourceId) -> Result<bool, ProviderError> {
         self.shared.cache.run_forgotten(&id.run_dir());
-        let held = {
-            let mut sources = self.lock();
-            let held = sources.remove(id);
-            self.shared.counts.set_sources(sources.len());
-            held
-        };
+        let held = self.lock().remove(id);
         forget_served(&self.shared, id);
         let mut was = false;
         if let Some(held) = held {

@@ -11,7 +11,7 @@
 //!   ([`MOST_IDLE_TREE_BYTES`]), what is held the bytes the core last summed for it
 //!   (`Core::tree_memory`, at each report to the node and at each trim of the idle trees); none of
 //!   it is in use, since nothing holds an idle tree. A tree the cap takes out is not a refusal (a
-//!   read is never refused for it): those stay counted where they were.
+//!   read is never refused for it): the core counts those for itself and exports no count of them.
 //! - **The known directories** ([`Resource::KnownDirs`]): the map's bound and its entries, all in
 //!   use. The map is a cache that is cleared whole at its bound and filled again from the
 //!   locations (`core/bounded.rs`); a clear is not a refusal and stays counted where it was.
