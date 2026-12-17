@@ -17,7 +17,7 @@
     reason = "test helpers: the module is cfg(all(test, linux)), which allow-expect-in-tests does not see"
 )]
 
-use tierstore_fetch_api::entry::{Entry as _, EntrySpec};
+use tierstore_fetch_api::entry::{Entry as _, EntrySpec, EntryStore as _};
 use tierstore_fetch_api::ids::{PackId, PackKey, PackRoot};
 use tierstore_fetch_api::list::ListL2 as _;
 use tierstore_list::TreeListL2;
@@ -95,14 +95,14 @@ fn restarted(rig: &Rig) -> Provider {
 }
 
 /// Asserts that after a restart, with no read and no `Mount`, the first pass of `resume` holds
-/// every group of the placed tree by name and charges it once (the pack's bytes); that an
-/// eviction to a target of 0 lets none of its cells go once an entry of the pack is open (a fill
-/// of another tree opened it) and that a removal of closed entries keeps it once it is closed
-/// again; that the first `Mount` of one of its two sources takes the holds over and charges
-/// nothing more; and that the `Release` of the last source ends them, after which the closed
-/// entry is removed. Catches a restart that holds
-/// nothing of a running job's tree until its next `Mount`, whose cells the evictor punches and
-/// whose closed entries it removes meanwhile.
+/// every group of the placed tree by name and charges it once (the pack's bytes); that an eviction
+/// to a target of 0 lets none of its cells go once an entry of the pack is open (a fill of another
+/// tree opened it) and that, once nothing uses that entry, it stays open with its cells while a
+/// removal of closed entries removes one no tree names; that the first `Mount` of one of its two
+/// sources takes the holds over and charges nothing more; and that the `Release` of the last source
+/// ends them, after which the closed entry is removed. Catches a restart that holds nothing of a
+/// running job's tree until its next `Mount`, whose cells the evictor punches and whose closed
+/// entries it removes meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn after_a_restart_every_group_of_a_placed_tree_is_held_with_no_read_and_no_mount() {
     let name = "prov-restart-held";
@@ -127,14 +127,18 @@ async fn after_a_restart_every_group_of_a_placed_tree_is_held_with_no_read_and_n
     assert!(served.store.entry(&spec.pack).expect("open").group_held(0));
     let report = served.evict_to_zero(&format!("{name}-open"));
     assert_eq!((report.entries_removed, report.cells_punched), (0, 0));
-    // Closed again: a removal of closed entries keeps it, and removes one no tree names.
+    // Let go of: the held entry stays open with its cells, and a removal of closed entries
+    // removes one no tree names.
     served.store.drop_unused();
     closed(&served, &other_spec(2 << 20));
     assert_eq!(removed_once_rebuilt(&served).await, 1);
+    let kept = served.store.open(&spec).expect("the held pack's entry");
     assert!(
-        served.store.closed_bytes() >= spec.size,
-        "the held entry is kept"
+        kept.counts().present > 0,
+        "the held entry is kept, with its cells"
     );
+    drop(kept);
+    served.store.drop_unused();
 
     next.mount(source("js.1", 0)).await.expect("mounted");
     assert!(served.trees.at(&path).is_some(), "the session is open");
