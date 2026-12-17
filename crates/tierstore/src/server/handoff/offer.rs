@@ -11,12 +11,14 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
+use tierstore_limits::Manager;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, MutexGuard};
 
 use crate::server::local_cache::LocalCache;
 use crate::server::{ACCEPT_PAUSE, pause_after};
 
+use super::limits::{self, End};
 use super::mount::{self, Holding, Mount};
 use super::sessions::{ACK_WAIT, FIRST_FRAME_WAIT, MOST_SESSIONS, Sessions};
 use super::wire::{self, MAX_FDS};
@@ -110,6 +112,9 @@ pub(crate) struct Offer {
     first_wait: Duration,
     /// How long a taker may take to answer the offer.
     ack_wait: Duration,
+    /// The process's resource manager, whose budgets of what the machine has once are split from
+    /// a taker's `ack` (`limits.rs`).
+    limits: Manager,
 }
 
 /// What a request asks for.
@@ -157,6 +162,7 @@ impl Offer {
             sessions: Arc::new(Sessions::new(MOST_SESSIONS)),
             first_wait: FIRST_FRAME_WAIT,
             ack_wait: ACK_WAIT,
+            limits: crate::server::runtime::limits::manager().clone(),
         })
     }
 
@@ -195,6 +201,14 @@ impl Offer {
     /// goes on, as for a taker that was gone before `done`.
     pub(crate) fn with_ready_wait(mut self, wait: Duration) -> Self {
         self.ready_wait = Some(wait);
+        self
+    }
+
+    /// The same, splitting the budgets of `limits` (in place of the process's manager) at a
+    /// taker's `ack`.
+    #[cfg(test)]
+    pub(crate) fn with_limits(mut self, limits: Manager) -> Self {
+        self.limits = limits;
         self
     }
 
@@ -354,6 +368,7 @@ impl Offer {
         }
         if state.held {
             self.held(false).await;
+            limits::end(&self.limits, End::Predecessor);
         }
         ended
     }
@@ -492,6 +507,9 @@ impl Offer {
         // `done`.
         state.held = true;
         self.held(true).await;
+        // Two processes run on the machine from here: its budgets are split, until this one exits
+        // or the taker does not complete.
+        limits::begin(&self.limits, End::Predecessor).await;
         if let Some(held) = self.mount.as_ref().filter(|_| offered.mount) {
             // The taker holds the device in its store: from here this instance reads nothing of
             // it, until a resume.
@@ -542,7 +560,7 @@ async fn run(step: &mount::Step) {
 struct State {
     /// The control socket's file was removed.
     unlinked: bool,
-    /// The hold was told `true`.
+    /// The hold was told `true`, and the budgets were split.
     held: bool,
     /// The mount was quiesced.
     quiesced: bool,

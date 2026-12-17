@@ -2,9 +2,13 @@
 //! manager.
 //!
 //! - A [`Resource`] has one account: its budget (the real limit read at start, times this
-//!   process's share during a hand-over, less what is carved out for users bounded by a constant),
-//!   what is held of it, what of that is in use, the highest in use seen, and its waits and
-//!   refusals.
+//!   process's share during a hand-over, at most a limit that is the process's own, less what is
+//!   carved out for users bounded by a constant), what is held of it, what of that is in use, the
+//!   highest in use seen, and its waits and refusals.
+//! - While the two processes of a hand-over run at once, [`Manager::begin_overlap`] splits the
+//!   budgets of what the machine has once (its memory, its table of open files) between them and
+//!   lets go of the unused items down to the split, and [`Manager::end_overlap`] makes them whole
+//!   again; each resource's [`Overlap`] says how it is shared.
 //! - Every item or request is charged for everything it holds, as one [`Charge`] of a few
 //!   resources: [`Manager::try_reserve`] charges all of it or none of it, takes no lock while no
 //!   request waits, and a charge that does not fit is told [`Over`], which a caller turns into a [`Refusal`] that
@@ -59,10 +63,11 @@
 //! [`Manager::note_refusal`] (the waits and refusals of a holder that bounds its users itself and
 //! reports what it saw, a semaphore or a listening socket) take none at all; so they may run under
 //! any caller's lock.
-//! [`Manager::register`], [`Manager::register_kind`], [`Manager::note_unused`], the pools and the
-//! budget changes take the manager's lock briefly; [`Manager::shed_with`] takes only the table of
-//! shedders. [`Manager::sweep`],
-//! [`Manager::make_room`] and [`Manager::reserve`] run with no lock of a caller or a kind held,
+//! [`Manager::register`], [`Manager::register_kind`], [`Manager::note_unused`], the pools, the
+//! budget changes and [`Manager::end_overlap`] take the manager's lock briefly;
+//! [`Manager::shed_with`] takes only the table of shedders. [`Manager::sweep`],
+//! [`Manager::begin_overlap`], [`Manager::make_room`] and [`Manager::reserve`] run with no lock of
+//! a caller or a kind held,
 //! and not on an async runtime's thread; [`Manager::admit`] runs its room-making on the
 //! [`Blocking`] runner it was built with.
 
@@ -76,6 +81,7 @@ mod kind;
 mod lease;
 mod lru;
 mod manager;
+mod overlap;
 mod pool;
 mod queue;
 mod refusal;
