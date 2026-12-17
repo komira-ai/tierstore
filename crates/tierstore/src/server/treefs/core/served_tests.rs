@@ -183,10 +183,25 @@ async fn a_session_is_opened_only_for_a_known_source_which_is_not_recorded_again
 /// Asserts that a second source of a tree whose session is open, found by a later pass of
 /// `resume`, is recorded with no hold by name: the session holds the tree's groups already, so
 /// nothing more is held or charged. Catches a hold by name taken beside the session, which would
-/// keep the tree held after its last source ends.
+/// keep the tree held after its last source ends. The trees are served through the mount
+/// protocol, which only Linux has.
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_source_found_while_its_tree_has_a_session_takes_no_hold_by_name() {
-    let (live, served, list) = known("core-served-second", Served::new, 1 << 40).await;
+    second_source_takes_no_hold_by_name("core-served-second", Served::new).await;
+}
+
+/// Asserts what `a_source_found_while_its_tree_has_a_session_takes_no_hold_by_name` asserts,
+/// with the trees served in this process (the NFS front), as on every system, macOS included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_source_found_while_its_tree_has_a_session_in_process_takes_no_hold_by_name() {
+    second_source_takes_no_hold_by_name("core-served-second-nfs", Served::in_process).await;
+}
+
+/// A second source of the tree at [`AT`], recorded while its session (opened through the read
+/// path made by `make`) is open, changes neither the holds by holder nor the bytes held.
+async fn second_source_takes_no_hold_by_name(name: &str, make: fn(&str, u64, u64) -> Served) {
+    let (live, served, list) = known(name, make, 1 << 40).await;
     let core = Arc::clone(&live.core);
     let opened = live
         .on_core(move |_| core.fills.open_served(AT).is_ok())

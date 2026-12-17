@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use sha2::{Digest as _, Sha256};
-use tierstore_testkit::dir::TestDir;
+use tierstore_testkit::dir::{SHORT_ROOT, TestDir};
 use tierstore_trees_api::provider::v1::Source;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -39,6 +39,8 @@ mod link;
 mod node;
 #[path = "mount_scripted_tests.rs"]
 mod scripted;
+#[path = "mount_steps_tests.rs"]
+mod steps;
 
 /// A call of the fake mounter.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -152,8 +154,14 @@ impl Mounter for Fake {
 /// What a test runs at a look at the path.
 type Step = Box<dyn FnOnce() -> futures::future::BoxFuture<'static, ()> + Send>;
 
+/// The most waits of each kind a [`Steps`] takes: no test of the verbs looks at the path, or asks
+/// the service again, nearly as often, so a mount that waits more was never ended by its test.
+const WAITS_MOST: usize = 10_000;
+
 /// A sleeper that returns at once: at its n-th wait of [`WATCH`] (the n-th look at the path), it
 /// first runs the step given for n, and at its n-th wait of [`AGAIN`] the step given for that.
+/// Its wait past [`WAITS_MOST`] of either kind panics, failing the test: a mount its test does not
+/// end (a stop never told, a refusal that did not come) would otherwise wait at once, forever.
 #[derive(Default)]
 struct Steps {
     looks: Mutex<usize>,
@@ -198,6 +206,10 @@ impl Sleeper for Steps {
                 *agains += 1;
                 *agains
             };
+            assert!(
+                again <= WAITS_MOST,
+                "the service was asked again more than {WAITS_MOST} times: the mount was not ended"
+            );
             let step = self.again_at.lock().unwrap().remove(&again);
             if let Some(step) = step {
                 step().await;
@@ -209,6 +221,10 @@ impl Sleeper for Steps {
                 *looks += 1;
                 *looks
             };
+            assert!(
+                look <= WAITS_MOST,
+                "the path was looked at more than {WAITS_MOST} times: the mount was not ended"
+            );
             let step = self.at.lock().unwrap().remove(&look);
             if let Some(step) = step {
                 step().await;
@@ -221,6 +237,18 @@ impl Sleeper for Steps {
 /// The private folder of the provider's store in these tests.
 fn cas() -> ContentAddressed {
     ContentAddressed::new("cas/", ContentHash::Sha256).unwrap()
+}
+
+/// A scratch directory named `name` and the path of the socket `provider.sock` in it, under the
+/// temporary directory with its links resolved, as the verb resolves the parent of a path
+/// ([`absolute`]): on macOS that directory is under `/var`, a link to `/private/var`, and a path
+/// under the link is another path, and another source, than the one the verb mounts at. Under the
+/// short root (`/tmp`, resolved too) when the socket's path is too long to bind there.
+fn scratch(name: &str) -> (TestDir, PathBuf) {
+    let roots = [std::env::temp_dir(), PathBuf::from(SHORT_ROOT)]
+        .map(|root| std::fs::canonicalize(root).unwrap());
+    let roots: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+    TestDir::for_socket(&roots, name, "provider.sock")
 }
 
 /// The provider over a store with one tree, served on a socket in a scratch directory, and an
@@ -236,8 +264,7 @@ struct Served {
 impl Served {
     async fn start(name: &str) -> Self {
         let rig = Rig::new(name).await;
-        let dir = TestDir::under(std::env::temp_dir(), name);
-        let socket = dir.path().join("provider.sock");
+        let (dir, socket) = scratch(name);
         std::fs::create_dir(dir.path().join("mnt")).unwrap();
         let halt = Arc::new(Notify::new());
         let (provider, cache) = (rig.provider.clone(), rig.bench.rig.cache.clone());
