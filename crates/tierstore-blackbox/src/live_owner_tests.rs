@@ -32,6 +32,29 @@ fn the_four_ports_of_a_seaweedfs_are_different_and_have_their_grpc_ports() {
     }
 }
 
+/// Whether a bind of `port` on `127.0.0.1` without `SO_REUSEADDR` is refused because the port is in
+/// use: what another program's bind of the number meets.
+fn taken(port: u16) -> bool {
+    let family = rustix::net::AddressFamily::INET;
+    let socket = rustix::net::socket(family, rustix::net::SocketType::STREAM, None).unwrap();
+    let at = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    rustix::net::bind(&socket, &at) == Err(rustix::io::Errno::ADDRINUSE)
+}
+
+/// Catches the pick of a SeaweedFS's ports that lets each number go before `weed` binds it, so
+/// that another program's bind could take it: the four ports and their gRPC ports are still held
+/// from other binds once they are picked.
+#[test]
+fn the_four_ports_of_a_seaweedfs_differ_have_their_grpc_ports_and_are_held() {
+    let ports = weed_ports().unwrap();
+    for port in ports
+        .into_iter()
+        .flat_map(|port| [port, port + GRPC_OFFSET])
+    {
+        assert!(taken(port), "port {port} of {ports:?} is not held");
+    }
+}
+
 /// Asserts that a port whose gRPC port would be out of the range is never taken, and that the
 /// tries end, named, when no port the source gives will do; and that a source that fails is named
 /// as it said.
