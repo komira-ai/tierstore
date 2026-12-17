@@ -354,7 +354,8 @@ pub trait Backend: Send + Sync {
     ///
     /// Only a backend that replaces under a rule of its own overrides this; [`Proxy`](crate::Proxy)
     /// does when its format says `active-marks`, and creates, as before, under every other format;
-    /// the S3 backend sends a PUT with no condition. The provided implementation is
+    /// the S3 backend sends a PUT with no condition; the directory backend moves a new file over
+    /// the object's. The provided implementation is
     /// [`Backend::put_stream`], create-only, and ignores `claim`; a backend that keeps a copy of
     /// what it reads (a cache) must forward the call and forget the key.
     ///
@@ -902,7 +903,8 @@ pub trait Backend: Send + Sync {
     /// [`Backend::complete_upload`] for S3's `CompleteMultipartUpload`, which makes the object
     /// whatever the key held: a key that exists is replaced and the last writer wins. Only a
     /// backend that replaces under a rule of its own overrides this; [`Proxy`](crate::Proxy) does
-    /// when its format says `active-marks`. The provided implementation is
+    /// when its format says `active-marks`, and the directory backend moves the joined file over
+    /// the object's. The provided implementation is
     /// [`Backend::complete_upload`], create-only; a backend that keeps a copy of what it reads (a
     /// cache) must forward the call and forget the key.
     ///

@@ -112,13 +112,13 @@ install -m 0755 -o root -g root tierstore /usr/libexec/tierstore/tierstore
 
 ## Create the account and the directories
 
-The example unit runs as a `tierstore` account with no login and no home. The sysusers entry, the unit and the example configuration file are in `packaging` of the repository.
+The example unit runs as a `tierstore` account with no login and no home. The sysusers entry, the unit and its example configuration file, `storage-node.toml` (a storage node's: the unit's hardening leaves no writable cache directory and no FUSE mount, so it does not run the packages' example, a cache node's), are in `packaging` of the repository.
 
 ```sh ignore (installs the account and the unit as root under systemd)
 install -m 0644 tierstore.conf /etc/sysusers.d/tierstore.conf
 systemd-sysusers /etc/sysusers.d/tierstore.conf
 install -d -m 0750 -o root -g tierstore /etc/tierstore
-install -m 0640 -o root -g tierstore config.toml /etc/tierstore/config.toml
+install -m 0640 -o root -g tierstore storage-node.toml /etc/tierstore/config.toml
 install -m 0644 tierstore.service /etc/systemd/system/tierstore.service
 systemctl daemon-reload
 ```
@@ -136,7 +136,7 @@ Write each key file owned by `tierstore` with mode 0600 or 0400. [Keys and roles
 
 ## Edit the configuration file
 
-The values in the example file are examples: `192.0.2.10` is a documentation address, the endpoints are `s3-hot.example` and `s3-cold.example`. Edit the address of the `s3` interface, the proxy id, the bucket names, the tiers and `hot_store.budget` in `/etc/tierstore/config.toml`. Give each process over the same tiers a proxy id of its own. [Configuration](configuration.md) lists every key. The unit gives only `--config` and the two flags of the drain.
+The values in the example file, `storage-node.toml`, are examples: `192.0.2.10` is a documentation address, the endpoints are `s3-hot.example` and `s3-cold.example`. Edit the address of the `s3` interface, the proxy id, the bucket names, the tiers and `hot_store.budget` in `/etc/tierstore/config.toml`. Give each process over the same tiers a proxy id of its own. [Configuration](configuration.md) lists every key. The unit gives only `--config` and the two flags of the drain.
 
 The unit has no `[Install]` section, so installing it starts nothing and `systemctl enable` has nothing to link; it is also skipped while `/etc/tierstore/access.key` does not exist. If systemd already loaded the unit (the `daemon-reload` above does that), it keeps that copy until the next `daemon-reload` and warns that the unit changed on disk, so run it again after the edit to make the edit take effect. Start it by hand once the files are in place:
 
@@ -237,9 +237,11 @@ The deb and the rpm place the binary at `/usr/libexec/tierstore/tierstore`, as "
 |---|---|
 | `/usr/lib/systemd/system/tierstore@.service` | the template of the update hook's two instances, `tierstore@a` and `tierstore@b`; it runs `/usr/libexec/tierstore/tierstore --config /etc/tierstore/config.toml`, has no start condition, checks the configuration with `--check-config` before it serves, and is wanted by `multi-user.target` once enabled |
 | `/usr/lib/sysusers.d/tierstore.conf` | the `tierstore` account |
-| `/usr/share/doc/tierstore/examples/config.toml` | the example configuration; nothing reads it (the rpm's licence is under `/usr/share/licenses/tierstore`) |
+| `/usr/share/doc/tierstore/examples/config.toml` | the example configuration, a cache node's (below); nothing reads it (the rpm's licence is under `/usr/share/licenses/tierstore`) |
 
 The package places no file in `/etc`: there is no conffile, and an upgrade or a purge touches nothing of yours. The instances read `/etc/tierstore/config.toml`, which you write. The package makes `/etc/tierstore` (mode 0750, group `tierstore`) only when nothing is at that path; an existing directory and the files in it are left as they are. It starts and enables nothing, and writes no start marker, so a host with no configuration starts no server. The key files and the configuration are yours to write, as in the sections above.
+
+The example is a cache node over an S3 store: its S3 front, a cache in `/var/lib/tierstore/cache` that takes writes and sends them to the store, the store's trees as a file system mounted at `/run/tierstore/fs` (an `fs` interface), and the mount service on the socket `/var/lib/tierstore/provider.sock` (a `mount-provider` interface). So `tierstore tree put` and `tierstore mount`, which read `/etc/tierstore/config.toml` when they are given no `--config`, work with it. Edit the address of the `s3` interface, the proxy id, the bucket, the store's endpoint and `local_cache.budget`; its key files are `access.key`, `daemons.key` and `cold.credentials` (the store's key, which may read and write), and its `fs` interface names the account `tierstore`, which the package makes.
 
 A host without the update hook starts an instance by hand. Write `/etc/tierstore/config.toml` (start from the example) and the key files, then:
 

@@ -34,6 +34,9 @@ use crate::{
     Meta, Op,
 };
 
+#[path = "cache_dir_put_tests.rs"]
+mod dir_put;
+
 const KEY_ID: &str = "AKIDCACHE";
 const SECRET: &str = "cache-secret-0123456789";
 

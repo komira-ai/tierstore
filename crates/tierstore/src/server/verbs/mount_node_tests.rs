@@ -2,6 +2,9 @@
 //! a run of each verb as the binary runs it.
 
 use super::*;
+use crate::server::config::{Host, PerRun, Settings};
+use crate::server::config_load::content::content_addressed_of;
+use crate::server::treefs::{Database, Found};
 
 /// A cache node's file whose mount provider listens on `socket`, with `trees` in its `[trees]`.
 fn node_text(socket: &Path, trees: &str) -> String {
@@ -54,12 +57,12 @@ cache  = true
     )
 }
 
-/// Asserts what the verbs read of a node file: the provider's socket, `trees.ttl_max`, the
-/// folder and the provider's file system mount; and that a file with no provider, one whose `[content_addressed]` folder is refused,
+/// Asserts what the verbs read of a node file: the provider's socket, `trees.ttl_max` and the
+/// folder; and that a file with no provider, one whose `[content_addressed]` folder is refused,
 /// and one that is not there are refused naming the file, and one that does not load naming the
 /// key it refuses.
 #[test]
-fn the_node_file_gives_the_socket_the_lease_the_folder_and_the_mount() {
+fn the_node_file_gives_the_socket_the_lease_and_the_folder() {
     let dir = TestDir::under(std::env::temp_dir(), "mount-node");
     let socket = dir.path().join("provider.sock");
     let file = dir.path().join("node.toml");
@@ -68,7 +71,6 @@ fn the_node_file_gives_the_socket_the_lease_the_folder_and_the_mount() {
         socket: socket.clone(),
         ttl_max: Duration::from_secs(6 * 3600),
         folder: ContentAddressed::new(".tierstore/", ContentHash::Sha256).unwrap(),
-        mountpoint: PathBuf::from("/run/tierstore/fs"),
     };
     assert_eq!(Node::read(&file), Ok(wanted));
 
@@ -187,8 +189,8 @@ fn the_command_lines_and_their_exit_statuses() {
 /// mount table and the watch of SIGTERM and SIGINT), each verb on a runtime of its own beside the
 /// provider's: a mount of an unknown id exits 1 with `no tree <id> in this store`, and an unmount
 /// of a path never mounted exits 0; and that the binary's verbs include both (`--help` exits 0).
-/// The path is an empty directory for a process that may bind, and a path where nothing is for one
-/// that makes a link (one without `CAP_SYS_ADMIN`, as CI's user), as each needs.
+/// The path is an empty directory for a process the system's mounter binds for, and a path where
+/// nothing is for one it links for (one without `CAP_SYS_ADMIN`, as CI's user), as each needs.
 #[test]
 fn a_run_of_each_verb_on_a_node_file() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -196,10 +198,9 @@ fn a_run_of_each_verb_on_a_node_file() {
     let file = served.dir.path().join("node.toml");
     let text = node_text(&served.socket, "").replace(".tierstore/", "cas/");
     std::fs::write(&file, text).unwrap();
-    let at = if System.can_bind() {
-        served.at()
-    } else {
-        served.dir.path().join("link")
+    let at = match super::super::super::mount_system::system().way() {
+        Way::Bind => served.at(),
+        Way::Link => served.dir.path().join("link"),
     };
     let config = file.to_str().unwrap();
     let path = at.to_str().unwrap();
@@ -268,14 +269,7 @@ async fn each_failure_of_unmount_is_told() {
     let mut err = Vec::new();
     let fake = Fake::unreadable_at(1);
     assert_eq!(
-        unmount(
-            &served.service(),
-            &fake,
-            Path::new(MOUNTPOINT),
-            &at,
-            &mut err
-        )
-        .await,
+        unmount(&served.service(), &fake, &at, &mut err).await,
         Err("cannot read the mount table: Input/output error (os error 5)".to_owned())
     );
 
@@ -283,14 +277,7 @@ async fn each_failure_of_unmount_is_told() {
     let fake = Fake::refusing_unmount(16);
     fake.mounted_before(&dir, &at);
     assert_eq!(
-        unmount(
-            &served.service(),
-            &fake,
-            Path::new(MOUNTPOINT),
-            &at,
-            &mut err
-        )
-        .await,
+        unmount(&served.service(), &fake, &at, &mut err).await,
         Err(format!(
             "cannot unmount {shown}: Device or resource busy (os error 16)"
         ))
@@ -301,14 +288,7 @@ async fn each_failure_of_unmount_is_told() {
         socket: served.dir.path().join("nobody.sock"),
     };
     assert_eq!(
-        unmount(
-            &nobody,
-            &Fake::default(),
-            Path::new(MOUNTPOINT),
-            &at,
-            &mut err
-        )
-        .await,
+        unmount(&nobody, &Fake::default(), &at, &mut err).await,
         Err(format!(
             "no mount service at {}: No such file or directory (os error 2)",
             nobody.socket.display()
@@ -317,16 +297,78 @@ async fn each_failure_of_unmount_is_told() {
     assert_eq!(err, b"");
 
     assert_eq!(
-        unmount(
-            &served.service(),
-            &Fake::default(),
-            Path::new(MOUNTPOINT),
-            &at,
-            &mut Closed
-        )
-        .await,
+        unmount(&served.service(), &Fake::default(), &at, &mut Closed).await,
         Err("writing the output: closed".to_owned())
     );
     served.assert_released(&at).await;
     served.stop().await;
+}
+
+/// The example node file the packages ship, `packaging/config.toml`: the file an operator places
+/// as `/etc/tierstore/config.toml`, which the verbs read when they are given no `--config` on
+/// Linux.
+const PACKAGED: &str = include_str!("../../../../../packaging/config.toml");
+
+/// The names of a host with the account the packages make (`packaging/tierstore.conf`): a user and
+/// a group named `tierstore`, id 990 here; every other name is unknown.
+fn with_the_account(_database: Database, name: &str) -> Found {
+    Ok((name == "tierstore").then_some(990))
+}
+
+/// The settings of the packaged node file, loaded as a start loads it on a host with the account.
+fn packaged() -> Settings {
+    let run = PerRun {
+        host: Host {
+            names: with_the_account,
+            ..Host::SYSTEM
+        },
+        ..DEFAULTS
+    };
+    settings_from_text(PACKAGED, run).unwrap()
+}
+
+/// Asserts that the packaged node file, placed as the file the verbs read by default, gives them
+/// the mount service: the socket of its `mount-provider` interface is
+/// `/var/lib/tierstore/provider.sock` (in the state directory of the packages' unit, and the socket
+/// jobscheduler's agent is given), the lease is the default `trees.ttl_max` of 24 hours, and the
+/// folder is `.tierstore/`. Catches an example that is a storage node, or a cache node with no
+/// `mount-provider` interface, with either of which `tierstore mount` with no `--config` is
+/// refused with `no mount service: /etc/tierstore/config.toml has no mount-provider interface`.
+#[test]
+fn the_packaged_node_file_has_the_mount_service_the_verbs_read_by_default() {
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        super::super::config_path(None),
+        PathBuf::from("/etc/tierstore/config.toml")
+    );
+    let folder = content_addressed_of(PACKAGED).unwrap();
+    let file = super::super::config_path(None);
+    let wanted = Node {
+        socket: PathBuf::from("/var/lib/tierstore/provider.sock"),
+        ttl_max: Duration::from_secs(24 * 3600),
+        folder: ContentAddressed::new(".tierstore/", ContentHash::Sha256).unwrap(),
+    };
+    assert_eq!(Node::of(&file, packaged(), folder), Ok(wanted));
+}
+
+/// Asserts that the packaged node file serves the trees its mount service answers and takes the
+/// writes of `tierstore tree put`: it is a cache node whose `fs` interface this process serves at
+/// `/run/tierstore/fs`, the mount the provider answers under, owned by the account (its control
+/// socket of the account's group, every entry reported as the account's user and group), and
+/// whose cache takes writes and sends them to the upstream. Catches an `fs` interface left out (the
+/// provider would answer every `Prepare` and `Mount` `UNAVAILABLE`, and the load refuses that file),
+/// a provider under another mount than the one served, and a read cache, which refuses every put
+/// of `tree put` through the node's S3 front with 403.
+#[test]
+fn the_packaged_node_file_serves_its_trees_and_takes_the_writes_of_tree_put() {
+    let Settings::Cache(cache) = packaged() else {
+        panic!("the packaged node file is not a cache node's");
+    };
+    let provider = cache.provider.as_ref().expect("a mount-provider interface");
+    let fs = cache.fs.as_ref().expect("an fs interface");
+    assert!(provider.served);
+    assert_eq!(fs.mountpoint, PathBuf::from("/run/tierstore/fs"));
+    assert_eq!(provider.mountpoint, fs.mountpoint);
+    assert_eq!((fs.client_group, fs.owner), (990, (990, 990)));
+    assert!(cache.cache.write_through);
 }

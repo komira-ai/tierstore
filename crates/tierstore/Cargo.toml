@@ -131,8 +131,8 @@ ring = { workspace = true, optional = true }
 # with `IPV6_V6ONLY` set, and the size of a page, which a mapped tree list takes whole, and the
 # limits a start reads: the soft `RLIMIT_NOFILE` and the RAM of `sysinfo(2)`, and the clock of the
 # deadlines of the write-behind claims, which counts the time the machine was suspended
-# (`CLOCK_BOOTTIME`), and whether `tierstore mount` has `CAP_SYS_ADMIN` to bind-mount (`server`).
-rustix = { workspace = true, features = ["event", "fs", "mount", "net", "param", "pipe", "process", "system", "thread", "time"], optional = true }
+# (`CLOCK_BOOTTIME`) (`server`).
+rustix = { workspace = true, features = ["event", "fs", "mount", "net", "param", "pipe", "process", "system", "time"], optional = true }
 # The body of a CompleteMultipartUpload request (`server`).
 roxmltree = { workspace = true, optional = true }
 # The TLS of the OCI read front (`server`): the certificate and key are read at start, and the

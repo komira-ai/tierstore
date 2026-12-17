@@ -1,10 +1,12 @@
 //! What `tierstore mount` asks of the system to show a tree at a path: [`Mounter`], whose
-//! system's implementation is [`System`], a bind mount on Linux. A bind needs `CAP_SYS_ADMIN`:
-//! a process without it ([`Mounter::can_bind`]) shows the tree by a symbolic link instead,
-//! [`Links`], which is ordinary file code. On macOS, which has no bind mounts, [`System`] refuses
-//! every bind, so `tierstore mount` releases the tree and says why; a link in place of the bind
-//! there is a later step of the design. The unit tests of the verb use a fake one; the bind mount
-//! itself is run by the integration target `tests/mount_verb_integration.rs`, which needs root.
+//! system's implementation is [`system`]: a bind mount on Linux ([`System`]) for a process with
+//! `CAP_SYS_ADMIN`, which a bind needs, and for one without it, and on macOS, which has no bind
+//! mounts, a symbolic link to the tree's directory ([`Link`]), as jobscheduler's agent makes on a
+//! Mac.
+//! [`Way`] says which, for the verb checks the path by it: a bind needs an empty directory, a link
+//! a path where nothing is. The unit tests of the verb use a fake one and the link itself, which is
+//! ordinary file code and is tested on Linux too; the bind mount itself is run by the integration
+//! target `tests/mount_verb_integration.rs`, which needs root.
 //!
 //! A bind is read-only, `nosuid` and `nodev`: bound, then remounted with those flags, and removed
 //! again if the remount fails, so that no writable bind is left. An unmount detaches the mount
@@ -12,29 +14,43 @@
 //! until they are closed, as a `Release` leaves them. Whether a path is a mount is read from the
 //! process's mount table (`/proc/self/mountinfo`), never by a look at the path, which would ask the
 //! node's file system and wait on it if that does not answer.
+//!
+//! A link is made where nothing is (the system refuses a path that exists, so nothing there is
+//! replaced), and is read-only as the node's mount it points into is. Whether a path is a link is
+//! read from the path itself (`lstat`), which does not follow the link into the node's file
+//! system. An unmount removes a link and nothing else.
 
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// How a [`Mounter`] shows a tree at a path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Way {
+    /// A bind mount, at an empty directory.
+    Bind,
+    /// A symbolic link, made where nothing is.
+    Link,
+}
+
 /// The mounts `tierstore mount` makes at a path.
 pub(super) trait Mounter {
-    /// Whether this process may make a bind: on Linux, whether it has `CAP_SYS_ADMIN`. A process
-    /// that may not shows a tree by a link ([`Links`]).
-    fn can_bind(&self) -> bool;
+    /// How this mounter shows a tree.
+    fn way(&self) -> Way;
 
-    /// Shows the directory `from` at the directory `at`, read-only, `nosuid` and `nodev`.
+    /// Shows the directory `from` at `at`: a bind at the directory `at`, read-only, `nosuid` and
+    /// `nodev`, or a link made at `at`.
     ///
     /// # Errors
     /// The system's refusal; nothing is left mounted at `at` then.
     fn bind(&self, from: &Path, at: &Path) -> io::Result<()>;
 
-    /// Removes the mount at `at`.
+    /// Removes the mount (or the link) at `at`.
     ///
     /// # Errors
     /// The system's refusal.
     fn unmount(&self, at: &Path) -> io::Result<()>;
 
-    /// Whether something is mounted at `at`.
+    /// Whether something is mounted at `at` (for a link, whether `at` is a link).
     ///
     /// # Errors
     /// The mount table cannot be read.
@@ -94,15 +110,42 @@ fn read_only_bind<E>(
     })
 }
 
-/// Whether a process whose effective capabilities are `effective` may bind: it has
-/// `CAP_SYS_ADMIN`. Capabilities that cannot be read are taken as a yes, so the bind is tried and
-/// its refusal said.
+/// The bit of `CAP_SYS_ADMIN` in a capability set (`linux/capability.h`).
 #[cfg(target_os = "linux")]
-pub(super) fn admin(effective: rustix::io::Result<rustix::thread::CapabilitySet>) -> bool {
-    match effective {
-        Ok(set) => set.contains(rustix::thread::CapabilitySet::SYS_ADMIN),
-        Err(_) => true,
-    }
+const CAP_SYS_ADMIN: u32 = 21;
+
+/// Whether a process whose `/proc/<pid>/status` is `status` may bind: its effective set
+/// (`CapEff:`, in hex) has `CAP_SYS_ADMIN`. A status that cannot be read, or has no such line, is
+/// taken as a yes, so the bind is tried and its refusal said.
+#[cfg(target_os = "linux")]
+pub(super) fn admin(status: &io::Result<String>) -> bool {
+    let Ok(status) = status else {
+        return true;
+    };
+    let effective = status
+        .lines()
+        .find_map(|line| line.strip_prefix("CapEff:"))
+        .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok());
+    effective.is_none_or(|set| set & (1 << CAP_SYS_ADMIN) != 0)
+}
+
+/// The mounter of a Linux process whose `/proc/<pid>/status` is `status`: the bind mounts with
+/// `CAP_SYS_ADMIN` ([`admin`]), links without it, as on macOS.
+#[cfg(target_os = "linux")]
+pub(super) fn mounter_of(status: &io::Result<String>) -> &'static dyn Mounter {
+    if admin(status) { &System } else { &Link }
+}
+
+/// The mounter of this process: on Linux by its own capabilities ([`mounter_of`]).
+#[cfg(target_os = "linux")]
+pub(super) fn system() -> &'static dyn Mounter {
+    mounter_of(&std::fs::read_to_string("/proc/self/status"))
+}
+
+/// The mounter of this process: on macOS, links.
+#[cfg(not(target_os = "linux"))]
+pub(super) fn system() -> &'static dyn Mounter {
+    &System
 }
 
 /// The bind mounts of Linux.
@@ -112,8 +155,8 @@ pub(super) struct System;
 
 #[cfg(target_os = "linux")]
 impl Mounter for System {
-    fn can_bind(&self) -> bool {
-        admin(rustix::thread::capabilities(None).map(|sets| sets.effective))
+    fn way(&self) -> Way {
+        Way::Bind
     }
 
     fn bind(&self, from: &Path, at: &Path) -> io::Result<()> {
@@ -136,46 +179,18 @@ impl Mounter for System {
     }
 }
 
-/// The mounts of a system with no bind mounts: none is made, and none is there.
+/// The links of macOS, which has no bind mounts.
 #[cfg(not(target_os = "linux"))]
+pub(super) use Link as System;
+
+/// A symbolic link at the path to the tree's directory, in place of a bind mount: on macOS, and on
+/// Linux for a process without `CAP_SYS_ADMIN`.
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct System;
+pub(super) struct Link;
 
-#[cfg(not(target_os = "linux"))]
-impl Mounter for System {
-    fn can_bind(&self) -> bool {
-        true
-    }
-
-    fn bind(&self, _from: &Path, _at: &Path) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "this release binds a tree at a path on Linux only",
-        ))
-    }
-
-    fn unmount(&self, _at: &Path) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn mounted(&self, _at: &Path) -> io::Result<bool> {
-        Ok(false)
-    }
-}
-
-/// The links a process that may not bind makes in place of a bind: the path is a symbolic link to
-/// the tree's directory under the node's file system mount `mount`. A path is shown by such a link
-/// when it is a link whose target is under `mount`; any other file at the path is not one, and is
-/// never removed.
-#[derive(Clone, Debug)]
-pub(super) struct Links {
-    /// The node's file system mount, `fs.mountpoint`.
-    pub mount: PathBuf,
-}
-
-impl Mounter for Links {
-    fn can_bind(&self) -> bool {
-        false
+impl Mounter for Link {
+    fn way(&self) -> Way {
+        Way::Link
     }
 
     fn bind(&self, from: &Path, at: &Path) -> io::Result<()> {
@@ -183,20 +198,16 @@ impl Mounter for Links {
     }
 
     fn unmount(&self, at: &Path) -> io::Result<()> {
-        if std::fs::symlink_metadata(at)?.is_symlink() {
+        if self.mounted(at)? {
             std::fs::remove_file(at)
         } else {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "not a link, so not one tierstore mount made",
-            ))
+            Err(io::Error::new(io::ErrorKind::InvalidInput, "not a link"))
         }
     }
 
     fn mounted(&self, at: &Path) -> io::Result<bool> {
         match std::fs::symlink_metadata(at) {
-            Ok(meta) if meta.is_symlink() => Ok(std::fs::read_link(at)?.starts_with(&self.mount)),
-            Ok(_) => Ok(false),
+            Ok(meta) => Ok(meta.is_symlink()),
             Err(why) if why.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(why) => Err(why),
         }

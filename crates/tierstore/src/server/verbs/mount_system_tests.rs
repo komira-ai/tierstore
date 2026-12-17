@@ -1,12 +1,15 @@
 //! The mount table as `tierstore mount` reads it: the mount point of each line, its escapes undone;
-//! the steps of a read-only bind; the links of a process that may not bind, and which process may.
+//! the steps of a read-only bind; the link that stands for a bind on macOS and on Linux without
+//! `CAP_SYS_ADMIN`, which is ordinary file code and is tested on every system; and which Linux
+//! process binds.
 
 use std::cell::RefCell;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 
-use super::{Links, Mounter as _, mount_points, read_only_bind};
+use super::{Link, Mounter as _, System, Way, mount_points, read_only_bind, system};
 #[cfg(target_os = "linux")]
-use super::{System, admin};
+use super::{admin, mounter_of};
 
 /// Asserts that the mount point is the fifth field of each line of a `mountinfo` table, with the
 /// kernel's octal escapes of a space, a tab, a new line and a backslash undone, and that a `\` not
@@ -39,6 +42,7 @@ short line
 #[test]
 fn the_linux_mounter_finds_no_mount_at_a_plain_directory_and_refuses_what_it_cannot_do() {
     let dir = tierstore_testkit::dir::TestDir::under(std::env::temp_dir(), "mount-system");
+    assert_eq!(System.way(), Way::Bind);
     assert!(!System.mounted(dir.path()).unwrap());
     assert!(System.unmount(dir.path()).is_err());
     assert!(System.bind(&dir.path().join("absent"), dir.path()).is_err());
@@ -90,59 +94,87 @@ fn a_bind_whose_remount_is_refused_is_removed_before_the_error_is_given() {
     assert_eq!((bound, steps.take()), (Ok(()), vec!["bind", "remount"]));
 }
 
-/// Asserts what a link in place of a bind is: one is made where nothing is and not over a file
-/// that is there; a path is a tree's link only when it is a link to a directory under the node's
-/// mount (not a link elsewhere, a directory, or nothing); a link is removed, and anything else is
-/// refused and left; a path below a file cannot be looked at; and links never bind.
+/// Asserts that the system's mounter on macOS is the link.
+#[cfg(not(target_os = "linux"))]
 #[test]
-fn a_link_is_made_where_nothing_is_and_only_a_link_under_the_mount_is_a_trees() {
-    let dir = tierstore_testkit::dir::TestDir::under(std::env::temp_dir(), "mount-links");
-    let links = Links {
-        mount: dir.path().join("fs"),
-    };
-    assert!(!links.can_bind());
-    let at = dir.path().join("at");
-    assert!(!links.mounted(&at).unwrap());
-    links.bind(&links.mount.join("tree"), &at).unwrap();
-    assert_eq!(std::fs::read_link(&at).unwrap(), links.mount.join("tree"));
-    assert!(links.mounted(&at).unwrap());
-    let again = links.bind(&links.mount.join("other"), &at).unwrap_err();
-    assert_eq!(again.raw_os_error(), Some(17), "EEXIST: {again}");
-    links.unmount(&at).unwrap();
-    assert!(std::fs::symlink_metadata(&at).is_err());
-
-    std::os::unix::fs::symlink(dir.path(), &at).unwrap();
-    assert!(!links.mounted(&at).unwrap(), "a link elsewhere");
-    assert!(!links.mounted(dir.path()).unwrap(), "a directory");
-    let refused = links.unmount(dir.path()).unwrap_err();
-    assert_eq!(
-        (refused.kind(), refused.to_string()),
-        (
-            std::io::ErrorKind::InvalidInput,
-            "not a link, so not one tierstore mount made".to_owned()
-        )
-    );
-    assert!(dir.path().is_dir());
-    let file = dir.path().join("file");
-    std::fs::write(&file, b"x").unwrap();
-    let below = links.mounted(&file.join("inner")).unwrap_err();
-    assert_eq!(below.raw_os_error(), Some(20), "ENOTDIR: {below}");
-    assert!(links.unmount(&file.join("inner")).is_err());
+fn the_mounter_of_macos_makes_links() {
+    assert_eq!(System.way(), Way::Link);
+    assert_eq!(system().way(), Way::Link);
 }
 
-/// Asserts that a process binds only with `CAP_SYS_ADMIN` in its effective set, whatever else it
-/// has; that capabilities that cannot be read are taken as a yes (the bind is tried and its refusal
-/// said); and that the system's mounter answers by this process's own capabilities.
+/// Asserts what the link does: it is made only where nothing is (a path that is a link already, or
+/// a directory, is refused and left as it was), to a directory that need not be there (the node's
+/// mount may be away); a path is mounted while it is a link, also one that points at nothing; an
+/// unmount removes a link and refuses anything else, leaving it; and a path that cannot be looked
+/// at is an error, not "not mounted".
+#[test]
+fn a_link_is_made_only_where_nothing_is_and_only_a_link_is_removed() {
+    let dir = tierstore_testkit::dir::TestDir::under(std::env::temp_dir(), "mount-link-system");
+    assert_eq!(Link.way(), Way::Link);
+    let (at, from) = (dir.path().join("tree"), dir.path().join("absent/tree"));
+    assert!(!Link.mounted(&at).unwrap());
+    Link.bind(&from, &at).unwrap();
+    assert_eq!(std::fs::read_link(&at).unwrap(), from);
+    assert!(Link.mounted(&at).unwrap());
+    let again = Link.bind(&dir.path().join("other"), &at).unwrap_err();
+    assert_eq!(again.kind(), ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read_link(&at).unwrap(), from);
+    Link.unmount(&at).unwrap();
+    assert!(std::fs::symlink_metadata(&at).is_err());
+    assert!(!Link.mounted(&at).unwrap());
+    let absent = Link.unmount(&at).unwrap_err();
+    assert_eq!(
+        (absent.kind(), absent.to_string()),
+        (ErrorKind::InvalidInput, "not a link".to_owned())
+    );
+
+    let held = dir.path().join("held");
+    std::fs::create_dir(&held).unwrap();
+    assert!(!Link.mounted(&held).unwrap());
+    let refused = Link.bind(&from, &held).unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::AlreadyExists);
+    assert_eq!(
+        Link.unmount(&held).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert!(std::fs::metadata(&held).unwrap().is_dir());
+
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"x").unwrap();
+    let below = file.join("inner");
+    assert_eq!(
+        Link.mounted(&below).unwrap_err().kind(),
+        ErrorKind::NotADirectory
+    );
+    assert_eq!(
+        Link.unmount(&below).unwrap_err().kind(),
+        ErrorKind::NotADirectory
+    );
+}
+
+/// Asserts that on Linux a process binds only with `CAP_SYS_ADMIN` in the effective set of its
+/// status (`CapEff:`), whatever else it has, and is given the link otherwise; that a set that
+/// cannot be read is taken as a yes (the bind is tried and its refusal said); and that the system's
+/// mounter is chosen by this process's own status.
 #[cfg(target_os = "linux")]
 #[test]
-fn only_a_process_with_cap_sys_admin_binds() {
-    use rustix::thread::CapabilitySet;
-    assert!(admin(Ok(CapabilitySet::SYS_ADMIN | CapabilitySet::CHOWN)));
-    assert!(!admin(Ok(
-        CapabilitySet::CHOWN | CapabilitySet::DAC_OVERRIDE
-    )));
-    assert!(!admin(Ok(CapabilitySet::empty())));
-    assert!(admin(Err(rustix::io::Errno::PERM)));
-    let own = rustix::thread::capabilities(None).map(|sets| sets.effective);
-    assert_eq!(System.can_bind(), admin(own));
+fn on_linux_only_a_process_with_cap_sys_admin_binds() {
+    let status = |effective: &str| -> std::io::Result<String> {
+        Ok(format!(
+            "Name:\ttierstore\nCapInh:\t0000000000000000\nCapPrm:\t000001ffffffffff\nCapEff:\t{effective}\nCapBnd:\t000001ffffffffff\n"
+        ))
+    };
+    // Root's whole set; CAP_SYS_ADMIN alone (bit 21); every bit but it; none.
+    assert!(admin(&status("000001ffffffffff")));
+    assert!(admin(&status("0000000000200000")));
+    assert!(!admin(&status("000001ffffdfffff")));
+    assert!(!admin(&status("0000000000000000")));
+    // What cannot be read is taken as a yes: no file, no `CapEff:` line, a value that is not hex.
+    assert!(admin(&Err(std::io::Error::from(ErrorKind::NotFound))));
+    assert!(admin(&Ok("Name:\ttierstore\n".to_owned())));
+    assert!(admin(&status("not hex")));
+    assert_eq!(mounter_of(&status("0000000000200000")).way(), Way::Bind);
+    assert_eq!(mounter_of(&status("0000000000000000")).way(), Way::Link);
+    let own = std::fs::read_to_string("/proc/self/status");
+    assert_eq!(system().way(), mounter_of(&own).way());
 }

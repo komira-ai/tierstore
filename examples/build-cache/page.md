@@ -136,7 +136,7 @@ requests and bytes the cache sent to the cold tier). A hit count of 31 is the 30
 #   cache) in read-only mode: every lookup is a hit, and tierstore answers every read from its
 #   disk cache, with no request to the cold tier.
 # - build3 starts sccache afresh in read-write mode, as a CI job does: its start writes
-#   .sccache_check again, which tierstore refuses (komira-ai/tierstore#599).
+#   .sccache_check again, a plain put that replaces the object build1 wrote.
 
 [client]
 program      = "sccache"
@@ -252,9 +252,12 @@ name = "build3.sccache.misses"
 json = { file = "build3-stats.json", pointer = "/stats/cache_misses/counts/C~1C++", default = "0" }
 
 [[check]]
+name = "build3.tierstore.puts"
+metric = { series = "tierstore_cache_upstream_puts_total", step = "build3" }
+
+[[check]]
 name = "build3.tierstore.rewrite_refused"
 metric = { series = "tierstore_cache_upstream_put_failures_total{reason=\"exists\"}", step = "build3" }
-expected_failure = { issue = "komira-ai/tierstore#599", passing = "0" }
 
 [[check]]
 name = "store.objects"
@@ -278,7 +281,8 @@ build2.tierstore.upstream_heads 0
 build2.tierstore.upstream_bytes 0
 build3.sccache.hits 30
 build3.sccache.misses 0
-build3.tierstore.rewrite_refused 1 (expected failure: komira-ai/tierstore#599)
+build3.tierstore.puts 1
+build3.tierstore.rewrite_refused 0
 store.objects 31
 tierstore.stop exit status: 0
 ```
@@ -292,12 +296,11 @@ objects, from the cold tier, so its own lines do not change, but tierstore's hit
 its reads of the cold tier rise. The test runs the example that way too
 (`the_build_cache_example_over_a_cache_that_keeps_nothing_differs_at_tierstores_lines`).
 
-## The expected failure
+## A second start of sccache
 
-sccache writes `.sccache_check` each time its server starts in read-write mode. The second time,
-the key exists, and a `dir` cold tier refuses a plain put of an existing key with 412
-(komira-ai/tierstore#599). sccache then prints `storage write check failed` and goes on
-read-only: the third build still hits every object, but would write no new one.
-`build3.tierstore.rewrite_refused` counts that refused put. When the put replaces the object, the
-count is 0, the value the check gives once the issue is done (`passing`), and the run fails
-until the check is made an ordinary one.
+sccache writes `.sccache_check` each time its server starts in read-write mode, to check that it
+may write. The second time the key exists, and the plain put replaces it, as S3 does: the third
+build's start puts the object once (`build3.tierstore.puts 1`), no put is refused
+(`build3.tierstore.rewrite_refused 0`), and sccache stays read-write. Before
+komira-ai/tierstore#599 a `dir` cold tier refused that put with 412, and sccache printed
+`storage write check failed` and went on read-only.

@@ -2,9 +2,8 @@
 //! served on a socket in the test, with a fake mounter that keeps its binds in a table and a
 //! sleeper that returns at once and runs what a test asks at its n-th look at the path: the
 //! source of a path, each refusal by its exact words, the renewal and what follows one not
-//! answered with the directory, a bind refused, a stop, an unmount from another shell, a link in
-//! place of the bind for a process without `CAP_SYS_ADMIN`, and the node files and command lines
-//! the verbs read.
+//! answered with the directory, a bind refused, a stop, an unmount from another shell, and the
+//! node files and command lines the verbs read.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -23,7 +22,7 @@ use tokio::task::JoinHandle;
 use tonic::Code;
 
 use super::super::mount_service::{Fault, Service};
-use super::super::mount_system::{Mounter, System};
+use super::super::mount_system::{Mounter, Way};
 use super::{
     AGAIN, AGENT, Knobs, MOUNT, Node, Rig as Verb, UNMOUNT, WATCH, absolute, mount, refusal,
     run_mount, run_mount_with, run_unmount, run_unmount_with, source_of, unmount,
@@ -50,8 +49,8 @@ enum Call {
 
 /// What the fake mounter holds: the binds by their path, every call that changed them, the error
 /// number every bind or every unmount is refused with, if one is, the look at the mount table
-/// (counted from 1) at which every bind is gone, as an unmount from another shell leaves it, the
-/// look at which the table cannot be read, and whether the process has no `CAP_SYS_ADMIN`.
+/// (counted from 1) at which every bind is gone, as an unmount from another shell leaves it, and
+/// the look at which the table cannot be read.
 #[derive(Default)]
 struct Mounts {
     at: BTreeMap<PathBuf, PathBuf>,
@@ -61,7 +60,6 @@ struct Mounts {
     looks: usize,
     gone_at: Option<usize>,
     unreadable_at: Option<usize>,
-    no_admin: bool,
 }
 
 /// A mounter that keeps its binds in a table.
@@ -69,14 +67,6 @@ struct Mounts {
 struct Fake(Mutex<Mounts>);
 
 impl Fake {
-    /// A mounter of a process without `CAP_SYS_ADMIN`: it says it may not bind, and refuses every
-    /// bind with `EPERM`, as mount(2) does.
-    fn without_admin() -> Self {
-        let fake = Self::refusing(1);
-        fake.0.lock().unwrap().no_admin = true;
-        fake
-    }
-
     /// A mounter that refuses every bind with the error number `errno`.
     fn refusing(errno: i32) -> Self {
         let fake = Self::default();
@@ -117,8 +107,8 @@ impl Fake {
 }
 
 impl Mounter for Fake {
-    fn can_bind(&self) -> bool {
-        !self.0.lock().unwrap().no_admin
+    fn way(&self) -> Way {
+        Way::Bind
     }
 
     fn bind(&self, from: &Path, at: &Path) -> io::Result<()> {
@@ -284,7 +274,6 @@ impl Served {
             socket: self.socket.clone(),
             ttl_max,
             folder: cas(),
-            mountpoint: PathBuf::from(MOUNTPOINT),
         }
     }
 
@@ -352,15 +341,12 @@ async fn mounting(
     }
 }
 
-/// The node's file system mount in these tests: the provider's, under which it answers.
-const MOUNTPOINT: &str = "/run/tierstore/fs";
-
 /// The directory the provider answers for the source of the path `at`, as the configuration docs
 /// give its shape: `<mountpoint>/mount-provider/<agent hex>/<run hex>/<index>`.
 fn dir_of(at: &Path) -> PathBuf {
     let source = source_of(at);
     PathBuf::from(format!(
-        "{MOUNTPOINT}/mount-provider/{}/{}/0",
+        "/run/tierstore/fs/mount-provider/{}/{}/0",
         hex::encode(&source.agent),
         hex::encode(&source.run)
     ))
@@ -371,14 +357,6 @@ fn mounted_line(id: &TreeDigest, at: &Path) -> String {
     let at = at.display();
     format!(
         "tierstore mount: mounted {id} at {at} (read-only); stop with Ctrl-C or `tierstore unmount {at}`\n"
-    )
-}
-
-/// The line a mount says once its link is made, by a process without `CAP_SYS_ADMIN`.
-fn linked_line(id: &TreeDigest, at: &Path) -> String {
-    let at = at.display();
-    format!(
-        "tierstore mount: linked {at} to tree {id} (read-only), not bind-mounted: this process has no CAP_SYS_ADMIN; stop with Ctrl-C or `tierstore unmount {at}`\n"
     )
 }
 
@@ -924,26 +902,14 @@ async fn unmount_removes_the_mount_and_succeeds_when_the_source_is_released() {
     let dir = served.placed(&at).await;
     fake.mounted_before(&dir, &at);
     let mut err = Vec::new();
-    unmount(
-        &served.service(),
-        &fake,
-        Path::new(MOUNTPOINT),
-        &at,
-        &mut err,
-    )
-    .await
-    .unwrap();
+    unmount(&served.service(), &fake, &at, &mut err)
+        .await
+        .unwrap();
     assert_eq!(fake.calls(), [Call::Unmount(at.clone())]);
     served.assert_released(&at).await;
-    unmount(
-        &served.service(),
-        &fake,
-        Path::new(MOUNTPOINT),
-        &at,
-        &mut err,
-    )
-    .await
-    .unwrap();
+    unmount(&served.service(), &fake, &at, &mut err)
+        .await
+        .unwrap();
     let line = format!("tierstore unmount: unmounted {}\n", at.display());
     assert_eq!(String::from_utf8(err).unwrap(), line.repeat(2));
     served.stop().await;

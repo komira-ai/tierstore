@@ -13,7 +13,7 @@ use futures::{StreamExt, stream};
 use tierstore_testkit::dir::TestDir;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::{Backend, ByteRange, DirBackend, Error, PartBody};
+use crate::{Backend, ByteRange, DirBackend, Error, PartBody, PutClaim};
 
 use super::SyncDir;
 use super::entries::{self, DIR};
@@ -576,6 +576,32 @@ async fn a_create_only_put_of_an_entry_waits_for_the_lock() {
     drop(held);
 
     asked.await.unwrap().unwrap();
+    assert_eq!(names(&inside), [".lock", "e"]);
+}
+
+/// Asserts that a plain put of an entry waits for the lock held by another process: a plain put
+/// asked while the lock is held has reached the wait for it and the entry still has its old body,
+/// and the new body lands after the lock is released. So a plain put never comes between the check
+/// and the change of another process's conditional write.
+#[tokio::test]
+async fn a_plain_put_of_an_entry_waits_for_the_lock() {
+    let (dir, backend) = backend();
+    backend.put("_entries/e", body("one")).await.unwrap();
+    let (writer, mut receiver) = reporting(&dir);
+    let inside = dir.path().join(DIR);
+    let held = entries::take(inside.clone(), || {}).await.unwrap();
+
+    let asked = tokio::spawn(async move {
+        let claim = PutClaim::default();
+        let put = writer.put_stream_replacing("_entries/e", None, part("two"), &claim);
+        put.await
+    });
+    reached(&mut receiver).await;
+    assert_eq!(backend.get("_entries/e", None).await, Ok(body("one")));
+    drop(held);
+
+    assert!(asked.await.unwrap().is_ok());
+    assert_eq!(backend.get("_entries/e", None).await, Ok(body("two")));
     assert_eq!(names(&inside), [".lock", "e"]);
 }
 
