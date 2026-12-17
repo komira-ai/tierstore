@@ -213,7 +213,7 @@ impl Disk for FakeDisk {
 
     fn finish_stage<'a>(&'a self, file: &'a mut tokio::fs::File) -> BoxFuture<'a, io::Result<()>> {
         let _ = self.finished.fetch_add(1, Ordering::SeqCst);
-        async move { tokio::io::AsyncWriteExt::flush(file).await }.boxed()
+        crate::blocking::busy::counted(tokio::io::AsyncWriteExt::flush(file)).boxed()
     }
 
     fn create_stage<'a>(&'a self, path: &'a Path) -> BoxFuture<'a, io::Result<tokio::fs::File>> {
@@ -234,7 +234,7 @@ impl Disk for FakeDisk {
             if let Some(gate) = gate {
                 gate.acquire().await.expect("the gate stays open").forget();
             }
-            tokio::io::AsyncWriteExt::write_all(file, bytes).await
+            crate::blocking::busy::counted(tokio::io::AsyncWriteExt::write_all(file, bytes)).await
         }
         .boxed()
     }

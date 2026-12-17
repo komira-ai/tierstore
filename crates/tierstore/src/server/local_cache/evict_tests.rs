@@ -332,7 +332,7 @@ async fn a_pass_for_room_waits_for_the_pass_that_runs() {
     let gate = rig.disk.hold_space();
     let looping = {
         let cache = rig.cache.clone();
-        std::thread::spawn(move || cache.evict())
+        crate::blocking::busy::thread(move || cache.evict())
     };
     until("the loop's pass looks at the free space", || {
         rig.disk.space_waiting() >= 1

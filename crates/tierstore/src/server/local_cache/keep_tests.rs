@@ -17,7 +17,7 @@ use super::fill::{Filled, Pending};
 use super::keep::{Keeping, Writer, tee};
 use super::layout::{Sidecar, meta_path, name_of};
 use super::metrics::{SkippedKeep, read};
-use super::testing::{Quirk, Rig, digest, pattern};
+use super::testing::{Quirk, Rig, digest, pattern, until};
 use crate::{Backend, Error, Op, PartBody};
 
 /// A body of one chunk holding `bytes`.
@@ -74,21 +74,6 @@ async fn at_rest(rig: &Rig) {
     assert_eq!(rig.cache.inner.reserved.load(Ordering::SeqCst), 0);
     let free = rig.cache.inner.keeps.available_permits();
     assert_eq!(free, rig.config.max_concurrent_keeps);
-}
-
-/// The turns of the scheduler a test gives an event before it fails.
-const SPINS: u32 = 1_000_000;
-
-/// Waits, by giving up the thread, until `done` is true; fails the test, saying what `what` was
-/// to have happened, if it has not after [`SPINS`] turns.
-async fn until(what: &str, mut done: impl FnMut() -> bool) {
-    for _ in 0..SPINS {
-        if done() {
-            return;
-        }
-        tokio::task::yield_now().await;
-    }
-    panic!("after {SPINS} turns of the scheduler, this never happened: {what}");
 }
 
 /// Asserts that a create-only put under a kept prefix leaves the object in the cache before it is

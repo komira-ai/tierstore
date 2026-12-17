@@ -148,7 +148,7 @@ impl Jobs {
     pub(super) async fn admitted(&self) {
         let pause = lock(&self.pause).clone();
         if let Some(pause) = pause {
-            let _ran = tokio::task::spawn_blocking(move || pause()).await;
+            let _ran = crate::blocking::busy::spawn_blocking(move || pause()).await;
         }
     }
 

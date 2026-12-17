@@ -62,10 +62,14 @@ impl Inner {
         // The file is held open until the drop has looked at the name again, so that its inode
         // number cannot have been given to a file put on the name meanwhile.
         let path = data_path(&self.config.path, &name.hex);
+        #[cfg(test)]
+        let busy = crate::blocking::busy::Busy::start();
         let found = match tokio::fs::File::open(&path).await {
             Ok(file) => file.metadata().await.map(|meta| (file, meta)),
             Err(error) => Err(error),
         };
+        #[cfg(test)]
+        drop(busy);
         let lost = match &found {
             Ok((_, meta)) if meta.len() == size => None,
             Ok((_, meta)) => Some(Some(identity(meta))),

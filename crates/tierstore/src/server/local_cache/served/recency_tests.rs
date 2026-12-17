@@ -220,6 +220,7 @@ async fn the_evictor_removes_the_unheld_entry_read_longest_ago_first() {
     assert!(serves(&tree, warm_path));
     assert!(served.trees.release("jobs"));
     drop(tree);
+    served.trees.holders_ended().await;
     until("the session's holds are dropped", || {
         [&cold, &warm]
             .iter()

@@ -146,9 +146,15 @@ impl Core {
     pub(in crate::server::treefs) fn tell_live_later(self: &Arc<Self>) -> std::io::Result<()> {
         *locked(&self.live.stage) = Stage::Owed(None);
         let core = Arc::downgrade(self);
+        #[cfg(test)]
+        let busy = crate::blocking::busy::Busy::start();
         let _ = std::thread::Builder::new()
             .name("fs-live".to_owned())
-            .spawn(move || announce(&core))?;
+            .spawn(move || {
+                #[cfg(test)]
+                let _running = busy.enter();
+                announce(&core);
+            })?;
         Ok(())
     }
 }

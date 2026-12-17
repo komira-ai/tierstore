@@ -84,7 +84,7 @@ async fn a_node_without_a_tree_store_holds_no_span() {
 /// Runs `work` on a thread that is not the runtime's, as the core is called, and gives its answer.
 async fn off_runtime<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     let (sent, got) = tokio::sync::oneshot::channel();
-    let _thread = std::thread::spawn(move || {
+    let _thread = crate::blocking::busy::thread(move || {
         let _ = sent.send(work());
     });
     got.await.expect("the work ends")

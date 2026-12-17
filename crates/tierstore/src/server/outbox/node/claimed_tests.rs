@@ -306,12 +306,15 @@ impl LaneFiles for HeldWrites {
         let mut held = self.held();
         if held.0 {
             held.1 += 1;
-            while held.0 {
-                held = self
-                    .changed
-                    .wait(held)
-                    .unwrap_or_else(PoisonError::into_inner);
-            }
+            held = crate::blocking::busy::parked(|| {
+                while held.0 {
+                    held = self
+                        .changed
+                        .wait(held)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                held
+            });
             held.1 -= 1;
         }
         drop(held);

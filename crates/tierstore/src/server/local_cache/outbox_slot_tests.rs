@@ -484,10 +484,12 @@ impl LaneFiles for HeldFloor {
     fn write_floor(&self, bytes: &[u8]) -> io::Result<()> {
         if !self.held.swap(true, Ordering::SeqCst) {
             self.begun.notify_one();
-            let mut go = self.go.0.lock().unwrap_or_else(PoisonError::into_inner);
-            while !*go {
-                go = self.go.1.wait(go).unwrap_or_else(PoisonError::into_inner);
-            }
+            crate::blocking::busy::parked(|| {
+                let mut go = self.go.0.lock().unwrap_or_else(PoisonError::into_inner);
+                while !*go {
+                    go = self.go.1.wait(go).unwrap_or_else(PoisonError::into_inner);
+                }
+            });
         }
         let outbox = self.outbox.get().and_then(Weak::upgrade);
         if outbox.is_some_and(|outbox| outbox.is_lost()) {
