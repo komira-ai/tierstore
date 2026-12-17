@@ -90,6 +90,8 @@ fn a_restart_without_resend_asks_nothing_where_the_kernel_could_send_again() {
 /// Asserts that a restart with resend on a connection set up without it (a kernel before Linux 6.9)
 /// sends nothing and is not a failed resend, and that one whose notification the kernel refuses
 /// says so ([`Serving::resend_failed`]), which the successor's watch of unanswered requests reads.
+/// The refusal holds while another copy of the kernel's end is open, as one is in a child that
+/// another test of the binary forks.
 #[test]
 fn a_resend_the_connection_cannot_make_is_skipped_and_one_refused_is_said() {
     let rig = Rig::new("tfs-serving-resend-none", sample());
@@ -120,11 +122,14 @@ fn a_resend_the_connection_cannot_make_is_skipped_and_one_refused_is_said() {
     )
     .unwrap();
     serving.stop_reading();
-    // The kernel's end is gone, so the notification cannot be written.
-    drop(kernel);
+    // The kernel's end is hung up, so the notification cannot be written, though a copy of it
+    // is still held, as a child that another test is forking holds one until it execs.
+    let held_by_a_child = kernel.copy();
+    kernel.hang_up();
     serving.restart(&rig.core, &settings, true).unwrap();
     assert!(serving.resend_failed());
     serving.stop_reading();
+    drop(held_by_a_child);
 }
 
 /// Asserts that ending a serving that did not make its mount stops its readers rather than
