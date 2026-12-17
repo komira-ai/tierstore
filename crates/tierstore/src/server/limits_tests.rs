@@ -208,12 +208,14 @@ fn system_cap_lowers_the_total_when_below_the_rlimit() {
 }
 
 /// Asserts that a Mac whose `kern.maxfilesperproc` is 245,760 and whose whole table of open files
-/// (`kern.maxfiles`) is 491,520 budgets from a quarter of the table, 122,880, named
-/// `table-share`, so that the two processes of a hand-over hold at most half of the table and
-/// leave the other half to the jobs; that the line of the descriptors logs the table and the
-/// share, word for word; and that a table whose quarter is above the other bounds (Linux's
-/// `fs.file-max` of 2^63 - 1) changes nothing. Catches a total of `kern.maxfilesperproc` alone, two
-/// of which take the machine's whole table during a hand-over.
+/// (`kern.maxfiles`) is 491,520 budgets alone from the lower of its own limit and tierstore's half
+/// of the table (both 245,760, so the source stays `rlimit`), and that the line of the descriptors
+/// logs the table and that half, word for word; that a table whose half is below the soft limit
+/// lowers the total to it, named `table-share`; and that a table whose half is above the other
+/// bounds (Linux's `fs.file-max` of 2^63 - 1) changes nothing, nor does a tie. The split of that
+/// half between the two processes of a hand-over is asserted in `limits_overlap_tests.rs`. Catches
+/// a total of `kern.maxfilesperproc` alone where the table is smaller, and a half of the table
+/// taken whatever the other bounds.
 #[test]
 fn the_total_is_at_most_the_process_share_of_the_file_table() {
     let mac = Fake {
@@ -227,16 +229,25 @@ fn the_total_is_at_most_the_process_share_of_the_file_table() {
             machine.descriptors.total,
             machine.descriptors.source.clone()
         ),
-        (122_880, Source::TableShare)
+        (245_760, Source::Rlimit)
     );
-    assert!(2 * machine.descriptors.total <= 491_520 / 2);
     assert_eq!(
         logged(|| machine.log()).lines().next(),
         Some(
-            "tierstore: the budget of a resource resource=\"descriptors\" budget=121652 \
-             unit=\"descriptors\" source=table-share total=122880 headroom=1228 \
-             soft_was=245760 soft=245760 soft_stop=hard file_table=491520 share=122880"
+            "tierstore: the budget of a resource resource=\"descriptors\" budget=243303 \
+             unit=\"descriptors\" source=rlimit total=245760 headroom=2457 \
+             soft_was=245760 soft=245760 soft_stop=hard file_table=491520 share=245760"
         )
+    );
+    let small = Fake {
+        per_proc: Some(245_760),
+        table: Some(262_144),
+        ..Fake::linux(245_760)
+    };
+    let machine = read(&small, &Fixed::default());
+    assert_eq!(
+        (machine.descriptors.total, machine.descriptors.source),
+        (131_072, Source::TableShare)
     );
     let linux = Fake {
         table: Some(9_223_372_036_854_775_807),
@@ -248,7 +259,7 @@ fn the_total_is_at_most_the_process_share_of_the_file_table() {
         (1_048_576, Source::Rlimit)
     );
     let tie = Fake {
-        table: Some(4 * 1_048_576),
+        table: Some(2 * 1_048_576),
         ..Fake::linux(1_048_576)
     };
     assert_eq!(
@@ -929,6 +940,10 @@ fn carve_out_matches_the_connection_settings() {
         );
     }
 }
+
+/// The split of the budgets in a hand-over.
+#[path = "limits_overlap_tests.rs"]
+mod overlap_tests;
 
 /// The raise of the soft limit of descriptors at start.
 #[path = "limits_raise_tests.rs"]

@@ -680,16 +680,10 @@ pub(super) async fn serve_front(
     // A lock handed over in the `ready` step is the cache's at the running instance's `written`;
     // the connection is held, in this task, until this process ends. The predecessor serves the
     // node no more: the mount provider's socket is this process's from here, and its calls wait
-    // for the write role.
-    if let Some((predecessor, received)) = follow {
-        cache.promise_write_role();
-        drop(tokio::spawn(handoff::follow(
-            predecessor,
-            received,
-            cache.clone(),
-            promise_bound,
-        )));
-    }
+    // for the write role. Until it has exited, the budgets of what the machine has once are split
+    // with it.
+    let limits = crate::server::runtime::limits::manager().clone();
+    handoff::limits::successor(limits, follow, &cache, promise_bound).await;
     // The copies the drain does not close: the next image gets them.
     let kept = next
         .map(|_| sockets_of(&listeners, oci.as_ref()))
