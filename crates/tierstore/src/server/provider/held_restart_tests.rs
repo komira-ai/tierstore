@@ -159,14 +159,18 @@ async fn after_a_restart_every_group_of_a_placed_tree_is_held_with_no_read_and_n
     assert_eq!(removed_once_rebuilt(&served).await, 1);
 }
 
-/// Removes closed entries until a removal removes one, giving up the thread between two: how many
-/// that removal removed. A removal waits for the holds to be rebuilt, so this returns once the
-/// passes of `resume` under way have ended.
+/// Lets go of the entries nothing uses and removes closed entries until a removal removes one,
+/// giving up the thread between two: how many that removal removed. A removal waits for the holds
+/// to be rebuilt, so this returns once the passes of `resume` under way have ended. The entries are
+/// let go of at each turn, for a session's last use of an entry may end after its holds have: the
+/// task that watches a tree served through the mount protocol holds the tree until the runtime
+/// drops it, which the end of the session asks (an abort) but does not wait for.
 async fn removed_once_rebuilt(served: &Served) -> usize {
     let mut removed = 0;
     until(
         "a closed entry is removed once the holds are rebuilt",
         || {
+            served.store.drop_unused();
             removed = served.store.remove_closed(u64::MAX).entries;
             removed > 0
         },
