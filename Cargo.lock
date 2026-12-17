@@ -3729,6 +3729,7 @@ dependencies = [
  "tierstore 0.3.0",
  "tierstore-testkit",
  "tokio",
+ "toml",
 ]
 
 [[package]]

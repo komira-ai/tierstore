@@ -11,6 +11,8 @@
 # runs that command with the `tierstore` of this commit, and what it prints must be the `expected.txt` file beside it, written by hand.
 # Each example of the cookbook under examples/cookbook/ (its program, its key files and its expected output) is tested by its own
 # doc_examples target, `cookbook_<page>`, which runs the program against the node of the same commit started on the node file of its page.
+# The folders under examples/trees are those docs/trees.md puts: the doc_examples target `trees_page` runs the page's `tierstore tree`
+# commands on them against the node of the same commit started on the package's node file.
 #
 # The skill (`[skill]`) is the page skills/tierstore/skill.md of this package, written by hand; `skillbundle assemble` makes the bundle
 # an agent installs from it (`:docs_skill`), and the site carries that bundle under skills/. Its links name pages of docs/ and the files
@@ -39,6 +41,7 @@ pages = [
 name = "Guide"
 pages = [
     "crates/tierstore/docs/configure.md",
+    "crates/tierstore/docs/trees.md",
     "crates/tierstore/docs/configuration.md",
     "crates/tierstore/docs/keys.md",
     "crates/tierstore/docs/limits.md",
@@ -98,7 +101,11 @@ rust = "A client snippet: it needs a crate of its own and the network."
 yaml = "A Prometheus scrape configuration: it needs a live Prometheus."
 
 [examples]
-roots = ["crates/tierstore/config-examples", "crates/tierstore/examples/cookbook"]
+roots = [
+    "crates/tierstore/config-examples",
+    "crates/tierstore/examples/cookbook",
+    "crates/tierstore/examples/trees",
+]
 
 [skill]
 name = "tierstore"

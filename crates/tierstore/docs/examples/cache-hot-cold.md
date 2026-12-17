@@ -76,6 +76,14 @@ aws --endpoint-url http://127.0.0.1:9300 s3api put-object --bucket tierstore --k
 aws --endpoint-url http://127.0.0.1:9300 s3api get-object --bucket tierstore --key data/example out
 ```
 
+Put a folder into the bucket as a tree ([trees](../trees.md)); the command prints the tree's id, and its objects go under `.tierstore/`, which the cache keeps:
+
+```sh ignore (needs a running tierstore and a folder to put)
+tierstore tree put --config /etc/tierstore/config.toml ./dataset
+```
+
+This node has a hot tier, so it takes the put but cannot mount the tree: a cache node with an `fs` and a `mount-provider` interface over the same store mounts it by that id, with `tierstore mount`.
+
 ## What to expect
 
 - A put is acknowledged when the hot tier has the object; the copy to the cold store follows in the background.

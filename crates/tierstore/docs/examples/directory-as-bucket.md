@@ -64,6 +64,14 @@ aws --endpoint-url http://127.0.0.1:9000 s3api put-object --bucket tierstore --k
 aws --endpoint-url http://127.0.0.1:9000 s3api get-object --bucket tierstore --key hello.txt out.txt
 ```
 
+Put a folder into the bucket as a tree ([trees](../trees.md)); the command prints the tree's id:
+
+```sh ignore (needs a running tierstore and a folder to put)
+tierstore tree put --config /srv/tierstore/tierstore.toml ./photos
+```
+
+This node has a hot tier, so it takes the put but cannot mount the tree: a cache node whose `[cold_store]` is this node's S3 front mounts it by that id, with `tierstore mount`.
+
 ## What to expect
 
 - A put is acknowledged when the hot directory has the object. The copy to the cold directory follows in the background.

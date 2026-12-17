@@ -36,6 +36,7 @@ A write goes to the hot tier and is acknowledged once the entry of its key (a sm
 ## Where to go next
 
 - [Install](install.md): the tarball, the account, the directories and the unit.
+- [Trees](trees.md): put a folder into the store with `tierstore tree put` and mount it by its id with `tierstore mount`.
 - [Keys and roles](keys.md): which key may do what, and the file rules.
 - [Configuration](configuration.md): every key of the file.
 - [Operations](operations.md): probes, usage, drain, eviction, a full disk, metrics.

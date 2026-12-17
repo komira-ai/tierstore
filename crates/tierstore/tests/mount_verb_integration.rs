@@ -4,7 +4,9 @@
 //! that tree mounted at a scratch directory with `tierstore mount`, in the mount table and read
 //! back byte for byte, written to (refused), then unmounted with `tierstore unmount` (out of the
 //! mount table, the directory empty again, the mount's command ended with success); and mounted
-//! again and ended with SIGTERM (the same).
+//! again and ended with SIGTERM (the same). And the mount commands of the page of trees
+//! (`docs/trees.md`), run as the page writes them on the folder the page puts
+//! (`examples/trees/model`), each printing what the page shows.
 //!
 //! An integration target of real OS adapters (`/dev/fuse`, the node's FUSE mount and the bind
 //! mount, which need root), so it is ignored in a plain run. CI's `test` job runs it, and it alone,
@@ -220,6 +222,12 @@ bucket           = "trees"
 endpoint         = "{upstream}"
 credentials_file = "{dir}/upstream.key"
 
+# The folder of the package's node file: a tree's list names the keys of its packs, so its id
+# depends on the folder, and the page of trees shows the ids of that folder.
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"
+
 [[policy]]
 prefix = ".tierstore/"
 cache  = true
@@ -277,6 +285,68 @@ fn tierstore(args: &[&str]) -> Command {
     command
 }
 
+/// A cache node of this commit's binary over the loopback S3 service, started on the file of
+/// [`node_file`] in a scratch directory, once its fronts listen and its provider's socket is there.
+struct Rig {
+    // First, so that a rig dropped by a failed assertion ends the node before its upstream and its
+    // directory go (fields drop in this order).
+    node: Reaped,
+    // The runtime the upstream serves on, and the upstream: they stop when the rig is dropped.
+    _runtime: tokio::runtime::Runtime,
+    _upstream: FakeS3,
+    dir: TestDir,
+    _front: Lent,
+    paths: Paths,
+}
+
+impl Rig {
+    /// Starts the node in a scratch directory called `name`, and waits for its start line and its
+    /// provider's socket.
+    fn start(name: &str) -> Rig {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let upstream = runtime.block_on(FakeS3::start());
+        let temp = std::env::temp_dir();
+        let (dir, _) = TestDir::for_socket(&[temp.as_path()], name, "provider.sock");
+        let front = Lent::new();
+        let paths = node_file(dir.path(), &front, upstream.endpoint());
+        let config = paths.file.to_str().unwrap();
+        let names = Names::of(dir.path());
+        let mut node: Reaped =
+            spawn(tierstore(&["--config", config]).stdout(Stdio::piped()), 3).unwrap();
+        // The node says its start line once every front listens: `tierstore <version> listen=...`.
+        let mut out = Lines(BufReader::new(node.stdout.take().unwrap()));
+        let start = out.next("the node's start line");
+        assert!(
+            start.starts_with("tierstore ") && start.contains(" listen="),
+            "{start}"
+        );
+        out.drain();
+        // The provider binds its socket at a name of its own and renames it over `provider.sock`,
+        // so the name is there only once the socket listens.
+        names.until_there("provider.sock");
+        Rig {
+            node,
+            _runtime: runtime,
+            _upstream: upstream,
+            dir,
+            _front: front,
+            paths,
+        }
+    }
+
+    /// The node file.
+    fn config(&self) -> &str {
+        self.paths.file.to_str().unwrap()
+    }
+
+    /// Ends the node with SIGTERM and asserts that it ended with success.
+    fn stop(mut self) {
+        let pid = Pid::from_raw(i32::try_from(self.node.id()).unwrap()).unwrap();
+        rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+        assert!(ended(&mut self.node, "the node's end after SIGTERM").success());
+    }
+}
+
 /// A `tierstore mount` that is killed and waited for if the test leaves it running (an assertion
 /// that failed), so no mount command outlives the test.
 struct Mounting(Child);
@@ -325,27 +395,8 @@ fn a_put_folder_mounted_reads_back_refuses_writes_and_unmounts_empty() {
     if let Some(why) = missing() {
         panic!("this test cannot run here: {why}");
     }
-    let runtime = tokio::runtime::Runtime::new().unwrap();
-    let upstream = runtime.block_on(FakeS3::start());
-    let temp = std::env::temp_dir();
-    let (dir, _) = TestDir::for_socket(&[temp.as_path()], "mount-verb", "provider.sock");
-    let front = Lent::new();
-    let paths = node_file(dir.path(), &front, upstream.endpoint());
-    let config = paths.file.to_str().unwrap();
-    let names = Names::of(dir.path());
-    let mut node: Reaped =
-        spawn(tierstore(&["--config", config]).stdout(Stdio::piped()), 3).unwrap();
-    // The node says its start line once every front listens: `tierstore <version> listen=...`.
-    let mut out = Lines(BufReader::new(node.stdout.take().unwrap()));
-    let start = out.next("the node's start line");
-    assert!(
-        start.starts_with("tierstore ") && start.contains(" listen="),
-        "{start}"
-    );
-    out.drain();
-    // The provider binds its socket at a name of its own and renames it over `provider.sock`, so
-    // the name is there only once the socket listens.
-    names.until_there("provider.sock");
+    let rig = Rig::start("mount-verb");
+    let (dir, config) = (&rig.dir, rig.config());
 
     let put = dir.path().join("put");
     folder(&put);
@@ -385,8 +436,125 @@ fn a_put_folder_mounted_reads_back_refuses_writes_and_unmounts_empty() {
     assert!(!mount_points().contains(&at), "{}", at.display());
     assert_eq!(std::fs::read_dir(&at).unwrap().count(), 0);
 
-    let pid = Pid::from_raw(i32::try_from(node.id()).unwrap()).unwrap();
-    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
-    assert!(ended(&mut node, "the node's end after SIGTERM").success());
-    drop(upstream);
+    rig.stop();
+}
+
+/// The path the page of trees mounts at, which the test replaces with a directory of its scratch
+/// directory.
+const PAGE_PATH: &str = "/mnt/model";
+
+/// The commands of the transcripts of the mount on the page `page` (its ```` ```text ```` blocks
+/// whose commands start with `sudo tierstore `), each with what the page shows it prints, in page
+/// order: as `tierstore-docs-trees` reads a transcript, a line that starts with `$ ` is a command,
+/// and the lines after it in its block are what it prints.
+fn mount_steps(page: &str) -> Vec<(String, String)> {
+    let mut steps: Vec<(String, String)> = Vec::new();
+    let (mut in_text, mut current) = (false, None);
+    for line in page.lines() {
+        if line.starts_with("```") {
+            in_text = !in_text && line == "```text";
+            current = None;
+        } else if let (true, Some(command)) = (in_text, line.strip_prefix("$ ")) {
+            steps.push((command.to_owned(), String::new()));
+            current = Some(steps.len() - 1);
+        } else if let (true, Some(at)) = (in_text, current) {
+            steps[at].1.push_str(&format!("{line}\n"));
+        }
+    }
+    steps.retain(|(command, _)| command.starts_with("sudo tierstore "));
+    steps
+}
+
+/// Asserts that the mount commands of the page of trees, run as root as the page writes them on
+/// the node of [`node_file`] (whose folder is the page's, `.tierstore/`), print what the page
+/// shows, with a scratch directory in place of `/mnt/model`: the id the page mounts is the id
+/// `tierstore tree put ./model` prints for the page's folder; `tierstore mount` of it says the
+/// page's line once the tree is bound, and the path is in the mount table; `tierstore unmount`
+/// says the page's line and exits 0, and the mount's command then ends with success;
+/// `tierstore mount` of an id the store has no tree of prints the page's line and exits 1; and the
+/// page leaves no mount running and the directory empty. Catches a change of what the mount
+/// commands print that the page does not show.
+#[test]
+#[ignore = "real OS adapters (/dev/fuse, a FUSE mount and a bind mount, as root): CI's test job runs it as root with --run-ignored only"]
+fn the_mount_commands_of_the_trees_page_print_what_it_shows() {
+    if let Some(why) = missing() {
+        panic!("this test cannot run here: {why}");
+    }
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let page = std::fs::read_to_string(crate_dir.join("docs/trees.md")).unwrap();
+    let steps = mount_steps(&page);
+    assert!(
+        steps.iter().any(|(_, shown)| shown.contains(": mounted ")),
+        "the page shows no mount: {steps:?}"
+    );
+    let rig = Rig::start("mount-page");
+    let config = rig.config();
+    let put = tierstore(&["tree", "put", "--config", config, "./model"])
+        .current_dir(crate_dir.join("examples/trees"))
+        .output()
+        .unwrap();
+    assert!(
+        put.status.success(),
+        "{}",
+        String::from_utf8_lossy(&put.stderr)
+    );
+    let id = String::from_utf8(put.stdout).unwrap().trim().to_owned();
+
+    let at = rig.dir.path().join("mnt");
+    std::fs::create_dir(&at).unwrap();
+    let path = at.to_str().unwrap();
+    let mut mounts = Vec::new();
+    for (command, shown) in &steps {
+        let command = command.replacen("sudo ", "", 1).replace(PAGE_PATH, path);
+        let shown = shown.replace(PAGE_PATH, path);
+        let words: Vec<&str> = command.split_whitespace().collect();
+        let (verb, rest) = words[1..].split_first().unwrap();
+        let mut args = vec![*verb, "--config", config];
+        args.extend(rest);
+        if shown.contains(": mounted ") {
+            assert!(
+                command.contains(&id),
+                "the page mounts another id than {id}: {command}"
+            );
+            mounts.push(mounted_saying(&args, &shown));
+            assert!(mount_points().contains(&at), "{}", at.display());
+            continue;
+        }
+        let output = tierstore(&args).output().unwrap();
+        let said =
+            String::from_utf8(output.stdout).unwrap() + &String::from_utf8(output.stderr).unwrap();
+        assert_eq!(said, shown, "{command}");
+        let unmount = *verb == "unmount";
+        assert_eq!(output.status.code(), Some(i32::from(!unmount)), "{command}");
+        // The mount of the path ends once it sees the path unmounted, before the page's next
+        // command at the same path, whose source is the same.
+        let ending = if unmount { mounts.len() } else { 0 };
+        for mut mount in mounts.drain(..ending) {
+            assert!(
+                ended(&mut mount.0, "the mount's end after the unmount").success(),
+                "{command}"
+            );
+        }
+    }
+    assert!(mounts.is_empty(), "the page leaves a mount running");
+    assert!(!mount_points().contains(&at), "{}", at.display());
+    assert_eq!(std::fs::read_dir(&at).unwrap().count(), 0);
+    rig.stop();
+}
+
+/// Starts `tierstore` with `args`, a mount, and asserts that its answer, which it says once the
+/// bind is in place, is `shown`.
+fn mounted_saying(args: &[&str], shown: &str) -> Mounting {
+    let mut child = tierstore(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let child = Mounting(child);
+    let mut lines = Lines(BufReader::new(stderr));
+    let first = lines.next("the mount's answer");
+    assert_eq!(format!("{first}\n"), shown);
+    lines.drain();
+    child
 }

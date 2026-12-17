@@ -486,7 +486,7 @@ This step adds the row of `roots/<id>/<expiry>` to docs/stored-formats.md: its n
 
 **Step 10: the packaged example file is a cache node.** `packaging/config.toml` becomes a cache node's file, with `s3`, `fs` and `mount-provider` interfaces, so `tierstore mount` works with the default `--config`. Tests that fail first: the example file loads (the existing check of the packaged file), and it has a `mount-provider` interface whose socket path is the one `tierstore mount` reads by default.
 
-**Step 11: the user docs.** A page in `crates/tierstore/docs` with sections 1.1 to 1.3, and the example pages use `tree put` and `mount`. Its test runs the page's `tree put` commands as written against a local node and checks what they print; the mount commands run in step 5's integration target.
+**Step 11: the user docs.** A page in `crates/tierstore/docs` with sections 1.1 to 1.3 (`trees.md`, built), and the example pages use `tree put` and `mount`. Its test runs the page's `tree put` commands as written against a local node and checks what they print; the mount commands run in step 5's integration target.
 
 Steps 2 and 3 can land in either order. Step 4 needs steps 1 and 2. Step 5 needs steps 1, 3 and 4, and komira-ai/tierstore#694 and komira-ai/tierstore#728 merged, and the re-registration of placed trees after a hand-over (komira-ai/tierstore#719). Steps 6 and 7 need step 5. Step 8 needs steps 3 and 4. Step 9 needs steps 4 and 8, so a collection never runs where a mount does not yet keep a tree with a time to live. Step 10 needs step 5. Step 11 needs steps 4, 5, 9 and 10, because its page shows `tree put`, `--ttl`, `tree delete`, `tree gc` and `mount` with the default `--config`.
 
