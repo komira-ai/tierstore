@@ -41,6 +41,31 @@ fn stand_in(dir: &Path) -> NodeCommand {
     })
 }
 
+/// A node that stands in for tierstore across a crash: each start says on its standard error the
+/// lines of a start after a crash (the deferral, the ready line, the write role), then prints a
+/// start line whose address is the upstream's (read from the node file), so that its front is
+/// `fake-s3` itself and holds what the pass writes there, and waits to be killed.
+const CRASH_STAND_IN: &str = r#"
+a=$(sed -n 's|^endpoint *= *"http://\(.*\)"$|\1|p' "$1")
+echo "tierstore: local cache at /c: a fill ran since the saved index was written; read-only on it until the first tick of the lock reads the directory" >&2
+echo "tierstore: start: ready 95 ms after the start began (opening the local cache 40 ms, starting the read path 5 ms)" >&2
+echo "tierstore: local cache at /c: took the lock, read-write" >&2
+echo "stand-in listen=$a"
+exec sleep 600
+"#;
+
+fn crash_stand_in() -> NodeCommand {
+    Box::new(|file: &Path| {
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(CRASH_STAND_IN)
+            .arg("crash-stand-in")
+            .arg(file);
+        command
+    })
+}
+
 fn args(extra: &[&str]) -> Args {
     let tunables = [
         "--put-count",
@@ -103,6 +128,11 @@ fn the_program_refuses_flags_with_status_2_and_a_bad_root_with_1() {
         "--heap-idle-secs <HEAP_IDLE_SECS>",
         "--sample-secs <SAMPLE_SECS>",
         "--heap-readers <HEAP_READERS>",
+        "--crash-objects <CRASH_OBJECTS>",
+        "--crash-object-bytes <CRASH_OBJECT_BYTES>",
+        "--crash-lanes <CRASH_LANES>",
+        "--crash-settle-secs <CRASH_SETTLE_SECS>",
+        "--crash-wait-secs <CRASH_WAIT_SECS>",
     ] {
         assert!(help.contains(flag), "{flag}: {help}");
     }
@@ -225,6 +255,70 @@ async fn a_heap_run_against_a_node_that_forwards_nothing_fails_at_the_warm_up() 
         "PLAN pass=heap objects=2 object_mib=1 heap_minutes=0 heap_idle_secs=15 sample_secs=5 heap_readers=64,256,512,128"
     );
     assert_eq!(lines.len(), 5, "{printed}");
+}
+
+/// Asserts that the crash pass, against a node that stands in for tierstore across a crash, prints
+/// its plan, and for each size, in order, the fill, the node's lines of its restart, each with the
+/// time it was read, and the summary of the restart; and that it reads the object filled before
+/// each kill through the restarted node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_crash_run_prints_each_restart_after_its_fill() {
+    let (dir, _) = scratch("bench-crash");
+    let mut out = Vec::new();
+    run(
+        &programs(dir.path()),
+        &args(&[
+            "--pass",
+            "crash",
+            "--crash-objects",
+            "3,5",
+            "--crash-object-bytes",
+            "100",
+            "--crash-lanes",
+            "2",
+            "--crash-settle-secs",
+            "0",
+            "--crash-wait-secs",
+            "60",
+        ]),
+        crash_stand_in(),
+        &mut out,
+    )
+    .await
+    .unwrap();
+    let printed = String::from_utf8(out).unwrap();
+    let lines: Vec<&str> = printed.lines().collect();
+    assert_eq!(
+        lines[4],
+        "PLAN pass=crash crash_objects=3,5 crash_object_bytes=100 crash_lanes=2 crash_settle_secs=0 crash_wait_secs=60",
+        "{printed}"
+    );
+    let rest: Vec<String> = lines[5..]
+        .iter()
+        .map(|line| {
+            // The times are the machine's: each is replaced by `T`.
+            line.split(' ')
+                .map(|word| match word.split_once('=') {
+                    Some((name, _)) if name.ends_with("_ms") && !name.starts_with("ready") => {
+                        format!("{name}=T")
+                    }
+                    _ => word.to_owned(),
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    let mut expected = Vec::new();
+    for objects in [3, 5] {
+        expected.extend([
+            format!("FILL objects={objects} fill_ms=T"),
+            format!("LOG objects={objects} at_ms=T tierstore: local cache at /c: a fill ran since the saved index was written; read-only on it until the first tick of the lock reads the directory"),
+            format!("LOG objects={objects} at_ms=T tierstore: start: ready 95 ms after the start began (opening the local cache 40 ms, starting the read path 5 ms)"),
+            format!("LOG objects={objects} at_ms=T tierstore: local cache at /c: took the lock, read-write"),
+            format!("CRASH objects={objects} deferred=yes ready_ms=95 seen_ready_ms=T seen_write_role_ms=T write_role_after_ready_ms=T"),
+        ]);
+    }
+    assert_eq!(rest, expected, "{printed}");
 }
 
 /// Asserts that a run that cannot start says why: an upstream program that is not there, and a

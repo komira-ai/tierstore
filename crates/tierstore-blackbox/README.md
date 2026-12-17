@@ -21,7 +21,8 @@ Five programs:
   its code is `tierstore_examples::installed`.
 - `tierstore-bench`, the passthrough bench: one client through a node and the same client straight
   to its upstream ([The passthrough bench](#the-passthrough-bench)); with `--pass heap`, the heap
-  bench ([The heap bench](#the-heap-bench)).
+  bench ([The heap bench](#the-heap-bench)); with `--pass crash`, the crash bench
+  ([The crash bench](#the-crash-bench)).
 
 And one build step, not a driver: `deb-unzstd <in.deb> <out.deb>` copies a Debian package with its
 `data.tar.zst` decompressed into a `data.tar`, every other member as it is (`src/deb.rs`). The
@@ -239,7 +240,8 @@ They are red on the farm while it does not pass `/dev/fuse` to a job, as `:switc
 workflow; `:fuse_during_update_released` waits in the release's gate (below).
 
 The runner of a `blackbox_test` gives the driver its root alone, so a driver of chosen cases or flags (`:switch_driver`, `:fuse_driver`, `:fuse_driver_64`) has them
-written into `tierstore-blackbox.args` beside it (`blackbox.bzl`), one per line, which the driver reads before the root when it is given the root alone. The driver's other form
+written into `tierstore-blackbox.args` beside it (`blackbox.bzl`), one per line, which the driver reads before the root when it is given the root alone; a bench's flags
+(`--pass heap`, `--pass crash`) go the same way into `tierstore-bench.args`, which the bench reads. The driver's other form
 names its programs and its scratch, for a host that can mount:
 
 ```sh
@@ -459,7 +461,7 @@ The flags, with the passthrough bench's `--objects` (32 by default), `--object-m
 
 | flag | default | meaning |
 |---|---|---|
-| `--pass <passthrough\|heap>` | `passthrough` | what the run does; the flags below `--pass` are read by `heap` alone |
+| `--pass <passthrough\|heap\|crash>` | `passthrough` | what the run does; the `--heap-*` flags and `--sample-secs` below are read by `heap` alone, the crash pass's are in its own table |
 | `--heap-minutes <n>` | 24 | how long waves are started for, from the baseline; 0 prints the baseline and the summary only |
 | `--heap-idle-secs <n>` | 15 | the rest after each wave, 1 or more |
 | `--sample-secs <n>` | 5 | the time between samples, 1 or more |
@@ -480,6 +482,64 @@ The tests of the pass run against `objstore_s3::s3::fake` services and a `/metri
 the test scripts, with a clock of the test's own that moves only when the pass rests, and with tiny
 sizes (`src/bench/heap_tests.rs`); `tests/bench_integration.rs` runs the pass against a node that
 forwards nothing.
+
+## The crash bench
+
+`tierstore-bench --pass crash` measures a cache node's restart after a kill, for caches of the sizes
+asked for: when the node is ready, and when it takes the write role, which calls that write to the
+cache wait for. A start after a kill finds the saved index (the cache's `index` file) behind the
+directory, serves read-only from it, and the first tick of its lock reads the directory and makes it
+read-write (`crates/tierstore/docs/operations.md`, the lock).
+
+It starts `fake-s3` and the node as the passthrough bench does (the same header, with the pass's own
+`PLAN` line), and then, for each size of `--crash-objects` in turn, on the same node and cache:
+
+1. **Fills** the objects the cache does not hold yet, of `--crash-object-bytes` bytes
+   (`cas/bench/crash/<i>`): each is written straight into `fake-s3` and read whole through the node,
+   which fills it into its cache, `--crash-lanes` readers at once; then prints
+   `FILL objects=<n> fill_ms=<ms>`.
+2. **Settles** `--crash-settle-secs`, longer than the node's 30 s between two writes of its saved
+   index, so that the file holds the fills.
+3. **Fills one object more** (`cas/bench/crash/last/<round>`), which the saved index does not hold:
+   the state a crash leaves.
+4. **Kills** the node (SIGKILL) and starts it again on the same files. From just before the kill the
+   pass reads the node's standard error every 10 ms and stamps each new line with the time since
+   the kill, until the node says `took the lock, read-write`, or fails after `--crash-wait-secs`.
+5. Prints each line the restarted node said, `LOG objects=<n> at_ms=<ms since the kill> <line>`,
+   and the summary, `CRASH objects=<n> deferred=<yes|no> ready_ms=<ms> seen_ready_ms=<ms>
+   seen_write_role_ms=<ms> write_role_after_ready_ms=<ms>`: whether the open left the read of the
+   directory to the first tick (it said `a fill ran since the saved index was written`), what the
+   node's ready line says its start took, when that line and the line of the write role were read
+   after the kill, and the time between the two; `n/a` for what the node did not say.
+6. Reads the object of step 3 through the restarted node and checks its bytes.
+
+The node's lines have no time of their own, so a stamp is late by up to 10 ms; the node's own
+figures are in its lines (`start: ready <ms> ms after the start began (opening the local cache
+<ms> ms, starting the read path <ms> ms, ...)`, `took the write role in <ms> ms: ...`). The bench
+judges no number: it exits 0 when every read was answered right and every restart took the write
+role, 1 otherwise, and 2 when its flags are refused.
+
+| flag | default | meaning |
+|---|---|---|
+| `--crash-objects <n>,<n>,...` | `20000,80000` | the objects the cache holds at each crash, in increasing order, each 1 or more |
+| `--crash-object-bytes <n>` | 1024 | the size of each object, 1 to 1,048,576 |
+| `--crash-lanes <n>` | 16 | the readers that fill the cache at once, 1 or more |
+| `--crash-settle-secs <n>` | 35 | the wait between the fills and the one fill before the kill |
+| `--crash-wait-secs <n>` | 600 | the longest wait after a kill for the write role |
+
+On the farm, by hand (it is not scheduled or in a workflow, and judges no number):
+
+```sh
+buck2 test //crates/tierstore-blackbox:crash_bench
+```
+
+`:crash_bench` is `:passthrough_bench` with `--pass crash` (`:crash_bench_driver`), the same
+`:tierstore_node_deb` on the same base image. A farm job's scratch is small (`SCRATCH` says its
+size), and each object takes two files in the cache.
+
+The tests of the pass run its parts against `objstore_s3::s3::fake` services and log files of the
+test's own (`src/bench/crash_tests.rs`); `tests/bench_integration.rs` runs the whole pass against a
+node that stands in for tierstore across a crash.
 
 ## The Mac check
 
