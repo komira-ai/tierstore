@@ -3,7 +3,8 @@
 # from the hot one when it fills.
 #
 # An example for a host placed by hand, not a package: nothing installs or enables it (the deb
-# and rpm packages install the template tierstore@.service instead, which reads the same file).
+# and rpm packages install the template tierstore@.service instead, which reads the same path,
+# /etc/tierstore/config.toml, written from their example config.toml, a cache node's).
 # The binary is the release asset tierstore-<commit>-<platform>.tar.gz (docs/ci-and-release.md),
 # placed by digest at the path of ExecStart= (README.md says how). The unit has no [Install]
 # section, so placing it starts nothing and `systemctl enable` has nothing to link; start it with

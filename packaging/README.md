@@ -1209,7 +1209,9 @@ config package's hook does that reload itself (`tierstore config-hook`, in
 
 On a host that does not run the update hook, write `/etc/tierstore/config.toml` (from the
 example `config.toml`, a cache node's) and its key files, `access.key`, `daemons.key` and
-`cold.credentials`, as in "Placing the unit", then start an instance by hand:
+`cold.credentials` (the store's key, which may read and write), each in the form and with the
+mode "Placing the unit" gives (that section's file and tiers are `tierstore.service`'s), then
+start an instance by hand:
 
 ```sh
 install -d -m 0700 -o tierstore -g tierstore /var/lib/tierstore   # optional; systemd makes it
