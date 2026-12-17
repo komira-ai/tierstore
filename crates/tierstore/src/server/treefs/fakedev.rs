@@ -171,6 +171,11 @@ impl FakeDevice {
         uniques
     }
 
+    /// A copy of the kernel's end, as a child forked by another test holds one until it execs.
+    pub(in crate::server::treefs) fn copy(&self) -> OwnedFd {
+        OwnedFd::from(self.kernel.try_clone().unwrap())
+    }
+
     /// Asserts that no reply is waiting now.
     pub(in crate::server::treefs) fn assert_silent(&self) {
         self.kernel.set_nonblocking(true).unwrap();

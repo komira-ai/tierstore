@@ -641,15 +641,21 @@ async fn a_request_that_makes_no_progress_is_cut_as_a_timeout() {
 /// gives its first piece and then holds its second until the test has seen the request wait
 /// for it (the source has been asked for the piece), then lets it go only after three times
 /// the request timeout has passed; the part is then stored whole, with the tag of all its
-/// bytes. The wait is for the source, whose own limit is its owner's. The clock is paused
-/// once the upload is created, so the wait is virtual time and takes no real time.
+/// bytes. The wait is for the source, whose own limit is its owner's.
+///
+/// Only that wait is virtual time: the clock is paused once the source is asked, and runs
+/// again before the source is let go. A paused clock moves by itself to the next timer whenever
+/// the runtime has nothing ready, a wait for a socket included, so the exchange with the store
+/// is kept out of the pause: paused through it, the request's timeout could pass, in no real
+/// time, while the store's answer was still on its way. The timeout is as long as the other
+/// tests' of the store, for the part of the request that runs in real time.
 #[tokio::test]
 async fn a_slow_source_does_not_stall_the_request() {
     let s3 = FakeS3::start().await;
-    let store = store(s3.endpoint(), CONDITIONAL, Duration::from_millis(200));
+    let timeout = Duration::from_secs(30);
+    let store = store(s3.endpoint(), CONDITIONAL, timeout);
     let k = key("slow");
     let id = store.create_multipart(&k).await.unwrap();
-    tokio::time::pause();
     let (asked, on_source) = oneshot::channel::<()>();
     let (release, gate) = oneshot::channel::<()>();
     let late = async move {
@@ -661,7 +667,9 @@ async fn a_slow_source_does_not_stall_the_request() {
     let sending = store.upload_part_stream(&k, &id, 1, 4, body.boxed());
     let letting_go = async move {
         on_source.await.unwrap();
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        tokio::time::pause();
+        tokio::time::sleep(3 * timeout).await;
+        tokio::time::resume();
         release.send(()).unwrap();
     };
     let (sent, ()) = futures::future::join(sending, letting_go).await;
