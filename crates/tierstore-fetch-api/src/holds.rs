@@ -20,7 +20,10 @@
 //! holder ends ([`GroupHolds::release`], [`NamedHolds::release`], [`NamedHolds::release_on`]).
 //! What each holder holds is told the same way ([`GroupHolds::held_by`], [`NamedHolds::held_by`]):
 //! each group is counted to the holder of the lowest id that holds it, so what the holders are
-//! told they hold sums to what such a store charges.
+//! told they hold sums to what such a store charges. A store that keeps those bytes as the holds
+//! change reads the packs a change touches before and after it ([`NamedHolds::held_by_of`]; a
+//! holder's end touches [`NamedHolds::packs_of`] and the entries whose [`GroupHolds::holds`] say
+//! it holds a group of them).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -199,6 +202,13 @@ impl GroupHolds {
         add_held_by(into, size, &lock(&self.by_holder));
     }
 
+    /// Whether `holder` holds a group of the entry: what a store asks before it counts again what
+    /// the holder's end moves to the other holders of the entry ([`GroupHolds::held_by`]).
+    #[must_use]
+    pub fn holds(&self, holder: HolderId) -> bool {
+        lock(&self.by_holder).contains_key(&holder)
+    }
+
     /// How many holders hold a group of the entry and are not `counted` already: an entry's
     /// holders are those of its hold and those of its groups, each once.
     #[must_use]
@@ -283,6 +293,38 @@ impl NamedHolds {
         for named in self.packs.values() {
             add_held_by(into, named.size, &named.by_holder);
         }
+    }
+
+    /// Adds to `into` what each holder holds by name of `pack` alone, as [`NamedHolds::held_by`]
+    /// counts it: what a store reads of the one pack a hold or a holder's end changes, before and
+    /// after, so that what it keeps of each holder's bytes moves with the change.
+    pub fn held_by_of(&self, pack: &PackId, into: &mut BTreeMap<HolderId, HeldBy>) {
+        if let Some(named) = self.packs.get(pack) {
+            add_held_by(into, named.size, &named.by_holder);
+        }
+    }
+
+    /// The packs `holder` holds a group of by name, in order: those its end changes.
+    #[must_use]
+    pub fn packs_of(&self, holder: HolderId) -> Vec<PackId> {
+        self.packs
+            .iter()
+            .filter(|(_, named)| named.by_holder.contains_key(&holder))
+            .map(|(pack, _)| pack.clone())
+            .collect()
+    }
+
+    /// Each pack held by name and the bytes of its groups held, each group once at
+    /// [`group_bytes`], in the order of the packs: what a store that charges what is held
+    /// charges for the pack.
+    pub fn held_bytes(&self) -> impl Iterator<Item = (&PackId, u64)> {
+        self.packs.iter().map(|(pack, named)| {
+            let groups: BTreeSet<u32> = named.by_holder.values().flatten().copied().collect();
+            let bytes = groups.into_iter().fold(0u64, |sum, g| {
+                sum.saturating_add(group_bytes(named.size, g))
+            });
+            (pack, bytes)
+        })
     }
 
     /// Whether a holder holds a group of `pack`.

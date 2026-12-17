@@ -268,7 +268,6 @@
 //!
 //! The OCI read front drains the same way (`drain`, `linger`), with a drain of its own (`OciDrain`,
 //! begun with this one); its late requests count in `tierstore_oci_drain_late_requests_total`.
-
 pub mod ack_bench;
 mod admission;
 #[cfg(test)]
@@ -306,6 +305,7 @@ mod cache_lock_tests;
 mod chunked;
 #[cfg(test)]
 mod chunked_tests;
+pub mod claim_node;
 pub mod cli;
 mod cli_heartbeat;
 #[cfg(test)]
@@ -439,6 +439,7 @@ mod ops_detached_tests;
 #[cfg(test)]
 mod ops_tests;
 mod outbox;
+mod peer;
 #[cfg(test)]
 mod pipes;
 pub mod presign;

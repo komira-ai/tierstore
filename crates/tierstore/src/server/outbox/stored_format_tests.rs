@@ -52,7 +52,10 @@ fn a_report_with_fields_of_a_later_release_reads() {
 fn a_claim_v1_fixture_reads_and_is_what_this_release_writes() {
     let claim = ClaimObject::read(CLAIM, "tables/t1/").unwrap();
     assert_eq!(claim.bytes(), CLAIM);
-    assert_eq!(ClaimObject::next(None, "tables/t1/", 3, "node-a"), claim);
+    assert_eq!(
+        ClaimObject::next(None, "tables/t1/", 3, "node-a", ""),
+        claim
+    );
 }
 
 /// The fixture of a claim over another node's claim is what this release writes over the fixture
@@ -61,7 +64,7 @@ fn a_claim_v1_fixture_reads_and_is_what_this_release_writes() {
 #[test]
 fn a_claim_v1_over_another_nodes_claim_lists_it_in_earlier() {
     let first = ClaimObject::read(CLAIM, "tables/t1/").unwrap();
-    let next = ClaimObject::next(Some(first), "tables/t1/", 4, "node-b");
+    let next = ClaimObject::next(Some(first), "tables/t1/", 4, "node-b", "");
     assert_eq!(next.bytes(), CLAIM_EARLIER);
     let read = ClaimObject::read(CLAIM_EARLIER, "tables/t1/").unwrap();
     assert_eq!(read.bytes(), CLAIM_EARLIER);
@@ -76,7 +79,7 @@ fn a_claim_v1_over_another_nodes_claim_lists_it_in_earlier() {
 fn a_claim_with_fields_of_a_later_release_reads_and_its_fields_live_through_a_write() {
     let claim = ClaimObject::read(CLAIM_NEWER, "tables/t1/").unwrap();
     assert_eq!(serde_json::to_vec(&claim).unwrap(), CLAIM_NEWER);
-    let next = ClaimObject::next(Some(claim), "tables/t1/", 5, "node-c");
+    let next = ClaimObject::next(Some(claim), "tables/t1/", 5, "node-c", "");
     let mut expected: Value = serde_json::from_slice(CLAIM_NEWER).unwrap();
     expected["generation"] = 5.into();
     expected["node"] = "node-c".into();

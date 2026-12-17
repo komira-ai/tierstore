@@ -534,3 +534,41 @@ fn ack_with_an_out_that_is_a_file_fails_before_measuring() {
     );
     assert!(!scratch.join("ack-run").exists());
 }
+
+#[test]
+fn held_times_each_step_on_a_store_and_leaves_no_scratch_behind() {
+    let d = tierstore_testkit::dir::TestDir::under(std::env::temp_dir(), "cli-held");
+    let out = d.path().join("out");
+    let scratch = d.path().join("scratch");
+    let line = format!(
+        "held --out {} --scratch {} --entries 4 --sessions 2 --per-entry 1 --groups 1 \
+         --threads 2 --reads 2 --late-packs 2",
+        out.display(),
+        scratch.display()
+    );
+    let (code, stdout, err) = cli(&args(&line), &Script::default());
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(stdout, "");
+    let lines = std::fs::read_to_string(out.join("held.jsonl")).unwrap();
+    let steps: Vec<String> = lines
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["step"].to_string())
+        .collect();
+    assert_eq!(steps, ["\"walk\"", "\"kept\"", "\"hold\"", "\"end\""]);
+    let text = std::fs::read_to_string(out.join("held.md")).unwrap();
+    assert!(
+        text.contains("| kept | ledger | 4 | 2 | 1 | 1 | 2 | 2 | 1.000 |"),
+        "{text}"
+    );
+    assert!(!scratch.join("held-run").exists());
+    let (code, _, err) = cli(
+        &args(&format!(
+            "held --out {} --scratch {} --entries 1",
+            out.display(),
+            out.join("held.md").display()
+        )),
+        &Script::default(),
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("the store: "), "{err}");
+}

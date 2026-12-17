@@ -252,6 +252,7 @@ impl Outbox {
             lost: self.shared.ledger.counts(),
             claims: self.claim_counts(),
             claim_answers: self.claims.answers(),
+            peer_reads: self.peers.reads(),
         }
     }
 

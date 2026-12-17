@@ -11,6 +11,11 @@
 //! reach it by letting go of what nobody holds. A request refused for want of it is told
 //! `cache_disk: budget N, held N (N in use), needed N`: the limit, all that is held, the holds, and
 //! what the request needed.
+//!
+//! A held group whose cells are on disk is charged twice, as the cells of its entry and as its
+//! hold: the store that keeps the holds measures what of them is present
+//! ([`Manager::set_held_present`]) and the account counts it once, so what is held is what is on
+//! disk plus the held groups not present yet, never below what is in use.
 
 use crate::charge::Charge;
 use crate::manager::{Manager, Reservation};
@@ -45,9 +50,23 @@ impl Manager {
     /// cache: cells being fetched for no holder, files another process has open), read like a
     /// budget whenever it is measured: the admission limit of `resource` is lowered by it, so that
     /// what is held in use and it stay within the limit. A raise of the limit is granted to the
-    /// waiting requests it lets fit, as [`Manager::set_budget`] grants it.
+    /// waiting requests it lets fit, as [`Manager::set_budget`] grants it. A measure lower than the
+    /// last ends the back-off of the sweep of `resource` (something that could not go may go
+    /// now); one as high or higher leaves it, so that a shedder that measures it in its own pass
+    /// and frees nothing makes the sweep back off.
     pub fn set_cannot_go(&self, resource: Resource, n: u64) {
         self.shared.account(resource).set_cannot_go(n);
         self.shared.kick();
+    }
+
+    /// Sets what of the holds of `resource`, an account of holds, is charged on it as items or
+    /// leases too (for the disk of the cache: the cells of held groups present on disk), as the
+    /// holder last measured it: what is held of `resource` is what is charged less it from now on,
+    /// so those bytes are counted once. Measured anew whenever the holds change and at each pass
+    /// of the cache's evictor; a measure frees nothing and admits nothing (the admission limit
+    /// bounds the holds, not what is held), so it neither ends the sweep's back-off nor wakes a
+    /// waiting request. Takes no lock.
+    pub fn set_held_present(&self, resource: Resource, n: u64) {
+        self.shared.account(resource).set_present(n);
     }
 }

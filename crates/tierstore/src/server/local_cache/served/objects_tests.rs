@@ -302,7 +302,7 @@ async fn a_file_that_does_not_hash_is_refused_when_its_entry_cannot_be_removed()
     ));
     assert!(rig.session.kept("cas/l/b").is_none());
     assert!(store.get(&id).is_some(), "the entry is still listed");
-    assert_eq!((holders(&rig, "cas/l/b"), reserved(&rig.stack)), (0, 0));
+    assert_eq!(after(&rig, "cas/l/b"), (0, 0));
 
     std::fs::remove_dir_all(&blocker).unwrap();
     let refused = rig.session.file("cas/l/b", 5, &want).await;
@@ -519,6 +519,14 @@ fn holders(rig: &Rig, key: &str) -> u32 {
     entry.map_or(0, |entry| entry.holders())
 }
 
+/// The holders of the entry of the object `key` of `rig` and the bytes its sessions reserve from
+/// the admission, read as the call that used the entry returns: the session lets go of its hold as
+/// its read ends, and the fill lets go of its own before the engine answers the read
+/// (`Engine::wait`), so nothing of either is left to wait for.
+fn after(rig: &Rig, key: &str) -> (u32, u64) {
+    (holders(rig, key), reserved(&rig.stack))
+}
+
 /// The bytes the sessions of the read path of `stack` reserve from its admission now.
 fn reserved(stack: &Stack) -> u64 {
     stack.served().reserved()
@@ -620,12 +628,12 @@ async fn a_record_read_and_a_failed_check_hold_nothing_after() {
         .record("trees/r", &digest(record))
         .await
         .unwrap();
-    assert_eq!((holders(&rig, "trees/r"), reserved(&rig.stack)), (0, 0));
+    assert_eq!(after(&rig, "trees/r"), (0, 0));
 
     rig.put("cas/l/b", b"other");
     let refused = rig.session.file("cas/l/b", 5, &digest(b"right")).await;
     assert!(matches!(refused, Err(ObjectError::Mismatch { .. })));
-    assert_eq!((holders(&rig, "cas/l/b"), reserved(&rig.stack)), (0, 0));
+    assert_eq!(after(&rig, "cas/l/b"), (0, 0));
 
     rig.put("cas/l/l", b"lost");
     let key = PackKey("cas/l/l".to_owned());
@@ -640,7 +648,7 @@ async fn a_record_read_and_a_failed_check_hold_nothing_after() {
     rig.upstream.script_locate(key, Ok(Located::DefinitiveMiss));
     let lost = rig.session.file("cas/l/l", 4, &digest(b"lost")).await;
     assert!(matches!(lost, Err(ObjectError::Read { .. })));
-    assert_eq!((holders(&rig, "cas/l/l"), reserved(&rig.stack)), (0, 0));
+    assert_eq!(after(&rig, "cas/l/l"), (0, 0));
 
     rig.put_sized("cas/l/huge", b"", 9 * MIB);
     let refused = rig.session.file("cas/l/huge", 9 * MIB, &[0; 32]).await;

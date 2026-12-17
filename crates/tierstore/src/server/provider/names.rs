@@ -21,7 +21,20 @@ pub(super) const ROOT: &str = "mount-provider";
 
 /// The longest agent or run, in bytes: its hex, twice as long, is still a name of the mount (at
 /// most 255 bytes).
-pub(super) const MAX_NAME_BYTES: usize = 120;
+pub(in crate::server) const MAX_NAME_BYTES: usize = 120;
+
+/// The longest path of a source, in bytes ([`SourceId::path`]): its agent and run at
+/// [`MAX_NAME_BYTES`] (twice that in hex), its attempt and index at their most digits (20 of a
+/// `u64`, 10 of a `u32`).
+pub(in crate::server) const LONGEST_PATH: usize = ROOT.len()
+    + "/".len()
+    + 2 * MAX_NAME_BYTES
+    + "/".len()
+    + 2 * MAX_NAME_BYTES
+    + "/a".len()
+    + 20
+    + "/".len()
+    + 10;
 
 /// One source of one run of one agent.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -127,3 +127,36 @@ tierstore_blocking_threads 64
     );
     assert_eq!(within.over(), Vec::<String>::new());
 }
+
+/// Asserts that the peer reads are each outcome's own series, in whatever order the text has them,
+/// that an outcome that is missing or has no number counts 0, and that a text with none of the
+/// four has no peer reads.
+#[test]
+fn the_peer_reads_are_the_series_of_their_outcomes() {
+    let text = "\
+# TYPE tierstore_peer_reads_total counter
+tierstore_peer_reads_total{outcome=\"record\"} 3
+tierstore_peer_reads_total{outcome=\"tombstone\"} 1
+tierstore_peer_reads_total{outcome=\"none\"} 20
+tierstore_peer_reads_total{outcome=\"unreachable\"} 0
+";
+    assert_eq!(
+        peer_reads_of(text),
+        Some(PeerReads {
+            record: 3,
+            tombstone: 1,
+            none: 20,
+            unreachable: 0,
+        })
+    );
+    let partial = "tierstore_peer_reads_total{outcome=\"none\"} 4\ntierstore_peer_reads_total{outcome=\"record\"} x\n";
+    assert_eq!(
+        peer_reads_of(partial),
+        Some(PeerReads {
+            none: 4,
+            ..PeerReads::default()
+        })
+    );
+    assert_eq!(peer_reads_of("tierstore_claims{state=\"held\"} 1\n"), None);
+    assert_eq!(peer_reads_of(""), None);
+}

@@ -41,7 +41,10 @@ pub(crate) enum How {
 /// nothing else (its fixed leases, marked leases and census add to `held` alone), and its
 /// admission limit bounds that, not `held`: the holds of the disk cache, where what is held is the
 /// cache's cells and files, which its own shedder lets go of, and what is in use is what holders
-/// said they will read.
+/// said they will read. What of the holds is charged a second time as items (the cells of a held
+/// group present on disk) is measured by the holder ([`Account::set_present`]) and counted once:
+/// `held` is what is charged less it, so it is what is on disk plus what is held and not on disk
+/// yet, and never below in use.
 pub(crate) struct Account {
     /// The budget as read at start or set since, before the share and the carve-outs.
     budget: AtomicU64,
@@ -56,7 +59,11 @@ pub(crate) struct Account {
     cannot_go: AtomicU64,
     /// Whether this is an account of holds.
     holds: AtomicBool,
+    /// Everything charged, the holds and the items they cover both: `held` is this less `present`.
     held: AtomicU64,
+    /// What of the holds is charged as items too, as the holder last measured it
+    /// ([`Account::set_present`]): taken off what is charged, so it is counted once.
+    present: AtomicU64,
     in_use: AtomicU64,
     sampled: AtomicU64,
     in_use_peak: AtomicU64,
@@ -110,6 +117,7 @@ impl Account {
             cannot_go: AtomicU64::new(0),
             holds: AtomicBool::new(false),
             held: AtomicU64::new(0),
+            present: AtomicU64::new(0),
             in_use: AtomicU64::new(0),
             sampled: AtomicU64::new(0),
             in_use_peak: AtomicU64::new(0),
@@ -158,10 +166,20 @@ impl Account {
     }
 
     /// Sets what of the resource cannot be let go of and no reservation holds: the admission limit
-    /// is lowered by it.
+    /// is lowered by it. Less than before ends the sweep's back-off (something that could not go
+    /// may go now); as much or more does not, so a shedder that measures it in the pass that finds
+    /// nothing to let go of leaves the sweep backing off.
     pub(crate) fn set_cannot_go(&self, n: u64) {
-        self.cannot_go.store(n, Ordering::Release);
-        self.unstick();
+        if self.cannot_go.swap(n, Ordering::AcqRel) > n {
+            self.unstick();
+        }
+    }
+
+    /// Sets what of the holds is charged as items too (the cells of held groups present on disk),
+    /// as the holder measured it: `held` counts it once from now on. It frees nothing and admits
+    /// nothing, so it neither ends the sweep's back-off nor grants a waiting request.
+    pub(crate) fn set_present(&self, n: u64) {
+        self.present.store(n, Ordering::Release);
     }
 
     /// What the admission limit bounds: what is held, or, on an account of holds, what
@@ -347,9 +365,12 @@ impl Account {
         }
     }
 
-    /// What is held now.
+    /// What is held now: everything charged, less what of it the holds and the items both charge
+    /// ([`Account::set_present`]).
     pub(crate) fn held(&self) -> u64 {
-        self.held.load(Ordering::Acquire)
+        self.held
+            .load(Ordering::Acquire)
+            .saturating_sub(self.present.load(Ordering::Acquire))
     }
 
     /// Whether `held` is above `mark` thousandths of the budget used.
@@ -502,7 +523,7 @@ impl Account {
         Numbers {
             budget: self.effective(),
             carved: self.carved.load(Ordering::Acquire),
-            held: self.held.load(Ordering::Acquire),
+            held: self.held(),
             in_use: self.in_use(),
             in_use_peak: self.in_use_peak.load(Ordering::Acquire),
             waits: self.waits.load(Ordering::Relaxed),

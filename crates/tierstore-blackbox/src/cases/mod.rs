@@ -38,6 +38,13 @@
 //!   crash or hostkeeper's force switches it: a job that reads through the mount afterwards gets
 //!   its tree, or `/readyz` says the node is not ready; never an error of the mount behind a 200.
 //!
+//! - [`Case::OwnerReads`]: two nodes over one upstream, write-behind ownership (no mount): one
+//!   claims a prefix and answers a segment at `disk`, the other claims at the next generation and
+//!   reads the segment, and the first, with no claim, answers a put at `hot`.
+//! - [`Case::ClaimsUpstream`]: one node over a SeaweedFS the case starts, whose outbox has a
+//!   prefix with claim segments: the node's start checks the upstream's conditions, and opens the
+//!   outbox, or says which condition the upstream refused.
+//!
 //! A case asks as the job agent does: a Mount answered "unavailable" is followed, after a pause,
 //! by a Prepare and a Mount again, until the agent's budget for a tree is spent. Every wait of a
 //! case is a bound on a condition it looks for, read on the rig's clock.
@@ -52,12 +59,14 @@ use crate::provider::{Code, Refusal, source};
 use crate::rig::Rig;
 use crate::tree::{Tree, TreeFault};
 
+mod claims_upstream;
 mod cycles;
 mod disk;
 mod during;
 mod errors;
 mod node_file;
 mod nofs;
+mod owner_reads;
 mod placements;
 mod presentation;
 mod release_burst;
@@ -88,11 +97,24 @@ pub(crate) enum Case {
     FuseLostReply,
     FuseWays,
     Switch,
+    OwnerReads,
+    ClaimsUpstream,
+}
+
+/// How a case of write-behind ownership shapes its rig ([`Case::owns`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Owns {
+    /// A second node over the same upstream.
+    pub second: bool,
+    /// The nodes serve and ask the peer channel.
+    pub peers: bool,
+    /// The upstream is SeaweedFS, which the rig starts, and not `fake-s3`.
+    pub seaweed: bool,
 }
 
 impl Case {
     /// Every case, in the order the driver runs them.
-    pub(crate) const ALL: [Case; 16] = [
+    pub(crate) const ALL: [Case; 18] = [
         Case::NoFs,
         Case::NodeFile,
         Case::Presentation,
@@ -109,6 +131,8 @@ impl Case {
         Case::FuseLostReply,
         Case::FuseWays,
         Case::Switch,
+        Case::OwnerReads,
+        Case::ClaimsUpstream,
     ];
 
     /// The case's name, as `--case` takes it and the report prints it.
@@ -130,13 +154,42 @@ impl Case {
             Case::FuseLostReply => "fuse-lost-reply",
             Case::FuseWays => "fuse-ways",
             Case::Switch => "switch",
+            Case::OwnerReads => "owner-reads",
+            Case::ClaimsUpstream => "claims-upstream",
         }
     }
 
     /// Whether the case's node serves the `fs` interface, the FUSE mount, which takes
-    /// `/dev/fuse` and a right to mount; `start-without-fs` alone has none.
+    /// `/dev/fuse` and a right to mount; `start-without-fs` and the cases of write-behind
+    /// ownership have none.
     pub(crate) fn mounts(self) -> bool {
-        self != Case::NoFs
+        !matches!(self, Case::NoFs | Case::OwnerReads | Case::ClaimsUpstream)
+    }
+
+    /// How the case shapes its rig when it is a case of write-behind ownership: its node files
+    /// have an outbox, a policy that opens a prefix to write-behind and a cold store that does
+    /// the conditional delete, and `local_cache.write_through = true`.
+    pub(crate) fn owns(self) -> Option<Owns> {
+        match self {
+            Case::OwnerReads => Some(Owns {
+                second: true,
+                peers: true,
+                seaweed: false,
+            }),
+            Case::ClaimsUpstream => Some(Owns {
+                second: false,
+                peers: false,
+                seaweed: true,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Whether the case runs only when it is named (`--case`), not in a run of every case or of
+    /// the cases that need no mount: the cases of write-behind ownership need a package that has
+    /// them (`owner-reads`) or a SeaweedFS (`claims-upstream`), which the other drivers do not give.
+    pub(crate) fn named_only(self) -> bool {
+        self.owns().is_some()
     }
 
     /// The case of the mount during an update this case is, if it is one (`during`).
@@ -346,6 +399,8 @@ pub(crate) async fn run<R: Rig + Loads>(case: Case, rig: &mut R, params: &Params
         }
         Case::FuseWays => during::run(rig, params, &mut out, during::Scenario::Ways).await,
         Case::Switch => switch::run(rig, params, &mut out).await,
+        Case::OwnerReads => owner_reads::run(rig, params, &mut out).await,
+        Case::ClaimsUpstream => claims_upstream::run(rig, params, &mut out).await,
     };
     if let Err(why) = ran {
         out.fail(format!("the rig: {why}"));
@@ -573,6 +628,10 @@ fn waits(refusal: &Refusal) -> bool {
     refusal.code == Code::Unavailable && !refusal.message.is_empty()
 }
 
+#[cfg(test)]
+mod cluster_model;
+#[cfg(test)]
+mod cluster_tests;
 #[cfg(test)]
 mod contract_tests;
 #[cfg(test)]

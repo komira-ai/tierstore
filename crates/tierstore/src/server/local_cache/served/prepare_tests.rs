@@ -11,7 +11,7 @@ use bytes::Bytes;
 use tierstore_entry::inproc::InProcStore;
 use tierstore_evict::{Admission, EvictConfig};
 use tierstore_fetch::timer::ManualTimer;
-use tierstore_fetch::{EngineConfig, EngineParts, FetchEngine};
+use tierstore_fetch::{EngineConfig, EngineParts, FetchEngine, Stats};
 use tierstore_fetch_api::clock::ManualClock;
 use tierstore_fetch_api::entry::EntryStore as _;
 use tierstore_fetch_api::fake::{FakeObject, FakeUpstream};
@@ -142,7 +142,9 @@ impl Rig {
 
     /// The tree opened for the source `path` and prepared; how many ensures its Prepare asked.
     /// The source is released and the session dropped once the engine has published
-    /// `published` cells in all: a job that ran and is done.
+    /// `published` cells in all and forgot every fill, each of which let go of its entry as it
+    /// ended: a job that ran and is done. Prepare waits for no cell, so the publish of the last
+    /// one comes before the end of its op, which the count of fills marks.
     async fn run_job(
         &self,
         digest: TreeDigest,
@@ -153,7 +155,8 @@ impl Rig {
         self.trees.known(digest, path, list.clone());
         let session = self.trees.open(&digest).await.expect("the tree's session");
         let ensures = self.trees.prepare(&digest, &session);
-        self.engine.until(|s| s.cells_published >= published).await;
+        let done = |s: &Stats| s.cells_published >= published && s.fills_held == 0;
+        self.engine.until(done).await;
         assert!(self.trees.release(path));
         drop(session);
         ensures

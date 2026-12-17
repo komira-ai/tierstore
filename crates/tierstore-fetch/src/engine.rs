@@ -188,13 +188,17 @@ impl State {
         mask
     }
 
-    /// Forgets fill `seq` when nothing of it is in progress or wanted.
+    /// Ends the hold of fill `seq` on its entry when nothing of it is in progress or wanted, and
+    /// forgets it then unless it is lost (a lost fill is remembered until `lost_ttl`; a new life
+    /// holds the entry again, `resolve::resolving`). A lost fill keeps its hold while an op of its
+    /// earlier life may still publish into the entry.
     pub(crate) fn retire(&mut self, seq: u64) {
-        let idle = self
-            .fills
-            .get(&seq)
-            .is_some_and(|fs| fs.idle() && fs.phase != Phase::Lost);
-        if idle {
+        let idle = self.fills.get(&seq).filter(|fs| fs.idle());
+        for fs in idle.iter() {
+            fs.fill.set_hold(None);
+        }
+        let forget = idle.is_some_and(|fs| fs.phase != Phase::Lost);
+        if forget {
             for fs in self.fills.remove(&seq).into_iter() {
                 self.by_pack.remove(&fs.fill.spec.id);
             }
@@ -567,11 +571,25 @@ fn check(
 ) -> Option<WaitOutcome> {
     let mut guard = inner.lock();
     let st = &mut *guard;
-    // A waiter keeps its fill: the fill is not forgotten while the wait runs.
+    // A waiter keeps its fill: the fill is not forgotten while the wait runs. Its answer waits
+    // for an op that is ending, and a `ready` one for an op that owns a cell of the run still
+    // (its publish made the cell present before the op heard it returned), whose next step wakes
+    // it again: the answer then finds the op gone, and the waiter's own end retires the fill
+    // (`WaiterGuard`) before the answer is returned.
     let found = st
         .fills
         .get_mut(&fill.seq)
-        .map(|fs| look(inner, fs, run, client, since));
+        .map(|fs| match look(inner, fs, run, client, since) {
+            Look::Done(WaitOutcome::Ready) if fs.owns_any(run) => Look::Pending {
+                start: false,
+                refresh: false,
+            },
+            Look::Done(_) if fs.op_ending() => Look::Pending {
+                start: false,
+                refresh: false,
+            },
+            look => look,
+        });
     let (start, refresh) = match found.unwrap_or(Look::Done(WaitOutcome::Lost)) {
         Look::Done(outcome) => return Some(outcome),
         Look::Pending { start, refresh } => (start, refresh),

@@ -19,7 +19,7 @@ use tierstore_fetch_api::ids::{Class, PackRoot};
 use tierstore_fetch_api::upstream::{Located, Location};
 
 use crate::engine::{Armed, Inner, State};
-use crate::fill::{Fill, FillSched, Phase, Resolved, Resolving};
+use crate::fill::{Fill, FillHold, FillSched, Phase, Resolved, Resolving};
 use crate::plan::{CELL_BYTES, PlanInput, plan};
 use crate::stats::TimerKind;
 
@@ -41,6 +41,9 @@ pub(crate) fn resolving(inner: &Arc<Inner>, fs: &mut FillSched) -> Resolving {
             // nothing is wanted of it.
             let class = fs.wants.values().map(|w| w.class).min();
             let class = class.unwrap_or(Class::Background);
+            // A new life of a lost fill holds its entry again from here, under the engine's
+            // lock (the first life holds it from its open, `locate`).
+            fs.fill.hold_entry();
             let task = inner.rt.spawn(run(inner.clone(), fs.fill.clone(), class));
             async move { task.await.unwrap_or(Resolved::Failed) }
                 .boxed()
@@ -65,11 +68,17 @@ async fn run(inner: Arc<Inner>, fill: Arc<Fill>, class: Class) -> Resolved {
     // A resolving fill is not forgotten (`resolving` is set until here).
     let resolved = st.fills.get_mut(&fill.seq).map_or(Resolved::Failed, |fs| {
         fs.resolving = None;
+        // The ops that asked this `LOCATE` again go on if it found the pack; else they end
+        // without fetching more, and a waiter's answer waits for them (`FillSched::op_ending`).
+        let asked = std::mem::take(&mut fs.relocating);
         let resolved = match found {
             Found::At(location) => accept(&inner, fs, location, part_size),
             Found::Lost => Resolved::Lost,
             Found::Failed => Resolved::Failed,
         };
+        if resolved != Resolved::Found {
+            fs.ending.extend(asked);
+        }
         match resolved {
             Resolved::Found => {
                 fs.phase = Phase::Ready;
@@ -82,6 +91,13 @@ async fn run(inner: Arc<Inner>, fill: Arc<Fill>, class: Class) -> Resolved {
             }
             Resolved::Lost => {
                 lose(fs);
+                // With no op in flight nothing more is fetched into the entry: the fill holds it
+                // no longer, and its waiters are told `lost` with it unheld. An op of the earlier
+                // life may still publish cells it fetched (its publishes settle before it leaves
+                // `ops`), so otherwise `retire` lets go once the last one ends.
+                if fs.ops.is_empty() {
+                    fs.fill.set_hold(None);
+                }
                 stats.packs_lost += 1;
                 lost_ttl(&inner, &fill, fs.life);
             }
@@ -108,9 +124,12 @@ async fn locate(inner: &Arc<Inner>, fill: &Arc<Fill>, class: Class) -> Found {
             pack: fill.spec.id.clone(),
             size: fill.spec.size,
         };
-        match tokio::task::spawn_blocking(move || store.open(&spec)).await {
-            Ok(Ok(entry)) => {
+        // Held at once, in the open's own task: a removal finds the entry held from then on.
+        let open = move || store.open(&spec).map(|e| (FillHold::of(e.clone()), e));
+        match tokio::task::spawn_blocking(open).await {
+            Ok(Ok((hold, entry))) => {
                 // The entry is set once per fill: only the first resolve gets here.
+                fill.set_hold(Some(hold));
                 let _ = fill.entry.set(entry);
             }
             _ => return Found::Failed,

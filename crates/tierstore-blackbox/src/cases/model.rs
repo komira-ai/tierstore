@@ -28,11 +28,12 @@ use std::time::Duration;
 use objstore_s3::s3::fake::Serving;
 use tierstore_trees_api::provider::v1::Source;
 
+use super::cluster_model::ClusterModel;
 use super::during_model::LoadModel;
 use crate::job::{CONTAINER_IDS, Job, Seen, Stat};
 use crate::metrics::{Bounded, Gauges};
 use crate::provider::{Code, Refusal};
-use crate::rig::{Rig, Switch};
+use crate::rig::{Call, Reply, Rig, Switch, Target};
 use crate::tree::{Tree, TreeFault};
 
 use super::documented;
@@ -185,6 +186,8 @@ pub(crate) struct Model {
     pub(crate) switches_made: Vec<(Switch, Duration, Duration)>,
     /// The load on the mount and its switches (`during_model`).
     pub(crate) load: LoadModel,
+    /// The nodes and the upstream of the cases of write-behind ownership (`cluster_model`).
+    pub(crate) cluster: ClusterModel,
 }
 
 impl Model {
@@ -255,6 +258,7 @@ impl Model {
             switched: BTreeSet::new(),
             switches_made: Vec::new(),
             load: LoadModel::default(),
+            cluster: ClusterModel::default(),
         }
     }
 
@@ -515,6 +519,7 @@ impl Rig for Model {
         if matches!(serving, Serving::Stalled { .. }) && self.load.reads_cold() {
             self.stall_unreached = true;
         }
+        self.cluster.serving(&serving);
         if !(self.failing_sticks && serving == Serving::All) {
             self.serving = serving;
         }
@@ -527,12 +532,19 @@ impl Rig for Model {
         let cold = self.load.reads_cold()
             && matches!(self.serving, Serving::Stalled { .. })
             && !self.stall_unreached;
-        Ok(self.stalled + u64::from(cold))
+        let held = self.cluster.held.len() as u64;
+        Ok(self.stalled + u64::from(cold) + held)
     }
 
     async fn requests_of(&mut self, key: &str) -> Result<u64, String> {
         self.rig("requests_of")?;
         Ok(self.requests.get(key).copied().unwrap_or_default())
+    }
+
+    async fn call(&mut self, target: Target, call: &Call) -> Result<Reply, String> {
+        self.rig("call")?;
+        self.calls.push(format!("{} {}", call.method, call.path));
+        self.cluster.call(target, call)
     }
 
     fn mountpoint(&self) -> PathBuf {

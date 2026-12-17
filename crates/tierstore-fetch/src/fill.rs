@@ -2,15 +2,21 @@
 //! scheduling state the engine keeps under its lock ([`FillSched`]): who wants which cells at
 //! which class and rank, the plan, which op owns which claimed cell, the location and the pinned
 //! generation, failures for waiters, and the fill's phase.
+//!
+//! A fill holds its pack's entry ([`FillHold`], `docs/design/resource-budgets.md`, 5a.3) from the
+//! open of the entry until the engine forgets the fill, or, for a lost pack, until no part of the
+//! fill is in flight (nothing more is fetched into it then), and again from each new life's
+//! resolve, so no removal of the cache takes the entry of a pack being filled, though no session
+//! holds it.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use futures::future::{BoxFuture, Shared};
 use tierstore_fetch_api::cell::CellState;
 use tierstore_fetch_api::engine::PackSpec;
 use tierstore_fetch_api::entry::{Entry, StateView};
-use tierstore_fetch_api::ids::{Class, ClientId, PackRoot, Rank};
+use tierstore_fetch_api::ids::{CellRun, Class, ClientId, HolderId, PackRoot, Rank};
 use tierstore_fetch_api::upstream::{Location, Source};
 use tierstore_format::ids::Generation;
 use tokio::sync::watch;
@@ -26,6 +32,29 @@ use crate::wants::WantBook;
 /// without it, the id is a piece index.
 pub(crate) const SUB_ITEM: u64 = 1 << 32;
 
+/// The holder a fill holds its entry under: apart from the holders of the read path, whose
+/// sessions count up from 2^32 and whose S3 front is 1.
+pub(crate) const FILL_HOLDER: HolderId = HolderId(u64::MAX);
+
+/// A fill's hold of its entry under [`FILL_HOLDER`], released when it is dropped. The hold is
+/// counted per holder, so two fills of one pack (one forgotten while its last task ends) each hold
+/// and release once, and every other holder's holds stay.
+pub(crate) struct FillHold(Arc<dyn Entry>);
+
+impl FillHold {
+    /// A hold of `entry`.
+    pub(crate) fn of(entry: Arc<dyn Entry>) -> Self {
+        entry.hold(FILL_HOLDER);
+        Self(entry)
+    }
+}
+
+impl Drop for FillHold {
+    fn drop(&mut self) {
+        self.0.release(FILL_HOLDER);
+    }
+}
+
 /// The part of a fill every task holds.
 pub(crate) struct Fill {
     /// The fill's sequence number: its key in the engine's state.
@@ -36,6 +65,9 @@ pub(crate) struct Fill {
     pub cells: u32,
     /// The entry, once opened.
     pub entry: OnceLock<Arc<dyn Entry>>,
+    /// The fill's hold of its entry, from the open until the engine forgets the fill or the lost
+    /// fill has no part in flight.
+    hold: Mutex<Option<FillHold>>,
     /// Bumped on every change a waiter may be waiting for.
     pub changed: watch::Sender<u64>,
 }
@@ -47,8 +79,27 @@ impl Fill {
             spec,
             cells,
             entry: OnceLock::new(),
+            hold: Mutex::new(None),
             changed: watch::Sender::new(0),
         }
+    }
+
+    /// Sets the fill's hold of its entry to `hold` (none: released).
+    pub(crate) fn set_hold(&self, hold: Option<FillHold>) {
+        let old = std::mem::replace(
+            &mut *self.hold.lock().unwrap_or_else(PoisonError::into_inner),
+            hold,
+        );
+        drop(old);
+    }
+
+    /// Holds the entry, once opened, if the fill does not hold it already (a new life of a lost
+    /// fill). A hold already there is kept: the second hold taken here is given back at once,
+    /// and holds are counted per holder, so the entry stays held once.
+    pub(crate) fn hold_entry(&self) {
+        let mut hold = self.hold.lock().unwrap_or_else(PoisonError::into_inner);
+        let fresh = self.entry.get().cloned().map(FillHold::of);
+        *hold = hold.take().or(fresh);
     }
 
     /// Wakes the fill's waiters.
@@ -137,6 +188,11 @@ pub(crate) struct FillSched {
     pub owner: BTreeMap<u32, u64>,
     /// Ops in flight and their class.
     pub ops: BTreeMap<u64, Class>,
+    /// Ops waiting for the `LOCATE` they asked again (`op::Op::relocate`), until it is answered.
+    pub relocating: BTreeSet<u64>,
+    /// Ops that fetch nothing more and have not yet left `ops`: the `LOCATE` they asked again
+    /// lost or failed the fill, or they found no copy. What they still do waits on no fetch.
+    pub ending: BTreeSet<u64>,
     /// Items picked and waiting for a permit, and their class.
     pub dispatching: Vec<(u64, Class)>,
     /// The spans of the demand sub-ranges last queued, by first cell.
@@ -177,6 +233,8 @@ impl FillSched {
             book,
             owner: BTreeMap::new(),
             ops: BTreeMap::new(),
+            relocating: BTreeSet::new(),
+            ending: BTreeSet::new(),
             dispatching: Vec::new(),
             subs: BTreeMap::new(),
             failures: Vec::new(),
@@ -394,6 +452,28 @@ impl FillSched {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Whether an op of the fill is ending: it owns no cell (every cell it claimed is published
+    /// or failed) or it fetches nothing more (`ending`), and it has not yet left `ops`. Such an op
+    /// waits on no fetch: only for the publishes it handed over, then it ends, which retires the
+    /// fill and wakes its waiters. A wait's answer waits for it (`Engine::wait`), so the fill's
+    /// hold of its entry, when nothing else of the fill is in progress or wanted, is gone by the
+    /// answer.
+    pub(crate) fn op_ending(&self) -> bool {
+        let owning: BTreeSet<u64> = self.owner.values().copied().collect();
+        self.ops
+            .keys()
+            .any(|op| !owning.contains(op) || self.ending.contains(op))
+    }
+
+    /// Whether an op still owns a cell of `run`. For a run whose cells are all present, that is a
+    /// cell whose publish made it present but whose op has not yet heard the publish returned
+    /// (`op::published`, which wakes the waiters again): a `ready` answer waits for it, as any
+    /// answer waits for an op that is ending.
+    pub(crate) fn owns_any(&self, run: CellRun) -> bool {
+        let end = run.first.saturating_add(run.count);
+        self.owner.range(run.first..end).next().is_some()
     }
 
     /// Whether nothing of the fill is in progress or wanted, so the engine may forget it.

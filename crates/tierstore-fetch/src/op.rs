@@ -595,10 +595,13 @@ impl Op {
     fn no_copy(&self) -> End {
         let mut guard = self.inner.lock();
         let st = &mut *guard;
-        let fills = st.fills.get_mut(&self.fill.seq).into_iter();
-        for fs in fills.filter(|fs| fs.life == self.life) {
-            crate::resolve::fail_life(fs);
-            st.stats.fills_failed += 1;
+        for fs in st.fills.get_mut(&self.fill.seq).into_iter() {
+            // It fetches nothing more: a waiter's answer waits for its end.
+            fs.ending.insert(self.id);
+            if fs.life == self.life {
+                crate::resolve::fail_life(fs);
+                st.stats.fills_failed += 1;
+            }
         }
         drop(guard);
         self.fill.bump();
@@ -629,7 +632,11 @@ impl Op {
         let resolving = {
             let mut st = self.inner.lock();
             let fs = st.fills.get_mut(&self.fill.seq);
-            fs.map(|fs| crate::resolve::resolving(&self.inner, fs))
+            // Until the answer: a `LOCATE` that loses or fails the fill ends this op too.
+            fs.map(|fs| {
+                fs.relocating.insert(self.id);
+                crate::resolve::resolving(&self.inner, fs)
+            })
         };
         let resolved = OptionFuture::from(resolving).await;
         if resolved != Some(Resolved::Found) {
@@ -712,6 +719,8 @@ impl Op {
                 }
             }
             fs.ops.remove(&self.id);
+            fs.relocating.remove(&self.id);
+            fs.ending.remove(&self.id);
         }
         st.refresh(self.fill.seq, &self.inner.config);
         st.retire(self.fill.seq);

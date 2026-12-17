@@ -143,6 +143,15 @@ impl Closed {
         self.stems.contains_key(stem)
     }
 
+    /// The bytes the entry of `stem` is counted with, 0 when it is not counted.
+    pub(super) fn bytes_of(&self, stem: &Path) -> u64 {
+        self.stems
+            .get(stem)
+            .and_then(|rank| self.order.get(&(*rank, stem.to_owned())))
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// The pack of the entry of `stem`, if it is counted and its snapshot was read.
     pub(super) fn pack(&self, stem: &Path) -> Option<&PackId> {
         self.packs.get(stem)

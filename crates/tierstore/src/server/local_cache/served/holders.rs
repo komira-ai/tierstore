@@ -5,9 +5,9 @@
 //! The store keeps each hold by its holder's id alone
 //! ([`InProcStore::held_now`](tierstore_entry::inproc::InProcStore::held_now)); what an
 //! operator reads of a holder is what this process knows of it: a tree's session registers its
-//! holder here, with its tree and when its holds were taken on the trees' clock, as its mount is
-//! admitted, and unregisters it as the session ends ([`Holders`]), so the registry holds at most
-//! one record for each session. A holder the store knows and no session registered (a hold taken
+//! holder here, with its tree and when its holds were taken on the trees' clock, as its mount (or
+//! its tree read in this process) is admitted, and unregisters it as the session ends
+//! ([`Holders`]), so the registry holds at most one record for each session. A holder the store knows and no session registered (a hold taken
 //! through the store's own [`EntryStore::hold_groups`]) is of the kind `other`.
 //!
 //! Each held group is counted once, to the holder of the lowest id that holds it (the other
@@ -15,14 +15,22 @@
 //! sum to what the store charges for its holds: the account's in use, once no admission is between
 //! its grant and its hold. The list is read in one turn of the store's holds, then joined with the
 //! registry and the sources of each tree; a holder that ends between the two reads is listed
-//! with no tree. It is bounded: at most [`MOST_HOLDERS`] holders, those holding the most bytes
-//! first, each with at most [`MOST_SOURCES`] of its tree's sources; what is left out is counted, the
-//! bytes of the holders left out among it, so the sum still balances. No label of `/metricz`
-//! names a holder, a tree or a source: the kinds are a fixed set ([`HolderKind`]).
+//! with no tree. It is bounded ([`Most`]): at most so many holders, those holding the most bytes
+//! first, and so many sources of their trees in all, given one to each holder in turn, its first
+//! by path, then a second to each, and so on; what is left out is counted, the bytes of the holders
+//! left out among it, so the sum still balances. The control socket's bounds are the rows that fit
+//! in the longest answer its client reads (`holders_answer.rs`). No label of `/metricz` names a
+//! holder, a tree or a source: the kinds are a fixed set ([`HolderKind`]).
+//!
+//! The list walks every open entry of the store with its locks held
+//! ([`InProcStore::held_now`](tierstore_entry::inproc::InProcStore::held_now)), which is a cost
+//! paid when an operator asks. The bytes by kind on `/metricz` are read on every scrape, so they
+//! are summed from the bytes the store keeps for each holder as the holds change
+//! ([`ServedTrees::held_by_kind`]), not from a walk.
 //!
 //! [`EntryStore::hold_groups`]: tierstore_fetch_api::entry::EntryStore::hold_groups
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::Mutex;
 
@@ -32,12 +40,11 @@ use super::{ServedTrees, lock};
 use crate::TreeDigest;
 use crate::server::provider::names::{SourceId, source_at};
 
-/// The most holders the list names; the others are counted ([`HoldersList::omitted`]).
-pub(in crate::server) const MOST_HOLDERS: usize = 1024;
-
-/// The most sources the list names for one holder; the others are counted
-/// ([`HolderRow::sources_omitted`]).
-pub(in crate::server) const MOST_SOURCES: usize = 64;
+#[path = "holders_answer.rs"]
+mod answer;
+#[cfg(test)]
+pub(in crate::server) use answer::SOURCE_ROW_MOST;
+pub(in crate::server) use answer::{Most, answer_most};
 
 /// The family of the bytes held by kind of holder.
 pub(in crate::server) const HELD_BY_KIND: &str = "tierstore_resource_held_bytes_by_kind";
@@ -46,7 +53,8 @@ pub(in crate::server) const HELD_BY_KIND: &str = "tierstore_resource_held_bytes_
 /// resource, so its series are a fixed set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::server) enum HolderKind {
-    /// A tree's session: a mount's holder, for every source of its tree.
+    /// A tree's session: a mount's holder, or a tree's read in this process, for every source of
+    /// its tree.
     Session,
     /// A holder no session registered.
     Other,
@@ -81,19 +89,11 @@ pub(in crate::server) struct Holders {
 
 impl Holders {
     /// Registers `holder`, a session's, of `tree`, whose holds are taken at `since_ms`.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        expect(dead_code, reason = "only the FUSE front's sessions hold groups")
-    )]
     pub(super) fn add(&self, holder: HolderId, tree: TreeDigest, since_ms: u64) {
         lock(&self.by_id).insert(holder, Record { tree, since_ms });
     }
 
     /// Unregisters `holder`, whose session ended.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        expect(dead_code, reason = "only the FUSE front's sessions hold groups")
-    )]
     pub(super) fn remove(&self, holder: HolderId) {
         lock(&self.by_id).remove(&holder);
     }
@@ -120,7 +120,7 @@ pub(in crate::server) struct HolderRow {
     pub kind: HolderKind,
     /// The tree of its session; none for a holder no session registered.
     pub tree: Option<TreeDigest>,
-    /// The sources of its tree, by path, at most [`MOST_SOURCES`].
+    /// Some of the sources of its tree, by path: those the list's bound of sources left it.
     pub sources: Vec<SourceRow>,
     /// The sources of its tree not named.
     pub sources_omitted: u64,
@@ -143,25 +143,10 @@ pub(in crate::server) struct HoldersList {
     pub in_use: u64,
     /// The holders, those holding the most bytes first (by id for equal bytes).
     pub holders: Vec<HolderRow>,
-    /// The holders past [`MOST_HOLDERS`], not named.
+    /// The holders past the list's bound of holders ([`Most::holders`]), not named.
     pub omitted: u64,
     /// The bytes counted to the holders not named.
     pub omitted_bytes: u64,
-}
-
-/// The bounds of a list: the holders and the sources of each it names at most.
-#[derive(Debug, Clone, Copy)]
-pub(in crate::server) struct Most {
-    pub holders: usize,
-    pub sources: usize,
-}
-
-impl Most {
-    /// The bounds the control socket lists with.
-    pub(in crate::server) const LISTED: Most = Most {
-        holders: MOST_HOLDERS,
-        sources: MOST_SOURCES,
-    };
 }
 
 impl ServedTrees {
@@ -195,22 +180,29 @@ impl ServedTrees {
         let cut = rows.split_off(most.holders.min(rows.len()));
         {
             let state = lock(&self.state);
+            // The sources each tree could name: those whose rows fit, at most the whole bound.
+            let mut named: Vec<VecDeque<SourceRow>> = Vec::new();
             for row in &mut rows {
                 let paths = row
                     .tree
                     .and_then(|tree| state.trees.get(&tree))
                     .map(|known| &known.paths);
-                let Some(paths) = paths else { continue };
-                row.sources = paths
+                let Some(paths) = paths else {
+                    named.push(VecDeque::new());
+                    continue;
+                };
+                row.sources_omitted = paths.len() as u64;
+                let fit = paths
                     .iter()
-                    .take(most.sources)
                     .map(|path| SourceRow {
                         path: path.clone(),
                         id: source_at(path),
                     })
-                    .collect();
-                row.sources_omitted = (paths.len() - row.sources.len()) as u64;
+                    .filter(SourceRow::fits)
+                    .take(most.sources);
+                named.push(fit.collect());
             }
+            deal(&mut rows, named, most.sources);
         }
         HoldersList {
             in_use: now.in_use,
@@ -221,21 +213,51 @@ impl ServedTrees {
     }
 
     /// The bytes the holds keep in use now, by kind of holder ([`HolderKind::ALL`], in order):
-    /// each held group counted once, so they sum to what the store charges.
+    /// each held group counted once, so they sum to what the store charges. What a scrape reads:
+    /// the bytes the store keeps for each holder as the holds change
+    /// ([`InProcStore::held_bytes_by_holder`](tierstore_entry::inproc::InProcStore::held_bytes_by_holder),
+    /// under the store's ledger lock alone, one number per holder), summed by the registry's kind,
+    /// with no walk of the open entries and no lock of their map.
     pub(in crate::server) fn held_by_kind(&self) -> [u64; 2] {
-        let now = self.store.held_now();
-        let records = self.holders.records();
+        let counted = self.store.held_bytes_by_holder();
         let (mut session, mut other) = (0u64, 0u64);
-        for (holder, held) in &now.by_holder {
-            let sum = if records.contains_key(holder) {
-                &mut session
-            } else {
-                &mut other
-            };
-            *sum = sum.saturating_add(held.bytes);
+        {
+            let by_id = lock(&self.holders.by_id);
+            for (holder, bytes) in &counted {
+                let sum = if by_id.contains_key(holder) {
+                    &mut session
+                } else {
+                    &mut other
+                };
+                *sum = sum.saturating_add(*bytes);
+            }
         }
         // In the order of `HolderKind::ALL`.
         [session, other]
+    }
+}
+
+/// Gives the rows `rows` their sources from `named` (the sources of each row's tree that could be
+/// named, in order), `most` in all: one to each row in turn, then a second to each, and so on,
+/// each taken from its row's count of sources left out.
+fn deal(rows: &mut [HolderRow], mut named: Vec<VecDeque<SourceRow>>, most: usize) {
+    let mut left = most;
+    loop {
+        let mut dealt = false;
+        for (row, sources) in rows.iter_mut().zip(&mut named) {
+            if left == 0 {
+                return;
+            }
+            if let Some(source) = sources.pop_front() {
+                row.sources.push(source);
+                row.sources_omitted -= 1;
+                left -= 1;
+                dealt = true;
+            }
+        }
+        if !dealt {
+            return;
+        }
     }
 }
 
