@@ -17,7 +17,8 @@
 //! Everything it makes is in a scratch directory. No assertion is about time: each wait is on the
 //! event it waits for (the node's start line once its fronts listen, the provider's socket named
 //! in the scratch directory, the mount's answer once its bind is in place, a command's end), and
-//! [`DEADLINE`] only bounds a wait that a hung program never ends.
+//! [`DEADLINE`] only bounds a wait that a hung program never ends. The waits use rustix's `event`,
+//! `fs` and `process` features, which this crate's `server` feature turns on for its tests.
 
 #![cfg(target_os = "linux")]
 #![allow(
