@@ -194,6 +194,41 @@ fn the_node_is_told_the_idle_bytes_and_the_trees_taken_out() {
     assert_eq!(line("tierstore_fs_holder_limit", "tree_spans"), "65536");
 }
 
+/// Asserts that the core's report to the node leaves out the holders the process's resource
+/// manager shows (`core/limits.rs`, `core/holders.rs`): after the idle trees are trimmed and the
+/// core reports everything it bounds, the node shows no holder row of the attachments, the bytes
+/// of the idle trees or the spans of a tree, and still shows those no resource row has: the bytes
+/// only lookups attached, the bytes of every tree, the trees in memory, the tree numbers given
+/// and the failures of the attachments.
+#[test]
+fn the_node_is_told_only_the_holders_no_resource_row_shows() {
+    let rig = attached("tfs-idle-cap-no-twice", 3);
+    let core = &rig.core;
+    for number in 1..=3 {
+        assert!(core.detach(&run_of(number)).is_some());
+    }
+    core.trees.set_idle_cap(heap_of(core, 3));
+    assert_eq!(core.trim_idle(), 2);
+    core.report_tree_lists();
+    let text = rig.node.metrics();
+    let holders: std::collections::BTreeSet<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("tierstore_fs_holder_held{mount=\"mount-1\""))
+        .filter_map(|line| line.split("holder=\"").nth(1))
+        .filter_map(|rest| rest.split('"').next())
+        .collect();
+    assert_eq!(
+        holders,
+        std::collections::BTreeSet::from([
+            "attach_failures",
+            "implicit_tree_bytes",
+            "tree_heap_bytes",
+            "tree_numbers",
+            "trees_in_memory",
+        ])
+    );
+}
+
 /// Asserts that an idle tree named within the recent window is not taken out for the bound, even at
 /// a bound of zero, and is taken out once the window has passed with no request naming it again.
 #[test]

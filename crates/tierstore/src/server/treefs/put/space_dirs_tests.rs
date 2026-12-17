@@ -150,6 +150,38 @@ fn a_new_job_directory_is_found_after_the_bound_of_finished_ones_the_kernel_neve
     assert_eq!(said(&lines), expected);
 }
 
+/// Asserts that the directories let go of are shown once, as the record's resource row, and
+/// never as a refusal: after 32 jobs past a bound of 8 have had 60 directories let go of (as in
+/// the test above), the node shows no `put_dirs_let_go` holder row, whose `refused_total` counted
+/// every directory let go of though none was refused, while the process's resource manager shows
+/// the 60 the record holds of `let_go_record` against its bound, and no refusal of it. The
+/// directories the kernel is told of keep their row (`put_dirs`), at the bound and with nothing
+/// refused.
+#[test]
+fn put_dirs_let_go_is_no_longer_reported_as_refused() {
+    let rig = SpaceRig::new("put-dirs-let-go-row");
+    let limits = tierstore_limits::Manager::unlimited();
+    rig.space.report_to(&limits);
+    rig.space.bound_dirs(8);
+    let space = &rig.space;
+    for job in 0..32 {
+        let dir = walk(space, &format!("cas/b/build{job}/job{job}"));
+        commit(space, dir, "out");
+        rig.rig.clock.advance(COMMITTED_TTL_MS);
+        space.sweep();
+    }
+    let dir = walk(space, "cas/b/build-new/job-new");
+    commit(space, dir, "out");
+    let text = rig.puts.metrics();
+    assert!(!text.contains("holder=\"put_dirs_let_go\""), "{text}");
+    assert_eq!(shown(&rig), (8, 8, 0));
+    let row = limits.row(tierstore_limits::Resource::LetGoRecord);
+    assert_eq!(
+        (row.held, row.budget, row.refusals),
+        (60, MOST_LET_GO as u64, 0)
+    );
+}
+
 /// Asserts that a running job's directory, held by the kernel (the root of its bind mount) with no
 /// name in it, let go of at the bound as the least recently named (with `n1`, of the room-making's
 /// batch) and still let go of after a sweep past the stage TTL (which lets go of `n2`), is
