@@ -96,28 +96,43 @@ async fn the_watch_ends_at_the_line_of_the_write_role() {
         &log,
         &format!("{DEFERRED_LINE}\n{READY_LINE}\n{ROLE_LINE}\nafter\n"),
     );
-    let seen = watch(tail, Stopwatch::start(), Duration::from_secs(600))
-        .await
-        .unwrap();
+    let seen = watch(tail, Stopwatch::start(), Duration::from_secs(600)).await;
     let lines: Vec<&str> = seen.iter().map(|seen| seen.line.as_str()).collect();
     assert_eq!(lines, [DEFERRED_LINE, READY_LINE, ROLE_LINE]);
 }
 
-/// Asserts that a watch whose node never says it took the write role fails once its reads are
-/// made, saying what it waited for and how long.
+/// Asserts that a watch whose node never says it took the write role ends once its reads are made
+/// with what the node did say, and that such a restart still prints those lines and its summary
+/// and fails saying what it waited for and how long; one that took the role passes.
 #[tokio::test]
-async fn a_watch_without_the_write_role_fails_naming_the_line() {
+async fn a_restart_without_the_write_role_prints_what_was_said_and_fails_naming_the_line() {
     let dir = TestDir::under(std::env::temp_dir(), "bench-crash-watch-none");
     let log = dir.path().join("tierstore.err");
     let tail = Tail::at_end(log.clone());
     append(&log, &format!("{READY_LINE}\n"));
-    let failed = watch(tail, Stopwatch::start(), Duration::ZERO)
-        .await
-        .unwrap_err();
+    let read = watch(tail, Stopwatch::start(), Duration::ZERO).await;
+    let lines: Vec<&str> = read.iter().map(|one| one.line.as_str()).collect();
+    assert_eq!(lines, [READY_LINE]);
+
+    let said = [seen(100, READY_LINE)];
+    let (lines, passed) = restart_lines(3, &said, Duration::from_secs(600));
     assert_eq!(
-        failed,
-        "the node did not say \"took the lock, read-write\" within 0 s of the kill"
+        lines,
+        [log_lines(3, &said), vec![summary(3, &said)]].concat()
     );
+    assert_eq!(lines.len(), 2);
+    assert_eq!(
+        passed,
+        Err(
+            "the node did not say \"took the lock, read-write\" within 600 s of the kill"
+                .to_owned()
+        )
+    );
+
+    let took = [seen(100, READY_LINE), seen(300, ROLE_LINE)];
+    let (lines, passed) = restart_lines(3, &took, Duration::from_secs(600));
+    assert_eq!(lines.len(), 3);
+    assert_eq!(passed, Ok(()));
 }
 
 /// Asserts the lines of a restart after a crash: each line of the node with the time it was read,

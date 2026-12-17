@@ -461,7 +461,7 @@ The flags, with the passthrough bench's `--objects` (32 by default), `--object-m
 
 | flag | default | meaning |
 |---|---|---|
-| `--pass <passthrough\|heap\|crash>` | `passthrough` | what the run does; the flags below `--pass` are read by `heap` alone |
+| `--pass <passthrough\|heap\|crash>` | `passthrough` | what the run does; the `--heap-*` flags and `--sample-secs` below are read by `heap` alone, the crash pass's are in its own table |
 | `--heap-minutes <n>` | 24 | how long waves are started for, from the baseline; 0 prints the baseline and the summary only |
 | `--heap-idle-secs <n>` | 15 | the rest after each wave, 1 or more |
 | `--sample-secs <n>` | 5 | the time between samples, 1 or more |

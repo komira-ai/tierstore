@@ -123,15 +123,9 @@ impl Tail {
 }
 
 /// Reads `tail` every [`POLL`] and stamps each line on `clock`, until a line says the node took
-/// the write role: every line read, that one last.
-///
-/// # Errors
-/// No line said it within `wait`: the reads made are `wait` over [`POLL`], and one more.
-pub(super) async fn watch(
-    mut tail: Tail,
-    clock: Stopwatch,
-    wait: Duration,
-) -> Result<Vec<Seen>, String> {
+/// the write role or the reads are made (`wait` over [`POLL`], and one more): every line read, a
+/// line of the write role last if one came.
+pub(super) async fn watch(mut tail: Tail, clock: Stopwatch, wait: Duration) -> Vec<Seen> {
     let reads = wait.as_millis() / POLL.as_millis() + 1;
     let mut seen = Vec::new();
     for _ in 0..reads {
@@ -141,15 +135,40 @@ pub(super) async fn watch(
             let took = line.contains(WRITE_ROLE);
             seen.push(Seen { at, line });
             if took {
-                return Ok(seen);
+                return seen;
             }
         }
         tokio::time::sleep(POLL).await;
     }
-    Err(format!(
-        "the node did not say {WRITE_ROLE:?} within {} s of the kill",
-        wait.as_secs()
-    ))
+    seen
+}
+
+/// What a restart of a cache of `objects` objects prints, from what a watch of `wait` read
+/// (`seen`): its `LOG` lines and its summary, and whether it passed, which it did when the node
+/// said it took the write role; the lines come either way, so that a restart that failed shows
+/// what the node said.
+///
+/// # Errors
+/// No line said the node took the write role within `wait`.
+pub(super) fn restart_lines(
+    objects: u32,
+    seen: &[Seen],
+    wait: Duration,
+) -> (Vec<String>, Result<(), String>) {
+    let mut lines = log_lines(objects, seen);
+    lines.push(summary(objects, seen));
+    let took = seen
+        .last()
+        .is_some_and(|last| last.line.contains(WRITE_ROLE));
+    let passed = if took {
+        Ok(())
+    } else {
+        Err(format!(
+            "the node did not say {WRITE_ROLE:?} within {} s of the kill",
+            wait.as_secs()
+        ))
+    };
+    (lines, passed)
 }
 
 /// The milliseconds of `at`, as the lines say them.
@@ -297,10 +316,9 @@ pub(super) async fn run_crash(
         let clock = Stopwatch::start();
         let (restarted, seen) = tokio::join!(live.restart(), watch(tail, clock, crash.wait));
         restarted.map_err(|why| format!("crash: the restart: {why}"))?;
-        let seen = seen.map_err(|why| format!("crash: {why}"))?;
-        let mut lines = log_lines(held, &seen);
-        lines.push(summary(held, &seen));
+        let (lines, passed) = restart_lines(held, &seen, crash.wait);
         emit(out, &lines)?;
+        passed.map_err(|why| format!("crash: {why}"))?;
         let node = node_of(live)?;
         let key = client::key(&last)?;
         client::get(&node, &key, data::seed_of(&last), crash.object_bytes)
