@@ -247,34 +247,6 @@ fn a_node_of_a_switch_has_its_port_and_its_handover_socket() {
     assert_eq!(paths.handoff, Path::new("/s/switch/handoff.sock"));
 }
 
-/// Asserts that a free port is one the system chose for a loopback listener, never 0 (which a
-/// node file would read as "any port", so that two instances could not share it). The port is
-/// not bound again here: another test running beside this one may take it once it is freed.
-#[test]
-fn a_free_port_is_one_the_system_chose() {
-    for _ in 0..2 {
-        assert_ne!(free_port().unwrap(), 0);
-    }
-}
-
-/// Whether a bind of `port` on `127.0.0.1` without `SO_REUSEADDR` is refused because the port is in
-/// use: what another program's bind of the number meets.
-fn taken(port: u16) -> bool {
-    let family = rustix::net::AddressFamily::INET;
-    let socket = rustix::net::socket(family, rustix::net::SocketType::STREAM, None).unwrap();
-    let at = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    rustix::net::bind(&socket, &at) == Err(rustix::io::Errno::ADDRINUSE)
-}
-
-/// Catches a port picked for a node (a switch's S3 port) and let go before the node binds it:
-/// another program's bind of the number in between takes it, and the node's start then fails
-/// with "address in use". The picked port is still held from other binds once it is picked.
-#[test]
-fn a_lent_port_is_held_from_other_binds_and_refuses_connections() {
-    let port = free_port().unwrap();
-    assert!(taken(port), "another bind took port {port}");
-}
-
 /// Asserts the part of a node file of the write-behind cases: the cache writes through, the
 /// outbox has its directory, a budget and the `state_prefix`, the peer keys are there for a node
 /// that has the peer channel and left out for one that has not, the cold store does the

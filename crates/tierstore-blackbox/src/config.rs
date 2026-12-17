@@ -329,17 +329,6 @@ cache  = true
     }
 }
 
-/// A free loopback port: the one a bind of port 0 was given, released. Another program may take
-/// it before the node does; a port picked once for a case is the case's.
-///
-/// # Errors
-/// The bind or the read of its address failed.
-pub(crate) fn free_port() -> Result<u16, String> {
-    let said = |why: std::io::Error| format!("a free loopback port: {why}");
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(said)?;
-    Ok(listener.local_addr().map_err(said)?.port())
-}
-
 /// Writes `text` to a new file at `path` that only its owner reads.
 fn secret(path: &Path, text: &str) -> Result<(), String> {
     std::fs::OpenOptions::new()

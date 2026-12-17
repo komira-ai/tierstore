@@ -21,37 +21,23 @@ fn waiting(address: &str, dir: &Path) -> Process {
     Process::start(command, "stand-in", dir, Duration::from_secs(30)).unwrap()
 }
 
-/// Asserts that the four ports are different, each with its gRPC port ten thousand above it, and
-/// that a port whose gRPC port is out of the range is not taken.
-#[test]
-fn the_four_ports_of_a_seaweedfs_are_different_and_have_their_grpc_ports() {
-    let ports = weed_ports().unwrap();
-    for (n, port) in ports.iter().enumerate() {
-        assert!(*port > 0 && *port <= u16::MAX - GRPC_OFFSET, "{ports:?}");
-        assert!(!ports[..n].contains(port), "{ports:?}");
-    }
-}
-
-/// Whether a bind of `port` on `127.0.0.1` without `SO_REUSEADDR` is refused because the port is in
-/// use: what another program's bind of the number meets.
-fn taken(port: u16) -> bool {
-    let family = rustix::net::AddressFamily::INET;
-    let socket = rustix::net::socket(family, rustix::net::SocketType::STREAM, None).unwrap();
-    let at = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    rustix::net::bind(&socket, &at) == Err(rustix::io::Errno::ADDRINUSE)
-}
-
-/// Catches the pick of a SeaweedFS's ports that lets each number go before `weed` binds it, so
-/// that another program's bind could take it: the four ports and their gRPC ports are still held
-/// from other binds once they are picked.
+/// Catches the old pick of a SeaweedFS's ports, which let each number go before `weed` bound it,
+/// so that another program's bind could take it: the four ports differ, each has its gRPC port
+/// ten thousand above it, and all eight are still held once they are picked (none can be held
+/// again).
 #[test]
 fn the_four_ports_of_a_seaweedfs_differ_have_their_grpc_ports_and_are_held() {
     let ports = weed_ports().unwrap();
-    for port in ports
-        .into_iter()
-        .flat_map(|port| [port, port + GRPC_OFFSET])
-    {
-        assert!(taken(port), "port {port} of {ports:?} is not held");
+    let numbers = ports.numbers;
+    for (n, port) in numbers.iter().enumerate() {
+        assert!(*port > 0 && *port <= u16::MAX - GRPC_OFFSET, "{numbers:?}");
+        assert!(!numbers[..n].contains(port), "{numbers:?}");
+    }
+    let held: Vec<u16> = ports.held.iter().map(Lent::port).collect();
+    let both = |port: u16| [port, port + GRPC_OFFSET];
+    assert_eq!(held, numbers.into_iter().flat_map(both).collect::<Vec<_>>());
+    for port in held {
+        assert!(Lent::at(port).is_err(), "port {port} is not held");
     }
 }
 
@@ -60,7 +46,13 @@ fn the_four_ports_of_a_seaweedfs_differ_have_their_grpc_ports_and_are_held() {
 /// as it said.
 #[test]
 fn a_port_whose_grpc_port_is_out_of_range_is_never_taken() {
-    let tried = weed_ports_from(&mut || Ok(u16::MAX)).unwrap_err();
+    let above = u16::MAX - GRPC_OFFSET + 1;
+    let mut high = || {
+        (above..=u16::MAX)
+            .find_map(|port| Lent::at(port).ok())
+            .ok_or_else(|| "no high port".to_owned())
+    };
+    let tried = weed_ports_from(&mut high).unwrap_err();
     assert_eq!(
         tried,
         "no loopback port below 55535 whose gRPC port 10000 above is free, in 64 tries"
@@ -69,13 +61,23 @@ fn a_port_whose_grpc_port_is_out_of_range_is_never_taken() {
     assert_eq!(failed, "no port");
 }
 
-/// Asserts that a port the source gives twice is taken once, the next one in its place.
+/// Asserts that a port whose gRPC port another holds is not taken, the next one the source gives
+/// in its place. The pair is found by holding numbers in turn until both of a pair can be held:
+/// a number another program has is skipped, and nothing listens on any of them.
 #[test]
-fn a_port_given_twice_is_taken_once() {
-    let free = weed_ports().unwrap();
-    let mut given = [free[0], free[0], free[1], free[2], free[3]].into_iter();
-    let ports = weed_ports_from(&mut || given.next().ok_or_else(|| "no more".to_owned()));
-    assert_eq!(ports, Ok(free));
+fn a_port_whose_grpc_port_is_held_is_not_taken() {
+    let (port, grpc) = (1024..=u16::MAX - GRPC_OFFSET)
+        .find_map(|port| {
+            let grpc = Lent::at(port + GRPC_OFFSET).ok()?;
+            Some((Lent::at(port).ok()?, grpc))
+        })
+        .unwrap();
+    let blocked = port.port();
+    let mut first = Some(port);
+    let mut next = || first.take().map_or_else(Lent::new, Ok);
+    let ports = weed_ports_from(&mut next).unwrap();
+    assert!(!ports.numbers.contains(&blocked), "{:?}", ports.numbers);
+    drop(grpc);
 }
 
 /// Asserts that the identities file names the upstream's key and the five actions of the

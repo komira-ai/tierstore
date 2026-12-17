@@ -15,6 +15,7 @@ use objstore_s3::{ObjectKey, ObjectStore};
 use rustls::pki_types::ServerName;
 use tierstore::server::Drained;
 use tierstore::server::cli::{Addresses, run_serving};
+use tierstore_testkit::port::Lent;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::oneshot;
@@ -265,10 +266,14 @@ async fn blob_spanning_the_settle(tls: bool) {
     } else {
         "oci-drain-blob"
     });
+    // Lent until the drain has ended: `settled` waits for a refusal on this number, which a
+    // test binding port 0 must not be able to take in the meantime.
+    let lent = Lent::new();
+    let at = lent.addr().to_string();
     let flags = if tls {
-        files.flags(true)
+        files.tls_at(&at)
     } else {
-        files.plain("127.0.0.1:0")
+        files.plain(&at)
     };
     let mut running = Running::start(flags, "200ms").await;
     // Larger than the server's send buffer and the client's receive buffer, so that the answer is
@@ -334,6 +339,7 @@ async fn blob_spanning_the_settle(tls: bool) {
     assert!(after.is_empty() || answered, "tls {tls}: {after}");
     drop(stream);
     assert_eq!(running.drained().await, Drained { abandoned: 0 });
+    drop(lent);
 }
 
 /// A byte stream of either kind, TLS or a bare socket.
@@ -353,7 +359,9 @@ async fn a_request_begun_before_the_settle_ended_is_answered() {
 
 async fn a_request_begun_before_the_settle_ended_is_answered_here() {
     let files = files("oci-drain-split-head");
-    let mut running = Running::start(files.plain("127.0.0.1:0"), "200ms").await;
+    // Lent until the drain has ended: `settled` waits for a refusal on this number.
+    let lent = Lent::new();
+    let mut running = Running::start(files.plain(&lent.addr().to_string()), "200ms").await;
     let mut tcp = TcpStream::connect(running.oci()).await.expect("connected");
     let (first, second) = PING.split_at(PING.len() / 2);
     tcp.write_all(first).await.expect("sent");
@@ -368,6 +376,7 @@ async fn a_request_begun_before_the_settle_ended_is_answered_here() {
     assert!(end.is_ok(), "the connection was reset: {end:?}");
     drop(tcp);
     assert_eq!(running.drained().await, Drained { abandoned: 0 });
+    drop(lent);
 }
 
 /// Asserts that the drain deadline cuts a lingering connection too, and counts it: with a header

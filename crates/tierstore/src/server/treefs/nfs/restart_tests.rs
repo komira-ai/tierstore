@@ -34,11 +34,14 @@ async fn lookup(client: &mut Client, dir: &[u8], name: &str) -> Vec<u8> {
     Dec::new(&body).opaque()
 }
 
-/// Starts over a fake mount command that has not mounted anything, in the boot `epoch`: the
-/// running process, the address it serves on, and a client that has the handle of the root.
+/// Starts over a fake mount command that has not mounted anything, in the boot `epoch`, serving on
+/// the lent port `lent` (which the caller keeps until its last check of the address, so that no
+/// other test takes the number between a stop and the check that nothing listens): the running
+/// process, the address it serves on, and a client that has the handle of the root.
 async fn started(
     rig: &Rig,
     epoch: u32,
+    lent: &Lent,
 ) -> (
     Running,
     SocketAddr,
@@ -47,8 +50,12 @@ async fn started(
     std::sync::Arc<Recorder>,
 ) {
     let runner = Recorder::new(true);
+    let at_lent = NfsSettings {
+        listen: lent.addr(),
+        ..loopback()
+    };
     let running = Running::start(
-        (&settings(rig, loopback()), &rig.calls()),
+        (&settings(rig, at_lent), &rig.calls()),
         runner.clone(),
         euid(),
         None,
@@ -84,7 +91,8 @@ async fn attrs_and_bytes(client: &mut Client, handle: &[u8]) -> ((u32, Vec<u8>),
 #[tokio::test]
 async fn handles_issued_before_a_restart_are_answered_after_it_with_the_same_entries() {
     let (rig, digest) = attached("nfs-restart-handles");
-    let (first, address, mut client, root, _) = started(&rig, EPOCH).await;
+    let one = Lent::new();
+    let (first, address, mut client, root, _) = started(&rig, EPOCH, &one).await;
     let tool = tool_of(&mut client, &root, &digest).await;
     let before = attrs_and_bytes(&mut client, &tool).await;
     assert_eq!(before.0.0, 0);
@@ -92,7 +100,8 @@ async fn handles_issued_before_a_restart_are_answered_after_it_with_the_same_ent
     first.leave(Leaving::Signal).await.unwrap();
     closed(address).await;
 
-    let (second, _, mut again, new_root, _) = started(&rig, EPOCH).await;
+    let two = Lent::new();
+    let (second, _, mut again, new_root, _) = started(&rig, EPOCH, &two).await;
     assert_eq!(new_root, root, "the root's handle is the same");
     assert_eq!(attrs_and_bytes(&mut again, &tool).await, before);
     assert_eq!(tool_of(&mut again, &root, &digest).await, tool);
@@ -105,13 +114,15 @@ async fn handles_issued_before_a_restart_are_answered_after_it_with_the_same_ent
 #[tokio::test]
 async fn a_handle_of_another_mount_id_is_stale() {
     let (rig, digest) = attached("nfs-restart-stale");
-    let (first, address, mut client, root, _) = started(&rig, EPOCH).await;
+    let one = Lent::new();
+    let (first, address, mut client, root, _) = started(&rig, EPOCH, &one).await;
     let tool = tool_of(&mut client, &root, &digest).await;
     drop(client);
     first.leave(Leaving::Signal).await.unwrap();
     closed(address).await;
 
-    let (second, _, mut again, new_root, _) = started(&rig, EPOCH + 1).await;
+    let two = Lent::new();
+    let (second, _, mut again, new_root, _) = started(&rig, EPOCH + 1, &two).await;
     assert_ne!(new_root, root);
     let (code, _) = call(&mut again, GETATTR, Enc::default().opaque(&tool)).await;
     assert_eq!(code, 70);
@@ -139,7 +150,8 @@ async fn a_handle_of_another_mount_id_is_stale() {
 async fn the_table_of_tree_numbers_is_reopened_not_recreated_when_it_matches() {
     let (rig, digest) = attached("nfs-restart-table");
     held_restore(&rig);
-    let (first, address, mut client, root, _) = started(&rig, EPOCH).await;
+    let one = Lent::new();
+    let (first, address, mut client, root, _) = started(&rig, EPOCH, &one).await;
     let core = std::sync::Arc::clone(&first._setup.core);
     let tool = tool_of(&mut client, &root, &digest).await;
     assert!(core.is_restoring(), "the first start's restore is held");
@@ -155,7 +167,8 @@ async fn the_table_of_tree_numbers_is_reopened_not_recreated_when_it_matches() {
     closed(address).await;
     std::fs::remove_file(rig.runtime.join("attachments")).unwrap();
 
-    let (second, address, mut again, _, _) = started(&rig, EPOCH).await;
+    let two = Lent::new();
+    let (second, address, mut again, _, _) = started(&rig, EPOCH, &two).await;
     assert!(second._setup.reopened);
     assert!(second._setup.core.attachments().is_empty());
     assert_eq!(attrs_and_bytes(&mut again, &tool).await.1.0, 0);
@@ -163,7 +176,8 @@ async fn the_table_of_tree_numbers_is_reopened_not_recreated_when_it_matches() {
     second.leave(Leaving::Signal).await.unwrap();
     closed(address).await;
 
-    let (third, _, _, _, _) = started(&rig, EPOCH + 1).await;
+    let three = Lent::new();
+    let (third, _, _, _, _) = started(&rig, EPOCH + 1, &three).await;
     assert!(!third._setup.reopened);
     third.leave(Leaving::Signal).await.unwrap();
 }
@@ -192,7 +206,8 @@ fn held_restore(rig: &Rig) {
 #[tokio::test]
 async fn a_resent_lookup_or_read_after_restart_is_answered_identically() {
     let (rig, digest) = attached("nfs-restart-resent");
-    let (first, address, mut client, root, _) = started(&rig, EPOCH).await;
+    let one = Lent::new();
+    let (first, address, mut client, root, _) = started(&rig, EPOCH, &one).await;
     let trees = lookup(&mut client, &root, "trees").await;
     let tree = lookup(&mut client, &trees, &digest).await;
     let bin = lookup(&mut client, &tree, "bin").await;
@@ -210,7 +225,8 @@ async fn a_resent_lookup_or_read_after_restart_is_answered_identically() {
     first.leave(Leaving::Signal).await.unwrap();
     closed(address).await;
 
-    let (second, _, mut again, _, _) = started(&rig, EPOCH).await;
+    let two = Lent::new();
+    let (second, _, mut again, _, _) = started(&rig, EPOCH, &two).await;
     assert_eq!(call(&mut again, LOOKUP, lookup_args()).await, first_lookup);
     let resent = call(&mut again, READ, Enc::default().opaque(&tool).u64(2).u32(5)).await;
     assert_eq!(resent, first_read);
@@ -223,13 +239,15 @@ async fn a_resent_lookup_or_read_after_restart_is_answered_identically() {
 #[tokio::test]
 async fn attachments_are_restored_on_restart() {
     let (rig, digest) = attached("nfs-restart-pins");
-    let (first, address, client, _, _) = started(&rig, EPOCH).await;
+    let one = Lent::new();
+    let (first, address, client, _, _) = started(&rig, EPOCH, &one).await;
     drop(client);
     first._setup.core.settled().unwrap();
     first.leave(Leaving::Signal).await.unwrap();
     closed(address).await;
 
-    let (second, _, client, _, _) = started(&rig, EPOCH).await;
+    let two = Lent::new();
+    let (second, _, client, _, _) = started(&rig, EPOCH, &two).await;
     drop(client);
     let attached: Vec<String> = second
         ._setup

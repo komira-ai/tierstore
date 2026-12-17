@@ -211,11 +211,13 @@ fn loopback(port: u16) -> SocketAddr {
 /// Asserts the start of a cache node whose file has an `fs` interface, as macOS serves it: the
 /// export is mounted, as the user of the process, before the fronts serve (the runner had run the
 /// listing and the mount when the node said it served), the export answers a client's mount and
-/// GETATTR, S3 serves beside it, and a stop unmounts.
+/// GETATTR, S3 serves beside it, and a stop unmounts. The NFS front serves on a lent port, held
+/// until the check that nothing answers there after the stop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_start_on_macos_serves_the_fs_interface_over_nfs_from_the_nodes_cache() {
     let node = NfsNode::new("nfs-one-start");
-    let settings = node.settings("127.0.0.1:0", "127.0.0.1:0");
+    let lent = Lent::new();
+    let settings = node.settings("127.0.0.1:0", &lent.addr().to_string());
     let runner = Recorder::new(true);
     let system = node.service(&settings, &runner, handle);
     let mut started = start(
@@ -793,12 +795,18 @@ async fn a_start_whose_mount_fails_is_not_ready_without_a_watch() {
 
 /// Asserts that a start that fails after the NFS front serves (its S3 address is taken) leaves the
 /// mount it made where it is, says so, and ends the serving: the next start finds it and serves it
-/// on the same address. Catches a failed start that unmounts under the jobs that hold the mount.
+/// on the same address. The NFS front serves on a lent port, held until the check that nothing
+/// answers there after the failed start. Catches a failed start that unmounts under the jobs that
+/// hold the mount.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_start_whose_s3_address_is_taken_leaves_the_mount_it_made() {
     let node = NfsNode::new("nfs-one-taken");
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let settings = node.settings(&taken.local_addr().unwrap().to_string(), "127.0.0.1:0");
+    let lent = Lent::new();
+    let settings = node.settings(
+        &taken.local_addr().unwrap().to_string(),
+        &lent.addr().to_string(),
+    );
     let runner = Recorder::new(true);
     let system = node.service(&settings, &runner, handle);
     let log = Logged::default();

@@ -51,6 +51,8 @@ mod manager;
 pub mod metrics;
 #[cfg(target_os = "linux")]
 pub mod os;
+#[cfg(target_os = "linux")]
+mod port;
 pub mod provider;
 #[cfg(target_os = "linux")]
 pub mod rig;

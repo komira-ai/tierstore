@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use tierstore_testkit::port::Lent;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 
@@ -132,7 +133,10 @@ async fn a_connection_is_closed_when_its_lifetime_ends() {
 /// none cut.
 #[tokio::test]
 async fn a_stop_closes_idle_connections_and_the_socket() {
-    let rig = Rig::start().await;
+    // Lent until the last connection below: after the stop the number is free to be taken by
+    // a bind of port 0, and the refusal is asserted on it.
+    let lent = Lent::new();
+    let rig = Rig::start_at(lent.addr()).await;
     let (addr, connector) = (rig.addr, rig.connector.clone());
     let mut conn = rig.conn().await;
     // The connection has been served, so the listener has it.
@@ -143,6 +147,7 @@ async fn a_stop_closes_idle_connections_and_the_socket() {
     drop(conn);
     assert_eq!(stopping.await.expect("the stop ended"), 0);
     assert!(Conn::open(addr, &connector).await.is_err());
+    drop(lent);
 }
 
 /// Asserts that a stop with a response still being sent, and a client that is not reading it,
