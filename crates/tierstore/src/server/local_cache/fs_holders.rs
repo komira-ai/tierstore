@@ -1,9 +1,8 @@
 //! What the file system's core tells the cache of the holders it bounds by a count, for the cache's
 //! `/metricz`: the threads of the control socket's connections and of the commits of renames,
-//! the failures a tree keeps for its attachments, the attachments of runs, the
-//! trees in memory and the tree numbers given (`server/treefs/core/holders.rs`,
-//! `server/treefs/core/idle_cap.rs`), and the tables of the put directory
-//! (`server/treefs/put/bounds.rs`).
+//! the failures a tree keeps for its attachments, the trees in memory and the tree numbers given
+//! (`server/treefs/core/holders.rs`, `server/treefs/core/idle_cap.rs`), and the tables of the put
+//! directory (`server/treefs/put/bounds.rs`).
 //!
 //! The core reports one [`HolderReport`] whenever a holder's count or its refusals change:
 //!
@@ -12,7 +11,7 @@
 //! - `holder`: which holder;
 //! - `held`: how many it holds now, and `limit`: the most it holds;
 //! - `refused`: since that process started, how many it did not take (a failure counted
-//!   and not kept, an attach refused; the control connections and the commits of
+//!   and not kept; the control connections and the commits of
 //!   renames wait at their bound instead, so theirs stays 0): a running total, so that a report that
 //!   was lost loses nothing the next one carries.
 //!
@@ -39,15 +38,8 @@ const REFUSED: &str = "tierstore_fs_holder_refused_total";
 pub(in crate::server) enum Holder {
     /// The failures a tree keeps for its attachments (`server/treefs/attach.rs`).
     AttachFailures,
-    /// The attachments of runs, a tree each, that the mount keeps: `refused` counts the attaches
-    /// refused at the limit (`server/treefs/attach.rs`).
-    Attachments,
     /// The connections the control socket serves, a thread each (`server/treefs/control.rs`).
     ControlConnections,
-    /// The bytes of the trees in memory that no run holds, those only a lookup attached included:
-    /// `refused` counts the trees taken out of memory for the bound
-    /// (`server/treefs/core/idle_cap.rs`).
-    IdleTreeBytes,
     /// The bytes of the idle trees that only a lookup attached, which the bound of the idle trees
     /// counts: `refused` counts the trees taken out of memory with their attachment ended
     /// (`server/treefs/core/idle_cap.rs`).
@@ -60,10 +52,6 @@ pub(in crate::server) enum Holder {
     /// The directories the put directory told the kernel of, `refused` counting the new ones it
     /// did not tell of (`server/treefs/put/bounds.rs`).
     PutDirs,
-    /// The directories the put directory let go of while the kernel may hold them and keeps a
-    /// record of, so that a request by number tells of them again; `refused` counting every
-    /// directory let go of (`server/treefs/put/let_go.rs`).
-    PutDirsLetGo,
     /// The most entries one listing call of the put directory gave, `refused` counting the calls
     /// that stopped at the limit (`server/treefs/put/bounds.rs`).
     PutReaddirItems,
@@ -76,9 +64,6 @@ pub(in crate::server) enum Holder {
     /// The tree numbers the table has given, against the numbers there are: none is taken back,
     /// for a number is an inode number the kernel may hold (`server/treefs/table.rs`).
     TreeNumbers,
-    /// The most spans one tree in memory keeps, `refused` counting those not kept
-    /// (`server/treefs/core/loaded.rs`).
-    TreeSpans,
     /// The trees in memory, which no limit holds (`limit` 0)
     /// (`server/treefs/core/idle_cap.rs`).
     TreesInMemory,
@@ -89,19 +74,15 @@ impl Holder {
     pub(in crate::server) fn label(self) -> &'static str {
         match self {
             Self::AttachFailures => "attach_failures",
-            Self::Attachments => "attachments",
             Self::ControlConnections => "control_connections",
-            Self::IdleTreeBytes => "idle_tree_bytes",
             Self::ImplicitTreeBytes => "implicit_tree_bytes",
             Self::PutCommits => "put_commits",
             Self::PutCommitted => "put_committed",
             Self::PutDirs => "put_dirs",
-            Self::PutDirsLetGo => "put_dirs_let_go",
             Self::PutReaddirItems => "put_readdir_items",
             Self::PutStaged => "put_staged",
             Self::TreeHeapBytes => "tree_heap_bytes",
             Self::TreeNumbers => "tree_numbers",
-            Self::TreeSpans => "tree_spans",
             Self::TreesInMemory => "trees_in_memory",
         }
     }

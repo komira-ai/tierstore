@@ -12,7 +12,6 @@ use http_body_util::Full;
 use hyper::{Request, StatusCode};
 
 use super::docs_tests::metrics_in;
-use super::local_cache::ProviderLimits;
 use super::local_cache::large::testing::cache_with_large;
 use super::oci::OciMetrics;
 use super::outbox::files::{DirLaneFiles, LaneFiles};
@@ -25,6 +24,41 @@ use tierstore_limits::{Manager, Resource};
 
 /// The page, as the crate ships it.
 const PAGE: &str = include_str!("../../docs/metrics.md");
+
+/// The families the resource manager's rows show now, each with the `resource` whose rows of
+/// `tierstore_resource_*` replaced it: a family here must be neither rendered nor documented.
+const RETIRED: &[(&str, &str)] = &[
+    ("tierstore_cache_entries_open", "descriptors"),
+    ("tierstore_cache_entries_open_limit", "descriptors"),
+    ("tierstore_cache_entries_open_refused_total", "descriptors"),
+    ("tierstore_oci_detached_in_flight", "detached_slots"),
+    ("tierstore_oci_detached_refused_total", "detached_slots"),
+    ("tierstore_provider_prepare_refused_total", "sources"),
+    ("tierstore_provider_sources", "sources"),
+    ("tierstore_provider_sources_limit", "sources"),
+    ("tierstore_s3_connections_limit", "front_connections"),
+    ("tierstore_s3_connections_open", "front_connections"),
+    ("tierstore_s3_detached_in_flight", "detached_slots"),
+    ("tierstore_s3_detached_refused_total", "detached_slots"),
+    ("tierstore_s3_reads_in_flight", "concurrent_read_bytes"),
+    ("tierstore_s3_reads_limit", "concurrent_read_bytes"),
+    ("tierstore_s3_reads_refused_total", "concurrent_read_bytes"),
+];
+
+/// The pages of the crate that name series of `/metricz`, as the crate ships them.
+const PAGES: &[(&str, &str)] = &[
+    (
+        "configuration.md",
+        include_str!("../../docs/configuration.md"),
+    ),
+    ("limits.md", include_str!("../../docs/limits.md")),
+    ("metrics.md", PAGE),
+    ("operations.md", include_str!("../../docs/operations.md")),
+    (
+        "troubleshooting.md",
+        include_str!("../../docs/troubleshooting.md"),
+    ),
+];
 
 /// The families of a `/metricz` text: the name of each `# TYPE` line and of each sample.
 fn families(metricz: &str) -> BTreeSet<String> {
@@ -59,7 +93,7 @@ fn drift(page: &str, metricz: &str) -> Vec<String> {
 }
 
 /// The `/metricz` of a server with a proxy, the OCI front and a local cache with its path of large
-/// objects and an outbox, whose mount provider has said its bounds, started from a file (so it
+/// objects and an outbox, started from a file (so it
 /// shows the file's digest), with the lanes of the blocking calls of a process and the manager of
 /// its resources.
 async fn every_block() -> String {
@@ -79,10 +113,6 @@ async fn every_block() -> String {
         Manager::unlimited(),
     );
     assert!(cache.cache.attach_outbox(Arc::new(outbox.unwrap())));
-    cache
-        .cache
-        .preparations()
-        .set_limits(ProviderLimits { sources: 16_384 });
     let rig = Rig::with(1 << 20, |config| {
         config.oci_metrics = Some(Arc::new(OciMetrics::default()));
         config.cache = Some(cache.cache.clone());
@@ -132,6 +162,54 @@ async fn the_metrics_page_names_exactly_the_families_of_metricz() {
         assert!(families(&metricz).contains(block), "{metricz}");
     }
     assert_eq!(drift(PAGE, &metricz), Vec::<String>::new());
+}
+
+/// Asserts that the pages name exactly the families `/metricz` renders, and that none of the
+/// families the resource manager's rows replaced is among them: no retired family is rendered by
+/// a node with every source, and no page of the crate names one, in a table, in prose or in
+/// PromQL. It fails while a retired family is still a constant the server writes or a name a page
+/// keeps.
+#[tokio::test]
+async fn metrics_docs_list_exactly_the_families_the_server_renders() {
+    let metricz = every_block().await;
+    let shown = families(&metricz);
+    let mut left = Vec::new();
+    for (family, _) in RETIRED {
+        if shown.contains(*family) {
+            left.push(format!("/metricz shows {family}"));
+        }
+        for (page, text) in PAGES {
+            if metrics_in(text).iter().any(|name| name == family) {
+                left.push(format!("{page} names {family}"));
+            }
+        }
+    }
+    assert_eq!(left, Vec::<String>::new());
+    assert_eq!(drift(PAGE, &metricz), Vec::<String>::new());
+}
+
+/// Asserts that each resource the S3 front reports to the process's manager is exported once:
+/// `/metricz` of a node with every source shows the manager's row of the front's connections, of
+/// the bytes of its reads and of its detached calls, and none of the families those rows
+/// replaced, nor any other retired family beside the row that replaced it.
+#[tokio::test]
+async fn no_resource_is_exported_twice() {
+    let metricz = every_block().await;
+    let shown = families(&metricz);
+    for resource in [
+        "concurrent_read_bytes",
+        "detached_slots",
+        "front_connections",
+    ] {
+        let row = format!("\ntierstore_resource_held{{resource=\"{resource}\"}} ");
+        assert!(metricz.contains(&row), "no row of {resource}: {metricz}");
+    }
+    let twice: Vec<(&str, &str)> = RETIRED
+        .iter()
+        .filter(|(family, _)| shown.contains(*family))
+        .copied()
+        .collect();
+    assert_eq!(twice, Vec::<(&str, &str)>::new());
 }
 
 /// Asserts that the comparison finds each kind of drift and nothing else: a name only the page

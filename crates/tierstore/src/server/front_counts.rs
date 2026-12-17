@@ -68,8 +68,6 @@ impl PutFailure {
 #[derive(Debug, Default)]
 pub(super) struct FrontCounts {
     put_failures: [AtomicU64; REASONS.len()],
-    /// The GETs refused for want of a permit of the reads (`bounds`).
-    pub(super) reads_refused: AtomicU64,
 }
 
 impl Server {

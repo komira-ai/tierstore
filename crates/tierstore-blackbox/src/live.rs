@@ -623,6 +623,14 @@ impl Live {
         )
     }
 
+    /// The standard error of the node's unit now, which each of its starts appends to.
+    #[must_use]
+    pub fn node_log(&self) -> PathBuf {
+        self.paths
+            .logs
+            .join(format!("{}.err", self.units[self.current].name))
+    }
+
     /// The first line of the node's start (its version and addresses), empty while it is not
     /// running.
     #[must_use]

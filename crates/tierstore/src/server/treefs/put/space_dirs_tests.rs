@@ -57,9 +57,13 @@ pub(super) fn shown(rig: &SpaceRig) -> (u64, u64, u64) {
     super::bounds_tests::shown(rig, "put_dirs")
 }
 
-/// The held, limit and refused values the node shows of the directories let go of.
+/// The held, budget and refusals the process's resource manager shows of the record of the
+/// directories let go of (`Resource::LetGoRecord`), read through a manager the space reports to.
 pub(super) fn shown_let_go(rig: &SpaceRig) -> (u64, u64, u64) {
-    super::bounds_tests::shown(rig, "put_dirs_let_go")
+    let limits = tierstore_limits::Manager::unlimited();
+    rig.space.report_to(&limits);
+    let row = limits.row(tierstore_limits::Resource::LetGoRecord);
+    (row.held, row.budget, row.refusals)
 }
 
 /// The directories the put directory holds now.
@@ -112,8 +116,9 @@ pub(super) fn said(lines: &testing::Warnings) -> Vec<String> {
 /// directory of a new job is still found and takes a file: each sweep that finds the table above
 /// its high mark (7 of 8) lets go of the least recently named directories that hold nothing down
 /// to its low mark (6), so a job's two directories fit below the bound, the table stays within it,
-/// nothing is refused, the node is shown each directory let go in a gauge of its own, and each
-/// sweep says how many it let go of.
+/// nothing is refused, the node is shown the table at its bound with nothing refused, the resource
+/// manager the record of the directories let go of (`let_go_record`) holding each, none refused,
+/// and each sweep says how many it let go of.
 #[test]
 fn a_new_job_directory_is_found_after_the_bound_of_finished_ones_the_kernel_never_forgets() {
     let (_guard, lines) = logs(Level::INFO);
@@ -141,13 +146,45 @@ fn a_new_job_directory_is_found_after_the_bound_of_finished_ones_the_kernel_neve
     // The new job met no bound: its commit shows the node the table at 8, nothing refused.
     assert_eq!(held(space), 8);
     assert_eq!(shown(&rig), (8, 8, 0));
-    assert_eq!(shown_let_go(&rig), (60, MOST_LET_GO as u64, 60));
+    assert_eq!(shown_let_go(&rig), (60, MOST_LET_GO as u64, 0));
     // From the third job on (30 of the 32 in the loop), each job's two directories take the table
     // to 8, above its high mark, and the sweep after it lets go of two, down to 6, and says so.
     let expected: Vec<String> = (1..=30)
         .map(|sweep| line((0, 2, 0, 0), 0, (8, 6, 2 * sweep), None))
         .collect();
     assert_eq!(said(&lines), expected);
+}
+
+/// Asserts that the directories let go of are shown once, as the record's resource row, and
+/// never as a refusal: after 32 jobs past a bound of 8 have had 60 directories let go of (as in
+/// the test above), the node shows no `put_dirs_let_go` holder row, whose `refused_total` counted
+/// every directory let go of though none was refused, while the process's resource manager shows
+/// the 60 the record holds of `let_go_record` against its bound, and no refusal of it. The
+/// directories the kernel is told of keep their row (`put_dirs`), at the bound and with nothing
+/// refused.
+#[test]
+fn put_dirs_let_go_is_no_longer_reported_as_refused() {
+    let rig = SpaceRig::new("put-dirs-let-go-row");
+    let limits = tierstore_limits::Manager::unlimited();
+    rig.space.report_to(&limits);
+    rig.space.bound_dirs(8);
+    let space = &rig.space;
+    for job in 0..32 {
+        let dir = walk(space, &format!("cas/b/build{job}/job{job}"));
+        commit(space, dir, "out");
+        rig.rig.clock.advance(COMMITTED_TTL_MS);
+        space.sweep();
+    }
+    let dir = walk(space, "cas/b/build-new/job-new");
+    commit(space, dir, "out");
+    let text = rig.puts.metrics();
+    assert!(!text.contains("holder=\"put_dirs_let_go\""), "{text}");
+    assert_eq!(shown(&rig), (8, 8, 0));
+    let row = limits.row(tierstore_limits::Resource::LetGoRecord);
+    assert_eq!(
+        (row.held, row.budget, row.refusals),
+        (60, MOST_LET_GO as u64, 0)
+    );
 }
 
 /// Asserts that a running job's directory, held by the kernel (the root of its bind mount) with no
@@ -233,10 +270,10 @@ fn a_directory_let_go_of_is_told_of_again_as_it_was_by_number_or_by_path() {
     let three = walk(space, "cas/b/three");
     let _ = walk(space, "cas/b/four");
     assert!(!told(space, two) && !told(space, three));
-    assert_eq!(locked(&space.state).let_go.gauge().held, 2);
+    assert_eq!(locked(&space.state).let_go.held(), 2);
     space.forget(two, 1);
     assert_eq!(space.getattr(two), Err(Errno::STALE));
-    assert_eq!(locked(&space.state).let_go.gauge().held, 1);
+    assert_eq!(locked(&space.state).let_go.held(), 1);
 }
 
 /// Asserts that a directory taken back from the record when none of the table's may go is told of
@@ -288,9 +325,10 @@ fn the_bound_keeps_the_prefix_and_what_holds_a_name_and_refuses_when_nothing_can
     assert_eq!(held(space), 4);
     assert!(!told(space, dir_ino("cas/b/deep")) && !told(space, deep));
     // The node is told at that room-making: four held, the two refusals, and the two let go of in
-    // the record. A directory taken back below the bound tells it nothing until its next report.
+    // the record (which the resource manager shows). A directory taken back below the bound tells
+    // it nothing until its next report.
     assert_eq!(shown(&rig), (4, 5, 2));
-    assert_eq!(shown_let_go(&rig), (2, MOST_LET_GO as u64, 2));
+    assert_eq!(shown_let_go(&rig), (2, MOST_LET_GO as u64, 0));
     assert!(space.getattr(new).unwrap().dir);
     assert!(space.getattr(deep).is_ok());
     assert!(space.getattr(job).is_ok());
@@ -298,7 +336,7 @@ fn the_bound_keeps_the_prefix_and_what_holds_a_name_and_refuses_when_nothing_can
     assert!(space.getattr(dir_ino("cas")).is_ok());
     space.release(open);
     assert_eq!(held(space), 5);
-    assert_eq!(locked(&space.state).let_go.gauge().held, 1);
+    assert_eq!(locked(&space.state).let_go.held(), 1);
 }
 
 /// Asserts that a directory `mkdir` made is let go of at the bound only when its answer stays the
@@ -368,7 +406,7 @@ fn a_sweep_lets_go_of_the_directories_no_request_named_for_the_stage_ttl() {
         assert!(space.getattr(dir).is_ok());
     }
     assert_eq!(shown(&rig), (6, 65_536, 0));
-    assert_eq!(shown_let_go(&rig), (2, MOST_LET_GO as u64, 2));
+    assert_eq!(shown_let_go(&rig), (2, MOST_LET_GO as u64, 0));
     space.sweep();
     space.release(open);
     assert_eq!(said(&lines), [line((2, 0, 0, 0), 0, (65_536, 6, 2), None)]);

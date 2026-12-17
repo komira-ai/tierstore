@@ -527,7 +527,6 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
         copy: fetch.copy_generation,
         engine: engine.clone(),
         budget: client,
-        store: store.clone(),
         served: served.clone(),
         seen: Mutex::new(Stats::default()),
     };
@@ -742,8 +741,6 @@ pub(crate) struct Exported {
     copy: Arc<CopyGeneration>,
     engine: Arc<FetchEngine>,
     budget: Arc<FetchBudget>,
-    /// The entry store, for its open entries against their bound.
-    store: Arc<InProcStore>,
     /// The trees served, for the bytes their holders hold by kind.
     served: Arc<ServedTrees>,
     /// The engine's counts at the last time they were copied.
@@ -777,7 +774,6 @@ impl Exported {
             }
         }
         out.push_str(&super::wants_text::render(&self.engine.stats()));
-        out.push_str(&super::entries_open::render(self.store.open_counts()));
         out.push_str(&render_held_by_kind(self.served.held_by_kind()));
         out
     }
