@@ -30,6 +30,16 @@ pub(crate) async fn within<F: Future>(step: impl Display, waiting: F) -> F::Outp
     waited.map_err(hung).expect("every step of a test ends")
 }
 
+/// Ends `stream`, one side of a conversation, as the exit of the process that holds it does: the
+/// other side reads the end at once. A drop closes only this descriptor of the connection, and the
+/// other side reads the end once every descriptor of it is closed: a child process that another
+/// test of this binary forks holds a copy of each descriptor of the process until it runs its
+/// program, and a test on a paused clock that waits for the end meanwhile sees the clock jump past
+/// [`within`]'s bound.
+pub(crate) fn hang_up(stream: UnixStream) {
+    rustix::net::shutdown(&stream, rustix::net::Shutdown::Both).expect("the connection ended");
+}
+
 /// A scratch directory and the path of a control socket in it. Keep the directory while the
 /// path is used.
 pub(crate) fn scratch() -> (TestDir, PathBuf) {
@@ -200,4 +210,17 @@ pub(crate) async fn settle() {
 #[should_panic(expected = "a step that never ends: not done within 120s, so the test stops here")]
 async fn a_step_that_never_ends_fails_with_its_name() {
     within("a step that never ends", std::future::pending::<()>()).await;
+}
+
+/// Asserts that a connection hung up ends for the other side at once while a copy of the
+/// descriptor of the side that hung up lives, as a child process that another test forks holds
+/// one: the other side reads the end, on a paused clock, before [`within`]'s bound.
+#[tokio::test(start_paused = true)]
+async fn a_connection_hung_up_ends_for_the_other_side_while_a_copy_of_its_descriptor_lives() {
+    let (near, far) = UnixStream::pair().expect("a pair");
+    let copy = near.as_fd().try_clone_to_owned().expect("a copy");
+    hang_up(near);
+    let ended = within("the end of the connection", wire::recv(&far)).await;
+    assert_eq!(ended.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+    drop(copy);
 }
