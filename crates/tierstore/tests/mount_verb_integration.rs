@@ -222,6 +222,12 @@ bucket           = "trees"
 endpoint         = "{upstream}"
 credentials_file = "{dir}/upstream.key"
 
+# The folder of the package's node file: a tree's list names the keys of its packs, so its id
+# depends on the folder, and the page of trees shows the ids of that folder.
+[content_addressed]
+prefix = ".tierstore/"
+hash   = "sha256"
+
 [[policy]]
 prefix = ".tierstore/"
 cache  = true
