@@ -161,6 +161,76 @@ fn the_heap_flags_are_refused_when_they_do_not_fit() {
     }
 }
 
+/// Asserts that a run is the crash pass only when it is asked for, with its defaults (crashes at
+/// 20,000 and 80,000 objects of 1,024 bytes, 16 readers, 35 s to settle, 600 s to wait) and a plan
+/// of one object of that size, and each of its flags taken from the command line; and that its
+/// flags that do not fit are refused.
+#[test]
+fn the_crash_pass_has_its_defaults_and_its_flags() {
+    assert_eq!(parse(&["/root"]).unwrap().crash(), None);
+    assert_eq!(parse(&["/root", "--pass", "heap"]).unwrap().crash(), None);
+    let args = parse(&["/root", "--pass", "crash"]).unwrap();
+    assert_eq!(args.heap(), None);
+    assert_eq!(
+        args.crash(),
+        Some(Crash {
+            objects: vec![20_000, 80_000],
+            object_bytes: 1024,
+            lanes: 16,
+            settle: Duration::from_secs(35),
+            wait: Duration::from_secs(600),
+        })
+    );
+    assert_eq!(
+        args.plan(),
+        Plan {
+            put_count: 0,
+            miss_count: 0,
+            objects: 1,
+            readers: 1,
+            hit_rounds: 0,
+            object_bytes: 1024,
+        }
+    );
+    let args = parse(&[
+        "--pass",
+        "crash",
+        "--crash-objects",
+        "3,5",
+        "--crash-object-bytes",
+        "100",
+        "--crash-lanes",
+        "2",
+        "--crash-settle-secs",
+        "0",
+        "--crash-wait-secs",
+        "9",
+        "/root",
+    ])
+    .unwrap();
+    assert_eq!(
+        args.crash(),
+        Some(Crash {
+            objects: vec![3, 5],
+            object_bytes: 100,
+            lanes: 2,
+            settle: Duration::ZERO,
+            wait: Duration::from_secs(9),
+        })
+    );
+    for flags in [
+        ["--crash-objects", "0"],
+        ["--crash-objects", "4,x"],
+        ["--crash-object-bytes", "0"],
+        ["--crash-object-bytes", "1048577"],
+        ["--crash-lanes", "0"],
+        ["--crash-settle-secs", "-1"],
+        ["--crash-wait-secs", "x"],
+    ] {
+        assert!(parse(&["/root", flags[0], flags[1]]).is_err(), "{flags:?}");
+    }
+}
+
 /// Asserts the programs of the flags' form as given, those of a root (the package's binary, the
 /// fake beside this program, the root's scratch directory made), and why a root's programs are not
 /// known: a path of this program that is not known, or one in no directory, or a root whose scratch

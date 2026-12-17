@@ -10,6 +10,7 @@ use std::time::Duration;
 use clap::Parser as _;
 
 use super::args::{Args, Programs};
+use super::crash::run_crash;
 use super::heap::{Machine, run_heap};
 use super::passes::{Targets, run_all};
 use super::procfs;
@@ -112,8 +113,8 @@ pub async fn run(
         tuning: Tuning::default(),
         ownership: None,
     };
-    let live = Live::start(setup, node).await?;
-    let ran = pass_through(&live, programs, args, plan, size, &cuts, out).await;
+    let mut live = Live::start(setup, node).await?;
+    let ran = pass_through(&mut live, programs, args, plan, size, &cuts, out).await;
     let stopped = live.stop().await;
     ran.and(stopped)
 }
@@ -129,9 +130,28 @@ fn scratch_words(device: Option<(u32, u32)>, free: Option<u64>) -> (String, Stri
     (device_text, free_text)
 }
 
+/// The `PLAN` line of the header: the heap pass's, the crash pass's, or the passthrough passes'.
+fn plan_line(args: &Args, plan: &super::plan::Plan) -> String {
+    if let Some(heap) = args.heap() {
+        return heap.plan_line(plan);
+    }
+    if let Some(crash) = args.crash() {
+        return crash.plan_line();
+    }
+    format!(
+        "PLAN put_count={} miss_count={} objects={} readers={} hit_rounds={} object_mib={}",
+        plan.put_count,
+        plan.miss_count,
+        plan.objects,
+        plan.readers,
+        plan.hit_rounds,
+        plan.object_bytes >> 20
+    )
+}
+
 /// The header and the passes against the running `live`.
 async fn pass_through(
-    live: &Live,
+    live: &mut Live,
     programs: &Programs,
     args: &Args,
     plan: super::plan::Plan,
@@ -154,20 +174,7 @@ async fn pass_through(
             "UPSTREAM fake-s3 answer_delay_ms={}",
             args.upstream_delay_ms()
         ),
-        args.heap().map_or_else(
-            || {
-                format!(
-                    "PLAN put_count={} miss_count={} objects={} readers={} hit_rounds={} object_mib={}",
-                    plan.put_count,
-                    plan.miss_count,
-                    plan.objects,
-                    plan.readers,
-                    plan.hit_rounds,
-                    plan.object_bytes >> 20
-                )
-            },
-            |heap| heap.plan_line(&plan),
-        ),
+        plan_line(args, &plan),
     ];
     header.extend(cuts.iter().map(|cut| format!("NOTE {cut}")));
     for line in header {
@@ -187,6 +194,9 @@ async fn pass_through(
         plan,
         cache: live.cache_dir().to_owned(),
     };
+    if let Some(crash) = args.crash() {
+        return run_crash(live, &targets.direct, &crash, out).await;
+    }
     match args.heap() {
         None => run_all(&targets, &probes, out).await,
         Some(heap) => run_heap(&targets, &probes, &heap, &Machine::start(), out).await,
