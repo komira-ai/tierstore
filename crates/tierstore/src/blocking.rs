@@ -252,11 +252,11 @@ impl Slots {
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Spawned<T> {
         #[cfg(test)]
-        let busy = busy::Busy::start();
+        let mut counted = None;
         let handle = match Arc::clone(&self.lane(lane).permits).try_acquire_owned() {
             Ok(held) => {
                 #[cfg(test)]
-                let on_thread = busy.clone();
+                let on_thread = counted.insert(busy::Busy::start()).clone();
                 tokio::task::spawn_blocking(move || {
                     let _held = held;
                     #[cfg(test)]
@@ -264,6 +264,8 @@ impl Slots {
                     Ok(work())
                 })
             }
+            // Counted by `run` from when it holds a slot: a call that waits for one is not in
+            // flight, and the slots may be held by calls parked at a test's gate.
             Err(_) => {
                 let slots = Arc::clone(self);
                 tokio::spawn(async move { slots.run(lane, work).await })
@@ -272,7 +274,7 @@ impl Slots {
         Spawned {
             handle,
             #[cfg(test)]
-            _busy: busy,
+            _busy: counted,
         }
     }
 
@@ -330,9 +332,10 @@ impl Drop for Waiting<'_> {
 #[derive(Debug)]
 pub(crate) struct Spawned<T> {
     handle: JoinHandle<Result<T, JoinError>>,
-    /// The call, counted as in flight while its handle waits for it too ([`busy`]).
+    /// The call that found a free slot, counted as in flight while its handle waits for it too
+    /// ([`busy`]); one that waited for a slot is counted by [`Slots::run`].
     #[cfg(test)]
-    _busy: busy::Busy,
+    _busy: Option<busy::Busy>,
 }
 
 impl<T> Future for Spawned<T> {

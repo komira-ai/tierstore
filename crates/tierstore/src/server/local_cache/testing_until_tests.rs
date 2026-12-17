@@ -9,6 +9,7 @@ use std::sync::{Arc, mpsc};
 
 use super::{BlockingGate, SPINS, Turns, until};
 use crate::blocking::busy::{Busy, Flight};
+use crate::blocking::{BlockingThreads, Lane, Slots};
 
 /// A task that gives up the thread twice as many turns as [`until`] counts, then lets `release`
 /// go: on the single thread of the test's runtime it and the wait take turns, so the call it
@@ -75,6 +76,31 @@ async fn until_fails_with_its_message_while_a_lane_call_waits_at_a_gate() {
     let _open = OpenOnDrop(Arc::clone(&gate));
     let _call = crate::blocking::spawn_work(move || gate.wait());
     until("the gate opened", || false).await;
+}
+
+/// Asserts that a call waiting for a slot of a lane whose slots are held by calls parked at a gate
+/// of the test is not counted as in flight either: a wait for something that never comes still
+/// fails the test with its message. Catches a wait that never ends while a spawned call queues
+/// behind a gate.
+#[tokio::test]
+#[should_panic(expected = "with no blocking work in flight, this never happened: a slot freed")]
+async fn until_fails_with_its_message_while_a_spawned_call_waits_for_a_slot_held_at_a_gate() {
+    let slots = Slots::new(BlockingThreads::new(16).expect("16 threads are allowed"));
+    let gate = Arc::new(BlockingGate::new());
+    let _open = OpenOnDrop(Arc::clone(&gate));
+    // The four slots of the wait lane of 16 threads, and one call past them.
+    let parked: Vec<_> = (0..5)
+        .map(|_| {
+            let gate = Arc::clone(&gate);
+            slots.spawn(Lane::Wait, move || gate.wait())
+        })
+        .collect();
+    until("the calls past the slots wait", || {
+        slots.waiting(Lane::Wait) > 0
+    })
+    .await;
+    until("a slot freed", || false).await;
+    drop(parked);
 }
 
 /// Asserts that a wait for something that never comes, with no blocking work in flight, fails
