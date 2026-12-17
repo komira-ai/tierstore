@@ -1,9 +1,10 @@
 //! The closed entries of `packs-v2/` whose packs a live placement of the node's tree store names
 //! (its own tree's files, or those of a tree it holds by digest): a removal of closed entries keeps
-//! them, at the start of a restarted node before its tree store has read its placements, at a pass
-//! after it has, and at a pass of the instance an update took over from after the hand-over. The
-//! entries no live placement names are removed as before: those of no placement, of a placement
-//! released, and of one whose lease has ended. An entry the earlier store of a restart still has
+//! them, at the start of a restarted node before its tree store has read its placements, and at a
+//! pass after it has. The entries no live placement names are removed as before: those of no
+//! placement, of a placement released, and of one whose lease has ended. The instance an update
+//! took over from removes and evicts nothing from the hand-over's `ready` until it exits, whatever
+//! its placements name. An entry the earlier store of a restart still has
 //! open when the restarted node takes the evictor lock is neither counted nor removed. The
 //! evictor's and the committer's clock is injected and moved by hand; the passes are run by the
 //! tests, and a restart starts once the earlier stack's data files are unlocked, as after a
@@ -21,6 +22,7 @@ use tierstore_testkit::dir::TestDir;
 use super::super::testing::{Rig, wait_until};
 use super::super::trees::testing::{Bench, built, fs_at};
 use super::super::trees::{CreateRequest, PlacementId, TreeStore};
+use super::pass::Step;
 use super::stack::{self, Stack, StackParts};
 use super::stack_tests::{holding, parts};
 use super::testing::{MIB, generation, pack_id};
@@ -181,14 +183,17 @@ async fn at_a_restart_the_entries_the_earlier_store_still_has_open_are_kept() {
     drop(earlier);
 }
 
-/// Asserts that the instance an update took over from keeps a running job's packs after the
-/// hand-over: it stays the evictor until it exits, and the hand-over let go of every entry (they
-/// become closed, 4 MiB against a target of 1 MiB), so its next pass removes the entry of
-/// [`OTHER`] and keeps that of [`PACK`], which a live placement names. Catches the pass after the
-/// hand-over removing, with no grace, the entries of every tree whose mount the hand-over ended,
+/// Asserts that the instance an update took over from removes and evicts nothing from `ready`
+/// until it exits (`docs/design/resource-budgets.md`, 5a.6): it cannot see the holds the successor
+/// rebuilt, so the entries the hand-over let go of (4 MiB closed, past a budget of 1 MiB) stay
+/// whole, the entry of [`OTHER`], which no placement of its own names, too, and so does an entry a
+/// read still has open (2 MiB more), whose cells no hold covers. Its pass, its sweep past the high mark, the
+/// room a writer asks for and the room a fill asks of the entries no process has open let go of
+/// nothing: the evictor's shedder records no step. Catches a predecessor whose passes after the
+/// hand-over removed, with no grace, the entries of every tree whose mount the hand-over ended,
 /// before the successor opened them again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn after_the_hand_over_the_closed_entries_of_a_placed_tree_are_kept_and_the_others_removed() {
+async fn after_ready_the_instance_taken_over_from_removes_and_evicts_nothing() {
     let dir = TestDir::under(std::env::temp_dir(), "tsnamed-hand");
     let (root, legacy) = (dir.path().join("new"), dir.path().join("cache"));
     let upstream = holding(&[]);
@@ -198,18 +203,31 @@ async fn after_the_hand_over_the_closed_entries_of_a_placed_tree_are_kept_and_th
     let _trees = trees_of(&rig, &first);
     let named = written(&first, PACK, 2);
     let other = written(&first, OTHER, 2);
+    let read = written(&first, "cas/read", 2);
+    // A read of the S3 front that drains holds the entry open past the hand-over's let-go.
+    let reading = first
+        .store()
+        .entry(&pack_id("cas/read", generation(1)))
+        .unwrap();
     first.served().hand_over();
     wait_until("the hand-over's let-go is done", || {
         !first.served().letting_go()
     })
     .await;
+    assert_eq!(first.store().packs().len(), 1, "the read's entry is open");
+    let _ = first.take_steps();
+    assert!(first.pass().is_some(), "still the holder of the lock");
+    (first.room())(u64::MAX);
+    (first.leftovers())(u64::MAX);
+    let steps = first.take_steps();
     assert!(
-        first.store().packs().is_empty(),
-        "the hand-over let go of both"
+        !steps.contains(&Step::RemoveClosed) && !steps.contains(&Step::Evict),
+        "the shedder let go after ready: {steps:?}"
     );
-    assert!(first.pass().is_some(), "still the evictor");
     assert!(whole(&named), "the entry of a placed tree's pack is kept");
-    assert!(removed(&other), "the entry no placement names is removed");
+    assert!(whole(&other), "the entry no placement names is kept too");
+    assert!(whole(&read), "the entry a read has open is not evicted");
+    assert_eq!(reading.counts().present, 2, "nor punched");
 }
 
 /// Asserts that a tree held by digest keeps its packs while the tree holding it is placed: the

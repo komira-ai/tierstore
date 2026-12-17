@@ -17,15 +17,18 @@
 //! - [`Case::Placements`] (T2): a burst of Prepares past `trees.max_placements`: each Mount past it
 //!   is refused "unavailable" with its reason, and the places free soon after the Releases.
 //! - [`Case::ReleaseBurst`]: `max_placements` mounts held open, by a file of each, and
-//!   released while held: a burst of Prepares and Mounts then gets every one of its trees.
+//!   released while held: the node's holds (`holders`) name none of them, and a burst of Prepares
+//!   and Mounts then gets every one of its trees.
 //! - [`Case::Stall`] (T3): the upstream stalled while Prepares arrive: every bounded gauge the
 //!   node shows stays within the limit it shows, and its preparations are idle and it holds no
 //!   source soon after.
 //! - [`Case::Restart`]: the node killed between a Prepare and its Mount, and started again: the
 //!   agent, asking again, gets its tree.
 //! - [`Case::RestartHeld`]: mounts held open across a restart and a crash of the node (its
-//!   descriptor store keeping the mount): the held files read as their trees, and a Prepare and a
-//!   Mount of each source again get its tree, with no restart of the agent.
+//!   descriptor store keeping the mount): the node's holds name every held source before any read
+//!   or Mount, and not a source released before, the held files read as their trees, and a Prepare
+//!   and a Mount of each source again get its tree, with no restart of the agent; a Sweep that
+//!   omits a run ends its holds.
 //! - [`Case::Errors`]: the upstream answering only errors for a while: every start waits
 //!   (unavailable, never a refusal), the memory stays bounded, and the trees come after.
 //! - [`Case::Disk`]: the disk of the cache full: each answer is a success or a refusal with its
@@ -568,6 +571,43 @@ async fn drained<R: Rig>(
         }
         if waited >= within {
             return Ok(Err(left));
+        }
+        rig.pause(look).await;
+    }
+}
+
+/// Waits, at most `within` of the rig's time and looking every `look`, for the node's holds
+/// (`holders`) to name the runs of every source of `kept` and of none of `ended`: none once they
+/// do, or what the last look found.
+async fn holds_as<R: Rig>(
+    rig: &mut R,
+    kept: &[&Source],
+    ended: &[&Source],
+    (within, look): (Duration, Duration),
+) -> Result<Option<String>, String> {
+    let since = rig.now();
+    loop {
+        let holds = rig.holders().await?;
+        let missing: Vec<&str> = (kept.iter())
+            .filter(|source| !holds.runs.contains(&source.run))
+            .map(|source| source.run.as_str())
+            .collect();
+        let left: Vec<&str> = (ended.iter())
+            .filter(|source| holds.runs.contains(&source.run))
+            .map(|source| source.run.as_str())
+            .collect();
+        if missing.is_empty() && left.is_empty() {
+            return Ok(None);
+        }
+        if rig.now().saturating_sub(since) >= within {
+            return Ok(Some(format!(
+                "within {within:?} the node held the trees of {} of {} sources it places, not \
+                 {missing:?}, and still held those of {left:?}, which had ended ({} holders \
+                 omitted from the list)",
+                kept.len() - missing.len(),
+                kept.len(),
+                holds.omitted
+            )));
         }
         rig.pause(look).await;
     }

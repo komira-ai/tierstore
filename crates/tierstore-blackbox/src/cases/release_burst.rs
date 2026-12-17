@@ -4,11 +4,14 @@
 //! still held, and then sends a burst of `burst` Prepares and Mounts of new sources: each must get
 //! its tree, read as the tree, asked as the agent asks within its budget for a tree. A node whose
 //! held trees keep their places after their Releases refuses the burst for too many placements.
-//! The files are closed after the burst; at the end the node keeps no placement.
+//! Before the burst, the node's holds (`holders` of its control socket) must name none of the
+//! released sources, though their files are still open: a hold ends with its source, and the
+//! groups of a released tree are the evictor's again. The files are closed after the burst; at the
+//! end the node keeps no placement.
 
 use tierstore_trees_api::provider::v1::Source;
 
-use super::{Outcome, Params, held, obtain, release_all, source_of};
+use super::{Outcome, Params, held, holds_as, obtain, release_all, source_of};
 use crate::rig::Rig;
 use crate::tree::Tree;
 
@@ -34,6 +37,12 @@ pub(super) async fn run<R: Rig>(rig: &mut R, p: &Params, out: &mut Outcome) -> R
         if let Err(refusal) = rig.release(source).await {
             out.fail(format!("the Release of held {}: {refusal}", source.run));
         }
+    }
+    let ended: Vec<&Source> = holding.iter().collect();
+    if let Some(why) = holds_as(rig, &[], &ended, (p.settle, p.look)).await? {
+        out.fail(format!(
+            "after the Releases of {most} held mounts, their files still open: {why}"
+        ));
     }
     let burst: Vec<Source> = (0..p.burst).map(|n| source_of("burst", n)).collect();
     let mut got = 0;

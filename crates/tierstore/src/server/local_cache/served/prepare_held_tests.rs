@@ -16,14 +16,13 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use tierstore_evict::{EvictConfig, EvictReport, Evictor, EvictorLock, Pause, ReserveError};
+use tierstore_evict::ReserveError;
 use tierstore_fetch_api::cell::CellState;
 use tierstore_fetch_api::entry::Entry as _;
 use tierstore_fetch_api::ids::{CellRun, PackId};
 use tierstore_fetch_api::list::ListL2 as _;
 use tierstore_limits::{Refusal, Resource, Why};
 use tierstore_list::TreeListL2;
-use tierstore_testkit::dir::TestDir;
 
 use super::testing::Served;
 use super::{ServeError, Session};
@@ -108,33 +107,6 @@ fn fill(served: &Served, id: &PackId, pack: &Pack, cells: &BTreeSet<u32>) {
     }
 }
 
-/// A pause the evictor never needs: no read is in flight while it runs.
-struct NoReaders;
-
-impl Pause for NoReaders {
-    fn pause(&self, attempt: u32) {
-        panic!("the evictor waited for readers (attempt {attempt}) with none in flight");
-    }
-}
-
-/// An eviction of the trees' store to a target of 0 bytes, with no grace window, its lock in a
-/// scratch directory named `name`.
-fn evict_to_zero(served: &Served, name: &str) -> EvictReport {
-    let dir = TestDir::under(std::env::temp_dir(), name);
-    let evictor = Evictor::new(
-        served.store.clone(),
-        EvictorLock::acquire(dir.path()).expect("the evictor lock"),
-        Arc::new(served.clock.clone()),
-        Arc::new(NoReaders),
-        EvictConfig {
-            grace_ms: 0,
-            ..EvictConfig::new(1 << 30)
-        },
-        served.cache.clone(),
-    );
-    evictor.evict(0).expect("past the grace window")
-}
-
 /// Whether each group of the pack's entry is held.
 fn held_groups(served: &Served, id: &PackId) -> [bool; 2] {
     let entry = served.store.entry(id).expect("the pack's entry");
@@ -154,7 +126,7 @@ async fn prepared_cells_survive_an_evict_to_zero(served: Served, name: &str) {
     assert_eq!(cells, (0..CELLS).collect());
     fill(&served, &id, &pack, &cells);
 
-    let report = evict_to_zero(&served, name);
+    let report = served.evict_to_zero(name);
     assert_eq!((report.entries_removed, report.cells_punched), (0, 0));
     let entry = served.store.entry(&id).expect("the pack's entry");
     let state = |cell| entry.state().load(cell).and_then(|byte| byte.state());

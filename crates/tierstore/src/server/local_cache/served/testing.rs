@@ -14,10 +14,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tierstore_entry::inproc::FDS_PER_ENTRY;
 use tierstore_entry::inproc::InProcStore;
 use tierstore_evict::{Admission, CacheDevice, EvictConfig};
+#[cfg(target_os = "linux")]
+use tierstore_evict::{EvictReport, Evictor, EvictorLock, Pause};
 use tierstore_fetch::timer::ManualTimer;
 use tierstore_fetch_api::clock::ManualClock;
 #[cfg(target_os = "linux")]
 use tierstore_fetch_api::entry::Entry as _;
+#[cfg(target_os = "linux")]
+use tierstore_fetch_api::entry::{EntrySpec, EntryStore as _};
 use tierstore_fetch_api::fake::{FakeEngine, FakeUpstream};
 #[cfg(target_os = "linux")]
 use tierstore_fetch_api::ids::CellRun;
@@ -235,6 +239,42 @@ impl Served {
         }
     }
 
+    /// Opens the entry of `spec` in the store and publishes every cell of it, as a fill does: the
+    /// cells are present and nothing holds the entry once this returns.
+    #[cfg(target_os = "linux")]
+    pub(in crate::server) fn filled(&self, spec: &EntrySpec) {
+        const CELL: u64 = 1 << 20;
+        let cells = u32::try_from(spec.size.div_ceil(CELL)).expect("a pack of the tests");
+        let entry = self.store.open(spec).expect("the pack's entry");
+        for cell in entry.claim(CellRun {
+            first: 0,
+            count: cells,
+        }) {
+            let at = u64::from(cell.cell()) * CELL;
+            let len = usize::try_from(CELL.min(spec.size - at)).expect("a cell");
+            entry.publish(cell, &vec![7; len]).expect("published");
+        }
+    }
+
+    /// An eviction of the store to a target of 0 bytes, with no grace window, the evictor's lock
+    /// in a scratch directory named `name`: what it let go of.
+    #[cfg(target_os = "linux")]
+    pub(in crate::server) fn evict_to_zero(&self, name: &str) -> EvictReport {
+        let dir = TestDir::under(std::env::temp_dir(), name);
+        let evictor = Evictor::new(
+            self.store.clone(),
+            EvictorLock::acquire(dir.path()).expect("the evictor lock"),
+            Arc::new(self.clock.clone()),
+            Arc::new(NoReaders),
+            EvictConfig {
+                grace_ms: 0,
+                ..EvictConfig::new(1 << 30)
+            },
+            self.cache.clone(),
+        );
+        evictor.evict(0).expect("past the grace window")
+    }
+
     /// `first_touch_total` by `ready` (yes, no), and the count and sum of `first_read_seconds`.
     #[cfg(target_os = "linux")]
     pub(in crate::server) fn touched(&self) -> ((u64, u64), (u64, f64)) {
@@ -257,6 +297,17 @@ impl Served {
             .store_pack_lost_total
             .with(tierstore_metrics::labels::PackLostPhase::MidJob)
             .get()
+    }
+}
+
+/// A pause the evictor never needs: no read is in flight while it runs.
+#[cfg(target_os = "linux")]
+struct NoReaders;
+
+#[cfg(target_os = "linux")]
+impl Pause for NoReaders {
+    fn pause(&self, attempt: u32) {
+        panic!("the evictor waited for readers (attempt {attempt}) with none in flight");
     }
 }
 
