@@ -24,6 +24,12 @@
 //!   of an S3 store, the loopback S3 service of `objstore_s3::s3::fake` in place of the store),
 //!   the program of the page run against it with the arguments of the page's command line, and
 //!   what it printed compared with the [`EXPECTED`] file of `DIR`, written by hand.
+//! - [`trees()`] (`tierstore-docs-trees NODE PAGE FILE FOLDERS`) is the test of the page of trees
+//!   (`crates/tierstore/docs/trees.md`, the `doc_examples` target `trees_page`): the node `NODE`
+//!   started on the package's node file `FILE` (with the loopback S3 service of
+//!   `objstore_s3::s3::fake` in place of its store), and the page's `tierstore tree` commands run
+//!   against it as the page writes them, in a copy of the folders `FOLDERS`, each printing what
+//!   the page shows.
 //!
 //! The `check.sh` of an example runs the real `tierstore --config FILE --check-config`, which also
 //! reads the key files, as a block of `docs/configure.md` does.
@@ -36,8 +42,10 @@ use tierstore::server::cli::Cli;
 
 pub mod cli;
 mod cookbook;
+mod trees;
 
 pub use cookbook::cookbook;
+pub use trees::trees;
 
 /// The name of the expected file of each example, written by hand: beside a configuration
 /// example's [`CHECK`], what the script prints and then its exit status; beside a program of the

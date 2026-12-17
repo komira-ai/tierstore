@@ -70,6 +70,12 @@ aws --endpoint-url http://127.0.0.1:9400 s3api get-object --bucket tierstore --k
 aws --endpoint-url http://127.0.0.1:9400 s3api head-object --bucket tierstore --key data/example
 ```
 
+A tree that a node with writes put into the bucket ([trees](../trees.md)) is read through this cache like any other key: its objects are under `.tierstore/`, which the cache keeps. This node takes no writes, so a `tierstore tree put` through it is refused. With an `fs` and a `mount-provider` interface added, as the package's example file has, it mounts such a tree by its id (a tree put with a time to live needs a cache that takes writes, `local_cache.write_through`, as the node writes the time it keeps the tree):
+
+```sh ignore (needs root, a running tierstore with fs and mount-provider interfaces, and a tree)
+sudo tierstore mount --config /etc/tierstore-cache/tierstore.toml <id> /mnt/data
+```
+
 ## What to expect
 
 - The first get of a key under `data/` goes to the remote store and fills the cache; the next one is answered from the disk.

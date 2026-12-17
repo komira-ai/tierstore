@@ -214,16 +214,16 @@ fn values<'a>(file: &'a str, key: &'a str) -> impl Iterator<Item = &'a str> {
 }
 
 /// A node started on a file: stopped when dropped.
-struct Node {
+pub(crate) struct Node {
     child: Child,
     /// The address of the S3 front, as the start line names it (`listen=ADDRESS`).
-    address: String,
+    pub(crate) address: String,
 }
 
 impl Node {
     /// Starts `program --config config` and reads its start line from its standard output; the
     /// rest of that output is read and dropped until it ends, so the node never blocks on it.
-    fn start(program: &Path, config: &Path) -> Result<Node, String> {
+    pub(crate) fn start(program: &Path, config: &Path) -> Result<Node, String> {
         let mut command = Command::new(program);
         command.arg("--config").arg(config);
         let spawned = command.stdin(Stdio::null()).stdout(Stdio::piped()).spawn();
@@ -262,6 +262,6 @@ impl Drop for Node {
 }
 
 /// `result`, or the line that says it failed at `path`.
-fn made<T>(result: std::io::Result<T>, path: &Path) -> Result<T, String> {
+pub(crate) fn made<T>(result: std::io::Result<T>, path: &Path) -> Result<T, String> {
     result.map_err(|why| format!("{}: {why}", path.display()))
 }

@@ -24,6 +24,11 @@ description = "The programs the build of the documentation runs over the files i
 # it; the programs are read in from there as modules.
 # `tierstore-docs-node` is `tierstore` under another name: the node `tests/cookbook.rs` starts, since a test
 # starts only its own package's binaries. None is released.
+#
+# `tierstore-docs-trees`, the test of the page of trees (`crates/tierstore/docs/trees.md`, the
+# `doc_examples` target `trees_page`), forwards to this library too, which starts the `tierstore` it
+# is given on the package's node file, with the loopback S3 store in place of the node's store,
+# and runs the page's `tierstore tree` commands against it.
 
 [[bin]]
 name = "tierstore-docs-cli"
@@ -44,6 +49,10 @@ path = "src/bin/examples.rs"
 [[bin]]
 name = "tierstore-docs-node"
 path = "src/bin/node.rs"
+
+[[bin]]
+name = "tierstore-docs-trees"
+path = "src/bin/trees.rs"
 
 [dependencies]
 # The AWS SDK, its plain-HTTP client and the runtime the cookbook's programs are written with; what
@@ -67,6 +76,8 @@ tierstore = { workspace = true, features = ["server"] }
 # `rt-multi-thread`: the loopback store answers the node on the runtime's workers while the test waits
 # for the node's start line.
 tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread", "time"] }
+# The package's node file, which the test of the page of trees reads, changes and writes again.
+toml.workspace = true
 
 [dev-dependencies]
 tierstore-testkit.workspace = true

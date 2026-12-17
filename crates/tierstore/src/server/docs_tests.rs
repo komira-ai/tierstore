@@ -104,6 +104,9 @@ const FOREIGN_FLAGS: &[&str] = &[
     "--marks-bucket",
     "--old-release-fenced",
     "--apply",
+    // The flags of `tierstore tree` besides `--config` and `--apply`.
+    "--key-file",
+    "--ttl",
     "--departed",
     "--beat",
     "--beats",
