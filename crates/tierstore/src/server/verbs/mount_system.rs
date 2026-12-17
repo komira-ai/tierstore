@@ -1,9 +1,10 @@
 //! What `tierstore mount` asks of the system to show a tree at a path: [`Mounter`], whose
-//! system's implementation is [`System`], a bind mount on Linux. On macOS, which has no bind
-//! mounts, [`System`] refuses every bind, so `tierstore mount` releases the tree and says why; a
-//! link in place of the bind is a later step of the design. The unit tests of the verb use a
-//! fake one; the bind mount itself is run by the integration target
-//! `tests/mount_verb_integration.rs`, which needs root.
+//! system's implementation is [`System`]: a bind mount on Linux, and on macOS, which has no bind
+//! mounts, a symbolic link to the tree's directory (`Link`), as jobscheduler's agent makes there.
+//! [`Way`] says which, for the verb checks the path by it: a bind needs an empty directory, a link
+//! a path where nothing is. The unit tests of the verb use a fake one and the link itself, which is
+//! ordinary file code and is tested on Linux too; the bind mount itself is run by the integration
+//! target `tests/mount_verb_integration.rs`, which needs root.
 //!
 //! A bind is read-only, `nosuid` and `nodev`: bound, then remounted with those flags, and removed
 //! again if the remount fails, so that no writable bind is left. An unmount detaches the mount
@@ -11,25 +12,47 @@
 //! until they are closed, as a `Release` leaves them. Whether a path is a mount is read from the
 //! process's mount table (`/proc/self/mountinfo`), never by a look at the path, which would ask the
 //! node's file system and wait on it if that does not answer.
+//!
+//! A link is made where nothing is (the system refuses a path that exists, so nothing there is
+//! replaced), and is read-only as the node's mount it points into is. Whether a path is a link is
+//! read from the path itself (`lstat`), which does not follow the link into the node's file
+//! system. An unmount removes a link and nothing else.
 
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// How a [`Mounter`] shows a tree at a path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Way {
+    /// A bind mount, at an empty directory.
+    Bind,
+    /// A symbolic link, made where nothing is.
+    #[cfg_attr(
+        all(target_os = "linux", not(test)),
+        expect(dead_code, reason = "Linux binds; only macOS and the tests link")
+    )]
+    Link,
+}
+
 /// The mounts `tierstore mount` makes at a path.
 pub(super) trait Mounter {
-    /// Shows the directory `from` at the directory `at`, read-only, `nosuid` and `nodev`.
+    /// How this mounter shows a tree.
+    fn way(&self) -> Way;
+
+    /// Shows the directory `from` at `at`: a bind at the directory `at`, read-only, `nosuid` and
+    /// `nodev`, or a link made at `at`.
     ///
     /// # Errors
     /// The system's refusal; nothing is left mounted at `at` then.
     fn bind(&self, from: &Path, at: &Path) -> io::Result<()>;
 
-    /// Removes the mount at `at`.
+    /// Removes the mount (or the link) at `at`.
     ///
     /// # Errors
     /// The system's refusal.
     fn unmount(&self, at: &Path) -> io::Result<()>;
 
-    /// Whether something is mounted at `at`.
+    /// Whether something is mounted at `at` (for a link, whether `at` is a link).
     ///
     /// # Errors
     /// The mount table cannot be read.
@@ -96,6 +119,10 @@ pub(super) struct System;
 
 #[cfg(target_os = "linux")]
 impl Mounter for System {
+    fn way(&self) -> Way {
+        Way::Bind
+    }
+
     fn bind(&self, from: &Path, at: &Path) -> io::Result<()> {
         use rustix::mount::{MountFlags, UnmountFlags, mount_bind, mount_remount, unmount};
         let flags = MountFlags::BIND | MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV;
@@ -116,26 +143,39 @@ impl Mounter for System {
     }
 }
 
-/// The mounts of a system with no bind mounts: none is made, and none is there.
+/// The links of macOS, which has no bind mounts.
 #[cfg(not(target_os = "linux"))]
+pub(super) use Link as System;
+
+/// A symbolic link at the path to the tree's directory, in place of a bind mount.
+#[cfg(any(not(target_os = "linux"), test))]
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct System;
+pub(super) struct Link;
 
-#[cfg(not(target_os = "linux"))]
-impl Mounter for System {
-    fn bind(&self, _from: &Path, _at: &Path) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "this release binds a tree at a path on Linux only",
-        ))
+#[cfg(any(not(target_os = "linux"), test))]
+impl Mounter for Link {
+    fn way(&self) -> Way {
+        Way::Link
     }
 
-    fn unmount(&self, _at: &Path) -> io::Result<()> {
-        Ok(())
+    fn bind(&self, from: &Path, at: &Path) -> io::Result<()> {
+        std::os::unix::fs::symlink(from, at)
     }
 
-    fn mounted(&self, _at: &Path) -> io::Result<bool> {
-        Ok(false)
+    fn unmount(&self, at: &Path) -> io::Result<()> {
+        if self.mounted(at)? {
+            std::fs::remove_file(at)
+        } else {
+            Err(io::Error::new(io::ErrorKind::InvalidInput, "not a link"))
+        }
+    }
+
+    fn mounted(&self, at: &Path) -> io::Result<bool> {
+        match std::fs::symlink_metadata(at) {
+            Ok(meta) => Ok(meta.is_symlink()),
+            Err(why) if why.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(why) => Err(why),
+        }
     }
 }
 
