@@ -37,6 +37,17 @@ async fn known(
     make: fn(&str, u64, u64) -> Served,
     free: u64,
 ) -> (Live, Served, Arc<TreeListL2<Vec<u8>>>) {
+    known_after(name, make, free, |_, _| {}).await
+}
+
+/// [`known`], with `before` done to the read path and the tree's L2 list before the read path is
+/// told of the tree (and holds it by name).
+async fn known_after(
+    name: &str,
+    make: fn(&str, u64, u64) -> Served,
+    free: u64,
+    before: impl FnOnce(&Served, &TreeListL2<Vec<u8>>),
+) -> (Live, Served, Arc<TreeListL2<Vec<u8>>>) {
     let live = Live::new(name).await;
     let served = make(&format!("{name}-served"), 1 << 30, free);
     assert!(live.cache.serve_trees(served.trees.clone()));
@@ -45,6 +56,7 @@ async fn known(
     live.bench.store.create_image(request).expect("placed");
     let v2 = live.bench.image_bytes();
     let list = Arc::new(TreeListL2::open(sidecar_of(&live.bench.pack, &v2)).expect("a list"));
+    before(&served, &list);
     assert!(served.trees.inherited((digest, AT), list.clone(), || true));
     assert!(served.trees.at(AT).is_none());
     (live, served, list)
@@ -111,20 +123,32 @@ async fn an_open_of_a_tree_the_admission_refuses_is_eio_and_the_tree_stays_known
 }
 
 /// Asserts that an open of a file of a tree whose session cannot be opened for another reason
-/// than the admission (an entry of its pack open with another size) fails with `EIO` too, and
-/// that the read path keeps the source.
+/// than the admission (an entry of its pack open with another size since before the read path
+/// knew the tree, so that its hold by name is refused too) fails with `EIO` too, and that the read
+/// path keeps the source.
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_open_of_a_tree_whose_session_cannot_be_opened_is_eio() {
-    let (live, served, list) = known("core-served-unopened", Served::in_process, 1 << 40).await;
-    let size = list.pack_record(0).unwrap().pack_size;
-    let _ = served
-        .store
-        .open(&EntrySpec {
-            pack: first_pack(&list),
-            size: size + 1,
-        })
-        .unwrap();
+    let mut other = None;
+    let (live, served, _) = known_after(
+        "core-served-unopened",
+        Served::in_process,
+        1 << 40,
+        |served, list| {
+            let size = list.pack_record(0).unwrap().pack_size;
+            other = Some(
+                served
+                    .store
+                    .open(&EntrySpec {
+                        pack: first_pack(list),
+                        size: size + 1,
+                    })
+                    .unwrap(),
+            );
+        },
+    )
+    .await;
+    assert!(other.is_some(), "the entry of another size is open");
     let core = Arc::clone(&live.core);
     let opened = live
         .on_core(move |core_ref| {
@@ -154,6 +178,28 @@ async fn a_session_is_opened_only_for_a_known_source_which_is_not_recorded_again
     let other = crate::TreeDigest::from_bytes([7; 32]);
     assert!(!served.trees.inherited((other, AT), list, || true));
     assert_eq!(served.trees.tree_at(AT), Some(digest));
+}
+
+/// Asserts that a second source of a tree whose session is open, found by a later pass of
+/// `resume`, is recorded with no hold by name: the session holds the tree's groups already, so
+/// nothing more is held or charged. Catches a hold by name taken beside the session, which would
+/// keep the tree held after its last source ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_source_found_while_its_tree_has_a_session_takes_no_hold_by_name() {
+    let (live, served, list) = known("core-served-second", Served::new, 1 << 40).await;
+    let core = Arc::clone(&live.core);
+    let opened = live
+        .on_core(move |_| core.fills.open_served(AT).is_ok())
+        .await;
+    assert!(opened);
+    assert!(served.trees.at(AT).is_some());
+    let holders = served.store.held_bytes_by_holder();
+    let held = served.store.held_bytes();
+    let digest = served.trees.tree_at(AT).expect("known");
+    assert!(served.trees.inherited((digest, "again"), list, || true));
+    assert_eq!(served.trees.tree_at("again"), Some(digest));
+    assert_eq!(served.store.held_bytes_by_holder(), holders);
+    assert_eq!(served.store.held_bytes(), held);
 }
 
 /// Asserts what the NFS front finds of a file, with no request of the cache: a file of a tree

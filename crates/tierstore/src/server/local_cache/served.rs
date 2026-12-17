@@ -977,6 +977,9 @@ mod prepare_held_tests;
 #[path = "served/prepare_tests.rs"]
 mod prepare_tests;
 #[cfg(all(test, target_os = "linux"))]
+#[path = "served/rebuild_tests.rs"]
+mod rebuild_tests;
+#[cfg(all(test, target_os = "linux"))]
 #[path = "served/recency_tests.rs"]
 mod recency_tests;
 #[cfg(all(test, target_os = "linux"))]

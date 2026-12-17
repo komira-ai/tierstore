@@ -71,8 +71,15 @@ fn closed(served: &Served, spec: &EntrySpec) {
 /// with no read path, and a read path attached to the cache after it: the process that took over,
 /// whose provider is not made yet.
 async fn before_the_restart(name: &str) -> (Rig, Served) {
+    before_the_restart_of(name, &["js.1"]).await
+}
+
+/// [`before_the_restart`], with the sources `runs` of the same tree mounted.
+async fn before_the_restart_of(name: &str, runs: &[&str]) -> (Rig, Served) {
     let rig = Rig::new(name).await;
-    rig.mounted("js.1", 0).await;
+    for run in runs {
+        rig.mounted(run, 0).await;
+    }
     let served = Served::new(&format!("{name}-served"), 1 << 30, 1 << 40);
     assert!(rig.bench.rig.cache.serve_trees(served.trees.clone()));
     (rig, served)
@@ -99,9 +106,8 @@ fn restarted(rig: &Rig) -> Provider {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn after_a_restart_every_group_of_a_placed_tree_is_held_with_no_read_and_no_mount() {
     let name = "prov-restart-held";
-    let (rig, served) = before_the_restart(name).await;
-    // A second source of the same tree: one hold by name for both.
-    rig.mounted("js.2", 0).await;
+    // Two sources of the same tree: one hold by name for both.
+    let (rig, served) = before_the_restart_of(name, &["js.1", "js.2"]).await;
     let next = restarted(&rig);
     resume(&next.shared).await;
     let spec = pack_spec(&rig);
