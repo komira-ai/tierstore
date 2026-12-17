@@ -647,8 +647,8 @@ async fn a_request_that_makes_no_progress_is_cut_as_a_timeout() {
 /// again before the source is let go. A paused clock moves by itself to the next timer whenever
 /// the runtime has nothing ready, a wait for a socket included, so the exchange with the store
 /// is kept out of the pause: paused through it, the request's timeout could pass, in no real
-/// time, while the store's answer was still on its way. The timeout is as long as the other
-/// tests' of the store, for the part of the request that runs in real time.
+/// time, while the store's answer was still on its way. The timeout is long enough that the
+/// part of the request that runs in real time, an exchange over loopback, does not reach it.
 #[tokio::test]
 async fn a_slow_source_does_not_stall_the_request() {
     let s3 = FakeS3::start().await;
