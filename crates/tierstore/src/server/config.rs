@@ -672,7 +672,7 @@ pub(super) fn settings(
         warn_ignored_fill_socket(cache);
     }
     let listed = with_legacy(interface, server.listen.take(), oci)?;
-    let fronts = interfaces(&listed)?;
+    let fronts = interfaces(&listed, &per_run.host.names)?;
     let read_path = read_path_of(read_table, hot_store.is_none() && local_cache.is_some())?;
     let shaped = match (hot_store, cold_store, local_cache) {
         (Some(hot), Some(cold), None) => {

@@ -49,7 +49,7 @@ use super::config_unknown::Strict;
 use super::listen::Addrs;
 use super::provider::ProviderFlags;
 use super::provider::config::provider_of;
-use super::treefs::{NfsTable, PutTable};
+use super::treefs::{Lookup, NfsTable, PutTable};
 
 /// Why an `[[interface]]` of type `trees` is refused: the gRPC front of node-local trees was
 /// removed, and the tree store, the mount provider and the fs interface stayed.
@@ -252,7 +252,7 @@ fn refuse_provider_params(place: &str, kind: &str, params: &Params) -> Result<()
         ("fetch_timeout", params.fetch_timeout.is_some()),
     ];
     refuse(place, &format!("not for type \"{kind}\""), &theirs)?;
-    refuse_fs_params(place, kind, params)
+    refuse_fs_params(place, kind, params, false)
 }
 
 /// Refuses a `tls_cert_file` without a `tls_key_file`, and the other way round.
@@ -437,15 +437,20 @@ pub(super) fn with_legacy(
 /// file of a Mac of the two-process layout is such a file.
 pub(super) const NO_FS: &str = "a mount-provider needs an [[interface]] with type = \"fs\" in the same file: the provider answers directories under that interface's mount, and no other process serves one (tierstore fs is no longer a process of its own)";
 
-/// The interfaces the entries of a file stand for.
+/// The interfaces the entries of a file stand for; `lookup` looks the provider's `client_group` up
+/// when it is a name.
 ///
 /// # Errors
 /// A [`ConfigError`] that names the entry by its place in the list (`interface[1]`): a type that
 /// is not one, a missing or doubled place to listen, an address in use by another entry, a param
 /// the type does not take, `oci` entries that disagree, a `trees` entry ([`TREES_REMOVED`]), a
 /// second `mount-provider` or `fs` entry, a `mount-provider` entry in a file with no `fs` entry
-/// ([`NO_FS`]), and a provider's `mountpoint` that is not the `fs` interface's.
-pub(super) fn interfaces(tables: &[InterfaceTable]) -> Result<Interfaces, ConfigError> {
+/// ([`NO_FS`]), a provider's `mountpoint` that is not the `fs` interface's, and a provider's
+/// `client_group` that names no group.
+pub(super) fn interfaces(
+    tables: &[InterfaceTable],
+    lookup: Lookup<'_>,
+) -> Result<Interfaces, ConfigError> {
     let mut s3 = Vec::new();
     let mut oci: Option<(usize, OciFlags)> = None;
     let mut provider: Option<ProviderFlags> = None;
@@ -465,7 +470,7 @@ pub(super) fn interfaces(tables: &[InterfaceTable]) -> Result<Interfaces, Config
                 return Err(invalid(&format!("{at}.type"), why));
             }
             "mount-provider" => {
-                provider = Some(provider_of(&at, &table.params)?);
+                provider = Some(provider_of(&at, &table.params, lookup)?);
                 if table.params.mountpoint.is_some() {
                     provider_given = Some(at.clone());
                 }

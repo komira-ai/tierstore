@@ -210,7 +210,8 @@ pub(in crate::server) fn fs_of(at: &str, params: &Params) -> Result<FsInterface,
     })
 }
 
-/// Refuses the params only an `fs` interface takes in an interface of type `kind` at `place`.
+/// Refuses the params only an `fs` interface takes in an interface of type `kind` at `place`;
+/// `client_group` too unless `group_taken` (a `mount-provider` interface takes it).
 ///
 /// # Errors
 /// The first of them that is given, by name.
@@ -218,10 +219,14 @@ pub(in crate::server) fn refuse_fs_params(
     place: &str,
     kind: &str,
     params: &Params,
+    group_taken: bool,
 ) -> Result<(), ConfigError> {
     let theirs = [
         ("owner", params.owner.is_some()),
-        ("client_group", params.client_group.is_some()),
+        (
+            "client_group",
+            !group_taken && params.client_group.is_some(),
+        ),
         ("runtime_dir", params.runtime_dir.is_some()),
         ("control_socket", params.control_socket.is_some()),
         ("threads", params.threads.is_some()),

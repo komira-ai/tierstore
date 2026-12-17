@@ -794,7 +794,14 @@ pub(super) async fn serve_front(
     let providing = async {
         if let Some((flags, store)) = provided {
             let provider = Provider::new(store, cache.clone(), flags);
-            provider::serve(provider, &cache, &flags.socket, provider_halt).await;
+            provider::serve(
+                provider,
+                &cache,
+                &flags.socket,
+                flags.client_group,
+                provider_halt,
+            )
+            .await;
             tracing::debug!("tierstore: mount provider ended");
         }
     };

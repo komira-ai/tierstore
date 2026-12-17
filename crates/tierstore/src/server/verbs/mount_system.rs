@@ -1,6 +1,8 @@
 //! What `tierstore mount` asks of the system to show a tree at a path: [`Mounter`], whose
-//! system's implementation is [`System`]: a bind mount on Linux, and on macOS, which has no bind
-//! mounts, a symbolic link to the tree's directory (`Link`), as jobscheduler's agent makes there.
+//! system's implementation is [`system`]: a bind mount on Linux ([`System`]) for a process with
+//! `CAP_SYS_ADMIN`, which a bind needs, and for one without it, and on macOS, which has no bind
+//! mounts, a symbolic link to the tree's directory ([`Link`]), as jobscheduler's agent makes on a
+//! Mac.
 //! [`Way`] says which, for the verb checks the path by it: a bind needs an empty directory, a link
 //! a path where nothing is. The unit tests of the verb use a fake one and the link itself, which is
 //! ordinary file code and is tested on Linux too; the bind mount itself is run by the integration
@@ -27,10 +29,6 @@ pub(super) enum Way {
     /// A bind mount, at an empty directory.
     Bind,
     /// A symbolic link, made where nothing is.
-    #[cfg_attr(
-        all(target_os = "linux", not(test)),
-        expect(dead_code, reason = "Linux binds; only macOS and the tests link")
-    )]
     Link,
 }
 
@@ -112,6 +110,44 @@ fn read_only_bind<E>(
     })
 }
 
+/// The bit of `CAP_SYS_ADMIN` in a capability set (`linux/capability.h`).
+#[cfg(target_os = "linux")]
+const CAP_SYS_ADMIN: u32 = 21;
+
+/// Whether a process whose `/proc/<pid>/status` is `status` may bind: its effective set
+/// (`CapEff:`, in hex) has `CAP_SYS_ADMIN`. A status that cannot be read, or has no such line, is
+/// taken as a yes, so the bind is tried and its refusal said.
+#[cfg(target_os = "linux")]
+pub(super) fn admin(status: &io::Result<String>) -> bool {
+    let Ok(status) = status else {
+        return true;
+    };
+    let effective = status
+        .lines()
+        .find_map(|line| line.strip_prefix("CapEff:"))
+        .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok());
+    effective.is_none_or(|set| set & (1 << CAP_SYS_ADMIN) != 0)
+}
+
+/// The mounter of a Linux process whose `/proc/<pid>/status` is `status`: the bind mounts with
+/// `CAP_SYS_ADMIN` ([`admin`]), links without it, as on macOS.
+#[cfg(target_os = "linux")]
+pub(super) fn mounter_of(status: &io::Result<String>) -> &'static dyn Mounter {
+    if admin(status) { &System } else { &Link }
+}
+
+/// The mounter of this process: on Linux by its own capabilities ([`mounter_of`]).
+#[cfg(target_os = "linux")]
+pub(super) fn system() -> &'static dyn Mounter {
+    mounter_of(&std::fs::read_to_string("/proc/self/status"))
+}
+
+/// The mounter of this process: on macOS, links.
+#[cfg(not(target_os = "linux"))]
+pub(super) fn system() -> &'static dyn Mounter {
+    &System
+}
+
 /// The bind mounts of Linux.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, Default)]
@@ -147,12 +183,11 @@ impl Mounter for System {
 #[cfg(not(target_os = "linux"))]
 pub(super) use Link as System;
 
-/// A symbolic link at the path to the tree's directory, in place of a bind mount.
-#[cfg(any(not(target_os = "linux"), test))]
+/// A symbolic link at the path to the tree's directory, in place of a bind mount: on macOS, and on
+/// Linux for a process without `CAP_SYS_ADMIN`.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Link;
 
-#[cfg(any(not(target_os = "linux"), test))]
 impl Mounter for Link {
     fn way(&self) -> Way {
         Way::Link

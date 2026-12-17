@@ -1,12 +1,15 @@
 //! The mount table as `tierstore mount` reads it: the mount point of each line, its escapes undone;
-//! the steps of a read-only bind; and the link that stands for a bind on macOS, which is ordinary
-//! file code and is tested on every system.
+//! the steps of a read-only bind; the link that stands for a bind on macOS and on Linux without
+//! `CAP_SYS_ADMIN`, which is ordinary file code and is tested on every system; and which Linux
+//! process binds.
 
 use std::cell::RefCell;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
-use super::{Link, Mounter as _, System, Way, mount_points, read_only_bind};
+use super::{Link, Mounter as _, System, Way, mount_points, read_only_bind, system};
+#[cfg(target_os = "linux")]
+use super::{admin, mounter_of};
 
 /// Asserts that the mount point is the fifth field of each line of a `mountinfo` table, with the
 /// kernel's octal escapes of a space, a tab, a new line and a backslash undone, and that a `\` not
@@ -96,6 +99,7 @@ fn a_bind_whose_remount_is_refused_is_removed_before_the_error_is_given() {
 #[test]
 fn the_mounter_of_macos_makes_links() {
     assert_eq!(System.way(), Way::Link);
+    assert_eq!(system().way(), Way::Link);
 }
 
 /// Asserts what the link does: it is made only where nothing is (a path that is a link already, or
@@ -146,4 +150,31 @@ fn a_link_is_made_only_where_nothing_is_and_only_a_link_is_removed() {
         Link.unmount(&below).unwrap_err().kind(),
         ErrorKind::NotADirectory
     );
+}
+
+/// Asserts that on Linux a process binds only with `CAP_SYS_ADMIN` in the effective set of its
+/// status (`CapEff:`), whatever else it has, and is given the link otherwise; that a set that
+/// cannot be read is taken as a yes (the bind is tried and its refusal said); and that the system's
+/// mounter is chosen by this process's own status.
+#[cfg(target_os = "linux")]
+#[test]
+fn on_linux_only_a_process_with_cap_sys_admin_binds() {
+    let status = |effective: &str| -> std::io::Result<String> {
+        Ok(format!(
+            "Name:\ttierstore\nCapInh:\t0000000000000000\nCapPrm:\t000001ffffffffff\nCapEff:\t{effective}\nCapBnd:\t000001ffffffffff\n"
+        ))
+    };
+    // Root's whole set; CAP_SYS_ADMIN alone (bit 21); every bit but it; none.
+    assert!(admin(&status("000001ffffffffff")));
+    assert!(admin(&status("0000000000200000")));
+    assert!(!admin(&status("000001ffffdfffff")));
+    assert!(!admin(&status("0000000000000000")));
+    // What cannot be read is taken as a yes: no file, no `CapEff:` line, a value that is not hex.
+    assert!(admin(&Err(std::io::Error::from(ErrorKind::NotFound))));
+    assert!(admin(&Ok("Name:\ttierstore\n".to_owned())));
+    assert!(admin(&status("not hex")));
+    assert_eq!(mounter_of(&status("0000000000200000")).way(), Way::Bind);
+    assert_eq!(mounter_of(&status("0000000000000000")).way(), Way::Link);
+    let own = std::fs::read_to_string("/proc/self/status");
+    assert_eq!(system().way(), mounter_of(&own).way());
 }

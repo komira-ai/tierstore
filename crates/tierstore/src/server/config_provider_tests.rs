@@ -3,10 +3,11 @@
 
 use std::path::PathBuf;
 
-use super::super::config::settings_from_text;
+use super::super::config::{Host, PerRun, settings_from_text};
 use super::super::config_interface::NO_FS;
 use super::super::config_testing::DEFAULTS;
 use super::super::provider::ProviderFlags;
+use super::super::treefs::builders;
 
 /// The tables of a cache node, without its interfaces; `local` goes in `[local_cache]` and
 /// `server` in `[server]`.
@@ -134,6 +135,7 @@ fn a_mount_provider_interface_with_its_socket_alone_takes_the_defaults() {
         socket: PathBuf::from(SOCKET),
         mountpoint: PathBuf::from("/run/tierstore/fs"),
         served: true,
+        client_group: None,
     };
     assert_eq!(provider_of(&[s3(), with_socket("")]), Some(wanted));
 }
@@ -148,6 +150,7 @@ fn the_params_of_a_mount_provider_interface_are_the_provider() {
         socket: PathBuf::from(SOCKET),
         mountpoint: PathBuf::from("/mnt/tierstore"),
         served: true,
+        client_group: None,
     };
     let mounted = "mountpoint = \"/mnt/tierstore\"";
     assert_eq!(
@@ -302,4 +305,64 @@ fn the_providers_socket_is_not_another_socket_of_the_node() {
     let same = cache_node("", &format!("fill_socket = \"{SOCKET}\""));
     let text = format!("{}{}{}{same}", s3(), with_socket(""), fs(""));
     assert!(settings_from_text(&text, DEFAULTS).is_ok());
+}
+
+/// The knobs of a run on a system whose one group name is `builders`, id 2001.
+const BUILDERS: PerRun = PerRun {
+    host: Host {
+        names: builders,
+        ..Host::SYSTEM
+    },
+    ..DEFAULTS
+};
+
+/// What a cache node's file whose provider has `params` after its socket loads to, on the system
+/// of [`BUILDERS`]: its provider's `client_group`, or the refusal.
+fn client_group_of(params: &str) -> Result<Option<u32>, String> {
+    let text = format!(
+        "{}{}{}{}",
+        s3(),
+        with_socket(params),
+        fs(""),
+        cache_node("", "")
+    );
+    let settings = settings_from_text(&text, BUILDERS).map_err(|why| why.to_string())?;
+    let cache = settings.into_cache().expect("a cache node");
+    Ok(cache.provider.expect("a provider").client_group)
+}
+
+/// Asserts that `params.client_group` of a `mount-provider` interface is the group of its socket:
+/// a name of the system is its group id, a number is that id, and a file that leaves it out has
+/// none (the socket is then mode 0600, as before the key).
+#[test]
+fn a_client_group_is_the_group_of_the_providers_socket() {
+    assert_eq!(
+        client_group_of(", client_group = \"builders\""),
+        Ok(Some(2001))
+    );
+    assert_eq!(client_group_of(", client_group = \"77\""), Ok(Some(77)));
+    assert_eq!(client_group_of(""), Ok(None));
+}
+
+/// Asserts that a `client_group` that names no group is refused at load, naming the key: a name
+/// the system does not have, an empty name, and a number past the largest group id.
+#[test]
+fn a_client_group_that_names_no_group_is_refused_naming_the_key() {
+    let key = "interface[1].params.client_group";
+    assert_eq!(
+        client_group_of(", client_group = \"nobody-here\""),
+        Err(format!(
+            "{key}: \"nobody-here\" is neither a group id nor the name of a group of this system"
+        ))
+    );
+    assert_eq!(
+        client_group_of(", client_group = \"\""),
+        Err(format!(
+            "{key}: \"\" is neither a group id nor the name of a group of this system"
+        ))
+    );
+    assert_eq!(
+        client_group_of(", client_group = \"4294967296\""),
+        Err(format!("{key}: the group id 4294967296 is too large"))
+    );
 }

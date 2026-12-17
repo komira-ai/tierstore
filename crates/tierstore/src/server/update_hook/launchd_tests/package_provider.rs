@@ -110,7 +110,7 @@ impl PackageProvider {
         let halt = Arc::new(Notify::new());
         let (provider, cache) = (rig.provider.clone(), rig.bench.rig.cache.clone());
         let (path, notify) = (socket.clone(), Arc::clone(&halt));
-        runtime.spawn(async move { serve(provider, &cache, &path, notify).await });
+        runtime.spawn(async move { serve(provider, &cache, &path, None, notify).await });
         runtime.block_on(crate::server::local_cache::testing::until(
             "the socket is bound",
             || socket.exists(),

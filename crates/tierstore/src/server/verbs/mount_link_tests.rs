@@ -3,7 +3,8 @@
 //! ordinary file code, so these run on every system. The link points at the directory the provider
 //! answered; a path where something is is refused; a link there is taken as a mount; a renewal not
 //! answered with the directory links the path again; a link removed from another shell ends the
-//! mount; and `unmount` removes the link and releases the tree.
+//! mount; `unmount` removes the link and releases the tree; and on Linux a process without
+//! `CAP_SYS_ADMIN` is given the link.
 
 use super::super::super::mount_system::Link;
 use super::*;
@@ -250,5 +251,57 @@ async fn unmount_removes_the_link_and_releases() {
     assert_eq!(String::from_utf8(err).unwrap(), unmounted(&kept));
     assert!(std::fs::metadata(&kept).unwrap().is_dir());
     served.assert_released(&kept).await;
+    served.stop().await;
+}
+
+/// Asserts that on Linux a process without `CAP_SYS_ADMIN` is given the link and not the bind (its
+/// status here has an effective set without it); that its mount makes the path a link to the
+/// directory the service answered, says so, and at a stop removes the link and releases the tree;
+/// and that `tierstore unmount` with that mounter removes a tree's link at the path and releases
+/// the tree. Catches a bind tried without the capability, or a link the stop or `unmount` leaves.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn without_cap_sys_admin_the_mount_is_a_link_and_unmount_removes_it() {
+    use super::super::super::mount_system::mounter_of;
+    let mounter = mounter_of(&Ok("CapEff:\t0000000000000001\n".to_owned()));
+    assert_eq!(mounter.way(), Way::Link);
+    let served = Served::start("mlink-noadmin").await;
+    let (at, id) = (link_at(&served, "tree"), served.id());
+    let steps = Steps::default();
+    let seen = Arc::new(Mutex::new(None));
+    let (link, seen_at) = (at.clone(), Arc::clone(&seen));
+    steps.at(1, move || {
+        *seen_at.lock().unwrap() = Some(std::fs::read_link(&link).unwrap())
+    });
+    let stop = stop_at(&steps, 2);
+    let node = served.node(Duration::from_secs(3600));
+    let said = mounting(&node, id, &at, mounter, &steps, stop).await;
+    assert_eq!(said.done, Ok(()));
+    let dir = dir_of(&at);
+    assert_eq!(seen.lock().unwrap().take(), Some(dir.clone()));
+    assert_eq!(
+        said.err,
+        format!(
+            "{}tierstore mount: unmounted {}\n",
+            linked_line(&id, &at, &dir),
+            at.display()
+        )
+    );
+    assert!(std::fs::symlink_metadata(&at).is_err());
+    served.assert_released(&at).await;
+
+    let dir = served.placed(&at).await;
+    mounter.bind(&dir, &at).unwrap();
+    let mut err = Vec::new();
+    assert_eq!(
+        unmount(&served.service(), mounter, &at, &mut err).await,
+        Ok(())
+    );
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        format!("tierstore unmount: unmounted {}\n", at.display())
+    );
+    assert!(std::fs::symlink_metadata(&at).is_err());
+    served.assert_released(&at).await;
     served.stop().await;
 }

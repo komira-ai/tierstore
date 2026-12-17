@@ -49,10 +49,15 @@ struct Served {
 
 impl Served {
     fn start(provider: &Provider, cache: &LocalCache, path: &Path) -> Self {
+        Self::start_of(provider, cache, path, None)
+    }
+
+    /// The provider served on a socket of the group `group`, if there is one.
+    fn start_of(provider: &Provider, cache: &LocalCache, path: &Path, group: Option<u32>) -> Self {
         let halt = Arc::new(Notify::new());
         let (provider, cache, path) = (provider.clone(), cache.clone(), path.to_owned());
         let notify = Arc::clone(&halt);
-        let task = tokio::spawn(async move { serve(provider, &cache, &path, notify).await });
+        let task = tokio::spawn(async move { serve(provider, &cache, &path, group, notify).await });
         Self { halt, task }
     }
 
@@ -137,6 +142,38 @@ fn a_refusal_is_its_code_and_a_bounded_reason() {
     let cut = status_of(ProviderError::Refused(long.clone()));
     assert_eq!(cut.message().len(), 255);
     assert!(long.starts_with(cut.message()));
+}
+
+/// Asserts that a provider whose interface names a `client_group` serves its socket mode 0660 and
+/// of that group (one of this user's groups other than its own, when it has one), and answers a
+/// call on it.
+#[tokio::test]
+async fn a_provider_with_a_client_group_serves_a_socket_of_that_group() {
+    use std::os::unix::fs::MetadataExt as _;
+    let rig = Rig::new("prov-socket-group").await;
+    let place = Place::new("prov-socket-group");
+    let own = rustix::process::getegid().as_raw();
+    let group = rustix::process::getgroups()
+        .unwrap()
+        .into_iter()
+        .map(rustix::process::Gid::as_raw)
+        .find(|group| *group != own)
+        .unwrap_or(own);
+    let served = Served::start_of(
+        &rig.provider,
+        &rig.bench.rig.cache,
+        &place.path,
+        Some(group),
+    );
+    let mut client = Client::connect(&place.path).await;
+    let meta = std::fs::metadata(&place.path).unwrap();
+    assert_eq!((meta.mode() & 0o777, meta.gid()), (0o660, group));
+    let release = ReleaseRequest {
+        source: source("js.1", 0),
+    };
+    let released: ReleaseResponse = client.call("Release", &release).await.unwrap();
+    assert_eq!(released, ReleaseResponse {});
+    served.stop().await;
 }
 
 /// Asserts the four calls over the socket, as the agent makes them: a prepare, a mount that answers
@@ -388,7 +425,7 @@ async fn a_handed_instance_answers_unavailable_until_its_successor_replaces_its_
         .unwrap_err();
     assert_eq!(again.message(), HANDED_OVER);
     // The successor's socket, as its bind makes it: renamed over the path.
-    let (_newer, newer_file) = bind_socket(&place.path).unwrap();
+    let (_newer, newer_file) = bind_socket(&place.path, None).unwrap();
     let newer = identity(&place.path);
     let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let seen = Arc::clone(&closed);

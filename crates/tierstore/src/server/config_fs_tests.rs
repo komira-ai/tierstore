@@ -654,7 +654,11 @@ fn the_fs_params_and_the_other_types_params_are_apart() {
         ("oci", "addresses = [\"127.0.0.1:5000\"], "),
         ("mount-provider", "socket = \"/p.sock\", "),
     ] {
-        for param in theirs {
+        // A mount-provider takes `client_group`, the group of its socket.
+        let refused = theirs
+            .iter()
+            .filter(|param| kind != "mount-provider" || !param.starts_with("client_group"));
+        for param in refused {
             let name = param.split(' ').next().expect("a name");
             let entry =
                 format!("[[interface]]\ntype = \"{kind}\"\nparams = {{ {listen}{param} }}\n\n");

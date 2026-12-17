@@ -19,6 +19,10 @@
 //! bounded by the store's client and by the release of their source (module `prepare`), and a
 //! file of a tree is read by its first open, which the `fs` interface's own `fetch_timeout`
 //! bounds.
+//! `params.client_group`, if given, is the group (a name of this system, looked up at load, or a
+//! number) that may use the socket: the socket is then mode 0660 and of that group, so a person in
+//! the group runs `tierstore mount` without root; without it the socket is mode 0600. A name the
+//! system does not have is refused at load, naming the key.
 //! The interface listens on no address and takes no other param; a file has at most one, and only
 //! a cache node's file has one, since the provider makes its trees in the node's tree store.
 
@@ -30,17 +34,20 @@ use super::super::config_combined::normalised;
 use super::super::config_handoff::MOST_SOCKET_PATH;
 use super::super::config_interface::Params;
 use super::super::lock::check_lock_path;
+use super::super::treefs::{Database, Lookup, id_of};
 use super::{DEFAULT_MOUNTPOINT, ProviderFlags};
 
-/// The settings of the provider that a `mount-provider` interface at `at` says.
+/// The settings of the provider that a `mount-provider` interface at `at` says; `lookup` looks
+/// `client_group` up when it is a name.
 ///
 /// # Errors
 /// A param the type does not take, no `socket`, a `socket` that is not an absolute path of a file
-/// or is too long, a `mountpoint` that is not absolute, or a `fetch_timeout` of zero; each names
-/// its key.
+/// or is too long, a `mountpoint` that is not absolute, a `fetch_timeout` of zero, or a
+/// `client_group` that names no group; each names its key.
 pub(in crate::server) fn provider_of(
     at: &str,
     params: &Params,
+    lookup: Lookup<'_>,
 ) -> Result<ProviderFlags, ConfigError> {
     let place = format!("{at}.params");
     let others = [
@@ -60,7 +67,7 @@ pub(in crate::server) fn provider_of(
     ];
     let why = "not for type \"mount-provider\": it listens on its socket alone";
     refuse(&place, why, &others)?;
-    refuse_fs_params(&place, "mount-provider", params)?;
+    refuse_fs_params(&place, "mount-provider", params, true)?;
     let socket = require(&place, "socket", params.socket.clone())?;
     let key = format!("{place}.socket");
     check_lock_path(&socket).map_err(|why| invalid(&key, format!("{socket:?} {why}")))?;
@@ -87,11 +94,20 @@ pub(in crate::server) fn provider_of(
         let why = "it must be longer than zero";
         return Err(invalid(&format!("{place}.fetch_timeout"), why));
     }
+    let client_group = params
+        .client_group
+        .as_deref()
+        .map(|group| {
+            let key = format!("{place}.client_group");
+            id_of(&key, Database::Group, group, lookup)
+        })
+        .transpose()?;
     // An `fs` interface of the same file makes it served (`config_fs.rs`).
     Ok(ProviderFlags {
         socket,
         mountpoint,
         served: false,
+        client_group,
     })
 }
 

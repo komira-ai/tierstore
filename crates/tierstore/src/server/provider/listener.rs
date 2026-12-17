@@ -1,6 +1,6 @@
-//! The socket of the provider: gRPC over HTTP/2 on a Unix socket, mode 0600 (see
-//! [`socket`](super::socket)). Which process of a hand-over serves it is the cache's
-//! ([`LocalCache::provider_socket`]):
+//! The socket of the provider: gRPC over HTTP/2 on a Unix socket, mode 0600, or 0660 and of the
+//! group `params.client_group` (see [`socket`](super::socket)). Which process of a hand-over
+//! serves it is the cache's ([`LocalCache::provider_socket`]):
 //!
 //! - a cache that is read-write binds it, and so does one promised the write role at `ready`
 //!   (the successor of a hand-over, from the moment the predecessor handed its writes over until
@@ -156,9 +156,9 @@ async fn step(socket: Option<&mut Listening>, service: &MountProviderServer<Prov
     }
 }
 
-/// Binds the socket, saying on stderr why it could not.
-fn bind(path: &Path) -> Option<Listening> {
-    match bind_socket(path) {
+/// Binds the socket, of the group `group` if there is one, saying on stderr why it could not.
+fn bind(path: &Path, group: Option<u32>) -> Option<Listening> {
+    match bind_socket(path, group) {
         Ok((listener, file)) => {
             tracing::info!("tierstore: the mount provider is at {}", path.display());
             Some(Listening {
@@ -178,14 +178,15 @@ fn bind(path: &Path) -> Option<Listening> {
     }
 }
 
-/// Serves `provider` on the socket at `path` until `halt` is notified, as the cache's role says
-/// (see the module): it is looked at again whenever the cache's mode changes, and each
-/// [`REBIND_PAUSE`] while a bind failed or a socket lingers. At the halt the socket is closed (its
-/// calls in flight answered, within [`CALL_WAIT`]).
+/// Serves `provider` on the socket at `path`, of the group `group` if there is one, until `halt`
+/// is notified, as the cache's role says (see the module): it is looked at again whenever the
+/// cache's mode changes, and each [`REBIND_PAUSE`] while a bind failed or a socket lingers. At the
+/// halt the socket is closed (its calls in flight answered, within [`CALL_WAIT`]).
 pub(in crate::server) async fn serve(
     provider: Provider,
     cache: &LocalCache,
     path: &Path,
+    group: Option<u32>,
     halt: Arc<Notify>,
 ) {
     let service = MountProviderServer::new(ProviderFront {
@@ -199,7 +200,7 @@ pub(in crate::server) async fn serve(
         let _ = modes.borrow_and_update();
         let role = cache.provider_socket();
         match role {
-            SocketRole::Serve if socket.is_none() => socket = bind(path),
+            SocketRole::Serve if socket.is_none() => socket = bind(path, group),
             SocketRole::Serve => {}
             SocketRole::Linger => {
                 if socket.as_ref().is_some_and(|s| !s.file.is_at_path()) {

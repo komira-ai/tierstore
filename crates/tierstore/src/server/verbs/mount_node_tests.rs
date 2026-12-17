@@ -189,6 +189,8 @@ fn the_command_lines_and_their_exit_statuses() {
 /// mount table and the watch of SIGTERM and SIGINT), each verb on a runtime of its own beside the
 /// provider's: a mount of an unknown id exits 1 with `no tree <id> in this store`, and an unmount
 /// of a path never mounted exits 0; and that the binary's verbs include both (`--help` exits 0).
+/// The path is an empty directory for a process the system's mounter binds for, and a path where
+/// nothing is for one it links for (one without `CAP_SYS_ADMIN`, as CI's user), as each needs.
 #[test]
 fn a_run_of_each_verb_on_a_node_file() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -196,7 +198,10 @@ fn a_run_of_each_verb_on_a_node_file() {
     let file = served.dir.path().join("node.toml");
     let text = node_text(&served.socket, "").replace(".tierstore/", "cas/");
     std::fs::write(&file, text).unwrap();
-    let at = served.at();
+    let at = match super::super::super::mount_system::system().way() {
+        Way::Bind => served.at(),
+        Way::Link => served.dir.path().join("link"),
+    };
     let config = file.to_str().unwrap();
     let path = at.to_str().unwrap();
     let id = unknown().to_string();

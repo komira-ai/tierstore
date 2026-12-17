@@ -1,7 +1,9 @@
 //! The verbs `tierstore mount` and `tierstore unmount`: a tree of the node's store shown at a path
 //! by its id, through the node's mount service and, on Linux, a bind mount, or on macOS, which has
-//! no bind mounts, a symbolic link to the tree's directory ([`Mounter::way`];
-//! `docs/design/trees-for-users.md`, sections 4.1 to 4.4).
+//! no bind mounts, and on Linux for a process without `CAP_SYS_ADMIN`, which a bind needs, a
+//! symbolic link to the tree's directory ([`Mounter::way`], [`system`](super::mount_system::system);
+//! `docs/design/trees-for-users.md`, sections 4.1 to 4.4). A person who is not root runs them
+//! when the `mount-provider` interface's `client_group` is a group of theirs.
 //!
 //! ```text
 //! tierstore mount [--config <node file>] <id> <path>
@@ -118,7 +120,7 @@ pub(super) struct MountArgs {
     /// The tree's id: 64 lower-case hex digits.
     #[arg(value_name = "ID", value_parser = parse_id)]
     id: TreeDigest,
-    /// Where the tree is shown: on Linux an empty directory, bind-mounted; on macOS a path where nothing is, made a link to the tree.
+    /// Where the tree is shown: on Linux, with CAP_SYS_ADMIN (root), an empty directory, bind-mounted; on macOS, and on Linux without CAP_SYS_ADMIN, a path where nothing is, made a link to the tree.
     #[arg(value_name = "PATH")]
     path: PathBuf,
 }
@@ -737,7 +739,7 @@ async fn signalled() {
 /// and SIGTERM or SIGINT.
 pub(super) fn run_mount(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> ExitCode {
     let knobs = Knobs {
-        mounter: &super::mount_system::System,
+        mounter: super::mount_system::system(),
         sleeper: &crate::TokioSleeper,
         stop: signalled(),
     };
@@ -746,7 +748,7 @@ pub(super) fn run_mount(args: &[OsString], out: &mut dyn Write, err: &mut dyn Wr
 
 /// The exit status of `tierstore unmount <args>`, with the mounts of the system.
 pub(super) fn run_unmount(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> ExitCode {
-    run_unmount_with(args, out, err, &super::mount_system::System)
+    run_unmount_with(args, out, err, super::mount_system::system())
 }
 
 #[cfg(test)]

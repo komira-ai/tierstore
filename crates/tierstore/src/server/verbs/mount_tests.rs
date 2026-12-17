@@ -242,7 +242,7 @@ impl Served {
         let halt = Arc::new(Notify::new());
         let (provider, cache) = (rig.provider.clone(), rig.bench.rig.cache.clone());
         let (path, notify) = (socket.clone(), Arc::clone(&halt));
-        let task = tokio::spawn(async move { serve(provider, &cache, &path, notify).await });
+        let task = tokio::spawn(async move { serve(provider, &cache, &path, None, notify).await });
         crate::server::provider::testing::listening(&socket).await;
         Self {
             rig,
