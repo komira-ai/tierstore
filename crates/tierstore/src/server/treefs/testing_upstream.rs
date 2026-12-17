@@ -46,6 +46,8 @@ pub(in crate::server) struct Upstream {
     gate_changed: Condvar,
     /// The fills in flight, once a test closes their gate ([`Upstream::gate_verb`]).
     fills: Mutex<Option<Arc<VerbGate>>>,
+    /// The asks of folder records, once a test closes their gate ([`Upstream::gate_records`]).
+    record_gate: Mutex<Option<Arc<VerbGate>>>,
 }
 
 /// The gate of the fills, and what wakes the fills that wait at it.
@@ -102,6 +104,7 @@ impl Upstream {
             gate: Mutex::new(Gate::default()),
             gate_changed: Condvar::new(),
             fills: Mutex::new(None),
+            record_gate: Mutex::new(None),
         }
     }
 
@@ -355,6 +358,49 @@ impl Upstream {
     /// Keeps that the read path asked for the record `digest`.
     pub(in crate::server::treefs) fn asked_record(&self, digest: &str) {
         locked(&self.records).push(format!("record {digest}"));
+    }
+
+    /// Makes every ask of a folder record received from now on wait, once received, for a permit
+    /// of [`Upstream::permit_records`]: for a test that needs asks of records in flight.
+    pub(in crate::server) fn gate_records(&self) {
+        let gate = Gate {
+            gating: true,
+            ..Gate::default()
+        };
+        *locked(&self.record_gate) = Some(Arc::new((Mutex::new(gate), Condvar::new())));
+    }
+
+    /// The gate of the asks of records.
+    fn records_gate(&self) -> Arc<VerbGate> {
+        locked(&self.record_gate)
+            .clone()
+            .expect("a gate of the asks of records")
+    }
+
+    /// Lets `count` more asks of records go on.
+    pub(in crate::server) fn permit_records(&self, count: usize) {
+        let gate = self.records_gate();
+        locked(&gate.0).given += count;
+        gate.1.notify_all();
+    }
+
+    /// Waits until `count` asks of records have been received in all, since the gate was closed.
+    pub(in crate::server) fn wait_for_records(&self, count: usize) {
+        let gate = self.records_gate();
+        let _gate = gate
+            .1
+            .wait_while(locked(&gate.0), |gate| gate.started < count)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+
+    /// Takes an ask of a record (`testing_reads.rs`, at each locate of a key `trees/<digest>`):
+    /// waits for a permit if a test closed the gate of the asks of records.
+    pub(in crate::server::treefs) fn ask_record(&self) {
+        let gate = locked(&self.record_gate).clone();
+        if let Some(gate) = gate {
+            tokio::task::block_in_place(|| Self::enter(&gate.0, &gate.1));
+            Self::leave(&gate.0, &gate.1);
+        }
     }
 
     /// Keeps that the read path read `range` of the object `key`.

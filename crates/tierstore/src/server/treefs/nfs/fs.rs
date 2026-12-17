@@ -727,6 +727,10 @@ fn namespace(id: fileid3) -> bool {
 }
 
 #[cfg(test)]
+#[path = "blocking_tests.rs"]
+mod blocking_tests;
+
+#[cfg(test)]
 #[path = "engine_read_tests.rs"]
 mod engine_read_tests;
 
