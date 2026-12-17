@@ -1,6 +1,7 @@
 //! The settings of an outbox and the prefixes it writes behind: what `[local_cache.outbox]` and the
 //! policies of the file make of them (`docs/design/ack-levels.md`, section 14).
 
+use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -27,9 +28,9 @@ pub(crate) struct OutboxSettings {
     /// The copier's settings; its `max_records` bounds the records not yet passed (the budget
     /// of `outbox_records`).
     pub(crate) copier: CopierConfig,
-    /// The prefixes whose keys may be written behind. None from the configuration in this
-    /// release: `writers = "node"`, which opens one, is refused at load; the tests open prefixes
-    /// themselves, with their claim segments (`docs/design/write-behind-ownership.md` 4.1).
+    /// The prefixes whose keys may be written behind: one for each policy with
+    /// `writers = "node"`, with its claim segments (`docs/design/write-behind-ownership.md` 4.1).
+    /// The tests open prefixes of their own.
     pub(crate) open: Vec<OpenPrefix>,
     /// The most a barrier waits for the records before it (`barrier_wait`, 5.2).
     pub(crate) barrier_wait: Duration,
@@ -47,6 +48,48 @@ pub(crate) struct OutboxSettings {
     /// `docs/design/write-behind-ownership.md` 4.4; 8 by default). The node's id is not a setting:
     /// it is generated into the outbox directory (`super::super::node_id`).
     pub(crate) earlier_max: usize,
+    /// The peer channel: how a node reads a key another node has written and not yet copied
+    /// (`docs/design/write-behind-ownership.md` 9).
+    pub(crate) peer: PeerSettings,
+}
+
+/// The settings of the peer channel (`peer_listen`, `peer_advertise`, `peer_key_file`,
+/// `peer_read_wait` and `claim_cache` of `[local_cache.outbox]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PeerSettings {
+    /// The address the node serves the channel at; none: it serves none. Port 0 lets the system
+    /// pick one.
+    pub(crate) listen: Option<SocketAddr>,
+    /// The address the node writes as its `peer` in its claim objects; none: the address
+    /// `listen` is bound to.
+    pub(crate) advertise: Option<String>,
+    /// The key file the channel is signed with; none: the node asks no one and serves none.
+    pub(crate) key_file: Option<PathBuf>,
+    /// The most a read waits for the nodes it asks.
+    pub(crate) read_wait: Duration,
+    /// How long a claim object read for such a read is kept.
+    pub(crate) claim_cache: Duration,
+}
+
+impl PeerSettings {
+    /// The most a read waits for the nodes it asks by default: 1 s.
+    pub(crate) const READ_WAIT: Duration = Duration::from_secs(1);
+
+    /// How long a claim object is kept by default: 1 s.
+    pub(crate) const CLAIM_CACHE: Duration = Duration::from_secs(1);
+}
+
+impl Default for PeerSettings {
+    /// No channel: nothing to listen at, no key, and the waits of the design.
+    fn default() -> Self {
+        Self {
+            listen: None,
+            advertise: None,
+            key_file: None,
+            read_wait: Self::READ_WAIT,
+            claim_cache: Self::CLAIM_CACHE,
+        }
+    }
 }
 
 impl OutboxSettings {
@@ -79,6 +122,7 @@ impl OutboxSettings {
             report_interval: Self::REPORT_INTERVAL,
             report_keys: Self::REPORT_KEYS,
             earlier_max: Self::EARLIER_MAX,
+            peer: PeerSettings::default(),
         }
     }
 
@@ -109,8 +153,8 @@ pub(crate) struct OpenPrefix {
     /// `k` of `policy.claim_segments` (`docs/design/write-behind-ownership.md` 4.1): a key is
     /// written behind only under a claimable prefix, the prefix and `k` more segments, that this
     /// node holds a live claim on (`super::super::claims`). None only for a prefix the tests of
-    /// slices 5 to 8 open without claims: the configuration opens none in this release, and
-    /// `claim_segments` is required with `writers = "node"` once it does.
+    /// slices 5 to 8 open without claims: the configuration always gives it, since
+    /// `claim_segments` is required with `writers = "node"`.
     pub(crate) claim_segments: Option<NonZeroU32>,
 }
 

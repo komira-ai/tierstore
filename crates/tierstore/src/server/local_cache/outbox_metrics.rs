@@ -6,7 +6,8 @@
 //! lane bytes, the age of the oldest, the records kept for the operator), the histogram of the
 //! copy times, and the counters of the records passed, the copy attempts that failed, the writes
 //! that went through, the barriers, the lane tails cut at the replay and the records lost; and
-//! the node's claims, by state, and the answers of its claim calls. Each
+//! the node's claims, by state, the answers of its claim calls, and the reads that asked the
+//! claimants of a key not yet copied. Each
 //! has a `# TYPE` line before its samples, and a labelled family has a sample for every value of
 //! its label, 0 or not.
 
@@ -17,6 +18,7 @@ use crate::outbox_copier::Failure;
 use crate::server::ops::ack::AckLevel;
 use crate::server::outbox::claims::Answered;
 use crate::server::outbox::node::{COPY_BOUNDS_MS, LostWhy, OutboxMetrics, Through};
+use crate::server::peer::Read;
 
 /// The families, each with a `# TYPE` line, written out for `docs/metrics.md`.
 const ACKS: &str = "tierstore_outbox_acks_total";
@@ -37,6 +39,7 @@ const DROPPED: &str = "tierstore_outbox_dropped_total";
 const LOST: &str = "tierstore_outbox_lost_records_total";
 const CLAIMS: &str = "tierstore_claims";
 const CLAIM_ANSWERS: &str = "tierstore_claim_answers_total";
+const PEER_READS: &str = "tierstore_peer_reads_total";
 
 /// The levels of `acks`, in its order.
 const LEVELS: [AckLevel; 4] = [
@@ -105,6 +108,12 @@ pub(super) fn render(metrics: &OutboxMetrics) -> String {
     let answers = Answered::ALL.iter().map(|answered| answered.label());
     let answers = answers.zip(metrics.claim_answers);
     counter(&mut text, (CLAIM_ANSWERS, "outcome"), answers);
+    let reads = Read::ALL.iter().map(|read| read.label());
+    counter(
+        &mut text,
+        (PEER_READS, "outcome"),
+        reads.zip(metrics.peer_reads),
+    );
     text
 }
 

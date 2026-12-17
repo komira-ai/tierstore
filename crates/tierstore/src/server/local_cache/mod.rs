@@ -146,6 +146,7 @@ mod extents;
 mod fill;
 pub(super) mod fs_bounds;
 pub(super) mod fs_holders;
+pub mod held_bench;
 mod hold;
 mod index;
 mod index_bounds;

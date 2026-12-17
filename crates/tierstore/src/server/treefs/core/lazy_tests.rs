@@ -622,8 +622,10 @@ fn reserved(rig: &Rig) -> u64 {
 /// run leaves both to the tree, which a lookup of the kernel still counts, until it leaves memory
 /// once no request has named it for `fs.tree_idle_secs`, and that this lets go of the hold and the
 /// bytes of every file it kept; and that a file still open then is held until its close, and let
-/// go at it. Catches a hold or a reservation that outlives the tree, which would keep the file's
-/// entry from the evictor and its bytes from the admission for as long as the process runs.
+/// go at it. The holds of a file are read as its open returns: the fill of its entry let go of
+/// it before the engine answered the open's read (`Engine::wait`). Catches a hold or a
+/// reservation that outlives the tree, which would keep the file's entry from the evictor and its
+/// bytes from the admission for as long as the process runs.
 #[test]
 fn a_lazy_tree_lets_go_of_the_holds_and_bytes_of_its_files_when_it_leaves_memory() {
     let (rig, tree) = rig("tfs-lazy-no-leak");

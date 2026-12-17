@@ -343,6 +343,50 @@ async fn a_restarted_node_reclaims_its_stored_generation_with_no_write() {
     assert_eq!(again.answers(), [1, 0, 0]);
 }
 
+/// Asserts that a claim object names the peer address of the node that wrote it, and that a node
+/// started again at another address claims its stored generation with one write that changes the
+/// peer and nothing else, while a node at the same address writes nothing; and that a node that
+/// replaces another keeps the replaced node's peer in `earlier`.
+#[tokio::test]
+async fn a_claim_names_its_peer_and_a_restart_at_another_address_rewrites_it() {
+    let store = store();
+    let boot = Arc::new(Mono::new());
+    let at =
+        |node: &str, peer: &str| claims_on(node, store.clone(), &boot).with_peer(peer.to_owned());
+    at("node-a", "127.0.0.1:7001")
+        .claim(PREFIX, Asked::At(5), MINUTE)
+        .await
+        .unwrap();
+    let object = stored(store.as_ref(), PREFIX).await;
+    assert_eq!(object["peer"], "127.0.0.1:7001");
+
+    let writes = || store.calls(Op::Put) + store.calls(Op::PutIfMatch);
+    let before = writes();
+    let same = at("node-a", "127.0.0.1:7001");
+    assert_eq!(same.peer(), "127.0.0.1:7001");
+    assert_eq!(same.claim(PREFIX, Asked::At(5), MINUTE).await.unwrap(), 5);
+    assert_eq!(writes(), before, "the same address writes nothing");
+
+    let moved = at("node-a", "127.0.0.1:7002");
+    assert_eq!(moved.claim(PREFIX, Asked::At(5), MINUTE).await.unwrap(), 5);
+    assert_eq!(
+        writes(),
+        before + 1,
+        "another address writes the object once"
+    );
+    let object = stored(store.as_ref(), PREFIX).await;
+    assert_eq!(object["peer"], "127.0.0.1:7002");
+    assert_eq!(object["generation"], 5);
+    assert_eq!(object["node"], "node-a");
+
+    let taker = at("node-b", "127.0.0.1:7003");
+    assert_eq!(taker.claim(PREFIX, Asked::At(6), MINUTE).await.unwrap(), 6);
+    let object = stored(store.as_ref(), PREFIX).await;
+    assert_eq!(object["peer"], "127.0.0.1:7003");
+    assert_eq!(object["earlier"][0]["node"], "node-a");
+    assert_eq!(object["earlier"][0]["peer"], "127.0.0.1:7002");
+}
+
 /// Asserts that a claim object of a later release, with fields this one does not know at the top
 /// and in `earlier`, reads, and that a claim written over it keeps every one of them and the
 /// entries of `earlier` it read, adding the claimant it replaces; one of another format, of another prefix or not JSON does not read, is
@@ -530,7 +574,7 @@ async fn a_claim_whose_object_never_settles_gives_up() {
         format!("the claim object of wb/t1/ changed under each of {ROUNDS} writes; retry")
     );
     assert_eq!(store.writes(), ROUNDS);
-    let object = ClaimObject::next(None, PREFIX, 1, "node-b");
+    let object = ClaimObject::next(None, PREFIX, 1, "node-b", "");
     let key = claim_key(STATE, PREFIX);
     store.put(&key, Bytes::from(object.bytes())).await.unwrap();
     let refused = a.claim(PREFIX, Asked::At(2), MINUTE).await.unwrap_err();
@@ -556,7 +600,7 @@ async fn a_create_the_store_answers_not_found_is_its_error() {
     assert!(matches!(error, Error::NotFound(_)), "{error:?}");
     assert_eq!(store.writes(), 1);
     assert_eq!(a.state(PREFIX), (ClaimState::None, None));
-    let object = ClaimObject::next(None, PREFIX, 1, "node-b");
+    let object = ClaimObject::next(None, PREFIX, 1, "node-b", "");
     let key = claim_key(STATE, PREFIX);
     store.put(&key, Bytes::from(object.bytes())).await.unwrap();
     let refused = a.claim(PREFIX, Asked::At(2), MINUTE).await.unwrap_err();

@@ -21,7 +21,9 @@ use crate::server::local_cache::testing::{Rig, wait_until};
 use crate::server::local_cache::{AckLevel, LocalCache};
 use crate::server::outbox::files::{DirLaneFiles, LaneFiles};
 use crate::server::outbox::lanes::LaneConfig;
-use crate::server::outbox::node::{OpenPrefix, Ordered, Outbox, OutboxSettings, Through};
+use crate::server::outbox::node::{
+    OpenPrefix, Ordered, Outbox, OutboxSettings, PeerSettings, Through,
+};
 use crate::server::testing::{BUCKET, KEY_ID, NOW, Reply, SECRET, checksum, texts};
 use crate::server::{Server, ServerConfig};
 use crate::{Backend, Op, Sleeper, TokioSleeper};
@@ -133,6 +135,7 @@ pub(super) fn node_on(rig: &Rig, cache: &LocalCache, spec: Spec) -> Node {
         report_interval: OutboxSettings::REPORT_INTERVAL,
         report_keys: OutboxSettings::REPORT_KEYS,
         earlier_max: OutboxSettings::EARLIER_MAX,
+        peer: PeerSettings::default(),
     };
     change(&mut settings);
     let files: Arc<dyn LaneFiles> = Arc::new(DirLaneFiles::new(settings.path.clone()));

@@ -41,6 +41,8 @@ struct GateState {
     passing: BTreeSet<PackKey>,
     /// Cells whose publish fails at once.
     failing: BTreeSet<(PackKey, u32)>,
+    /// Packs whose held publishes write the cell first and are held before they return.
+    written_first: BTreeSet<PackKey>,
 }
 
 /// The gate the publishes of a [`GatedStore`] wait on.
@@ -81,6 +83,12 @@ impl PublishGate {
         lock(&self.state).passing.insert(key.clone());
     }
 
+    /// The held publishes of `key` write their cell first, so it is present in the entry while
+    /// the publish is held, as a `pwrite` that has landed and not yet returned.
+    pub fn write_first(&self, key: &PackKey) {
+        lock(&self.state).written_first.insert(key.clone());
+    }
+
     /// The publish of `cell` of `key` fails at once (its claim is given up first, as the
     /// in-memory store does for a publish of the wrong length).
     pub fn fail(&self, key: &PackKey, cell: u32) {
@@ -107,6 +115,17 @@ impl PublishGate {
         }
     }
 
+    /// Waits, when `held`, until the gate lets one more held publish return.
+    fn held(&self, held: bool) {
+        let mut st = lock(&self.state);
+        while held && !st.open && st.permits == 0 {
+            st = self.cv.wait(st).unwrap_or_else(PoisonError::into_inner);
+        }
+        if held && !st.open {
+            st.permits -= 1;
+        }
+    }
+
     fn publish(
         &self,
         inner: &dyn Entry,
@@ -115,13 +134,14 @@ impl PublishGate {
     ) -> Result<(), EntryError> {
         let key = inner.pack().key.clone();
         let c = cell.cell();
-        let (fails, held) = {
+        let (fails, held, first) = {
             let mut st = lock(&self.state);
             st.publishes.started.push((key.clone(), c));
             st.publishes.in_flight += 1;
             (
                 st.failing.contains(&(key.clone(), c)),
                 !st.passing.contains(&key),
+                st.written_first.contains(&key),
             )
         };
         self.changed();
@@ -131,15 +151,13 @@ impl PublishGate {
                 pack: inner.pack().clone(),
                 cell: c,
             })
+        } else if first {
+            let written = inner.publish(cell, bytes);
+            self.changed();
+            self.held(held);
+            written
         } else {
-            let mut st = lock(&self.state);
-            while held && !st.open && st.permits == 0 {
-                st = self.cv.wait(st).unwrap_or_else(PoisonError::into_inner);
-            }
-            if held && !st.open {
-                st.permits -= 1;
-            }
-            drop(st);
+            self.held(held);
             inner.publish(cell, bytes)
         };
         {

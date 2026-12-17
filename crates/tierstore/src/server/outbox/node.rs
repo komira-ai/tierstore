@@ -93,6 +93,7 @@ use super::lanes::{Ended, LaneConfig, Lanes, Stored};
 use super::node_id::NodeId;
 use super::replay::Replay;
 use super::{LaneError, lock};
+use crate::server::peer::Peers;
 
 #[path = "hand.rs"]
 mod hand;
@@ -107,7 +108,7 @@ pub(crate) use counted::Histogram;
 pub(crate) use counted::{COPY_BOUNDS_MS, OutboxMetrics};
 use ledger::Ledger;
 pub(crate) use ledger::{LostRecord, LostWhy};
-pub(crate) use settings::{Behind, OpenPrefix, Ordered, OutboxSettings};
+pub(crate) use settings::{Behind, OpenPrefix, Ordered, OutboxSettings, PeerSettings};
 use settings::{copy_group, order_group, under};
 pub(crate) use view::Replayed;
 pub(crate) use view::View;
@@ -507,6 +508,8 @@ pub(crate) struct Outbox {
     writer: tokio::sync::Mutex<Option<super::report::Writer>>,
     /// The node's claims (`docs/design/write-behind-ownership.md` 4.2).
     claims: Arc<Claims>,
+    /// The peer channel's key, listener, claim cache and counts (4.4, 9; slice C4).
+    peers: Arc<Peers>,
 }
 
 impl Outbox {
@@ -652,7 +655,8 @@ impl Outbox {
                 Arc::clone(&upstream),
                 Arc::new(BootClock),
             )
-            .with_earlier_max(settings.earlier_max),
+            .with_earlier_max(settings.earlier_max)
+            .with_peer(settings.peer.advertise.clone().unwrap_or_default()),
         );
         copier.set_claimed(fenced::Fencing::of(&claims, &open));
         let replayed = settings.state_prefix.as_ref().map(|_| Replayed {
@@ -680,6 +684,7 @@ impl Outbox {
             replayed: Mutex::new(replayed),
             writer: tokio::sync::Mutex::new(None),
             claims,
+            peers: Arc::new(Peers::new(&settings.peer)),
         })
     }
 

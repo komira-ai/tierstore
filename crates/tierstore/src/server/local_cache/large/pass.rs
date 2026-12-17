@@ -170,6 +170,8 @@ impl Evicting {
             // each entry it has to commit, so an entry read is let go of only after. An empty
             // round, with no file synced, on a node nothing filled.
             say_round(Some(self.committer.commit_now()));
+            // What of the holds is on disk, measured before the sweep reads the account.
+            self.packs.measure_held();
             self.follow();
         } else {
             // Not the evictor (the other side of a hand-over holds the lock): the entries no
@@ -199,12 +201,15 @@ impl Evicting {
             .follow(self.target_of(self.bytes(), self.lacking(0)));
     }
 
-    /// The cache's bytes as the account counts them, less what it charges for the holds of
-    /// groups ([`InProcStore::held_bytes`]): a held group's cells are counted as the cells of
-    /// its entry (or come in as they are fetched), so its hold is not bytes of the volume a
-    /// second time. What the shedder brings to `to` and the target follows.
+    /// The cache's bytes on the volume: what the account holds (what is on disk plus the held
+    /// groups not present yet, section 5a.4) less the held groups not present yet
+    /// ([`InProcStore::held_missing`], by the last measure of the store, the one the account takes
+    /// off, so nothing present is taken off twice). It measures nothing, so what the account holds
+    /// moves within a sweep only by what is let go of. What the shedder brings to `to` and the
+    /// target follows.
     fn bytes(&self) -> u64 {
-        self.budget.held().saturating_sub(self.packs.held_bytes())
+        let missing = self.packs.held_missing();
+        self.budget.held().saturating_sub(missing)
     }
 
     /// The room a writer beside the cache asks for: `free` bytes free on the file system. Asked of
@@ -219,6 +224,7 @@ impl Evicting {
             let _ = self.leftovers.bytes(self.lacking(free));
             return;
         }
+        self.packs.measure_held();
         let (bytes, lacking) = (self.bytes(), self.lacking(free));
         // The target of a store that takes its bytes and the room asked: the budget, or its
         // bytes when the file system lacks room (the budget alone when it lacks none).
@@ -242,17 +248,18 @@ impl Evicting {
 /// entry it removes, which would be left without its data), then the closed entries removed, the
 /// entries left by an earlier process first, then in the order they closed, those of the packs a
 /// hold names kept ([`InProcStore::remove_closed`]), for what the cache's bytes are past `to`
-/// (the account less what it charges for the holds of groups, whose cells it counts already:
+/// (the bytes on the volume: the account less the held groups not present yet,
 /// [`Evicting::bytes`]), then the open entries evicted down to what the closed ones left leave of
 /// the store's part of `to` (the bytes less a reservation of them, which no eviction frees): whole
 /// unheld entries least recently used first, by the stamp of their lease on the manager, then the
-/// coldest groups of the held ones. An account past `to` by the holds alone (the bytes at or
-/// under it) is let go of not at all, without the lock or a listing. One at a time: it holds the evictor for the whole of it. The store's entries
+/// coldest groups of the held ones. An account past `to` by the held groups not present yet alone
+/// (the bytes at or under it) is let go of not at all, without the lock or a listing. One at a
+/// time: it holds the evictor for the whole of it. The store's entries
 /// are listed once, for the count of the use and the eviction both.
 impl Shedder for Evicting {
     fn shed(&self, _resource: Resource, to: u64) -> LetGo {
-        // The account past `to` by the holds alone, which no eviction frees: nothing is let go
-        // of (the entries are not listed), and the ask ran.
+        // The account past `to` by the held groups not present yet alone, which no eviction
+        // frees: nothing is let go of (the entries are not listed), and the ask ran.
         if self.bytes() <= to && self.budget.held() > to {
             return LetGo::Gone;
         }

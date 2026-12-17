@@ -110,11 +110,11 @@ async fn a_session_holds_every_pack_once_until_it_goes() {
     assert_eq!(served.trees.reserved(), 0);
 }
 
-/// Asserts that a tree whose bytes the admission refuses is not served: the open is refused,
-/// no pack of it is held, and nothing is reserved.
+/// Asserts that a tree whose bytes the admission refuses (a cache of 1 byte, whose held limit is
+/// 0) is not served: the open is refused, no pack of it is held, and nothing is reserved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tree_the_admission_refuses_is_not_opened_and_holds_nothing() {
-    let served = Served::in_process("served-inproc-refused", 1 << 30, 0);
+    let served = Served::in_process("served-inproc-refused", 1, 1 << 40);
     let pack = pack();
     let (digest, list) = list(&pack, &[]);
     served.trees.known(digest, "jobs", list.clone());

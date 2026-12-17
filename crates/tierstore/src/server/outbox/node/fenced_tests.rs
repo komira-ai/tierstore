@@ -246,7 +246,10 @@ async fn a_create_only_record_is_copied_after_its_claim_moved() {
 /// A node that stops with committed create-only records, whose partition another node then
 /// claims at the next generation, copies every one when it starts again (5.1): the new process
 /// holds no claim, reads the claim object once for all of its records, learns it was superseded,
-/// and copies them all the same.
+/// and copies them all the same. Once they have all passed, the drain of `earlier` (4.4) reads
+/// the claim object once more to take the node out of it: the node's own loop runs that pass when
+/// it is next polled, before or after the records are counted passed, so the test runs it too,
+/// and whichever runs second finds nothing due and reads nothing.
 #[tokio::test]
 async fn a_returning_node_copies_its_committed_create_only_records() {
     let (store, boot) = (store(), Arc::new(Mono::new()));
@@ -277,7 +280,12 @@ async fn a_returning_node_copies_its_committed_create_only_records() {
         assert_eq!(store.get(key, None).await.unwrap(), bytes, "{key}");
         assert_eq!(store.head(key).await.unwrap().generation, Some(2), "{key}");
     }
-    assert_eq!(reads(&store), before + 1, "the claim object, once");
+    n.drain_earlier().await;
+    assert_eq!(
+        reads(&store),
+        before + 2,
+        "the claim object, once for the records and once for the drain"
+    );
     assert_eq!(n.claims().superseded(PREFIX), Some(3));
     assert_eq!(n.copier().counts().created, 2);
     stopped(running).await;

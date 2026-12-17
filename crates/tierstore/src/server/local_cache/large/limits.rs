@@ -164,7 +164,7 @@ impl DiskBudget {
     }
 
     /// What the account of the cache's bytes holds now: the cells of the open entries and the
-    /// files of the closed ones.
+    /// files of the closed ones, and the held groups not present yet (section 5a.4).
     pub(super) fn held(&self) -> u64 {
         self.limits.held(Resource::CacheDisk)
     }

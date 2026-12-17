@@ -797,18 +797,22 @@ shows what they hold of three resources: each open entry holds its descriptors (
 data file, the read-only descriptor it passes to mounts and its state memfd; one on macOS) and the
 memory of its cells, and is charged a whole cell (1 MiB) of `cache_disk` for each cell that counts as
 use (`present`, `claimed`, `recheck`); each closed entry is charged the bytes of its files, until its
-pack is opened again or it is removed. An entry a mount holds is in use exactly; one held only by a
-reference (a fill, a read) is counted in use at the manager's last census; the rest is unused, what
+pack is opened again or it is removed. An entry a mount or a fill holds is in use exactly; one held only
+by a reference (a read) is counted in use at the manager's last census; the rest is unused, what
 the entry's let-go would free. That is so of the descriptors and the memory; `cache_disk` is an
 account of holds: what is in use of it is the groups of 16 cells the mounts hold, each once
 however many mounts hold it, at its size (the last group of a pack by what is left of the pack),
-whether its cells are on disk yet or not, and its `held` is the cells and the closed entries'
-files besides. The read path adopts the three resources, so their accounts are shown whole under
+whether its cells are on disk yet or not, and its `held` is what is on disk (the cells and the
+closed entries' files) plus the held groups whose cells are not on disk yet: a held group counts
+once, by its cells as they arrive and by its hold for the rest, so `held` is never below the in
+use and never twice the disk. The read path adopts the three resources, so their accounts are
+shown whole under
 the same families as the accounts below. The budget of `cache_disk` is the budget of `packs-v2/`
 (`cache_budget_bytes`) at the start; each pass of the evictor then sets it to the target the pass
 keeps the store under (that budget, less what the local cache holds when the two share it, less
 what the file system lacks of `local_cache.free_floor`), and a move of more than one percent is
-said on stderr. On Linux a mount's tree is admitted with its holds: the holds may take 800
+said on stderr. A tree's session (a mount's on Linux, a tree read in this process on macOS) is
+admitted with its holds, the groups its ranges read and those its Prepare ensures: the holds may take 800
 thousandths of the budget (the low mark), less what the pass found cannot be let go of (the closed
 entries another process has open, the cells being fetched or rechecked); every tree of a job (the
 sources of one agent's run and attempt) is admitted together or not at all, and a job past the
@@ -818,14 +822,18 @@ limit waits in the manager's queue or is refused with the manager's refusal,
 `admission_refusals_total{reason="budget"}`. `tierstore_resource_held_bytes_by_kind` splits that in
 use by the kind of holder: `session`, a tree's session, and `other`, a holder no session
 registered; each group is counted once, to the holder of the lowest id that holds it, so the kinds
-sum to the in use, but for a mount between its admission and its holds. No label names a holder:
+sum to the in use, but for a mount between its admission and its holds. The store keeps each
+holder's bytes as its holds change (each hold, and each end of holds, recounts the packs it
+touches), so a scrape reads them with the budget's ledger locked for a copy of one number per
+holder and walks no entry of the cache; the walk of every open entry, with the map of entries
+locked, is made only by the control socket's `holders`. No label names a holder:
 the control socket's `holders` lists them, each with its tree, its sources, its bytes and its age
 (see [the control socket](operations.md#the-virtual-build-file-system)).
 
-The read path's trees read in this process (macOS) charge a fourth resource, `cache_reserved`: the
-bytes a tree reserves (the cells it needs less those present), held until the tree is released, all
-in use. Its budget is the budget of `packs-v2/`, and reservations may hold 900 thousandths of it; a
-tree past that is refused with the manager's refusal,
+The read path's object sessions (the files of a tree of folder records, each read whole) charge a
+fourth resource, `cache_reserved`: the bytes of each object a session reads, held while its file is
+kept, all in use. Its budget is the budget of `packs-v2/`, and reservations may hold 900 thousandths
+of it; an object past that is refused with the manager's refusal,
 `cache_reserved: budget <n>, held <n> (<n> in use), needed <n>: every item that holds it is in use`, counted in
 `tierstore_resource_refusals_total{resource="cache_reserved"}` as well as in the cache's
 `admission_refusals_total{reason="budget"}`.
@@ -1513,9 +1521,9 @@ A cache node with `[local_cache.outbox]` shows these families in the cache's blo
 `# TYPE` line and a sample for every value of its label, whether or not anything has been counted.
 A node without an outbox shows none of them. The outbox holds the writes a node has answered at
 `page` or `disk` and not yet copied to its upstream (its records), and copies them in the order
-they were written. No prefix is open to write-behind in this release (`writers = "node"` is still
-refused at load), so the gauges stay at 0 and the counters of copies, losses and barriers stay at
-0 too; the answers and the writes that went through are counted from the first write.
+they were written. On a node whose policies have no `writers = "node"`, the gauges stay at 0 and the
+counters of copies, losses and barriers stay at 0 too; the answers and the writes that went through
+are counted from the first write.
 
 | name | type | labels | what it says |
 |---|---|---|---|
@@ -1537,6 +1545,7 @@ refused at load), so the gauges stay at 0 and the counters of copies, losses and
 | `tierstore_outbox_lost_records_total` | counter | `why`: `sync_failed`, `read_back`, `missing_at_start`, `dropped`, `fenced` | the records the node had answered and lost: those a failed sync left suspect and that did not read back (`sync_failed`), whose body did not read back when copied (`read_back`), that the last report lists and the outbox at start lacked (`missing_at_start`), that the operator dropped (`dropped`); an overwrite or a delete that a `HEAD` showed to be below the generation of the object upstream (`fenced`), counted once when it is fenced and not again when the operator drops it |
 | `tierstore_claims` | gauge | `state`: `held`, `lapsed`, `released_unpassed` | the claims of claimable prefixes the node keeps in memory (`docs/design/write-behind-ownership.md` 4.2): live, so the node answers writes under them at `page` and `disk` (`held`); past their deadline on the machine's boot clock, which counts a suspension (`lapsed`); released while records of the node under them have not passed (`released_unpassed`). A released claim with nothing left is not counted |
 | `tierstore_claim_answers_total` | counter | `outcome`: `granted`, `renewed`, `refused` | the answers of the claim calls: a claim granted, written to its claim object or found there already (`granted`); a claim or a renewal of a generation the node held live, answered from memory with no request to the upstream (`renewed`); a claim refused because the stored claim is of a higher generation or of another node, or does not read, and a renewal of a claim the node does not hold live (`refused`) |
+| `tierstore_peer_reads_total` | counter | `outcome`: `record`, `tombstone`, `none`, `unreachable` | the reads of a key that the upstream does not have, under a prefix open to write-behind, on a node with a `peer_key_file`, that asked the nodes holding or having held the claim: one had the key's record (`record`), one had its delete not yet copied, which the read answers as not found (`tombstone`), every one answered and none had it, or there were none to ask (`none`), and none had it while one did not answer in `peer_read_wait` or the claim object did not read (`unreachable`) |
 
 What they do not count:
 

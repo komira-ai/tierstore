@@ -134,7 +134,8 @@ Entry points:
   stops at the cap leaves the resource marked, and the calls after it go on down to the low mark,
   though the resource is under the high mark by then (with 400,000 items, 12 calls from 91% to
   80%). A resource whose items are all in use is not scanned again
-  until a release, an item that turns unused, a budget change or a new item; it is exported as
+  until a release, an item that turns unused, a budget change, a fall of what cannot go
+  (section 5a.4) or a new item; it is exported as
   stuck (`tierstore_resource_sweep_stuck`). The existing loops (the 1 s pass of the cache, the sweep thread of the put directory)
   call it, and the crossing of 90% wakes it once.
 - `snapshot()` and `render()`: the families `tierstore_resource_budget`, `_held`, `_in_use`,
@@ -225,8 +226,8 @@ must confirm first (step H0).
 |---|---|---|
 | A cell being read now | partly | the reader raises the counter of its group of 16 cells before it reads and lowers it after (5.1 of `fetch-cache-serve.md`); the evictor wins a cell (`present` to `evicting`), waits up to `evict_wait` (2 s) for the group's readers to leave, and puts a group still read at the deadline back to `present` (`crates/tierstore-evict/src/protocol.rs`). Only the instant of the read is covered: a group idle between two reads of one file has a counter of 0 |
 | Cells of a mounted tree that no read is on | no (the entry: yes) | a session holds every pack of its tree (`Tree::open`), so `remove_unheld`, which keeps only entries with no holder, keeps the entry; `punch_groups` then takes the present groups of every open entry, held or not, coldest first, with no look at holders (`crates/tierstore-evict/src/evictor.rs`) |
-| Cells Prepare fetched | no | Prepare asks one `Engine::ensure` at class `prepare` for each run of its plan whose pack's cells are not all present already, and does not wait (`crates/tierstore/src/server/local_cache/served.rs`); its cells arrive `present`, with no reader, and are candidates of `punch_groups` at once |
-| A pack being filled | partly | a cell with a fetch in flight (`claimed`) or waiting for its hash (`recheck`) is never won, since only `present` cells are; the other cells of the pack can be punched. A fill of the engine takes no hold of its own: outside tests only `attach_region` calls `Entry::hold` (`crates/tierstore-entry/src/entry.rs`, `crates/tierstore-entry/src/inproc/entry.rs`), so a pack filled with no session holding it can be removed whole under the fill. The range fills of the local cache are another store and already hold their entry while they run (`Holding` in `crates/tierstore/src/server/local_cache/extents/fill.rs`) |
+| Cells Prepare fetched | yes (step H3) | Prepare opens the tree's session before it asks its first `Engine::ensure` (`provider/serving.rs`), and the session's admission holds every group the tree's ranges read and every group of a cell Prepare's plan ensures (`holds_of`, `served/reserve.rs`: the planner fetches a pack whole when a tree reads half of it, or a fifth of a pack of at most 64 MiB), on both fronts; a `Mount` of the source finds that session, so the groups are held from before the first ensure until the source ends. Before H3 the holds covered the ranges' groups alone, and a tree read in this process (macOS) held no group: cells Prepare fetched arrived `present`, unheld, and were candidates of `punch_groups` at once |
+| A pack being filled | yes (step H3) | a fill of the engine holds its pack's entry under a holder of its own from the open of the entry until the engine forgets the fill, or, for a lost pack, until no part of the fill is in flight, when nothing more is fetched into it (`FillHold` in `crates/tierstore-fetch/src/fill.rs`; a new life of the fill holds it again), so `remove_unheld` and `remove` refuse the entry under the fill though no session holds it; a cell with a fetch in flight (`claimed`) or waiting for its hash (`recheck`) is never won, since only `present` cells are. The range fills of the local cache are another store and hold their entry while they run (`Holding` in `crates/tierstore/src/server/local_cache/extents/fill.rs`). Before H3 the fill of the engine took no hold, and a pack filled with no session holding it could be removed whole under the fill |
 | Closed entries (packs on disk that no process has open) | no | `InProcStore::remove_closed` removes them oldest first, before any open entry is looked at, with no look at a holder: in the evictor's shedder of the cache's bytes, which the manager's sweep asks past 90% of the budget and room-making asks inline (the `Shedder` of `Evicting`, in `crates/tierstore/src/server/local_cache/large/pass.rs`), when the process takes the evictor lock (`take_lock`, in `large/evictor_take.rs`), and, in a process without the lock, for the free floor (`Leftovers::bytes`, `large/leftovers.rs`). After a restart or a hand-over the packs of a running job that are not open again yet are closed entries |
 | Recency on the Linux read path | yes (step H0) | A served read of a tree mount stamps every group it covered and its pack's entry (`Entry::touch`: the group's epoch, the entry's last use) on the trees' clock, through the read path's entry store, which holds the state page's writable mapping (`Tree::stamp`, `crates/tierstore-tree/src/tree.rs`); a group already stamped in the clock's second is not stamped again. Before H0 the one caller of `Entry::touch` outside tests was the in-process reader `inproc::read`, which macOS uses for every tree and Linux only for the object sessions of `served/objects.rs`: every group sorted as epoch 0 and both orders of the evictor fell back to the order of pack ids, as the tests of H0 showed on main |
 | Put folders in use | yes | `dir_in_use` (a staged or committed name below it) is asked for each item before `let_go`, and a folder taken into use after the question answers `Busy` (`crates/tierstore/src/server/treefs/put/limits.rs`) |
@@ -302,10 +303,15 @@ Prepare on: the cells Prepare asks for are held before they arrive. With `none`,
 opens the session and takes the holds. One session serves every source of a tree, so there is no
 transfer from Prepare to `Mount`, and no gap. A hold never ends "when the ensure has finished".
 
-**A fill with no hold.** A fill of the engine on a pack that no session holds takes a hold of the
-entry (not of groups) while its parts are in flight, released when the fill ends, as the range
-fills' `Holding` does (released in `Drop`). Its cells are already counted on the disk, so it
-charges nothing more.
+**A fill with no hold.** A fill of the engine takes a hold of its pack's entry (not of groups)
+from the open of the entry until the engine forgets the fill, or, for a lost pack, until no part
+of the fill is in flight (nothing more is fetched into it; a new life holds it again), released in
+`Drop` as the range fills' `Holding` is. Its cells are already counted on the
+disk, so it charges nothing more. A reader's `wait` is answered only after the publishes of its
+cells have returned to their op and every op of the fill that fetches nothing more has ended (an op whose cells are all published or failed, or one the
+`LOCATE` it asked again lost or failed), so when nothing else of the fill is fetched or waited
+for, its hold is gone by the answer: the reader that removes an entry whose bytes it refused finds
+no hold of the fill in the way.
 
 **A hold ends with its holder, once, and on nothing else:**
 
@@ -331,9 +337,19 @@ charges nothing more.
   last group of a pack by its length), whether its cells are present yet or not, so the admission
   of a hold keeps room for the cells it will fetch. `CacheDisk` held is what is on disk (cells of
   open entries and the blocks of closed ones) plus the bytes of held groups not present yet, so
-  held is never below in use. Holds replace the whole-tree reservation, so a tree is not charged
-  twice for the same bytes: nothing charges `CacheReserved` any more (it stays in the closed list
-  of section 3, and a resource nothing charges is not exported), and the `Oversize` and `Enospc`
+  held is never below in use. The store that keeps the holds measures what of them is present
+  (the cells of held groups that count as use in open entries; for a pack held by name whose
+  closed entry is counted, its held bytes up to that entry's bytes, since which cells its files
+  hold is not read), by pack: a hold, a holder's end and the open of a pack held by name measure
+  again the packs they change, and each pass of the evictor measures every pack before its sweep
+  (a fill opens its pack's entry under the store's lock, so a measure of every pack at each open
+  would walk the whole cache per fill after a hand-over); the account takes the sum off what is
+  charged (`Manager::set_held_present`); the evictor's
+  bytes on the volume are the account less the held groups not present by that same last
+  measure, and its let-go measures nothing, so within a sweep what is held moves only by what is
+  let go of. Holds replace the whole-tree reservation, so a tree is not charged twice for the
+  same bytes: nothing charges `CacheReserved` any more (it stays in the closed list of section 3,
+  and a resource nothing charges is not exported), and the `Oversize` and `Enospc`
   checks of `Admission::reserve` become checks of the hold's charge. A tree whose session is open
   already adds no bytes: its groups are held.
 - **The held limit is not a chosen percentage.** It is the low mark (80% of the budget) less
@@ -411,7 +427,9 @@ and never written beside them, so there is no pin index under another name.
   Prepare whose job never mounted): a figure to read, not a timer that ends it.
 - A list on the control socket, not labels on `/metricz` (which would be one series for each
   holder): each holder, its kind, its sources (agent, run, index, attempt), its tree's digest, its
-  held bytes and groups, and its age. It is bounded by the sessions, so by `Sources`.
+  held bytes and groups, and its age. It is bounded by the sessions, so by `Sources`, and by the
+  rows that fit in the socket's longest answer (64 KiB) at their largest encoded size: 27 holders
+  and 28 sources of their trees; the rest are counted, not named.
 - A refusal says how much is held and how much of it is in use, as today; the operator then lists
   who holds it.
 

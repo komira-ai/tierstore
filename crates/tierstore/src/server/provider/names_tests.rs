@@ -4,7 +4,7 @@
 use tierstore_trees_api::provider::v1::Source;
 
 use super::ProviderError;
-use super::names::{MAX_NAME_BYTES, ROOT, SourceId, agent_dir, source_at, source_of};
+use super::names::{LONGEST_PATH, MAX_NAME_BYTES, ROOT, SourceId, agent_dir, source_at, source_of};
 use crate::server::local_cache::trees::Location;
 
 fn id(agent: &str, run: &str, index: u32) -> SourceId {
@@ -192,5 +192,28 @@ fn a_path_alone_reads_back_its_source_and_any_other_path_nothing() {
         "mount-provider/61/62/00",
     ] {
         assert_eq!(source_at(path), None, "{path}");
+    }
+}
+
+/// Asserts that the path of a source with the longest agent and run and the largest attempt and
+/// index is [`LONGEST_PATH`] bytes, and is read back to that source; and that a source with any
+/// shorter name or number has a shorter path. Catches a longest path that leaves out a part of the
+/// path, which would make the `holders` answer's bound of its rows too short.
+#[test]
+fn the_longest_path_is_that_of_the_longest_names_and_the_largest_numbers() {
+    let long = "a".repeat(MAX_NAME_BYTES);
+    let longest = attempt(&long, &long, u32::MAX, u64::MAX);
+    assert_eq!(longest.path().len(), LONGEST_PATH);
+    assert_eq!(LONGEST_PATH, 529);
+    assert_eq!(source_at(&longest.path()), Some(longest.clone()));
+    let shorter = [
+        attempt(&long[1..], &long, u32::MAX, u64::MAX),
+        attempt(&long, &long[1..], u32::MAX, u64::MAX),
+        attempt(&long, &long, u32::MAX / 10, u64::MAX),
+        attempt(&long, &long, u32::MAX, u64::MAX / 10),
+        attempt(&long, &long, u32::MAX, 0),
+    ];
+    for source in shorter {
+        assert!(source.path().len() < LONGEST_PATH, "{source:?}");
     }
 }

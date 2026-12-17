@@ -97,3 +97,83 @@ fn holds_by_name_and_of_an_entry_add_into_one_list() {
     ]);
     assert_eq!(by, expected);
 }
+
+#[test]
+fn the_holds_by_name_of_one_pack_are_those_of_the_whole_list_for_that_pack() {
+    let mut named = NamedHolds::default();
+    named
+        .hold(HolderId(5), &pack("a"), 20 * MIB, &[0, 1])
+        .unwrap();
+    named.hold(HolderId(3), &pack("a"), 20 * MIB, &[1]).unwrap();
+    named.hold(HolderId(5), &pack("b"), 16 * MIB, &[0]).unwrap();
+    let mut of_a = BTreeMap::new();
+    named.held_by_of(&pack("a"), &mut of_a);
+    let expected = BTreeMap::from([
+        (HolderId(3), held(4 * MIB, 0, 1)),
+        (HolderId(5), held(GROUP, 4 * MIB, 2)),
+    ]);
+    assert_eq!(of_a, expected);
+    let mut of_b = BTreeMap::new();
+    named.held_by_of(&pack("b"), &mut of_b);
+    assert_eq!(of_b, BTreeMap::from([(HolderId(5), held(GROUP, 0, 1))]));
+    // A pack nobody holds by name adds nothing, and the two packs add up to the whole list.
+    named.held_by_of(&pack("c"), &mut of_b);
+    named.held_by_of(&pack("a"), &mut of_b);
+    let mut whole = BTreeMap::new();
+    named.held_by(&mut whole);
+    assert_eq!(of_b, whole);
+}
+
+#[test]
+fn an_entry_says_whether_a_holder_holds_a_group_of_it() {
+    let holds = GroupHolds::new(2);
+    assert!(!holds.holds(HolderId(1)));
+    holds.hold(HolderId(1), &[1]);
+    holds.hold(HolderId(2), &[1]);
+    assert!(holds.holds(HolderId(1)));
+    assert!(!holds.holds(HolderId(3)), "a holder of no group");
+    // A hold of a group outside the entry holds nothing.
+    holds.hold(HolderId(3), &[7]);
+    assert!(!holds.holds(HolderId(3)));
+    assert!(holds.forget(HolderId(1)));
+    assert!(!holds.holds(HolderId(1)));
+    assert!(holds.holds(HolderId(2)));
+}
+
+#[test]
+fn the_packs_a_holder_holds_by_name_are_named_in_order_and_none_once_it_ended() {
+    let mut named = NamedHolds::default();
+    assert!(named.packs_of(HolderId(5)).is_empty());
+    named.hold(HolderId(5), &pack("b"), 16 * MIB, &[0]).unwrap();
+    named.hold(HolderId(3), &pack("c"), 16 * MIB, &[0]).unwrap();
+    named.hold(HolderId(5), &pack("a"), 16 * MIB, &[0]).unwrap();
+    assert_eq!(named.packs_of(HolderId(5)), vec![pack("a"), pack("b")]);
+    assert_eq!(named.packs_of(HolderId(3)), vec![pack("c")]);
+    assert_eq!(named.forget(HolderId(5)), 2);
+    assert!(named.packs_of(HolderId(5)).is_empty());
+}
+
+/// The bytes each pack held by name holds, each group once whoever holds it and a short last group
+/// by what is left of the pack, and no pack once its last holder ended: what a store measures of
+/// the holds of packs that are not open. Catches a shared group counted once per holder, and a
+/// pack with no holder left still counted.
+#[test]
+fn the_held_bytes_of_each_pack_held_by_name_count_each_group_once() {
+    let mut named = NamedHolds::default();
+    assert_eq!(named.held_bytes().count(), 0);
+    let size = 40 * MIB;
+    named.hold(HolderId(1), &pack("a"), size, &[0, 2]).unwrap();
+    named.hold(HolderId(2), &pack("a"), size, &[2]).unwrap();
+    named.hold(HolderId(2), &pack("b"), GROUP, &[0]).unwrap();
+    let bytes: Vec<(PackId, u64)> = named
+        .held_bytes()
+        .map(|(pack, bytes)| (pack.clone(), bytes))
+        .collect();
+    assert_eq!(bytes, [(pack("a"), GROUP + 8 * MIB), (pack("b"), GROUP)]);
+    assert_eq!(named.forget(HolderId(2)), 2);
+    let bytes: Vec<(PackId, u64)> = named
+        .held_bytes()
+        .map(|(pack, bytes)| (pack.clone(), bytes))
+        .collect();
+    assert_eq!(bytes, [(pack("a"), GROUP + 8 * MIB)]);
+}

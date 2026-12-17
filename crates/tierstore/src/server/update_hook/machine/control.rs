@@ -14,8 +14,9 @@ use super::super::ports::{Control, PortError, PortKind};
 use super::host::under;
 
 const KIND: PortKind = PortKind::Instances;
-/// The most of an answer that is read: the answers the config hook asks for are one short line.
-const MAX_ANSWER: u64 = 64 * 1024;
+/// The most of an answer that is read: the longest answer the control socket writes
+/// (`treefs/control.rs`); the answers the config hook asks for are one short line.
+const MAX_ANSWER: u64 = crate::server::treefs::control::MAX_ANSWER as u64;
 
 /// A client of the control sockets of the host under `root`.
 pub struct ControlSocket {

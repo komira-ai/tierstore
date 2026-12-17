@@ -94,6 +94,10 @@ mod held_closed_tests;
 #[cfg(test)]
 mod held_kind_tests;
 #[cfg(test)]
+mod held_once_tests;
+#[cfg(test)]
+mod held_sweep_tests;
+#[cfg(test)]
 mod idle_tests;
 #[cfg(test)]
 mod leftovers_tests;

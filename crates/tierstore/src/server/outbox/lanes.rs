@@ -423,8 +423,10 @@ impl<F: LaneFiles> RecordWriter<F> {
     /// numbers as the trailer is written, says whether the record ends live: when it says no, the record ends
     /// void (`docs/design/write-behind-ownership.md` 4.2: a trailer that finds the node's claim
     /// lapsed), takes no sequence number and is not synced. `then` is called with the record and
-    /// whether it is live, under that lock; a void record is given with the sequence number 0 and
-    /// its body's real length and SHA-256, so that its body can be read back from its lane once.
+    /// whether it is live, under that lock, once a live record's lane file is counted among the
+    /// files written ([`Lanes::sync_written`] covers it); a void record is given with the sequence
+    /// number 0 and its body's real length and SHA-256, so that its body can be read back from its
+    /// lane once.
     pub(crate) fn commit_gated(
         mut self,
         live: impl FnOnce() -> bool,
@@ -442,7 +444,7 @@ impl<F: LaneFiles> RecordWriter<F> {
         self.end_body();
         let sha256: [u8; 32] = std::mem::take(&mut self.hasher).finalize().into();
         let lanes = Arc::clone(&self.lanes);
-        let (stored, live) = {
+        let (stored, round) = {
             let mut next = lock(&lanes.next_seq);
             lanes.commit.check()?;
             let live = live();
@@ -469,13 +471,16 @@ impl<F: LaneFiles> RecordWriter<F> {
                 body_len: self.body_len,
                 sha256,
             };
+            // The lane file is among the written ones before `then` is told of the record: the
+            // outbox frees the write's slot there, and a hand-over that waited for the slots
+            // syncs the files written (6.5), so a file marked only after would be missed.
+            let round = live.then(|| lanes.commit.written(lane.file));
             // From here a live record is live: a `disk` record whose sync then fails is still
             // indexed, served and copied, and its writer's error says only that its durability
             // is not known, as an error after the upstream took a put does.
             then(&stored, live);
-            (stored, live)
+            (stored, round)
         };
-        let round = live.then(|| self.lanes.commit.written(lane.file));
         self.lane = None;
         self.lanes.give_back(Lane {
             file: lane.file,

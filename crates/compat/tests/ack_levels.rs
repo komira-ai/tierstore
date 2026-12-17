@@ -81,9 +81,10 @@ fn all(file: &OsString) -> (String, String, String) {
 /// `ack`, `order` and `claim_segments`) is read by this branch and by the release
 /// with the tree store, which warns of the keys and starts, and refused with status 2 by the
 /// release before that, which refuses a key it does not know, so a host that may roll back that
-/// far takes the keys out first; that a file with `writers = "node"`, which this branch refuses
-/// while no prefix is open to write-behind, is still read by the release with the tree store; and
-/// that the file without the keys is read by all three.
+/// far takes the keys out first; that a file with `writers = "node"` and no `claim_segments`, which
+/// this branch refuses (a prefix open to write-behind needs both, and the node an outbox with a
+/// `state_prefix`), is still read by the release with the tree store; and that the file without
+/// the keys is read by all three.
 #[test]
 fn the_previous_release_starts_over_a_config_with_the_new_keys() {
     let dir = TestDir::under(env!("CARGO_TARGET_TMPDIR"), "compat-ack-keys");

@@ -12,6 +12,7 @@ use crate::outbox_copier::Failure;
 use crate::server::ops::ack::AckLevel;
 use crate::server::outbox::claims::Answered;
 use crate::server::outbox::lock;
+use crate::server::peer::Read as PeerRead;
 
 /// The upper bounds of the buckets of the copy times, in milliseconds: those of the other
 /// histograms of the cache (`local_cache/starts.rs`).
@@ -125,7 +126,8 @@ pub(super) struct Read {
 /// the order of its labels: `acks` by level (`page`, `disk`, `hot`, `cold`), `passed` as `created`,
 /// `same`, `cancelled`, `deleted`, `failures` as [`Failure::ALL`], `written_through` as
 /// [`Through::ALL`], `barrier_waits` as `passed`, `deadline`, `kept`, `lost` as [`LostWhy::ALL`],
-/// `claims` as `held`, `lapsed`, `released_unpassed`, `claim_answers` as [`Answered::ALL`].
+/// `claims` as `held`, `lapsed`, `released_unpassed`, `claim_answers` as [`Answered::ALL`],
+/// `peer_reads` as [`PeerRead::ALL`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OutboxMetrics {
     /// Puts and deletes answered, by the level reached.
@@ -159,4 +161,28 @@ pub(crate) struct OutboxMetrics {
     pub(crate) claims: [u64; 3],
     /// The answers of the claim calls, by [`Answered`].
     pub(crate) claim_answers: [u64; Answered::ALL.len()],
+    /// The reads that missed and asked the claimants, by [`PeerRead`].
+    pub(crate) peer_reads: [u64; PeerRead::ALL.len()],
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{COPY_BOUNDS_MS, Histogram};
+
+    /// Asserts that a span at a bound goes in that bound's bucket, and a span above the last bound
+    /// is counted and summed but goes in no bucket.
+    #[test]
+    fn a_span_above_every_bound_is_counted_in_no_bucket() {
+        let mut histogram = Histogram::default();
+        histogram.observe(COPY_BOUNDS_MS[0]);
+        histogram.observe(COPY_BOUNDS_MS[COPY_BOUNDS_MS.len() - 1] + 1);
+        let mut buckets = [0; COPY_BOUNDS_MS.len()];
+        buckets[0] = 1;
+        let want = Histogram {
+            buckets,
+            count: 2,
+            sum_ms: 900_006,
+        };
+        assert_eq!(histogram, want);
+    }
 }

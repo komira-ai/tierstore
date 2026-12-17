@@ -17,6 +17,141 @@ use crate::metrics::Gauges;
 use crate::provider::Refusal;
 use crate::tree::{Tree, TreeFault};
 
+/// A node of the cases of write-behind ownership (`owner-reads`, `claims-upstream`): the first
+/// one the rig starts, or the second, which shares the first one's upstream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Member {
+    /// The first node.
+    A,
+    /// The second node, which only a rig with two nodes has.
+    B,
+}
+
+/// Where a [`Call`] goes: the S3 front of a node, signed with the node's full key, or the
+/// upstream, signed with the key the node signs its upstream requests with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// The S3 front (and `/metricz`, `/readyz` and the calls under `/_tierstore/v1/`) of a node.
+    Node(Member),
+    /// The upstream the nodes write to.
+    Upstream,
+}
+
+/// One HTTP request of a case to a [`Target`]: what [`Rig::call`] sends.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Call {
+    /// The method: `GET`, `PUT`, `POST`, `DELETE` or `HEAD`.
+    pub method: String,
+    /// The path, percent-encoded as it is sent (and signed): `/cas/wb/p0/seg`.
+    pub path: String,
+    /// The query parameters, not yet encoded.
+    pub query: Vec<(String, String)>,
+    /// The headers besides `host` and the signature's: names in lowercase.
+    pub headers: Vec<(String, String)>,
+    /// The body.
+    pub body: Vec<u8>,
+    /// Whether the request is left unsigned (a node's `/metricz` and `/readyz` take none).
+    pub unsigned: bool,
+}
+
+impl Call {
+    /// A request of `method` to `path`, signed, with no query, header or body.
+    #[must_use]
+    pub fn new(method: &str, path: &str) -> Self {
+        Self {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            ..Self::default()
+        }
+    }
+
+    /// A `GET` of `path`.
+    #[must_use]
+    pub fn get(path: &str) -> Self {
+        Self::new("GET", path)
+    }
+
+    /// A `HEAD` of `path`.
+    #[must_use]
+    pub fn head(path: &str) -> Self {
+        Self::new("HEAD", path)
+    }
+
+    /// A `DELETE` of `path`.
+    #[must_use]
+    pub fn delete(path: &str) -> Self {
+        Self::new("DELETE", path)
+    }
+
+    /// A `PUT` of `body` to `path`.
+    #[must_use]
+    pub fn put(path: &str, body: Vec<u8>) -> Self {
+        Self {
+            body,
+            ..Self::new("PUT", path)
+        }
+    }
+
+    /// A `POST` of the JSON `body` to `path`.
+    #[must_use]
+    pub fn post(path: &str, body: &str) -> Self {
+        Self {
+            body: body.as_bytes().to_vec(),
+            ..Self::new("POST", path)
+        }
+    }
+
+    /// The request with the header `name` (lowercase) of `value`.
+    #[must_use]
+    pub fn with_header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_owned(), value.to_owned()));
+        self
+    }
+
+    /// The request with the query parameter `name` of `value`.
+    #[must_use]
+    pub fn with_query(mut self, name: &str, value: &str) -> Self {
+        self.query.push((name.to_owned(), value.to_owned()));
+        self
+    }
+
+    /// The request, left unsigned.
+    #[must_use]
+    pub fn unsigned(mut self) -> Self {
+        self.unsigned = true;
+        self
+    }
+}
+
+/// The answer to a [`Call`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reply {
+    /// The status.
+    pub status: u16,
+    /// The headers, names in lowercase.
+    pub headers: Vec<(String, String)>,
+    /// The body.
+    pub body: Vec<u8>,
+}
+
+impl Reply {
+    /// The value of the header `name` (lowercase), if the answer has it.
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let named = |(key, _): &&(String, String)| key == name;
+        self.headers
+            .iter()
+            .find(named)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// The body as text.
+    #[must_use]
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
 /// A way tierstore is switched from one process to another (the case `switch`): what the hosts'
 /// updates, restarts and crashes do to the two units `tierstore@a` and `tierstore@b`, whose
 /// descriptor stores keep the FUSE device for as long as systemd keeps them.
@@ -134,6 +269,13 @@ pub trait Rig {
 
     /// The requests the upstream has had that name the object `key`, of every method.
     async fn requests_of(&mut self, key: &str) -> Result<u64, String>;
+
+    /// Sends `call` to `target`, signed as `call` says: the answer, whatever its status.
+    ///
+    /// # Errors
+    /// Text: the request could not be made or answered, or the rig has no such target (a rig
+    /// of one node has no node [`Member::B`]).
+    async fn call(&mut self, target: Target, call: &Call) -> Result<Reply, String>;
 
     /// Kills the node (SIGKILL) and starts it again on the same files.
     async fn restart(&mut self) -> Result<(), String>;

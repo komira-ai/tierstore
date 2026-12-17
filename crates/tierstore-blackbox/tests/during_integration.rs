@@ -73,6 +73,7 @@ fn setup(dir: &Path) -> Setup {
         farm: false,
         job: Vec::new(),
         tuning: Tuning::default(),
+        ownership: None,
     }
 }
 
