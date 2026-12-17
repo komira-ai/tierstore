@@ -25,17 +25,18 @@ fails a build whose binary asks for a newer `GLIBC_` symbol version (`docs/ci-an
 
 | file | what |
 |---|---|
-| `tierstore.service` | the unit to place by hand: the binary as `tierstore` run with `/etc/tierstore/config.toml`, an account that is not root, a stop that waits for the drain, and the hardening of the other example units |
+| `tierstore.service` | the unit to place by hand: the binary as `tierstore` run with `/etc/tierstore/config.toml` (from `storage-node.toml`), an account that is not root, a stop that waits for the drain, and the hardening of the other example units |
 | `tierstore@.service` | the instance template the deb and rpm packages install at `/usr/lib/systemd/system`: `tierstore@a` and `tierstore@b`, each running `/usr/libexec/tierstore/tierstore --config /etc/tierstore/config.toml`, with no start marker ([The Debian and RPM template](#the-debian-and-rpm-template)) |
 | `tierstore.conf` | the sysusers.d entry of the `tierstore` account (no login, no home) |
 | `tierstore-guard.service` | the nft guard the deb and rpm packages install at `/usr/lib/systemd/system`: it loads `/etc/tierstore/guard.nft` when the host has that file, and `tierstore@.service` wants it and starts after it ([The nft guard unit](#the-nft-guard-unit)) |
-| `config.toml` | the example of `/etc/tierstore/config.toml`, the configuration file of every Linux route (`tierstore.service`, `tierstore@.service`, hostkeeper's template): one `s3` interface, the keys, and an S3 bucket for each tier |
+| `config.toml` | the example of `/etc/tierstore/config.toml` for the templates (`tierstore@.service`, hostkeeper's template), which the packages install: a cache node over an S3 store with an `s3`, an `fs` and a `mount-provider` interface, so that `tierstore tree put` and `tierstore mount` work with no `--config`; the keys, a cache in the state directory that takes writes, and the store |
+| `storage-node.toml` | the example of `/etc/tierstore/config.toml` for `tierstore.service`, whose hardening leaves no writable cache directory and no FUSE mount: a storage node, with one `s3` interface, the keys, and an S3 bucket for each tier |
 | `hostkeeper/units/tierstore@.service` | the instance template of the update hook on Linux: `tierstore@a.service` and `tierstore@b.service`, each running `/usr/local/libexec/tierstore/tierstore`, the copy that every start makes of the binary of hostkeeper's release link `current`, with no marker deciding which starts ([Moving to the update hook](#moving-to-the-update-hook)) |
 | `hostkeeper/units/tierstore.plist` | the LaunchDaemon of the update hook on a Mac: one job, labelled `tierstore`, running the same copy, which serves the whole Mac, the file system of its `fs` interface included |
 
-The values in the unit are examples (`192.0.2.10`, `s3-hot.example`, the bucket names, the
-sizes): edit them to the setup's. `crates/tierstore/tests/packaging.rs` reads `tierstore.service`
-and its files and checks that the command line parses as the binary parses it and names a file
+The values in the example files are examples (`192.0.2.10`, `s3-hot.example`, `s3.example`, the
+bucket names, the sizes): edit them to the setup's. `crates/tierstore/tests/packaging.rs` reads
+`tierstore.service` and its files and checks that the command line parses as the binary parses it and names a file
 that the binary's loader takes, that no secret is on it or in the file (every key and credential
 names a file), that the stop timeout covers the drain, and that nothing starts the unit by itself.
 `crates/tierstore/tests/packaging_hostkeeper.rs` reads the files of `hostkeeper/units` and checks
@@ -43,7 +44,10 @@ that the template and the plist serve with the copy of the binary (`/usr/local/l
 never a path inside hostkeeper's package directories) with flags the binary parses, and put the copy in place
 at every start through `current` alone (the template's first `ExecStartPre=`, the unit's one `+` line; the plist's program),
 that the template has no start condition, runs the file check before it serves, restarts with a growing wait and no start limit,
-is enabled at boot, that both wait for the drain, that no secret is on the command line, and that the plist is the file the hook bootstraps.
+is enabled at boot, that both wait for the drain, that no secret is on the command line, that the plist is the file the hook bootstraps,
+and that the binary takes both templates' command line with the example `config.toml` (`--check-config`).
+The unit tests of `tierstore mount` (`crates/tierstore/src/server/verbs/mount_node_tests.rs`) check that the example
+`config.toml` gives the verb, which reads `/etc/tierstore/config.toml` when it is given no `--config`, its mount service.
 
 
 ## Installing from a package manager
@@ -124,7 +128,7 @@ package instead is updated by hostkeeper through `tierstore update-hook`
 install -m 0644 tierstore.conf /etc/sysusers.d/tierstore.conf
 systemd-sysusers /etc/sysusers.d/tierstore.conf
 install -d -m 0750 -o root -g tierstore /etc/tierstore
-install -m 0640 -o root -g tierstore config.toml /etc/tierstore/config.toml
+install -m 0640 -o root -g tierstore storage-node.toml /etc/tierstore/config.toml
 install -m 0644 tierstore.service /etc/systemd/system/tierstore.service
 systemctl daemon-reload
 ```
@@ -210,7 +214,7 @@ On a Mac the package has one job, `tierstore.plist` (label `tierstore`, installe
 `/Library/LaunchDaemons/tierstore.plist`), and an update is a restart with a gap: `launchctl
 bootout`, then `launchctl bootstrap`.
 
-The edits of the host's configuration file (the bucket, the tiers, the endpoints, `hot_store.budget`)
+The edits of the host's configuration file (the bucket, the store, the endpoints, `local_cache.budget`)
 go into `/etc/tierstore/config.toml` on Linux and `/usr/local/tierstore/etc/tierstore.toml` on a
 Mac, the files the two units name. `packaging/macos/tierstore.toml` is the example of that
 file for a Mac (only a read cache on loopback, its proxy id from hostkeeper's facts file, its upstream the storage nodes' S3 servers); the file has the Mac's `fs` interface, so that the one process serves the mount; the declaration and plist that directory held for the earlier update path are removed.
@@ -416,10 +420,12 @@ settings. The process takes no flag for any of it: the flags of earlier builds t
 refused at the start, with exit status 2 and the key that replaces each. The unit above gives the
 file, and nothing else. `crates/tierstore/docs/configuration.md`
 lists every key with its default and what the loader refuses; this section has what only the
-packaging needs. The example for the unit is `config.toml`, placed as
+packaging needs. The example for the unit is `storage-node.toml`, placed as
 `/etc/tierstore/config.toml`; it lists one `s3` interface, the full and one read-only key, and
 an S3 bucket for each tier. `crates/tierstore/tests/packaging.rs` loads it with the binary's own
-loader.
+loader. The example of the templates, `config.toml`, is a cache node's (see "A cache node" and
+"The mount provider of a cache node" below); `crates/tierstore/tests/packaging_hostkeeper.rs` has
+the binary check it with `--check-config`.
 
 A file holds no secret, and a message about it repeats no value except a `[[policy]]` prefix (a
 prefix is a key name, not a secret) and the address of an interface that is listed twice: a syntax
@@ -702,8 +708,9 @@ the three has one line that says so; the proxy's series are in "Metrics" in
 
 A cache node that runs jobs can also serve the mount provider, which makes a job's input tree
 local while jobscheduler's agent readies the job's container. It is a `mount-provider` entry of
-`[[interface]]`, which an operator adds to `/etc/tierstore/config.toml` (the example `config.toml`
-is a storage node's and has none), on a Unix socket in the unit's `StateDirectory`
+`[[interface]]` of `/etc/tierstore/config.toml` (the example `config.toml` has it, beside its `fs`
+interface, so that `tierstore mount` finds the mount service in the file it reads by default;
+`storage-node.toml` has none), on a Unix socket in the unit's `StateDirectory`
 (`/var/lib/tierstore`, the account's own, mode 0700):
 
 ```toml
@@ -1200,8 +1207,9 @@ the file `systemctl reload-or-restart tierstore-guard.service` replaces the tabl
 config package's hook does that reload itself (`tierstore config-hook`, in
 `crates/tierstore/docs/update-hook.md`, "The config hook").
 
-On a host that does not run the update hook, write `/etc/tierstore/config.toml` and the key files
-as in "Placing the unit", then start an instance by hand:
+On a host that does not run the update hook, write `/etc/tierstore/config.toml` (from the
+example `config.toml`, a cache node's) and its key files, `access.key`, `daemons.key` and
+`cold.credentials`, as in "Placing the unit", then start an instance by hand:
 
 ```sh
 install -d -m 0700 -o tierstore -g tierstore /var/lib/tierstore   # optional; systemd makes it

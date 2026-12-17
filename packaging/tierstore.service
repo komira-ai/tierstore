@@ -14,10 +14,13 @@
 # the template tierstore@.service instead, whose descriptor store and hand-over the file system
 # needs, and which leaves those options out (docs/design/one-service.md section 1.4).
 #
-# Edit config.toml (placed as /etc/tierstore/config.toml) before use: the address of the s3
-# interface (192.0.2.10 is a documentation address), the proxy id (keep it across restarts, and
-# give each process over the same tiers one of its own), the buckets, the endpoints
-# (http://host[:port], no path) and the hot tier's budget (the bytes it is meant to hold). The unit
+# Its file is a storage node's: the hardening below leaves no writable cache directory and no FUSE
+# mount, so it does not run the packages' example config.toml, a cache node's with a file system,
+# which the template runs. Edit storage-node.toml (placed as /etc/tierstore/config.toml) before
+# use: the address of the s3 interface (192.0.2.10 is a documentation address), the proxy id (keep
+# it across restarts, and give each process over the same tiers one of its own), the buckets, the
+# endpoints (http://host[:port], no path) and the hot tier's budget (the bytes it is meant to
+# hold). The unit
 # gives the process the file and the two flags of the drain; every other setting is in the file
 # (crates/tierstore/docs/configuration.md).
 #
