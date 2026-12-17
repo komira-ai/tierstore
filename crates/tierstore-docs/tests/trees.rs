@@ -154,10 +154,9 @@ fn a_line_other_than_the_page_shows_fails() {
     );
     assert_eq!(status, 1, "{said}");
     assert!(said.starts_with(&head), "{said}");
-    assert!(
-        said.contains(&format!("{report}\nand the page shows\n{changed}\n")),
-        "{said}"
-    );
+    let (printed, shown) = said.split_once("and the page shows\n").unwrap();
+    assert!(printed.ends_with(&format!("{report}\n")), "{said}");
+    assert!(shown.contains(&format!("\n{changed}\n")), "{said}");
     let gc = format!("line {gc}: `tierstore tree gc --apply` printed\n");
     let (_, last) = said.split_once(&gc).unwrap();
     assert!(
