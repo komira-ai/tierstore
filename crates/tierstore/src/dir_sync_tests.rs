@@ -13,7 +13,7 @@ use bytes::Bytes;
 use futures::{StreamExt, stream};
 use tierstore_testkit::dir::TestDir;
 
-use crate::{Backend, DirBackend, Error, PartBody};
+use crate::{Backend, DirBackend, Error, PartBody, PutClaim};
 
 use super::{SyncDir, TAG_LEN};
 
@@ -141,6 +141,33 @@ async fn a_replacement_syncs_the_directory_after_the_new_body_is_in_place() {
     let stale = backend.put_if_match("k", body("newer"), &tag).await;
     assert!(matches!(stale, Err(Error::PreconditionFailed(_))));
     assert_eq!(count(&seen), 2);
+}
+
+/// Asserts that a plain put of a key that exists syncs the directory after the new body is renamed
+/// over the name, so that the sync sees the new body in the file and no temporary file; and that
+/// one whose sync fails is an error with the new body in place (the old one is gone and cannot be
+/// put back), which a read then gives.
+#[tokio::test]
+async fn a_plain_put_syncs_the_directory_after_the_new_body_is_in_place() {
+    let (dir, backend, seen, switch) = switched(Some("k"), false, false);
+    backend.put("k", body("old")).await.unwrap();
+    let claim = PutClaim::default();
+    let put = backend.put_stream_replacing("k", None, part("new"), &claim);
+    put.await.unwrap();
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1].dir, dir.path());
+        assert_eq!(seen[1].names, [".uploads".to_owned(), "k".to_owned()]);
+        let watched = seen[1].watched.as_ref().unwrap();
+        assert_eq!(watched.len(), TAG_LEN + 3);
+        assert!(watched.ends_with(b"new"));
+    }
+    switch.store(true, Ordering::SeqCst);
+    let unsynced = backend.put_stream_replacing("k", None, part("last"), &claim);
+    assert!(matches!(unsynced.await, Err(Error::Other(_))));
+    assert_eq!(count(&seen), 3);
+    assert_eq!(backend.get("k", None).await, Ok(body("last")));
 }
 
 /// Asserts that a delete syncs the directory after the name is gone, and that deleting a key

@@ -293,6 +293,8 @@ mod cache_cli;
 #[cfg(test)]
 mod cache_cli_tests;
 #[cfg(test)]
+mod cache_dir_put_tests;
+#[cfg(test)]
 mod cache_handoff_lock_tests;
 #[cfg(test)]
 mod cache_handoff_sockets_tests;

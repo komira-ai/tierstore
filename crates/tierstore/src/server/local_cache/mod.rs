@@ -895,6 +895,16 @@ impl Backend for LocalCache {
         self.inner.complete_through(key, id, parts).await
     }
 
+    /// As `put_stream_replacing`, for a completion (see `complete_replacing_through`, in `write`).
+    async fn complete_upload_replacing(
+        &self,
+        key: &str,
+        id: &str,
+        parts: &[(u32, String)],
+    ) -> Result<String, Error> {
+        self.inner.complete_replacing_through(key, id, parts).await
+    }
+
     /// As `put_stream_if_match`, for a completion (see `complete_swap_through`, in `write`).
     async fn complete_upload_if_match(
         &self,

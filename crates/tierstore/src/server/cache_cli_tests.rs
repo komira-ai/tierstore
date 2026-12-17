@@ -34,8 +34,8 @@ use crate::{
     Meta, Op,
 };
 
-const KEY_ID: &str = "AKIDCACHE";
-const SECRET: &str = "cache-secret-0123456789";
+pub(super) const KEY_ID: &str = "AKIDCACHE";
+pub(super) const SECRET: &str = "cache-secret-0123456789";
 
 /// The knobs of a run whose drain does not wait.
 pub(super) const QUICK: PerRun = PerRun {
