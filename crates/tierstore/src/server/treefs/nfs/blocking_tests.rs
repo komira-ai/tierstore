@@ -55,12 +55,13 @@ async fn asked(fs: &TreeNfs, ask: Ask, dir: fileid3) -> Result<u64, u32> {
 /// Asks `ask` of the directories `a` and `e` of the sample tree of folder records at once, on the
 /// runtime of the test, while the upstream holds the asks of their records (a listing of the root
 /// told of both and fetched neither): asserts that both requests ask for a record, that a task of
-/// the runtime still runs while both wait for theirs, and that each is answered once the records
-/// come. The two directories, and what each was answered.
+/// the runtime still runs while both wait for theirs, that once the records come each is answered
+/// what `expected` gives for the two directories, and that the records of both were fetched.
 async fn answered_while_records_wait(
     rig_name: &str,
     ask: Ask,
-) -> ([fileid3; 2], Vec<Result<u64, u32>>) {
+    expected: impl FnOnce([fileid3; 2]) -> [Result<u64, u32>; 2],
+) {
     let rig = Rig::reading(rig_name, Built::default());
     let tree = testing_records::sample(&rig);
     let fs = Arc::new(fs_of(&rig, &NfsSettings::default(), endless()));
@@ -85,17 +86,17 @@ async fn answered_while_records_wait(
     rig.upstream.wait_for_records(2);
     // A task of the runtime runs meanwhile: no worker of the runtime waits for a record.
     tokio::spawn(async {}).await.unwrap();
-    rig.upstream.permit_records(2);
+    rig.upstream.release_records();
     let mut answers = Vec::new();
     for request in requests {
         answers.push(request.await.unwrap());
     }
+    assert_eq!(answers, expected(dirs));
     let mut records = rig.upstream.records();
     records.sort();
     let mut fetched = [&tree.root, &tree.a, &tree.e].map(asked_for);
     fetched.sort();
     assert_eq!(records, fetched);
-    (dirs, answers)
 }
 
 /// Asserts that READs of two directories of a tree of folder records whose records are not
@@ -103,9 +104,8 @@ async fn answered_while_records_wait(
 /// for their records, and are answered `NFS3ERR_ISDIR` once the records come.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reads_that_wait_for_folder_records_leave_the_workers_free() {
-    let (_, answers) = answered_while_records_wait("nfs-wait-read", Ask::Read).await;
     let isdir = Err(nfsstat3::NFS3ERR_ISDIR as u32);
-    assert_eq!(answers, [isdir, isdir]);
+    answered_while_records_wait("nfs-wait-read", Ask::Read, |_| [isdir, isdir]).await;
 }
 
 /// Asserts that ACCESS of two such directories leaves a task of the runtime free to run while
@@ -113,25 +113,22 @@ async fn reads_that_wait_for_folder_records_leave_the_workers_free() {
 /// nor in the group: `e` is 755, and `a`, stored 700, is presented 755.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn access_that_waits_for_folder_records_leaves_the_workers_free() {
-    let (_, answers) = answered_while_records_wait("nfs-wait-access", Ask::Access).await;
     let granted = Ok(u64::from(ACCESS3_READ | ACCESS3_LOOKUP));
-    assert_eq!(answers, [granted, granted]);
+    answered_while_records_wait("nfs-wait-access", Ask::Access, |_| [granted, granted]).await;
 }
 
 /// Asserts that LOOKUP of `.` in two such directories leaves a task of the runtime free to run
 /// while both wait for their records, and finds each directory itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lookups_of_dot_that_wait_for_folder_records_leave_the_workers_free() {
-    let (dirs, answers) = answered_while_records_wait("nfs-wait-dot", Ask::Dot).await;
-    assert_eq!(answers, [Ok(dirs[0]), Ok(dirs[1])]);
+    answered_while_records_wait("nfs-wait-dot", Ask::Dot, |dirs| dirs.map(Ok)).await;
 }
 
 /// Asserts that GETATTR of two such directories leaves a task of the runtime free to run while
 /// both wait for their records, and states each directory.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn getattrs_that_wait_for_folder_records_leave_the_workers_free() {
-    let (dirs, answers) = answered_while_records_wait("nfs-wait-getattr", Ask::Getattr).await;
-    assert_eq!(answers, [Ok(dirs[0]), Ok(dirs[1])]);
+    answered_while_records_wait("nfs-wait-getattr", Ask::Getattr, |dirs| dirs.map(Ok)).await;
 }
 
 /// Asserts that requests about the entries of a tree that is not in memory (the core of a restart,
