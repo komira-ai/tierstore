@@ -36,6 +36,7 @@ use crate::config::{FRONT_KEY, Node, Paths};
 use crate::during::calls::Marker;
 use crate::farm;
 use crate::held::{self, Held};
+use crate::holders::{Holds, holds_of};
 use crate::job::{Job, Seen};
 use crate::manager::{self, Manager};
 use crate::metrics::Gauges;
@@ -647,7 +648,12 @@ impl Live {
 /// # Errors
 /// The socket cannot be reached, written or read, as text naming the command.
 pub async fn control_line(socket: &Path, line: &str) -> Result<String, String> {
-    let said = |why: std::io::Error| format!("fake-s3's control socket, {line:?}: {why}");
+    line_to(socket, line, "fake-s3's control socket").await
+}
+
+/// Sends `line` to the control socket `what` at `socket`, one line out and one back: its answer.
+async fn line_to(socket: &Path, line: &str, what: &str) -> Result<String, String> {
+    let said = |why: std::io::Error| format!("{what}, {line:?}: {why}");
     let mut stream = UnixStream::connect(socket).await.map_err(said)?;
     stream
         .write_all(format!("{line}\n").as_bytes())
@@ -745,6 +751,15 @@ impl Rig for Live {
 
     async fn release(&mut self, source: &Source) -> Result<(), Refusal> {
         self.provider.release(source).await
+    }
+
+    async fn sweep(&mut self, agent: &str, keep: &[String]) -> Result<u32, Refusal> {
+        self.provider.sweep(agent, keep).await
+    }
+
+    async fn holders(&mut self) -> Result<Holds, String> {
+        let socket = self.paths.dir.join("fsrun").join("control.sock");
+        holds_of(&line_to(&socket, "holders", "the fs control socket").await?)
     }
 
     async fn read(&mut self, at: &Path, tree: &Tree) -> Result<(), TreeFault> {

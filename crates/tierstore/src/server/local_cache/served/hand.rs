@@ -46,10 +46,16 @@
 //! locked ([`InProcStore::count_left`]). Until then its store counted only what it opened or closed
 //! itself, and the entries this instance left were counted at its exit alone, when the successor
 //! takes the evictor lock: through the overlap, its admission refused jobs as more than the device
-//! could give while the cache held what would make the room. This instance stays the evictor until
-//! it exits: its passes remove what it let go of as any closed entries, but keep those of the packs
-//! its tree store's live placements hold (`trees/named.rs`), so a job whose mount the hand-over
-//! ended finds its packs on the volume when the successor opens them again.
+//! could give while the cache held what would make the room.
+//!
+//! **After `ready`.** This instance holds the evictor lock until it exits, but from `ready` on it
+//! removes no closed entry and evicts no cell: the hand-over ends every hold of its own (the
+//! sessions' and those by name, `rebuild.rs`), and the holds the successor rebuilt from the same
+//! placements are not its store's to see, so what it would let go of could be what a running job
+//! reads next. Its store's holds are said unknown at `ready` and never known again, and its
+//! evictor's shedder lets nothing go ([`ServedTrees::holds_rebuilt`], `large/pass.rs`); its passes
+//! go on letting go of the entries nothing uses ([`ServedTrees::let_go`]), which keeps them on the
+//! volume for the successor to open.
 //!
 //! [`InProcStore::drop_unused`]: tierstore_entry::inproc::InProcStore::drop_unused
 //! [`InProcStore::count_left`]: tierstore_entry::inproc::InProcStore::count_left
@@ -74,28 +80,37 @@ impl Drop for Cleared {
 
 impl ServedTrees {
     /// Hands the trees over (see the module): no session is opened from now on, the sessions are
-    /// forgotten and every holder of the mount protocol server ended, then the store drops the
-    /// entries nothing uses ([`Self::drop_handed`]), in the work lane of the blocking calls. It does not wait:
+    /// forgotten with the holds by name, the store's holds are said unknown for good, and every
+    /// holder of the mount protocol server is ended; then the store drops the entries nothing uses
+    /// ([`Self::drop_handed`]), in the work lane of the blocking calls. It does not wait:
     /// [`Self::letting_go`] is true until that is done. A second call does nothing.
     pub(in crate::server) fn hand_over(self: &Arc<Self>) {
-        let sessions = {
+        let ended = {
             let mut state = lock(&self.state);
+            // Under the lock of the rebuild too, so that no end of a pass of `resume` says the
+            // holds known between the flag and the wait (`rebuild.rs`).
+            let _rebuild = lock(&self.rebuild);
             if self.handed.swap(true, Ordering::SeqCst) {
                 return;
             }
             self.letting_go.store(true, Ordering::SeqCst);
-            state
-                .trees
-                .values_mut()
+            // From `ready` until this instance exits, nothing is removed or evicted: the
+            // successor holds the trees now, and its holds are not this store's to see.
+            self.store.await_holds();
+            let sessions: Vec<_> = (state.trees.values_mut())
                 .filter_map(|known| known.session.take())
-                .collect::<Vec<_>>()
+                .collect();
+            let by_name: Vec<_> = (state.trees.values_mut())
+                .filter_map(|known| known.by_name.take())
+                .collect();
+            (sessions, by_name)
         };
         let trees = self.clone();
         let letting_go = Cleared(self.letting_go.clone());
         drop(self.runtime.spawn(async move {
             // Cleared when the task ends, however it ends: `written` is never held for good.
             let _letting_go = letting_go;
-            drop(sessions);
+            drop(ended);
             match &trees.reads {
                 #[cfg(target_os = "linux")]
                 Reads::Mount(server) => {

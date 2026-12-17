@@ -27,7 +27,7 @@ use super::missing::Missing;
 use super::names::{SourceId, check_name, source_of};
 use super::prepare::{Job, run};
 use super::roots::renewed;
-use super::serving::{Mounted, mounted, released as forget_served, resume, resume_one};
+use super::serving::{Mounted, mounted, rebuilding, released as forget_served, resume, resume_one};
 use super::timings::{Kept, Timings, keep, kept};
 use super::waits::{self, Condition, Doing, HELD_PAST, Lines, Progress, Queue, Waited};
 use super::{
@@ -219,7 +219,8 @@ impl Provider {
     /// The same, waiting between the tries of a renewal's root on `sleeper`. It makes
     /// `trees.max_sources` the budget of the sources in the resource manager, and tells the read
     /// path of the trees placed before this process, now and at each take of the cache's write
-    /// role for as long as the provider lives ([`resume`]), on the runtime it is called on.
+    /// role for as long as the provider lives ([`resume`]), on the runtime it is called on: the
+    /// read path holds their groups by name, and lets nothing go until the pass has ended.
     pub(super) fn with_sleeper(
         store: TreeStore,
         cache: LocalCache,
@@ -249,14 +250,24 @@ impl Provider {
         let shared = Arc::downgrade(&provider.shared);
         // After the tree store's own call, given when it was opened: the pass finds the
         // placements the take read.
+        // Each pass says the holds rebuilt once it ends (`served/rebuild.rs`): it begins here, so
+        // nothing is removed or evicted between the take or the start and the pass.
         provider.shared.cache.before_read_write(Box::new(move || {
             shared.upgrade().is_some_and(|shared| {
-                drop(runtime.spawn(async move { resume(&shared).await }));
+                let rebuilding = rebuilding(&shared);
+                drop(runtime.spawn(async move {
+                    resume(&shared).await;
+                    drop(rebuilding);
+                }));
                 true
             })
         }));
         let shared = Arc::clone(&provider.shared);
-        drop(tokio::spawn(async move { resume(&shared).await }));
+        let rebuilding = rebuilding(&shared);
+        drop(tokio::spawn(async move {
+            resume(&shared).await;
+            drop(rebuilding);
+        }));
         provider
     }
 

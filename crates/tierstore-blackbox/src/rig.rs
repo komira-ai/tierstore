@@ -12,6 +12,7 @@ use std::time::Duration;
 use objstore_s3::s3::fake::Serving;
 use tierstore_trees_api::provider::v1::Source;
 
+use crate::holders::Holds;
 use crate::job::{Job, Seen};
 use crate::metrics::Gauges;
 use crate::provider::Refusal;
@@ -217,6 +218,17 @@ pub trait Rig {
 
     /// The agent's Release of `source`.
     async fn release(&mut self, source: &Source) -> Result<(), Refusal>;
+
+    /// The Sweep of the agent `agent`, which keeps the sources of the runs `keep` alone: the
+    /// sources released.
+    async fn sweep(&mut self, agent: &str, keep: &[String]) -> Result<u32, Refusal>;
+
+    /// The holds the node lists on its `fs` control socket (`holders`): the runs of the sources
+    /// its holders name, which it keeps from its evictor.
+    ///
+    /// # Errors
+    /// Text: the socket could not be asked, or did not answer the list.
+    async fn holders(&mut self) -> Result<Holds, String>;
 
     /// Reads `tree` at `at` as a job would ([`Tree::check`]).
     async fn read(&mut self, at: &Path, tree: &Tree) -> Result<(), TreeFault>;

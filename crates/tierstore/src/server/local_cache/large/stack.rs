@@ -56,7 +56,9 @@
 //!   `tierstore_closed_bytes` shows what they take after each pass. A removal keeps the entries of
 //!   the packs a hold names: those the live placements of the node's tree store hold
 //!   (`trees/named.rs`), and on a cache node every closed entry until that store, opened after the
-//!   read path, has read them and taken their holds ([`StackParts::keep_until_named`]);
+//!   read path, has read them and taken their holds ([`StackParts::keep_until_named`]), and, with
+//!   a mount provider, until the provider's first pass of `resume` has held the groups of their
+//!   trees again by name (`served/rebuild.rs`);
 //! - the engine's budget ([`FetchBudget`](super::fetch_budget::FetchBudget)): as many parts at
 //!   once as the process's `s3_connections` budget, with no pacing and no ladder, the hash pool
 //!   (one thread: an S3 object has no cell digests), and the fetch engine with the design's

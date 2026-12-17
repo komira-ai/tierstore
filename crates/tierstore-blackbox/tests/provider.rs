@@ -50,6 +50,32 @@ async fn a_job_input_is_prepared_mounted_and_released() {
     assert!(fake.prepared().is_empty());
 }
 
+/// Asserts the agent's Sweep: the call names the agent and the runs it keeps, and its answer is
+/// the count of sources the provider released, those of the runs it did not keep. Catches a Sweep
+/// sent without its kept runs (which would release every source of the agent) or a count read
+/// from another field.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sweep_names_the_runs_kept_and_answers_the_sources_released() {
+    let dir = TestDir::under(support::SCRATCH, "provider-sweep");
+    let socket = dir.path().join("p.sock");
+    let fake = FakeProvider::serve(&socket, &dir.path().join("trees"));
+    let mut provider = Provider::new(&socket, Bounds::default());
+    for run in ["js.job-5", "js.job-6", "js.job-7"] {
+        provider
+            .prepare(&source("agent-1", run, 0), TREE)
+            .await
+            .unwrap();
+    }
+    let released = provider
+        .sweep("agent-1", &["js.job-6".to_owned()])
+        .await
+        .unwrap();
+    assert_eq!(released, 2);
+    assert_eq!(fake.calls().last().unwrap(), "Sweep agent-1 keep js.job-6");
+    assert_eq!(fake.prepared(), [("js.job-6".to_owned(), 0)]);
+    assert_eq!(provider.sweep("agent-1", &[]).await.unwrap(), 1);
+}
+
 /// Asserts that each refusal keeps the provider's code and reason: `UNAVAILABLE`,
 /// `FAILED_PRECONDITION` and `INVALID_ARGUMENT` by name, any other by its number; that only the
 /// two the agent fails a start on say so; and how a refusal reads.

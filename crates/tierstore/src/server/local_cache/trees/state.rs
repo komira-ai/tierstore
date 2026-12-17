@@ -159,6 +159,11 @@ pub(super) struct Shared {
     /// The hold of each placement on its packs in the read path's store (`named.rs`). Locked
     /// under `state`.
     pub pack_holds: Mutex<HashMap<PlacementId, PackHold>>,
+    /// The paths under the mount of the placements whose lease ended and that were taken out,
+    /// until the read path is told their sources ended (`named.rs`): by the call that took them
+    /// out, or, for a purge at a create, by the next sweep of the store's loop, release, detach
+    /// or end of a read. Pushed to under `state`, and taken with no other lock held.
+    pub ended: Mutex<Vec<String>>,
 }
 
 impl Shared {

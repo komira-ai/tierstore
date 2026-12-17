@@ -1,6 +1,7 @@
 //! A mount provider on a Unix socket of the test, served as tierstore serves its own (tonic's
 //! service on hyper's HTTP/2): Prepare takes any source and remembers its ref, Mount answers the
-//! directory `<root>/<run>/<index>` of a prepared source (made empty), Release forgets it; the
+//! directory `<root>/<run>/<index>` of a prepared source (made empty), Release forgets it, Sweep
+//! forgets every source whose run it does not keep (the fake has one agent); the
 //! next answers of a test go before any of that ([`FakeProvider::answer_next`], or of one method
 //! alone, [`FakeProvider::answer_next_of`]). Or, for the
 //! answers no provider gives, a server that answers every request with one fixed response
@@ -103,8 +104,23 @@ impl MountProvider for Front {
         Ok(Response::new(ReleaseResponse {}))
     }
 
-    async fn sweep(&self, _: Request<SweepRequest>) -> Result<Response<SweepResponse>, Status> {
-        Ok(Response::new(SweepResponse { released: 0 }))
+    async fn sweep(
+        &self,
+        request: Request<SweepRequest>,
+    ) -> Result<Response<SweepResponse>, Status> {
+        let request = request.into_inner();
+        self.take(format!(
+            "Sweep {} keep {}",
+            request.agent,
+            request.keep.join(",")
+        ))?;
+        let mut state = self.state.lock().unwrap();
+        let before = state.prepared.len();
+        state
+            .prepared
+            .retain(|(run, _), _| request.keep.contains(run));
+        let released = u32::try_from(before - state.prepared.len()).unwrap();
+        Ok(Response::new(SweepResponse { released }))
     }
 }
 

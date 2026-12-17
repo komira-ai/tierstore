@@ -255,9 +255,19 @@ impl Evicting {
 /// coldest groups of the held ones. An account past `to` by the held groups not present yet alone
 /// (the bytes at or under it) is let go of not at all, without the lock or a listing. One at a
 /// time: it holds the evictor for the whole of it. The store's entries
-/// are listed once, for the count of the use and the eviction both.
+/// are listed once, for the count of the use and the eviction both. Nothing at all is let go of
+/// (it keeps, and is asked again) until the holds of the trees placed before this process are
+/// rebuilt, nor from the hand-over's `ready` on ([`ServedTrees::holds_rebuilt`]).
+///
+/// [`ServedTrees::holds_rebuilt`]: crate::server::local_cache::served::ServedTrees::holds_rebuilt
 impl Shedder for Evicting {
     fn shed(&self, _resource: Resource, to: u64) -> LetGo {
+        // Until the holds of the trees placed before are rebuilt, and from the hand-over's
+        // `ready` on, nothing is let go of (`served/rebuild.rs`): the manager asks again at its
+        // next sweep, and a writer's room is refused for the bytes.
+        if !self.served.holds_rebuilt() {
+            return LetGo::Kept;
+        }
         // The account past `to` by the held groups not present yet alone, which no eviction
         // frees: nothing is let go of (the entries are not listed), and the ask ran.
         if self.bytes() <= to && self.budget.held() > to {

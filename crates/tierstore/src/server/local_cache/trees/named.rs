@@ -17,8 +17,10 @@
 //!
 //! The read path starts before the tree store is opened, so a cache node's store removes no closed
 //! entry until the tree store has read its placements and taken their holds
-//! ([`InProcStore::await_holds`], `large/stack.rs`). Once the store is dropped (the process stops)
-//! the holds are not known again, and no closed entry is removed for want of a hold.
+//! ([`InProcStore::await_holds`], `large/stack.rs`), and, on a node with a mount provider, until
+//! the provider has also held the groups of their trees again by name (`served/rebuild.rs`). Once
+//! the store is dropped (the process stops) the holds are not known again, and no closed entry is
+//! removed for want of a hold.
 //!
 //! [`InProcStore::hold_packs`]: tierstore_entry::inproc::InProcStore::hold_packs
 //! [`InProcStore::await_holds`]: tierstore_entry::inproc::InProcStore::await_holds
@@ -30,7 +32,7 @@ use tierstore_fetch_api::ids::{HolderId, PackKey};
 
 use super::super::locked;
 use super::TreeStore;
-use super::location::PlacementId;
+use super::location::{Location, PlacementId};
 use super::state::{Placement, Shared, State};
 use crate::TreeDigest;
 
@@ -62,13 +64,19 @@ fn hold_end(placement: &Placement) -> Option<Option<u64>> {
 }
 
 impl TreeStore {
-    /// Says to the read path's store attached to the cache, if one is, that the holds of the
-    /// placements are known: those the store has read are taken (see the module).
+    /// Says to the read path attached to the cache, if one is, that the holds of the placements
+    /// are known: those the store has read are taken (see the module). The read path's store
+    /// knows its holds once the mount provider, if the node has one, has also rebuilt the holds
+    /// of the trees placed before (`served/rebuild.rs`).
     pub(super) fn know_holds(&self) {
         if let Some(served) = self.shared.cache.served() {
-            let clock = CacheClock(self.shared.cache.inner.clock.clone());
-            served.store().holds_known(Arc::new(clock));
+            served.know_holds(self.holds_clock());
         }
+    }
+
+    /// The clock the ends of the placements' holds are read on: the cache's.
+    pub(in crate::server) fn holds_clock(&self) -> Arc<dyn tierstore_fetch_api::clock::Clock> {
+        Arc::new(CacheClock(self.shared.cache.inner.clock.clone()))
     }
 }
 
@@ -114,6 +122,22 @@ impl Shared {
             .collect();
         for id in gone.iter().chain(state.placements.keys()) {
             self.hold_placement(state, id);
+        }
+    }
+
+    /// Tells the read path attached to the cache, if one is, that the sources at the paths of the
+    /// placements whose lease ended are done with (`served/lease.rs`), unless a placement is at
+    /// the path again: the tree's session, and with it the holds of its groups, ends once no
+    /// other source holds it. Called with no lock of the store held: the read path asks the store,
+    /// under its own lock, whether the path is placed again.
+    pub(super) fn end_sources(&self) {
+        let ended = std::mem::take(&mut *locked(&self.ended));
+        let Some(served) = self.cache.served().filter(|_| !ended.is_empty()) else {
+            return;
+        };
+        for path in ended {
+            let key = Location::Fs { path: path.clone() }.key();
+            served.end_source(&path, || !self.lock().table.contains_key(&key));
         }
     }
 

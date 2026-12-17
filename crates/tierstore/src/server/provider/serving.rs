@@ -30,9 +30,13 @@
 //! store has read its directory again. For each placed source the read path does not know, it
 //! reads the tree's L2 sidecar `cas/l2/<id>` through the cache, checks it whole against the
 //! placed tree's id, and records the source as holding it. It opens no session and asks no
-//! ensure: the first `Mount` of such a source opens the session, or the first open of one of its
-//! files in the node's mount does (`treefs/core/served.rs`); as for any served tree, a session that
-//! cannot be opened is never left to the path with no session. A tree with no sidecar (one placed
+//! ensure: the read path holds the tree's groups by name (`served/rebuild.rs`), so the evictor
+//! lets none of them go, and the first `Mount` of such a source opens the session, which takes the
+//! holds over, or the first open of one of its files in the node's mount does
+//! (`treefs/core/served.rs`); as for any served tree, a session that cannot be opened is never left
+//! to the path with no session. Until a pass has ended (the first pass of the provider, and the
+//! pass of each take of the write role), the read path removes and evicts nothing
+//! ([`rebuilding`]). A tree with no sidecar (one placed
 //! from its list) is not a tree the read path serves: it is read as before, and remembered as one
 //! with no sidecar (module `missing`). A sidecar that is refused or could not be read is not
 //! recorded either; the next pass, or the next `Mount` of the source, reads it again.
@@ -46,7 +50,7 @@ use super::names::SourceId;
 use super::prepare::{Job, read_sidecar};
 use super::sources::{Shared, Stage};
 use crate::server::local_cache::Unavailable;
-use crate::server::local_cache::served::{ServeError, ServedTrees};
+use crate::server::local_cache::served::{Rebuilding, ServeError, ServedTrees};
 
 /// What a `Mount` of a served source finds.
 #[derive(Debug, PartialEq, Eq)]
@@ -159,6 +163,13 @@ pub(super) fn released(shared: &Shared, id: &SourceId) {
     if let Some(served) = shared.cache.served() {
         served.release(&id.path());
     }
+}
+
+/// A pass of [`resume`] begun in the read path, if the cache has one: until it is dropped, once
+/// the pass has ended, the read path removes and evicts nothing (`served/rebuild.rs`).
+pub(super) fn rebuilding(shared: &Shared) -> Option<Rebuilding> {
+    let served = shared.cache.served()?;
+    Some(served.rebuilding(shared.store.holds_clock()))
 }
 
 /// Tells the read path of every source placed in the tree store that it does not know: the

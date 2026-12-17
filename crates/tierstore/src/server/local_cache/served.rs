@@ -71,9 +71,11 @@ mod image;
 #[cfg(any(target_os = "macos", test))]
 mod in_process;
 mod jobs;
+mod lease;
 #[cfg(target_os = "linux")]
 mod lists;
 mod objects;
+mod rebuild;
 mod reserve;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -117,6 +119,7 @@ use image::{image_error, image_file};
 #[cfg(any(target_os = "macos", test))]
 pub(in crate::server) use in_process::{InProcTree, ReadFailure};
 pub(in crate::server) use objects::{ObjectError, ObjectFile, ObjectSession};
+pub(in crate::server) use rebuild::Rebuilding;
 
 /// The first holder id of a tree's session: above the S3 front's (`large/stack.rs`), and
 /// counted up from here.
@@ -239,6 +242,8 @@ pub(in crate::server) struct ServedTrees {
     state: Arc<Mutex<State>>,
     holders: Arc<holders::Holders>,
     next: AtomicU64,
+    /// Whether the holds of the trees placed before are rebuilt (`rebuild.rs`).
+    rebuild: Mutex<rebuild::Rebuild>,
 }
 
 /// What the module knows, under one lock.
@@ -256,6 +261,9 @@ struct Known {
     list: Arc<TreeListL2<Vec<u8>>>,
     paths: BTreeSet<String>,
     session: Option<Arc<Session>>,
+    /// The holds of the tree's groups by name, from a source placed before this process until
+    /// its first session holds them (`rebuild.rs`).
+    by_name: Option<reserve::Holding>,
     /// When the provider's Prepare of the tree was taken, on the clock: what a session's first
     /// served read is timed from.
     prepared_ms: u64,
@@ -502,6 +510,7 @@ impl ServedTrees {
             state: Arc::new(Mutex::new(State::default())),
             holders: Arc::default(),
             next: AtomicU64::new(0),
+            rebuild: Mutex::default(),
         }
     }
 
@@ -526,6 +535,7 @@ impl ServedTrees {
             list: list.clone(),
             paths: BTreeSet::new(),
             session: None,
+            by_name: None,
             prepared_ms: now,
             opening: Arc::default(),
         });
@@ -542,7 +552,8 @@ impl ServedTrees {
     /// lock of the record, says the tree is no longer placed there: a tree the process before this
     /// one placed, found after a hand-over (`provider/serving.rs`), never replaces what a
     /// preparation of this process recorded meanwhile, and a release that forgets the source once
-    /// its placement is gone leaves nothing of it. Whether it was recorded.
+    /// its placement is gone leaves nothing of it. A tree recorded so that no session holds is held
+    /// by name (`rebuild.rs`). Whether it was recorded.
     pub(in crate::server) fn inherited(
         &self,
         (digest, path): (TreeDigest, &str),
@@ -560,12 +571,14 @@ impl ServedTrees {
             list,
             paths: BTreeSet::new(),
             session: None,
+            by_name: None,
             prepared_ms: now,
             opening: Arc::default(),
         });
         known.paths.insert(path.to_owned());
         #[cfg(target_os = "linux")]
         self.lists.add(tree_ref(&digest), known.list.clone());
+        self.hold_inherited(&digest, known);
         true
     }
 
@@ -679,6 +692,10 @@ impl ServedTrees {
             Some(first) => Ok(first.clone()),
             None => {
                 known.session = Some(session.clone());
+                // The session holds the tree's groups now: the hold by name ends.
+                let by_name = known.by_name.take();
+                drop(state);
+                drop(by_name);
                 Ok(session)
             }
         }
@@ -959,6 +976,9 @@ mod prepare_held_tests;
 #[cfg(test)]
 #[path = "served/prepare_tests.rs"]
 mod prepare_tests;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "served/rebuild_tests.rs"]
+mod rebuild_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "served/recency_tests.rs"]
 mod recency_tests;

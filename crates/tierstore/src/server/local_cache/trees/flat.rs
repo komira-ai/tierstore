@@ -211,6 +211,8 @@ impl TreeStore {
         let ended = ended.len();
         let now = self.shared.now();
         let _ = self.shared.purge(state, now);
+        drop(guard);
+        self.shared.end_sources();
         ended
     }
 

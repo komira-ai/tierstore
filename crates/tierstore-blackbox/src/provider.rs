@@ -1,7 +1,8 @@
 //! A client of a node's mount-provider socket, which calls it as the job agent does: gRPC (HTTP/2)
 //! on the Unix socket, one connection kept and made again after it fails or the provider closes it
 //! (a call it never sent goes on a new one), the three calls of a job's input (Prepare, Mount,
-//! Release) and the answer of each as the agent reads it.
+//! Release), the agent's Sweep of the runs it no longer has, and the answer of each as the agent
+//! reads it.
 //!
 //! The agent takes an answer `INVALID_ARGUMENT` or `FAILED_PRECONDITION` as a refusal that fails
 //! the job's start, and any other failure, or no answer at all, as "unavailable": it waits and
@@ -17,7 +18,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use prost::Message;
 use tierstore_trees_api::provider::v1::{
     MountMode, MountRequest, MountResponse, PrepareRequest, PrepareResponse, ReleaseRequest,
-    ReleaseResponse, Source,
+    ReleaseResponse, Source, SweepRequest, SweepResponse,
 };
 use tokio::net::UnixStream;
 
@@ -161,6 +162,23 @@ impl Provider {
         self.call::<ReleaseResponse>("Release", &request, self.bounds.release)
             .await
             .map(drop)
+    }
+
+    /// Tells the provider that the agent `agent` has no run but those of `keep`: the provider
+    /// releases every other source of the agent. The sources it released.
+    ///
+    /// # Errors
+    /// The provider's refusal, or no answer.
+    pub async fn sweep(&mut self, agent: &str, keep: &[String]) -> Result<u32, Refusal> {
+        let request = SweepRequest {
+            agent: agent.to_owned(),
+            keep: keep.to_vec(),
+            keep_attempts: Vec::new(),
+        };
+        let answer = self
+            .call::<SweepResponse>("Sweep", &request, self.bounds.release)
+            .await?;
+        Ok(answer.released)
     }
 
     /// Whether the client keeps a connection that is still open: one the provider closed (after it

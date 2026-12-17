@@ -19,7 +19,12 @@
 //! the shape of the path, the owner or mode the job sees, a commit that fails or never reaches
 //! the upstream, a tree without its sidecar refused, the update check's trees read from the
 //! upstream, gauges a release does not show, a place kept while a file of it is held open after
-//! its Release, and a Prepare refused after a restart for a source the agent held across it.
+//! its Release, a Prepare refused after a restart for a source the agent held across it, and the
+//! holds of the placed trees (`holders`) forgotten at a restart or kept past a Release or a Sweep.
+//!
+//! The model holds the tree of every placed source, as the node keeps the groups of a placed tree
+//! from its evictor; a Release and a Sweep end the holds of their sources, and a restart keeps
+//! them, as the node rebuilds them from its placements.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -30,6 +35,7 @@ use tierstore_trees_api::provider::v1::Source;
 
 use super::cluster_model::ClusterModel;
 use super::during_model::LoadModel;
+use crate::holders::Holds;
 use crate::job::{CONTAINER_IDS, Job, Seen, Stat};
 use crate::metrics::{Bounded, Gauges};
 use crate::provider::{Code, Refusal};
@@ -173,6 +179,16 @@ pub(crate) struct Model {
     pub release_keeps_held: bool,
     /// A Prepare of a source the model knew before the last switch is answered so.
     pub reprepare_answer: Option<Refusal>,
+    /// A restart or a switch forgets the holds of the sources placed before it, until each is
+    /// mounted again (no rebuild from the placements).
+    pub restart_forgets_holds: bool,
+    /// A Release or a Sweep leaves the holds of its sources.
+    pub release_keeps_holds: bool,
+    /// The run of each source's directory.
+    runs: BTreeMap<PathBuf, String>,
+    /// The placed sources whose holds a restart forgot, and the released ones whose holds stay.
+    unheld: BTreeSet<PathBuf>,
+    stale: BTreeSet<PathBuf>,
     /// The trees put into the upstream, by key: whether each has its sidecar there.
     trees: BTreeMap<String, bool>,
     /// The upstream's requests, by key.
@@ -251,6 +267,11 @@ impl Model {
             gauges_unshown: false,
             release_keeps_held: false,
             reprepare_answer: None,
+            restart_forgets_holds: false,
+            release_keeps_holds: false,
+            runs: BTreeMap::new(),
+            unheld: BTreeSet::new(),
+            stale: BTreeSet::new(),
             trees: BTreeMap::new(),
             requests: BTreeMap::new(),
             held: Vec::new(),
@@ -276,6 +297,29 @@ impl Model {
             Path::new(MOUNTPOINT).join(&source.run)
         } else {
             documented(Path::new(MOUNTPOINT), source)
+        }
+    }
+
+    /// Ends the source at `at`, as a Release does.
+    fn end(&mut self, at: PathBuf) {
+        self.sources.remove(&at);
+        if self.release_keeps_holds && self.placed.contains(&at) {
+            self.stale.insert(at.clone());
+        }
+        if self.placed.remove(&at) {
+            if self.release_keeps_held && self.held.contains(&at) {
+                self.lingering += 1;
+                self.kept.insert(at);
+            } else if self.release_keeps_place {
+                self.lingering += 1;
+            }
+        }
+    }
+
+    /// Forgets the holds of the placed sources, if a restart does.
+    fn forget_holds(&mut self) {
+        if self.restart_forgets_holds {
+            self.unheld = self.placed.clone();
         }
     }
 
@@ -394,6 +438,7 @@ impl Rig for Model {
             self.request(tree);
         }
         self.sources.insert(at.clone(), tree.to_owned());
+        self.runs.insert(at.clone(), source.run.clone());
         if matches!(self.serving, Serving::Stalled { .. }) && !self.stall_unreached {
             self.stalled += 1;
         }
@@ -426,6 +471,7 @@ impl Rig for Model {
             self.place(&at)?;
         }
         self.cut.remove(&at);
+        self.unheld.remove(&at);
         Ok(at)
     }
 
@@ -434,16 +480,33 @@ impl Rig for Model {
         self.alive_or()?;
         self.scripted("release", &source.run)?;
         let at = self.dir_of(source);
-        self.sources.remove(&at);
-        if self.placed.remove(&at) {
-            if self.release_keeps_held && self.held.contains(&at) {
-                self.lingering += 1;
-                self.kept.insert(at);
-            } else if self.release_keeps_place {
-                self.lingering += 1;
-            }
-        }
+        self.end(at);
         Ok(())
+    }
+
+    async fn sweep(&mut self, agent: &str, keep: &[String]) -> Result<u32, Refusal> {
+        self.calls
+            .push(format!("Sweep {agent} keep {}", keep.join(",")));
+        self.alive_or()?;
+        self.scripted("sweep", "")?;
+        let ended: Vec<PathBuf> = (self.sources.keys().chain(&self.placed))
+            .filter(|at| self.runs.get(*at).is_none_or(|run| !keep.contains(run)))
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let released = u32::try_from(ended.len()).unwrap_or(u32::MAX);
+        for at in ended {
+            self.end(at);
+        }
+        Ok(released)
+    }
+
+    async fn holders(&mut self) -> Result<Holds, String> {
+        self.rig("holders")?;
+        let held = (self.placed.difference(&self.unheld)).chain(&self.stale);
+        let runs = held.filter_map(|at| self.runs.get(at).cloned()).collect();
+        Ok(Holds { runs, omitted: 0 })
     }
 
     async fn read(&mut self, at: &Path, _tree: &Tree) -> Result<(), TreeFault> {
@@ -599,6 +662,7 @@ impl Rig for Model {
     async fn restart(&mut self) -> Result<(), String> {
         self.rig("restart")?;
         self.calls.push("restart".to_owned());
+        self.forget_holds();
         self.sources.clear();
         if self.restart_drops_places {
             self.placed.clear();
@@ -625,6 +689,7 @@ impl Rig for Model {
         }
         self.handing = None;
         self.running = vec![other];
+        self.forget_holds();
         if self.switch_cuts_held {
             self.cut = self.placed.clone();
         }
@@ -661,6 +726,7 @@ impl Rig for Model {
             self.cut = self.placed.clone();
         }
         self.switched = (self.sources.keys()).chain(&self.placed).cloned().collect();
+        self.forget_holds();
         Ok(format!("the model ran {}", how.name()))
     }
 

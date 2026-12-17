@@ -61,7 +61,8 @@ async fn taken_over(name: &str, budget: u64) -> (Rig, Served, Provider) {
 }
 
 /// Asserts that a provider that starts over a tree placed from its sidecar before it tells the
-/// read path of the source, opens no session and asks no ensure; that a tree placed from its list
+/// read path of the source, opens no session and asks no ensure, and holds the tree's groups by
+/// name; that a tree placed from its list
 /// (no sidecar) is not told of and is remembered as having none; and that a pass after that reads
 /// nothing again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -112,7 +113,10 @@ async fn a_provider_that_starts_tells_the_read_path_of_the_trees_placed_before_i
     assert!(served.trees.at(&one).is_none(), "no session");
     assert!(served.store.packs().is_empty(), "no pack opened");
     assert!(served.engine.ensures().is_empty());
-    assert_eq!(served.trees.reserved(), 0);
+    // The tree's groups are held by name, with no session (`served/rebuild.rs`): the store's holds
+    // are all that is reserved, and the admission holds nothing.
+    assert!(served.store.held_bytes() > 0, "the tree is held by name");
+    assert_eq!(served.trees.reserved(), served.store.held_bytes());
 }
 
 /// Asserts that the first `Mount` of a source the process before placed opens its tree's session

@@ -421,6 +421,176 @@ async fn restart_held_fails_a_source_it_cannot_hold() {
     assert_eq!(out.failures, ["the rig: switch failed"]);
 }
 
+/// The failure of `restart_held` or `release_burst` when the node's holds name the runs `missing`
+/// of no placed source of `kept`, or those of `left` of the ended ones, after the step `at`.
+fn holds_failure(at: &str, kept: usize, missing: &[&str], left: &[&str]) -> String {
+    format!(
+        "{at}: within 60s the node held the trees of {} of {kept} sources it places, not \
+         {missing:?}, and still held those of {left:?}, which had ended (0 holders omitted from \
+         the list)",
+        kept - missing.len()
+    )
+}
+
+/// Catches a node that rebuilds no hold from its placements at a restart (the holds of a placed
+/// tree come back only with its next Mount): after the restart and after the crash, before any
+/// read or Mount, the case names every held source whose tree is not held, and nothing else
+/// fails.
+#[tokio::test]
+async fn restart_held_fails_a_restart_that_forgets_the_holds_of_the_placed_trees() {
+    let mut model = Model::healthy();
+    model.restart_forgets_holds = true;
+    let out = against(Case::RestartHeld, &mut model).await;
+    let runs = [0, 1, 2, 3].map(|n| source_of("restart-held", n).run);
+    let runs: Vec<&str> = runs.iter().map(String::as_str).collect();
+    assert_eq!(
+        out.failures,
+        [
+            holds_failure("after the restart, before any read or Mount", 4, &runs, &[]),
+            holds_failure("after the crash, before any read or Mount", 4, &runs, &[]),
+        ]
+    );
+}
+
+/// Catches a node whose Release or Sweep leaves the holds of its sources: the source released
+/// before the restart is still held after its Release and after the restart and the crash, and
+/// the run a Sweep omits is still held after it; nothing else fails.
+#[tokio::test]
+async fn restart_held_fails_a_release_or_a_sweep_that_leaves_the_holds() {
+    let mut model = Model::healthy();
+    model.release_keeps_holds = true;
+    let out = against(Case::RestartHeld, &mut model).await;
+    let released = source_of("restart-held", 4).run;
+    let first = source_of("restart-held", 0).run;
+    assert_eq!(
+        out.failures,
+        [
+            holds_failure(
+                &format!("after the Release of {released}"),
+                4,
+                &[],
+                &[&released]
+            ),
+            holds_failure(
+                "after the restart, before any read or Mount",
+                4,
+                &[],
+                &[&released]
+            ),
+            holds_failure(
+                "after the crash, before any read or Mount",
+                4,
+                &[],
+                &[&released]
+            ),
+            holds_failure(
+                &format!("after a Sweep that omits {first}"),
+                3,
+                &[],
+                &[&first]
+            ),
+        ]
+    );
+    assert!(model.calls.contains(&format!(
+        "Sweep {AGENT} keep js.restart-held-1,js.restart-held-2,js.restart-held-3"
+    )));
+}
+
+/// Catches a Sweep refused, which leaves the omitted run held, and a node whose holds cannot be
+/// read: each fails the case, by name.
+#[tokio::test]
+async fn restart_held_fails_a_sweep_refused_and_holds_it_cannot_read() {
+    let mut model = Model::healthy();
+    model.next.push_back(("sweep", "", unavailable("later")));
+    let out = against(Case::RestartHeld, &mut model).await;
+    assert_eq!(
+        out.failures,
+        [
+            "a Sweep that omits js.restart-held-0: Unavailable: later".to_owned(),
+            holds_failure(
+                "after a Sweep that omits js.restart-held-0",
+                3,
+                &[],
+                &["js.restart-held-0"]
+            ),
+            "1 placements left 60s after the last Release".to_owned(),
+        ]
+    );
+
+    let mut model = Model::healthy();
+    model.rig_fails = Some("holders");
+    let out = against(Case::RestartHeld, &mut model).await;
+    assert_eq!(out.failures, ["the rig: holders failed"]);
+}
+
+/// Catches a source the case releases that cannot be had, and a Release of it refused, which the
+/// Sweep then releases with the run it omits: each fails the case, by name. With no held source
+/// the case sweeps nothing and passes.
+#[tokio::test]
+async fn restart_held_fails_a_released_source_it_cannot_have_or_release() {
+    let released = source_of("restart-held", 4).run;
+    let mut model = Model::healthy();
+    model.next.push_back((
+        "prepare",
+        "js.restart-held-4",
+        refusal(Code::InvalidArgument, "no"),
+    ));
+    let out = against(Case::RestartHeld, &mut model).await;
+    assert_eq!(
+        out.failures,
+        [
+            format!("{released} before the restart: Prepare: InvalidArgument: no"),
+            holds_failure("before the restart", 5, &[&released], &[]),
+        ]
+    );
+
+    let mut model = Model::healthy();
+    model
+        .next
+        .push_back(("release", "js.restart-held-4", unavailable("later")));
+    let out = against(Case::RestartHeld, &mut model).await;
+    let after = |at: &str| holds_failure(at, 4, &[], &[&released]);
+    assert_eq!(
+        out.failures,
+        [
+            format!("the Release of {released}: Unavailable: later"),
+            after(&format!("after the Release of {released}")),
+            after("after the restart, before any read or Mount"),
+            after("after the crash, before any read or Mount"),
+            "a Sweep that omits js.restart-held-0 released 2 sources, not 1".to_owned(),
+        ]
+    );
+
+    let mut model = Model::healthy();
+    let none = Params {
+        held_sources: 0,
+        ..Params::defaults()
+    };
+    let out = run(Case::RestartHeld, &mut model, &none).await;
+    assert!(out.passed(), "{:?}", out.failures);
+    assert!(!model.calls.iter().any(|call| call.starts_with("Sweep")));
+}
+
+/// Catches a node whose Releases leave the holds of the trees of held mounts: the burst is still
+/// served (the places are freed), and the case names the sources still held.
+#[tokio::test]
+async fn release_burst_fails_a_node_whose_releases_leave_the_holds() {
+    let mut model = Model::healthy();
+    model.release_keeps_holds = true;
+    let out = against(Case::ReleaseBurst, &mut model).await;
+    let left: Vec<String> = (0..1024).map(|n| source_of("held", n).run).collect();
+    let left: Vec<&str> = left.iter().map(String::as_str).collect();
+    assert_eq!(
+        out.failures,
+        [holds_failure(
+            "after the Releases of 1024 held mounts, their files still open",
+            0,
+            &[],
+            &left
+        )]
+    );
+}
+
 /// Catches a release that does not show the bounded gauges or their limits: T3 cannot hold it to
 /// them, and says which it does not show, once each, by name.
 #[tokio::test]
