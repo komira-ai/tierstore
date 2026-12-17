@@ -54,12 +54,12 @@ cache  = true
     )
 }
 
-/// Asserts what the verbs read of a node file: the provider's socket, `trees.ttl_max` and the
-/// folder; and that a file with no provider, one whose `[content_addressed]` folder is refused,
+/// Asserts what the verbs read of a node file: the provider's socket, `trees.ttl_max`, the
+/// folder and the provider's file system mount; and that a file with no provider, one whose `[content_addressed]` folder is refused,
 /// and one that is not there are refused naming the file, and one that does not load naming the
 /// key it refuses.
 #[test]
-fn the_node_file_gives_the_socket_the_lease_and_the_folder() {
+fn the_node_file_gives_the_socket_the_lease_the_folder_and_the_mount() {
     let dir = TestDir::under(std::env::temp_dir(), "mount-node");
     let socket = dir.path().join("provider.sock");
     let file = dir.path().join("node.toml");
@@ -68,6 +68,7 @@ fn the_node_file_gives_the_socket_the_lease_and_the_folder() {
         socket: socket.clone(),
         ttl_max: Duration::from_secs(6 * 3600),
         folder: ContentAddressed::new(".tierstore/", ContentHash::Sha256).unwrap(),
+        mountpoint: PathBuf::from("/run/tierstore/fs"),
     };
     assert_eq!(Node::read(&file), Ok(wanted));
 
@@ -186,6 +187,8 @@ fn the_command_lines_and_their_exit_statuses() {
 /// mount table and the watch of SIGTERM and SIGINT), each verb on a runtime of its own beside the
 /// provider's: a mount of an unknown id exits 1 with `no tree <id> in this store`, and an unmount
 /// of a path never mounted exits 0; and that the binary's verbs include both (`--help` exits 0).
+/// The path is an empty directory for a process that may bind, and a path where nothing is for one
+/// that makes a link (one without `CAP_SYS_ADMIN`, as CI's user), as each needs.
 #[test]
 fn a_run_of_each_verb_on_a_node_file() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -193,7 +196,11 @@ fn a_run_of_each_verb_on_a_node_file() {
     let file = served.dir.path().join("node.toml");
     let text = node_text(&served.socket, "").replace(".tierstore/", "cas/");
     std::fs::write(&file, text).unwrap();
-    let at = served.at();
+    let at = if System.can_bind() {
+        served.at()
+    } else {
+        served.dir.path().join("link")
+    };
     let config = file.to_str().unwrap();
     let path = at.to_str().unwrap();
     let id = unknown().to_string();
@@ -261,7 +268,14 @@ async fn each_failure_of_unmount_is_told() {
     let mut err = Vec::new();
     let fake = Fake::unreadable_at(1);
     assert_eq!(
-        unmount(&served.service(), &fake, &at, &mut err).await,
+        unmount(
+            &served.service(),
+            &fake,
+            Path::new(MOUNTPOINT),
+            &at,
+            &mut err
+        )
+        .await,
         Err("cannot read the mount table: Input/output error (os error 5)".to_owned())
     );
 
@@ -269,7 +283,14 @@ async fn each_failure_of_unmount_is_told() {
     let fake = Fake::refusing_unmount(16);
     fake.mounted_before(&dir, &at);
     assert_eq!(
-        unmount(&served.service(), &fake, &at, &mut err).await,
+        unmount(
+            &served.service(),
+            &fake,
+            Path::new(MOUNTPOINT),
+            &at,
+            &mut err
+        )
+        .await,
         Err(format!(
             "cannot unmount {shown}: Device or resource busy (os error 16)"
         ))
@@ -280,7 +301,14 @@ async fn each_failure_of_unmount_is_told() {
         socket: served.dir.path().join("nobody.sock"),
     };
     assert_eq!(
-        unmount(&nobody, &Fake::default(), &at, &mut err).await,
+        unmount(
+            &nobody,
+            &Fake::default(),
+            Path::new(MOUNTPOINT),
+            &at,
+            &mut err
+        )
+        .await,
         Err(format!(
             "no mount service at {}: No such file or directory (os error 2)",
             nobody.socket.display()
@@ -289,7 +317,14 @@ async fn each_failure_of_unmount_is_told() {
     assert_eq!(err, b"");
 
     assert_eq!(
-        unmount(&served.service(), &Fake::default(), &at, &mut Closed).await,
+        unmount(
+            &served.service(),
+            &Fake::default(),
+            Path::new(MOUNTPOINT),
+            &at,
+            &mut Closed
+        )
+        .await,
         Err("writing the output: closed".to_owned())
     );
     served.assert_released(&at).await;

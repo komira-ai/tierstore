@@ -1,6 +1,6 @@
 //! The verbs `tierstore mount` and `tierstore unmount` on Linux: a tree of the node's store shown
-//! at a path by its id, through the node's mount service and a bind mount
-//! (`docs/design/trees-for-users.md`, sections 4.1 to 4.4).
+//! at a path by its id, through the node's mount service and a bind mount, or a link for a process
+//! without `CAP_SYS_ADMIN` (`docs/design/trees-for-users.md`, sections 4.1 to 4.4).
 //!
 //! ```text
 //! tierstore mount [--config <node file>] <id> <path>
@@ -8,8 +8,17 @@
 //! ```
 //!
 //! Both read the node file `--config` (by default the package's, as `tierstore tree`): the socket
-//! of its `mount-provider` interface, `trees.ttl_max` and the private folder of its
-//! `[content_addressed]` table. A file with no `mount-provider` interface is refused.
+//! and the file system mount of its `mount-provider` interface, `trees.ttl_max` and the private
+//! folder of its `[content_addressed]` table. A file with no `mount-provider` interface is refused.
+//! A person who is not root runs them when the interface's `client_group` is a group of theirs.
+//!
+//! **A bind or a link.** A bind mount needs `CAP_SYS_ADMIN`. A process without it
+//! ([`Mounter::can_bind`]) makes `<path>` a symbolic link to the tree's directory instead, as on
+//! macOS ([`Links`]), and says so: then `<path>` must not exist, where a bind needs an empty
+//! directory, and every step below that binds, unbinds or looks whether the path is mounted makes,
+//! removes or looks at the link (a link to a directory under the node's file system mount). A path
+//! that is such a link is looked at as a link whoever runs, so that root's mount there is refused
+//! as for a path mounted already.
 //!
 //! **The source.** Every call names the source of the path: the agent `tierstore-mount`, the run
 //! `path.` and the first 32 hex digits of the SHA-256 of the path made absolute (its parent with
@@ -21,15 +30,16 @@
 //! **`mount`**, in this order:
 //!
 //! 1. `<path>` must be a directory, not a link to one, or the verb says `<path> does not exist`,
-//!    `<path> is a link; ...` or `<path> is not a directory` and asks the service nothing. A path
-//!    that is a mount already is refused, `<path> has tree <id> mounted; unmount it first`, after
-//!    one `Prepare` that names the tree its source holds, and nothing is released whatever that
-//!    answers: the source is the running mount's.
+//!    `<path> is a link; ...` or `<path> is not a directory` and asks the service nothing; for a
+//!    link, nothing may be at `<path>`, or it says `<path> exists; ...`. A path that is a mount
+//!    already (for a link, a tree's link) is refused, `<path> has tree <id> mounted; unmount it
+//!    first`, after one `Prepare` that names the tree its source holds, and nothing is released
+//!    whatever that answers: the source is the running mount's.
 //! 2. `Prepare` of the source with the ref `<folder>l/<id>`, read-only, asked again while it
 //!    answers `UNAVAILABLE`. A source prepared with another tree's ref is refused by the service,
 //!    and the verb says `<path> has tree <other id> mounted; unmount it first`, releasing nothing.
-//! 3. A path that is not empty is refused, `<path> is not an empty directory`, and the source
-//!    released.
+//! 3. For a bind, a path that is not empty is refused, `<path> is not an empty directory`, and the
+//!    source released.
 //! 4. `Prepare` and `Mount` again while either answers `UNAVAILABLE`, saying on standard error each
 //!    new reason it waits on, until `Mount` answers the tree's directory under the node's mount.
 //!    A refusal (`FAILED_PRECONDITION`) releases the source and leaves `<path>` as it was: a tree
@@ -37,7 +47,9 @@
 //!    expired`, any other `tree <id> is refused: <reason>`.
 //! 5. The directory is bound at `<path>` ([`Mounter::bind`]); a bind refused releases the source
 //!    and says `cannot mount at <path>: <error>`. Then it says `mounted <id> at <path>
-//!    (read-only); stop with Ctrl-C or `tierstore unmount <path>``.
+//!    (read-only); stop with Ctrl-C or `tierstore unmount <path>``; for a link, `cannot link
+//!    <path>: <error>`, then `linked <path> to tree <id> (read-only), not bind-mounted: this
+//!    process has no CAP_SYS_ADMIN; stop with ...`.
 //! 6. In the foreground: every [`WATCH`] it looks whether `<path>` is still mounted, and every
 //!    third of `trees.ttl_max` it asks `Mount` again, which renews the placement's lease. A
 //!    renewal not answered with the directory the bind shows removes the bind, says so, places the
@@ -48,8 +60,9 @@
 //!    and the verb says `unmounted <path>`. A bind that cannot be removed keeps the source, and
 //!    the verb says so and exits 1: `tierstore unmount <path>` finishes it.
 //!
-//! **`unmount`** removes the mount at `<path>` if there is one, then releases the source of the
-//! path, which succeeds also when the source was released already, and says `unmounted <path>`.
+//! **`unmount`** removes the mount at `<path>` if there is one, or else the link of a tree there,
+//! then releases the source of the path, which succeeds also when the source was released already,
+//! and says `unmounted <path>`. Any other file at `<path>` is left.
 //!
 //! Every message is on standard error, after `tierstore mount: ` or `tierstore unmount: `. The exit
 //! status is 0 when the verb did what it says (a stop included), 2 for a command line it cannot
@@ -74,7 +87,7 @@ use tierstore_trees_api::provider::v1::Source;
 use tonic::Code;
 
 use super::mount_service::{Fault, Service};
-use super::mount_system::Mounter;
+use super::mount_system::{Links, Mounter};
 use super::parsed;
 use super::tree::{config_path, runtime};
 use crate::server::config::{Host, PerRun, Settings};
@@ -112,7 +125,7 @@ pub(super) struct MountArgs {
     /// The tree's id: 64 lower-case hex digits.
     #[arg(value_name = "ID", value_parser = parse_id)]
     id: TreeDigest,
-    /// An empty directory, where the tree is shown.
+    /// Where the tree is shown: an empty directory, bind-mounted; or, for a user without CAP_SYS_ADMIN, a path where nothing is, made a link to the tree's directory.
     #[arg(value_name = "PATH")]
     path: PathBuf,
 }
@@ -145,6 +158,8 @@ pub(super) struct Node {
     pub ttl_max: Duration,
     /// The private folder, `[content_addressed]`.
     pub folder: ContentAddressed,
+    /// The node's file system mount, under which the service answers a tree's directory.
+    pub mountpoint: PathBuf,
 }
 
 impl Node {
@@ -184,6 +199,7 @@ impl Node {
             socket: provider.socket,
             ttl_max: cache.trees.ttl_max,
             folder,
+            mountpoint: provider.mountpoint,
         })
     }
 }
@@ -241,7 +257,7 @@ pub(super) fn refusal(id: &TreeDigest, why: &str) -> String {
 pub(super) struct Rig<'r> {
     /// The node's mount service.
     pub service: &'r Service,
-    /// The bind mounts.
+    /// The bind mounts, and whether this process may make them.
     pub mounter: &'r dyn Mounter,
     /// The waits: between the looks at the path, and before the service is asked again.
     pub sleeper: &'r dyn Sleeper,
@@ -260,6 +276,10 @@ enum Failure {
 /// One mount of the tree `id` at `path`, and what it says.
 struct Mounting<'m, 'w> {
     rig: &'m Rig<'m>,
+    /// What shows the tree at the path: the rig's bind mounts, or links.
+    mounter: &'m dyn Mounter,
+    /// Whether the tree is shown by a link.
+    link: bool,
     folder: &'m ContentAddressed,
     id: TreeDigest,
     path: PathBuf,
@@ -387,24 +407,32 @@ impl Mounting<'_, '_> {
         }
     }
 
-    /// Binds `dir` at the path; a bind refused releases the source.
+    /// Binds `dir` at the path, or links it there; a bind or link refused releases the source.
     async fn bind(&self, dir: &Path) -> Result<(), Failure> {
-        match self.rig.mounter.bind(dir, &self.path) {
+        match self.mounter.bind(dir, &self.path) {
             Ok(()) => Ok(()),
             Err(why) => {
-                let why = format!("cannot mount at {}: {why}", self.path.display());
+                let shown = self.path.display();
+                let why = if self.link {
+                    format!("cannot link {shown}: {why}")
+                } else {
+                    format!("cannot mount at {shown}: {why}")
+                };
                 Err(self.released(why).await)
             }
         }
     }
 
-    /// Whether the path is still mounted; a table that cannot be read is a failure, after which
-    /// the caller removes the bind.
+    /// Whether the path is still mounted, or still the link of a tree; a table (or a path) that
+    /// cannot be read is a failure, after which the caller removes the bind or link.
     fn mounted(&self) -> Result<bool, String> {
-        self.rig
-            .mounter
-            .mounted(&self.path)
-            .map_err(|why| format!("cannot read the mount table: {why}"))
+        self.mounter.mounted(&self.path).map_err(|why| {
+            if self.link {
+                format!("cannot read {}: {why}", self.path.display())
+            } else {
+                format!("cannot read the mount table: {why}")
+            }
+        })
     }
 
     /// Removes the bind, if the path is mounted, and releases the source, at a stop or after
@@ -426,9 +454,9 @@ impl Mounting<'_, '_> {
 
     /// Removes the bind at the path, if there is one: a refusal is said with the source kept.
     fn unbind(&self) -> Result<(), String> {
-        let unmounted = match self.rig.mounter.mounted(&self.path) {
+        let unmounted = match self.mounter.mounted(&self.path) {
             Ok(false) => Ok(()),
-            Ok(true) | Err(_) => self.rig.mounter.unmount(&self.path),
+            Ok(true) | Err(_) => self.mounter.unmount(&self.path),
         };
         unmounted.map_err(|why| {
             let shown = self.path.display();
@@ -464,10 +492,13 @@ impl Mounting<'_, '_> {
         }
     }
 
-    /// The tree placed and bound at the path: the directory bound.
+    /// The tree placed and bound at the path: the directory bound. A link needs no check of the
+    /// path here: its making refuses a path where something is.
     async fn mount(&self) -> Result<PathBuf, Failure> {
         self.prepare(&mut String::new()).await?;
-        self.check_path().await?;
+        if !self.link {
+            self.check_path().await?;
+        }
         let dir = self.place().await?;
         self.bind(&dir).await?;
         Ok(dir)
@@ -547,20 +578,20 @@ pub(super) async fn mount(
 ) -> Result<(), String> {
     let path = absolute(path)?;
     let shown = path.display();
-    match std::fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(meta) if meta.is_symlink() => {
-            return Err(format!("{shown} is a link; name the directory it links to"));
-        }
-        Ok(_) => return Err(format!("{shown} is not a directory")),
-        Err(why) if why.kind() == std::io::ErrorKind::NotFound => {
-            return Err(format!("{shown} does not exist"));
-        }
-        Err(why) => return Err(format!("{shown}: {why}")),
+    let links = Links {
+        mount: node.mountpoint.clone(),
+    };
+    // A path that is a tree's link (a mount a process without CAP_SYS_ADMIN made) is looked at as
+    // a link whoever runs, so that it is refused as a mount there.
+    let link = !rig.mounter.can_bind() || links.mounted(&path).unwrap_or(false);
+    if !link {
+        check_bind_path(&path)?;
     }
     let err = RefCell::new(err);
     let mounting = Mounting {
         rig,
+        mounter: if link { &links } else { rig.mounter },
+        link,
         folder: &node.folder,
         id,
         source: source_of(&path),
@@ -573,6 +604,11 @@ pub(super) async fn mount(
         Ok(true) => return Err(mounting.occupied().await),
         Err(why) => return Err(why),
     }
+    if link && std::fs::symlink_metadata(&path).is_ok() {
+        return Err(format!(
+            "{shown} exists; without CAP_SYS_ADMIN the tree is shown by a link, which is made only where nothing is"
+        ));
+    }
     let mut stop = pin!(stop);
     let mounted = tokio::select! {
         biased;
@@ -584,27 +620,64 @@ pub(super) async fn mount(
         mounted = mounting.mount() => mounted,
     };
     let dir = mounted.map_err(|failure| mounting.told(failure))?;
+    let made = if link {
+        format!(
+            "linked {shown} to tree {id} (read-only), not bind-mounted: this process has no CAP_SYS_ADMIN"
+        )
+    } else {
+        format!("mounted {id} at {shown} (read-only)")
+    };
     mounting.say(&format!(
-        "mounted {id} at {shown} (read-only); stop with Ctrl-C or `tierstore unmount {shown}`"
+        "{made}; stop with Ctrl-C or `tierstore unmount {shown}`"
     ));
     mounting.hold(dir, node.ttl_max / 3, stop).await
 }
 
-/// `tierstore unmount` of `path` on the node whose mount service is `service`: what it says on
-/// `err`, or why it failed.
+/// The check of a path a tree is bound at: a directory, not a link to one.
+fn check_bind_path(path: &Path) -> Result<(), String> {
+    let shown = path.display();
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(meta) if meta.is_symlink() => {
+            Err(format!("{shown} is a link; name the directory it links to"))
+        }
+        Ok(_) => Err(format!("{shown} is not a directory")),
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => {
+            Err(format!("{shown} does not exist"))
+        }
+        Err(why) => Err(format!("{shown}: {why}")),
+    }
+}
+
+/// `tierstore unmount` of `path` on the node whose mount service is `service` and whose file
+/// system mount is `mountpoint`: what it says on `err`, or why it failed.
 pub(super) async fn unmount(
     service: &Service,
     mounter: &dyn Mounter,
+    mountpoint: &Path,
     path: &Path,
     err: &mut dyn Write,
 ) -> Result<(), String> {
     let path = absolute(path)?;
     let shown = path.display();
-    let mounted = mounter
+    let links = Links {
+        mount: mountpoint.to_owned(),
+    };
+    let bound = mounter
         .mounted(&path)
         .map_err(|why| format!("cannot read the mount table: {why}"))?;
-    if mounted {
-        mounter
+    let shown_by: Option<&dyn Mounter> = if bound {
+        Some(mounter)
+    } else if links
+        .mounted(&path)
+        .map_err(|why| format!("cannot read {shown}: {why}"))?
+    {
+        Some(&links)
+    } else {
+        None
+    };
+    if let Some(shown_by) = shown_by {
+        shown_by
             .unmount(&path)
             .map_err(|why| format!("cannot unmount {shown}: {why}"))?;
     }
@@ -666,7 +739,13 @@ pub(super) fn run_unmount_with(
         let service = Service {
             socket: node.socket,
         };
-        block_on(unmount(&service, mounter, &args.path, err))
+        block_on(unmount(
+            &service,
+            mounter,
+            &node.mountpoint,
+            &args.path,
+            err,
+        ))
     });
     finished(UNMOUNT, done, err)
 }

@@ -243,6 +243,9 @@ pub(super) struct ProviderFlags {
     /// interface, which every file that loads with a provider has (the load refuses one without).
     /// A provider whose flag is clear answers every `Prepare` and `Mount` `UNAVAILABLE`.
     pub served: bool,
+    /// The group that may use the socket, `params.client_group`: the socket is mode 0660 and of
+    /// this group; with none it is mode 0600.
+    pub client_group: Option<u32>,
 }
 
 /// Why a call is not answered with success: the three other answers of the contract.
