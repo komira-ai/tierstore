@@ -4,6 +4,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use tierstore_testkit::port::Lent;
 use tokio::net::TcpListener;
 
 use crate::client::Conn;
@@ -142,7 +143,10 @@ async fn a_plain_connection_is_closed_when_its_lifetime_ends() {
 /// the drain deadline (zero) passes.
 #[tokio::test]
 async fn a_stop_drains_a_plain_front() {
-    let rig = Rig::start_plain().await;
+    // Lent until the last connection below: after the stop the number is free to be taken by
+    // a bind of port 0, and the refusal is asserted on it.
+    let lent = Lent::new();
+    let rig = Rig::plain_at(lent.addr()).await;
     let addr = rig.addr;
     let mut conn = rig.conn().await;
     let ping = conn.request("GET", "/v2/", &[]).await.expect("an answer");
@@ -152,6 +156,7 @@ async fn a_stop_drains_a_plain_front() {
     drop(conn);
     assert_eq!(stopping.await.expect("the stop ended"), 0);
     assert!(Conn::open_plain(addr).await.is_err());
+    drop(lent);
 
     let rig = Rig::plain_with(|limits| limits.drain_deadline = std::time::Duration::ZERO).await;
     let _conn = hold_an_answer_back(&rig).await;

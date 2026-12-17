@@ -17,8 +17,9 @@ use std::time::Duration;
 
 use super::{Live, SOCKET_LOOK, START_WAIT};
 use crate::clock::{Stopwatch, unix_seconds};
-use crate::config::{BUCKET, FRONT_KEY, UPSTREAM, free_port};
+use crate::config::{BUCKET, FRONT_KEY, UPSTREAM};
 use crate::os::Process;
+use crate::port::Lent;
 use crate::rig::{Call, Member, Reply, Target};
 
 /// How long a SeaweedFS may take to take a bucket and a write after it is started.
@@ -39,14 +40,26 @@ pub(super) struct Second {
     pub(super) address: String,
 }
 
-/// A port of the loopback that a SeaweedFS server may take, from the free ports `next` gives: one
-/// whose gRPC port, ten thousand above it, is a port too and is free.
-fn weed_port(next: &mut impl FnMut() -> Result<u16, String>) -> Result<u16, String> {
+/// The ports of a SeaweedFS ([`weed_ports`]): the numbers of its master, volume server, filer and
+/// S3 front, in that order, and the holds of those numbers and of their gRPC ports, for as long as
+/// the SeaweedFS runs.
+#[derive(Debug)]
+pub(super) struct WeedPorts {
+    pub(super) numbers: [u16; 4],
+    pub(super) held: Vec<Lent>,
+}
+
+/// A port of the loopback that a SeaweedFS server may take, from the held ports `next` gives: one
+/// whose gRPC port, ten thousand above it, is a port too and can be held. Both are held.
+fn weed_port(next: &mut impl FnMut() -> Result<Lent, String>) -> Result<[Lent; 2], String> {
     for _ in 0..MOST_TRIES {
         let port = next()?;
-        let grpc = port.checked_add(GRPC_OFFSET);
-        if grpc.is_some_and(|grpc| std::net::TcpListener::bind(("127.0.0.1", grpc)).is_ok()) {
-            return Ok(port);
+        let grpc = port
+            .port()
+            .checked_add(GRPC_OFFSET)
+            .and_then(|grpc| Lent::at(grpc).ok());
+        if let Some(grpc) = grpc {
+            return Ok([port, grpc]);
         }
     }
     Err(format!(
@@ -55,22 +68,22 @@ fn weed_port(next: &mut impl FnMut() -> Result<u16, String>) -> Result<u16, Stri
     ))
 }
 
-/// Four different ports for the master, the volume server, the filer and the S3 front of a
-/// SeaweedFS, in that order.
-pub(super) fn weed_ports() -> Result<[u16; 4], String> {
-    weed_ports_from(&mut free_port)
+/// Four ports for the master, the volume server, the filer and the S3 front of a SeaweedFS, and
+/// their gRPC ports, each held. They differ, as each is held while the next is picked.
+pub(super) fn weed_ports() -> Result<WeedPorts, String> {
+    weed_ports_from(&mut Lent::new)
 }
 
-/// Four different ports, as [`weed_ports`], from the free ports `next` gives.
-fn weed_ports_from(next: &mut impl FnMut() -> Result<u16, String>) -> Result<[u16; 4], String> {
-    let mut ports = Vec::new();
-    while ports.len() < 4 {
-        let port = weed_port(next)?;
-        if !ports.contains(&port) {
-            ports.push(port);
-        }
+/// Four ports, as [`weed_ports`], from the held ports `next` gives.
+fn weed_ports_from(next: &mut impl FnMut() -> Result<Lent, String>) -> Result<WeedPorts, String> {
+    let mut numbers = [0; 4];
+    let mut held = Vec::new();
+    for number in &mut numbers {
+        let [port, grpc] = weed_port(next)?;
+        *number = port.port();
+        held.extend([port, grpc]);
     }
-    Ok([ports[0], ports[1], ports[2], ports[3]])
+    Ok(WeedPorts { numbers, held })
 }
 
 /// The identities file of the SeaweedFS: one identity with the key the nodes' cold store and the
@@ -115,9 +128,9 @@ fn private_file(path: &Path, text: &str) -> Result<(), String> {
         .map_err(|why| format!("{}: {why}", path.display()))
 }
 
-/// Starts the SeaweedFS `weed` in the case's directory `dir`, its logs in `logs`: its process and
-/// its S3 address, once the bucket of the nodes' cold store is made and a write and a delete of an
-/// object are answered.
+/// Starts the SeaweedFS `weed` in the case's directory `dir`, its logs in `logs`: its process, its
+/// S3 address and the holds of its ports, which the caller keeps for as long as it runs, once the
+/// bucket of the nodes' cold store is made and a write and a delete of an object are answered.
 ///
 /// # Errors
 /// A file or a port the SeaweedFS needs, the program that cannot be started or ends, or a store that
@@ -126,18 +139,18 @@ pub(super) async fn start_weed(
     weed: &Path,
     dir: &Path,
     logs: &Path,
-) -> Result<(Process, String), String> {
+) -> Result<(Process, String, Vec<Lent>), String> {
     let data = dir.join("weed");
     std::fs::create_dir_all(&data).map_err(|why| format!("{}: {why}", data.display()))?;
     let file = dir.join("weed-identities.json");
     private_file(&file, &identities())?;
     let ports = weed_ports()?;
-    let address = format!("127.0.0.1:{}", ports[3]);
-    let command = weed_command(weed, ports, &data, &file);
+    let address = format!("127.0.0.1:{}", ports.numbers[3]);
+    let command = weed_command(weed, ports.numbers, &data, &file);
     let mut process =
         Process::start_at(command, "weed", logs, &address).map_err(|why| why.to_string())?;
     prepare_bucket(&address, &mut process, Stopwatch::start(), WEED_WAIT).await?;
-    Ok((process, address))
+    Ok((process, address, ports.held))
 }
 
 /// Makes the bucket at the S3 address `address` of the SeaweedFS `process`, then writes and

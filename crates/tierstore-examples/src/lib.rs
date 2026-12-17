@@ -25,7 +25,9 @@
 //! (`http://127.0.0.1:<port>` of tierstore's S3 front; not in `tierstore.toml`), `${bucket}` (the
 //! `server.bucket` of `tierstore.toml`), `${access_key_id}` and `${secret_access_key}` (the key the
 //! runner writes to `${work}/access.key`), and `${port:NAME}`, a free loopback port picked once for
-//! each `NAME`.
+//! each `NAME` and held until the run has ended, so that no other program takes it before the
+//! example's own binds it. A program that binds it must set `SO_REUSEADDR` (Rust's `std` and
+//! tokio, and Go, do), which lets it bind beside the socket that holds the number.
 //! `$$` is one `$`.
 //!
 //! The examples are also compiled into the library ([`bundled`]), and [`installed`] runs every one
@@ -40,6 +42,7 @@ pub mod generate;
 pub mod installed;
 pub mod metrics;
 pub mod page;
+mod port;
 pub mod report;
 pub mod run;
 pub mod server;

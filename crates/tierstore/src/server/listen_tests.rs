@@ -92,10 +92,16 @@ async fn every_listener_serves() {
 }
 
 /// Asserts that the drain of the one server stops every listener: once it has ended, no address
-/// takes a connection, the first or any other, and the server has none open.
+/// takes a connection, the first or any other, and the server has none open. Each address is
+/// bound on a lent port that the test keeps until its last check, so no other test can take the
+/// number between the close and the refusal.
 #[tokio::test]
 async fn the_drain_stops_every_listener() {
     let wanted = wanted();
+    let lent: Vec<Lent> = wanted.iter().map(|_| Lent::new()).collect();
+    let wanted: Vec<SocketAddr> = (wanted.iter().zip(&lent))
+        .map(|(at, held)| SocketAddr::new(at.ip(), held.port()))
+        .collect();
     let (rig, bound, served) = started(&wanted).await;
     assert_eq!(bound.len(), wanted.len(), "{bound:?}");
     for at in &bound {

@@ -340,6 +340,22 @@ pub(super) fn euid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
+/// A port lent for a start's listening socket, and the settings that listen on it. The port stays
+/// held until the lent value drops, so a test keeps it until its last check of the address: after
+/// the server closes its socket, nothing else can take the number and answer where the test waits
+/// for a refusal.
+fn lent_loopback() -> (
+    tierstore_testkit::port::Lent,
+    super::super::config::NfsSettings,
+) {
+    let lent = tierstore_testkit::port::Lent::new();
+    let settings = super::super::config::NfsSettings {
+        listen: lent.addr(),
+        ..loopback()
+    };
+    (lent, settings)
+}
+
 /// Asserts a start: the control socket takes an attach, the socket named in the mount command is
 /// served (a client of the protocol reads the tree through it), the mount command is the documented
 /// one for that port as the user of the process, the core counts no lookups, and a stop unmounts
@@ -347,7 +363,8 @@ pub(super) fn euid() -> u32 {
 #[tokio::test]
 async fn a_start_serves_mounts_and_a_stop_unmounts() {
     let (rig, root) = attached("nfs-run-start");
-    let settings = settings(&rig, loopback());
+    let (lent, listen) = lent_loopback();
+    let settings = settings(&rig, listen);
     let runner = Recorder::new(true);
     let running = Running::start(
         (&settings, &rig.calls()),
@@ -407,6 +424,7 @@ async fn a_start_serves_mounts_and_a_stop_unmounts() {
         ]
     );
     closed(address).await;
+    drop(lent);
 }
 
 /// Asserts what a stop does with a mount `umount` refuses (a job still has a file of it open): it
@@ -578,7 +596,8 @@ async fn a_start_on_params_that_list_no_users_serves_every_user() {
 #[tokio::test]
 async fn a_start_whose_mount_fails_serves_not_ready_and_one_whose_address_is_taken_is_refused() {
     let (rig, _) = attached("nfs-run-refused");
-    let settings = settings(&rig, loopback());
+    let (lent, listen) = lent_loopback();
+    let settings = settings(&rig, listen);
     let runner = Recorder::new(false);
     let mut running = Running::start(
         (&settings, &rig.calls()),
@@ -603,6 +622,7 @@ async fn a_start_whose_mount_fails_serves_not_ready_and_one_whose_address_is_tak
     running.leave(Leaving::Signal).await.unwrap();
     assert!(!runner.programs().contains(&"/sbin/umount".to_owned()));
     closed(std::net::SocketAddr::from(([127, 0, 0, 1], port))).await;
+    drop(lent);
 
     let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let taken = super::super::config::NfsSettings {
@@ -872,7 +892,8 @@ async fn a_server_that_stops_by_itself_is_unmounted_before_its_socket_closes() {
     ];
     for (serve, said) in cases {
         let (rig, _) = attached("nfs-run-server-stops");
-        let settings = settings(&rig, loopback());
+        let (lent, listen) = lent_loopback();
+        let settings = settings(&rig, listen);
         let runner = Recorder::new(true);
         let mut running = Running::start_serving(
             (&settings, &rig.calls()),
@@ -892,6 +913,7 @@ async fn a_server_that_stops_by_itself_is_unmounted_before_its_socket_closes() {
         assert_eq!(runner.checked_at_umount(), Some(true), "{said}");
         assert!(!runner.has_mount(), "{said}");
         closed(address).await;
+        drop(lent);
     }
 }
 
@@ -902,7 +924,8 @@ async fn a_server_that_stops_by_itself_is_unmounted_before_its_socket_closes() {
 #[tokio::test]
 async fn a_start_that_fails_after_its_mount_unmounts_before_its_socket_closes() {
     let (rig, _) = attached("nfs-run-start-fails-late");
-    let settings = settings(&rig, loopback());
+    let (lent, listen) = lent_loopback();
+    let settings = settings(&rig, listen);
     std::fs::create_dir_all(settings.runtime_dir.join("nfs-mounted")).unwrap();
     let runner = Recorder::new(true);
     listening_at_umount(&runner);
@@ -925,6 +948,7 @@ async fn a_start_that_fails_after_its_mount_unmounts_before_its_socket_closes() 
     assert!(!runner.has_mount());
     let port = runner.mounted_port().unwrap();
     closed(std::net::SocketAddr::from(([127, 0, 0, 1], port))).await;
+    drop(lent);
 }
 
 /// Asserts what each reason of a leave says in the log line of the leave.

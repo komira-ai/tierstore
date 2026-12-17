@@ -75,9 +75,9 @@ What each case needs of the host it runs on:
 | `restart-held` | yes | as `switch` |
 | `disk-full` | yes | a small file system of its own for the cache (`--small-disk`) |
 | `fuse-handover`, `fuse-lost-reply`, `fuse-stalled`, `fuse-ways` | yes | as `switch`, and the FUSE control file system at `/sys/fs/fuse/connections` for the count of waiting requests (below) |
-| `switch` | yes | `/bin/sh` and a free loopback port; the node file names `server.handoff_socket` and a fixed port for the S3 front, and the rig serves each of the two units a notify socket (below) |
+| `switch` | yes | `/bin/sh` and a free loopback port, which the rig holds while the case runs (`src/port.rs`); the node file names `server.handoff_socket` and a fixed port for the S3 front, and the rig serves each of the two units a notify socket (below) |
 | `owner-reads` | no | nothing but the loopback: two nodes and one `fake-s3`; run only when named (`--case owner-reads`) |
-| `claims-upstream` | no | the SeaweedFS program (`--weed`, or `usr/bin/weed` of the root) and eight free loopback ports (four, and the four ten thousand above them, which SeaweedFS takes for gRPC); run only when named |
+| `claims-upstream` | no | the SeaweedFS program (`--weed`, or `usr/bin/weed` of the root) and eight free loopback ports (four, and the four ten thousand above them, which SeaweedFS takes for gRPC), which the rig holds while the case runs (`src/port.rs`); run only when named |
 
 A run that is not root and selects a case that mounts runs itself again in a user namespace and a mount namespace of its own, where its user and group are root's, with `unshare --user --map-root-user --mount` (util-linux) and the same arguments
 plus the hidden flag `--in-namespace`; the node opens `/dev/fuse` and mounts there, with the ids it writes into its node file (`owner`, `client_group`) read from inside the namespace, and nothing outside sees its mount.
