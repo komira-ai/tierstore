@@ -3,6 +3,7 @@
 
 use std::io::{self, Write};
 use std::num::NonZeroU32;
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream as StdStream;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -11,7 +12,7 @@ use tokio::net::UnixStream;
 use tracing::Level;
 use tracing::subscriber::set_default;
 
-use super::super::testing::{settle, within};
+use super::super::testing::{beside, hang_up, settle, within};
 use super::super::wire;
 use super::{Predecessor, Wrote, after_ready, claim_frame, follow, handed_claim};
 use crate::server::build_info::stderr_log::LineLog;
@@ -214,7 +215,9 @@ async fn written_is_said_and_the_lock_is_unlocked_when_the_successor_is_gone() {
 /// Asserts the running instance after `bye` when the successor is gone before the writes end: no
 /// `written` is said, the instance waits for its writes in flight, and then unlocks. It would
 /// catch an unlock while the old instance still writes, which a successor started again would
-/// then scan beside.
+/// then scan beside. The clock is paused, and a copy of the successor's descriptor lives on, as a
+/// child process that another test of this binary forks holds one: the successor's end reaches the
+/// instance all the same.
 #[tokio::test(start_paused = true)]
 async fn a_successor_gone_before_written_is_unlocked_for_once_the_writes_end() {
     let rig = Rig::new("handoff-written-gone");
@@ -223,7 +226,9 @@ async fn a_successor_gone_before_written_is_unlocked_for_once_the_writes_end() {
     let (near, far) = pair();
     old.set_evicting(true);
     let running = tokio::spawn(after_ready(near, old.clone()));
-    drop((far, received));
+    let copy = far.as_fd().try_clone_to_owned().unwrap();
+    hang_up(far);
+    drop(received);
     for _ in 0..1000 {
         tokio::task::yield_now().await;
     }
@@ -232,6 +237,7 @@ async fn a_successor_gone_before_written_is_unlocked_for_once_the_writes_end() {
     old.set_evicting(false);
     within("the unlock", running).await.unwrap();
     assert!(try_take(&lock).unwrap().is_some());
+    drop(copy);
 }
 
 /// Asserts the successor's side after `bye`: on `written` it takes the write role with the lock
@@ -305,7 +311,10 @@ async fn the_successor_takes_the_write_role_on_written_or_the_end() {
 /// Asserts that a predecessor that has neither said `written` nor ended within the length of its
 /// drain ends the promise of the write role: the successor's mount requests wait as on any
 /// read-only cache again, and the cache is still read-only; the predecessor's `written` after
-/// that still hands the write role over. The clock is paused. It would catch a mount whose
+/// that still hands the write role over, and the successor ends with the predecessor. The clock is
+/// paused. The successor reads on for the predecessor's end before that end comes, and a copy of
+/// the predecessor's descriptor lives on, as a child process that another test of this binary
+/// forks holds one: the end reaches the successor all the same. It would catch a mount whose
 /// requests wait for ever on a predecessor that hangs with its connection open.
 #[tokio::test(start_paused = true)]
 async fn a_predecessor_silent_past_its_drain_ends_the_promise_and_still_hands_over() {
@@ -315,23 +324,25 @@ async fn a_predecessor_silent_past_its_drain_ends_the_promise_and_still_hands_ov
     new.promise_write_role();
     let drain = Duration::from_secs(60);
     let (near, far) = pair();
-    let following = tokio::spawn(follow(Predecessor(far), received, new.clone(), drain));
-    tokio::time::sleep(drain / 2).await;
-    assert!(new.is_promised(), "within the drain the promise lasts");
-    tokio::time::sleep(drain).await;
-    assert!(!new.is_promised(), "past the drain the promise has ended");
-    assert_eq!(new.mode(), Mode::ReadOnly);
-    wire::send(&near, &["written".to_owned()], &[])
-        .await
-        .unwrap();
-    crate::server::local_cache::testing::wait_until("the write role", || {
-        new.mode() == Mode::ReadWrite
+    let mut following = std::pin::pin!(follow(Predecessor(far), received, new.clone(), drain));
+    beside(&mut following, async {
+        tokio::time::sleep(drain / 2).await;
+        assert!(new.is_promised(), "within the drain the promise lasts");
+        tokio::time::sleep(drain).await;
+        assert!(!new.is_promised(), "past the drain the promise has ended");
+        assert_eq!(new.mode(), Mode::ReadOnly);
+        wire::send(&near, &["written".to_owned()], &[])
+            .await
+            .unwrap();
+        wait_until("the write role", || new.mode() == Mode::ReadWrite).await;
+        // The successor goes on to read for the predecessor's end, which has not come.
+        settle().await;
     })
     .await;
-    drop(near);
-    within("the end of the predecessor", following)
-        .await
-        .unwrap();
+    let copy = near.as_fd().try_clone_to_owned().unwrap();
+    hang_up(near);
+    within("the end of the predecessor", following).await;
+    drop(copy);
 }
 
 /// A writer whose bytes the test reads back: the instance's stderr.
