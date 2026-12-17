@@ -3,6 +3,7 @@
 //! write, as the device does. The tests speak the FUSE protocol on it by hand, so that a process
 //! can be started, stopped and replaced over it with no mount and no privilege.
 
+use std::net::Shutdown;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixDatagram;
 use std::time::Duration;
@@ -169,6 +170,14 @@ impl FakeDevice {
         }
         self.kernel.set_nonblocking(false).unwrap();
         uniques
+    }
+
+    /// Closes the kernel's end for every holder of it, as an aborted connection is closed: a
+    /// write to the device end then fails (`EPIPE`). Dropping the end is not enough, since a
+    /// child that another test of the binary is forking holds a copy of it until it execs, and
+    /// while it does the write is taken.
+    pub(in crate::server::treefs) fn hang_up(self) {
+        self.kernel.shutdown(Shutdown::Both).unwrap();
     }
 
     /// A copy of the kernel's end, as a child forked by another test holds one until it execs.

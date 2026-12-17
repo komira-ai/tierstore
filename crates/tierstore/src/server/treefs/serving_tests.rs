@@ -122,10 +122,10 @@ fn a_resend_the_connection_cannot_make_is_skipped_and_one_refused_is_said() {
     )
     .unwrap();
     serving.stop_reading();
-    // The kernel's end is gone, so the notification cannot be written, though a copy of it is
-    // still held, as a child that another test is forking holds one until it execs.
+    // The kernel's end is hung up, so the notification cannot be written, though a copy of it
+    // is still held, as a child that another test is forking holds one until it execs.
     let held_by_a_child = kernel.copy();
-    drop(kernel);
+    kernel.hang_up();
     serving.restart(&rig.core, &settings, true).unwrap();
     assert!(serving.resend_failed());
     serving.stop_reading();
