@@ -25,6 +25,14 @@
 //! Either way a read that waits longer than `fs.nfs.jukebox_after` is answered `NFS3ERR_JUKEBOX`,
 //! which has the client ask again, while the fill goes on.
 //!
+//! No call into the core that may wait runs on a worker of the runtime, which would hold up every
+//! other request on that worker: a call about an inode whose answer may read a tree
+//! (`Core::may_read`: an inode of a tree of folder records, whose stats, lookups and listings may
+//! fill folder records, or of a tree that is not in memory, which the core reads first), a lookup
+//! in the namespace, and the parent of a directory above the fs locations run on a blocking thread
+//! of the wait lane (`blocking.rs`), as a fill does; the read of a file's bytes from its cache file
+//! runs on one of the work lane. A call about any other inode answers from memory, here.
+//!
 //! Every call of `nfsserve` into the file system is timed from its start to its end, under its
 //! kind (`core/requests.rs`): `lookup`, `getattr`, `access`, `read`, `readdir` (READDIR and
 //! READDIRPLUS both list through it), `readlink`, and `other` for FSINFO and the changes refused.
@@ -192,17 +200,10 @@ fn class_bits(attr: &Attr, auth: &auth_unix) -> u16 {
     }
 }
 
-/// The bits of `requested` the user of `auth` is granted on the inode `id` of `core`: the answer
-/// to ACCESS.
-fn granted(
-    core: &Core,
-    id: fileid3,
-    auth: Option<&auth_unix>,
-    requested: u32,
-) -> Result<u32, nfsstat3> {
-    let auth = auth.ok_or(nfsstat3::NFS3ERR_ACCES)?;
-    let attr = core.getattr(id).map_err(handled)?.attr;
-    let bits = class_bits(&attr, auth);
+/// The bits of `requested` the user of `auth` is granted on the inode `id`, whose attributes are
+/// `attr`: the answer to ACCESS.
+fn granted(attr: &Attr, id: fileid3, auth: &auth_unix, requested: u32) -> u32 {
+    let bits = class_bits(attr, auth);
     let mut granted = 0;
     // Nobody lists the namespace, whatever its mode says (the core's rule).
     if bits & 0o4 != 0 && !namespace(id) {
@@ -215,7 +216,7 @@ fn granted(
         };
     }
     // Modify, extend and delete are never granted: the tree is read-only.
-    Ok(granted & requested)
+    granted & requested
 }
 
 /// The NFS file system of the core.
@@ -249,51 +250,65 @@ impl TreeNfs {
         }
     }
 
-    /// What `answer` gives, timed from now to its end under `kind` (`core/requests.rs`).
-    fn timed<T>(&self, kind: RequestKind, answer: impl FnOnce() -> T) -> T {
-        let arrival = self.core.request_begins();
-        let answered = answer();
-        self.core.request_ends(arrival, kind);
-        answered
-    }
-
     /// A change of a tree, refused (`NFS3ERR_ROFS`) and timed as `other`.
     fn refused<T>(&self) -> Result<T, nfsstat3> {
-        self.timed(RequestKind::Other, || -> Result<T, nfsstat3> {
-            Err(nfsstat3::NFS3ERR_ROFS)
-        })
+        let arrival = self.core.request_begins();
+        self.core.request_ends(arrival, RequestKind::Other);
+        Err(nfsstat3::NFS3ERR_ROFS)
     }
 
-    /// The core's answer to a lookup of `name` in `dirid`. A lookup in the namespace may read a
-    /// tree that no run has attached through the cache (`core/implicit.rs`), or ask it where
-    /// a path is among the placements (`core/placed.rs`), so it runs on a blocking thread of the
-    /// wait lane (`blocking.rs`), as a fill for a read does, and holds up no other request.
-    async fn looked(&self, dirid: fileid3, name: &str) -> Result<Looked, Errno> {
-        // A lookup in a directory of a tree read lazily may fill folder records.
-        if !namespace(dirid) && !self.core.reads_lazily(dirid) {
-            return self.core.lookup(dirid, name);
-        }
-        let (core, name) = (Arc::clone(&self.core), name.to_owned());
-        crate::blocking::wait(move || core.lookup(dirid, &name))
-            .await
-            .unwrap_or(Err(Errno::Io))
-    }
-
-    /// What `call` of the core answers for `id`: on a blocking thread of the wait lane if `id` is
-    /// of a tree read lazily, whose stats and listings may fill folder records (`core/lazy.rs`),
-    /// and here for any other inode.
-    async fn lazily<T: Send + 'static>(
+    /// What `call` of the core answers: on a blocking thread of the wait lane (`blocking.rs`) if
+    /// it `may_wait`, as a fill does, so that it holds up no other request; here if not.
+    async fn called<T: Send + 'static>(
         &self,
-        id: fileid3,
+        may_wait: bool,
         call: impl FnOnce(&Core) -> Result<T, Errno> + Send + 'static,
     ) -> Result<T, Errno> {
-        if !self.core.reads_lazily(id) {
+        if !may_wait {
             return call(&self.core);
         }
         let core = Arc::clone(&self.core);
         crate::blocking::wait(move || call(&core))
             .await
             .unwrap_or(Err(Errno::Io))
+    }
+
+    /// What `call` of the core answers for `id`: on a blocking thread of the wait lane if the
+    /// answer may read a tree (`Core::may_read`: `id` is of a tree read lazily, whose stats and
+    /// listings may fill folder records, `core/lazy.rs`, or of a tree that is not in memory), and
+    /// here for any other inode.
+    async fn about<T: Send + 'static>(
+        &self,
+        id: fileid3,
+        call: impl FnOnce(&Core) -> Result<T, Errno> + Send + 'static,
+    ) -> Result<T, Errno> {
+        self.called(self.core.may_read(id), call).await
+    }
+
+    /// The attributes of `id`, as [`TreeNfs::about`] has the core answer them.
+    async fn attr_of(&self, id: fileid3) -> Result<Attr, Errno> {
+        self.about(id, move |core| core.getattr(id))
+            .await
+            .map(|entry| entry.attr)
+    }
+
+    /// The core's answer to a lookup of `name` in `dirid`. A lookup in the namespace may read a
+    /// tree that no run has attached through the cache (`core/implicit.rs`), or ask it where
+    /// a path is among the placements (`core/placed.rs`), and one in a tree may read the tree
+    /// ([`TreeNfs::about`]), so either runs on a blocking thread of the wait lane.
+    async fn looked(&self, dirid: fileid3, name: &str) -> Result<Looked, Errno> {
+        let may_wait = namespace(dirid) || self.core.may_read(dirid);
+        let name = name.to_owned();
+        self.called(may_wait, move |core| core.lookup(dirid, &name))
+            .await
+    }
+
+    /// The parent of `dirid`: a directory above the fs locations may ask the cache where the
+    /// placements are (`core/placed.rs`), and any other inode may read its tree
+    /// ([`TreeNfs::about`]), so either runs on a blocking thread of the wait lane.
+    async fn parent_of(&self, dirid: fileid3) -> Result<fileid3, Errno> {
+        let may_wait = ino::is_placed_dir(dirid) || self.core.may_read(dirid);
+        self.called(may_wait, move |core| core.parent(dirid)).await
     }
 
     /// The answer to LOOKUP of `filename` in `dirid`.
@@ -303,11 +318,11 @@ impl TreeNfs {
         };
         match name {
             "." => self
-                .core
-                .getattr(dirid)
-                .map(|entry| entry.attr.ino)
+                .attr_of(dirid)
+                .await
+                .map(|attr| attr.ino)
                 .map_err(handled),
-            ".." => self.core.parent(dirid).map_err(handled),
+            ".." => self.parent_of(dirid).await.map_err(handled),
             _ => match self.looked(dirid, name).await {
                 Ok(Looked::Found(entry)) => Ok(entry.attr.ino),
                 Ok(Looked::Absent(_)) => Err(nfsstat3::NFS3ERR_NOENT),
@@ -326,7 +341,7 @@ impl TreeNfs {
         offset: u64,
         count: u32,
     ) -> Result<(Vec<u8>, bool), nfsstat3> {
-        let attr = self.core.getattr(id).map_err(handled)?.attr;
+        let attr = self.attr_of(id).await.map_err(handled)?;
         match attr.kind {
             Kind::Dir => return Err(nfsstat3::NFS3ERR_ISDIR),
             Kind::Symlink => return Err(nfsstat3::NFS3ERR_INVAL),
@@ -347,12 +362,30 @@ impl TreeNfs {
                 .await;
         }
         let file = self.file(id).await?;
+        let core = Arc::clone(&self.core);
         // `wanted` is at most `RTMAX`.
-        let data = file
-            .read(offset, wanted as usize)
-            .map_err(|error| status(self.core.unreadable(id, offset, &error.to_string())))?;
+        let wanted = wanted as usize;
+        // A read of the cache file, which waits for nothing else of the process: the work lane.
+        let data = crate::blocking::work(move || {
+            file.read(offset, wanted)
+                .map_err(|error| status(core.unreadable(id, offset, &error.to_string())))
+        })
+        .await
+        .unwrap_or(Err(nfsstat3::NFS3ERR_IO))?;
         let end = offset + data.len() as u64 >= attr.size;
         Ok((data, end))
+    }
+
+    /// The answer to ACCESS of `requested` on `id` by the user of `auth`.
+    async fn access_of(
+        &self,
+        id: fileid3,
+        auth: Option<&auth_unix>,
+        requested: u32,
+    ) -> Result<u32, nfsstat3> {
+        let auth = auth.ok_or(nfsstat3::NFS3ERR_ACCES)?;
+        let attr = self.attr_of(id).await.map_err(handled)?;
+        Ok(granted(&attr, id, auth, requested))
     }
 
     /// The session and the index of the file `id` if its tree is served from the read path: a
@@ -538,9 +571,10 @@ impl NFSFileSystem for TreeNfs {
         auth: Option<&auth_unix>,
         requested: u32,
     ) -> Result<u32, nfsstat3> {
-        self.timed(RequestKind::Access, || {
-            granted(&self.core, id, auth, requested)
-        })
+        let arrival = self.core.request_begins();
+        let granted = self.access_of(id, auth, requested).await;
+        self.core.request_ends(arrival, RequestKind::Access);
+        granted
     }
 
     async fn lookup(&self, dirid: fileid3, filename: &filename3) -> Result<fileid3, nfsstat3> {
@@ -553,9 +587,9 @@ impl NFSFileSystem for TreeNfs {
     async fn getattr(&self, id: fileid3) -> Result<fattr3, nfsstat3> {
         let arrival = self.core.request_begins();
         let got = self
-            .lazily(id, move |core| core.getattr(id))
+            .attr_of(id)
             .await
-            .map(|entry| fattr(&entry.attr))
+            .map(|attr| fattr(&attr))
             .map_err(handled);
         self.core.request_ends(arrival, RequestKind::Getattr);
         got
@@ -627,7 +661,7 @@ impl NFSFileSystem for TreeNfs {
     ) -> Result<ReadDirResult, nfsstat3> {
         let arrival = self.core.request_begins();
         let listed = self
-            .lazily(dirid, move |core| {
+            .about(dirid, move |core| {
                 listing(core, dirid, start_after, max_entries)
             })
             .await
@@ -647,39 +681,42 @@ impl NFSFileSystem for TreeNfs {
     }
 
     async fn readlink(&self, id: fileid3) -> Result<nfspath3, nfsstat3> {
-        self.timed(RequestKind::Readlink, || -> Result<nfspath3, nfsstat3> {
-            self.core
-                .readlink(id)
-                .map(|target| target.as_bytes().into())
-                .map_err(handled)
-        })
+        let arrival = self.core.request_begins();
+        let link = self
+            .about(id, move |core| core.readlink(id))
+            .await
+            .map(|target| target.as_bytes().into())
+            .map_err(handled);
+        self.core.request_ends(arrival, RequestKind::Readlink);
+        link
     }
 
     async fn fsinfo(&self, root_fileid: fileid3) -> Result<fsinfo3, nfsstat3> {
-        self.timed(RequestKind::Other, || -> Result<fsinfo3, nfsstat3> {
-            let root = self
-                .core
-                .getattr(root_fileid)
-                .map_or(post_op_attr::Void, |entry| {
-                    post_op_attr::attributes(fattr(&entry.attr))
-                });
-            Ok(fsinfo3 {
-                obj_attributes: root,
-                rtmax: RTMAX,
-                rtpref: RTMAX,
-                rtmult: 4096,
-                wtmax: 0,
-                wtpref: 0,
-                wtmult: 0,
-                dtpref: 1024 * 1024,
-                maxfilesize: u64::MAX >> 1,
-                time_delta: nfstime3 {
-                    seconds: 1,
-                    nseconds: 0,
-                },
-                properties: FSF_SYMLINK | FSF_HOMOGENEOUS,
-            })
-        })
+        let arrival = self.core.request_begins();
+        let root = self
+            .attr_of(root_fileid)
+            .await
+            .map_or(post_op_attr::Void, |attr| {
+                post_op_attr::attributes(fattr(&attr))
+            });
+        let info = fsinfo3 {
+            obj_attributes: root,
+            rtmax: RTMAX,
+            rtpref: RTMAX,
+            rtmult: 4096,
+            wtmax: 0,
+            wtpref: 0,
+            wtmult: 0,
+            dtpref: 1024 * 1024,
+            maxfilesize: u64::MAX >> 1,
+            time_delta: nfstime3 {
+                seconds: 1,
+                nseconds: 0,
+            },
+            properties: FSF_SYMLINK | FSF_HOMOGENEOUS,
+        };
+        self.core.request_ends(arrival, RequestKind::Other);
+        Ok(info)
     }
 
     fn id_to_fh(&self, id: fileid3) -> nfs_fh3 {

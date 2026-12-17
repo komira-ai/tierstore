@@ -520,6 +520,36 @@ fn lookups_of_lazy_entries_are_counted_on_their_tree() {
     assert!(!rig.core.reads_lazily(ino::TREES) && !rig.core.reads_lazily(ino::of(9, 0)));
 }
 
+/// Asserts which inodes an answer may read a tree for (`Core::may_read`): every inode of a tree
+/// read lazily, and every inode of a tree that is not in memory; not an inode of a tree of
+/// manifests in memory, nor a directory of the namespace, a directory above the fs locations or an
+/// entry of the put directory.
+#[test]
+fn an_answer_may_read_a_tree_read_lazily_or_one_that_is_not_in_memory() {
+    let (rig, tree) = rig("tfs-lazy-may-read");
+    let root = mounted(&rig.core, &tree.root);
+    let one = walk(&rig.core, root, &["one.txt"]);
+    assert!(rig.core.may_read(root) && rig.core.may_read(one));
+    assert!(rig.core.may_read(ino::of(9, 0)) && rig.core.may_read(ino::of(9, 3)));
+    let namespace = [
+        ino::ROOT,
+        ino::TREES,
+        ino::placed_dir(7),
+        ino::put_dir(7),
+        ino::put_file(7),
+    ];
+    for ino in namespace {
+        assert!(!rig.core.may_read(ino), "{ino}");
+    }
+
+    let manifests = Rig::new("tfs-lazy-may-read-manifests", sample());
+    let digest = manifests.upstream.built.lock().unwrap().root.clone();
+    let _ = manifests.core.attach(&digest, "run-1").unwrap();
+    let _ = manifests.core.getattr(ino::of(1, 2)).unwrap();
+    assert!(!manifests.core.may_read(ino::of(1, 0)) && !manifests.core.may_read(ino::of(1, 2)));
+    assert!(manifests.core.may_read(ino::of(2, 0)));
+}
+
 /// Asserts that two entries of one tree that would have one inode number are not mixed up: the
 /// second is `EIO`, looked up or listed, and the first keeps its number.
 #[test]
