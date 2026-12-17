@@ -7,8 +7,8 @@ use crate::{keeping_nothing, run_example, scratch};
 /// Asserts the example's report is its expected.txt, line for line: both passes give the local
 /// run's results, tierstore answers all 171 reads of each from the cache with no miss and no GET,
 /// HEAD or byte to the cold tier while the six listings of a pass still go there, the store lists
-/// the eight files, and the refused rewrite of the last day (komira-ai/tierstore#599) is still
-/// refused and still leaves the old day in the results through tierstore.
+/// the eight files, and the rewrite of the last day replaces its object, with no write refused,
+/// so that the third pass gives the refreshed local run's results through tierstore.
 #[test]
 fn the_duckdb_example_gives_its_expected_output() {
     let dir = scratch("example-duckdb-dashboards");

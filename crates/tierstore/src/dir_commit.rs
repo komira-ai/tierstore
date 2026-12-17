@@ -2,7 +2,8 @@
 //! tasks of the blocking pool as its locks allow: a create-only put of a held body is one task
 //! (write the temporary file, sync it, take the lock between processes where the key needs it,
 //! link, sync the directory), a replacement is two (write and sync the temporary file and take
-//! that lock; then, under the backend's own lock, check the tag, rename and sync the directory),
+//! that lock; then, under the backend's own lock, check the tag, if it has one, rename and sync
+//! the directory),
 //! and a streamed body is one task per chunk and one to seal and sync the file. The order of the
 //! calls on the disk is the one the doc of [`DirBackend`] gives: a file is synced before its name
 //! is made, and the directory is synced after.
@@ -176,13 +177,13 @@ fn read_tag(path: &Path, key: &str) -> std::io::Result<[u8; TAG_LEN]> {
     Ok(tag)
 }
 
-/// A replacement of the object `key` by a synced temporary file, if the object has the tag
-/// `etag`. The caller holds the lock between processes where the key needs it and the backend's
-/// `replacing` lock.
+/// A replacement of the object `key` by a synced temporary file: if the object has the tag
+/// `etag`, or, with no `etag`, whatever the key holds or nothing (a plain put). The caller holds
+/// the lock between processes where the key needs it and the backend's `replacing` lock.
 pub(super) struct Swap {
     pub(super) temp: Scratch,
     pub(super) key: String,
-    pub(super) etag: String,
+    pub(super) etag: Option<String>,
     /// The file the object is in, if the key makes a file name: the previous release's file
     /// `legacy` is, if it exists.
     pub(super) path: Option<PathBuf>,
@@ -191,7 +192,8 @@ pub(super) struct Swap {
 
 /// Moves `swap.temp` over the file of the object if its tag is `swap.etag`, and syncs the
 /// directory: [`Error::NotFound`] if there is no object, [`Error::PreconditionFailed`] if its tag
-/// is another. The temporary file is gone either way.
+/// is another. With no `swap.etag` nothing is checked: the file is moved to the name whether or
+/// not an object has it. The temporary file is gone either way.
 pub(super) fn swap_in(disk: &Disk, swap: Swap) -> Result<(), Error> {
     let Swap {
         temp,
@@ -206,11 +208,13 @@ pub(super) fn swap_in(disk: &Disk, swap: Swap) -> Result<(), Error> {
     let Some(path) = path else {
         return Err(Error::NotFound(key));
     };
-    let tag = read_tag(&path, &key);
-    let tag =
-        tag.map_err(|why| classify(&key, &path, &why, ErrorKind::NotFound, Error::NotFound))?;
-    if hex::encode(tag) != etag {
-        return Err(Error::PreconditionFailed(key));
+    if let Some(etag) = etag {
+        let tag = read_tag(&path, &key);
+        let tag =
+            tag.map_err(|why| classify(&key, &path, &why, ErrorKind::NotFound, Error::NotFound))?;
+        if hex::encode(tag) != etag {
+            return Err(Error::PreconditionFailed(key));
+        }
     }
     let renamed = std::fs::rename(&temp.0, &path);
     drop(temp);
@@ -298,14 +302,20 @@ impl DirBackend {
     }
 
     /// Moves the synced temporary file `temp` over the file of the object `key` if the object has
-    /// the content tag `etag`, and syncs the directory. The temporary file is gone either way. The
-    /// caller holds the lock between processes where the key needs it, and the `replacing` lock.
-    pub(super) async fn install(&self, temp: Scratch, key: &str, etag: &str) -> Result<(), Error> {
+    /// the content tag `etag` (whatever it holds, or none, with no `etag`), and syncs the
+    /// directory. The temporary file is gone either way. The caller holds the lock between
+    /// processes where the key needs it, and the `replacing` lock.
+    pub(super) async fn install(
+        &self,
+        temp: Scratch,
+        key: &str,
+        etag: Option<&str>,
+    ) -> Result<(), Error> {
         let path = self.path(key).ok();
         let swap = Swap {
             temp,
             key: key.to_owned(),
-            etag: etag.to_owned(),
+            etag: etag.map(str::to_owned),
             path,
             legacy: entries::legacy(&self.root, key),
         };
@@ -419,7 +429,7 @@ impl DirBackend {
             .map_err(|_| Error::NotFound(key.to_owned()))?;
         let (temp, tag, _entry) = self.write_held(key, body).await?;
         let _replacing = self.replacing.lock().await;
-        self.install(temp, key, etag).await?;
+        self.install(temp, key, Some(etag)).await?;
         Ok(hex::encode(tag))
     }
 }
