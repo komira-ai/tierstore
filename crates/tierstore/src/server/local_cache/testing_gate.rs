@@ -126,14 +126,18 @@ impl BlockingGate {
         }
     }
 
+    /// Waits until the gate is open, parked meanwhile (`crate::blocking::busy::parked`): a test
+    /// that waits for something while a call waits here counts its turns.
     pub(super) fn wait(&self) {
-        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-        while !*open {
-            open = self
-                .changed
-                .wait(open)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
+        crate::blocking::busy::parked(|| {
+            let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+            while !*open {
+                open = self
+                    .changed
+                    .wait(open)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+        });
     }
 
     /// Lets every thread at the gate go, and every one that comes.
@@ -204,7 +208,7 @@ impl StageCreates {
         let made = if self.fail.load(Ordering::SeqCst) {
             Err(io::Error::other("the disk cannot make the stage file"))
         } else {
-            SystemDisk.create_stage(path).await
+            crate::blocking::busy::counted(SystemDisk.create_stage(path)).await
         };
         let _ = self.returned.fetch_add(1, Ordering::SeqCst);
         made

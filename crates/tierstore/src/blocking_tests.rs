@@ -138,12 +138,12 @@ async fn a_caller_that_stops_waiting_is_not_counted_and_a_running_call_keeps_its
     let marking = Arc::clone(&ran);
     let late = slots.spawn(Lane::Wait, move || *marking.lock().unwrap() = true);
     until_waiting(&slots, Lane::Wait, 1).await;
-    late.0.abort();
+    late.handle.abort();
     assert!(late.await.unwrap_err().is_cancelled());
     until_waiting(&slots, Lane::Wait, 0).await;
     // The callers of the four that run stop waiting: their slots stay taken.
     for call in taken {
-        call.0.abort();
+        call.handle.abort();
     }
     assert_eq!(slots.running(Lane::Wait), 4);
     held.open();

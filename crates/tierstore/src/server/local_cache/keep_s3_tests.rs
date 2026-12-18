@@ -15,7 +15,7 @@ use tokio::sync::Semaphore;
 
 use super::layout::{Sidecar, meta_path, name_of};
 use super::metrics::read;
-use super::testing::{digest, never_expires, pattern};
+use super::testing::{digest, never_expires, pattern, until};
 use super::{CacheConfig, LocalCache};
 use crate::s3::{Addressing, Capabilities, Credentials, S3Config, S3Tuning};
 use crate::server::local_cache::testing::FakeDisk;
@@ -30,20 +30,14 @@ fn pieces(bytes: &[u8]) -> PartBody<'static> {
     stream::iter(items).boxed()
 }
 
-/// The turns of the scheduler a test gives an event before it fails.
-const SPINS: u32 = 1_000_000;
-
 /// Waits, by giving up the thread, until the stage directory is empty: the writer of a copy that
 /// was dropped is aborted and removes its file when the runtime next runs it.
 async fn drained(config: &CacheConfig) {
     let stage = config.path.join(".stage");
-    for _ in 0..SPINS {
-        if std::fs::read_dir(&stage).unwrap().count() == 0 {
-            return;
-        }
-        tokio::task::yield_now().await;
-    }
-    panic!("after {SPINS} turns of the scheduler, the stage directory was not empty");
+    until("the stage directory is empty", || {
+        std::fs::read_dir(&stage).unwrap().count() == 0
+    })
+    .await;
 }
 
 /// A cache of 64 MiB that keeps `cas/` and writes through, over a bucket of `s3`, and the backend

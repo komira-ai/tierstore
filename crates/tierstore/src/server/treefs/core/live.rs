@@ -146,9 +146,15 @@ impl Core {
     pub(in crate::server::treefs) fn tell_live_later(self: &Arc<Self>) -> std::io::Result<()> {
         *locked(&self.live.stage) = Stage::Owed(None);
         let core = Arc::downgrade(self);
+        #[cfg(test)]
+        let busy = crate::blocking::busy::Busy::start();
         let _ = std::thread::Builder::new()
             .name("fs-live".to_owned())
-            .spawn(move || announce(&core))?;
+            .spawn(move || {
+                #[cfg(test)]
+                let _running = busy.enter();
+                announce(&core);
+            })?;
         Ok(())
     }
 }
@@ -158,16 +164,25 @@ pub(super) fn announce(core: &Weak<Core>) {
     while let Some(core) = core.upgrade() {
         match core.settled() {
             Ok(()) => return,
-            Err(_) if core.is_held() => core.fills.rest(),
+            Err(_) if core.is_held() => rest(&core),
             Err(why) => {
                 tracing::warn!(
                     "tierstore fs: the cache does not have the mount's placements yet ({why}); \
                      asking again"
                 );
-                core.fills.rest();
+                rest(&core);
             }
         }
     }
+}
+
+/// Rests between two tries of [`announce`]. In a test the thread is not counted as running
+/// meanwhile (`crate::blocking::busy::parked`): it waits, and a test's wait counts its turns.
+fn rest(core: &Core) {
+    #[cfg(test)]
+    crate::blocking::busy::parked(|| core.fills.rest());
+    #[cfg(not(test))]
+    core.fills.rest();
 }
 
 #[cfg(test)]

@@ -7,29 +7,13 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 
-use super::testing::{Rig, digest, pattern};
+use super::testing::{Rig, digest, pattern, until};
 use crate::{Backend, Error};
 
 /// A key named by its content, so that a fill of it needs no second look at the upstream after
 /// the last byte and the only thing that can stop it keeping the object is the delete.
 fn content_key(bytes: &[u8]) -> String {
     format!("cas/l/{}", digest(bytes))
-}
-
-/// The most times `until` gives up the thread before it fails the test. A count and not a time:
-/// a gate that never parks ends the test with a message, the same on a slow machine.
-const SPINS: u32 = 1_000_000;
-
-/// Waits, by giving up the thread, until `done` is true; fails the test, saying what `what` was
-/// to have happened, if it has not after [`SPINS`] turns.
-async fn until(what: &str, mut done: impl FnMut() -> bool) {
-    for _ in 0..SPINS {
-        if done() {
-            return;
-        }
-        tokio::task::yield_now().await;
-    }
-    panic!("after {SPINS} turns of the scheduler, this never happened: {what}");
 }
 
 /// Asserts that a delete that comes while a fill holds every byte of the object, and has kept

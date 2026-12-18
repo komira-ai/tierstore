@@ -459,7 +459,7 @@ async fn a_halt_in_the_middle_of_a_big_object_ends_the_pass_at_the_next_chunk() 
     let hold = move || {
         counting.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         reached.send(()).unwrap();
-        let _ = released.lock().unwrap().recv();
+        let _ = crate::blocking::busy::parked(|| released.lock().unwrap().recv());
     };
     let (ticker, tick, mut asks) = hand();
     let cache = rig.cache.clone();

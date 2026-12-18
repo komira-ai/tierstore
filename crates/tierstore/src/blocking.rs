@@ -226,11 +226,21 @@ impl Slots {
         };
         // The semaphore is never closed, so the permit is always there.
         let held = held.ok();
-        tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        let (busy, on_thread) = {
+            let busy = busy::Busy::start();
+            (busy.clone(), busy)
+        };
+        let answer = tokio::task::spawn_blocking(move || {
             let _held = held;
+            #[cfg(test)]
+            let _running = on_thread.enter();
             work()
         })
-        .await
+        .await;
+        #[cfg(test)]
+        drop(busy);
+        answer
     }
 
     /// [`Slots::run`] as a task of its own, which goes on when its handle is dropped. A call that
@@ -241,15 +251,30 @@ impl Slots {
         lane: Lane,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Spawned<T> {
-        match Arc::clone(&self.lane(lane).permits).try_acquire_owned() {
-            Ok(held) => Spawned(tokio::task::spawn_blocking(move || {
-                let _held = held;
-                Ok(work())
-            })),
+        #[cfg(test)]
+        let mut counted = None;
+        let handle = match Arc::clone(&self.lane(lane).permits).try_acquire_owned() {
+            Ok(held) => {
+                #[cfg(test)]
+                let on_thread = counted.insert(busy::Busy::start()).clone();
+                tokio::task::spawn_blocking(move || {
+                    let _held = held;
+                    #[cfg(test)]
+                    let _running = on_thread.enter();
+                    Ok(work())
+                })
+            }
+            // Counted by `run` from when it holds a slot: a call that waits for one is not in
+            // flight, and the slots may be held by calls parked at a test's gate.
             Err(_) => {
                 let slots = Arc::clone(self);
-                Spawned(tokio::spawn(async move { slots.run(lane, work).await }))
+                tokio::spawn(async move { slots.run(lane, work).await })
             }
+        };
+        Spawned {
+            handle,
+            #[cfg(test)]
+            _busy: counted,
         }
     }
 
@@ -305,13 +330,19 @@ impl Drop for Waiting<'_> {
 /// The answer of a call [`Slots::spawn`] made: a future of its answer, as tokio's handle of a
 /// blocking call is.
 #[derive(Debug)]
-pub(crate) struct Spawned<T>(JoinHandle<Result<T, JoinError>>);
+pub(crate) struct Spawned<T> {
+    handle: JoinHandle<Result<T, JoinError>>,
+    /// The call that found a free slot, counted as in flight while its handle waits for it too
+    /// ([`busy`]); one that waited for a slot is counted by [`Slots::run`].
+    #[cfg(test)]
+    _busy: Option<busy::Busy>,
+}
 
 impl<T> Future for Spawned<T> {
     type Output = Result<T, JoinError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.0)
+        Pin::new(&mut self.handle)
             .poll(cx)
             .map(|done| done.and_then(|ran| ran))
     }
@@ -417,7 +448,14 @@ fn own_thread_of<T: Send + 'static>(
 ) -> impl Future<Output = Result<T, NoAnswer>> + Send + 'static {
     let (answer, answered) = oneshot::channel();
     let runtime = tokio::runtime::Handle::current();
+    #[cfg(test)]
+    let (busy, on_thread) = {
+        let busy = busy::Busy::start();
+        (busy.clone(), busy)
+    };
     let started = builder.name(name.to_owned()).spawn(move || {
+        #[cfg(test)]
+        let _running = on_thread.enter();
         let _entered = runtime.enter();
         // The panic has been said by the hook; the caller gets what it panicked with.
         let _ = answer.send(std::panic::catch_unwind(AssertUnwindSafe(work)));
@@ -426,7 +464,10 @@ fn own_thread_of<T: Send + 'static>(
     async move {
         // A thread that did not start dropped `answer` with its closure.
         drop(started);
-        match answered.await {
+        let answered = answered.await;
+        #[cfg(test)]
+        drop(busy);
+        match answered {
             Ok(Ok(answer)) => Ok(answer),
             Ok(Err(panicked)) => Err(NoAnswer {
                 name,
@@ -439,6 +480,10 @@ fn own_thread_of<T: Send + 'static>(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "blocking_busy.rs"]
+pub(crate) mod busy;
 
 #[cfg(test)]
 #[path = "blocking_tests.rs"]

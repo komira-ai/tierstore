@@ -96,6 +96,7 @@ async fn with_prefetch_every_pack_is_held_until_the_release_and_prepare_ensures_
     drop(session);
     rig.provider.release(source("js.1", 0)).expect("released");
     assert!(served.trees.at(&path).is_none());
+    served.trees.holders_ended().await;
     until("the holds end with the lifeline", || {
         holders(&served, &packs[0]) == 0
     })
@@ -157,6 +158,7 @@ async fn a_second_job_on_the_same_tree_shares_the_pack_holds() {
     assert!(served.trees.at(&two).is_some(), "the other job keeps it");
     assert_eq!(holders(&served, &pack), 1);
     rig.provider.release(source("js.2", 0)).expect("released");
+    served.trees.holders_ended().await;
     until("the holds end with the last job", || {
         holders(&served, &pack) == 0
     })

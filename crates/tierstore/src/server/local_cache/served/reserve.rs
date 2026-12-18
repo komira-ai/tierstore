@@ -364,4 +364,20 @@ impl ServedTrees {
     pub(in crate::server) fn admission(&self) -> tierstore_evict::Admission {
         self.admission.clone()
     }
+
+    /// Waits until every holder the mount protocol server registered has ended, hung up or
+    /// released: the event of the end of a session's holds, which the server drops once the
+    /// session's lifeline hangs up (seen on a thread of its own), after its entry store let go of
+    /// them. At once for the reads of this process, which have no holder of the server. It waits
+    /// for the holders of every session, so a test calls it only once each session it opened has
+    /// ended; it has no bound of its own (the test runner's limit ends a test that hangs here).
+    #[cfg(all(test, target_os = "linux"))]
+    pub(in crate::server) async fn holders_ended(&self) {
+        if let super::Reads::Mount(server) = &self.reads {
+            let ended = |s: &tierstore_mount_server::Stats| {
+                s.holders_hung_up + s.holders_released >= s.holders_registered
+            };
+            let _ = server.wait_for(ended).await;
+        }
+    }
 }

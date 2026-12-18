@@ -131,6 +131,8 @@ impl<T: ?Sized> Committed<T> {
 
 impl<T: EntryStore + ?Sized> EntryStore for Committed<T> {
     fn open(&self, spec: &EntrySpec) -> Result<Arc<dyn Entry>, EntryError> {
+        #[cfg(test)]
+        let _running = crate::blocking::busy::Busy::start().enter();
         self.opened(self.inner.open(spec))
     }
 
@@ -191,6 +193,8 @@ impl<T: EntryStore + ?Sized> EntryStore for Committed<T> {
     }
 
     fn drop_holder_on(&self, holder: HolderId, packs: &[PackId]) -> u32 {
+        #[cfg(test)]
+        let _running = crate::blocking::busy::Busy::start().enter();
         self.inner.drop_holder_on(holder, packs)
     }
 }
@@ -217,6 +221,8 @@ impl Entry for Committed<dyn Entry> {
     }
 
     fn publish(&self, cell: ClaimedCell, bytes: &[u8]) -> Result<(), EntryError> {
+        #[cfg(test)]
+        let _running = crate::blocking::busy::Busy::start().enter();
         self.inner.publish(cell, bytes)?;
         let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         if self.committer.published(&self.inner, len) {
@@ -262,6 +268,8 @@ impl Entry for Committed<dyn Entry> {
     }
 
     fn read_cell(&self, cell: u32) -> Result<Vec<u8>, EntryError> {
+        #[cfg(test)]
+        let _running = crate::blocking::busy::Busy::start().enter();
         self.inner.read_cell(cell)
     }
 

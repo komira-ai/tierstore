@@ -653,7 +653,11 @@ impl Inner {
         let mut offset = 0;
         // The readers read the staged file through a descriptor of its own, opened for the fills only
         // (a keep has no readers).
-        let reader = Arc::new(tokio::fs::File::open(&staged.path).await?.into_std().await);
+        let reader = {
+            #[cfg(test)]
+            let _busy = crate::blocking::busy::Busy::start();
+            Arc::new(tokio::fs::File::open(&staged.path).await?.into_std().await)
+        };
         let (about, file) = (meta.clone(), reader);
         let progress = |written| Live::Staging {
             meta: about.clone(),
@@ -672,9 +676,13 @@ impl Inner {
                 return Err(Stop::Lost);
             }
             hasher.update(&chunk);
-            staged.file.write_all(&chunk).await?;
-            // The bytes are in the file for a reader of it once they are flushed.
-            staged.file.flush().await?;
+            {
+                #[cfg(test)]
+                let _busy = crate::blocking::busy::Busy::start();
+                staged.file.write_all(&chunk).await?;
+                // The bytes are in the file for a reader of it once they are flushed.
+                staged.file.flush().await?;
+            }
             offset += want;
             let _ = live.send_replace(progress(offset));
         }

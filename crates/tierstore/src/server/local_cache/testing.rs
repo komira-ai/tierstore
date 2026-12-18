@@ -26,6 +26,7 @@ pub(in crate::server) use super::testing_disk::{FakeDisk, Quirk};
 use super::testing_gate::Waiting;
 pub(in crate::server) use super::testing_gate::{BlockingGate, Classes, MidBody};
 use super::{CacheConfig, LocalCache};
+use crate::blocking::busy::Flight;
 
 /// What a listing of a directory tree says of one entry.
 #[derive(Debug, PartialEq, Eq)]
@@ -106,22 +107,65 @@ pub(in crate::server) fn never_expires(config: &mut CacheConfig) {
     config.keep_deadline = std::time::Duration::from_secs(3600);
 }
 
-/// The turns of the scheduler a test gives an event that another task or a thread brings about
-/// before it fails: some seconds of real time, which a disk under load needs for a file sync, and
-/// no virtual time, which only the test moves.
+/// The turns of the scheduler a test gives an event that another task brings about before it
+/// fails, counted as [`Turns`] counts them: no virtual time, which only the test moves.
 pub(in crate::server) const TURNS: u32 = 10_000_000;
 
-/// Waits, by giving up the thread, until `done` is true; fails the test, saying what `what` was
-/// to have happened, if it has not after [`TURNS`] turns. A wait that is not bounded turns a
-/// regression into a test that runs until it is killed.
-pub(in crate::server) async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    for _ in 0..TURNS {
-        if done() {
+/// The turns a wait for an event has given up the thread for, counted only while no blocking work
+/// is in flight (`crate::blocking::busy`): while a thread works for the event (a call of a lane,
+/// of `tokio::fs`, a thread of its own), the wait goes on giving up the thread without counting.
+/// So the count waits for tasks, and is not a limit of time: an event that never comes ends the
+/// test with a message once the work it waited for has ended, the same on a slow machine.
+pub(in crate::server) struct Turns<'a> {
+    counted: u32,
+    limit: u32,
+    what: &'a str,
+    /// The blocking work in flight: the process's.
+    flight: &'static Flight,
+}
+
+impl<'a> Turns<'a> {
+    /// A count of turns that fails the test, saying what `what` was to have happened, after
+    /// `limit` counted turns.
+    pub(in crate::server) fn new(limit: u32, what: &'a str) -> Self {
+        Self::on(crate::blocking::busy::process(), limit, what)
+    }
+
+    /// [`Turns::new`], counting the turns only while no work of `flight` is in flight.
+    pub(in crate::server) fn on(flight: &'static Flight, limit: u32, what: &'a str) -> Self {
+        Self {
+            counted: 0,
+            limit,
+            what,
+            flight,
+        }
+    }
+
+    /// Counts one more turn, unless blocking work is in flight; fails the test past the limit.
+    pub(in crate::server) fn count(&mut self) {
+        if self.flight.any() {
             return;
         }
+        self.counted += 1;
+        if self.counted > self.limit {
+            let (limit, what) = (self.limit, self.what);
+            panic!(
+                "after {limit} turns of the scheduler with no blocking work in flight, this \
+                 never happened: {what}"
+            );
+        }
+    }
+}
+
+/// Waits, by giving up the thread, until `done` is true; fails the test, saying what `what` was
+/// to have happened, if it has not after [`TURNS`] turns as [`Turns`] counts them. A wait that is
+/// not bounded turns a regression into a test that runs until it is killed.
+pub(in crate::server) async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let mut turns = Turns::new(TURNS, what);
+    while !done() {
+        turns.count();
         tokio::task::yield_now().await;
     }
-    panic!("after {TURNS} turns of the scheduler, this never happened: {what}");
 }
 
 /// [`wait_until`] on a paused clock, which it moves by `step` at each turn: for an event that
@@ -131,14 +175,12 @@ pub(in crate::server) async fn wait_advancing(
     step: std::time::Duration,
     mut done: impl FnMut() -> bool,
 ) {
-    for _ in 0..TURNS {
-        if done() {
-            return;
-        }
+    let mut turns = Turns::new(TURNS, what);
+    while !done() {
+        turns.count();
         tokio::time::advance(step).await;
         tokio::task::yield_now().await;
     }
-    panic!("after {TURNS} turns of the scheduler, this never happened: {what}");
 }
 
 /// `len` bytes that differ from one place to the next, so that a wrong range shows.
@@ -766,20 +808,18 @@ impl Rig {
     }
 }
 
-/// The most turns `until` gives up the thread before it fails the test. A count and not a time: an
-/// event that never comes ends the test with a message, the same on a slow machine.
-const SPINS: u32 = 1_000_000;
+/// The most turns `until` gives up the thread before it fails the test, counted as [`Turns`]
+/// counts them.
+pub(in crate::server) const SPINS: u32 = 1_000_000;
 
 /// Waits, by giving up the thread, until `done` is true; fails the test, saying what `what` was
-/// to have happened, after [`SPINS`] turns.
+/// to have happened, after [`SPINS`] turns as [`Turns`] counts them.
 pub(in crate::server) async fn until(what: &str, mut done: impl FnMut() -> bool) {
-    for _ in 0..SPINS {
-        if done() {
-            return;
-        }
+    let mut turns = Turns::new(SPINS, what);
+    while !done() {
+        turns.count();
         tokio::task::yield_now().await;
     }
-    panic!("after {SPINS} turns of the scheduler, this never happened: {what}");
 }
 
 /// Waits until `cache` runs no fill (a front GET's copy is kept just after its last byte).
@@ -787,3 +827,6 @@ pub(in crate::server) async fn settled(cache: &LocalCache) {
     let idle = || super::locked(&cache.inner.flights).is_empty();
     until("the fills ended", idle).await;
 }
+
+#[path = "testing_until_tests.rs"]
+mod until_tests;

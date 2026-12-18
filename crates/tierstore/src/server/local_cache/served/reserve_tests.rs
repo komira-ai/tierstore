@@ -338,6 +338,7 @@ async fn a_mount_finding_the_budget_held_by_unused_entries_lets_them_go_and_is_a
     let (a, b) = (tree("a", 3, "s", None), tree("b", 3, "s", None));
     let first = mounted(&served, &a).await;
     end(&served, &a, first);
+    served.trees.holders_ended().await;
     let ended = || unused(&served, &a);
     until("the ended session's entries were unused", ended).await;
     assert_eq!(descriptors(&manager), 3 * FDS_PER_ENTRY);
@@ -466,6 +467,7 @@ async fn reservation_released_when_the_session_drops() {
     let session = mounted(&served, &a).await;
     end(&served, &a, session);
     assert_eq!(served.trees.reserved(), 0);
+    served.trees.holders_ended().await;
     let unused = || holders(&served, &a) == vec![0, 0, 0];
     until("the ended session's holds were dropped", unused).await;
     assert_eq!(descriptors(&manager), 3 * FDS_PER_ENTRY);
@@ -545,7 +547,7 @@ fn paused(served: &Served) -> (Arc<AtomicBool>, mpsc::Sender<()>) {
     let (flag, wait) = (asked.clone(), Mutex::new(wait));
     served.trees.jobs.pause_admitted(Arc::new(move || {
         flag.store(true, Ordering::SeqCst);
-        let _ = wait.lock().expect("the answer").recv();
+        let _ = crate::blocking::busy::parked(|| wait.lock().expect("the answer").recv());
     }));
     (asked, go)
 }
@@ -630,7 +632,7 @@ async fn the_managers_room_making_runs_off_the_runtime_and_is_not_cancelled() {
     let (s, d) = (started.clone(), done.clone());
     let run = WorkLane.run(Box::new(move || {
         s.store(true, Ordering::SeqCst);
-        let _ = wait.recv();
+        let _ = crate::blocking::busy::parked(|| wait.recv());
         d.store(true, Ordering::SeqCst);
     }));
     until("the job started", || started.load(Ordering::SeqCst)).await;
