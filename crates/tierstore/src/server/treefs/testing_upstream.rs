@@ -360,8 +360,8 @@ impl Upstream {
         locked(&self.records).push(format!("record {digest}"));
     }
 
-    /// Makes every ask of a folder record received from now on wait, once received, for a permit
-    /// of [`Upstream::permit_records`]: for a test that needs asks of records in flight.
+    /// Makes every ask of a folder record received from now on wait, once received, until
+    /// [`Upstream::release_records`]: for a test that needs asks of records in flight.
     pub(in crate::server) fn gate_records(&self) {
         let gate = Gate {
             gating: true,
@@ -377,10 +377,12 @@ impl Upstream {
             .expect("a gate of the asks of records")
     }
 
-    /// Lets `count` more asks of records go on.
-    pub(in crate::server) fn permit_records(&self, count: usize) {
+    /// Opens the gate of the asks of records: the asks that wait at it, and every ask after them,
+    /// go on. (A fetch of a record asks for it more than once: the session locates the object,
+    /// and the fill of its cells locates it again.)
+    pub(in crate::server) fn release_records(&self) {
         let gate = self.records_gate();
-        locked(&gate.0).given += count;
+        locked(&gate.0).gating = false;
         gate.1.notify_all();
     }
 
@@ -394,7 +396,7 @@ impl Upstream {
     }
 
     /// Takes an ask of a record (`testing_reads.rs`, at each locate of a key `trees/<digest>`):
-    /// waits for a permit if a test closed the gate of the asks of records.
+    /// waits while a test holds the gate of the asks of records closed.
     pub(in crate::server::treefs) fn ask_record(&self) {
         let gate = locked(&self.record_gate).clone();
         if let Some(gate) = gate {
