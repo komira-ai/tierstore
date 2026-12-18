@@ -54,6 +54,10 @@ impl Engine for ReadUpstream {
                 signals: DriveSignals::default(),
             });
         }
+        if record_of(&key.0).is_some() {
+            // A test may hold the asks of records in flight (`Upstream::gate_records`).
+            self.0.ask_record();
+        }
         let Some((bytes, tag)) = self.0.object(&key.0).await else {
             if let Some(digest) = record_of(&key.0) {
                 self.0.asked_record(digest);

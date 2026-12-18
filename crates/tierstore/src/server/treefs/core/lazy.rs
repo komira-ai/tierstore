@@ -328,6 +328,18 @@ impl Core {
                     .is_some_and(|loaded| loaded.tree.lazily().is_some()))
     }
 
+    /// Whether an answer about `ino` may wait for a read: `ino` is of a tree read lazily
+    /// ([`Core::reads_lazily`]), or of a tree that is not in memory, which the answer reads first
+    /// ([`Core::tree`]). A tree that is in memory is marked used by the look, as a request marks
+    /// it. No directory of the namespace and no entry of the put directory is of a tree.
+    pub(in crate::server::treefs) fn may_read(&self, ino: u64) -> bool {
+        if self.reads_lazily(ino) {
+            return true;
+        }
+        let (number, _) = ino::split(ino);
+        ino >> 62 == 0 && number != 0 && self.in_memory(number).is_none()
+    }
+
     /// The tree of the inode `ino`, its number and the entry, if the tree is in memory and, for an
     /// entry below the root of a lazy tree, was told of it; the tree is not read.
     pub(super) fn entry_in_memory(&self, ino: u64) -> Option<(Arc<Loaded>, u64, TreeEntry)> {
