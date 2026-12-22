@@ -408,6 +408,46 @@ fn a_create_whose_journal_line_fails_leaves_nothing() {
     assert_eq!(locked(&store.table).next_id, 0);
 }
 
+/// Asserts that a create whose staged file cannot be made (a file of its number is already in the
+/// stage) is refused, names nothing and does not use up the number, which the next create takes
+/// once the stage holds no such file.
+#[test]
+fn a_create_whose_staged_file_cannot_be_made_leaves_nothing() {
+    let rig = Rig::new("put-create-stage-file");
+    let store = rig.open();
+    let out = dir("cas/b/1/n");
+    std::fs::write(rig.stage().join(stage_name(0)), b"stray").unwrap();
+    assert!(matches!(store.create(&out, "a.part"), Err(PutError::Io(_))));
+    assert_eq!(store.lookup(&out, "a.part"), None);
+    assert_eq!(locked(&store.table).next_id, 0);
+    std::fs::remove_file(rig.stage().join(stage_name(0))).unwrap();
+    staged(&store, &out, "a.part", b"hello");
+    assert_eq!(rig.stage_files(), vec![stage_name(0), "journal".to_owned()]);
+}
+
+/// Asserts that a name another create took while this create's staged file was made is refused as
+/// taken: this create's file is removed, the other's is the one staged, and the number the other
+/// took after this one's stays taken.
+#[test]
+fn a_name_taken_while_its_staged_file_is_made_is_refused_as_taken() {
+    let rig = Rig::new("put-create-staging-taken");
+    let store = Arc::new(rig.open());
+    let out = dir("cas/b/1/n");
+    let other = Arc::downgrade(&store);
+    *locked(&store.while_staging) = Some(Arc::new(move || {
+        let store = other.upgrade().unwrap();
+        let _ = locked(&store.while_staging).take();
+        let _ = written(&store, &dir("cas/b/1/n"), "a.part", b"other");
+    }));
+    assert!(matches!(
+        store.create(&out, "a.part"),
+        Err(PutError::Exists)
+    ));
+    assert_eq!(store.lookup(&out, "a.part").unwrap().size, 5);
+    assert_eq!(rig.stage_files(), vec![stage_name(1), "journal".to_owned()]);
+    assert_eq!(locked(&store.table).next_id, 2);
+}
+
 /// Asserts that while a create waits on the stage's volume for its free space (a file system whose
 /// journal commit stalls behind a cache's fills), it does not hold the table: a lookup of a name
 /// and of a directory of the put directory is answered meanwhile, and the create is made once the

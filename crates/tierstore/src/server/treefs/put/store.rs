@@ -251,6 +251,14 @@ impl Table {
         }
     }
 
+    /// Gives back the file number `id`, taken by a create that was refused, if no number was taken
+    /// after it; else it is left unused, as the number of a removed file is.
+    pub(super) fn give_back(&mut self, id: u64) {
+        if self.next_id == id + 1 {
+            self.next_id = id;
+        }
+    }
+
     /// Appends `record` to the journal, and to the records a rewrite outside the lock follows.
     ///
     /// # Errors
@@ -306,6 +314,10 @@ pub(in crate::server) struct StagedStore {
     /// table's lock is taken again.
     #[cfg(test)]
     pub(super) while_making_room: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Called in a create once its number is taken, before its staged file is made, with no
+    /// lock of the store held.
+    #[cfg(test)]
+    pub(super) while_staging: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl std::fmt::Debug for StagedStore {
@@ -375,6 +387,26 @@ impl StagedStore {
         }
     }
 
+    /// Removes the staged file numbered `id` of a create that was refused, with the table let go,
+    /// and then gives its number back.
+    fn abandon(&self, id: u64) {
+        self.remove_stage_file(id);
+        locked(&self.table).give_back(id);
+    }
+
+    /// Whether `table` has room for the new name `name` in `dir`: [`PutError::Exists`] when it is
+    /// taken, [`PutError::Quota`] when `dir` holds `max_dir_files` names.
+    fn check_room_for(&self, table: &Table, dir: &PutDir, name: &str) -> Result<(), PutError> {
+        if table.id_of(dir, name).is_some() {
+            return Err(PutError::Exists);
+        }
+        let files = table.dirs.get(dir.as_str()).map_or(0, |use_| use_.files);
+        if self.settings.max_dir_files.is_some_and(|max| files >= max) {
+            return Err(PutError::Quota("files"));
+        }
+        Ok(())
+    }
+
     /// Creates the `.part` file `name` in `dir` (`O_CREAT|O_EXCL`), and gives its handle, open to
     /// write.
     ///
@@ -393,35 +425,54 @@ impl StagedStore {
         if !is_part(name) {
             return Err(PutError::NotPermitted("a new file's name ends in .part"));
         }
+        // The free space and the staged file are had with the table let go: a volume that stalls
+        // (a commit of its file system's journal behind the cache's fills) holds this create, and
+        // not every lookup, getattr and write of the put directory, which take the table.
         let mut asked = false;
-        let mut table = loop {
-            let table = locked(&self.table);
-            if table.id_of(dir, name).is_some() {
-                return Err(PutError::Exists);
-            }
-            let files = table.dirs.get(dir.as_str()).map_or(0, |use_| use_.files);
-            if self.settings.max_dir_files.is_some_and(|max| files >= max) {
-                return Err(PutError::Quota("files"));
-            }
+        loop {
+            self.check_room_for(&locked(&self.table), dir, name)?;
             let Some(min) = self.settings.min_free_bytes else {
-                break table;
+                break;
             };
             let free = self.disk.space(&self.stage)?.free;
             if free >= min {
-                break table;
+                break;
             }
             if asked {
                 return Err(PutError::NoSpace { free, min });
             }
-            // The cache's eviction may take a while: the table is let go for it, and every check
-            // is made again after it (another create may have taken the name meanwhile).
-            drop(table);
+            // The cache's eviction may take a while; every check is made again after it.
             (self.room)(min);
             asked = true;
-        };
+        }
         let staged = self.charge_staged()?;
-        let id = table.next_id;
-        let file = self.make_stage_file(id)?;
+        // The number is taken under the table, so no other create makes the same file; one that
+        // is not used (the create refused below) is given back.
+        let id = {
+            let mut table = locked(&self.table);
+            let id = table.next_id;
+            table.next_id += 1;
+            id
+        };
+        #[cfg(test)]
+        {
+            let hook = locked(&self.while_staging).clone();
+            let _ = hook.map(|hook| hook());
+        }
+        let file = match self.make_stage_file(id) {
+            Ok(file) => file,
+            Err(error) => {
+                locked(&self.table).give_back(id);
+                return Err(error.into());
+            }
+        };
+        let mut table = locked(&self.table);
+        // Another create may have taken the name, or filled the directory, meanwhile.
+        if let Err(refused) = self.check_room_for(&table, dir, name) {
+            drop((table, file));
+            self.abandon(id);
+            return Err(refused);
+        }
         let ms = self.clock.now();
         let record = Record::Create {
             id,
@@ -430,11 +481,10 @@ impl StagedStore {
             ms,
         };
         if let Err(error) = table.append(&record) {
-            drop(file);
-            self.remove_stage_file(id);
+            drop((table, file));
+            self.abandon(id);
             return Err(error.into());
         }
-        table.next_id += 1;
         let handle = table.next_handle;
         table.next_handle += 1;
         table.open_handle(handle, id);
