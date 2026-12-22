@@ -12,7 +12,7 @@ use super::error::PutError;
 use super::journal::{Record, decode};
 use super::store::{Attr, Handle, Kind, Rename, StagedStore, stage_id, stage_name};
 use super::testing::{PREFIX, Rig, START_MS, commit, dir, sha, staged, warnings, written};
-use crate::server::local_cache::testing::Quirk;
+use crate::server::local_cache::testing::{Quirk, TURNS, Turns};
 use crate::server::treefs::locked;
 
 /// Asserts that a created `.part` file holds what was written, in a file of the stage named by its
@@ -406,6 +406,45 @@ fn a_create_whose_journal_line_fails_leaves_nothing() {
     assert_eq!(store.lookup(&out, "a.part"), None);
     assert_eq!(rig.stage_files(), vec!["journal".to_owned()]);
     assert_eq!(locked(&store.table).next_id, 0);
+}
+
+/// Asserts that while a create waits on the stage's volume for its free space (a file system whose
+/// journal commit stalls behind a cache's fills), it does not hold the table: a lookup of a name
+/// and of a directory of the put directory is answered meanwhile, and the create is made once the
+/// volume answers. A create that held the table across the volume's answer held every lookup of
+/// the put directory with it, and so every FUSE reader that took one.
+#[test]
+fn a_lookup_is_answered_while_a_create_waits_on_the_volume() {
+    let mut rig = Rig::new("put-create-waits-on-volume");
+    rig.settings.min_free_bytes = Some(100);
+    let store = rig.open();
+    let out = dir("cas/b/1/n");
+    staged(&store, &out, "a.part", b"hello");
+    let gate = rig.disk.hold_space();
+    let (table_free, looked) = std::thread::scope(|scope| {
+        let creating = scope.spawn(|| store.create(&out, "b.part"));
+        let mut turns = Turns::new(TURNS, "the create asks the volume for its free space");
+        while rig.disk.space_waiting() == 0 {
+            turns.count();
+            std::thread::yield_now();
+        }
+        // Looked at before the volume answers; the lookups are made only if they cannot wait on
+        // the create, so that a create that holds the table fails the test rather than hangs it.
+        let table_free = store.table.try_lock().is_ok();
+        let looked = table_free.then(|| {
+            let size = store.lookup(&out, "a.part").map(|attr| attr.size);
+            (size, store.holds_under("cas/b/1"))
+        });
+        gate.open();
+        let _ = creating.join().unwrap().unwrap();
+        (table_free, looked)
+    });
+    assert!(
+        table_free,
+        "the create held the table while it waited on the volume"
+    );
+    assert_eq!(looked, Some((Some(5), true)));
+    assert_eq!(store.lookup(&out, "b.part").map(|attr| attr.size), Some(0));
 }
 
 /// Asserts that a list gives the names of the one directory asked for, staged and committed, in
