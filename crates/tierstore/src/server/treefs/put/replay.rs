@@ -316,6 +316,8 @@ impl StagedStore {
             while_rewriting: Mutex::new(None),
             #[cfg(test)]
             while_making_room: Mutex::new(None),
+            #[cfg(test)]
+            while_staging: Mutex::new(None),
         };
         Ok((store, replayed))
     }

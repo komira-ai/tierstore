@@ -5,8 +5,9 @@
 //! - **Staged files.** Each holds a fixed lease of one staged file (never on the manager's list:
 //!   a staged file is never let go of, only its commit, its unlink or the stage TTL ends it), kept
 //!   in its body, so that the take of the file out of the table releases it with atomics alone. A
-//!   create charges it with the lock `table` held, after its other checks and before any file or
-//!   journal line is made ([`Manager::try_reserve`], which takes no lock and runs no callback); at
+//!   create charges it with no lock of the store held, after its first checks and before its
+//!   number is taken and its file or journal line made ([`Manager::try_reserve`], which takes no
+//!   lock and runs no callback), and a create refused after it lets the lease go; at
 //!   the budget it is refused with [`PutError::Budget`] (`EDQUOT`), whose text names the budget,
 //!   what is held and what was needed. A start charges every staged file it opens again, whatever
 //!   the budget (the files exist), and says so when they are more than it. A handle a successor
@@ -135,7 +136,7 @@ pub(super) fn say_if_over(limits: &Manager) {
 }
 
 impl StagedStore {
-    /// The lease of one new staged file, charged within the budget, with the lock `table` held.
+    /// The lease of one new staged file, charged within the budget; it takes no lock of the store.
     ///
     /// # Errors
     /// [`PutError::Budget`]: the store holds its budget of staged files.
