@@ -150,8 +150,9 @@ IOWeight=1000
 # never exceeds its parent's: system-tierstore.slice must carry both instances' floors, which the
 # deb and rpm packages' drop-in does (packaging/system-tierstore.slice.d/10-resources.conf) and this
 # package places none of, so a host of this package gives the slice the same in a drop-in of its
-# own; and system.slice, the host's, must carry that sum beside its other units' floors. The unit sets no MemoryMax= or MemoryHigh=: a cap would end
-# or stall the process every job's mount and reads go through.
+# own; and system.slice, the host's, must carry that sum beside its other units' floors. The unit
+# sets no MemoryMax= or MemoryHigh=: a cap would end or stall the process every job's mount and
+# reads go through.
 MemoryMin=4813M
 UMask=0077
 NoNewPrivileges=yes

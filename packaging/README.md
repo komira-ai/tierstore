@@ -1195,32 +1195,11 @@ runs `daemon-reload` only, and keeps the account and `/etc/tierstore`.
 systemd runs the instances of a template in a slice of the template's name, so `tierstore@a` and
 `tierstore@b` run in `system-tierstore.slice`. The template's own `CPUWeight=1000` weighs the two
 instances against each other inside that slice; the packages also install
-`/usr/lib/systemd/system/system-tierstore.slice.d/10-resources.conf`
-(`system-tierstore.slice.d/10-resources.conf` here), the one file of the package that sets the
-slice's resources, in a `[Slice]` section: `CPUWeight=1000`, which weighs the slice against the
-other units of `system.slice`, the job agent and its jobs among them, and `MemoryMin=9626M`, the
-memory floor of both instances, which both run during a hand-over.
-
-The floor is there for a build node, whose jobs run with no memory cap and have the host's swap
-as their margin. Under reclaim, the kernel takes nothing of a unit's memory below its floor while
-it finds other memory to take, so the jobs' pages go to swap and the memory tierstore serves them
-from stays resident. The template's `MemoryMin=4813M` is what one instance must keep, with no
-margin: 2765M (2.7 GiB) of anonymous memory, the most the instances held on six build nodes
-(`memory.stat` anon of their cgroups, 2.5 to 2.7 GiB each), and 2048M of page cache, the tree lists
-the process keeps mapped, which every lookup in a build's tree reads (`fs.tree_list_ram_bytes` as
-the build nodes set it, the budget the process holds them to; `tierstore_fs_tree_list_mapped_bytes`
-says how much it maps). The rest of the process's page cache is of its cache files, which a read
-the kernel's cache misses reads again from the cache's own disk, and the copy of a file that a job
-reads hot is the mount's, charged to the job's cgroup, which no floor of tierstore's can keep. The
-slice's floor is twice the template's. A floor is not a limit: memory under it that tierstore does
-not use is not held from anyone, and no file of the package sets `MemoryMax=` or `MemoryHigh=`.
-A unit's floor holds only as far as its parents' do, so the floor protects tierstore once
-`system.slice`'s `MemoryMin=`, which is the host's, covers this slice's beside the floors of its
-other units. A floor does not decide which process a host that runs out of memory and swap ends;
-the `OOMScoreAdjust=` a host gives the units does. hostkeeper's package places no slice drop-in,
-so a host of it gives the slice the same values in a drop-in of its own.
-
-A drop-in of the host's of another name in `/etc/systemd/system/system-tierstore.slice.d/` is read
+`/usr/lib/systemd/system/system-tierstore.slice.d/10-resources.conf` (`system-tierstore.slice.d/10-resources.conf` here), the one file of the package that sets the
+slice's resources: `CPUWeight=1000`, which weighs the slice against the other units of `system.slice`, the job agent and its jobs among them, and `MemoryMin=9626M`,
+twice the template's memory floor, since both instances run during a hand-over. The floor is for a build node, whose jobs have no memory cap and the host's swap as their
+margin; the template's comment says how its 4813M was found (anonymous memory measured on build nodes, and `fs.tree_list_ram_bytes`). It is not a limit, and holds only
+once `system.slice`'s own `MemoryMin=`, the host's, covers it. A drop-in of the host's of another name in `/etc/systemd/system/system-tierstore.slice.d/` is read
 beside it; one named `10-resources.conf` there replaces it.
 
 #### Files placed by hand before the package

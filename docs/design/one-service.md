@@ -309,11 +309,8 @@ FileDescriptorStorePreserve=restart
   (and the jobs in it) among them, so that on a busy cache node the jobs wait and not their mounts and reads. Shares, not
   limits: an idle host gives the jobs every cycle the process does not use. `IOWeight=` acts where the device's IO
   controller honours `io.weight` (BFQ or io.cost).
-- `MemoryMin=4813M`: a floor, not a limit: under reclaim the kernel takes none of the process's memory below it while it
-  finds other memory to take, so on a build node, whose jobs have no memory cap and the host's swap as their margin, the
-  jobs' pages go to swap and not the process's. It is the process's anonymous memory and the tree lists it keeps mapped
-  (`packaging/README.md`, "The slice's CPU weight and memory floor", says how each part was found); the slice of the
-  instances has twice it.
+- `MemoryMin=4813M`: a memory floor, not a limit, for build nodes whose jobs have no memory cap; the template's comment
+  says what it is made of, and the slice of the instances has twice it.
 - The runtime directory keeps the name `/run/tierstore-fs`, so a process of the new layout reads the state a `tierstore fs`
   process left there (section 4.2), and `/run/tierstore` is the mount point's parent, as today.
 - The job runtime's unit orders itself after the mount by `After=` and `Wants=` on `tierstore@a.service tierstore@b.service`

@@ -347,7 +347,7 @@ archive.
   `/usr/libexec/tierstore/tierstore` (0755),
   `/usr/lib/systemd/system/system-tierstore.slice.d/10-resources.conf` (from
   `packaging/system-tierstore.slice.d/`: `CPUWeight=1000` for the slice of the template's
-  instances, and `MemoryMin=` twice the template's, the memory floor of both instances), `/usr/lib/systemd/system/tierstore@.service` (from
+  instances, and its memory floor, `MemoryMin=` twice the template's), `/usr/lib/systemd/system/tierstore@.service` (from
   `packaging/tierstore@.service`, the a/b slot template of the update hook: the instances
   `tierstore@a` and `tierstore@b` have no start condition (a start's turn leaves one serving) and
   check the configuration file with `--check-config` before they serve, and it
