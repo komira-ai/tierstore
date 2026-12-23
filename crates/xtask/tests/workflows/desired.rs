@@ -1,16 +1,19 @@
 //! The two ways the desired version of tierstore is set on the hostkeeper coordinator, by its
 //! targets, once `cargo xtask release desired` has found the release's `.deb`s in the testing
 //! suite with the digests of its `SHA256SUMS`, each waiting for the fleet to converge on it: the
-//! deploy of `release.yml` (its jobs `deploy-check`, `deploy` and `deploy-mac`, as soon as the
-//! release is in the suite `testing`), and `hostkeeper-desired.yml`, by hand.
+//! deploy of `release.yml` (its jobs `deploy-check`, `deploy`, `deploy-linux-build` and
+//! `deploy-mac`, as soon as the release is in the suite `testing`), and `hostkeeper-desired.yml`,
+//! by hand.
 //!
 //! [`desired_problems`] refuses `hostkeeper-desired.yml` when:
 //! - anything but `workflow_dispatch` starts it, or the dispatch's inputs are not the one required
 //!   string `version` (a release is deployed by release.yml; this run is a rollback by hand);
 //! - its concurrency is not [`GROUP`] with `cancel-in-progress: false` (no run is cancelled);
-//! - its jobs are not `check`, `set-desired` and `set-desired-mac`; `check`'s `if:` is not [`DESIRED_IF`] (the
-//!   repository variable is the gate, at the job level, and only `main` runs it) or the `if:` of
-//!   `set-desired` is not [`SET_IF`] (the same gate, and `check` said `set=true`);
+//! - its jobs are not `check`, `set-desired`, `set-desired-linux-build` and `set-desired-mac`;
+//!   `check`'s `if:` is not [`DESIRED_IF`] (the repository variable is the gate, at the job level,
+//!   and only `main` runs it), the `if:` of `set-desired` and `set-desired-mac` is not [`SET_IF`]
+//!   (the same gate, and `check` said `set=true`), or that of `set-desired-linux-build` is not
+//!   [`SET_LINUX_BUILD_IF`] (that, and `set-desired` succeeded);
 //! - `check` needs a job, holds other than `contents: read`, does not run [`check_command`] as
 //!   its step `desired` with `VERSION` read from the input, or does not hand on that step's
 //!   outputs ([`OUTPUTS`]).
@@ -29,20 +32,30 @@
 //! - `set-desired-mac` is `set-desired` for the host group [`MAC_HOST_GROUP`], with the same
 //!   `targets`: the coordinator keeps one release per version, whatever the host group, and
 //!   refuses the version set again with other targets (`release_exists`), so the second of two
-//!   calls with different targets never sets its group.
+//!   calls with different targets never sets its group;
+//! - `set-desired-linux-build` is `set-desired` for the host group [`LINUX_BUILD_HOST_GROUP`],
+//!   with the same `targets`, needing `check` and `set-desired` ([`SET_LINUX_BUILD_NEEDS`]): the
+//!   Linux build servers are set once the first group converged on the version.
 //!
-//! [`deploy_problems`] holds the deploy of `release.yml` to the same: `deploy-check` is `check`
-//! for the release the run published ([`deploy_command`]: `--version` from the plan's tag and
+//! In both files, a job's `if:` reads `needs.<job>` only for a job in its `needs`
+//! ([`unlisted_needs_problems`]): GitHub gives a job the results and outputs of the jobs it needs
+//! and of no other, so a condition on another job's result is never true and the job never runs.
+//!
+//! [`deploy_problems`] holds the deploy of `release.yml` to the same: `deploy-check` is `check` for
+//! the release the run published ([`deploy_command`]: `--version` from the plan's tag and
 //! `--skip-superseded`, so a release a newer one superseded is not set), after the suite `testing`
 //! lists it ([`DEPLOY_CHECK_IF`], needing the plan and the three attempts of `testing-apt-write`),
-//! and `deploy` and `deploy-mac` are `set-desired` and `set-desired-mac` with the targets
-//! `deploy-check` hands on. Each also needs a black-box test of the release on the farm
-//! (mac-check.yml, held by [`super::mac_check`]) and runs only when it passed, so a failed or
-//! skipped test sends its hosts nothing: `deploy` needs `check-linux`, the suite of the release's
-//! .deb, and runs under [`DEPLOY_IF`]; `deploy-mac` needs `check-mac`, the test of the macOS
-//! build, and runs under [`DEPLOY_MAC_IF`]. Neither waits for the other's test, and nothing else
-//! waits for either test ([`WAITS_FOR`]). Nothing else of the release (the install checks, the
-//! lab, the promotion) is in their `needs`: none of them holds the deploy.
+//! and `deploy`, `deploy-linux-build` and `deploy-mac` are `set-desired`, `set-desired-linux-build`
+//! and `set-desired-mac` with the targets `deploy-check` hands on. Each also needs a black-box test
+//! of the release on the farm (mac-check.yml, held by [`super::mac_check`]) and runs only when it
+//! passed, so a failed or skipped test sends its hosts nothing: `deploy` needs `check-linux`, the
+//! suite of the release's .deb, and runs under [`DEPLOY_IF`]; `deploy-mac` needs `check-mac`, the
+//! test of the macOS build, and runs under [`DEPLOY_MAC_IF`]. Neither waits for the other's test,
+//! and nothing else waits for either test ([`WAITS_FOR`]). `deploy-linux-build` needs `deploy` and
+//! `deploy-check` ([`DEPLOY_LINUX_BUILD_NEEDS`]) and runs under [`DEPLOY_LINUX_BUILD_IF`], only
+//! once `deploy` succeeded, so the suite of the release's .deb holds it too. Nothing else of the
+//! release (the install checks, the lab, the promotion) is in their `needs`: none of them holds the
+//! deploy.
 //!
 //! [`coordinator_problems`] refuses a workflow that reads a coordinator setting other than
 //! hostkeeper's two variables ([`COORDINATOR_VARS`]) and the tailnet's name, or that names
@@ -51,7 +64,7 @@
 
 use super::farm::APT_FLOOR;
 use super::hostkeeper::{at, steps};
-use super::lint::{entries, entry, names};
+use super::lint::{Allowed, entries, entry, names};
 use super::yaml::{self, Node};
 
 /// The workflow's file.
@@ -94,6 +107,15 @@ pub const DEPLOY_MAC_IF: &str = "${{ !cancelled() && github.ref == 'refs/heads/m
 /// What `deploy-mac` waits for: the test of the macOS build, and `deploy-check`.
 pub const DEPLOY_MAC_NEEDS: [&str; 2] = ["check-mac", "deploy-check"];
 
+/// The `if:` of release.yml's `deploy-linux-build`: that of `deploy` with `deploy` itself in
+/// place of the Linux suite passed. `deploy` runs only when `check-linux` passed, so a failed or
+/// skipped suite, or a failed `deploy`, sends no Linux build server the release; the condition
+/// cannot read `check-linux`, which is not in its `needs`.
+pub const DEPLOY_LINUX_BUILD_IF: &str = "${{ !cancelled() && github.ref == 'refs/heads/main' && vars.TIERSTORE_SETS_DESIRED == 'true' && needs.deploy-check.outputs.set == 'true' && needs.deploy.result == 'success' }}";
+
+/// What `deploy-linux-build` waits for: `deploy`, and `deploy-check`, whose outputs it sends.
+pub const DEPLOY_LINUX_BUILD_NEEDS: [&str; 2] = ["deploy", "deploy-check"];
+
 /// Each black-box test of release.yml that holds a deploy, with the one job that waits for it.
 pub const WAITS_FOR: [(&str, &str); 2] = [
     (super::mac_check::LINUX_CALLER, "deploy"),
@@ -110,6 +132,12 @@ pub fn deploy_command() -> String {
 
 /// The `if:` of `set-desired`: the gate again, and `check` chose a release.
 pub const SET_IF: &str = "${{ github.ref == 'refs/heads/main' && vars.TIERSTORE_SETS_DESIRED == 'true' && needs.check.outputs.set == 'true' }}";
+
+/// The `if:` of `set-desired-linux-build`: that of `set-desired`, and `set-desired` succeeded.
+pub const SET_LINUX_BUILD_IF: &str = "${{ github.ref == 'refs/heads/main' && vars.TIERSTORE_SETS_DESIRED == 'true' && needs.check.outputs.set == 'true' && needs.set-desired.result == 'success' }}";
+
+/// What `set-desired-linux-build` waits for: `check`, whose outputs it sends, and `set-desired`.
+pub const SET_LINUX_BUILD_NEEDS: [&str; 2] = ["check", "set-desired"];
 
 /// The command of the step `desired` of `check`, with the lab's hostkeeper floor.
 pub fn check_command() -> String {
@@ -134,10 +162,15 @@ pub const CLIENT_COMMIT: &str = "30141591c292d8881ce5bc16c9d0b3ba7fcfdca1";
 /// The hostkeeper release of [`CLIENT_COMMIT`], whose hkctl makes the call.
 pub const CLIENT_RELEASE: &str = "0.1.317";
 
-/// The host group the version is set in and waited on: the six Linux build nodes. Naming it makes
+/// The host group the version is set in and waited on first: the six old Linux build nodes. Naming it makes
 /// the call a deployment to one group (hostkeeper's hostgroups design, section 2.1), not to each
 /// group that lists tierstore.
 pub const HOST_GROUP: &str = "all-in-one";
+
+/// The host group of the Linux build servers, which run every Linux job, to which the same
+/// version and the same targets are set once [`HOST_GROUP`] converged (`set-desired-linux-build`,
+/// `deploy-linux-build`).
+pub const LINUX_BUILD_HOST_GROUP: &str = "linux-build";
 
 /// The host group of the Macs, to which the same version and the same targets are set a second
 /// time (`set-desired-mac`).
@@ -157,6 +190,48 @@ pub const TAILNET_COORDINATOR: &str = "HOSTKEEPER_TAILNET_COORDINATOR";
 
 /// The word of a workflow that names the farm coordinator's verb.
 pub const DEPLOY_FARM: &str = "deploy-farm";
+
+/// The write scopes of the calls of hostkeeper's workflow, beside [`super::lint::WRITE_ALLOWED`]:
+/// `id-token`, the token the hostkeeper coordinator admits (and the tailnet's federated identity
+/// exchanges for a node), held by each call by hand and in the deploy, under its exact `if:`.
+pub const WRITE_ALLOWED: &[Allowed] = &[
+    Allowed {
+        file: "hostkeeper-desired.yml",
+        job: "set-desired",
+        scope: "id-token",
+        condition: SET_IF,
+    },
+    Allowed {
+        file: "hostkeeper-desired.yml",
+        job: "set-desired-linux-build",
+        scope: "id-token",
+        condition: SET_LINUX_BUILD_IF,
+    },
+    Allowed {
+        file: "hostkeeper-desired.yml",
+        job: "set-desired-mac",
+        scope: "id-token",
+        condition: SET_IF,
+    },
+    Allowed {
+        file: "release.yml",
+        job: "deploy",
+        scope: "id-token",
+        condition: DEPLOY_IF,
+    },
+    Allowed {
+        file: "release.yml",
+        job: "deploy-linux-build",
+        scope: "id-token",
+        condition: DEPLOY_LINUX_BUILD_IF,
+    },
+    Allowed {
+        file: "release.yml",
+        job: "deploy-mac",
+        scope: "id-token",
+        condition: DEPLOY_MAC_IF,
+    },
+];
 
 /// The job `name` of `jobs`.
 fn job<'a>(jobs: &'a [(Node, Node)], name: &str) -> Option<&'a Node> {
@@ -227,14 +302,22 @@ pub fn desired_problems(text: &str) -> Vec<String> {
     let jobs = entry(&doc, "jobs").map_or(&[][..], entries);
     let mut found: Vec<&str> = jobs.iter().filter_map(|(k, _)| k.as_str()).collect();
     found.sort_unstable();
-    if found != ["check", "set-desired", "set-desired-mac"] {
+    if found
+        != [
+            "check",
+            "set-desired",
+            "set-desired-linux-build",
+            "set-desired-mac",
+        ]
+    {
         problems.push(format!(
-            "jobs are {found:?}, not check, set-desired and set-desired-mac"
+            "jobs are {found:?}, not check, set-desired, set-desired-linux-build and set-desired-mac"
         ));
     }
     for (name, want) in [
         ("check", DESIRED_IF),
         ("set-desired", SET_IF),
+        ("set-desired-linux-build", SET_LINUX_BUILD_IF),
         ("set-desired-mac", SET_IF),
     ] {
         let condition = job(jobs, name).and_then(|j| at(j, &["if"]));
@@ -249,30 +332,37 @@ pub fn desired_problems(text: &str) -> Vec<String> {
         &check_command(),
         &[("VERSION", "${{ inputs.version }}")],
     ));
-    for (name, group) in [
-        ("set-desired", HOST_GROUP),
-        ("set-desired-mac", MAC_HOST_GROUP),
+    for (name, group, needs) in [
+        ("set-desired", HOST_GROUP, &["check"][..]),
+        (
+            "set-desired-linux-build",
+            LINUX_BUILD_HOST_GROUP,
+            &SET_LINUX_BUILD_NEEDS[..],
+        ),
+        ("set-desired-mac", MAC_HOST_GROUP, &["check"][..]),
     ] {
         problems.extend(set_desired_problems(
             text,
-            (name, &["check"]),
+            (name, needs),
             "check",
             group,
             job(jobs, name),
         ));
     }
+    problems.extend(unlisted_needs_problems(jobs));
     problems
 }
 
 /// One line per way the deploy of `release.yml` (`doc`, from `text`) is not `check`,
-/// `set-desired` and `set-desired-mac` for the release the run published, after the suite
-/// `testing` lists it.
+/// `set-desired`, `set-desired-linux-build` and `set-desired-mac` for the release the run
+/// published, after the suite `testing` lists it.
 pub fn deploy_problems(doc: &Node, text: &str) -> Vec<String> {
     let jobs = entry(doc, "jobs").map_or(&[][..], entries);
     let mut problems = Vec::new();
     for (name, want) in [
         ("deploy-check", DEPLOY_CHECK_IF),
         ("deploy", DEPLOY_IF),
+        ("deploy-linux-build", DEPLOY_LINUX_BUILD_IF),
         ("deploy-mac", DEPLOY_MAC_IF),
     ] {
         let condition = job(jobs, name).and_then(|j| at(j, &["if"]));
@@ -293,6 +383,11 @@ pub fn deploy_problems(doc: &Node, text: &str) -> Vec<String> {
     }
     for (name, group, needs) in [
         ("deploy", HOST_GROUP, &DEPLOY_NEEDS[..]),
+        (
+            "deploy-linux-build",
+            LINUX_BUILD_HOST_GROUP,
+            &DEPLOY_LINUX_BUILD_NEEDS[..],
+        ),
         ("deploy-mac", MAC_HOST_GROUP, &DEPLOY_MAC_NEEDS[..]),
     ] {
         problems.extend(set_desired_problems(
@@ -304,14 +399,18 @@ pub fn deploy_problems(doc: &Node, text: &str) -> Vec<String> {
         ));
     }
     // Nothing but the report waits for the deploy: a job of the release that needed it would
-    // tie the release's checks or promotion to the fleet. Each test of `WAITS_FOR` is waited for by
-    // its one deploy: `deploy` alone waits for `check-linux`, `deploy-mac` alone for `check-mac`.
+    // tie the release's checks or promotion to the fleet; the deploy's own jobs wait for
+    // `deploy-check`, and `deploy-linux-build` for `deploy`. Each test of `WAITS_FOR` is waited
+    // for by its one deploy: `deploy` alone waits for `check-linux`, `deploy-mac` alone for
+    // `check-mac`.
     for (name, job) in jobs {
         let name = name.as_str().unwrap_or_default();
         let waits = names(entry(job, "needs"));
-        for deploy in ["deploy-check", "deploy", "deploy-mac"] {
+        for deploy in ["deploy-check", "deploy", "deploy-linux-build", "deploy-mac"] {
             let allowed = name == "red"
-                || (deploy == "deploy-check" && (name == "deploy" || name == "deploy-mac"));
+                || (deploy == "deploy-check"
+                    && ["deploy", "deploy-linux-build", "deploy-mac"].contains(&name))
+                || (deploy == "deploy" && name == "deploy-linux-build");
             if !allowed && waits.iter().any(|w| w == deploy) {
                 problems.push(format!(
                     "{name}: needs {deploy}; only the deploy and red wait for it"
@@ -325,6 +424,31 @@ pub fn deploy_problems(doc: &Node, text: &str) -> Vec<String> {
         }
     }
     problems.extend(super::mac_check::caller_problems(jobs));
+    problems.extend(unlisted_needs_problems(jobs));
+    problems
+}
+
+/// One line per job of `jobs` whose `if:` reads `needs.<job>` for a job not in its `needs`: GitHub
+/// gives a job's expressions the jobs it needs and no other, so such a read is always empty and a
+/// condition on it (`needs.<job>.result == 'success'`) is never true.
+pub fn unlisted_needs_problems(jobs: &[(Node, Node)]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (name, job) in jobs {
+        let name = name.as_str().unwrap_or_default();
+        let waits = names(entry(job, "needs"));
+        let condition = at(job, &["if"]).unwrap_or_default();
+        for read in condition.split("needs.").skip(1) {
+            let read: String = read
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            if !waits.contains(&read) {
+                problems.push(format!(
+                    "{name}: `if` reads needs.{read}, which is not in its needs {waits:?}"
+                ));
+            }
+        }
+    }
     problems
 }
 
@@ -422,8 +546,9 @@ pub fn with_wanted() -> Vec<(&'static str, String)> {
 }
 
 /// One line per way the job `name` (`set-desired` or `deploy` for [`HOST_GROUP`],
+/// `set-desired-linux-build` or `deploy-linux-build` for [`LINUX_BUILD_HOST_GROUP`],
 /// `set-desired-mac` or `deploy-mac` for [`MAC_HOST_GROUP`]) is not hostkeeper's workflow, called
-/// with the release the job `check` handed on, and needing that job alone.
+/// with the release the job `check` handed on, and needing exactly the jobs `wanted`.
 fn set_desired_problems(
     text: &str,
     (name, wanted): (&str, &[&str]),
