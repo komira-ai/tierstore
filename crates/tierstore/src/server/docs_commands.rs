@@ -14,7 +14,8 @@ use super::{Doc, parse, read_docs};
 
 /// The verbs of the binary: those clap parses ([`crate::server::cli::commands`], each by the
 /// program name it is parsed under) and those read by hand (`fs`, `command-helper`,
-/// `update-hook`, `config-hook`).
+/// `update-hook`, `config-hook`), and `cache-volume`, the verb of the cache volume's unit, which
+/// Linux alone has and the pages name for every platform.
 fn verbs() -> BTreeSet<String> {
     let mut verbs: BTreeSet<String> = crate::server::cli::commands()
         .iter()
@@ -22,6 +23,7 @@ fn verbs() -> BTreeSet<String> {
         .map(str::to_owned)
         .collect();
     verbs.insert(crate::server::verbs::FS.to_owned());
+    verbs.insert(crate::server::verbs::CACHE_VOLUME.to_owned());
     verbs.insert(crate::server::treefs::command_helper::VERB.to_owned());
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     verbs.extend(

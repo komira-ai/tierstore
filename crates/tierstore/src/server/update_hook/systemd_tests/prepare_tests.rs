@@ -192,7 +192,8 @@ fn a_directory_as_the_hot_tier_is_a_restart() {
 }
 
 /// Asserts that a first install, which hands nothing over, is not judged by its hot tier: the
-/// configuration is not read, so a directory there changes nothing.
+/// configuration is not read for its shape (only for a cache volume, `first_install_tests.rs`), so
+/// a directory there changes nothing.
 #[test]
 fn a_first_install_with_a_directory_as_the_hot_tier_records_no_mode() {
     let fake = SystemdFake::installed();

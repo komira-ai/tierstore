@@ -18,11 +18,14 @@
 //! tierstore outbox list [--conflicts | --fenced] [--config <node file>]
 //! tierstore outbox drop <seq> [--config <node file>]
 //! tierstore command-helper
+//! tierstore cache-volume --config <file>
 //! ```
 //!
 //! `command-helper` is the node's own, not an operator's: the process that runs the commands of
 //! the mount of the `fs` interface for a node on macOS (`treefs/nfs/helper.rs`), reading requests
-//! on its standard input until it ends.
+//! on its standard input until it ends. `cache-volume` ([`cache_volume`], Linux) is the node's too:
+//! the root unit of the Debian and RPM packages that makes or takes the file system of the cache
+//! directory (`[local_cache.volume]`) before an instance starts.
 //!
 //! `attachments` ([`attachments`]) lists the attachments of the virtual build file system, asking
 //! the control socket of the `fs` interface of the node's file; it serves nothing. `fs` ([`fs`]) is
@@ -34,6 +37,8 @@
 //! without `--apply` they check and print what they would write, and write nothing.
 
 mod attachments;
+#[cfg(target_os = "linux")]
+mod cache_volume;
 mod entries;
 mod format_epoch;
 mod fs;
@@ -81,6 +86,10 @@ pub(super) const ENTRIES: &str = "entries";
 pub(super) const ATTACHMENTS: &str = "attachments";
 /// The name of the verb that was the virtual build file system's process, and now says it is gone.
 pub(super) const FS: &str = "fs";
+/// The verb of the cache volume's unit (Linux alone; the pages' check of the commands names it on
+/// every platform).
+#[cfg(any(test, target_os = "linux"))]
+pub(super) const CACHE_VOLUME: &str = "cache-volume";
 
 /// Why a verb did not do what it was asked.
 #[derive(Debug, thiserror::Error)]
@@ -306,6 +315,8 @@ pub(super) fn answer(args: &[OsString]) -> Option<ExitCode> {
         Some(ATTACHMENTS) => Some(attachments::run(args, &mut out, &mut err)),
         Some(FS) => Some(fs::run(args, &mut out, &mut err)),
         Some(command_helper::VERB) => Some(command_helper::main()),
+        #[cfg(target_os = "linux")]
+        Some(cache_volume::VERB) => Some(cache_volume::run(args, &mut out, &mut err)),
         Some(gc_legacy::VERB) => Some(gc_legacy::run(args, &mut out, &mut err)),
         Some(stub_backfill::VERB) => Some(stub_backfill::run(args, &mut out, &mut err)),
         Some(tree::VERB) => Some(tree::run(args, &mut out, &mut err)),

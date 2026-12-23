@@ -348,8 +348,12 @@ archive.
   `packaging/tierstore@.service`, the a/b slot template of the update hook: the instances
   `tierstore@a` and `tierstore@b` have no start condition (a start's turn leaves one serving) and
   check the configuration file with `--check-config` before they serve, and it
-  has `StateDirectory=tierstore` and `[Install] WantedBy=multi-user.target`, and wants and starts
-  after `tierstore-guard.service`), `/usr/lib/systemd/system/tierstore-guard.service` (from
+  has `StateDirectory=tierstore` and `[Install] WantedBy=multi-user.target`, wants and starts
+  after `tierstore-guard.service`, requires and starts after `tierstore-cache-volume.service`, and
+  starts before `js-agent-crun.service`), `/usr/lib/systemd/system/tierstore-cache-volume.service`
+  (from `packaging/tierstore-cache-volume.service`: a oneshot run as root that makes or takes the
+  file system of `[local_cache.volume]` and the cache directory on it, and is skipped on a host
+  without `/etc/tierstore/config.toml`), `/usr/lib/systemd/system/tierstore-guard.service` (from
   `packaging/tierstore-guard.service`: a oneshot that loads `/etc/tierstore/guard.nft`, which a
   separate package places, and is skipped on a host without that file),
   `/usr/lib/sysusers.d/tierstore.conf` (from `packaging/`), the example

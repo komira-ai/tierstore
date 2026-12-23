@@ -1,7 +1,8 @@
 //! The example unit of the `tierstore` binary (`packaging`) against the binary: the command line
 //! parses as the binary parses it and names an example file the binary's loader takes, no secret
 //! is on it or in that file, the stop timeout covers the drain, nothing starts the unit by
-//! itself, and it runs as the account that the sysusers.d entry makes. The files of the update
+//! itself, and it runs as the account that the sysusers.d entry makes; and the start check of the
+//! deb and rpm template refuses a cache volume its unit cannot make. The files of the update
 //! hook (`packaging/hostkeeper/units`) are checked in `packaging_hostkeeper.rs`.
 
 #![allow(
@@ -11,11 +12,14 @@
 )]
 
 use std::collections::BTreeSet;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 use clap::Parser;
 use tierstore::server::cli::{Args, Cli};
+use tierstore_testkit::dir::TestDir;
 
 #[path = "packaging/secrets.rs"]
 mod secrets;
@@ -248,4 +252,51 @@ fn the_unit_is_hardened() {
     for (key, want) in wanted {
         assert_eq!(value(&unit, key), want, "{key}");
     }
+}
+
+/// Asserts that `tierstore --config <file> --check-config`, the start check of the template
+/// (`ExecStartPre=`), refuses a cache node's file whose `[local_cache.volume]` names an image with
+/// no size, with exit status 2 and the key named on standard error, and takes the same file with
+/// the size given: so an instance never starts on a file whose cache volume's unit cannot make
+/// its image.
+#[test]
+fn the_start_check_refuses_a_cache_volume_image_with_no_size() {
+    let dir = TestDir::under(std::env::temp_dir(), "pk-volume");
+    let key = dir.path().join("access.key");
+    std::fs::write(&key, "AKIDVOLUME\nsecretvolume\n").unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mount = dir.path().join("volume");
+    let cache = mount.join("kbf-cas");
+    std::fs::create_dir_all(&cache).unwrap();
+    let image = dir.path().join("volume.img");
+    let file = dir.path().join("config.toml");
+    let check = |size: &str| {
+        let text = format!(
+            "[[interface]]\ntype = \"s3\"\nparams = {{ addresses = [\"127.0.0.1:0\"] }}\n\n\
+             [server]\nproxy_id = \"c1\"\nbucket = \"cas\"\naccess_key_file = {key:?}\n\n\
+             [local_cache]\npath = {cache:?}\nbudget = \"1MiB\"\nfree_floor = 0\n\n\
+             [local_cache.volume]\nmount = {mount:?}\nimage = {image:?}\n{size}\n\
+             [cold_store]\nkind = \"memory\"\n\n[[policy]]\nprefix = \"cas/\"\ncache = true\n"
+        );
+        std::fs::write(&file, text).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_tierstore"))
+            .env_clear()
+            .arg("--config")
+            .arg(&file)
+            .arg("--check-config")
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (status, stderr) = check("");
+    assert_eq!(status, Some(2), "{stderr}");
+    assert!(
+        stderr.contains("local_cache.volume.size: it is needed"),
+        "{stderr}"
+    );
+    let (status, stderr) = check("size = \"210GiB\"");
+    assert_eq!((status, stderr.as_str()), (Some(0), ""));
 }

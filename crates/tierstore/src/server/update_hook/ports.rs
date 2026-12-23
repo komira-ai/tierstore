@@ -1,8 +1,8 @@
 //! What the steps do to the machine, as ports: the two systemd instances of the service's
 //! template and their start markers (and, only looked at, those of the earlier second template),
 //! the launchd job, the instances' HTTP answers and the control socket of the one that serves, the
-//! node's mount provider and its mount, what the host says of itself, the clock and the state
-//! directory.
+//! node's mount provider and its mount, what the host says of itself, the programs and files a
+//! first install looks for, the clock and the state directory.
 //!
 //! Each port is a small trait; the steps take a [`SystemdPorts`] or a [`LaunchdPorts`] and never
 //! reach for the machine themselves. Tests keep the machine's world in a fake. Nothing here reads
@@ -361,6 +361,24 @@ pub trait Host {
     fn remove_binary(&self) -> Result<(), PortError>;
 }
 
+/// What a first install looks for on the host before it goes on: the programs the units of the
+/// package run, and the files that say a unit will run one.
+pub trait Lookup {
+    /// The path of the program `name` in the first directory of
+    /// [`PROGRAM_DIRS`](super::machine::PROGRAM_DIRS) that has a file of that name (a link to
+    /// one counts); `None` when none has it.
+    ///
+    /// # Errors
+    /// A directory cannot be looked in.
+    fn program(&self, name: &str) -> Result<Option<PathBuf>, PortError>;
+
+    /// Whether anything is at `path` (a link is not followed).
+    ///
+    /// # Errors
+    /// The look-up fails any way but finding nothing.
+    fn exists(&self, path: &Path) -> Result<bool, PortError>;
+}
+
 /// Time, and waiting for it to pass.
 pub trait Clock {
     /// Milliseconds on a monotonic clock.
@@ -551,6 +569,8 @@ pub struct SystemdPorts<'a> {
     pub instances: &'a dyn Instances,
     /// The host.
     pub host: &'a dyn Host,
+    /// The programs and files a first install looks for.
+    pub lookup: &'a dyn Lookup,
     /// The node's mount provider and its mount.
     pub provider: &'a dyn MountProvider,
     /// Time.

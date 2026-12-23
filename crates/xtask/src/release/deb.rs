@@ -12,6 +12,7 @@
 //! |---|---|---|
 //! | `/usr/libexec/tierstore/tierstore` | 0755 | the binary, the exact bytes given |
 //! | `/usr/lib/systemd/system/tierstore@.service` | 0644 | `packaging/tierstore@.service`, the template of the two instances the update hook alternates between |
+//! | `/usr/lib/systemd/system/tierstore-cache-volume.service` | 0644 | `packaging/tierstore-cache-volume.service`, the cache volume: runs `tierstore cache-volume` as root, which makes or takes the file system of `[local_cache.volume]` and the cache directory on it; skipped on a host without `/etc/tierstore/config.toml` |
 //! | `/usr/lib/systemd/system/tierstore-guard.service` | 0644 | `packaging/tierstore-guard.service`, the nft guard: loads the host's `/etc/tierstore/guard.nft` (placed by another package) and is skipped on a host without it |
 //! | `/usr/lib/sysusers.d/tierstore.conf` | 0644 | `packaging/tierstore.conf`, the account of the unit |
 //! | `/usr/share/doc/tierstore/examples/config.toml` | 0644 | `packaging/config.toml`, an example that nothing reads |
@@ -19,7 +20,10 @@
 //! | `/usr/share/doc/tierstore/THIRD-PARTY-LICENSES.txt` | 0644 | the notice of the crates linked into the binary (`--licenses`) |
 //!
 //! The template wants the guard unit and starts after it; the guard unit is its own unit, so that
-//! a stop of one instance in a hand-over does not delete the guard under the other.
+//! a stop of one instance in a hand-over does not delete the guard under the other. The template
+//! requires the cache volume's unit and starts after it, so that an instance never starts with its
+//! cache on the root file system, and starts before the job agent of a build node
+//! (`Before=js-agent-crun.service`, an order that a host without the agent ignores).
 //!
 //! Nothing in `/etc` is the package's, so it has no conffile: the instances read the host's
 //! `/etc/tierstore/config.toml`, which the package never writes, and a purge removes nothing of the
@@ -77,9 +81,9 @@ pub const DESCRIPTION: [&str; 6] = [
     "New objects are written to the hot tier, copied to the cold tier in the background,",
     "and freed from the hot tier when it fills.",
     "",
-    "The package installs the binary, the systemd unit template tierstore@.service, the unit",
-    "tierstore-guard.service and an example configuration. It starts and enables nothing: write",
-    "/etc/tierstore/config.toml and its keys.",
+    "The package installs the binary, the systemd unit template tierstore@.service, the units",
+    "tierstore-guard.service and tierstore-cache-volume.service, and an example configuration.",
+    "It starts and enables nothing: write /etc/tierstore/config.toml and its keys.",
 ];
 
 /// The unit template, as `packaging/tierstore@.service`.
@@ -87,6 +91,9 @@ pub const UNIT: &str = include_str!("../../../../packaging/tierstore@.service");
 
 /// The nft guard unit, as `packaging/tierstore-guard.service`.
 pub const GUARD_UNIT: &str = include_str!("../../../../packaging/tierstore-guard.service");
+
+/// The cache volume's unit, as `packaging/tierstore-cache-volume.service`.
+pub const VOLUME_UNIT: &str = include_str!("../../../../packaging/tierstore-cache-volume.service");
 
 /// Where the package puts the binary (below the root), the path the template's `ExecStart=`
 /// runs and the update hook finds in a staged version's tree.
@@ -97,6 +104,9 @@ pub const UNIT_PATH: &str = "usr/lib/systemd/system/tierstore@.service";
 
 /// Where the package puts the nft guard unit (below the root).
 pub const GUARD_UNIT_PATH: &str = "usr/lib/systemd/system/tierstore-guard.service";
+
+/// Where the package puts the cache volume's unit (below the root).
+pub const VOLUME_UNIT_PATH: &str = "usr/lib/systemd/system/tierstore-cache-volume.service";
 
 /// Where the package puts the example configuration (below the root).
 pub const EXAMPLE_PATH: &str = "usr/share/doc/tierstore/examples/config.toml";
@@ -170,6 +180,7 @@ pub fn files(binary: &[u8], notice: &[u8]) -> Vec<File> {
         file(BINARY_PATH, 0o755, binary),
         file(UNIT_PATH, 0o644, UNIT.as_bytes()),
         file(GUARD_UNIT_PATH, 0o644, GUARD_UNIT.as_bytes()),
+        file(VOLUME_UNIT_PATH, 0o644, VOLUME_UNIT.as_bytes()),
         file(
             "usr/lib/sysusers.d/tierstore.conf",
             0o644,

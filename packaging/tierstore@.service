@@ -2,8 +2,10 @@
 # packages install it: the template of tierstore@a.service and tierstore@b.service, at
 # /usr/lib/systemd/system/tierstore@.service. %i is the instance's letter. It is the template of
 # hostkeeper's archive package (packaging/hostkeeper/units/tierstore@.service) but for the binary,
-# which is the package's, /usr/libexec/tierstore/tierstore, and the step that puts the archive's
-# binary in place, which this unit has no use for; a test holds the two equal otherwise.
+# which is the package's, /usr/libexec/tierstore/tierstore, the step that puts the archive's
+# binary in place, which this unit has no use for, and the three lines that order it on the cache
+# volume's unit and before the job agent (below), which the archive package has no unit for; a
+# test holds the two equal otherwise.
 # Both instances serve port 9300, and the update hook (`tierstore update-hook`,
 # crates/tierstore/docs/update-hook.md) alternates between them: an update starts the idle one,
 # which takes the listening sockets of the live one over the hand-over socket, and the live one
@@ -32,11 +34,23 @@
 #
 # The hand-over socket lives in the StateDirectory: systemd sets STATE_DIRECTORY for it, and a
 # process that has it and a configuration without `server.handoff_socket` uses
-# /var/lib/tierstore/handoff.sock, so the file need not name it. A path of the configuration on a
-# mount of its own (a directory hot tier, `[local_cache]`) is ordered after its mount by a drop-in
-# of the host's in /etc/systemd/system/tierstore@.service.d/ with RequiresMountsFor=. The package
-# never writes there. A directory hot tier is held by one process at a time: a second instance
-# started beside a serving one is refused with exit status 4 and does not disturb it.
+# /var/lib/tierstore/handoff.sock, so the file need not name it. The cache directory of
+# `[local_cache]` on a volume of its own (`[local_cache.volume]`) is the unit
+# tierstore-cache-volume.service's (packaging/tierstore-cache-volume.service, which the deb and rpm
+# packages install): this unit requires it and starts after it (Requires= and After=), and it makes
+# or takes the volume, mounted in the host's namespace, and the cache directory on it, owned by the
+# account of User=, before an instance starts; a volume it cannot make or take fails it, and so the
+# instance's start, which then never puts the cache on the root file system. No drop-in of the
+# host's is needed for it. Another path of the configuration on a mount of its own (a directory hot
+# tier) is ordered after its mount by a drop-in of the host's in
+# /etc/systemd/system/tierstore@.service.d/ with RequiresMountsFor=; the package never writes there.
+# A directory hot tier is held by one process at a time: a second instance started beside a serving
+# one is refused with exit status 4 and does not disturb it.
+#
+# Before=js-agent-crun.service: on a build node, the job agent starts after the instances, whose
+# mount and cache its jobs read. It is an order only: an order on a unit that is not installed is
+# ignored, so a host without the agent needs nothing of it, and the agent's own start still waits
+# for what it needs.
 #
 # The unit is the one unit of docs/design/one-service.md (section 1.4): what the file system needs
 # to make and keep a FUSE mount is given to it, and every option that gives a service a mount
@@ -91,6 +105,9 @@ After=network-online.target
 Wants=network-online.target
 After=tierstore-guard.service
 Wants=tierstore-guard.service
+Requires=tierstore-cache-volume.service
+After=tierstore-cache-volume.service
+Before=js-agent-crun.service
 StartLimitIntervalSec=0
 
 [Service]

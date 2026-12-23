@@ -1,0 +1,41 @@
+# The cache volume of tierstore, as the deb and rpm packages install it, at
+# /usr/lib/systemd/system/tierstore-cache-volume.service: it makes or takes the file system the cache
+# directory of /etc/tierstore/config.toml is on (`[local_cache.volume]`,
+# crates/tierstore/docs/configuration.md) and makes the cache directory on it, owned by the account
+# tierstore, by running `tierstore cache-volume` as root. The instance template, tierstore@.service,
+# requires this unit and starts after it, so an instance never starts with its cache on the root
+# file system, nor finds its cache directory owned by root; the template's own start check
+# (`--check-config`) refuses a table the unit cannot work from.
+#
+# What a start does (crates/tierstore/src/server/verbs/cache_volume.rs): a file with no
+# `[local_cache.volume]` has nothing to do. A mount at the table's `mount`, of xfs or ext4, is taken
+# as it is (a partition the host mounts itself, say). Otherwise, with `image` and `size`: an image
+# that is not there is made sparse at its size and formatted with mkfs.xfs (once: an image that is
+# there is never resized, formatted again or deleted, and one of another size fails the start), and
+# the image is attached to a loop device with direct I/O (`losetup --direct-io=on`) and mounted at
+# `mount` with noatime. A mount of another file system there, two file systems stacked there, or a
+# missing mount with no image fails the start. Then the cache directory, `local_cache.path`, a
+# directory below the mount, is made owned by tierstore, mode 0750, when it is not there; one owned
+# by tierstore is taken as it is, and one owned by anyone else fails the start, naming it and its
+# owner. The mount's root stays root's.
+#
+# It is a oneshot that stays active (RemainAfterExit=yes): it runs once a boot, at the first start
+# of an instance, and a second start of an instance, or of the other one in a hand-over, does not
+# run it again; run again by hand, it changes nothing. Stopping it unmounts nothing (and stops the
+# instances that require it). It must mount into the host's namespace, where the instances and the
+# jobs see the mount: so it runs as root, and sets no option that gives a service a mount namespace
+# of its own (ProtectSystem=, PrivateTmp=, PrivateMounts=, the path options and the rest of
+# docs/design/one-service.md section 2.2). A host without /etc/tierstore/config.toml skips it
+# (ConditionPathExists=), which does not stop an instance from starting (it has no file to start
+# from either). It has no [Install] section: the package enables nothing, and an instance that
+# starts starts it.
+[Unit]
+Description=cache volume of tierstore ([local_cache.volume] of /etc/tierstore/config.toml)
+Documentation=https://github.com/komira-ai/tierstore/blob/main/packaging/README.md
+ConditionPathExists=/etc/tierstore/config.toml
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/tierstore/tierstore cache-volume --config /etc/tierstore/config.toml

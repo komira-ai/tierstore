@@ -23,7 +23,11 @@
 //! instances answer `/readyz` and `/metricz` of port 9300 from the serving one. The clock is a
 //! number that `pause` moves on.
 //!
-//! Every call of a port except the clock and `Markers::present` is counted and logged.
+//! The host's programs and the files a first install looks for ([`Lookup`]) are none until a test
+//! adds them ([`SystemdFake::add_program`], [`SystemdFake::add_file`]); each look is kept apart
+//! ([`SystemdFake::lookups`]).
+//!
+//! Every call of a port except the clock, `Markers::present` and [`Lookup`] is counted and logged.
 //! `halt_at(n)` makes that call and every later one fail without effect (a crash);
 //! `fail_on(prefix)` makes the calls whose log line starts with `prefix` fail without effect,
 //! and `late_on(prefix)` makes them fail after their effect.
@@ -37,8 +41,8 @@ use std::time::Duration;
 use crate::server::build_info::gauge;
 use crate::server::update_hook::{
     CACHE_HANDOFF_CAPABILITY, Clock, Done, HANDOFF_CAPABILITY, HANDOFF_STATE_DIR_CAPABILITY, Host,
-    Instance, Instances, Lock, Markers, Outcome, Params, PortError, PortKind, Reason, Record,
-    Reply, StateDir, Step, SystemdPorts, UnitState, Units, marker_path,
+    Instance, Instances, Lock, Lookup, Markers, Outcome, Params, PortError, PortKind, Reason,
+    Record, Reply, StateDir, Step, SystemdPorts, UnitState, Units, marker_path,
 };
 use crate::server::update_hook::{provider_fake::FakeProvider, systemd::run_step};
 
@@ -202,6 +206,12 @@ struct World {
     taking: Option<(Instance, Instance, u32)>,
     /// The second unit of the earlier layout, `tierstore-fs`, only looked at: see [`fake_fs`].
     fs: fake_fs::FsWorld,
+    /// The programs of the host, each in `/usr/sbin`.
+    programs: BTreeSet<String>,
+    /// The files of the host a first install looks for.
+    files: BTreeSet<PathBuf>,
+    /// Every look of [`Lookup`], in order.
+    lookups: Vec<String>,
 }
 
 impl World {
@@ -260,6 +270,9 @@ impl SystemdFake {
             takeover_looks: 0,
             taking: None,
             fs: fake_fs::FsWorld::new(),
+            programs: BTreeSet::new(),
+            files: BTreeSet::new(),
+            lookups: Vec::new(),
         }));
         SystemdFake {
             fs: fake_fs::FsPorts::new(Rc::clone(&w)),
@@ -296,6 +309,7 @@ impl SystemdFake {
             fs_markers: &self.fs,
             instances: self,
             host: self,
+            lookup: self,
             provider: &self.provider,
             clock: self,
             state: self,
@@ -626,6 +640,22 @@ impl SystemdFake {
             .collect()
     }
 
+    /// Puts the program `name` on the host, in `/usr/sbin`.
+    pub fn add_program(&self, name: &str) {
+        self.w.borrow_mut().programs.insert(name.to_owned());
+    }
+
+    /// Puts a file at `path` on the host.
+    pub fn add_file(&self, path: &str) {
+        self.w.borrow_mut().files.insert(PathBuf::from(path));
+    }
+
+    /// Every look at the host's programs and files, in order: `program <name>` and
+    /// `exists <path>`.
+    pub fn lookups(&self) -> Vec<String> {
+        self.w.borrow().lookups.clone()
+    }
+
     /// How many calls so far.
     pub fn calls(&self) -> usize {
         self.w.borrow().calls
@@ -820,6 +850,25 @@ impl Host for SystemdFake {
         let late = self.count("host.remove_binary".to_owned(), PortKind::Host)?;
         self.w.borrow_mut().installed = None;
         SystemdFake::after(late, PortKind::Host)
+    }
+}
+
+impl Lookup for SystemdFake {
+    fn program(&self, name: &str) -> Result<Option<PathBuf>, PortError> {
+        let mut w = self.w.borrow_mut();
+        w.lookups.push(format!("program {name}"));
+        Ok(w.programs
+            .contains(name)
+            .then(|| Path::new("/usr/sbin").join(name)))
+    }
+
+    fn exists(&self, path: &Path) -> Result<bool, PortError> {
+        let mut w = self.w.borrow_mut();
+        w.lookups.push(format!("exists {}", path.display()));
+        Ok(w.files.contains(path)
+            || w.programs
+                .iter()
+                .any(|name| Path::new("/usr/sbin").join(name) == path))
     }
 }
 

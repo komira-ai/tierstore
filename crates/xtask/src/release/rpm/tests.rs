@@ -88,6 +88,12 @@ fn the_package_lists_the_files_of_the_deb_at_the_same_modes_owned_by_root() {
         inspect(&package()).expect("inspect").entries,
         [
             entry(
+                "/usr/lib/systemd/system/tierstore-cache-volume.service",
+                0o644,
+                false,
+                none
+            ),
+            entry(
                 "/usr/lib/systemd/system/tierstore-guard.service",
                 0o644,
                 false,
@@ -164,6 +170,13 @@ fn the_payload_holds_the_binary_the_packaging_files_the_licence_and_the_notice()
     assert_eq!(
         content(&bytes, "/usr/lib/systemd/system/tierstore-guard.service"),
         packaging("tierstore-guard.service")
+    );
+    assert_eq!(
+        content(
+            &bytes,
+            "/usr/lib/systemd/system/tierstore-cache-volume.service"
+        ),
+        packaging("tierstore-cache-volume.service")
     );
     assert_eq!(
         content(&bytes, "/usr/lib/sysusers.d/tierstore.conf"),

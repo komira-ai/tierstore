@@ -155,6 +155,11 @@ fn the_data_holds_each_file_at_its_path_and_mode_owned_by_root_with_directories_
             ("./usr/lib/systemd/", true, 0o755),
             ("./usr/lib/systemd/system/", true, 0o755),
             (
+                "./usr/lib/systemd/system/tierstore-cache-volume.service",
+                false,
+                0o644
+            ),
+            (
                 "./usr/lib/systemd/system/tierstore-guard.service",
                 false,
                 0o644
@@ -195,7 +200,7 @@ fn the_data_holds_each_file_at_its_path_and_mode_owned_by_root_with_directories_
 
 #[test]
 fn the_files_hold_the_binary_the_packaging_files_the_licence_and_the_notice() {
-    // Catches: a stale copy of a packaging file (the unit, the sysusers entry, the example
+    // Catches: a stale copy of a packaging file (the units, the sysusers entry, the example
     // configuration), the binary changed on its way in, and the notice or the licence left out.
     let members = ar_members(&package());
     let (items, _) = items(&members[2].1);
@@ -223,6 +228,10 @@ fn the_files_hold_the_binary_the_packaging_files_the_licence_and_the_notice() {
     assert_eq!(
         content("./usr/lib/systemd/system/tierstore-guard.service"),
         packaging("tierstore-guard.service")
+    );
+    assert_eq!(
+        content("./usr/lib/systemd/system/tierstore-cache-volume.service"),
+        packaging("tierstore-cache-volume.service")
     );
     assert_eq!(
         content("./usr/lib/sysusers.d/tierstore.conf"),
@@ -366,11 +375,84 @@ fn the_template_wants_the_guard_and_starts_after_it_so_a_stop_of_one_instance_le
     );
     assert_eq!(
         unit_values(UNIT, "After"),
-        ["network-online.target", "tierstore-guard.service"]
+        [
+            "network-online.target",
+            "tierstore-guard.service",
+            "tierstore-cache-volume.service"
+        ]
     );
-    for key in ["Requires", "BindsTo", "PartOf", "Before"] {
+    for key in ["Requires", "Before"] {
+        assert!(
+            !unit_values(UNIT, key).contains(&"tierstore-guard.service".to_owned()),
+            "{key}"
+        );
+    }
+    for key in ["BindsTo", "PartOf"] {
         assert_eq!(unit_values(UNIT, key), Vec::<String>::new(), "{key}");
     }
+}
+
+#[test]
+fn the_template_requires_the_cache_volume_and_starts_before_the_job_agent() {
+    // Catches: an instance that starts while its cache volume is not mounted (its cache on the
+    // root file system) or before its cache directory is the account's, one that is not ordered
+    // after the volume (Requires= alone starts both at once), and a job agent of a build node
+    // that may start before the instance whose mount its jobs read.
+    assert_eq!(
+        unit_values(UNIT, "Requires"),
+        ["tierstore-cache-volume.service"]
+    );
+    assert!(unit_values(UNIT, "After").contains(&"tierstore-cache-volume.service".to_owned()));
+    assert_eq!(unit_values(UNIT, "Before"), ["js-agent-crun.service"]);
+}
+
+#[test]
+fn the_volume_unit_runs_the_verb_as_root_once_a_boot_in_the_hosts_namespace() {
+    // Catches: a volume unit that runs another binary than the package's, or on another file than
+    // the instances read; one that runs as the service account (it cannot mount or give the
+    // directory away) or in a mount namespace of its own (its mount would not reach the host, the
+    // instances or the jobs); one that is not a oneshot that stays active (an instance's start
+    // would not wait for it, or a start of the other instance would run it again); one that fails
+    // on a host with no configuration; and one the package enables by itself.
+    assert_eq!(
+        unit_values(VOLUME_UNIT, "ExecStart"),
+        [format!(
+            "/{BINARY_PATH} cache-volume --config {CONFIG_FILE}"
+        )]
+    );
+    assert_eq!(unit_values(VOLUME_UNIT, "Type"), ["oneshot"]);
+    assert_eq!(unit_values(VOLUME_UNIT, "RemainAfterExit"), ["yes"]);
+    assert_eq!(
+        unit_values(VOLUME_UNIT, "ConditionPathExists"),
+        [CONFIG_FILE]
+    );
+    for key in [
+        "User",
+        "Group",
+        "DynamicUser",
+        "ProtectSystem",
+        "ProtectHome",
+        "PrivateTmp",
+        "PrivateMounts",
+        "PrivateDevices",
+        "ReadWritePaths",
+        "ReadOnlyPaths",
+        "InaccessiblePaths",
+        "TemporaryFileSystem",
+        "MountFlags",
+        "WantedBy",
+        "RequiredBy",
+    ] {
+        assert_eq!(unit_values(VOLUME_UNIT, key), Vec::<String>::new(), "{key}");
+    }
+    assert!(!VOLUME_UNIT.contains("\n[Install]"));
+    assert!(
+        files(BINARY, NOTICE)
+            .iter()
+            .any(|(path, mode, content)| path == VOLUME_UNIT_PATH
+                && *mode == 0o644
+                && content == VOLUME_UNIT.as_bytes())
+    );
 }
 
 #[test]
@@ -390,9 +472,9 @@ fn the_control_file_names_the_package_its_version_architecture_and_size_in_kibib
          Description: S3 server over a hot and a cold tier of S3-compatible stores\n \
          New objects are written to the hot tier, copied to the cold tier in the background,\n \
          and freed from the hot tier when it fills.\n .\n \
-         The package installs the binary, the systemd unit template tierstore@.service, the unit\n \
-         tierstore-guard.service and an example configuration. It starts and enables nothing: write\n \
-         /etc/tierstore/config.toml and its keys.\n"
+         The package installs the binary, the systemd unit template tierstore@.service, the units\n \
+         tierstore-guard.service and tierstore-cache-volume.service, and an example configuration.\n \
+         It starts and enables nothing: write /etc/tierstore/config.toml and its keys.\n"
     );
     assert!(control("1.2.3", "arm64", &[]).contains("Installed-Size: 0\n"));
 }

@@ -11,7 +11,8 @@ use std::time::Duration;
 /// writes the help of), finds them. Text of the help only: a verb is answered before the flags of
 /// a start are parsed (`server::verbs::answer`). The verbs read by hand (`update-hook`,
 /// `config-hook`, `fs`, `command-helper`) are not listed: they are the host updater's and the
-/// node's own, and answer no `--help`. `cli_tests` holds it to the verbs and their `about`.
+/// node's own, and answer no `--help`. Nor is `cache-volume`, the node's own too (the verb of the
+/// cache volume's unit, on Linux). `cli_tests` holds it to the verbs and their `about`.
 pub(super) const COMMANDS_HELP: &str = "\
 Commands:
   format-epoch   Pause and resume writes for a change of the stored format

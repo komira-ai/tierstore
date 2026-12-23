@@ -91,6 +91,7 @@ use super::provider::ProviderFlags;
 use super::provider::config::check_provider_socket;
 use super::put_ingest::config::{PutIngestConfig, put_ingest_of};
 use super::treefs::FsSettings;
+use config_volume::{VolumeTable, volume_of};
 
 /// The only layout of the cache directory.
 const LAYOUT: &str = "digest-v1";
@@ -183,6 +184,10 @@ pub(super) struct LocalCacheTable {
     /// `[local_cache.outbox]`: the outbox of a node that writes behind (see `config_ack`).
     #[serde(default)]
     pub outbox: Option<OutboxTable>,
+    /// `[local_cache.volume]`: the file system the cache directory is on, which the package's
+    /// unit makes or takes before an instance starts (see `config_volume`).
+    #[serde(default)]
+    pub volume: Option<VolumeTable>,
     /// The most an object may be for a ranged read of it to fill the whole of it (1 byte up to
     /// the budget, default 64 MiB). Of a larger object, a ranged read keeps the 1 MiB cells it
     /// touches and the four after them.
@@ -361,6 +366,9 @@ impl CachePart {
             let why = "false turns the cache off; leave out [local_cache] to run without one";
             return Err(invalid("local_cache.cache", why));
         }
+        if let Some(volume) = &table.volume {
+            volume_of(&table.path, volume)?;
+        }
         let budget = require("local_cache", "budget", table.budget)?.0;
         let budget = within("local_cache", "budget", budget, 1, u64::MAX)?;
         let high = percent("high_water", table.high_water, 90, 1)?;
@@ -523,3 +531,15 @@ impl CacheSettings {
 
 #[path = "config_read_path.rs"]
 pub(super) mod read_path;
+
+// `[local_cache.volume]`, a table of `[local_cache]`. `allow`, not `expect`: on macOS the tests
+// read some of the fields of a volume and not others.
+#[cfg_attr(
+    not(target_os = "linux"),
+    allow(
+        dead_code,
+        reason = "the fields of a volume are read by `tierstore cache-volume`, a verb of Linux alone"
+    )
+)]
+#[path = "config_volume.rs"]
+pub(super) mod config_volume;

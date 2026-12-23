@@ -10,9 +10,9 @@ use super::args::Invocation;
 use super::config_hook::{Common, GUARD_FILE, GUARD_UNIT, Running, launchd_step, systemd_step};
 use super::look::POLL_INTERVAL;
 use super::machine::{
-    CONFIG_STATE_FILE, ControlSocket, GuardUnit, LaunchctlJobs, LaunchdTimes, LoopbackInstances,
-    MarkerFiles, MonotonicClock, ProviderSocket, ProviderTimes, Runner, StateFiles, SystemHost,
-    SystemRunner, SystemdUnits,
+    CONFIG_STATE_FILE, ControlSocket, GuardUnit, HostLookup, LaunchctlJobs, LaunchdTimes,
+    LoopbackInstances, MarkerFiles, MonotonicClock, ProviderSocket, ProviderTimes, Runner,
+    StateFiles, SystemHost, SystemRunner, SystemdUnits,
 };
 use super::params::{Params, ServiceManager};
 use super::ports::{Family, LaunchdPorts, SystemdPorts};
@@ -112,6 +112,7 @@ pub(super) fn run_on(config: &SystemConfig<'_>, invocation: &Invocation, params:
                 .with_program(config.systemctl)
                 .of(Family::Fs);
             let fs_markers = MarkerFiles::new(under(&config.root, MARKER_DIR)).of(Family::Fs);
+            let lookup = HostLookup::new(config.root.clone());
             let ports = SystemdPorts {
                 units: &units,
                 markers: &markers,
@@ -119,6 +120,7 @@ pub(super) fn run_on(config: &SystemConfig<'_>, invocation: &Invocation, params:
                 fs_markers: &fs_markers,
                 instances: &instances,
                 host: &host,
+                lookup: &lookup,
                 provider: &provider,
                 clock: &clock,
                 state: &state,
@@ -199,6 +201,7 @@ pub(super) fn config_run_on(
                 .with_program(config.systemctl)
                 .of(Family::Fs);
             let fs_markers = MarkerFiles::new(under(&config.root, MARKER_DIR)).of(Family::Fs);
+            let lookup = HostLookup::new(config.root.clone());
             let ports = SystemdPorts {
                 units: &units,
                 markers: &markers,
@@ -206,6 +209,7 @@ pub(super) fn config_run_on(
                 fs_markers: &fs_markers,
                 instances: &instances,
                 host: &running,
+                lookup: &lookup,
                 provider: &provider,
                 clock: &clock,
                 state: &state,
