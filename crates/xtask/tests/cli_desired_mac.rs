@@ -95,7 +95,7 @@ fn release_desired_with_macos_pkg_writes_one_targets_with_the_apt_lists_and_the_
     // Asserts: the flag reaches the verb; the one `targets` line carries the apt entries the
     // verb writes without the flag, unchanged, plus a `macos-arm64` entry of installer
     // `macos-pkg` with the version, the sha256 and the size of the downloaded `.pkg` and the pkg
-    // manifest; and the output has no other targets line, so both host groups' calls are handed
+    // manifest; and the output has no other targets line, so every host group's call is handed
     // the same targets for the version.
     let d = prepared("with");
     let o = desired(&d, &["--macos-pkg"]);

@@ -32,15 +32,15 @@
 //! list of `hostkeeper-archive` entries alone orders no host: the coordinator holds every host that
 //! runs tierstore from apt `installer_dropped`. Without `--macos-pkg`, `targets` has no
 //! `macos-arm64` list: they are exactly `release desired-apt`'s. With `--macos-pkg` (the way of
-//! every workflow that sets a version, the lab stage of `release.yml` included)
-//! `targets` also has a `macos-arm64` list of one `macos-pkg` entry of the release's signed `.pkg`
-//! ([`super::desired_macos`]), downloaded and held to the digest of `SHA256SUMS`. Both
-//! `set-desired` calls, the Linux build nodes' and the Macs' (host group `mac-build`), send these
-//! same targets: the coordinator keeps one release per version, whatever the host group, and
-//! refuses the same version set again with other targets (`release_exists`), so a second call
-//! with other lists would never set the version for its group. A host is ordered its own
-//! platform's list and ignores the others. No release index is sent: it would list archive
-//! entries the targets do not have.
+//! every workflow that sets a version, the lab stage of `release.yml` included) `targets` also has
+//! a `macos-arm64` list of one `macos-pkg` entry of the release's signed `.pkg`
+//! ([`super::desired_macos`]), downloaded and held to the digest of `SHA256SUMS`. Every
+//! `set-desired` call, the old Linux build nodes' (host group `all-in-one`), the Linux build
+//! servers' (`linux-build`) and the Macs' (`mac-build`), sends these same targets: the coordinator
+//! keeps one release per version, whatever the host group, and refuses the same version set again
+//! with other targets (`release_exists`), so a second call with other lists would never set the
+//! version for its group. A host is ordered its own platform's list and ignores the others. No
+//! release index is sent: it would list archive entries the targets do not have.
 //!
 //! When the run published nothing, `--output` (on Actions, `GITHUB_OUTPUT`) gets `set=false`.
 //! Otherwise every problem found is reported, one line each, and when there is none `--output`

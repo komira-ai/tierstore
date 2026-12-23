@@ -71,20 +71,22 @@
 # TESTING, installed from there on clean machines, put on the lab, and only then promoted, as the
 # same bytes: nothing is rebuilt and nothing is uploaded again.
 #
-# The DEPLOY is the fast lane beside that order: `deploy-check`, `deploy` and `deploy-mac` set the
-# release on the hostkeeper coordinator for the build nodes and the Macs as soon as the suite
-# `testing` lists its .debs (plan, verify, publish and the testing-apt jobs are all it waits
-# for), and the install checks, the lab and the promotion go on beside it and never hold it. Two
-# black-box tests on the farm (mac-check.yml) hold it, each one part: `deploy`, which sends the
+# The DEPLOY is the fast lane beside that order: `deploy-check`, `deploy`, `deploy-linux-build` and
+# `deploy-mac` set the release on the hostkeeper coordinator for the host groups `all-in-one` (the
+# old build nodes), `linux-build` (the Linux build servers) and `mac-build` (the Macs) as soon as
+# the suite `testing` lists its .debs (plan, verify, publish and the testing-apt jobs are all it
+# waits for), and the install checks, the lab and the promotion go on beside it and never hold it.
+# Two black-box tests on the farm (mac-check.yml) hold it, each one part: `deploy`, which sends the
 # build nodes the release, also waits for `check-linux`, the black-box suite of the release's .deb
-# on the farm's Linux workers, and `deploy-mac` for `check-mac`, the black-box test of the
-# release's macOS build on a farm Mac; each sets the release only when its test passed, and
-# neither waits for the other's. A failed test does not undo the other deploy; the last job,
-# `red`, reports it in the issue
-# `RELEASE-RED: tierstore release` (cargo xtask release red), and it is fixed forward by the next
-# release. The slow suites (every test of the workspace on linux-arm64 and macOS) are beta.yml's:
-# a commit is released only after its push run of beta passed, as for ci and artifacts, and the
-# manual override is not held by it, so that a fix can go out while they are red.
+# on the farm's Linux workers, and `deploy-mac` for `check-mac`, the black-box test of the release's
+# macOS build on a farm Mac; each sets the release only when its test passed, and `deploy` and
+# `deploy-mac` do not wait for each other's test. `deploy-linux-build` sends the Linux build servers
+# the release once `deploy` set it, so it is held by `check-linux` too. A failed test does not undo
+# the other deploy; the last job, `red`, reports it in the issue `RELEASE-RED: tierstore release`
+# (cargo xtask release red), and it is fixed forward by the next release. The slow suites (every
+# test of the workspace on linux-arm64 and macOS) are beta.yml's: a commit is released only after
+# its push run of beta passed, as for ci and artifacts, and the manual override is not held by it,
+# so that a fix can go out while they are red.
 #
 # 1. testing    testing-pkg-upload (the signed macOS installer into pkg/tierstore/<version>/ of the
 #               package repository, write-once, no pointer), formula (renders Formula/tierstore.rb and keeps it as an artifact; no pull
@@ -1109,13 +1111,13 @@ jobs:
 
   # The black-box suite of the release's .deb on the farm's Linux workers (mac-check.yml with
   # `check: linux`; crates/tierstore-blackbox/README.md, "The release's gate"): the release's own
-  # .deb, by its URL on the release that `publish` made, as the candidate of every black-box test
-  # of the package that takes it. It is the one thing `deploy` waits for besides `deploy-check`:
-  # the build nodes are sent the release only when this job passed, and a failed or skipped suite
-  # sends them nothing (`red` reports it). The tests that wait for /dev/fuse in a farm job are not
-  # run yet, and the job's log names each (`cargo xtask release mac-check-args`, LINUX_WAITING).
-  # Its call has the shape of `check-mac`'s, which the workflow lint holds
-  # (crates/xtask/tests/workflows/mac_check.rs).
+  # .deb, by its URL on the release that `publish` made, as the candidate of every black-box test of
+  # the package that takes it. It is the one thing `deploy` waits for besides `deploy-check`: the
+  # build nodes (`deploy`, and after it `deploy-linux-build`) are sent the release only when this
+  # job passed, and a failed or skipped suite sends them nothing (`red` reports it). The tests that
+  # wait for /dev/fuse in a farm job are not run yet, and the job's log names each (`cargo xtask
+  # release mac-check-args`, LINUX_WAITING). Its call has the shape of `check-mac`'s, which the
+  # workflow lint holds (crates/xtask/tests/workflows/mac_check.rs).
   check-linux:
     needs: [plan, publish]
     if: ${{ needs.plan.outputs.release == 'true' && github.ref == 'refs/heads/main' }}
@@ -1167,19 +1169,21 @@ jobs:
       commit: ${{ needs.plan.outputs.commit }}
       check: examples
 
-  # DEPLOY, the fast lane: the build nodes take the release as soon as the suite `testing` lists
-  # its .debs and its black-box suite passed (`check-linux`), and not after the install checks, the
-  # lab or the promotion, which go on beside it and never hold it. `deploy-check` decides what to set (`cargo xtask release desired`, the
-  # command the workflow hostkeeper-desired runs for a version given by hand, with
-  # `--skip-superseded`: a release older than the newest published one is not set, so a run that
-  # waited behind a newer release never moves the fleet back), and `deploy` and `deploy-mac` call
-  # hostkeeper's CI client with it, exactly as the by-hand workflow's `set-desired` and
+  # DEPLOY, the fast lane: the build nodes of both Linux host groups take the release as soon as the
+  # suite `testing` lists its .debs and its black-box suite passed (`check-linux`), and not after
+  # the install checks, the lab or the promotion, which go on beside it and never hold it.
+  # `deploy-check` decides what to set (`cargo xtask release desired`, the command the workflow
+  # hostkeeper-desired runs for a version given by hand, with `--skip-superseded`: a release older
+  # than the newest published one is not set, so a run that waited behind a newer release never
+  # moves the fleet back), and `deploy`, `deploy-linux-build` and `deploy-mac` call hostkeeper's CI
+  # client with it, exactly as the by-hand workflow's `set-desired`, `set-desired-linux-build` and
   # `set-desired-mac` do (the same pin, audience and inputs, so the same allow-list entries of the
-  # coordinator admit them: the entry is keyed on the called workflow, not the caller). Off until
-  # the repository variable TIERSTORE_SETS_DESIRED is `true`, exactly, as the by-hand workflow
-  # is. The Linux nodes and the Macs are two jobs (the `red` job reports a Mac that does not
-  # converge) sending the same `targets`, the apt lists and the Macs' list: the coordinator keeps
-  # one release per version, whatever the host group, and refuses other targets (`release_exists`).
+  # coordinator admit them: the entry is keyed on the called workflow and the service, not the
+  # caller, and one that names no `host_groups` admits every group that lists tierstore). Off until
+  # the repository variable TIERSTORE_SETS_DESIRED is `true`, exactly, as the by-hand workflow is.
+  # Each host group is its own job (the `red` job reports one that does not converge), all three
+  # sending the same `targets`, the apt lists and the Macs' list: the coordinator keeps one release
+  # per version, whatever the host group, and refuses other targets (`release_exists`).
   deploy-check:
     needs: [plan, testing-apt-write, testing-apt-write-2, testing-apt-write-3]
     if: ${{ !cancelled() && !failure() && needs.plan.outputs.release == 'true' && github.ref == 'refs/heads/main' && (needs.testing-apt-write.outputs.conflict == 'false' || needs.testing-apt-write-2.outputs.conflict == 'false' || needs.testing-apt-write-3.outputs.conflict == 'false') && vars.TIERSTORE_SETS_DESIRED == 'true' }}
@@ -1210,8 +1214,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: cargo xtask release desired --repo "$GITHUB_REPOSITORY" --version "${TAG#v}" --skip-superseded --min-hostkeeper 0.1.225 --macos-pkg --dir "$RUNNER_TEMP/desired" --output "$GITHUB_OUTPUT"
 
-  # The build nodes: only once `check-linux` passed (a failed or skipped suite sends no build node
-  # the release).
+  # The old build nodes (host group `all-in-one`): only once `check-linux` passed (a failed or
+  # skipped suite sends no build node the release).
   deploy:
     needs: [check-linux, deploy-check]
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' && vars.TIERSTORE_SETS_DESIRED == 'true' && needs.deploy-check.outputs.set == 'true' && needs.check-linux.result == 'success' }}
@@ -1249,6 +1253,37 @@ jobs:
     with:
       service: tierstore
       host_group: mac-build
+      version: ${{ needs.deploy-check.outputs.package-version }}
+      targets: ${{ needs.deploy-check.outputs.targets }}
+      hostkeeper_version: 0.1.317
+      hostkeeper_commit: 30141591c292d8881ce5bc16c9d0b3ba7fcfdca1
+      coordinator_url: ${{ vars.HOSTKEEPER_COORDINATOR_URL }}
+      coordinator_ca: ${{ vars.HOSTKEEPER_COORDINATOR_CA }}
+      audience: tierstore-hostkeeper-desired
+      wait: true
+      max_polls: 180
+      join_tailnet: ${{ vars.HOSTKEEPER_TAILNET_CLIENT_ID != '' }}
+      tailnet_client_id: ${{ vars.HOSTKEEPER_TAILNET_CLIENT_ID }}
+      tailnet_audience: ${{ vars.HOSTKEEPER_TAILNET_AUDIENCE }}
+      tailnet_coordinator: ${{ vars.HOSTKEEPER_TAILNET_COORDINATOR }}
+      tailnet_tag: ${{ vars.HOSTKEEPER_TAILNET_TAG }}
+
+  # The Linux build servers (host group `linux-build`, the group that runs every Linux job): the
+  # same release and the same `targets` as `deploy`, once `deploy` set it and its group converged
+  # (a failed or skipped `deploy`, and so a failed or skipped `check-linux`, sends them nothing).
+  # Its `if:` reads `needs.deploy`, not `needs.check-linux`: a job reads only the jobs in its
+  # `needs`, and `deploy` ran only once `check-linux` passed. How many hosts update at once is the
+  # group's policy on the coordinator, not an input here.
+  deploy-linux-build:
+    needs: [deploy, deploy-check]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && vars.TIERSTORE_SETS_DESIRED == 'true' && needs.deploy-check.outputs.set == 'true' && needs.deploy.result == 'success' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: komira-ai/hostkeeper/.github/workflows/set-desired.yml@30141591c292d8881ce5bc16c9d0b3ba7fcfdca1 # v0.1.317
+    with:
+      service: tierstore
+      host_group: linux-build
       version: ${{ needs.deploy-check.outputs.package-version }}
       targets: ${{ needs.deploy-check.outputs.targets }}
       hostkeeper_version: 0.1.317
@@ -3491,7 +3526,7 @@ jobs:
   # keeps its version. `issues: write` is its one write scope,
   # under its exact `if:` (the workflow lint).
   red:
-    needs: [plan, deploy, deploy-mac, promote-latest, promote-pkg, tap, stable-apt-write-3, stable-rpm-write-3]
+    needs: [plan, deploy-linux-build, deploy-mac, promote-latest, promote-pkg, tap, stable-apt-write-3, stable-rpm-write-3]
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (needs.plan.result == 'failure' || needs.plan.outputs.release == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
