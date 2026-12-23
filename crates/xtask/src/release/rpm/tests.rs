@@ -88,6 +88,18 @@ fn the_package_lists_the_files_of_the_deb_at_the_same_modes_owned_by_root() {
         inspect(&package()).expect("inspect").entries,
         [
             entry(
+                "/usr/lib/systemd/system/system-tierstore.slice.d",
+                0o755,
+                true,
+                none
+            ),
+            entry(
+                "/usr/lib/systemd/system/system-tierstore.slice.d/10-cpu-weight.conf",
+                0o644,
+                false,
+                none
+            ),
+            entry(
                 "/usr/lib/systemd/system/tierstore-cache-volume.service",
                 0o644,
                 false,
@@ -179,6 +191,13 @@ fn the_payload_holds_the_binary_the_packaging_files_the_licence_and_the_notice()
         packaging("tierstore-cache-volume.service")
     );
     assert_eq!(
+        content(
+            &bytes,
+            "/usr/lib/systemd/system/system-tierstore.slice.d/10-cpu-weight.conf"
+        ),
+        packaging("system-tierstore.slice.d/10-cpu-weight.conf")
+    );
+    assert_eq!(
         content(&bytes, "/usr/lib/sysusers.d/tierstore.conf"),
         packaging("tierstore.conf")
     );
@@ -262,13 +281,14 @@ fn the_scriptlets_do_what_the_postinst_does_where_a_host_has_systemd() {
         ("systemctl daemon-reload", "systemctl daemon-reload"),
     ] {
         assert!(
-            deb::POSTINST.lines().any(|l| l.trim() == deb_line),
+            deb::postinst().lines().any(|l| l.trim() == deb_line),
             "{deb_line}"
         );
         assert!(POST.lines().any(|l| l.trim() == rpm_line), "{rpm_line}");
     }
-    assert!(deb::POSTINST.contains("&& getent group tierstore >/dev/null; then"));
-    for script in [deb::POSTINST, POST] {
+    let postinst = deb::postinst();
+    assert!(postinst.contains("&& getent group tierstore >/dev/null; then"));
+    for script in [postinst.as_str(), POST] {
         assert!(!script.contains("chmod"), "{script}");
         assert!(!script.contains("config.toml"), "{script}");
     }

@@ -10,7 +10,7 @@ of those platforms with its provenance bundle and one release index, `index.json
 (`tierstore_<version>_<arch>.deb`, built by `cargo xtask release deb`; an RPM package holds the
 same files). The package installs the binary, the instance template `tierstore@.service`, the
 nft guard unit `tierstore-guard.service` and the cache volume's unit `tierstore-cache-volume.service`
-at `/usr/lib/systemd/system`, the sysusers entry, and the example configuration as
+at `/usr/lib/systemd/system`, the CPU weight of the instances' slice, the sysusers entry, and the example configuration as
 `/usr/share/doc/tierstore/examples/config.toml`, which nothing reads. It writes nothing in
 `/etc`, enables and starts no instance, and leaves the configuration to the host
 ([The Debian and RPM template](#the-debian-and-rpm-template)). No container image is released.
@@ -26,6 +26,7 @@ fails a build whose binary asks for a newer `GLIBC_` symbol version (`docs/ci-an
 
 | file | what |
 |---|---|
+| `system-tierstore.slice.d/10-cpu-weight.conf` | the CPU weight of the slice of the template's instances, `CPUWeight=1000`, which the deb and rpm packages install at `/usr/lib/systemd/system/system-tierstore.slice.d/` ([The slice's CPU weight](#the-slices-cpu-weight)) |
 | `tierstore.service` | the unit to place by hand: the binary as `tierstore` run with `/etc/tierstore/config.toml` (from `storage-node.toml`), an account that is not root, a stop that waits for the drain, and the hardening of the other example units |
 | `tierstore@.service` | the instance template the deb and rpm packages install at `/usr/lib/systemd/system`: `tierstore@a` and `tierstore@b`, each running `/usr/libexec/tierstore/tierstore --config /etc/tierstore/config.toml`, with no start marker ([The Debian and RPM template](#the-debian-and-rpm-template)) |
 | `tierstore.conf` | the sysusers.d entry of the `tierstore` account (no login, no home) |
@@ -1188,6 +1189,42 @@ so a fresh install with no configuration starts no server. The post-install step
 account and, only when nothing is at `/etc/tierstore`, that directory (mode 0750, group
 `tierstore`); an existing `/etc/tierstore` and its files are left as they are. Removing the package
 runs `daemon-reload` only, and keeps the account and `/etc/tierstore`.
+
+#### The slice's CPU weight
+
+systemd runs the instances of a template in a slice of the template's name, so `tierstore@a` and
+`tierstore@b` run in `system-tierstore.slice`. The template's own `CPUWeight=1000` weighs the two
+instances against each other inside that slice; the packages also install
+`/usr/lib/systemd/system/system-tierstore.slice.d/10-cpu-weight.conf`
+(`system-tierstore.slice.d/10-cpu-weight.conf` here), `CPUWeight=1000` in a `[Slice]` section,
+which weighs the slice against the other units of `system.slice`, the job agent and its jobs among
+them. It sets no memory value. A drop-in of the host's of another name in
+`/etc/systemd/system/system-tierstore.slice.d/` is read beside it; one named `10-cpu-weight.conf`
+there replaces it.
+
+#### Files placed by hand before the package
+
+Before the package provided its slice weight, its guard unit and its cache volume's unit, hand
+steps placed files with the same effect in `/etc/systemd/system`. On `configure`, the Debian
+package's `postinst` removes each of them that is a regular file holding exactly the text the hand
+step wrote, compared byte for byte, before its `daemon-reload`:
+
+| path | what the package provides in its place |
+|---|---|
+| `system-tierstore.slice.d/storage-reservation.conf` | the slice drop-in above, with the same weight |
+| `tierstore-cache-dio.service` | the cache volume's unit, which attaches the image with direct I/O |
+| `tierstore-guard.service` | the package's own guard unit in `/usr/lib/systemd/system`; the file is removed when it holds the hand step's text for any nft path and table, which the script reads from its `ExecStart=` and `ExecStop=` lines |
+| `tierstore@.service.d/10-guard.conf` | the template's own `Wants=` and `After=` of the guard |
+| `tierstore@.service.d/20-cache-mount.conf` | the template's order on the cache volume's unit |
+
+A file at one of those paths that holds any other bytes is left in place, and the install's output
+names it with its SHA-256 digest (`tierstore: left <path> in place: it holds other bytes than the
+known text, sha256 <hex>`); a link or anything else that is not a regular file is left and named
+too, and none of them fails the install: each says what the package says, or orders the same
+units, so a host where one stays runs as before. The script edits and replaces no file, and removes
+no directory and no link, so a `.wants` link that an enable of a removed unit made stays, dangling.
+The hand mount unit of the cache, `var-lib-tierstore\x2dcache.mount`, is not removed. The RPM
+package's `%post` removes none of these files.
 
 #### The nft guard unit
 

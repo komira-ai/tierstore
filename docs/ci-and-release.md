@@ -344,7 +344,10 @@ archive.
   `<out>/SHA256SUMS.<platform>`. The package is an `ar` archive of `debian-binary`,
   `control.tar.gz` and `data.tar.gz`, the same bytes for the same inputs (every owner `root`, every
   time 2026-09-01, sorted entries, no gzip file name). It installs
-  `/usr/libexec/tierstore/tierstore` (0755), `/usr/lib/systemd/system/tierstore@.service` (from
+  `/usr/libexec/tierstore/tierstore` (0755),
+  `/usr/lib/systemd/system/system-tierstore.slice.d/10-cpu-weight.conf` (from
+  `packaging/system-tierstore.slice.d/`: `CPUWeight=1000` for the slice of the template's
+  instances, and no memory value), `/usr/lib/systemd/system/tierstore@.service` (from
   `packaging/tierstore@.service`, the a/b slot template of the update hook: the instances
   `tierstore@a` and `tierstore@b` have no start condition (a start's turn leaves one serving) and
   check the configuration file with `--check-config` before they serve, and it
@@ -363,7 +366,10 @@ archive.
   host's `/etc/tierstore/config.toml`, which the package never writes. It depends on `systemd` and
   `libc6 (>= 2.28)`. Its `postinst` (on `configure` only) runs `systemd-sysusers`; only when nothing
   is at `/etc/tierstore` and the group `tierstore` exists does it make `/etc/tierstore` (0750, group
-  `tierstore`), and it leaves an existing directory and its files as they are; then it runs
+  `tierstore`), and it leaves an existing directory and its files as they are; it removes each
+  file of `HAND_FILES` (`crates/xtask/src/release/deb/takeover.rs`) in `/etc/systemd/system` that
+  holds exactly the text a hand step once wrote there, and leaves any other file at those paths,
+  naming its SHA-256 digest in its output, without failing; then it runs
   `systemctl daemon-reload` when systemd runs. Its `postrm` (`remove` and `purge`) runs only the
   `daemon-reload`. The scripts take their paths below `$DPKG_ROOT`. It never starts or enables an
   instance and writes no marker, so a fresh install with no configuration starts no server.
@@ -373,7 +379,7 @@ archive.
   in `<out>/SHA256SUMS.<platform>`. It has the files of the Debian package at the same paths and
   modes, every owner `root`, with one difference the RPM conventions ask for: the licence is the
   `%license` file `/usr/share/licenses/tierstore/LICENSE`. It has no `%config` file. The package requires `systemd` and `glibc >= 2.28`. Its `%post` (every install and upgrade)
-  does what the `postinst` does, each step only where its tool or the `tierstore` group is there,
+  does what the `postinst` does but for the removal of the hand-placed files, each step only where its tool or the `tierstore` group is there,
   so a container without systemd installs; its `%postun` runs `systemctl daemon-reload` when the
   last version is removed. Nothing starts or enables an instance, and removing the package leaves the
   account and `/etc/tierstore`. The file is the same bytes for the same inputs (build time and file

@@ -155,6 +155,16 @@ fn the_data_holds_each_file_at_its_path_and_mode_owned_by_root_with_directories_
             ("./usr/lib/systemd/", true, 0o755),
             ("./usr/lib/systemd/system/", true, 0o755),
             (
+                "./usr/lib/systemd/system/system-tierstore.slice.d/",
+                true,
+                0o755
+            ),
+            (
+                "./usr/lib/systemd/system/system-tierstore.slice.d/10-cpu-weight.conf",
+                false,
+                0o644
+            ),
+            (
                 "./usr/lib/systemd/system/tierstore-cache-volume.service",
                 false,
                 0o644
@@ -232,6 +242,10 @@ fn the_files_hold_the_binary_the_packaging_files_the_licence_and_the_notice() {
     assert_eq!(
         content("./usr/lib/systemd/system/tierstore-cache-volume.service"),
         packaging("tierstore-cache-volume.service")
+    );
+    assert_eq!(
+        content("./usr/lib/systemd/system/system-tierstore.slice.d/10-cpu-weight.conf"),
+        packaging("system-tierstore.slice.d/10-cpu-weight.conf")
     );
     assert_eq!(
         content("./usr/lib/sysusers.d/tierstore.conf"),
@@ -456,6 +470,38 @@ fn the_volume_unit_runs_the_verb_as_root_once_a_boot_in_the_hosts_namespace() {
 }
 
 #[test]
+fn the_slice_drop_in_gives_the_slice_of_the_instances_the_templates_cpu_weight_and_no_memory_setting()
+ {
+    // Catches: a weight on another slice than the one systemd runs the template's instances in,
+    // a weight other than the template's, one outside a [Slice] section (ignored), a memory value
+    // in the package's drop-in, and a file named as the hand-placed storage-reservation.conf,
+    // which a file of that name in /etc would shadow.
+    assert_eq!(
+        SLICE_DROP_IN_PATH,
+        "usr/lib/systemd/system/system-tierstore.slice.d/10-cpu-weight.conf"
+    );
+    let settings: Vec<&str> = SLICE_DROP_IN
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.is_empty())
+        .collect();
+    assert_eq!(settings, ["[Slice]", "CPUWeight=1000"]);
+    assert_eq!(unit_values(UNIT, "CPUWeight"), ["1000"]);
+    assert!(!SLICE_DROP_IN.contains("\nMemory"));
+    assert!(
+        takeover::HAND_FILES
+            .iter()
+            .all(|f| !f.path.ends_with("/10-cpu-weight.conf"))
+    );
+    assert!(
+        files(BINARY, NOTICE)
+            .iter()
+            .any(|(path, mode, content)| path == SLICE_DROP_IN_PATH
+                && *mode == 0o644
+                && content == SLICE_DROP_IN.as_bytes())
+    );
+}
+
+#[test]
 fn the_control_file_names_the_package_its_version_architecture_and_size_in_kibibytes() {
     // Catches: a field out of order or missing, an Installed-Size rounded down, a description
     // line that dpkg would read as a new field.
@@ -501,7 +547,7 @@ fn the_control_archive_holds_the_control_file_the_sums_and_the_scripts_and_no_co
     let text = |n: usize| String::from_utf8(items[n].content.clone()).expect("text");
     assert_eq!(text(1), control("0.4.0", "amd64", &files(BINARY, NOTICE)));
     assert_eq!(text(2), md5sums(&files(BINARY, NOTICE)));
-    assert_eq!(text(3), POSTINST);
+    assert_eq!(text(3), postinst());
     assert_eq!(text(4), POSTRM);
     assert!(items.iter().all(|i| i.user == "root" && i.group == "root"));
 }
@@ -526,7 +572,8 @@ fn the_scripts_are_valid_sh_and_start_and_enable_nothing() {
     // Catches: a syntax error that only a host's dpkg would find, and a script that starts or
     // enables the unit, which must wait for the keys under /etc/tierstore.
     let dir = scratch("scripts");
-    for (name, text) in [("postinst", POSTINST), ("postrm", POSTRM)] {
+    let postinst = postinst();
+    for (name, text) in [("postinst", postinst.as_str()), ("postrm", POSTRM)] {
         let path = put(&dir, name, text.as_bytes());
         let status = std::process::Command::new("sh")
             .arg("-n")
@@ -540,7 +587,7 @@ fn the_scripts_are_valid_sh_and_start_and_enable_nothing() {
             }
         }
     }
-    let calls: Vec<&str> = POSTINST
+    let calls: Vec<&str> = postinst
         .lines()
         .filter(|l| l.contains("systemctl") || l.contains("systemd-sysusers"))
         .map(str::trim)
@@ -730,7 +777,7 @@ fn postinst_configure_on_a_fresh_host_makes_the_config_directory_and_starts_noth
     // start marker (the hook's file, which the package does not write), and one that starts,
     // enables or restarts a unit.
     let host = Host::new("postinst-fresh", true, true);
-    let (ok, calls) = host.run(POSTINST, &["configure", ""]);
+    let (ok, calls) = host.run(&postinst(), &["configure", ""]);
     assert!(ok);
     let dir = host.root().join("etc/tierstore");
     assert_eq!(
@@ -759,7 +806,7 @@ fn postinst_leaves_a_config_directory_that_is_there_as_it_is() {
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("mode");
     put(&dir, "config.toml", b"# the host's\n");
     for version in ["", "0.4.0"] {
-        let (ok, calls) = host.run(POSTINST, &["configure", version]);
+        let (ok, calls) = host.run(&postinst(), &["configure", version]);
         assert!(ok);
         assert_eq!(calls, [SYSUSERS_CALL, RELOAD_CALL]);
         assert_eq!(host.config_dir_mode(), Some(0o700));
@@ -772,7 +819,7 @@ fn postinst_leaves_a_config_directory_that_is_there_as_it_is() {
     std::fs::create_dir_all(host.root().join("etc")).expect("etc");
     std::os::unix::fs::symlink("/nonexistent-tierstore", host.root().join("etc/tierstore"))
         .expect("a dangling link");
-    let (ok, calls) = host.run(POSTINST, &["configure", ""]);
+    let (ok, calls) = host.run(&postinst(), &["configure", ""]);
     assert!(ok);
     assert_eq!(calls, [SYSUSERS_CALL, RELOAD_CALL]);
     assert!(
@@ -791,12 +838,12 @@ fn postinst_makes_no_directory_without_the_group_and_no_reload_without_systemd()
     // tierstore (a host whose account was made by hand), one that makes a directory the service
     // could not read, and one that calls systemctl in a container or chroot with no systemd.
     let host = Host::new("postinst-no-group", true, false);
-    let (ok, calls) = host.run(POSTINST, &["configure", ""]);
+    let (ok, calls) = host.run(&postinst(), &["configure", ""]);
     assert!(ok);
     assert_eq!(calls, [SYSUSERS_CALL, GETENT_CALL, RELOAD_CALL]);
     assert_eq!(host.config_dir_mode(), None);
     let host = Host::new("postinst-no-systemd", false, true);
-    let (ok, calls) = host.run(POSTINST, &["configure", ""]);
+    let (ok, calls) = host.run(&postinst(), &["configure", ""]);
     assert!(ok);
     assert_eq!(
         calls,
@@ -822,7 +869,7 @@ fn postinst_does_nothing_but_on_configure() {
         "abort-deconfigure",
         "triggered",
     ] {
-        let (ok, calls) = host.run(POSTINST, &[action, "0.4.0"]);
+        let (ok, calls) = host.run(&postinst(), &[action, "0.4.0"]);
         assert!(ok, "{action}");
         assert!(calls.is_empty(), "{action}: {calls:?}");
     }
