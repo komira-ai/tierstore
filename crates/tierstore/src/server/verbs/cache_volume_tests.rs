@@ -11,21 +11,21 @@ use std::path::{Path, PathBuf};
 
 use tierstore_testkit::dir::TestDir;
 
-use super::{Machine, mounts_in, run, run_on, unescaped};
+use super::{Machine, run, run_on};
 use crate::server::update_hook::machine::{Call, Output, RunError, Runner};
 use crate::server::verbs::testing::{args, status};
 
 /// The volume's mount, as the file names it.
-const MOUNT: &str = "/var/lib/tierstore-cache";
+pub(super) const MOUNT: &str = "/var/lib/tierstore-cache";
 /// The cache directory, below it.
-const CACHE: &str = "/var/lib/tierstore-cache/cas";
+pub(super) const CACHE: &str = "/var/lib/tierstore-cache/cas";
 /// The image.
-const IMAGE: &str = "/var/lib/tierstore-cache.img";
+pub(super) const IMAGE: &str = "/var/lib/tierstore-cache.img";
 /// The size of the image: 1 MiB.
 const SIZE: u64 = 1 << 20;
 
 /// A cache node's file whose `[local_cache.volume]` is `volume`, with the cache directory `cache`.
-fn file_text(cache: &str, volume: &str) -> String {
+pub(super) fn file_text(cache: &str, volume: &str) -> String {
     format!(
         "[server]\nproxy_id = \"c1\"\n\n[local_cache]\npath = \"{cache}\"\nbudget = \"1GiB\"\n\n\
          [local_cache.volume]\n{volume}\n[cold_store]\nkind = \"memory\"\n"
@@ -33,12 +33,12 @@ fn file_text(cache: &str, volume: &str) -> String {
 }
 
 /// The volume of an image of [`SIZE`].
-fn image_volume() -> String {
+pub(super) fn image_volume() -> String {
     format!("mount = \"{MOUNT}\"\nimage = \"{IMAGE}\"\nsize = \"1MiB\"\n")
 }
 
 /// The volume of a mount the host makes itself.
-fn own_mount() -> String {
+pub(super) fn own_mount() -> String {
     format!("mount = \"{MOUNT}\"\n")
 }
 
@@ -71,7 +71,7 @@ struct State {
 }
 
 /// The fake programs, over the mount list of the scratch root `root`.
-struct Programs {
+pub(super) struct Programs {
     root: PathBuf,
     state: RefCell<State>,
 }
@@ -90,7 +90,7 @@ impl Programs {
     }
 
     /// Every call so far.
-    fn calls(&self) -> Vec<String> {
+    pub(super) fn calls(&self) -> Vec<String> {
         self.state.borrow().calls.clone()
     }
 
@@ -198,7 +198,7 @@ const ROOT_LINE: &str = "21 0 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw,e
 
 /// Adds a mount of `fstype` at `point` to the mount list of `root`, its spaces escaped as the
 /// kernel writes them.
-fn mount_line(root: &Path, point: &Path, fstype: &str) {
+pub(super) fn mount_line(root: &Path, point: &Path, fstype: &str) {
     let list = root.join("proc/self/mountinfo");
     let mut text = fs::read_to_string(&list).unwrap();
     let id = text.lines().count() + 30;
@@ -220,15 +220,15 @@ fn me() -> (u32, u32) {
 /// A host under a scratch root: `etc/passwd` names the user the test runs as `tierstore` (so the
 /// directory the verb gives the account is the test's to read and write), the mount list holds
 /// the root file system alone, `/var/lib` is there, and so are the three programs.
-struct Host {
+pub(super) struct Host {
     _dir: TestDir,
-    root: PathBuf,
-    programs: Programs,
+    pub(super) root: PathBuf,
+    pub(super) programs: Programs,
     config: PathBuf,
 }
 
 impl Host {
-    fn new(name: &str, text: &str) -> Host {
+    pub(super) fn new(name: &str, text: &str) -> Host {
         let dir = TestDir::under(std::env::temp_dir(), name);
         let root = dir.path().to_path_buf();
         let (uid, gid) = me();
@@ -257,7 +257,7 @@ impl Host {
     }
 
     /// `path`, absolute on the host, under the root.
-    fn at(&self, path: &str) -> PathBuf {
+    pub(super) fn at(&self, path: &str) -> PathBuf {
         self.root.join(path.trim_start_matches('/'))
     }
 
@@ -286,7 +286,7 @@ impl Host {
 
     /// Runs the verb, which must fail with status 1: the one line it wrote on standard error,
     /// without the verb's name and the newline.
-    fn fails(&self) -> String {
+    pub(super) fn fails(&self) -> String {
         let (code, out, err) = self.run();
         assert_eq!(code, status(1), "{out}{err}");
         err.strip_prefix("tierstore cache-volume: ")
@@ -476,6 +476,25 @@ fn an_existing_cache_directory_of_the_account_is_left_with_what_it_holds() {
     host.ok();
     assert_eq!(mode(&host.at(CACHE)), 0o700);
     assert_eq!(fs::read(host.at(CACHE).join("packs")).unwrap(), b"held");
+
+    // A directory between the mount and the cache directory that is there is kept as it is.
+    let deep = "/var/lib/tierstore-cache/nodes/cas";
+    let host = Host::new("tcv-kept-between", &file_text(deep, &own_mount()));
+    host.mounted(MOUNT, "xfs");
+    fs::create_dir(host.at("/var/lib/tierstore-cache/nodes")).unwrap();
+    fs::set_permissions(
+        host.at("/var/lib/tierstore-cache/nodes"),
+        fs::Permissions::from_mode(0o711),
+    )
+    .unwrap();
+    assert_eq!(
+        host.ok(),
+        format!(
+            "{MOUNT} is mounted (xfs): taken as it is\n\
+             made the cache directory {deep}, owned by tierstore, mode 0750\n"
+        )
+    );
+    assert_eq!(mode(&host.at("/var/lib/tierstore-cache/nodes")), 0o711);
 }
 
 /// Asserts that a cache directory owned by another account (here the host's `etc/passwd` names
@@ -730,6 +749,16 @@ fn a_missing_or_failing_program_fails_and_a_half_made_image_is_made_again() {
         host.fails(),
         "mkfs.xfs is in none of /usr/sbin, /usr/bin, /sbin, /bin"
     );
+    // A directory of programs that cannot be looked in fails the run naming the path.
+    fs::remove_dir_all(host.at("/usr/sbin")).unwrap();
+    fs::write(host.at("/usr/sbin"), b"").unwrap();
+    let why = host.fails();
+    assert!(why.contains("/usr/sbin/mkfs.xfs: "), "{why}");
+    fs::remove_file(host.at("/usr/sbin")).unwrap();
+    fs::create_dir(host.at("/usr/sbin")).unwrap();
+    for program in ["losetup", "mount"] {
+        fs::write(host.at("/usr/sbin").join(program), b"").unwrap();
+    }
     fs::create_dir_all(host.at("/sbin")).unwrap();
     fs::write(host.at("/sbin/mkfs.xfs"), b"").unwrap();
 
@@ -858,34 +887,6 @@ fn a_path_that_cannot_be_looked_at_fails_the_run() {
     assert!(host.fails().starts_with(&format!("{CACHE}: ")));
 }
 
-/// Asserts how a mount list is read: the mount point is the fifth field with its octal escapes
-/// undone, the file system is the field after the `-` past the optional fields (of any number),
-/// and a line of another form is passed over; an escape that is not three octal digits of a byte
-/// is kept as it is.
-#[test]
-fn a_mount_list_is_read_as_the_kernel_writes_it() {
-    let text = "21 0 8:1 / / rw shared:1 - ext4 /dev/sda1 rw\n\
-                40 21 7:0 / /var/lib/a\\040b rw,noatime shared:2 master:1 - xfs /dev/loop0 rw\n\
-                41 21 0:5 / /x rw - tmpfs tmpfs rw\n\
-                short line\n\
-                42 21 0:6 / /no-dash rw shared:3\n";
-    let mounts = mounts_in(text);
-    let listed: Vec<(String, &str)> = mounts
-        .iter()
-        .map(|m| (m.point.display().to_string(), m.fstype.as_str()))
-        .collect();
-    assert_eq!(
-        listed,
-        [
-            ("/".to_owned(), "ext4"),
-            ("/var/lib/a b".to_owned(), "xfs"),
-            ("/x".to_owned(), "tmpfs"),
-        ]
-    );
-    assert_eq!(unescaped("a\\011b\\134c\\012"), "a\tb\\c\n");
-    assert_eq!(unescaped("a\\777b\\08x\\04"), "a\\777b\\08x\\04");
-}
-
 /// Asserts that a run fails at once, doing nothing, while another run holds the lock
 /// (`/run/tierstore-cache-volume.lock`), and goes on once it is let go; and that a run that cannot
 /// open the lock fails naming it. Catches two runs (the unit and one by hand) that would both
@@ -930,4 +931,28 @@ fn a_mount_with_a_link_on_its_path_fails() {
     );
     assert_eq!(host.programs.calls(), Vec::<String>::new());
     assert!(!host.at(IMAGE).exists());
+}
+
+/// Asserts the verb's command line as the unit gives it (`--config <file>`), on the host's own
+/// root and runner: a file without `[local_cache.volume]` is status 0 and touches nothing of the
+/// host; and that the dispatch of the verbs answers it by name.
+#[test]
+fn the_command_line_of_the_unit_runs_the_verb() {
+    let host = Host::new("tcv-command-line", "[server]\nproxy_id = \"c1\"\n");
+    let config = host.config.display().to_string();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(
+        &args(&["cache-volume", "--config", config.as_str()]),
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(format!("{code:?}"), status(0));
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        format!("{config} has no [local_cache.volume]: nothing to do\n")
+    );
+    assert_eq!(err, b"");
+    let answered =
+        crate::server::verbs::answer(&args(&["cache-volume", "--config", config.as_str()]));
+    assert_eq!(answered.map(|code| format!("{code:?}")), Some(status(0)));
 }

@@ -3,7 +3,9 @@
 
 use crate::server::update_hook::{Reason, Step, VOLUME_UNIT_IN_RELEASE};
 
-use super::fake::{NEW, OLD, SystemdFake, WITH_SOCKET, assert_deferred, assert_ok, detail, params};
+use super::fake::{
+    NEW, OLD, SystemdFake, WITH_SOCKET, assert_deferred, assert_ok, detail, params, params_with,
+};
 
 use Step::Prepare;
 
@@ -174,4 +176,26 @@ fn an_update_looks_for_no_program() {
     fake.add_file(GUARD);
     assert_ok(&fake.run(Prepare, &params(NEW, Some(OLD))));
     assert!(fake.lookups().is_empty(), "{:?}", fake.lookups());
+}
+
+/// Asserts that a first install whose params name no configuration file, or name one that is not
+/// on the host, waits for no program: there is no image to make. The step goes on to what it says
+/// of such params (not `host_not_ready`), and `mkfs.xfs` is not looked for.
+#[test]
+fn a_first_install_without_a_file_waits_for_no_program() {
+    for (config, p) in [
+        (Some(WITH_IMAGE), params_with(NEW, None, "")),
+        (None, params(NEW, None)),
+    ] {
+        let fake = SystemdFake::empty();
+        fake.add_file(&volume_unit());
+        fake.set_config(config);
+        let done = fake.run(Prepare, &p);
+        assert!(
+            !detail(&done).starts_with("a first install waits"),
+            "{}",
+            detail(&done)
+        );
+        assert!(!fake.lookups().contains(&"program mkfs.xfs".to_owned()));
+    }
 }

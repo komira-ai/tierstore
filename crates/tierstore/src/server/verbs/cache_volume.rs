@@ -212,17 +212,15 @@ impl Machine<'_> {
             .ancestors()
             .filter(|dir| dir.parent().is_some())
         {
-            match fs::symlink_metadata(self.at(dir)) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    return Err(format!(
-                        "{} is a link: [local_cache.volume] mount must be the path the host \
-                         mounts at, with no link on it",
-                        dir.display()
-                    ));
-                }
-                Ok(_) => {}
-                Err(error) if matches!(error.kind(), ErrorKind::NotFound) => {}
-                Err(error) => return Err(format!("{}: {error}", dir.display())),
+            // A path that cannot be looked at is named by the step that needs it.
+            if let Ok(meta) = fs::symlink_metadata(self.at(dir))
+                && meta.file_type().is_symlink()
+            {
+                return Err(format!(
+                    "{} is a link: [local_cache.volume] mount must be the path the host mounts \
+                     at, with no link on it",
+                    dir.display()
+                ));
             }
         }
         Ok(())
@@ -381,11 +379,11 @@ impl Machine<'_> {
             MKFS_TIMEOUT,
         )?;
         fs::rename(&making, file).map_err(|error| fault("renaming", error))?;
-        if let Some(parent) = file.parent() {
-            File::open(parent)
-                .and_then(|dir| dir.sync_all())
-                .map_err(|error| format!("syncing {}: {error}", parent.display()))?;
-        }
+        // The directory of the image (an absolute path has one), so the rename is on the disk.
+        let parent = file.parent().unwrap_or(file);
+        File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|error| format!("syncing {}: {error}", parent.display()))?;
         said.push(format!(
             "made the image {} ({} bytes, sparse) and formatted it with {MKFS_XFS}",
             image.path.display(),
@@ -697,6 +695,12 @@ fn unescaped(field: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+#[cfg(test)]
+#[path = "cache_volume_fault_tests.rs"]
+mod fault_tests;
+#[cfg(test)]
+#[path = "cache_volume_mountinfo_tests.rs"]
+mod mountinfo_tests;
 #[cfg(test)]
 #[path = "cache_volume_tests.rs"]
 mod tests;
