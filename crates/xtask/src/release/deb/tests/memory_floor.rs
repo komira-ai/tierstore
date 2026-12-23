@@ -130,7 +130,7 @@ fn the_floor_is_read_only_as_bytes_from_one_line_in_its_section() {
         None
     );
     assert_eq!(floor_of("[Service]\nMemoryMin=10%\n", "[Service]"), None);
-    // A floor written with spaces around `=`, which systemd reads too, is not taken as one here: the
-    // floor of tierstore's units is written without them, and a test that misses it fails.
+    // A floor written with spaces around `=`, which systemd reads too, is not taken as one here:
+    // the floor of tierstore's units is written without them, and a test that misses it fails.
     assert_eq!(floor_of("[Service]\nMemoryMin = 4M\n", "[Service]"), None);
 }
