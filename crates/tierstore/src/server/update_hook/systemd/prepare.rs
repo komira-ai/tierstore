@@ -188,8 +188,10 @@ pub(super) fn prepare(
 fn wait_for_programs(c: &Ctx<'_, '_>, params: &Params) -> Result<(), Done> {
     let lookup = c.ports.lookup;
     let mut missing = Vec::new();
-    if let Some(image) = image_to_make(c, params)?
-        && lookup.exists(&params.staged_release.join(VOLUME_UNIT_IN_RELEASE))?
+    // The file is read only for a release whose unit formats an image: an archive release reads
+    // nothing here.
+    if lookup.exists(&params.staged_release.join(VOLUME_UNIT_IN_RELEASE))?
+        && let Some(image) = image_to_make(c, params)?
         && lookup.program(MKFS_XFS)?.is_none()
     {
         missing.push(format!(

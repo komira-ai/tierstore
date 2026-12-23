@@ -498,7 +498,14 @@ fn rpm_info_lists_the_header_and_the_files_as_rpm_does() {
             .contains(&"-0644 root:root /usr/share/licenses/tierstore/LICENSE %license".to_owned())
     );
     assert!(lines.iter().all(|l| !l.contains("/etc/")), "{lines:?}");
-    assert_eq!(lines.len(), 6 + 11);
+    // A line for each header field above, then one for each entry of the package.
+    let entries = inspect(&package()).expect("inspect").entries.len();
+    assert_eq!(lines.len(), 6 + entries);
+    assert!(
+        lines[6..]
+            .iter()
+            .all(|l| l.starts_with('-') || l.starts_with('d'))
+    );
     let mut bad = package();
     let last = bad.len() - 1;
     bad[last] ^= 1;

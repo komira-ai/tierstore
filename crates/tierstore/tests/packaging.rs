@@ -264,7 +264,7 @@ fn the_unit_is_hardened() {
 fn the_start_check_refuses_a_cache_volume_image_with_no_size() {
     let dir = TestDir::under(std::env::temp_dir(), "pk-volume");
     let key = dir.path().join("access.key");
-    std::fs::write(&key, "AKIDVOLUME\nsecretvolume\n").unwrap();
+    std::fs::write(&key, "AKIDVOLUME\nsecret-of-the-volume-test\n").unwrap();
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
     let mount = dir.path().join("volume");
     let cache = mount.join("kbf-cas");

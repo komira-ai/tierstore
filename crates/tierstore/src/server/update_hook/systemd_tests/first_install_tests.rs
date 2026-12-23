@@ -83,15 +83,19 @@ fn a_first_install_needs_mkfs_xfs_only_for_an_image_to_make() {
     assert_ok(&fake.run(Prepare, &params(NEW, None)));
     assert!(!fake.lookups().contains(&"program mkfs.xfs".to_owned()));
 
-    // A release without the unit (hostkeeper's archive package) formats nothing.
+    // A release without the unit (hostkeeper's archive package) formats nothing, and its first
+    // install reads no configuration for it.
     let fake = SystemdFake::empty();
     fake.set_config(Some(WITH_IMAGE));
     assert_ok(&fake.run(Prepare, &params(NEW, None)));
-    assert!(!fake.lookups().contains(&"program mkfs.xfs".to_owned()));
-    assert!(
-        fake.lookups()
-            .contains(&format!("exists {}", volume_unit()))
+    assert_eq!(
+        fake.lookups(),
+        [
+            format!("exists {}", volume_unit()),
+            format!("exists {GUARD}")
+        ]
     );
+    assert_eq!(fake.config_paths(), Vec::<String>::new());
 
     let own_mount = WITH_IMAGE.replace(
         "image = \"/var/lib/tierstore-cache.img\"\nsize = \"210GiB\"\n",
@@ -107,7 +111,14 @@ fn a_first_install_needs_mkfs_xfs_only_for_an_image_to_make() {
     ] {
         let fake = host(text);
         assert_ok(&fake.run(Prepare, &params(NEW, None)));
-        assert_eq!(fake.lookups(), [format!("exists {GUARD}")], "{text:?}");
+        assert_eq!(
+            fake.lookups(),
+            [
+                format!("exists {}", volume_unit()),
+                format!("exists {GUARD}")
+            ],
+            "{text:?}"
+        );
     }
 }
 
