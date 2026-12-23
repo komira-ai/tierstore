@@ -89,9 +89,9 @@ pub use params::{
     TARGET_VERSION_KEY,
 };
 pub use ports::{
-    Clock, Control, Family, Host, Instance, Instances, Launchd, LaunchdPorts, Lock, Markers,
-    MountProvider, PortError, PortKind, ProviderCode, ProviderFault, ReadFault, Reply, StateDir,
-    SystemdPorts, TreeAt, TreeNode, UnitState, Units,
+    Clock, Control, Family, Host, Instance, Instances, Launchd, LaunchdPorts, Lock, Lookup,
+    Markers, MountProvider, PortError, PortKind, ProviderCode, ProviderFault, ReadFault, Reply,
+    StateDir, SystemdPorts, TreeAt, TreeNode, UnitState, Units,
 };
 pub use probe::{Build, CacheMode, build_of, config_of, readiness};
 pub use record::{
@@ -135,6 +135,11 @@ pub const RELEASE_BINARY: &str = "bin/tierstore";
 /// the binary at `/usr/libexec/tierstore/tierstore`, the path its unit template runs. The hook
 /// of the systemd arm asks this one when nothing is at [`RELEASE_BINARY`].
 pub const PACKAGE_RELEASE_BINARY: &str = "tree/usr/libexec/tierstore/tierstore";
+/// The cache volume's unit in a release of the Debian or RPM package, under its version directory
+/// (as [`PACKAGE_RELEASE_BINARY`]): the unit that formats a new image, which a first install's
+/// `prepare` waits for `mkfs.xfs` for. hostkeeper's archive package has none.
+pub(crate) const VOLUME_UNIT_IN_RELEASE: &str =
+    "tree/usr/lib/systemd/system/tierstore-cache-volume.service";
 /// The binary of a release of the macOS installer package, under its version directory:
 /// hostkeeper's `macos-pkg` installer expands the `.pkg`'s payload (install location `/`) into
 /// the version directory's `tree/`, and the package puts the binary at

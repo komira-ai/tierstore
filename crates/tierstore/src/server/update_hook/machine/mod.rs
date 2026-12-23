@@ -15,6 +15,7 @@ mod control;
 mod host;
 mod instances;
 mod launchd;
+mod lookup;
 mod markers;
 mod nfs_read;
 mod provider;
@@ -38,6 +39,7 @@ pub use launchd::{
     NOT_FOUND as LAUNCHCTL_NOT_FOUND, bootout_args, bootstrap_args, disable_args, enable_args,
     kill_args, print_args,
 };
+pub use lookup::{HostLookup, PROGRAM_DIRS};
 pub use markers::MarkerFiles;
 /// The call of a provider over a connection, its frames and its bounds, which `tierstore mount`
 /// asks the node's provider with too (`verbs/mount_service.rs`).
@@ -91,6 +93,8 @@ mod host_tests;
 mod instances_tests;
 #[cfg(test)]
 mod launchd_tests;
+#[cfg(test)]
+mod lookup_tests;
 #[cfg(test)]
 mod markers_tests;
 #[cfg(test)]

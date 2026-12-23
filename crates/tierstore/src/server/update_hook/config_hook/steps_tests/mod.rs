@@ -402,6 +402,7 @@ impl Linux {
                 control: &self.control,
             },
             host: &running,
+            lookup: &self.fake,
             provider: &self.fake.provider,
             clock: &self.fake,
             state: &self.fake,

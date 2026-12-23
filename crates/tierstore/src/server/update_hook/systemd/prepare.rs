@@ -1,8 +1,17 @@
 //! `prepare`: can the node take the update, and which way; the record of the update. Nothing is
 //! started.
+//!
+//! A first install waits for the programs the units of the package will run before it changes
+//! anything: while `mkfs.xfs` is not on the host and the file's `[local_cache.volume]` names an
+//! image that is not there yet, in a release that has the cache volume's unit (the Debian and RPM
+//! packages, whose unit formats it; hostkeeper's archive package has none), or `/usr/sbin/nft` is not
+//! there and the host has `/etc/tierstore/guard.nft` (the guard unit loads it with that program),
+//! it defers with [`Reason::HostNotReady`], naming each program, and hostkeeper asks again. It
+//! never fails for them: on a new host they come with the host's own packages.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use super::super::config_hook::GUARD_FILE;
 use super::super::old_layout;
 use super::super::params::{CONFIG_FILE_KEY, Params};
 use super::super::ports::Instance;
@@ -12,18 +21,30 @@ use super::super::shape::fs_interface;
 use super::super::{
     CACHE_HANDOFF_CAPABILITY, DIR_TIER_KIND, HANDOFF_CAPABILITY, HANDOFF_SERVICE_CAPABILITY,
     HANDOFF_SOCKET_KEY, HANDOFF_STATE_DIR_CAPABILITY, HOT_STORE_TABLE, LOCAL_CACHE_TABLE,
+    VOLUME_UNIT_IN_RELEASE,
 };
 use super::cleanup::{drain_note, finish};
 use super::{Ctx, unit_name};
+use crate::server::config_cache::config_volume::{MKFS_XFS, volume_in};
 
 /// How long hostkeeper waits before it asks again when both instances run.
 const BOTH_RUNNING_RETRY_SECS: u64 = 30;
+
+/// How long hostkeeper waits before it asks again when a first install waits for a program.
+const PROGRAM_RETRY_SECS: u64 = 60;
+
+/// The program the guard unit loads the host's ruleset with (`packaging/tierstore-guard.service`).
+const NFT_PROGRAM: &str = "/usr/sbin/nft";
 
 pub(super) fn prepare(
     c: &Ctx<'_, '_>,
     params: &Params,
     record: Option<&Record>,
 ) -> Result<Done, Done> {
+    // A first install that a program of a unit is missing for waits, before anything is done.
+    if params.previous.is_none() {
+        wait_for_programs(c, params)?;
+    }
     // A committed update still in flight is an earlier one whose `cleanup` did not finish (one of
     // an earlier release gave up while the old instance drained): nothing of it can be undone, and
     // it is finished first, as `cleanup` finishes it. The update is then prepared from the record
@@ -158,6 +179,66 @@ pub(super) fn prepare(
         live.map_or_else(|| "none".to_owned(), unit_name),
         unit_name(next),
     )))
+}
+
+/// Defers a first install while a program a unit of the package will run is not on the host:
+/// `mkfs.xfs` for an image of `[local_cache.volume]` that is still to be made, and `nft` for a
+/// host with the guard's ruleset. A file that cannot be read for its volume is left to the
+/// release's check of it, later in the step.
+fn wait_for_programs(c: &Ctx<'_, '_>, params: &Params) -> Result<(), Done> {
+    let lookup = c.ports.lookup;
+    let mut missing = Vec::new();
+    // The file is read only for a release whose unit formats an image: an archive release reads
+    // nothing here.
+    if lookup.exists(&params.staged_release.join(VOLUME_UNIT_IN_RELEASE))?
+        && let Some(image) = image_to_make(c, params)?
+        && lookup.program(MKFS_XFS)?.is_none()
+    {
+        missing.push(format!(
+            "{MKFS_XFS}, which formats the cache image {} that [local_cache.volume] names",
+            image.display()
+        ));
+    }
+    if lookup.exists(Path::new(GUARD_FILE))? && !lookup.exists(Path::new(NFT_PROGRAM))? {
+        missing.push(format!(
+            "{NFT_PROGRAM}, which loads {GUARD_FILE} (tierstore-guard.service)"
+        ));
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let there = if missing.len() == 1 {
+        "it is"
+    } else {
+        "they are"
+    };
+    Err(Done::deferred(
+        Reason::HostNotReady,
+        format!(
+            "a first install waits for {}: it goes on once {there} installed",
+            missing.join("; and for ")
+        ),
+        PROGRAM_RETRY_SECS,
+    ))
+}
+
+/// The image of `[local_cache.volume]` in the configuration file the params name, when it is not
+/// on the host yet; none when there is no file, no such table, no image in it, or a file that
+/// does not load.
+fn image_to_make(c: &Ctx<'_, '_>, params: &Params) -> Result<Option<PathBuf>, Done> {
+    let Some(path) = &params.config_file else {
+        return Ok(None);
+    };
+    let Some(text) = c.ports.host.config(path)? else {
+        return Ok(None);
+    };
+    let Ok(Some(volume)) = volume_in(&text) else {
+        return Ok(None);
+    };
+    let Some(image) = volume.image else {
+        return Ok(None);
+    };
+    Ok((!c.ports.lookup.exists(&image.path)?).then_some(image.path))
 }
 
 /// The refusal of an update of a node that holds a mount and would be a restart, for the

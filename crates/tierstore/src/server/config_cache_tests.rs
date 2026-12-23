@@ -804,6 +804,7 @@ const LOCAL_CACHE_KEYS: &[&str] = &[
     "write_through",
     "upstream_level",
     "outbox",
+    "volume",
     "whole_fill_limit",
     "pin_limit",
     "cache",

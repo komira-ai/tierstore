@@ -9,7 +9,9 @@
 //! installed under the name the hook bootstraps (`LAUNCHD_PLIST`), and lets launchd wait for the
 //! drain. The template the deb and rpm packages install (`packaging/tierstore@.service`) is held
 //! to this one but for the binary, which is the package's, at the path the hook finds in a staged
-//! release of the package, and for the install step, which it has none of.
+//! release of the package, for the install step, which it has none of, and for its order on the
+//! cache volume's unit and before the job agent ([`PACKAGE_ONLY_LINES`]), which this package has
+//! no unit for.
 
 #![allow(
     clippy::unwrap_used,
@@ -62,6 +64,15 @@ const MACOS_DRAIN: (Duration, Duration) = (Duration::from_secs(1), Duration::fro
 
 /// The systemd template.
 const TEMPLATE: &str = "tierstore@.service";
+
+/// The lines of the deb and rpm packages' template that the archive's has not: the order on the
+/// cache volume's unit, which only those packages install, and before the job agent of a build
+/// node. The archive package is left as it is.
+const PACKAGE_ONLY_LINES: [&str; 3] = [
+    "Requires=tierstore-cache-volume.service",
+    "After=tierstore-cache-volume.service",
+    "Before=js-agent-crun.service",
+];
 
 /// The directory of the files of the package.
 fn dir() -> PathBuf {
@@ -545,6 +556,10 @@ fn the_unit_sets_no_option_that_makes_a_mount_namespace() {
     }
     let commented = with_service_line(&template, "#ProtectSystem=strict");
     assert_eq!(mount_namespace_options(&commented), Vec::<String>::new());
+    // The cache volume's unit mounts the volume into the host's namespace too.
+    let volume =
+        std::fs::read_to_string(dir().join("../../tierstore-cache-volume.service")).unwrap();
+    assert_eq!(mount_namespace_options(&volume), Vec::<String>::new());
 }
 
 /// Asserts that every unit that makes the mount grants `CAP_SYS_ADMIN`, the capability of the
@@ -749,7 +764,9 @@ fn settings_of(unit: &str) -> Vec<String> {
 }
 
 /// Asserts that the template of the deb and rpm packages says what the archive's template says,
-/// line for line, but for the binary of `ExecStart=` and `ExecStartPre=` and the install step:
+/// line for line, but for the binary of `ExecStart=` and `ExecStartPre=`, the install step and the
+/// lines of [`PACKAGE_ONLY_LINES`], each of which the package's template has once and the archive's
+/// not at all:
 /// the same state directory, account, file check, drain, restarts, hardening and `[Install]`, and
 /// no start condition in either. The package's binary is the package manager's to replace, so its
 /// template has no step that puts one in place. It would catch a package template that drifts from
@@ -760,8 +777,13 @@ fn the_package_template_is_the_archive_template_but_for_the_binary_and_its_insta
     let archive = settings_of(&read(TEMPLATE));
     let package = settings_of(&package_template());
     let package_binary = format!("/{}", PACKAGE_RELEASE_BINARY.trim_start_matches("tree/"));
+    for line in PACKAGE_ONLY_LINES {
+        let count = |unit: &[String]| unit.iter().filter(|l| l.as_str() == line).count();
+        assert_eq!((count(&package), count(&archive)), (1, 0), "{line}");
+    }
     let as_archive: Vec<String> = package
         .iter()
+        .filter(|line| !PACKAGE_ONLY_LINES.contains(&line.as_str()))
         .map(|line| line.replace(&package_binary, SERVICE_BINARY))
         .collect();
     let archive_without_install: Vec<String> = archive
@@ -780,19 +802,32 @@ fn the_package_template_is_the_archive_template_but_for_the_binary_and_its_insta
 /// Asserts that both templates want the nft guard unit and start after it, besides the network
 /// ordering they already have, and that neither requires it or is stopped with it: the guard is
 /// its own unit, so the stop of the old instance in a hand-over leaves it under the new one, and a
-/// host without `guard.nft` (whose guard unit is skipped) still starts its instances.
+/// host without `guard.nft` (whose guard unit is skipped) still starts its instances. And that the
+/// package's template, alone, requires the cache volume's unit and starts after it and before the
+/// job agent, which would catch an instance that starts with its cache volume not mounted.
 #[test]
 fn both_templates_want_the_guard_and_start_after_it_without_requiring_it() {
-    for unit in [read(TEMPLATE), package_template()] {
+    let volume = "tierstore-cache-volume.service";
+    for (unit, extra) in [(read(TEMPLATE), None), (package_template(), Some(volume))] {
         assert_eq!(
             values(&unit, "Wants"),
             ["network-online.target", "tierstore-guard.service"]
         );
+        let after: Vec<&str> = ["network-online.target", "tierstore-guard.service"]
+            .into_iter()
+            .chain(extra)
+            .collect();
+        assert_eq!(values(&unit, "After"), after);
         assert_eq!(
-            values(&unit, "After"),
-            ["network-online.target", "tierstore-guard.service"]
+            values(&unit, "Requires"),
+            extra.into_iter().collect::<Vec<_>>()
         );
-        for key in ["Requires", "BindsTo", "PartOf", "Before"] {
+        let before = extra.map(|_| "js-agent-crun.service");
+        assert_eq!(
+            values(&unit, "Before"),
+            before.into_iter().collect::<Vec<_>>()
+        );
+        for key in ["BindsTo", "PartOf"] {
             assert_eq!(values(&unit, key), Vec::<String>::new(), "{key}");
         }
     }

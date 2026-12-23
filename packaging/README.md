@@ -8,8 +8,9 @@ of those platforms with its provenance bundle and one release index, `index.json
 (`docs/ci-and-release.md`; `cargo xtask release hostkeeper-package` builds the package from
 `hostkeeper/`, see its README), and as a Debian package for the two Linux platforms
 (`tierstore_<version>_<arch>.deb`, built by `cargo xtask release deb`; an RPM package holds the
-same files). The package installs the binary, the instance template `tierstore@.service` and the
-nft guard unit `tierstore-guard.service` at `/usr/lib/systemd/system`, the sysusers entry, and the example configuration as
+same files). The package installs the binary, the instance template `tierstore@.service`, the
+nft guard unit `tierstore-guard.service` and the cache volume's unit `tierstore-cache-volume.service`
+at `/usr/lib/systemd/system`, the sysusers entry, and the example configuration as
 `/usr/share/doc/tierstore/examples/config.toml`, which nothing reads. It writes nothing in
 `/etc`, enables and starts no instance, and leaves the configuration to the host
 ([The Debian and RPM template](#the-debian-and-rpm-template)). No container image is released.
@@ -28,6 +29,7 @@ fails a build whose binary asks for a newer `GLIBC_` symbol version (`docs/ci-an
 | `tierstore.service` | the unit to place by hand: the binary as `tierstore` run with `/etc/tierstore/config.toml` (from `storage-node.toml`), an account that is not root, a stop that waits for the drain, and the hardening of the other example units |
 | `tierstore@.service` | the instance template the deb and rpm packages install at `/usr/lib/systemd/system`: `tierstore@a` and `tierstore@b`, each running `/usr/libexec/tierstore/tierstore --config /etc/tierstore/config.toml`, with no start marker ([The Debian and RPM template](#the-debian-and-rpm-template)) |
 | `tierstore.conf` | the sysusers.d entry of the `tierstore` account (no login, no home) |
+| `tierstore-cache-volume.service` | the cache volume's unit the deb and rpm packages install at `/usr/lib/systemd/system`: run as root, it makes or takes the file system of `[local_cache.volume]` and the cache directory on it, and `tierstore@.service` requires it and starts after it ([The cache volume](#the-cache-volume)) |
 | `tierstore-guard.service` | the nft guard the deb and rpm packages install at `/usr/lib/systemd/system`: it loads `/etc/tierstore/guard.nft` when the host has that file, and `tierstore@.service` wants it and starts after it ([The nft guard unit](#the-nft-guard-unit)) |
 | `config.toml` | the example of `/etc/tierstore/config.toml` for the templates (`tierstore@.service`, hostkeeper's template), which the packages install: a cache node over an S3 store with an `s3`, an `fs` and a `mount-provider` interface, so that `tierstore tree put` and `tierstore mount` work with no `--config`; the keys, a cache in the state directory that takes writes, and the store |
 | `storage-node.toml` | the example of `/etc/tierstore/config.toml` for `tierstore.service`, whose hardening leaves no writable cache directory and no FUSE mount: a storage node, with one `s3` interface, the keys, and an S3 bucket for each tier |
@@ -650,6 +652,7 @@ put 403.
 | `local_cache.keep_wait` | the longest a put waits, once the upstream has the object, for its copy to be put in the cache (default `0s`: the put is answered when the upstream has answered). Past it the put is answered 200 and the copy is finished in the background; counted in `tierstore_cache_keeps_expired_total`. Safe because the upstream already holds the object: a read of it that misses costs only the trip, so read-your-write on the node is best effort past this wait |
 | `local_cache.keep_deadline` | the longest a copy takes in all, from the upstream's acknowledgement (default `60s`, above 0 and not below `keep_wait`); a copy that is not done by then (a hung disk or upstream) is abandoned: its stage file is removed, its slot and room are given back, and it is counted as `deadline` |
 | `local_cache.write_through` | `false` by default: a read cache that refuses every write with 403 before the role of the key is looked at. `true`: the node takes the writes its keys may do and sends each to the upstream, which must be written with a key that may write; the upstream is not tested at start. With it, `local_cache.upstream_level` and `local_cache.outbox`: `local_cache.upstream_level` is `"hot"` (the default) or `"cold"`, the level of acknowledgement a write reaches once the upstream has it (`"cold"`: the upstream is the final store, so a write that asks `x-tierstore-ack: cold` is answered `cold`; with `"hot"` that ask is refused 501; a storage node with a cache refuses `"cold"`); `local_cache.outbox` is the table `[local_cache.outbox]` of a node that writes behind, with `path` (absolute, apart from the cache directory) and `budget` (above 0), both required, which this release checks and makes no directory of. A policy's `ack`, `writers` and `order` and the header `x-tierstore-ack` are in `crates/tierstore/docs/configuration.md`, "The levels of acknowledgement of a write" |
+| `local_cache.volume` | the table `[local_cache.volume]`: the file system `local_cache.path` is on, which the cache volume's unit of the deb and rpm packages makes or takes before an instance starts; `mount` (required; `path` must be below it), and for an image, `image` and `size` (a whole number of 4 KiB blocks, required with `image`). Left out, the cache directory is wherever the host put it ([The cache volume](#the-cache-volume)) |
 | `local_cache.whole_fill_limit` | the most an object may be for a ranged read of it to fill the whole of it: a number or a size such as `"512MiB"`, from 1 byte to the `budget` (default 64 MiB); a larger object is passed through and kept nowhere. A fill reads 8 MiB at a time whatever the limit, so raising it does not raise the memory of the fills |
 | `local_cache.pin_limit` | the most bytes of cached objects that trees may pin against eviction: a number or a size such as `"20GiB"`, from 0 to the `budget` (default half the budget); a pin that would take the pinned bytes over it is refused and the object is kept by recency only |
 | `local_cache.cache` | `true`, the default; `false` is refused (leave `[local_cache]` out to run without a cache) |
@@ -1166,7 +1169,9 @@ the operator's choice, and the shipped file does not make it.
 The deb and rpm packages install `tierstore@.service`, the a/b template of the update hook, in
 place of a single unit. It is the template of `hostkeeper/units` except that it runs
 `/usr/libexec/tierstore/tierstore --config /etc/tierstore/config.toml`, with no step that puts a
-binary in place (the package manager replaces it). No marker decides which instance starts (no
+binary in place (the package manager replaces it), and that it requires the cache volume's unit and
+starts after it, and starts before the job agent of a build node (`Before=js-agent-crun.service`,
+an order that a host without the agent ignores), which the archive package has no unit for. No marker decides which instance starts (no
 `ConditionPathExists=`); before it serves, an instance runs the binary with `--check-config`
 (`ExecStartPre=`). The template has `StateDirectory=tierstore` (mode 0700, the hand-over socket and the lock of a start) and `[Install] WantedBy=multi-user.target`. It is the one unit of `docs/design/one-service.md`
 (section 1.4): it sets no option that gives the service a mount namespace of its own
@@ -1207,6 +1212,49 @@ the file `systemctl reload-or-restart tierstore-guard.service` replaces the tabl
 config package's hook does that reload itself (`tierstore config-hook`, in
 `crates/tierstore/docs/update-hook.md`, "The config hook").
 
+#### The cache volume
+
+The packages also install `tierstore-cache-volume.service`, a `Type=oneshot` unit with
+`RemainAfterExit=yes` that runs `/usr/libexec/tierstore/tierstore cache-volume --config
+/etc/tierstore/config.toml` as root, after `local-fs.target`. `tierstore@.service` has
+`Requires=tierstore-cache-volume.service` and `After=tierstore-cache-volume.service`, so the first
+start of an instance in a boot runs it, and an instance starts only when it succeeded; the other
+instance of a hand-over, and a restart, find it active and do not run it again. A host without
+`/etc/tierstore/config.toml` skips it (`ConditionPathExists=`). It has no `[Install]` section and
+the package enables nothing: an instance's start is what starts it.
+
+It works from `[local_cache.volume]` of the file (`crates/tierstore/docs/configuration.md`, the
+key `local_cache.volume`); a file without the table has nothing to do, and the unit succeeds. At
+every start, in this order:
+
+- a file system already mounted at `mount`, of `xfs` or `ext4`, is taken as it is (the host's own
+  partition, say); another file system there, or two stacked there, fails the unit;
+- with nothing mounted and an `image` named: an image that is not there is made sparse at `size`
+  and formatted with `mkfs.xfs` (made under the name `<image>.making` and renamed when formatted,
+  so a format cut short is made again, never taken); an image that is there is never resized,
+  formatted again or deleted, and one of another size fails the unit. It is attached to a loop
+  device with direct I/O (`losetup --direct-io=on`: the cache's own direct I/O then reaches the
+  disk once, not through the page cache of the image's file system too), or the device it is
+  attached to already is given direct I/O, and mounted at `mount` with `noatime`;
+- with nothing mounted and no image, the unit fails: the host's mount is missing, and the cache is
+  never put on the root file system under the mount point;
+- a file system mounted between `mount` and the cache directory fails the unit;
+- a `mount` with a link on its path fails the unit (the host's list of mounts names where a link
+  leads), and so does a second run while one runs (it holds `/run/tierstore-cache-volume.lock`);
+- the cache directory, `local_cache.path`, is made owned by `tierstore`, mode 0750, when it is not
+  there (the directories between, mode 0755); one owned by `tierstore` is taken as it is, and one
+  owned by another account fails the unit, naming the directory and its owner: the owner of a
+  directory that is there, with its files, is never changed. The root of the mount stays root's.
+
+A unit that fails stops no instance that is running, and the instance that required it does not
+start: `systemctl status tierstore-cache-volume` and its journal say why. Mend the cause (move a
+wrong-size image away, free the mount, give a directory to `tierstore`), then start the instance
+again. The unit mounts into the host's own namespace, where the instances and the jobs see the
+mount, so it sets no option that gives it a mount namespace of its own (`ProtectSystem=`,
+`PrivateMounts=`, `PrivateTmp=` and the others). Stopping it unmounts nothing. `mkfs.xfs` is
+in the package `xfsprogs`, which a first install under the update hook waits for when an image is
+to be made (`crates/tierstore/docs/update-hook.md`).
+
 On a host that does not run the update hook, write `/etc/tierstore/config.toml` (from the
 example `config.toml`, a cache node's) and its key files, `access.key`, `daemons.key` and
 `cold.credentials` (the store's key, which may read and write), each in the form and with the
@@ -1223,8 +1271,11 @@ under hostkeeper the update hook hands over instead.
 
 A configuration that writes outside the state directory (a `dir` hot tier, the path of
 `[local_cache]`, `hot_store.lock_file`) needs those paths owned by the account `tierstore`: the
-template has no `ProtectSystem=`, so the process writes wherever its account may. A path on a mount
-of its own wants `RequiresMountsFor=` in a drop-in of the host's own,
+template has no `ProtectSystem=`, so the process writes wherever its account may. The cache
+directory of a file with `[local_cache.volume]` is the cache volume's unit's, which mounts its
+volume and makes the directory owned by `tierstore` before an instance starts
+([The cache volume](#the-cache-volume)): it needs no drop-in. Another path on a mount of its own
+wants `RequiresMountsFor=` in a drop-in of the host's own,
 `/etc/systemd/system/tierstore@.service.d/*.conf`; do not add `ReadWritePaths=` or another path
 option there, which gives the service a mount namespace of its own again. The package never writes
 there.

@@ -9,7 +9,10 @@
 //! The package has the files of the Debian package ([`deb::files`]) at the same paths and modes,
 //! with the one difference the RPM conventions ask for: the licence is installed as a `%license`
 //! file, `/usr/share/licenses/tierstore/LICENSE`, and not as `/usr/share/doc/tierstore/copyright`.
-//! The guard unit `tierstore-guard.service` is among them. As in the Debian package, nothing in
+//! The guard unit `tierstore-guard.service` is among them, and so is the cache volume's unit
+//! `tierstore-cache-volume.service`, which the template requires and so starts: the package
+//! enables neither, and `%post` tells a running systemd about them with the template. As in the
+//! Debian package, nothing in
 //! `/etc` is the package's: it has no `%config` file, the
 //! example configuration is `/usr/share/doc/tierstore/examples/config.toml`, which nothing reads,
 //! and the instances of the unit template read the host's `/etc/tierstore/config.toml`. Every file

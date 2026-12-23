@@ -486,13 +486,15 @@ fn data_files(deb: &[u8]) -> Vec<(String, u32)> {
     files
 }
 
-/// The nft guard unit of the package: wanted by the template, and not a run unit.
-const GUARD_UNIT: &str = "tierstore-guard.service";
+/// The units of the package that the template starts, and that are not run units: the nft guard
+/// (wanted) and the cache volume's unit (required).
+const STARTED_BY_THE_TEMPLATE: [&str; 2] =
+    ["tierstore-cache-volume.service", "tierstore-guard.service"];
 
 /// Every way the run units and the hook program of the entry `sent` differ from what the package
 /// whose regular files are `files` installs: a run unit must be a unit file of the package or an
 /// instance (`name@i.service`) of one of its templates (`name@.service`), never a template; each
-/// unit file other than the guard must be run, a template by at least one instance; and the hook's program must be an
+/// unit file other than those the template starts must be run, a template by at least one instance; and the hook's program must be an
 /// executable file of the package.
 fn install_problems(sent: &Value, files: &[(String, u32)]) -> Vec<String> {
     let units: Vec<&str> = files
@@ -525,9 +527,10 @@ fn install_problems(sent: &Value, files: &[(String, u32)]) -> Vec<String> {
         }
     }
     for unit in &units {
-        // The guard is wanted by the template, not run by hostkeeper: a host without its ruleset
-        // skips it, which must not read as a run unit that failed to start.
-        if *unit == GUARD_UNIT {
+        // The guard and the cache volume's unit are started by the template, not run by
+        // hostkeeper: a host without the guard's ruleset, or without a configuration, skips them,
+        // which must not read as a run unit that failed to start.
+        if STARTED_BY_THE_TEMPLATE.contains(unit) {
             continue;
         }
         let ran = if unit.ends_with("@.service") {
