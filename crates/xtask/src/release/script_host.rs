@@ -67,10 +67,17 @@ impl Host {
 
     /// Runs `script` with `args`: whether it exited 0, and the calls it made, in order.
     pub(crate) fn run(&self, script: &str, args: &[&str]) -> (bool, Vec<String>) {
+        let (ok, calls, _) = self.run_output(script, args);
+        (ok, calls)
+    }
+
+    /// Runs `script` with `args`: whether it exited 0, the calls it made, in order, and what it
+    /// wrote to its standard output and then to its standard error.
+    pub(crate) fn run_output(&self, script: &str, args: &[&str]) -> (bool, Vec<String>, String) {
         let path = put(&self.dir, "script", script.as_bytes());
         let log = self.dir.join("log");
         let _ = std::fs::remove_file(&log);
-        let status = std::process::Command::new("sh")
+        let output = std::process::Command::new("sh")
             .arg(&path)
             .args(args)
             .env_clear()
@@ -81,14 +88,24 @@ impl Host {
             .env("DPKG_ROOT", self.root())
             .env("STUB_LOG", &log)
             .env("STUB_GROUP", self.dir.join("group"))
-            .status()
+            .output()
             .expect("sh");
         let calls = std::fs::read_to_string(&log)
             .unwrap_or_default()
             .lines()
             .map(str::to_owned)
             .collect();
-        (status.success(), calls)
+        let mut printed = String::from_utf8_lossy(&output.stdout).into_owned();
+        printed.push_str(&String::from_utf8_lossy(&output.stderr));
+        (output.status.success(), calls, printed)
+    }
+
+    /// Puts `text` as the stand-in of `program`, first on the script's `PATH`, in place of the
+    /// one there, if any.
+    pub(crate) fn stub(&self, program: &str, text: &str) {
+        let path = put(&self.dir.join("stubs"), program, text.as_bytes());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("a stand-in that runs");
     }
 
     /// The mode of `etc/tierstore` below the root, if anything is there (not following a link).

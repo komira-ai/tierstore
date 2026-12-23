@@ -497,9 +497,11 @@ const STARTED_BY_THE_TEMPLATE: [&str; 2] =
 /// unit file other than those the template starts must be run, a template by at least one instance; and the hook's program must be an
 /// executable file of the package.
 fn install_problems(sent: &Value, files: &[(String, u32)]) -> Vec<String> {
+    // A unit file is one directly in a unit directory; a drop-in (`<unit>.d/<name>.conf`) is not.
     let units: Vec<&str> = files
         .iter()
         .filter_map(|(path, _)| UNIT_DIRS.iter().find_map(|d| path.strip_prefix(d)))
+        .filter(|unit| !unit.contains('/'))
         .collect();
     let run: Vec<&str> = sent["manifest"]["run"]
         .as_array()
@@ -638,6 +640,13 @@ fn an_entry_and_a_package_whose_units_differ_are_named_each_way() {
         ]
     );
     assert_eq!(install_problems(&earlier, &single), Vec::<String>::new());
+    // A drop-in in a unit directory is no unit file that the entry must run.
+    let drop_in = [
+        program.clone(),
+        unit("tierstore@.service"),
+        unit("system-tierstore.slice.d/10-cpu-weight.conf"),
+    ];
+    assert_eq!(install_problems(&current, &drop_in), Vec::<String>::new());
     let mut both = current.clone();
     both["manifest"]["run"] = json!(["tierstore@.service", "tierstore@.service.d"]);
     assert_eq!(

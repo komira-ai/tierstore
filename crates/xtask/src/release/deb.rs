@@ -11,6 +11,7 @@
 //! | path | mode | what |
 //! |---|---|---|
 //! | `/usr/libexec/tierstore/tierstore` | 0755 | the binary, the exact bytes given |
+//! | `/usr/lib/systemd/system/system-tierstore.slice.d/10-cpu-weight.conf` | 0644 | `packaging/system-tierstore.slice.d/10-cpu-weight.conf`, `CPUWeight=1000` for the slice the template's instances run in, and no memory setting |
 //! | `/usr/lib/systemd/system/tierstore@.service` | 0644 | `packaging/tierstore@.service`, the template of the two instances the update hook alternates between |
 //! | `/usr/lib/systemd/system/tierstore-cache-volume.service` | 0644 | `packaging/tierstore-cache-volume.service`, the cache volume: runs `tierstore cache-volume` as root, which makes or takes the file system of `[local_cache.volume]` and the cache directory on it; skipped on a host without `/etc/tierstore/config.toml` |
 //! | `/usr/lib/systemd/system/tierstore-guard.service` | 0644 | `packaging/tierstore-guard.service`, the nft guard: loads the host's `/etc/tierstore/guard.nft` (placed by another package) and is skipped on a host without it |
@@ -31,9 +32,11 @@
 //! the binary is linked against, so `apt` and `dpkg` refuse to install it on a host with an older
 //! one.
 //!
-//! The maintainer scripts ([`POSTINST`], [`POSTRM`]) create the account with `systemd-sysusers`,
+//! The maintainer scripts ([`postinst`], [`POSTRM`]) create the account with `systemd-sysusers`,
 //! make `/etc/tierstore` (root, group `tierstore`, mode 0750) only when there is nothing at that
-//! path and the group exists, and run `systemctl daemon-reload` when systemd runs. An
+//! path and the group exists, remove each file an earlier hand step placed in
+//! `/etc/systemd/system` that holds exactly its known text and leave and name any other
+//! ([`takeover`]), and run `systemctl daemon-reload` when systemd runs. An
 //! `/etc/tierstore` that is there is left as it is. Nothing starts an instance and nothing enables
 //! one: the markers (`/var/lib/tierstore/run-<letter>`) are the update hook's and the package
 //! writes none, and a host with no configuration starts no server because nothing starts an
@@ -92,6 +95,11 @@ pub const UNIT: &str = include_str!("../../../../packaging/tierstore@.service");
 /// The nft guard unit, as `packaging/tierstore-guard.service`.
 pub const GUARD_UNIT: &str = include_str!("../../../../packaging/tierstore-guard.service");
 
+/// The CPU weight of the slice of the template's instances, as
+/// `packaging/system-tierstore.slice.d/10-cpu-weight.conf`.
+pub const SLICE_DROP_IN: &str =
+    include_str!("../../../../packaging/system-tierstore.slice.d/10-cpu-weight.conf");
+
 /// The cache volume's unit, as `packaging/tierstore-cache-volume.service`.
 pub const VOLUME_UNIT: &str = include_str!("../../../../packaging/tierstore-cache-volume.service");
 
@@ -104,6 +112,12 @@ pub const UNIT_PATH: &str = "usr/lib/systemd/system/tierstore@.service";
 
 /// Where the package puts the nft guard unit (below the root).
 pub const GUARD_UNIT_PATH: &str = "usr/lib/systemd/system/tierstore-guard.service";
+
+/// Where the package puts the slice's CPU weight (below the root): a name of its own, so that the
+/// hand-placed `storage-reservation.conf` in `/etc` ([`takeover`]), which a file of the same name
+/// would be shadowed by, never hides it.
+pub const SLICE_DROP_IN_PATH: &str =
+    "usr/lib/systemd/system/system-tierstore.slice.d/10-cpu-weight.conf";
 
 /// Where the package puts the cache volume's unit (below the root).
 pub const VOLUME_UNIT_PATH: &str = "usr/lib/systemd/system/tierstore-cache-volume.service";
@@ -123,25 +137,45 @@ pub const EXAMPLE_CONFIG: &str = include_str!("../../../../packaging/config.toml
 /// The licence of the project, as `LICENSE`: the package's `copyright` file.
 pub const LICENCE: &str = include_str!("../../../../LICENSE");
 
-/// The `postinst` script.
-pub const POSTINST: &str = "#!/bin/sh
+/// The `postinst` script up to the removal of the hand-placed files ([`takeover`]): its comment,
+/// and then, on `configure`, the account and `/etc/tierstore`.
+const POSTINST_HEAD: &str = "#!/bin/sh
 # Creates the tierstore account, makes /etc/tierstore for the host's configuration when nothing is
-# at that path, and tells systemd about the unit template. It starts nothing and enables nothing,
-# and it leaves an /etc/tierstore that is there, and every file in it, as it is.
+# at that path, removes each file an earlier hand step placed in /etc/systemd/system that holds
+# exactly the known text, and tells systemd about the unit template. It starts nothing and enables
+# nothing, and it leaves an /etc/tierstore that is there, and every file in it, as it is.
 set -e
-if [ \"$1\" = configure ]; then
+";
+
+/// The `postinst`'s steps on `configure` before the removal of the hand-placed files.
+const POSTINST_CONFIGURE: &str = "if [ \"$1\" = configure ]; then
     systemd-sysusers /usr/lib/sysusers.d/tierstore.conf
     if [ ! -e \"$DPKG_ROOT/etc/tierstore\" ] && [ ! -L \"$DPKG_ROOT/etc/tierstore\" ] \\
         && getent group tierstore >/dev/null; then
         mkdir -m 0750 \"$DPKG_ROOT/etc/tierstore\"
         chgrp tierstore \"$DPKG_ROOT/etc/tierstore\"
     fi
-    if [ -d \"$DPKG_ROOT/run/systemd/system\" ]; then
+";
+
+/// The `postinst`'s last step on `configure`, after the removal of the hand-placed files, and its
+/// end.
+const POSTINST_TAIL: &str = "    if [ -d \"$DPKG_ROOT/run/systemd/system\" ]; then
         systemctl daemon-reload
     fi
 fi
 exit 0
 ";
+
+/// The `postinst` script: on `configure` it creates the account, makes `/etc/tierstore` when
+/// nothing is there and the group exists, removes the hand-placed files that hold their known
+/// text ([`takeover`]), and then runs `systemctl daemon-reload` when systemd runs.
+pub fn postinst() -> String {
+    format!(
+        "{POSTINST_HEAD}{}{POSTINST_CONFIGURE}{}{POSTINST_TAIL}",
+        takeover::functions(),
+        takeover::calls()
+    )
+}
 
 /// The `postrm` script.
 pub const POSTRM: &str = "#!/bin/sh
@@ -178,6 +212,7 @@ pub fn files(binary: &[u8], notice: &[u8]) -> Vec<File> {
     let file = |path: &str, mode: u32, bytes: &[u8]| (path.to_owned(), mode, bytes.to_vec());
     vec![
         file(BINARY_PATH, 0o755, binary),
+        file(SLICE_DROP_IN_PATH, 0o644, SLICE_DROP_IN.as_bytes()),
         file(UNIT_PATH, 0o644, UNIT.as_bytes()),
         file(GUARD_UNIT_PATH, 0o644, GUARD_UNIT.as_bytes()),
         file(VOLUME_UNIT_PATH, 0o644, VOLUME_UNIT.as_bytes()),
@@ -347,7 +382,7 @@ pub fn build(version: &str, architecture: &str, files: &[File]) -> Result<Vec<u8
             script(&control(version, architecture, files)),
         ),
         ("./md5sums".to_owned(), 0o644, script(&md5sums(files))),
-        ("./postinst".to_owned(), 0o755, script(POSTINST)),
+        ("./postinst".to_owned(), 0o755, script(&postinst())),
         ("./postrm".to_owned(), 0o755, script(POSTRM)),
     ])?;
     let data_tar = tar_gz(&data_entries(files))?;
@@ -408,6 +443,8 @@ pub fn deb(
         package.len()
     )])
 }
+
+pub mod takeover;
 
 #[cfg(test)]
 mod tests;

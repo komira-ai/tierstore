@@ -11,7 +11,9 @@
 //! file, `/usr/share/licenses/tierstore/LICENSE`, and not as `/usr/share/doc/tierstore/copyright`.
 //! The guard unit `tierstore-guard.service` is among them, and so is the cache volume's unit
 //! `tierstore-cache-volume.service`, which the template requires and so starts: the package
-//! enables neither, and `%post` tells a running systemd about them with the template. As in the
+//! enables neither, and `%post` tells a running systemd about them with the template. The slice
+//! drop-in `system-tierstore.slice.d/10-cpu-weight.conf` is among them too, in a directory the
+//! package owns. As in the
 //! Debian package, nothing in
 //! `/etc` is the package's: it has no `%config` file, the
 //! example configuration is `/usr/share/doc/tierstore/examples/config.toml`, which nothing reads,
@@ -21,7 +23,9 @@
 //! ([`glibc::FLOOR`]), the glibc the binary is linked against, so a host with an older one refuses
 //! the install instead of failing to start the service.
 //!
-//! The scriptlets ([`POST`], [`POSTUN`]) do what the Debian maintainer scripts do. `%post` runs
+//! The scriptlets ([`POST`], [`POSTUN`]) do what the Debian maintainer scripts do, but for the
+//! removal of the files earlier hand steps placed ([`deb::takeover`]), which is the Debian
+//! `postinst`'s alone: `%post` removes none of them. `%post` runs
 //! on every install and upgrade: it creates the account with `systemd-sysusers`, makes
 //! `/etc/tierstore` (root, group `tierstore`, mode 0750) only when there is nothing at that path
 //! and the group exists, and tells a running systemd about the unit template, each step only where
@@ -66,8 +70,9 @@ pub const LICENSE_PATH: &str = "usr/share/licenses/tierstore/LICENSE";
 /// The licence's path in the Debian package, which this package does not have.
 const DEB_LICENSE_PATH: &str = "usr/share/doc/tierstore/copyright";
 
-/// The directories the package owns, with their mode.
-const DIRECTORIES: [(&str, u16); 4] = [
+/// The directories the package owns, with their mode, sorted by path.
+const DIRECTORIES: &[(&str, u16)] = &[
+    ("/usr/lib/systemd/system/system-tierstore.slice.d", 0o755),
     ("/usr/libexec/tierstore", 0o755),
     ("/usr/share/doc/tierstore", 0o755),
     ("/usr/share/doc/tierstore/examples", 0o755),
@@ -154,7 +159,7 @@ pub fn build(version: &str, architecture: &str, files: &[File]) -> Result<Vec<u8
         .requires(Dependency::greater_eq("glibc", glibc::FLOOR))
         .post_install_script(Scriptlet::new(POST).prog(vec!["/bin/sh"]))
         .post_uninstall_script(Scriptlet::new(POSTUN).prog(vec!["/bin/sh"]));
-    for (path, permissions) in DIRECTORIES {
+    for &(path, permissions) in DIRECTORIES {
         builder
             .with_dir_entry(FileOptions::dir(path).permissions(permissions))
             .map_err(failed("add a directory"))?;
