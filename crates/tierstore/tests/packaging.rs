@@ -2,7 +2,8 @@
 //! parses as the binary parses it and names an example file the binary's loader takes, no secret
 //! is on it or in that file, the stop timeout covers the drain, nothing starts the unit by
 //! itself, and it runs as the account that the sysusers.d entry makes; and the start check of the
-//! deb and rpm template refuses a cache volume its unit cannot make. The files of the update
+//! deb and rpm template refuses a cache volume its unit cannot make, and the binary answers that
+//! unit's command line, `tierstore cache-volume --config <file>`. The files of the update
 //! hook (`packaging/hostkeeper/units`) are checked in `packaging_hostkeeper.rs`.
 
 #![allow(
@@ -299,4 +300,53 @@ fn the_start_check_refuses_a_cache_volume_image_with_no_size() {
     );
     let (status, stderr) = check("size = \"210GiB\"");
     assert_eq!((status, stderr.as_str()), (Some(0), ""));
+}
+
+/// Asserts that the binary answers the volume unit's command line,
+/// `tierstore cache-volume --config <file>`, through its dispatch of the verbs and the verb's
+/// parser: on a file without `[local_cache.volume]` it exits 0 and says on standard output that
+/// there is nothing to do, with nothing on standard error; on a file whose table names an image
+/// with no size it exits 2 and says why on standard error, with nothing on standard output.
+/// Neither mounts or makes anything.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_binary_runs_the_cache_volume_verb_of_the_unit() {
+    let dir = TestDir::under(std::env::temp_dir(), "pk-volume-verb");
+    let file = dir.path().join("config.toml");
+    let run = |text: &str| {
+        std::fs::write(&file, text).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_tierstore"))
+            .env_clear()
+            .arg("cache-volume")
+            .arg("--config")
+            .arg(&file)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let shown = file.display();
+    assert_eq!(
+        run("[local_cache]\npath = \"/var/lib/tierstore-cache/kbf-cas\"\n"),
+        (
+            Some(0),
+            format!("{shown} has no [local_cache.volume]: nothing to do\n"),
+            String::new()
+        )
+    );
+    assert_eq!(
+        run(
+            "[local_cache]\npath = \"/var/lib/tierstore-cache/kbf-cas\"\n\n\
+             [local_cache.volume]\nmount = \"/var/lib/tierstore-cache\"\n\
+             image = \"/var/lib/tierstore-cache.img\"\n"
+        ),
+        (
+            Some(2),
+            String::new(),
+            format!("tierstore cache-volume: {shown}: local_cache.volume.size: it is needed\n")
+        )
+    );
 }
