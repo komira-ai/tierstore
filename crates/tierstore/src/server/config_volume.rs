@@ -4,7 +4,7 @@
 //!
 //! ```toml
 //! [local_cache]
-//! path = "/var/lib/tierstore-cache/kbf-cas"   # a directory below the volume's mount
+//! path = "/var/lib/tierstore-cache/cas"       # a directory below the volume's mount
 //!
 //! [local_cache.volume]
 //! mount = "/var/lib/tierstore-cache"          # where the volume is mounted

@@ -267,7 +267,7 @@ fn the_start_check_refuses_a_cache_volume_image_with_no_size() {
     std::fs::write(&key, "AKIDVOLUME\nsecret-of-the-volume-test\n").unwrap();
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
     let mount = dir.path().join("volume");
-    let cache = mount.join("kbf-cas");
+    let cache = mount.join("cas");
     std::fs::create_dir_all(&cache).unwrap();
     let image = dir.path().join("volume.img");
     let file = dir.path().join("config.toml");
@@ -330,7 +330,7 @@ fn the_binary_runs_the_cache_volume_verb_of_the_unit() {
     };
     let shown = file.display();
     assert_eq!(
-        run("[local_cache]\npath = \"/var/lib/tierstore-cache/kbf-cas\"\n"),
+        run("[local_cache]\npath = \"/var/lib/tierstore-cache/cas\"\n"),
         (
             Some(0),
             format!("{shown} has no [local_cache.volume]: nothing to do\n"),
@@ -338,11 +338,9 @@ fn the_binary_runs_the_cache_volume_verb_of_the_unit() {
         )
     );
     assert_eq!(
-        run(
-            "[local_cache]\npath = \"/var/lib/tierstore-cache/kbf-cas\"\n\n\
+        run("[local_cache]\npath = \"/var/lib/tierstore-cache/cas\"\n\n\
              [local_cache.volume]\nmount = \"/var/lib/tierstore-cache\"\n\
-             image = \"/var/lib/tierstore-cache.img\"\n"
-        ),
+             image = \"/var/lib/tierstore-cache.img\"\n"),
         (
             Some(2),
             String::new(),

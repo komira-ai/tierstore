@@ -12,7 +12,7 @@ const IMAGE: &str = "/var/lib/tierstore-cache.img";
 
 /// A configuration whose `[local_cache.volume]` names an image.
 const WITH_IMAGE: &str = "[server]\nhandoff_socket = \"/var/lib/tierstore/handoff.sock\"\n\n\
-     [local_cache]\npath = \"/var/lib/tierstore-cache/kbf-cas\"\n\n\
+     [local_cache]\npath = \"/var/lib/tierstore-cache/cas\"\n\n\
      [local_cache.volume]\nmount = \"/var/lib/tierstore-cache\"\n\
      image = \"/var/lib/tierstore-cache.img\"\nsize = \"210GiB\"\n";
 

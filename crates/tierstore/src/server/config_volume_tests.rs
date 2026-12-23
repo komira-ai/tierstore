@@ -40,7 +40,7 @@ cache  = true
 }
 
 /// The cache directory of the examples, below the mount.
-const CACHE: &str = "/var/lib/tierstore-cache/kbf-cas";
+const CACHE: &str = "/var/lib/tierstore-cache/cas";
 
 /// An image volume of 210 GiB.
 const IMAGE: &str = "mount = \"/var/lib/tierstore-cache\"\nimage = \"/var/lib/tierstore-cache.img\"\nsize = \"210GiB\"";
@@ -140,7 +140,7 @@ fn a_volume_that_breaks_a_rule_is_refused_naming_the_key() {
             format!("mount: {below}"),
         ),
         (
-            "kbf-cas",
+            "cas",
             "mount = \"/var/lib/tierstore-cache\"",
             format!("mount: {below}"),
         ),

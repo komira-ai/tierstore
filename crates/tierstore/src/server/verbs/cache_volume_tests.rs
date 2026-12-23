@@ -18,7 +18,7 @@ use crate::server::verbs::testing::{args, status};
 /// The volume's mount, as the file names it.
 const MOUNT: &str = "/var/lib/tierstore-cache";
 /// The cache directory, below it.
-const CACHE: &str = "/var/lib/tierstore-cache/kbf-cas";
+const CACHE: &str = "/var/lib/tierstore-cache/cas";
 /// The image.
 const IMAGE: &str = "/var/lib/tierstore-cache.img";
 /// The size of the image: 1 MiB.
@@ -434,7 +434,7 @@ fn a_second_start_changes_nothing_and_a_reboot_formats_nothing() {
 /// start that fails with `EACCES` at the cache's lock under a directory of root's.
 #[test]
 fn a_fresh_cache_directory_is_the_accounts_and_writable_by_it() {
-    let deep = "/var/lib/tierstore-cache/nodes/kbf-cas";
+    let deep = "/var/lib/tierstore-cache/nodes/cas";
     let host = Host::new("tcv-fresh", &file_text(deep, &own_mount()));
     host.mounted(MOUNT, "xfs");
     fs::set_permissions(host.at(MOUNT), fs::Permissions::from_mode(0o711)).unwrap();
@@ -559,7 +559,7 @@ fn another_or_a_stacked_file_system_at_the_mount_fails() {
         )
     );
 
-    let deep = "/var/lib/tierstore-cache/nodes/kbf-cas";
+    let deep = "/var/lib/tierstore-cache/nodes/cas";
     for (cache, inner) in [(CACHE, CACHE), (deep, "/var/lib/tierstore-cache/nodes")] {
         let host = Host::new("tcv-inner", &file_text(cache, &own_mount()));
         host.mounted(MOUNT, "xfs");
@@ -777,7 +777,7 @@ fn what_is_in_the_way_fails_the_run_naming_it() {
         format!("{IMAGE} is not a regular file: it is not taken as the image")
     );
 
-    let deep = "/var/lib/tierstore-cache/nodes/kbf-cas";
+    let deep = "/var/lib/tierstore-cache/nodes/cas";
     let host = Host::new("tcv-link", &file_text(deep, &own_mount()));
     host.mounted(MOUNT, "xfs");
     symlink(
@@ -846,7 +846,7 @@ fn a_path_that_cannot_be_looked_at_fails_the_run() {
     fs::write(host.at("/var/lib"), b"").unwrap();
     assert!(host.fails().starts_with(&format!("{MOUNT}: ")));
 
-    let deep = "/var/lib/tierstore-cache/nodes/kbf-cas";
+    let deep = "/var/lib/tierstore-cache/nodes/cas";
     let host = Host::new("tcv-enotdir-between", &file_text(deep, &own_mount()));
     mount_line(&host.root, &host.at(MOUNT), "xfs");
     fs::write(host.at(MOUNT), b"").unwrap();
