@@ -260,7 +260,8 @@ fn the_scriptlets_do_what_the_postinst_does_where_a_host_has_systemd() {
     // Catches: a %post whose account, group, mode or condition for /etc/tierstore differs from
     // the Debian postinst's (whose behaviour its own tests run), so a host would run the same
     // unit under another account, read the keys with another mode, or have a directory of its
-    // own changed by one package and not the other.
+    // own changed by one package and not the other; and a %post that removes the hand-placed
+    // files of the Debian postinst, which the RPM package leaves.
     for (deb_line, rpm_line) in [
         (
             "if [ ! -e \"$DPKG_ROOT/etc/tierstore\" ] && [ ! -L \"$DPKG_ROOT/etc/tierstore\" ] \\",
@@ -288,6 +289,17 @@ fn the_scriptlets_do_what_the_postinst_does_where_a_host_has_systemd() {
     }
     let postinst = deb::postinst();
     assert!(postinst.contains("&& getent group tierstore >/dev/null; then"));
+    // The removal of hand-placed files is the Debian postinst's alone.
+    for word in [
+        "rm ",
+        "/etc/systemd/system",
+        "cmp ",
+        "sha256sum",
+        "tierstore_take",
+    ] {
+        assert!(postinst.contains(word), "{word}");
+        assert!(!POST.contains(word), "{word}");
+    }
     for script in [postinst.as_str(), POST] {
         assert!(!script.contains("chmod"), "{script}");
         assert!(!script.contains("config.toml"), "{script}");

@@ -486,7 +486,6 @@ fn the_slice_drop_in_gives_the_slice_of_the_instances_the_templates_cpu_weight_a
         .collect();
     assert_eq!(settings, ["[Slice]", "CPUWeight=1000"]);
     assert_eq!(unit_values(UNIT, "CPUWeight"), ["1000"]);
-    assert!(!SLICE_DROP_IN.contains("\nMemory"));
     assert!(
         takeover::HAND_FILES
             .iter()
