@@ -10,7 +10,7 @@ of those platforms with its provenance bundle and one release index, `index.json
 (`tierstore_<version>_<arch>.deb`, built by `cargo xtask release deb`; an RPM package holds the
 same files). The package installs the binary, the instance template `tierstore@.service`, the
 nft guard unit `tierstore-guard.service` and the cache volume's unit `tierstore-cache-volume.service`
-at `/usr/lib/systemd/system`, the CPU weight of the instances' slice, the sysusers entry, and the example configuration as
+at `/usr/lib/systemd/system`, the CPU weight and memory floor of the instances' slice, the sysusers entry, and the example configuration as
 `/usr/share/doc/tierstore/examples/config.toml`, which nothing reads. It writes nothing in
 `/etc`, enables and starts no instance, and leaves the configuration to the host
 ([The Debian and RPM template](#the-debian-and-rpm-template)). No container image is released.
@@ -26,7 +26,7 @@ fails a build whose binary asks for a newer `GLIBC_` symbol version (`docs/ci-an
 
 | file | what |
 |---|---|
-| `system-tierstore.slice.d/10-cpu-weight.conf` | the CPU weight of the slice of the template's instances, `CPUWeight=1000`, which the deb and rpm packages install at `/usr/lib/systemd/system/system-tierstore.slice.d/` ([The slice's CPU weight](#the-slices-cpu-weight)) |
+| `system-tierstore.slice.d/10-resources.conf` | the resource settings of the slice of the template's instances, `CPUWeight=1000` and the memory floor of both instances, `MemoryMin=9626M`, which the deb and rpm packages install at `/usr/lib/systemd/system/system-tierstore.slice.d/` ([The slice's CPU weight and memory floor](#the-slices-cpu-weight-and-memory-floor)) |
 | `tierstore.service` | the unit to place by hand: the binary as `tierstore` run with `/etc/tierstore/config.toml` (from `storage-node.toml`), an account that is not root, a stop that waits for the drain, and the hardening of the other example units |
 | `tierstore@.service` | the instance template the deb and rpm packages install at `/usr/lib/systemd/system`: `tierstore@a` and `tierstore@b`, each running `/usr/libexec/tierstore/tierstore --config /etc/tierstore/config.toml`, with no start marker ([The Debian and RPM template](#the-debian-and-rpm-template)) |
 | `tierstore.conf` | the sysusers.d entry of the `tierstore` account (no login, no home) |
@@ -1180,7 +1180,7 @@ an order that a host without the agent ignores), which the archive package has n
 and the others of section 2.2), so that a FUSE mount the process makes reaches the host; it limits
 the devices with `DevicePolicy=closed` and `DeviceAllow=/dev/fuse rw` instead, grants
 `CAP_SYS_ADMIN` and no other capability, has a descriptor store of one and the runtime directories
-`/run/tierstore-fs` and `/run/tierstore`, and restarts a failed start after 2 seconds, growing to 60 seconds, with no start limit. The process writes where its account may, with no path to make writable; a
+`/run/tierstore-fs` and `/run/tierstore`, and restarts a failed start after 2 seconds, growing to 60 seconds, with no start limit. It weighs the process ten times a default unit (`CPUWeight=1000`, `IOWeight=1000`) and gives it a memory floor and no memory limit (`MemoryMin=4813M`, [The slice's CPU weight and memory floor](#the-slices-cpu-weight-and-memory-floor)). The process writes where its account may, with no path to make writable; a
 drop-in of the host's that adds a path option (`ReadWritePaths=` for a cache directory, say) gives
 the service a mount namespace again, which a node whose file system is served by this process
 cannot run under. The packages write no file in
@@ -1190,17 +1190,38 @@ account and, only when nothing is at `/etc/tierstore`, that directory (mode 0750
 `tierstore`); an existing `/etc/tierstore` and its files are left as they are. Removing the package
 runs `daemon-reload` only, and keeps the account and `/etc/tierstore`.
 
-#### The slice's CPU weight
+#### The slice's CPU weight and memory floor
 
 systemd runs the instances of a template in a slice of the template's name, so `tierstore@a` and
 `tierstore@b` run in `system-tierstore.slice`. The template's own `CPUWeight=1000` weighs the two
 instances against each other inside that slice; the packages also install
-`/usr/lib/systemd/system/system-tierstore.slice.d/10-cpu-weight.conf`
-(`system-tierstore.slice.d/10-cpu-weight.conf` here), `CPUWeight=1000` in a `[Slice]` section,
-which weighs the slice against the other units of `system.slice`, the job agent and its jobs among
-them. It sets no memory value. A drop-in of the host's of another name in
-`/etc/systemd/system/system-tierstore.slice.d/` is read beside it; one named `10-cpu-weight.conf`
-there replaces it.
+`/usr/lib/systemd/system/system-tierstore.slice.d/10-resources.conf`
+(`system-tierstore.slice.d/10-resources.conf` here), the one file of the package that sets the
+slice's resources, in a `[Slice]` section: `CPUWeight=1000`, which weighs the slice against the
+other units of `system.slice`, the job agent and its jobs among them, and `MemoryMin=9626M`, the
+memory floor of both instances, which both run during a hand-over.
+
+The floor is there for a build node, whose jobs run with no memory cap and have the host's swap
+as their margin. Under reclaim, the kernel takes nothing of a unit's memory below its floor while
+it finds other memory to take, so the jobs' pages go to swap and the memory tierstore serves them
+from stays resident. The template's `MemoryMin=4813M` is what one instance must keep, with no
+margin: 2765M (2.7 GiB) of anonymous memory, the most the instances held on six build nodes
+(`memory.stat` anon of their cgroups, 2.5 to 2.7 GiB each), and 2048M of page cache, the tree lists
+the process keeps mapped, which every lookup in a build's tree reads (`fs.tree_list_ram_bytes` as
+the build nodes set it, the budget the process holds them to; `tierstore_fs_tree_list_mapped_bytes`
+says how much it maps). The rest of the process's page cache is of its cache files, which a read
+the kernel's cache misses reads again from the cache's own disk, and the copy of a file that a job
+reads hot is the mount's, charged to the job's cgroup, which no floor of tierstore's can keep. The
+slice's floor is twice the template's. A floor is not a limit: memory under it that tierstore does
+not use is not held from anyone, and no file of the package sets `MemoryMax=` or `MemoryHigh=`.
+A unit's floor holds only as far as its parents' do, so the floor protects tierstore once
+`system.slice`'s `MemoryMin=`, which is the host's, covers this slice's beside the floors of its
+other units. A floor does not decide which process a host that runs out of memory and swap ends;
+the `OOMScoreAdjust=` a host gives the units does. hostkeeper's package places no slice drop-in,
+so a host of it gives the slice the same values in a drop-in of its own.
+
+A drop-in of the host's of another name in `/etc/systemd/system/system-tierstore.slice.d/` is read
+beside it; one named `10-resources.conf` there replaces it.
 
 #### Files placed by hand before the package
 

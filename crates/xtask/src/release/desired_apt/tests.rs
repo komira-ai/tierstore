@@ -644,7 +644,7 @@ fn an_entry_and_a_package_whose_units_differ_are_named_each_way() {
     let drop_in = [
         program.clone(),
         unit("tierstore@.service"),
-        unit("system-tierstore.slice.d/10-cpu-weight.conf"),
+        unit("system-tierstore.slice.d/10-resources.conf"),
     ];
     assert_eq!(install_problems(&current, &drop_in), Vec::<String>::new());
     let mut both = current.clone();

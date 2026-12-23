@@ -345,9 +345,9 @@ archive.
   `control.tar.gz` and `data.tar.gz`, the same bytes for the same inputs (every owner `root`, every
   time 2026-09-01, sorted entries, no gzip file name). It installs
   `/usr/libexec/tierstore/tierstore` (0755),
-  `/usr/lib/systemd/system/system-tierstore.slice.d/10-cpu-weight.conf` (from
+  `/usr/lib/systemd/system/system-tierstore.slice.d/10-resources.conf` (from
   `packaging/system-tierstore.slice.d/`: `CPUWeight=1000` for the slice of the template's
-  instances, and no memory value), `/usr/lib/systemd/system/tierstore@.service` (from
+  instances, and `MemoryMin=` twice the template's, the memory floor of both instances), `/usr/lib/systemd/system/tierstore@.service` (from
   `packaging/tierstore@.service`, the a/b slot template of the update hook: the instances
   `tierstore@a` and `tierstore@b` have no start condition (a start's turn leaves one serving) and
   check the configuration file with `--check-config` before they serve, and it

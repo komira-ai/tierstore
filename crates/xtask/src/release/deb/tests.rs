@@ -6,6 +6,8 @@ use super::*;
 use crate::release::script_host::{GETENT_CALL, Host, RELOAD_CALL, SYSUSERS_CALL};
 use crate::testdir::TestDir;
 
+mod memory_floor;
+
 /// A stand-in binary and notice.
 const BINARY: &[u8] = b"\x7fELF stand-in for tierstore 0.4.0";
 const NOTICE: &[u8] = b"THIRD-PARTY LICENSES\n";
@@ -160,7 +162,7 @@ fn the_data_holds_each_file_at_its_path_and_mode_owned_by_root_with_directories_
                 0o755
             ),
             (
-                "./usr/lib/systemd/system/system-tierstore.slice.d/10-cpu-weight.conf",
+                "./usr/lib/systemd/system/system-tierstore.slice.d/10-resources.conf",
                 false,
                 0o644
             ),
@@ -244,8 +246,8 @@ fn the_files_hold_the_binary_the_packaging_files_the_licence_and_the_notice() {
         packaging("tierstore-cache-volume.service")
     );
     assert_eq!(
-        content("./usr/lib/systemd/system/system-tierstore.slice.d/10-cpu-weight.conf"),
-        packaging("system-tierstore.slice.d/10-cpu-weight.conf")
+        content("./usr/lib/systemd/system/system-tierstore.slice.d/10-resources.conf"),
+        packaging("system-tierstore.slice.d/10-resources.conf")
     );
     assert_eq!(
         content("./usr/lib/sysusers.d/tierstore.conf"),
@@ -470,33 +472,42 @@ fn the_volume_unit_runs_the_verb_as_root_once_a_boot_in_the_hosts_namespace() {
 }
 
 #[test]
-fn the_slice_drop_in_gives_the_slice_of_the_instances_the_templates_cpu_weight_and_no_memory_setting()
+fn the_slice_drop_in_gives_the_slice_of_the_instances_the_templates_cpu_weight_and_their_memory_floor()
  {
     // Catches: a weight on another slice than the one systemd runs the template's instances in,
-    // a weight other than the template's, one outside a [Slice] section (ignored), a memory value
-    // in the package's drop-in, and a file named as the hand-placed storage-reservation.conf,
-    // which a file of that name in /etc would shadow.
+    // a weight other than the template's, one outside a [Slice] section (ignored), a resource
+    // setting of the slice in a second file of the package or a cap on its memory, and a file
+    // named as the hand-placed storage-reservation.conf, which a file of that name in /etc would
+    // shadow. The floor's value is held by `memory_floor`.
     assert_eq!(
         SLICE_DROP_IN_PATH,
-        "usr/lib/systemd/system/system-tierstore.slice.d/10-cpu-weight.conf"
+        "usr/lib/systemd/system/system-tierstore.slice.d/10-resources.conf"
     );
     let settings: Vec<&str> = SLICE_DROP_IN
         .lines()
         .filter(|l| !l.starts_with('#') && !l.is_empty())
         .collect();
-    assert_eq!(settings, ["[Slice]", "CPUWeight=1000"]);
+    assert_eq!(settings, ["[Slice]", "CPUWeight=1000", "MemoryMin=9626M"]);
     assert_eq!(unit_values(UNIT, "CPUWeight"), ["1000"]);
     assert!(
         takeover::HAND_FILES
             .iter()
-            .all(|f| !f.path.ends_with("/10-cpu-weight.conf"))
+            .all(|f| !f.path.ends_with("/10-resources.conf"))
     );
+    let package = files(BINARY, NOTICE);
     assert!(
-        files(BINARY, NOTICE)
+        package
             .iter()
             .any(|(path, mode, content)| path == SLICE_DROP_IN_PATH
                 && *mode == 0o644
                 && content == SLICE_DROP_IN.as_bytes())
+    );
+    assert_eq!(
+        package
+            .iter()
+            .filter(|(path, _, _)| path.contains("system-tierstore.slice.d/"))
+            .count(),
+        1
     );
 }
 

@@ -63,7 +63,7 @@ Each is a **copy of the commit-named tarball with the same bytes**, under the ta
 |---|---|
 | `/usr/libexec/tierstore/tierstore` | the tarball's binary (the path the units run) |
 | `/usr/lib/systemd/system/tierstore@.service` | `packaging/tierstore@.service`: the a/b slot template of the update hook (instances `tierstore@a` and `tierstore@b`), the same as `packaging/hostkeeper/units/tierstore@.service` except that it runs `/usr/libexec/tierstore/tierstore --config /etc/tierstore/config.toml`; no marker decides which instance starts (both are enabled and a start takes its turn, the later one serving), it has no `install-binary` `ExecStartPre=` (the package manager replaces the binary), and it has `StateDirectory=tierstore` and `[Install] WantedBy=multi-user.target` |
-| `/usr/lib/systemd/system/system-tierstore.slice.d/10-cpu-weight.conf` | `packaging/system-tierstore.slice.d/10-cpu-weight.conf`: `CPUWeight=1000` for the slice the template's instances run in, and no memory value |
+| `/usr/lib/systemd/system/system-tierstore.slice.d/10-resources.conf` | `packaging/system-tierstore.slice.d/10-resources.conf`: `CPUWeight=1000` for the slice the template's instances run in, and `MemoryMin=` twice the template's, the memory floor of both instances |
 | `/usr/lib/sysusers.d/tierstore.conf` | `packaging/tierstore.conf` |
 | `/usr/share/doc/tierstore/examples/config.toml` | `packaging/config.toml` (an example, not read by anything; no file of the package is in `/etc`, and `/etc/tierstore/config.toml` is the operator's) |
 | `/usr/share/doc/tierstore/copyright`, `THIRD-PARTY-LICENSES.txt` | the project licence and the tarball's notice |

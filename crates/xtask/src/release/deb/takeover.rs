@@ -48,7 +48,7 @@ pub struct HandFile {
 }
 
 /// The slice drop-in an earlier hand step placed, which the package's own
-/// `system-tierstore.slice.d/10-cpu-weight.conf` replaces with the same weight.
+/// `system-tierstore.slice.d/10-resources.conf` replaces with the same weight.
 const SLICE_RESERVATION: &str = r#"# system-tierstore.slice.d/storage-reservation.conf, written by swfs_node.sh --step reserve (tools/held/seaweedfs): the memory and CPU weight of
 # the storage services (deploy/seaweedfs/README.md, "Memory and CPU for the storage services").
 [Slice]

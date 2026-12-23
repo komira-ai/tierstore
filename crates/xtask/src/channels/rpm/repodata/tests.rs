@@ -89,7 +89,7 @@ It starts and enables nothing: write /etc/tierstore/config.toml and its keys.</d
             "<package pkgid=\"{pkgid}\" name=\"tierstore\" arch=\"x86_64\">
   <version epoch=\"0\" ver=\"1.2.3\" rel=\"1\"/>
   <file type=\"dir\">/usr/lib/systemd/system/system-tierstore.slice.d</file>
-  <file>/usr/lib/systemd/system/system-tierstore.slice.d/10-cpu-weight.conf</file>
+  <file>/usr/lib/systemd/system/system-tierstore.slice.d/10-resources.conf</file>
   <file>/usr/lib/systemd/system/tierstore-cache-volume.service</file>
   <file>/usr/lib/systemd/system/tierstore-guard.service</file>
   <file>/usr/lib/systemd/system/tierstore@.service</file>

@@ -11,7 +11,7 @@
 //! | path | mode | what |
 //! |---|---|---|
 //! | `/usr/libexec/tierstore/tierstore` | 0755 | the binary, the exact bytes given |
-//! | `/usr/lib/systemd/system/system-tierstore.slice.d/10-cpu-weight.conf` | 0644 | `packaging/system-tierstore.slice.d/10-cpu-weight.conf`, `CPUWeight=1000` for the slice the template's instances run in, and no memory setting |
+//! | `/usr/lib/systemd/system/system-tierstore.slice.d/10-resources.conf` | 0644 | `packaging/system-tierstore.slice.d/10-resources.conf`, the resource settings of the slice the template's instances run in: `CPUWeight=1000` and the memory floor of both instances, `MemoryMin=` twice the template's |
 //! | `/usr/lib/systemd/system/tierstore@.service` | 0644 | `packaging/tierstore@.service`, the template of the two instances the update hook alternates between |
 //! | `/usr/lib/systemd/system/tierstore-cache-volume.service` | 0644 | `packaging/tierstore-cache-volume.service`, the cache volume: runs `tierstore cache-volume` as root, which makes or takes the file system of `[local_cache.volume]` and the cache directory on it; skipped on a host without `/etc/tierstore/config.toml` |
 //! | `/usr/lib/systemd/system/tierstore-guard.service` | 0644 | `packaging/tierstore-guard.service`, the nft guard: loads the host's `/etc/tierstore/guard.nft` (placed by another package) and is skipped on a host without it |
@@ -95,10 +95,10 @@ pub const UNIT: &str = include_str!("../../../../packaging/tierstore@.service");
 /// The nft guard unit, as `packaging/tierstore-guard.service`.
 pub const GUARD_UNIT: &str = include_str!("../../../../packaging/tierstore-guard.service");
 
-/// The CPU weight of the slice of the template's instances, as
-/// `packaging/system-tierstore.slice.d/10-cpu-weight.conf`.
+/// The resource settings of the slice of the template's instances, its CPU weight and its memory
+/// floor, as `packaging/system-tierstore.slice.d/10-resources.conf`.
 pub const SLICE_DROP_IN: &str =
-    include_str!("../../../../packaging/system-tierstore.slice.d/10-cpu-weight.conf");
+    include_str!("../../../../packaging/system-tierstore.slice.d/10-resources.conf");
 
 /// The cache volume's unit, as `packaging/tierstore-cache-volume.service`.
 pub const VOLUME_UNIT: &str = include_str!("../../../../packaging/tierstore-cache-volume.service");
@@ -113,11 +113,11 @@ pub const UNIT_PATH: &str = "usr/lib/systemd/system/tierstore@.service";
 /// Where the package puts the nft guard unit (below the root).
 pub const GUARD_UNIT_PATH: &str = "usr/lib/systemd/system/tierstore-guard.service";
 
-/// Where the package puts the slice's CPU weight (below the root): a name of its own, so that the
-/// hand-placed `storage-reservation.conf` in `/etc` ([`takeover`]), which a file of the same name
-/// would be shadowed by, never hides it.
+/// Where the package puts the slice's resource settings (below the root): a name of its own, so
+/// that the hand-placed `storage-reservation.conf` in `/etc` ([`takeover`]), which a file of the
+/// same name would be shadowed by, never hides it.
 pub const SLICE_DROP_IN_PATH: &str =
-    "usr/lib/systemd/system/system-tierstore.slice.d/10-cpu-weight.conf";
+    "usr/lib/systemd/system/system-tierstore.slice.d/10-resources.conf";
 
 /// Where the package puts the cache volume's unit (below the root).
 pub const VOLUME_UNIT_PATH: &str = "usr/lib/systemd/system/tierstore-cache-volume.service";

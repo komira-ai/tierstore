@@ -12,7 +12,7 @@
 //! The guard unit `tierstore-guard.service` is among them, and so is the cache volume's unit
 //! `tierstore-cache-volume.service`, which the template requires and so starts: the package
 //! enables neither, and `%post` tells a running systemd about them with the template. The slice
-//! drop-in `system-tierstore.slice.d/10-cpu-weight.conf` is among them too, in a directory the
+//! drop-in `system-tierstore.slice.d/10-resources.conf` is among them too, in a directory the
 //! package owns. As in the
 //! Debian package, nothing in
 //! `/etc` is the package's: it has no `%config` file, the
