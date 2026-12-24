@@ -4,7 +4,9 @@
 //! from explicit progress events, never by racing the fold.
 //!
 //! The hooks also see each entry a drop of a holder visits ([`Step::Forgets`]), so a test counts
-//! the entries a drop touches and looks at the others while it runs.
+//! the entries a drop touches and looks at the others while it runs, and the moment the drop has
+//! told the manager its entries may be unused ([`Step::Noted`]), so a test makes room there as a
+//! request woken by the note would.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, mpsc};
@@ -34,6 +36,10 @@ pub(crate) enum Step {
     /// A drop of a holder ([`super::InProcStore`]'s `drop_holder` or `drop_holder_on`) forgets
     /// the holder on the entry of `pack`.
     Forgets(PackId),
+    /// A drop of a holder has told the manager that the entries it released may be unused, and
+    /// holds no lock of the store: what a room-making that the note woke on another thread may
+    /// find from now on, until the drop returns.
+    Noted,
 }
 
 /// The watcher of the steps.

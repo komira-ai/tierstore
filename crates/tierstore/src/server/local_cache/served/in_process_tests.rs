@@ -3,7 +3,7 @@
 //! pack cannot be opened is not served and holds nothing, a read names what it cannot read, and
 //! the hand-over lets go of the packs.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tierstore_entry::inproc::{FDS_PER_ENTRY, InProcStore};
 use tierstore_fetch_api::clock::MonotonicClock;
@@ -12,7 +12,7 @@ use tierstore_fetch_api::entry::{Entry as _, EntrySpec, EntryStore as _};
 use tierstore_fetch_api::fake::FakeEngine;
 use tierstore_fetch_api::ids::{CellRun, ClientId, HolderId, PackId};
 use tierstore_fetch_api::list::{ListL2 as _, NodeIndex};
-use tierstore_limits::{Blocking, BoxFuture, Manager, Resource};
+use tierstore_limits::{Blocking, BoxFuture, Charge, Manager, Resource};
 use tierstore_list::TreeListL2;
 use tierstore_testkit::dir::TestDir;
 use tokio::sync::watch;
@@ -218,6 +218,48 @@ async fn a_tree_dropped_before_it_is_lost_releases_its_holds_and_never_reports_a
     assert_eq!(store.entry(id).unwrap().holders(), 0);
     assert!(futures::poll!(lost.as_mut()).is_pending());
     assert!(!store.entry(id).unwrap().release(holder));
+}
+
+/// Asserts that a tree read in this process, dropped, tells the manager of the entries it released
+/// only once it keeps no reference to them: with the budget one entry's descriptors, held by the
+/// tree, the room made for one more entry once the drop has noted its entries unused (where a
+/// request that waits for it, woken by the note on another thread, may make it) lets go of the
+/// tree's entry, and the manager then holds nothing. Catches a drop that notes the entries unused
+/// while its packs still hold them, so that the room-making a waiting request runs on that note
+/// finds them in use, frees nothing, and hears no later note.
+#[test]
+fn the_room_made_once_a_dropped_tree_noted_its_entries_unused_lets_them_go() {
+    let dir = TestDir::under(std::env::temp_dir(), "served-inproc-drop-noted");
+    let manager = Manager::builder()
+        .budget(Resource::Descriptors, FDS_PER_ENTRY, "test")
+        .build();
+    let store = Arc::new(
+        InProcStore::new(dir.path(), None)
+            .expect("a store")
+            .with_limits(manager.clone()),
+    );
+    let pack = pack();
+    let (_, list) = list(&pack, &[]);
+    let mut tree = InProcTree::open(TreeParts {
+        list: list.clone(),
+        store: store.clone(),
+        engine: Arc::new(FakeEngine::new()) as Arc<dyn Engine>,
+        clock: Arc::new(MonotonicClock::new()),
+        holder: HolderId(7),
+        client: ClientId(9),
+    })
+    .expect("the tree");
+    let freed = Arc::new(Mutex::new(Vec::new()));
+    let (seen, room) = (freed.clone(), manager.clone());
+    tree.on_noted(move || {
+        let made = room.make_room(&Charge::of(Resource::Descriptors, FDS_PER_ENTRY));
+        let made = made.freed.get(Resource::Descriptors);
+        seen.lock().expect("the room made").push(made);
+    });
+    drop(tree);
+    assert_eq!(*freed.lock().expect("the room made"), [FDS_PER_ENTRY]);
+    assert!(store.entry(&packs(&list)[0]).is_none());
+    assert_eq!(manager.row(Resource::Descriptors).held, 0);
 }
 
 /// Asserts that a cell present when the read begins is read with no wait and nothing counted as

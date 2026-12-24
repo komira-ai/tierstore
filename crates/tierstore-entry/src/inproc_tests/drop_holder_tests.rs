@@ -13,7 +13,9 @@
 //! it was not given, or misses one it was; one that keeps the holder's counters, or counts a pack
 //! named twice or one with no entry; one that leaves a closing mount's hold by name of a pack it
 //! named, which would keep that pack's closed entry for good, or ends one of a pack it did not name
-//! or of another holder.
+//! or of another holder; and a drop that tells the manager the entries it released are unused
+//! while it still holds references of its own to them, so that a request it wakes to make room
+//! lets go of nothing and waits for good ([`Step::Noted`]).
 
 use std::sync::{Arc, Mutex};
 
@@ -21,11 +23,14 @@ use tierstore_fetch_api::entry::{Entry, EntryError, EntryStore};
 use tierstore_fetch_api::fake::MemCounters;
 use tierstore_fetch_api::ids::{HolderId, PackId};
 use tierstore_fetch_api::page::CounterRegion;
+use tierstore_limits::Resource::Descriptors;
+use tierstore_limits::{Charge, Manager};
 use tierstore_testkit::dir::TestDir;
 
+use super::charge_tests::charged;
 use super::{BOOT, MIB, open, pack, scratch, spec, store};
 use crate::inproc::fold_hooks::Step;
-use crate::inproc::{InProcEntry, InProcStore};
+use crate::inproc::{FDS_PER_ENTRY, InProcEntry, InProcStore};
 
 /// The packs of each store here, each of one cell (one group).
 const PACKS: [&str; 5] = ["a", "b", "c", "d", "e"];
@@ -214,4 +219,66 @@ fn drop_holder_on_ends_the_holds_by_name_of_the_named_packs_alone() {
     assert_eq!(rig.store.drop_holder_on(HolderId(3), &packs(&["z"])), 1);
     assert_eq!(hold(4, "z").unwrap(), 1, "no holder of z is left");
     assert_eq!(rig.store.drop_holder(HolderId(1)), 1, "its hold of y");
+}
+
+/// A store charging its entries on a manager whose budget is the descriptors of two entries,
+/// with the entries of `a` and `b` open and held by holder 1, their regions attached; and the
+/// descriptors each room-making for one more entry, made at each [`Step::Noted`] of a drop of a
+/// holder, freed. The room is made at the moment a request that waits for one more entry and was
+/// woken by the drop's note may make it, on a thread of its own, before the drop returns.
+fn noted_rig(dir: &TestDir) -> (InProcStore, Manager, Arc<Mutex<Vec<u64>>>) {
+    let manager = Manager::builder()
+        .budget(Descriptors, 2 * FDS_PER_ENTRY, "test")
+        .build();
+    let store = charged(dir, &manager);
+    store
+        .register_holder(HolderId(1), Arc::new(MemCounters::new(64)))
+        .unwrap();
+    for name in ["a", "b"] {
+        drop(open(&store, name, MIB));
+        let region = CounterRegion {
+            offset: 0,
+            groups: 1,
+        };
+        store.attach(&pack(name), HolderId(1), region).unwrap();
+    }
+    let freed = Arc::new(Mutex::new(Vec::new()));
+    let (seen, room) = (freed.clone(), manager.clone());
+    store.hooks().watch(move |step| {
+        if step == Step::Noted {
+            let made = room.make_room(&Charge::of(Descriptors, FDS_PER_ENTRY));
+            seen.lock().unwrap().push(made.freed.get(Descriptors));
+        }
+    });
+    (store, manager, freed)
+}
+
+/// Asserts that the drop of a holder tells the manager of the entries it released only once
+/// nothing but the store holds them: with the budget full of the two entries holder 1 held, the
+/// room made for one more entry once the drop has noted them unused lets go of both (their
+/// descriptors freed, neither open any more), and the manager then holds nothing. Catches a drop
+/// that notes the entries unused while it still holds a reference of its own to each, so that the
+/// room-making a waiting request runs on that note finds them in use, frees nothing, and hears no
+/// later note.
+#[test]
+fn the_room_made_once_a_holders_drop_noted_its_entries_unused_lets_them_go() {
+    let dir = scratch("drop-noted-room");
+    let (store, manager, freed) = noted_rig(&dir);
+    assert_eq!(store.drop_holder(HolderId(1)), 2);
+    assert_eq!(*freed.lock().unwrap(), [2 * FDS_PER_ENTRY]);
+    assert!(store.entry(&pack("a")).is_none() && store.entry(&pack("b")).is_none());
+    assert_eq!(manager.row(Descriptors).held, 0);
+}
+
+/// Asserts the same of the drop of a holder on the packs it names (the mount server's end of a
+/// mount): once it has noted the entries unused, the room made for one more entry lets go of both.
+/// Catches a drop on named packs that keeps a reference to an entry it released past its note.
+#[test]
+fn the_room_made_once_a_drop_on_named_packs_noted_its_entries_unused_lets_them_go() {
+    let dir = scratch("drop-on-noted-room");
+    let (store, manager, freed) = noted_rig(&dir);
+    assert_eq!(store.drop_holder_on(HolderId(1), &packs(&["a", "b"])), 2);
+    assert_eq!(*freed.lock().unwrap(), [2 * FDS_PER_ENTRY]);
+    assert!(store.entry(&pack("a")).is_none() && store.entry(&pack("b")).is_none());
+    assert_eq!(manager.row(Descriptors).held, 0);
 }
