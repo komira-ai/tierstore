@@ -128,6 +128,35 @@ rmdir(store.dir)
 rmdir(cache)
 ```
 
+## The journal of an entry
+
+`EntryJournal` keeps which cells of an entry are on disk, in its journal (`.jnl`) and snapshot (`.meta`), in the
+bytes the Rust release writes (`crates/tierstore-journal`). A commit syncs the data file, then sets each cell's
+`durable` bit, then appends one record per run of cells and syncs the journal; a punch journals its runs before it
+releases their bytes; a fold writes a new snapshot and starts the next journal. An open replays what reached the
+disk: cells committed in this boot come back `present`, cells of another boot `recheck`. It runs over any
+`EntryFiles`; `MemFs` is one in memory that keeps what a crash would keep, and `FsEntry` an entry over it:
+
+<!-- mojo-hidden from std.testing import assert_equal, assert_true -->
+```mojo
+from tierstore_cache import BootId, CellRun, CellState, Crash, FsEntry, Keep, MemFs, PackId, PackRoot
+
+var fs = MemFs()
+var pack = PackId("p", PackRoot.digest(List[UInt8](length=32, fill=UInt8(7))))
+var boot = BootId.filled(UInt8(0x5A))
+var entry = FsEntry.open(fs, pack, UInt64(3 << 20), boot)
+_ = entry.claim(CellRun(0, 2))
+entry.publish(0, List[UInt8](length=1 << 20, fill=UInt8(1)))
+entry.publish(1, List[UInt8](length=1 << 20, fill=UInt8(2)))
+assert_equal(entry.commit_batch().cells_durable, 2)
+
+# The power goes out; the same boot comes back: both cells are present.
+var after = FsEntry.open(fs.crash(Crash.power(Keep.NOTHING)), pack, UInt64(3 << 20), boot)
+assert_true(after.state(0).value() == CellState.PRESENT)
+assert_true(after.state(1).value() == CellState.PRESENT)
+assert_true(after.state(2).value() == CellState.ABSENT)
+```
+
 ## Build files
 
 `BUCK` builds the package with komira's `mojo_library`; komira is the git external cell `komira` (`.buckconfig`).
@@ -135,4 +164,5 @@ rmdir(cache)
 the package only when they all pass. `tests/test_sidecar_fixture.mojo` reads the Rust release's sidecar fixtures,
 `crates/tierstore/tests/stored_formats/fixtures/cache_sidecar*.json`, and `tests/test_stored_formats_row.mojo` reads
 `docs/stored-formats.md`, each staged at its path by `test_data`. A test of the entries reads a cell into a buffer
-of komira's `BufferPool` (`byte_buffer`, a `test_deps` package: the library does not depend on it).
+of komira's `BufferPool` (`byte_buffer`, a `test_deps` package: the library does not depend on it). The journal's
+tests run on `MemFs` and read no clock: a crash is a call that fails, at an operation the test names.

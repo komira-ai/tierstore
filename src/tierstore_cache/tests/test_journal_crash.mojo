@@ -139,6 +139,23 @@ def _state(entry: FsEntry, cell: Int) raises -> CellState:
     return s.value()
 
 
+def _file(fs: MemFs, file: EntryFile) raises -> List[UInt8]:
+    """The bytes a read of `file` sees; the file must exist."""
+    var found = fs.current(file)
+    if not found:
+        raise Error(String("the ", file, " file does not exist"))
+    return found.value().copy()
+
+
+def _open(what: String, fs: MemFs, boot: Optional[BootId], step: String) raises -> FsEntry:
+    """Opens the tests' entry on `fs` in `boot`; an error names `what` and
+    `step`."""
+    try:
+        return FsEntry.open(fs, _pack(), SIZE, boot)
+    except e:
+        raise Error(String(what, ": ", step, ": ", String(e)))
+
+
 def _publish(
     mut entry: FsEntry, cells: List[Int], residency: Int, expected: List[List[UInt8]]
 ) raises:
@@ -247,12 +264,8 @@ def _check(
 ) raises:
     """Restarts `crashed` in `boot` and checks the invariants; `trusted` says
     the restart is in the boot that wrote the committed cells."""
-    var entry: FsEntry
-    try:
-        entry = FsEntry.open(crashed, _pack(), SIZE, boot)
-    except e:
-        raise Error(String(what, ": open: ", String(e)))
-    var data = crashed.current(EntryFile.DATA).value()
+    var entry = _open(what, crashed, boot, "open")
+    var data = _file(crashed, EntryFile.DATA)
     for c in range(CELLS):
         var s = _state(entry, c)
         var start = c * MIB
@@ -290,11 +303,7 @@ def _check(
     assert_equal(entry.early_durable(), UInt32(0), String(what, ": a durable bit before its bytes"))
     # A second restart, same boot, restores what the first did.
     var again = entry.fs().crash(Crash.PROCESS)
-    var entry2: FsEntry
-    try:
-        entry2 = FsEntry.open(again, _pack(), SIZE, boot)
-    except e:
-        raise Error(String(what, ": second open: ", String(e)))
+    var entry2 = _open(what, again, boot, "second open")
     _assert_states(entry2.opened.states(), entry.opened.states(), String(what, ": second restart differs"))
 
 
@@ -397,7 +406,7 @@ def test_no_add_record_is_written_before_the_data_file_is_synced() raises:
     cells.append(0)
     cells.append(1)
     _publish(entry, cells, 1, expected)
-    var journal_before = fs.current(EntryFile.JOURNAL).value()
+    var journal_before = _file(fs, EntryFile.JOURNAL)
     fs.fail(Op.SYNC_DATA, Optional[EntryFile](EntryFile.DATA), UInt64(0), "other")
     var failed = False
     try:
@@ -405,7 +414,7 @@ def test_no_add_record_is_written_before_the_data_file_is_synced() raises:
     except:
         failed = True
     assert_true(failed, "the commit survived a failed data fdatasync")
-    _assert_bytes(fs.current(EntryFile.JOURNAL).value(), journal_before, "journal after the failed commit")
+    _assert_bytes(_file(fs, EntryFile.JOURNAL), journal_before, "journal after the failed commit")
     for c in range(2):
         var byte = entry.load(UInt32(c))
         assert_true(Bool(byte), String("cell ", c, " has no byte"))

@@ -281,16 +281,14 @@ def test_an_open_of_a_pack_too_large_for_u32_cells_is_refused() raises:
     )
 
 
-def _append_failure(op: Op) raises:
+def _append_failure(op: Op, step: String) raises:
     """A commit whose append to the journal fails at `op` fails, fails the
     journal, and its cell is absent after a power loss."""
     var fs = MemFs()
     var e = _open(fs, _boot_a())
     _publish_one(e, UInt32(0), UInt32(1))
     fs.fail(op, _some(EntryFile.JOURNAL), UInt64(0), String("Other"))
-    var text = _commit_error(e)
-    assert_true(text.startswith(String("EntryError: pack `", KEY, "`: ")), String(String(op), ": the commit's error: ", text))
-    assert_true(len(text) > 0, String(String(op), ": the commit failed"))
+    assert_equal(_commit_error(e), _io_error(step, op, String("Other")), String(String(op), ": the commit's error"))
     assert_true(e.journal.failed(), String(String(op), ": the journal is failed"))
     # The durable bit was set (the data was synced) but no restart trusts the
     # cell unless the record reached the disk.
@@ -302,8 +300,8 @@ def test_a_failed_journal_append_of_a_commit_fails_the_journal() raises:
     """A failed write, and a failed sync, of the journal during a commit each
     fail the commit and the journal, and no cell whose record did not reach the
     disk is trusted by the next boot."""
-    _append_failure(Op.WRITE_AT)
-    _append_failure(Op.SYNC_DATA)
+    _append_failure(Op.WRITE_AT, String("append to the journal"))
+    _append_failure(Op.SYNC_DATA, String("fdatasync the journal"))
 
 
 def test_a_fold_drops_the_cells_whose_recheck_failed_and_keeps_pending_ones_pending() raises:

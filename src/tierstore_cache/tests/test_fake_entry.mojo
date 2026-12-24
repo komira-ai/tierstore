@@ -12,7 +12,7 @@
 #
 # It ports crates/tierstore-journal/tests/fs_entry.rs.
 #
-# Catches: a publish that writes bytes for a cell it does not own, or leaves a
+# Catches: a durable bit set before its bytes are synced and not counted; a publish that writes bytes for a cell it does not own, or leaves a
 # cell `claimed` after a failed write; a claim that wins a cell twice; evictor
 # steps that win from the wrong state; a touch that lowers the last use; a read
 # of a cell that is not on disk; an open that hides a failed resize or a failed
@@ -42,7 +42,7 @@ comptime CELLS = 4
 comptime KEY = "packs/0123/abcd.pack"
 
 
-def _pack() -> PackId:
+def _pack() raises -> PackId:
     return PackId(String(KEY), PackRoot.digest(List[UInt8](length=32, fill=UInt8(7))))
 
 
@@ -108,9 +108,9 @@ def _byte(entry: FsEntry, cell: Int) -> Int:
     return -1
 
 
-def _publish_error(mut entry: FsEntry, cell: Int, var bytes: List[UInt8]) raises -> String:
+def _publish_error(mut entry: FsEntry, cell: Int, bytes: List[UInt8]) raises -> String:
     try:
-        entry.publish(UInt32(cell), bytes^)
+        entry.publish(UInt32(cell), bytes)
     except e:
         return String(e)
     return String("published")
@@ -287,18 +287,23 @@ def test_an_open_that_cannot_set_the_data_file_or_sync_its_directory_fails() rai
     )
 
 
-def test_the_order_check_counts_nothing_when_bytes_are_synced_before_the_durable_bit() raises:
-    """The count the crash tests rely on stays zero through a publish and a
-    commit: a durable bit is set only on a cell whose bytes were synced."""
+def test_the_order_check_counts_a_durable_bit_set_before_the_bytes_are_synced() raises:
+    """The check the crash tests rely on (`early_durable` stays 0) sees the
+    defect it is for: a `durable` bit set on a cell whose bytes were written
+    but not synced. After the sync a commit counts nothing more."""
     var fs = MemFs()
     var e = _open(fs)
     _publish_all(e, [2], 1)
     assert_equal(e.early_durable(), UInt32(0), "early durable after a publish")
+    assert_true(e.mark_durable(UInt32(2)), "durable bit set on cell 2 before its sync")
+    assert_equal(e.early_durable(), UInt32(1), "early durable after the early bit")
+    assert_true(e.load(UInt32(2)).value() == CellByte.of(CellState.PRESENT, True), "cell 2 present and durable")
+    # After the sync it counts nothing.
     _publish_all(e, [1], 1)
     var report = e.commit_batch()
-    assert_equal(report.cells_durable, UInt32(2), "cells made durable by the commit")
-    assert_equal(e.early_durable(), UInt32(0), "early durable after the commit")
-    assert_true(e.load(UInt32(2)).value() == CellByte.of(CellState.PRESENT, True), "cell 2 present and durable")
+    assert_equal(report.cells_durable, UInt32(1), "cells made durable by the commit")
+    assert_equal(e.early_durable(), UInt32(1), "early durable after the commit")
+    assert_true(e.load(UInt32(1)).value() == CellByte.of(CellState.PRESENT, True), "cell 1 present and durable")
 
 
 def main() raises:
@@ -308,5 +313,5 @@ def main() raises:
     test_touches_keep_the_greatest_last_use()
     test_the_last_use_is_kept_by_a_close_and_restored()
     test_an_open_that_cannot_set_the_data_file_or_sync_its_directory_fails()
-    test_the_order_check_counts_nothing_when_bytes_are_synced_before_the_durable_bit()
+    test_the_order_check_counts_a_durable_bit_set_before_the_bytes_are_synced()
     print("test_fake_entry: PASS")

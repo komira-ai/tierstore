@@ -141,6 +141,7 @@ def _publish(mut entry: FsEntry, cells: List[Int], residency: Int) raises:
     """Claims and publishes residency `residency` of each of `cells`."""
     for c in cells:
         var claimed = entry.claim(CellRun(UInt32(c), UInt32(1)))
+        assert_equal(len(claimed), 1, String("claim of cell ", c))
         for token in claimed:
             entry.publish(token, _cell_bytes(c, residency))
 
@@ -155,7 +156,7 @@ def _evict(mut entry: FsEntry, runs: List[CellRun]) raises:
                 entry.evict_cell_cas(c, Transition.BEGIN_EVICT),
                 String("begin evict ", c),
             )
-    _ = entry.punch(runs.copy())
+    _ = entry.punch(runs)
     for run in runs:
         for k in range(Int(run.count)):
             var c = run.first + UInt32(k)

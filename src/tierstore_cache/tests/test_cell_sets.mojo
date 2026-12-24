@@ -138,13 +138,15 @@ def _assert_none(got: Optional[CellByte], what: String) raises:
 
 
 def _assert_no_state(b: CellByte, what: String) raises:
-    if b.state():
-        assert_true(False, String(what, ": has the state ", b.state().value()))
+    var state = b.state()
+    if state:
+        assert_true(False, String(what, ": has the state ", state.value()))
 
 
 def _assert_state(b: CellByte, want: CellState, what: String) raises:
-    assert_true(Bool(b.state()), String(what, ": has no state, wanted ", want))
-    assert_true(b.state().value() == want, String(what, ": state ", b.state().value(), ", wanted ", want))
+    var state = b.state()
+    assert_true(Bool(state), String(what, ": has no state, wanted ", want))
+    assert_true(state.value() == want, String(what, ": state ", state.value(), ", wanted ", want))
 
 
 def _assert_members(got: List[UInt32], want: List[UInt32], what: String) raises:
@@ -180,8 +182,8 @@ def _set(cells: UInt32, members: List[UInt32]) -> CellSet:
 
 def _list(*cells: UInt32) -> List[UInt32]:
     var out = List[UInt32]()
-    for c in cells:
-        out.append(c)
+    for i in range(len(cells)):
+        out.append(cells[i])
     return out^
 
 
@@ -415,9 +417,9 @@ def test_a_cell_walks_its_whole_life_one_cas_at_a_time() raises:
     steps.append(Transition.BEGIN_EVICT)
     steps.append(Transition.FINISH_EVICT)
     for i in range(len(steps)):
-        var next = steps[i].apply(b)
-        assert_true(Bool(next), String("step ", i, " from ", b))
-        b = next.value()
+        var moved = steps[i].apply(b)
+        assert_true(Bool(moved), String("step ", i, " from ", b))
+        b = moved.value()
     _assert_some(Optional[CellByte](b), CellByte.of(CellState.ABSENT, False), "after the eviction")
     b = Transition.CLAIM.apply(b).value()
     b = Transition.MARK_BAD.apply(b).value()
@@ -466,7 +468,7 @@ def test_a_cell_set_holds_the_cells_of_its_pack_only() raises:
     """A set of 10 cells keeps the members inside the pack and ignores the
     others, counts, removes, and round-trips through its bits."""
     var s = CellSet(UInt32(10))
-    assert_true(s.is_empty(), "a new set is not empty")
+    assert_true(s.is_empty(), "a new set is empty")
     assert_equal(s.cell_count(), UInt32(10), "cells of the pack")
     assert_equal(len(s.bits()), 2, "bytes of the bitmap")
     s.insert(UInt32(0))
@@ -483,7 +485,7 @@ def test_a_cell_set_holds_the_cells_of_its_pack_only() raises:
     s.remove(UInt32(3))
     s.remove(UInt32(10))
     _assert_members(s.members(), _list(UInt32(0), UInt32(9)), "members after the removes")
-    assert_false(s.is_empty(), "a set of two is empty")
+    assert_false(s.is_empty(), "a set of two is not empty")
     var bits = s.bits()
     var back = CellSet.from_bits(UInt32(10), Span(bits))
     assert_true(Bool(back), "from_bits of the set's own bits")
@@ -496,19 +498,19 @@ def test_a_cell_set_reads_only_bits_of_its_pack() raises:
     var short = List[UInt8](length=1, fill=UInt8(0))
     assert_false(Bool(CellSet.from_bits(UInt32(10), Span(short))), "too short")
     var past = List[UInt8](length=2, fill=UInt8(0))
-    past[1] = UInt8(0b100)
+    past[1] = UInt8(4)
     assert_false(Bool(CellSet.from_bits(UInt32(10), Span(past))), "bit 10 of 10 cells")
     var long = List[UInt8](length=3, fill=UInt8(0))
     assert_false(Bool(CellSet.from_bits(UInt32(10), Span(long))), "too long")
     var last = List[UInt8](length=2, fill=UInt8(0))
-    last[1] = UInt8(0b10)
+    last[1] = UInt8(2)
     var ok = CellSet.from_bits(UInt32(10), Span(last))
     assert_true(Bool(ok), "bit 9 of 10 cells")
     _assert_members(ok.value().members(), _list(UInt32(9)), "bit 9 of 10 cells")
     var full = List[UInt8](length=2, fill=UInt8(0xFF))
-    var all = CellSet.from_bits(UInt32(16), Span(full))
-    assert_true(Bool(all), "sixteen bits of 16 cells")
-    assert_equal(all.value().count(), UInt32(16), "cells of a full set")
+    var every = CellSet.from_bits(UInt32(16), Span(full))
+    assert_true(Bool(every), "sixteen bits of 16 cells")
+    assert_equal(every.value().count(), UInt32(16), "cells of a full set")
     var nothing = List[UInt8]()
     var empty = CellSet.from_bits(UInt32(0), Span(nothing))
     assert_true(Bool(empty), "a pack of no cells")
@@ -523,9 +525,9 @@ def test_a_cell_set_keeps_its_members_in_bits_of_the_documented_layout() raises:
     are equal while sets of other members or of other packs are not."""
     var s = _set(UInt32(17), _list(UInt32(0), UInt32(9), UInt32(16)))
     var want = List[UInt8]()
-    want.append(UInt8(0b0000_0001))
-    want.append(UInt8(0b0000_0010))
-    want.append(UInt8(0b0000_0001))
+    want.append(UInt8(1))
+    want.append(UInt8(2))
+    want.append(UInt8(1))
     _assert_bytes(s.bits(), want, "bits of {0, 9, 16}")
     assert_true(s == _set(UInt32(17), _list(UInt32(16), UInt32(0), UInt32(9))), "the same members")
     assert_false(s == _set(UInt32(17), _list(UInt32(0), UInt32(9))), "other members")

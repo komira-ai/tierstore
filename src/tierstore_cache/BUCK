@@ -1,9 +1,11 @@
 load("@komira//tools/build/mojo:defs.bzl", "mojo_library")
 
 # The local cache of the Mojo tierstore (docs/design/mojo-tierstore.md, section 2.3). Today it holds the
-# sidecar of an `obj/` entry (sidecar.mojo), on komira's `json`, and the entry store of `packs-v2/`
+# sidecar of an `obj/` entry (sidecar.mojo), on komira's `json`, the entry store of `packs-v2/`
 # (pack_id.mojo, pack_layout.mojo, cells.mojo, pack_entry.mojo, entry_store.mojo), on komira's `libc` and
-# `crypto`.
+# `crypto`, and the journal of an entry (cell_set.mojo, boot_id.mojo, journal_format.mojo, entry_files.mojo,
+# journal_replay.mojo, entry_journal.mojo) with the file system in memory its crash tests run on (fake_fs.mojo,
+# fake_entry.mojo), on komira's `hashing`.
 #
 # `buck2 build //src/tierstore_cache:tierstore_cache` runs every test of `test_srcs` and the examples of
 # README.md, and makes the package only once they all pass.
@@ -17,6 +19,7 @@ mojo_library(
         "komira//src/awslc:awslc",
         "komira//src/crypto:crypto",
         "komira//src/encoding:encoding",
+        "komira//src/hashing:hashing",
         "komira//src/json:json",
         "komira//src/libc:libc",
     ],

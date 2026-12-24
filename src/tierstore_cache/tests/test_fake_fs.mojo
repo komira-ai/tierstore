@@ -103,17 +103,17 @@ def _read_error(mut fs: MemFs, file: EntryFile) -> String:
     return String(NO_ERROR)
 
 
-def _read_range_error(mut fs: MemFs, file: EntryFile, offset: UInt64, len: UInt64) -> String:
+def _read_range_error(mut fs: MemFs, file: EntryFile, offset: UInt64, length: UInt64) -> String:
     try:
-        _ = fs.read_range(file, offset, len)
+        _ = fs.read_range(file, offset, length)
     except e:
         return String(e)
     return String(NO_ERROR)
 
 
-def _set_len_error(mut fs: MemFs, file: EntryFile, len: UInt64) -> String:
+def _set_len_error(mut fs: MemFs, file: EntryFile, length: UInt64) -> String:
     try:
-        fs.set_len(file, len)
+        fs.set_len(file, length)
     except e:
         return String(e)
     return String(NO_ERROR)
@@ -127,9 +127,9 @@ def _sync_data_error(mut fs: MemFs, file: EntryFile) -> String:
     return String(NO_ERROR)
 
 
-def _punch_error(mut fs: MemFs, offset: UInt64, len: UInt64) -> String:
+def _punch_error(mut fs: MemFs, offset: UInt64, length: UInt64) -> String:
     try:
-        fs.punch_data(offset, len)
+        fs.punch_data(offset, length)
     except e:
         return String(e)
     return String(NO_ERROR)
@@ -192,11 +192,11 @@ def test_a_power_loss_keeps_what_was_synced_and_of_the_rest_what_keep_chooses() 
     _current(lost, EntryFile.DATA, _filled(8, 1), "keep nothing")
     _assert_none(lost.current(EntryFile.JOURNAL), "keep nothing: an unsynced name is lost")
 
-    var all = fs.crash(Crash.power(Keep.EVERYTHING))
-    _current(all, EntryFile.DATA, _u(2, 2, 2, 2, 1, 1, 0, 0, 0, 0), "keep everything")
-    _current(all, EntryFile.JOURNAL, _b("new"), "keep everything")
+    var everything = fs.crash(Crash.power(Keep.EVERYTHING))
+    _current(everything, EntryFile.DATA, _u(2, 2, 2, 2, 1, 1, 0, 0, 0, 0), "keep everything")
+    _current(everything, EntryFile.JOURNAL, _b("new"), "keep everything")
     # After the loss everything is durable: nothing more is lost.
-    var again = all.crash(Crash.power(Keep.NOTHING))
+    var again = everything.crash(Crash.power(Keep.NOTHING))
     _current(
         again,
         EntryFile.DATA,

@@ -174,7 +174,7 @@ def _one_run(first: Int, count: Int) -> List[CellRun]:
 
 def _punch_error(mut entry: FsEntry, runs: List[CellRun]) raises -> String:
     try:
-        _ = entry.punch(runs.copy())
+        _ = entry.punch(runs)
     except e:
         return String(e)
     return String("punched")
@@ -293,10 +293,10 @@ def test_no_runs_or_only_empty_runs_are_a_report_of_zeros_with_no_sync() raises:
     var fs = MemFs()
     var entry = _committed(fs)
     var syncs = _journal_syncs(fs)
-    var none = entry.punch(List[CellRun]())
-    assert_equal(none.journal_syncs, UInt32(0), "syncs of no runs")
-    assert_equal(none.records, UInt32(0), "records of no runs")
-    assert_equal(none.bytes_punched, UInt64(0), "bytes of no runs")
+    var no_runs = entry.punch(List[CellRun]())
+    assert_equal(no_runs.journal_syncs, UInt32(0), "syncs of no runs")
+    assert_equal(no_runs.records, UInt32(0), "records of no runs")
+    assert_equal(no_runs.bytes_punched, UInt64(0), "bytes of no runs")
     var empty = entry.punch(_one_run(2, 0))
     assert_equal(empty.journal_syncs, UInt32(0), "syncs of an empty run")
     assert_equal(empty.records, UInt32(0), "records of an empty run")

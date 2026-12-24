@@ -25,7 +25,7 @@ comptime _DIGEST_KIND = UInt8(0)
 comptime _ETAG_KIND = UInt8(1)
 
 
-struct PackRoot(Copyable, Movable):
+struct PackRoot(Copyable, Equatable, Movable):
     """What pins a pack's bytes: a digest (`PackRoot.digest`) or an ETag
     (`PackRoot.etag`)."""
 
@@ -52,6 +52,25 @@ struct PackRoot(Copyable, Movable):
         _check_length("an ETag root", ETAG_ROOT_BYTES, len(bytes))
         return PackRoot(_kind=_ETAG_KIND, _bytes=bytes^)
 
+    def is_etag(self) -> Bool:
+        """Whether the root is an ETag's generation (else a digest)."""
+        return self._kind == _ETAG_KIND
+
+    def bytes(self) -> List[UInt8]:
+        """The root's bytes: 32 of a digest, 16 of a generation."""
+        return self._bytes.copy()
+
+    def __eq__(self, other: PackRoot) -> Bool:
+        if self._kind != other._kind or len(self._bytes) != len(other._bytes):
+            return False
+        for i in range(len(self._bytes)):
+            if self._bytes[i] != other._bytes[i]:
+                return False
+        return True
+
+    def __ne__(self, other: PackRoot) -> Bool:
+        return not self == other
+
 
 def _check_length(what: String, need: Int, got: Int) raises:
     if got != need:
@@ -59,13 +78,19 @@ def _check_length(what: String, need: Int, got: Int) raises:
 
 
 @fieldwise_init
-struct PackId(Copyable, Movable):
+struct PackId(Copyable, Equatable, Movable):
     """A pack's identity: one cache entry per id."""
 
     # The object key, UTF-8.
     var key: String
     # The root that pins its bytes.
     var root: PackRoot
+
+    def __eq__(self, other: PackId) -> Bool:
+        return self.key == other.key and self.root == other.root
+
+    def __ne__(self, other: PackId) -> Bool:
+        return not self == other
 
 
 @fieldwise_init

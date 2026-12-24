@@ -146,14 +146,16 @@ def _crc(data: List[UInt8], begin: Int, end: Int) -> UInt32:
 def _recrc(var b: List[UInt8]) -> List[UInt8]:
     """Writes the CRC of a snapshot's bytes into its last four bytes."""
     var n = len(b) - 4
-    _put(b, n, _le(UInt64(_crc(b, 0, n)), 4))
+    var sum = _le(UInt64(_crc(b, 0, n)), 4)
+    _put(b, n, sum)
     return b^
 
 
 def _with_crc(epoch: UInt64, var b: List[UInt8]) -> List[UInt8]:
     """Writes a record's CRC, seeded with the epoch, into its last four bytes."""
     var seed = _crc(_le(epoch, 8), 0, 8)
-    _put(b, 12, _le(UInt64(_crc_append(seed, b, 0, 12)), 4))
+    var sum = _le(UInt64(_crc_append(seed, b, 0, 12)), 4)
+    _put(b, 12, sum)
     return b^
 
 
@@ -320,7 +322,8 @@ def test_a_later_releases_flag_bits_and_reserved_bytes_are_ignored() raises:
     b[11] = UInt8(0x80)
     b[12] = UInt8(7)
     b[41] = UInt8(7)
-    _put(b, 44, _le(UInt64(_crc(b, 0, 44)), 4))
+    var sum = _le(UInt64(_crc(b, 0, 44)), 4)
+    _put(b, 44, sum)
     assert_true(
         JournalHeader.decode(Span(b)) == _header(UInt64(5), _boot()),
         "header with a later release's bits",
@@ -352,8 +355,8 @@ def test_a_record_has_the_documented_bytes_and_its_crc_is_seeded_with_the_epoch(
         var c = b.copy()
         c[i] = c[i] ^ UInt8(1)
         assert_true(decode_record(UInt64(7), Span(c)) == Slot.INVALID, String("flipped record byte ", i, " was read"))
-    var short = _slice(b, 0, 15)
-    assert_true(decode_record(UInt64(7), Span(short)) == Slot.INVALID, "a record of 15 bytes")
+    var cut = _slice(b, 0, 15)
+    assert_true(decode_record(UInt64(7), Span(cut)) == Slot.INVALID, "a record of 15 bytes")
 
 
 def test_the_records_of_the_image_tests_have_the_golden_bytes() raises:
@@ -369,16 +372,19 @@ def test_an_unknown_kind_or_an_empty_run_is_not_a_record() raises:
     release leaves the record as it was."""
     var kind = _add(UInt32(1), UInt32(1)).encode(UInt64(0))
     kind[0] = UInt8(3)
-    assert_true(decode_record(UInt64(0), Span(_with_crc(UInt64(0), kind^))) == Slot.unknown(UInt8(3)), "kind 3")
+    var kind_sealed = _with_crc(UInt64(0), kind^)
+    assert_true(decode_record(UInt64(0), Span(kind_sealed)) == Slot.unknown(UInt8(3)), "kind 3")
 
     var empty = _add(UInt32(1), UInt32(1)).encode(UInt64(0))
     empty[8] = UInt8(0)
-    assert_true(decode_record(UInt64(0), Span(_with_crc(UInt64(0), empty^))) == Slot.unknown(UInt8(1)), "empty run")
+    var empty_sealed = _with_crc(UInt64(0), empty^)
+    assert_true(decode_record(UInt64(0), Span(empty_sealed)) == Slot.unknown(UInt8(1)), "empty run")
 
     var reserved = _add(UInt32(1), UInt32(1)).encode(UInt64(0))
     reserved[2] = UInt8(9)
+    var reserved_sealed = _with_crc(UInt64(0), reserved^)
     assert_true(
-        decode_record(UInt64(0), Span(_with_crc(UInt64(0), reserved^))) == Slot.record(_add(UInt32(1), UInt32(1))),
+        decode_record(UInt64(0), Span(reserved_sealed)) == Slot.record(_add(UInt32(1), UInt32(1))),
         "reserved byte set",
     )
 
@@ -542,7 +548,7 @@ def test_a_snapshot_whose_fields_disagree_is_refused_even_with_a_good_crc() rais
     )
 
     var recheck = b.copy()
-    recheck[107] = recheck[107] | UInt8(0b1000_0000)
+    recheck[107] = recheck[107] | UInt8(0x80)
     _assert_snapshot_error(
         _recrc(recheck^), "FormatError: snapshot: recheck bitmap sets a bit past the pack", "recheck bitmap"
     )
@@ -558,7 +564,8 @@ def test_a_snapshot_with_a_later_releases_extension_and_flag_bits_is_read() rais
     b[11] = b[11] | UInt8(0x40)
     b[61] = UInt8(5)
     b = _concat(b, _filled(4, UInt8(0)))
-    assert_true(Snapshot.decode(Span(_recrc(b^))) == s, "snapshot with a later release's extension")
+    var sealed = _recrc(b^)
+    assert_true(Snapshot.decode(Span(sealed)) == s, "snapshot with a later release's extension")
 
 
 def test_a_snapshot_with_a_wrong_crc_is_refused_by_text() raises:

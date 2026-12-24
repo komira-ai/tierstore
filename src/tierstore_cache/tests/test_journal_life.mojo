@@ -118,10 +118,10 @@ def _evict(mut e: FsEntry, runs: List[CellRun]) raises:
             assert_true(e.evict_cell_cas(c, Transition.FINISH_EVICT), String("finish evict ", c))
 
 
-def _cells(*list: Int) -> List[UInt32]:
+def _cells(*values: Int) -> List[UInt32]:
     var out = List[UInt32]()
-    for c in list:
-        out.append(UInt32(c))
+    for i in range(len(values)):
+        out.append(UInt32(values[i]))
     return out^
 
 
@@ -287,7 +287,7 @@ def _discarded(fs: MemFs, pack: PackId, size: UInt64) raises -> DiscardReason:
             before.append(JournalHeader.decode(Span(b)).epoch)
         except:
             pass
-    var e = FsEntry.open(fs, pack^, size, _some(_boot_a()))
+    var e = FsEntry.open(fs, pack, size, _some(_boot_a()))
     assert_false(e.opened.fresh, "a discarded entry is not fresh")
     assert_equal(e.opened.count(CellState.ABSENT), UInt32(CELLS), "a discarded entry starts empty")
     assert_equal(
@@ -297,7 +297,8 @@ def _discarded(fs: MemFs, pack: PackId, size: UInt64) raises -> DiscardReason:
     )
     var data = _file(fs, EntryFile.DATA)
     for i in range(len(data)):
-        assert_equal(data[i], UInt8(0), String("data byte ", i, " is not punched"))
+        if data[i] != UInt8(0):
+            assert_true(False, String("data byte ", i, " is not punched"))
     var new_epoch = e.journal.epoch()
     for i in range(len(before)):
         assert_true(
@@ -309,7 +310,7 @@ def _discarded(fs: MemFs, pack: PackId, size: UInt64) raises -> DiscardReason:
 
 
 def _assert_reason(got: DiscardReason, want: DiscardReason, what: String) raises:
-    assert_equal(String(got), String(want), what)
+    assert_true(got == want, String(what, ": got `", got, "`, want `", want, "`"))
 
 
 # ---------------------------------------------------------------------------
@@ -401,12 +402,12 @@ def test_a_torn_journal_tail_is_dropped_before_any_new_record() raises:
     # Half a record: an append the crash tore.
     var torn = Record(RecordKind.ADD, _run(2, 1)).encode(UInt64(1))
     jnl = _concat(jnl, _prefix(torn, 7))
-    fs.write_at(EntryFile.JOURNAL, UInt64(0), jnl^)
+    fs.write_at(EntryFile.JOURNAL, UInt64(0), jnl)
     var e = _open(fs, _some(_boot_a()))
     assert_equal(e.opened.tail_bytes, UInt64(7), "tail bytes")
     assert_true(e.opened.folded, "folded")
     # The new journal is a bare header of the next epoch, so a record appended now is read.
-    assert_equal(_journal_len(e.fs()), HEADER_LEN, "the journal is a bare header")
+    assert_equal(_journal_len(e.fs()), Int(HEADER_LEN), "the journal is a bare header")
     _publish(e, _cells(2), 1)
     _ = e.commit_batch()
     var again = _open(e.fs().crash(Crash.PROCESS), _some(_boot_a()))
@@ -429,7 +430,7 @@ def test_a_journal_left_from_an_earlier_epoch_is_not_replayed() raises:
         Record(RecordKind.PUNCH, _run(0, 1)).encode(epoch - 1),
     )
     fs.set_len(EntryFile.JOURNAL, UInt64(0))
-    fs.write_at(EntryFile.JOURNAL, UInt64(0), stale^)
+    fs.write_at(EntryFile.JOURNAL, UInt64(0), stale)
     var e = _open(fs, _some(_boot_a()))
     assert_equal(e.opened.records, UInt32(0), "no record replayed")
     _assert_states(
@@ -449,7 +450,7 @@ def test_records_of_an_earlier_epoch_after_a_new_header_end_the_replay() raises:
         _header_bytes(epoch, _boot_a()),
         Record(RecordKind.ADD, _run(2, 2)).encode(epoch - 1),
     )
-    fs.write_at(EntryFile.JOURNAL, UInt64(0), bytes^)
+    fs.write_at(EntryFile.JOURNAL, UInt64(0), bytes)
     var e = _open(fs, _some(_boot_a()))
     assert_equal(e.opened.records, UInt32(0), "no record replayed")
     assert_equal(e.opened.tail_bytes, UInt64(RECORD_LEN), "tail bytes")
@@ -468,9 +469,11 @@ def test_a_missing_or_unreadable_journal_header_replays_nothing_and_trusts_the_s
             fs.set_len(EntryFile.JOURNAL, UInt64(0))
         else:
             var garbage = List[UInt8]()
-            for ch in String("garbage").as_bytes():
-                garbage.append(ch)
-            fs.write_at(EntryFile.JOURNAL, UInt64(0), garbage^)
+            var text = String("garbage")
+            var raw = text.as_bytes()
+            for i in range(len(raw)):
+                garbage.append(raw[i])
+            fs.write_at(EntryFile.JOURNAL, UInt64(0), garbage)
         var e = _open(fs, _some(_boot_a()))
         assert_true(e.opened.trust == Trust.SAME_BOOT, String(what, ": trust"))
         assert_true(e.opened.folded, String(what, ": folded"))
@@ -491,10 +494,12 @@ def test_a_corrupt_snapshot_is_discarded() raises:
     var fs = _closed()
     var snap = _file(fs, EntryFile.SNAPSHOT)
     snap[50] = snap[50] ^ UInt8(1)
-    fs.write_at(EntryFile.SNAPSHOT, UInt64(0), snap^)
-    var text = String(_discarded(fs, _pack(), _size()))
-    assert_true(text.startswith("snapshot: "), String("the reason is a snapshot one: ", text))
-    assert_true(text.endswith("snapshot: crc mismatch"), String("the reason is a crc mismatch: ", text))
+    fs.write_at(EntryFile.SNAPSHOT, UInt64(0), snap)
+    _assert_reason(
+        _discarded(fs, _pack(), _size()),
+        DiscardReason.snapshot(String("snapshot: crc mismatch")),
+        "corrupt snapshot",
+    )
 
 
 def test_a_snapshot_of_another_pack_or_size_is_discarded() raises:
@@ -502,13 +507,13 @@ def test_a_snapshot_of_another_pack_or_size_is_discarded() raises:
     identity mismatch."""
     var other = PackId(String("packs/other"), PackRoot.digest(List[UInt8](length=32, fill=UInt8(7))))
     _assert_reason(
-        _discarded(_closed(), other^, _size()),
-        DiscardReason.IDENTITY,
+        _discarded(_closed(), other, _size()),
+        DiscardReason.identity(),
         "another pack key",
     )
     _assert_reason(
         _discarded(_closed(), _pack(), _size() + UInt64(1)),
-        DiscardReason.IDENTITY,
+        DiscardReason.identity(),
         "another size",
     )
 
@@ -542,14 +547,18 @@ def test_a_record_of_an_unknown_kind_or_outside_the_pack_is_discarded() raises:
         var fs = _closed()
         var record = unknown.copy() if variant == 0 else outside.copy()
         fs.write_at(EntryFile.JOURNAL, UInt64(0), _concat(header, record))
-        var want = DiscardReason.unknown_record(UInt8(9)) if variant == 0 else DiscardReason.run_outside_pack(
-            _run(3, 2)
-        )
-        _assert_reason(
-            _discarded(fs, _pack(), _size()),
-            want,
-            "unknown kind" if variant == 0 else "run outside the pack",
-        )
+        if variant == 0:
+            _assert_reason(
+                _discarded(fs, _pack(), _size()),
+                DiscardReason.unknown_record(UInt8(9)),
+                "unknown kind",
+            )
+        else:
+            _assert_reason(
+                _discarded(fs, _pack(), _size()),
+                DiscardReason.run_outside_pack(_run(3, 2)),
+                "run outside the pack",
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -580,7 +589,7 @@ def test_the_journal_is_folded_every_sixty_four_records() raises:
     assert_equal(e.journal.epoch(), UInt64(0), "63 records")
     _evict(e, cell)
     assert_equal(e.journal.epoch(), UInt64(1), "the 64th record folds")
-    assert_equal(_journal_len(e.fs()), HEADER_LEN, "the fold leaves a bare header")
+    assert_equal(_journal_len(e.fs()), Int(HEADER_LEN), "the fold leaves a bare header")
     # A commit of 64 runs at once folds after it.
     var big = FsEntry.open(MemFs(), _pack(), UInt64(128 * MIB), _some(_boot_a()))
     for k in range(64):
@@ -676,7 +685,7 @@ def test_an_open_that_cannot_read_its_files_or_punch_a_discard_fails() raises:
 
 def test_an_open_of_a_pack_too_large_for_u32_cells_is_refused() raises:
     """A pack of 2^32 cells is refused as too large, naming its size."""
-    var size = (UInt64(UInt32.MAX) + UInt64(1)) << UInt64(20)
+    var size = (UInt64(0xFFFFFFFF) + UInt64(1)) << UInt64(20)
     var text = String("")
     try:
         var j = EntryJournal[MemFs].open(MemFs(), _pack(), size, _some(_boot_a()))
@@ -790,7 +799,7 @@ def test_a_fold_that_fails_after_a_punch_or_a_commit_is_done_fails_the_journal_n
     fs.fail(Op.SET_LEN, _of(EntryFile.SNAPSHOT_TEMP), UInt64(0), String("other"))
     var runs = List[CellRun]()
     runs.append(_run(0, 1))
-    var report = e.punch(runs^)
+    var report = e.punch(runs)
     assert_equal(report.records, UInt32(1), "punch records")
     assert_true(e.journal.failed(), "the next call reports the fold's failure")
     assert_true(len(_commit_error(e)) > 0, "a commit after the failed fold raises")
