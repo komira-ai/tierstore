@@ -56,11 +56,11 @@ const TEMPLATE: &str = "../../packaging/tierstore@.service";
 const LEFT_OUT: [&str; 12] = [
     "ExecStart",
     "ExecStartPre",
+    "Restart",
     "RestartMaxDelaySec",
     "RestartPreventExitStatus",
     "RestartSec",
     "RestartSteps",
-    "Restart",
     "RuntimeDirectory",
     "RuntimeDirectoryPreserve",
     "StateDirectory",

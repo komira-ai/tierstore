@@ -71,9 +71,9 @@ The record names `live`, the instance that serves at rest, and, during an update
 - **Restart.** The hook stops `live` first (the stop waits for its drain), then starts `next`: new connections are refused in between.
 - **First install.** No instance serves, so `next` (`a`) starts and binds the port normally.
 
-The template is `Type=notify`: a start of an instance is done once its process says `READY=1`, which it says once it serves (its cache open, the mount of an `fs` interface served, its fronts bound; in a hand-over, once `live` has handed the sockets and the mount over), so a unit ordered `After=` the instances starts only then, and a hand-over neither stops nor starts such a unit. The hook's `systemctl start` waits for that for up to 120 s; a start still `activating` then (a cache that takes minutes to open) goes on in systemd, is a start begun, and the looks of the step that started it wait for the release to serve, as they did when a start was done once the process ran. A start that has failed or ended by then is a failure of the step.
-
 The next update starts the other letter: a, b, a, and so on. A cache node serves read-only while another instance holds the cache lock, and takes the lock, and becomes read-write, by itself once the old instance has exited; the hook only watches for it (`verify` defers while the cache is read-only, see [verify](update-hook.md#verify)).
+
+The template is `Type=notify`: a start of an instance is done once its process says `READY=1`, which it says once it serves (its cache open, the mount of an `fs` interface served, its fronts bound; in a hand-over, once `live` has handed the sockets and the mount over), so a unit ordered `After=` the instances starts only then, and a hand-over neither stops nor starts such a unit. The hook's `systemctl start` waits for that for up to 120 s; a start still going on then (a cache that takes minutes to open; not one waiting to be started again after a failure) goes on in systemd, is a start begun, and the looks of the step that started it wait for the release to serve, as they did when a start was done once the process ran. A start that has failed or ended by then is a failure of the step.
 
 ### On a Mac
 

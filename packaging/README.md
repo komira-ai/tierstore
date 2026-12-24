@@ -1306,6 +1306,9 @@ install -d -m 0700 -o tierstore -g tierstore /var/lib/tierstore   # optional; sy
 systemctl enable --now tierstore@a
 ```
 
+`systemctl start`, `restart` and `enable --now` return once the instance serves (the unit is
+`Type=notify`; a cache that takes minutes to open makes them wait that long, and the start has no
+time limit: a start that hangs before it serves is ended by `systemctl stop`, not tried again).
 After `apt upgrade`, `systemctl restart tierstore@a` takes the new binary, with a gap in serving;
 under hostkeeper the update hook hands over instead.
 

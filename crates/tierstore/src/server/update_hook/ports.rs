@@ -178,8 +178,9 @@ impl UnitState {
 
 /// The systemd units of the two instances of one template.
 pub trait Units {
-    /// Starts the instance's unit and returns when systemd has started it. A start of a unit that
-    /// runs is no change. A start whose `ConditionPathExists=` fails (a template of an earlier
+    /// Starts the instance's unit and returns when systemd has started it, or, past the port's
+    /// bound, while its start is still going on (a caller that needs it to serve looks at it). A
+    /// start of a unit that runs is no change. A start whose `ConditionPathExists=` fails (a template of an earlier
     /// release, with no marker) is not an error: the unit stays inactive.
     ///
     /// # Errors
