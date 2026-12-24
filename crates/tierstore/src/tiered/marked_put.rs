@@ -29,12 +29,12 @@
 //!    [`Error::AlreadyExists`].
 //! 4. **Wave 2**, in parallel: the object (create-only, to the hot tier alone, whatever the level:
 //!    a hot tier that answers [`Error::Full`] is [`Error::SlowDown`], a 503) and the marker
-//!    (`DIRTY`, `gone = false`, create-only). A streamed put over a hot tier that keeps write tokens
-//!    ([`Backend::keeps_write_tokens`]) draws a token, writes its object with it and names it in
-//!    the marker (`put`), so that the copier clears the marker only once hot holds that object
-//!    (or the marker has stood for `orphan_after`); a put whose write carries no token (a held
-//!    body, a completed upload) names none. The put is acknowledged when the object landed and the marker is `DIRTY`,
-//!    ours or another writer's, after the table of 5.1:
+//!    (`DIRTY`, `gone = false`, create-only). A streamed put over a hot tier that keeps write
+//!    tokens ([`Backend::keeps_write_tokens`]) draws a token, writes its object with it and names it
+//!    in the marker (`put`), so that the copier clears the marker only once hot holds that object
+//!    (or the marker has stood for `orphan_after`); a put whose write carries no token (a held body,
+//!    a completed upload) names none. The put is acknowledged when the object landed and the marker
+//!    is `DIRTY`, ours or another writer's, after the table of 5.1:
 //!    - the marker exists: the put reads it. None now: it creates it. `DIRTY` or `WANT`: it moves
 //!      it to `DIRTY` keeping `gone` (a compare-and-swap, after the object landed by
 //!      construction). `LOCK` or `CLEARING`: it waits for it to end (5.2) and then asks hot: an
