@@ -179,7 +179,11 @@ fn a_start_cut_off_while_the_unit_is_activating_is_a_start_begun() {
         ],
         SHOW,
     );
-    assert_eq!(runner.calls(), [start, show].repeat(begun.len()));
+    let calls: Vec<Call> = begun
+        .iter()
+        .flat_map(|_| [start.clone(), show.clone()])
+        .collect();
+    assert_eq!(runner.calls(), calls);
 }
 
 /// Asserts that every `ActiveState` word systemd has is read as its state: `active` and
