@@ -68,7 +68,7 @@ impl Store {
     }
 
     fn count(&self, root: &TreeDigest) -> Result<u64, TreeError> {
-        count_entries(root, |d| self.get(d))
+        count_entries(root, MAX_ENTRIES, |d| self.get(d))
     }
 
     /// A chain of `levels` manifests, each holding one directory `d` that is the next, the last
@@ -644,17 +644,24 @@ fn a_shared_subtree_shares_its_strings_between_places() {
     assert_eq!(t1.as_ref(), "target");
 }
 
-/// The text of a manifest of 65536 links, and the directory `next` if there is one.
+/// The links of each manifest of [`a_chain_of_wide_manifests_is_refused_as_the_entries_pass_the_limit`].
+const WIDE: usize = 10;
+
+/// The text of a manifest of [`WIDE`] links, and the directory `next` if there is one.
 fn wide_manifest(next: Option<&TreeDigest>) -> String {
-    let mut children: Vec<String> = (0..65536).map(|i| link(&format!("{i:05}"), "")).collect();
+    let mut children: Vec<String> = (0..WIDE).map(|i| link(&format!("{i:05}"), "")).collect();
     children.extend(next.map(|d| dir("zzzzz", d)));
     manifest(&children)
 }
 
 /// The children of the manifests fetched are added up as each is opened, and the walk stops
 /// when they pass the limit, not when it unwinds from the bottom of the chain. A chain of 300
-/// distinct manifests of 65537 children is over the limit at the 256th, and no more are asked
-/// for.
+/// distinct manifests of 11 children each (10 links and the next), in a walk whose limit is one
+/// entry less than 256 of them hold, is over the limit at the 256th, and no more are asked for;
+/// with one entry more of room, the 256th fits and the walk goes on to the 257th. The walk is that
+/// of [`flatten`], whose limit is [`MAX_ENTRIES`] (the tests of a tree of 2^24 entries hold it to
+/// that value); a chain of distinct manifests whose children pass 2^24 would make the test parse
+/// 16 million children.
 #[test]
 fn a_chain_of_wide_manifests_is_refused_as_the_entries_pass_the_limit() {
     let mut levels = vec![TreeDigest::of(wide_manifest(None).as_bytes())];
@@ -662,16 +669,32 @@ fn a_chain_of_wide_manifests_is_refused_as_the_entries_pass_the_limit() {
         let text = wide_manifest(levels.last());
         levels.push(TreeDigest::of(text.as_bytes()));
     }
+    let per_level = (WIDE + 1) as u64;
     let asked = Cell::new(0);
-    let fetch = |digest: &TreeDigest| -> Result<Vec<u8>, String> {
-        asked.set(asked.get() + 1);
-        let level = levels.iter().position(|d| d == digest).unwrap();
-        let next = level.checked_sub(1).map(|n| &levels[n]);
-        Ok(wide_manifest(next).into_bytes())
+    // A fetch of the chain's manifests, counted in `asked`.
+    let fetch = || {
+        let (levels, asked) = (&levels, &asked);
+        move |digest: &TreeDigest| -> Result<Vec<u8>, String> {
+            asked.set(asked.get() + 1);
+            let level = levels.iter().position(|d| d == digest).unwrap();
+            let next = level.checked_sub(1).map(|n| &levels[n]);
+            Ok(wide_manifest(next).into_bytes())
+        }
     };
     let root = levels[299];
-    assert_eq!(flatten(&root, fetch), Err(TreeError::TreeTooLarge));
+    let most = 256 * per_level - 1;
+    assert_eq!(
+        count_entries(&root, most, fetch()),
+        Err(TreeError::TreeTooLarge)
+    );
     assert_eq!(asked.get(), 256);
+
+    asked.set(0);
+    assert_eq!(
+        count_entries(&root, most + 1, fetch()),
+        Err(TreeError::TreeTooLarge)
+    );
+    assert_eq!(asked.get(), 257);
 }
 
 /// A function that cannot give a manifest, and one that gives the wrong bytes, are reported

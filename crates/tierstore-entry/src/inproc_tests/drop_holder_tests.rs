@@ -13,19 +13,27 @@
 //! it was not given, or misses one it was; one that keeps the holder's counters, or counts a pack
 //! named twice or one with no entry; one that leaves a closing mount's hold by name of a pack it
 //! named, which would keep that pack's closed entry for good, or ends one of a pack it did not name
-//! or of another holder.
+//! or of another holder; and a drop that tells the manager the entries it released are unused
+//! while it still holds references of its own to them, so that a request it wakes to make room
+//! lets go of nothing and waits for good.
 
+use std::future::Future as _;
+use std::pin::pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
 
 use tierstore_fetch_api::entry::{Entry, EntryError, EntryStore};
 use tierstore_fetch_api::fake::MemCounters;
 use tierstore_fetch_api::ids::{HolderId, PackId};
 use tierstore_fetch_api::page::CounterRegion;
+use tierstore_limits::Resource::Descriptors;
+use tierstore_limits::{Charge, Manager};
 use tierstore_testkit::dir::TestDir;
 
+use super::charge_tests::charged;
 use super::{BOOT, MIB, open, pack, scratch, spec, store};
 use crate::inproc::fold_hooks::Step;
-use crate::inproc::{InProcEntry, InProcStore};
+use crate::inproc::{FDS_PER_ENTRY, InProcEntry, InProcStore};
 
 /// The packs of each store here, each of one cell (one group).
 const PACKS: [&str; 5] = ["a", "b", "c", "d", "e"];
@@ -214,4 +222,73 @@ fn drop_holder_on_ends_the_holds_by_name_of_the_named_packs_alone() {
     assert_eq!(rig.store.drop_holder_on(HolderId(3), &packs(&["z"])), 1);
     assert_eq!(hold(4, "z").unwrap(), 1, "no holder of z is left");
     assert_eq!(rig.store.drop_holder(HolderId(1)), 1, "its hold of y");
+}
+
+/// The waker of a request that waits for `charge` on `manager`: woken, it makes room for the
+/// charge at once, before it returns to the one that woke it, and keeps the descriptors each
+/// room-making freed. So a test sees what the request's task, run on another thread the moment it
+/// is woken, finds to let go of while the one that woke it has not yet returned.
+struct MakesRoom {
+    manager: Manager,
+    charge: Charge,
+    freed: Mutex<Vec<u64>>,
+}
+
+impl Wake for MakesRoom {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let room = self.manager.make_room(&self.charge);
+        self.freed.lock().unwrap().push(room.freed.get(Descriptors));
+    }
+}
+
+/// Asserts that the drop of a holder tells the manager of the entries it turned unused only once
+/// nothing but the store holds them: with the descriptors of two entries the budget, both held by
+/// holder 1, a request for one more entry's waits in the manager's queue; the drop of holder 1
+/// wakes it, and the room it makes as it is woken, before the drop returns, lets go of both
+/// entries (their descriptors freed); polled again, it is admitted. Catches a drop that notes the
+/// entries unused while it still holds a reference to each, so that the room-making the note wakes
+/// finds them in use, frees nothing, and no later note comes.
+#[test]
+fn the_room_making_a_holders_drop_wakes_finds_its_entries_unused() {
+    let dir = scratch("drop-wakes-room");
+    let manager = Manager::builder()
+        .budget(Descriptors, 2 * FDS_PER_ENTRY, "test")
+        .build();
+    let store = charged(&dir, &manager);
+    store
+        .register_holder(HolderId(1), Arc::new(MemCounters::new(64)))
+        .unwrap();
+    for name in ["a", "b"] {
+        drop(open(&store, name, MIB));
+        let region = CounterRegion {
+            offset: 0,
+            groups: 1,
+        };
+        store.attach(&pack(name), HolderId(1), region).unwrap();
+    }
+    let charge = Charge::of(Descriptors, FDS_PER_ENTRY);
+    let woken = Arc::new(MakesRoom {
+        manager: manager.clone(),
+        charge,
+        freed: Mutex::new(Vec::new()),
+    });
+    let waker = Waker::from(woken.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut admit = pin!(manager.admit(&charge, std::future::pending()));
+    assert!(admit.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(manager.row(Descriptors).waits, 1);
+
+    assert_eq!(store.drop_holder(HolderId(1)), 2);
+    assert_eq!(*woken.freed.lock().unwrap(), [2 * FDS_PER_ENTRY]);
+    assert!(store.entry(&pack("a")).is_none() && store.entry(&pack("b")).is_none());
+    match admit.as_mut().poll(&mut cx) {
+        Poll::Ready(Ok(admitted)) => assert_eq!(admitted.charge(), charge),
+        Poll::Ready(Err(refusal)) => panic!("the request was refused: {refusal}"),
+        Poll::Pending => panic!("the request still waits"),
+    }
+    assert_eq!(manager.row(Descriptors).held, FDS_PER_ENTRY);
 }
