@@ -5,9 +5,12 @@
 
 use std::cell::{Cell, RefCell};
 use std::io::{Error, ErrorKind};
+use std::os::fd::{AsFd as _, OwnedFd};
 use std::path::Path;
 
-use super::{Kernel, LOOK_WAIT, Running, discard_unserved, discard_with, look_within, stat};
+use super::{
+    Kernel, LOOK_WAIT, Running, detach, discard_unserved, discard_with, look_within, stat,
+};
 use crate::server::treefs::recover;
 use crate::server::treefs::serving::{init_config, mount_options};
 use crate::server::treefs::testing::{Logged, Rig, logged, sample, until, with_fuse};
@@ -32,6 +35,11 @@ fn kernel_of(rig: &Rig, info: &str, shown: &[&str]) -> Kernel {
 /// The error of a `stat` of a mount whose connection is dead.
 fn not_connected() -> Error {
     Error::from(rustix::io::Errno::NOTCONN)
+}
+
+/// The error of a `stat` that waited on a connection the kernel aborted meanwhile.
+fn aborted() -> Error {
+    Error::from(rustix::io::Errno::CONNABORTED)
 }
 
 /// Runs the discard of `kernel`'s table at `point` with a look that says `says` and a detach that
@@ -94,6 +102,30 @@ fn a_dead_mount_of_type_fuse_is_detached_and_said() {
     );
 }
 
+/// Asserts that a mount of type `fuse` whose `stat` says `ECONNABORTED` (the connection was aborted
+/// while the `stat` waited, so it is dead now) is detached with no abort, and that the detach is
+/// said on stderr, the whole line. Catches the start that took only `ENOTCONN` for dead, left the
+/// mount, and then failed on the mount point with `File exists`.
+#[test]
+fn a_mount_whose_stat_was_aborted_is_detached_and_said() {
+    let rig = Rig::new("tfs-discard-aborted", sample());
+    let point = rig.mountpoint.display().to_string();
+    let line = format!("36 24 0:45 / {point} rw - fuse tierstore-fs rw");
+    let kernel = kernel_of(&rig, &format!("{line}\n"), &["45"]);
+    let (detached, looks, said) = discard(&rig.mountpoint, &kernel, &|| Err(aborted()));
+    assert_eq!(detached, [line]);
+    assert_eq!(looks, 1);
+    assert!(!kernel.connections.join("45/abort").exists());
+    assert_eq!(
+        said,
+        format!(
+            "tierstore fs: detached the mount of type fuse at {point} (its connection is dead: \
+             a stat of it says: {})\n",
+            aborted()
+        )
+    );
+}
+
 /// Asserts that a FUSE mount of any other type whose connection the kernel's directory of
 /// connections no longer shows is detached with no look at the mount point, and that a dead one
 /// with no connection number (a table line the kernel did not write) is detached on its look.
@@ -124,7 +156,8 @@ fn a_dead_mount_of_any_fuse_type_is_detached() {
 
 /// Asserts that a FUSE mount of another type is left, with nothing aborted, unless its connection
 /// is shown to be dead: its connection is shown and its look answers, says another error, or does
-/// not answer in time (a live connection that nothing reads); the kernel has no directory of
+/// not answer in time (a live connection that nothing reads), or says `ECONNREFUSED` (a connection
+/// whose `INIT` failed, which the kernel does not abort); the kernel has no directory of
 /// connections, or an empty one (sysfs's directory, where `fusectl` is not mounted on it), and its
 /// look answers; it has no connection number and its look answers. A mount of a type that is not
 /// FUSE's is left with no look. Catches a discard that detaches a live mount another process
@@ -135,10 +168,11 @@ fn a_live_mount_of_another_type_is_left() {
     let point = rig.mountpoint.display().to_string();
     let fuse = format!("36 24 0:45 / {point} rw - fuse tierstore-fs rw\n");
     let kernel = kernel_of(&rig, &fuse, &["45"]);
-    let answers: [&dyn Fn() -> std::io::Result<()>; 4] = [
+    let answers: [&dyn Fn() -> std::io::Result<()>; 5] = [
         &|| Ok(()),
         &|| Err(Error::from(ErrorKind::NotFound)),
         &|| Err(Error::from(ErrorKind::PermissionDenied)),
+        &|| Err(Error::from(rustix::io::Errno::CONNREFUSED)),
         &|| Err(Error::from(ErrorKind::TimedOut)),
     ];
     for says in answers {
@@ -271,19 +305,42 @@ fn mount_fuse(point: &Path) -> std::os::fd::OwnedFd {
     kept
 }
 
-/// Asserts that a fresh start over a dead mount of type `fuse` at the mount point (its server is
-/// gone, so a `stat` of it says `ENOTCONN`) detaches it and serves its own mount there. Catches the
-/// start that left it and failed with `fs.mountpoint <path>: File exists (os error 17)`.
-#[test]
-fn a_fresh_start_over_a_dead_mount_of_type_fuse_serves() {
-    with_fuse(over_a_dead_fuse_mount);
+/// Whether a request waits on the connection of `device` for a reader (`POLLIN`); `poll` waits
+/// for nothing and reads nothing.
+fn asked(device: &OwnedFd) -> bool {
+    let borrowed = device.as_fd();
+    let mut fds = [rustix::event::PollFd::new(
+        &borrowed,
+        rustix::event::PollFlags::IN,
+    )];
+    let now = rustix::event::Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    rustix::event::poll(&mut fds, Some(&now)).unwrap();
+    fds[0].revents().contains(rustix::event::PollFlags::IN)
 }
 
-fn over_a_dead_fuse_mount() {
-    let rig = Rig::new("tfs-discard-real-dead", sample());
-    drop(mount_fuse(&rig.mountpoint));
-    let error = std::fs::metadata(&rig.mountpoint).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::NotConnected);
+/// What `stat`s of the mount point `point` say once the test has closed its last copy of the
+/// descriptor of the mount's connection: `ENOTCONN` alone, or `ECONNABORTED` and then `ENOTCONN`.
+/// The test's close is the connection's last one only if no other copy is open: a child that
+/// another test of this process is starting holds a copy of every descriptor from its fork until
+/// its exec (close-on-exec closes it only there), so the connection may still be up when the
+/// first `stat` is asked, and the kernel ends that `stat` with `ECONNABORTED` when the child's
+/// exec closes the last copy. The connection is dead once a `stat` answers so, and a second
+/// `stat` says `ENOTCONN`.
+fn stats_of_dead(point: &Path) -> Vec<ErrorKind> {
+    let kind = || std::fs::metadata(point).unwrap_err().kind();
+    let first = kind();
+    match first {
+        ErrorKind::ConnectionAborted => vec![first, kind()],
+        _ => vec![first],
+    }
+}
+
+/// Asserts that a fresh start detaches the dead mount of type `fuse` at the rig's mount point and
+/// serves its own mount there, and that its stop detaches that.
+fn serves_over_the_dead_mount(rig: &Rig) {
     let running = Running::start((&rig.settings(), &rig.calls()), &Kernel::real()).unwrap();
     assert!(
         std::fs::metadata(rig.mountpoint.join("trees"))
@@ -296,6 +353,86 @@ fn over_a_dead_fuse_mount() {
     );
     running.stop().unwrap();
     assert_eq!(shown_type(&rig.mountpoint), None);
+}
+
+/// Asserts that a fresh start over a dead mount of type `fuse` at the mount point (its server is
+/// gone, so a `stat` of it says `ENOTCONN`, after `ECONNABORTED` where the connection was aborted
+/// during the first: [`stats_of_dead`]) detaches it and serves its own mount there. Catches the
+/// start that left it and failed with `fs.mountpoint <path>: File exists (os error 17)`.
+#[test]
+fn a_fresh_start_over_a_dead_mount_of_type_fuse_serves() {
+    with_fuse(over_a_dead_fuse_mount);
+}
+
+fn over_a_dead_fuse_mount() {
+    let rig = Rig::new("tfs-discard-real-dead", sample());
+    drop(mount_fuse(&rig.mountpoint));
+    let said = stats_of_dead(&rig.mountpoint);
+    assert_eq!(said.last(), Some(&ErrorKind::NotConnected), "{said:?}");
+    serves_over_the_dead_mount(&rig);
+}
+
+/// Asserts what a `stat` of a FUSE mount says when the test's close of the descriptor of its
+/// connection is not the last one: a second copy stays open (as one that a child another test is
+/// starting holds until its exec), the `stat` waits on the connection, which is still up, and
+/// when that copy closes the kernel aborts the connection and ends the `stat` with
+/// `ECONNABORTED`; a second `stat` says `ENOTCONN`, and a fresh start serves over the mount.
+/// Catches a check of the dead mount that takes the first `stat` for `ENOTCONN`, which failed
+/// with `left: ConnectionAborted, right: NotConnected` when a child of another test held a copy.
+#[test]
+fn a_stat_waiting_when_the_last_copy_of_the_descriptor_closes_says_aborted() {
+    with_fuse(stat_waiting_at_the_last_close);
+}
+
+fn stat_waiting_at_the_last_close() {
+    let rig = Rig::new("tfs-discard-real-copy", sample());
+    let ours = mount_fuse(&rig.mountpoint);
+    let copy = ours.try_clone().unwrap();
+    drop(ours);
+    let point = rig.mountpoint.clone();
+    let stats = std::thread::spawn(move || stats_of_dead(&point));
+    until(|| asked(&copy));
+    drop(copy);
+    assert_eq!(
+        stats.join().unwrap(),
+        [ErrorKind::ConnectionAborted, ErrorKind::NotConnected]
+    );
+    serves_over_the_dead_mount(&rig);
+}
+
+/// Asserts that a FUSE mount of type `fuse` whose server dies while the discard's look at it
+/// waits (the look's `stat` is the request the kernel holds when the last descriptor closes, so
+/// it says `ECONNABORTED`) is detached by the real detach, and the detach said, the whole line.
+/// The look waits as long as the `stat` takes. Catches a discard that takes only `ENOTCONN` for
+/// dead and leaves the mount, on which the start then fails with `File exists`.
+#[test]
+fn a_mount_whose_server_dies_while_the_look_waits_is_detached() {
+    with_fuse(server_dies_while_looked_at);
+}
+
+fn server_dies_while_looked_at() {
+    let rig = Rig::new("tfs-discard-real-dying", sample());
+    let server = mount_fuse(&rig.mountpoint);
+    let dies = std::thread::spawn(move || {
+        until(|| asked(&server));
+        drop(server);
+    });
+    let look = |path: &Path| look_within(path, std::time::Duration::MAX, stat);
+    let log = Logged::default();
+    let guard = logged(&log, tracing::Level::WARN);
+    discard_with(&rig.mountpoint, &Kernel::real(), (&detach, &look));
+    drop(guard);
+    dies.join().unwrap();
+    assert_eq!(shown_type(&rig.mountpoint), None);
+    assert_eq!(
+        log.text(),
+        format!(
+            "tierstore fs: detached the mount of type fuse at {} (its connection is dead: a stat \
+             of it says: {})\n",
+            rig.mountpoint.display(),
+            aborted()
+        )
+    );
 }
 
 /// Asserts that a live mount of type `fuse` whose connection a process holds and does not read is

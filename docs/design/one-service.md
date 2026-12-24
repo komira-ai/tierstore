@@ -429,8 +429,8 @@ start runs it, and that the take is the one hand-over of 3.1:
    the mount over or ends. Every mount of this file system stacked at the mount point is aborted and detached in step iii,
    the table read again after each, down to a mount it leaves. A FUSE mount of another type there
    (`fuse`, as a mount an earlier release made can show) is detached too when its connection is dead (the kernel's
-   directory of connections, with `fusectl` mounted, does not show it, or a `stat` of the mount point, bounded on a thread of its own, says `ENOTCONN`), and
-   left when it may be live. A kept descriptor whose connection the kernel
+   directory of connections, with `fusectl` mounted, does not show it, or a `stat` of the mount point, bounded on a thread of its own, says `ENOTCONN`,
+   or `ECONNABORTED` when the connection was aborted while the `stat` waited), and left when it may be live. A kept descriptor whose connection the kernel
    aborted (its device says so to `poll(2)`) is not adopted in step ii: it is taken out of the store, and step iii follows.
 3. Open the cache (read-only until it holds the lock), take or bind the S3 and OCI sockets (in the same conversation, for a take), make the file system's state ready (the tree
    table, the attachments made again from their manifests, the control socket or, for a take, the one received, the put
