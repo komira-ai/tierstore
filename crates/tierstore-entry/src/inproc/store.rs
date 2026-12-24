@@ -936,6 +936,8 @@ impl EntryStore for InProcStore {
         drop(ledger);
         // An entry the holder let go of may be what a mount that waits for room lacks.
         self.limits.manager.0.note_unused();
+        #[cfg(test)]
+        self.hooks.saw(Step::Noted);
         open.saturating_add(not_open)
     }
 
@@ -970,6 +972,8 @@ impl EntryStore for InProcStore {
         drop(ledger);
         // An entry the holder let go of may be what a mount that waits for room lacks.
         self.limits.manager.0.note_unused();
+        #[cfg(test)]
+        self.hooks.saw(Step::Noted);
         released
     }
 

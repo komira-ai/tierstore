@@ -644,7 +644,7 @@ fn a_shared_subtree_shares_its_strings_between_places() {
     assert_eq!(t1.as_ref(), "target");
 }
 
-/// The links of each manifest of [`a_chain_of_wide_manifests_is_refused_as_the_entries_pass_the_limit`].
+/// The links of each manifest of the chain of wide manifests.
 const WIDE: usize = 10;
 
 /// The text of a manifest of [`WIDE`] links, and the directory `next` if there is one.

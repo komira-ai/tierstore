@@ -3,10 +3,7 @@
 //! pack cannot be opened is not served and holds nothing, a read names what it cannot read, and
 //! the hand-over lets go of the packs.
 
-use std::future::Future as _;
-use std::pin::pin;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Wake, Waker};
 
 use tierstore_entry::inproc::{FDS_PER_ENTRY, InProcStore};
 use tierstore_fetch_api::clock::MonotonicClock;
@@ -223,40 +220,16 @@ async fn a_tree_dropped_before_it_is_lost_releases_its_holds_and_never_reports_a
     assert!(!store.entry(id).unwrap().release(holder));
 }
 
-/// The waker of a request that waits for `charge` on `manager`: woken, it makes room for the
-/// charge at once, before it returns to the one that woke it, and keeps the descriptors each
-/// room-making freed: what the request's task, run on another thread the moment it is woken, finds
-/// to let go of while the one that woke it has not yet returned.
-struct MakesRoom {
-    manager: Manager,
-    charge: Charge,
-    freed: Mutex<Vec<u64>>,
-}
-
-impl Wake for MakesRoom {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        let room = self.manager.make_room(&self.charge);
-        self.freed
-            .lock()
-            .expect("the room made")
-            .push(room.freed.get(Resource::Descriptors));
-    }
-}
-
 /// Asserts that a tree read in this process, dropped, tells the manager of the entries it released
-/// only once it keeps no reference to them: with one entry's descriptors the budget, held by the
-/// tree, a request for another entry's waits in the manager's queue; the tree's drop wakes it, and
-/// the room it makes as it is woken, before the drop returns, lets go of the tree's entry. Catches a
-/// drop that notes the entries unused while its packs still hold them, so that the room-making the
-/// note wakes finds them in use, frees nothing, and no later note comes.
+/// only once it keeps no reference to them: with the budget one entry's descriptors, held by the
+/// tree, the room made for one more entry once the drop has noted its entries unused (where a
+/// request that waits for it, woken by the note on another thread, may make it) lets go of the
+/// tree's entry, and the manager then holds nothing. Catches a drop that notes the entries unused
+/// while its packs still hold them, so that the room-making a waiting request runs on that note
+/// finds them in use, frees nothing, and hears no later note.
 #[test]
-fn the_room_making_a_dropped_trees_note_wakes_finds_its_entries_unused() {
-    let dir = TestDir::under(std::env::temp_dir(), "served-inproc-drop-wakes");
-    // Its room made on the thread that asks for it: the test polls the request by hand.
+fn the_room_made_once_a_dropped_tree_noted_its_entries_unused_lets_them_go() {
+    let dir = TestDir::under(std::env::temp_dir(), "served-inproc-drop-noted");
     let manager = Manager::builder()
         .budget(Resource::Descriptors, FDS_PER_ENTRY, "test")
         .build();
@@ -267,7 +240,7 @@ fn the_room_making_a_dropped_trees_note_wakes_finds_its_entries_unused() {
     );
     let pack = pack();
     let (_, list) = list(&pack, &[]);
-    let tree = InProcTree::open(TreeParts {
+    let mut tree = InProcTree::open(TreeParts {
         list: list.clone(),
         store: store.clone(),
         engine: Arc::new(FakeEngine::new()) as Arc<dyn Engine>,
@@ -276,21 +249,17 @@ fn the_room_making_a_dropped_trees_note_wakes_finds_its_entries_unused() {
         client: ClientId(9),
     })
     .expect("the tree");
-    let charge = Charge::of(Resource::Descriptors, FDS_PER_ENTRY);
-    let woken = Arc::new(MakesRoom {
-        manager: manager.clone(),
-        charge,
-        freed: Mutex::new(Vec::new()),
+    let freed = Arc::new(Mutex::new(Vec::new()));
+    let (seen, room) = (freed.clone(), manager.clone());
+    tree.on_noted(move || {
+        let made = room.make_room(&Charge::of(Resource::Descriptors, FDS_PER_ENTRY));
+        let made = made.freed.get(Resource::Descriptors);
+        seen.lock().expect("the room made").push(made);
     });
-    let waker = Waker::from(woken.clone());
-    let mut cx = Context::from_waker(&waker);
-    let mut admit = pin!(manager.admit(&charge, std::future::pending()));
-    assert!(admit.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(manager.row(Resource::Descriptors).waits, 1);
-
     drop(tree);
-    assert_eq!(*woken.freed.lock().expect("the room made"), [FDS_PER_ENTRY]);
+    assert_eq!(*freed.lock().expect("the room made"), [FDS_PER_ENTRY]);
     assert!(store.entry(&packs(&list)[0]).is_none());
+    assert_eq!(manager.row(Resource::Descriptors).held, 0);
 }
 
 /// Asserts that a cell present when the read begins is read with no wait and nothing counted as

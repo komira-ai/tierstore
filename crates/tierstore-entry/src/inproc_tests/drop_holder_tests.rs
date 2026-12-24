@@ -15,12 +15,9 @@
 //! named, which would keep that pack's closed entry for good, or ends one of a pack it did not name
 //! or of another holder; and a drop that tells the manager the entries it released are unused
 //! while it still holds references of its own to them, so that a request it wakes to make room
-//! lets go of nothing and waits for good.
+//! lets go of nothing and waits for good ([`Step::Noted`]).
 
-use std::future::Future as _;
-use std::pin::pin;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Wake, Waker};
 
 use tierstore_fetch_api::entry::{Entry, EntryError, EntryStore};
 use tierstore_fetch_api::fake::MemCounters;
@@ -224,41 +221,16 @@ fn drop_holder_on_ends_the_holds_by_name_of_the_named_packs_alone() {
     assert_eq!(rig.store.drop_holder(HolderId(1)), 1, "its hold of y");
 }
 
-/// The waker of a request that waits for `charge` on `manager`: woken, it makes room for the
-/// charge at once, before it returns to the one that woke it, and keeps the descriptors each
-/// room-making freed. So a test sees what the request's task, run on another thread the moment it
-/// is woken, finds to let go of while the one that woke it has not yet returned.
-struct MakesRoom {
-    manager: Manager,
-    charge: Charge,
-    freed: Mutex<Vec<u64>>,
-}
-
-impl Wake for MakesRoom {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        let room = self.manager.make_room(&self.charge);
-        self.freed.lock().unwrap().push(room.freed.get(Descriptors));
-    }
-}
-
-/// Asserts that the drop of a holder tells the manager of the entries it turned unused only once
-/// nothing but the store holds them: with the descriptors of two entries the budget, both held by
-/// holder 1, a request for one more entry's waits in the manager's queue; the drop of holder 1
-/// wakes it, and the room it makes as it is woken, before the drop returns, lets go of both
-/// entries (their descriptors freed); polled again, it is admitted. Catches a drop that notes the
-/// entries unused while it still holds a reference to each, so that the room-making the note wakes
-/// finds them in use, frees nothing, and no later note comes.
-#[test]
-fn the_room_making_a_holders_drop_wakes_finds_its_entries_unused() {
-    let dir = scratch("drop-wakes-room");
+/// A store charging its entries on a manager whose budget is the descriptors of two entries,
+/// with the entries of `a` and `b` open and held by holder 1, their regions attached; and the
+/// descriptors each room-making for one more entry, made at each [`Step::Noted`] of a drop of a
+/// holder, freed. The room is made at the moment a request that waits for one more entry and was
+/// woken by the drop's note may make it, on a thread of its own, before the drop returns.
+fn noted_rig(dir: &TestDir) -> (InProcStore, Manager, Arc<Mutex<Vec<u64>>>) {
     let manager = Manager::builder()
         .budget(Descriptors, 2 * FDS_PER_ENTRY, "test")
         .build();
-    let store = charged(&dir, &manager);
+    let store = charged(dir, &manager);
     store
         .register_holder(HolderId(1), Arc::new(MemCounters::new(64)))
         .unwrap();
@@ -270,25 +242,43 @@ fn the_room_making_a_holders_drop_wakes_finds_its_entries_unused() {
         };
         store.attach(&pack(name), HolderId(1), region).unwrap();
     }
-    let charge = Charge::of(Descriptors, FDS_PER_ENTRY);
-    let woken = Arc::new(MakesRoom {
-        manager: manager.clone(),
-        charge,
-        freed: Mutex::new(Vec::new()),
+    let freed = Arc::new(Mutex::new(Vec::new()));
+    let (seen, room) = (freed.clone(), manager.clone());
+    store.hooks().watch(move |step| {
+        if step == Step::Noted {
+            let made = room.make_room(&Charge::of(Descriptors, FDS_PER_ENTRY));
+            seen.lock().unwrap().push(made.freed.get(Descriptors));
+        }
     });
-    let waker = Waker::from(woken.clone());
-    let mut cx = Context::from_waker(&waker);
-    let mut admit = pin!(manager.admit(&charge, std::future::pending()));
-    assert!(admit.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(manager.row(Descriptors).waits, 1);
+    (store, manager, freed)
+}
 
+/// Asserts that the drop of a holder tells the manager of the entries it released only once
+/// nothing but the store holds them: with the budget full of the two entries holder 1 held, the
+/// room made for one more entry once the drop has noted them unused lets go of both (their
+/// descriptors freed, neither open any more), and the manager then holds nothing. Catches a drop
+/// that notes the entries unused while it still holds a reference of its own to each, so that the
+/// room-making a waiting request runs on that note finds them in use, frees nothing, and hears no
+/// later note.
+#[test]
+fn the_room_made_once_a_holders_drop_noted_its_entries_unused_lets_them_go() {
+    let dir = scratch("drop-noted-room");
+    let (store, manager, freed) = noted_rig(&dir);
     assert_eq!(store.drop_holder(HolderId(1)), 2);
-    assert_eq!(*woken.freed.lock().unwrap(), [2 * FDS_PER_ENTRY]);
+    assert_eq!(*freed.lock().unwrap(), [2 * FDS_PER_ENTRY]);
     assert!(store.entry(&pack("a")).is_none() && store.entry(&pack("b")).is_none());
-    match admit.as_mut().poll(&mut cx) {
-        Poll::Ready(Ok(admitted)) => assert_eq!(admitted.charge(), charge),
-        Poll::Ready(Err(refusal)) => panic!("the request was refused: {refusal}"),
-        Poll::Pending => panic!("the request still waits"),
-    }
-    assert_eq!(manager.row(Descriptors).held, FDS_PER_ENTRY);
+    assert_eq!(manager.row(Descriptors).held, 0);
+}
+
+/// Asserts the same of the drop of a holder on the packs it names (the mount server's end of a
+/// mount): once it has noted the entries unused, the room made for one more entry lets go of both.
+/// Catches a drop on named packs that keeps a reference to an entry it released past its note.
+#[test]
+fn the_room_made_once_a_drop_on_named_packs_noted_its_entries_unused_lets_them_go() {
+    let dir = scratch("drop-on-noted-room");
+    let (store, manager, freed) = noted_rig(&dir);
+    assert_eq!(store.drop_holder_on(HolderId(1), &packs(&["a", "b"])), 2);
+    assert_eq!(*freed.lock().unwrap(), [2 * FDS_PER_ENTRY]);
+    assert!(store.entry(&pack("a")).is_none() && store.entry(&pack("b")).is_none());
+    assert_eq!(manager.row(Descriptors).held, 0);
 }
