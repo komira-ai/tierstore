@@ -151,6 +151,9 @@ pub(in crate::server) async fn serve_cold_until_signalled(
     let announce = |bound: Addresses| {
         crate::server::build_info::stderr_log::answer(&announce_line(&bound));
         crate::server::config_load::content::say_default_note();
+        // The fronts serve: the unit (`Type=notify`) is ready, and a unit ordered after it starts.
+        #[cfg(target_os = "linux")]
+        crate::server::treefs::tell_ready();
     };
     run_cold(&settings, stop, announce).await?;
     Ok(())

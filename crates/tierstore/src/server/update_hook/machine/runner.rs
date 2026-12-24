@@ -268,7 +268,12 @@ fn execute(call: &Call) -> io::Result<Output> {
 pub(super) fn run(runner: &dyn Runner, call: &Call, kind: PortKind) -> Result<Output, PortError> {
     runner
         .run(call)
-        .map_err(|error| PortError::failed(kind, format!("{}: {error}", call.describe())))
+        .map_err(|error| failed_run(call, &error, kind))
+}
+
+/// The failure of the port `kind` for `call`, which did not run to its end for `error`.
+pub(super) fn failed_run(call: &Call, error: &RunError, kind: PortKind) -> PortError {
+    PortError::failed(kind, format!("{}: {error}", call.describe()))
 }
 
 /// `output` itself when the program exited 0, and otherwise the failure that says how it did not.

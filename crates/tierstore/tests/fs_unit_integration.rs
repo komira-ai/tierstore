@@ -3,8 +3,8 @@
 //! the service options of the unit that runs it
 //! (`packaging/hostkeeper/units/tierstore@.service`: `CAP_SYS_ADMIN` as its one capability, and
 //! none of the options that give a service a mount namespace of its own). The packaged unit is
-//! `Type=simple`; the transient unit is made `Type=notify`, so the
-//! start returns once the process said `READY=1`; the test, outside the unit, then finds the mount
+//! `Type=notify`, and so is the transient unit, whose start returns once the process said
+//! `READY=1`; the test, outside the unit, then finds the mount
 //! in its own `/proc/self/mountinfo`: the mount reached the host's mount namespace, where the job
 //! runtime sees it. A stop ends the unit with success.
 //!
@@ -35,12 +35,11 @@ const UNIT: &str = "tierstore@.service";
 /// the install step as root from hostkeeper's package directories, which a test host has none of,
 /// and the file check; the test runs the binary itself), the account (the test's own user runs it,
 /// so that it can read the scratch directory), the runtime directories under `/run` and the state
-/// directory under `/var/lib` (the test's paths are in its scratch directory), the restarts (one
-/// start is the test), and the type, which the test sets itself.
-const LEFT_OUT: [&str; 13] = [
+/// directory under `/var/lib` (the test's paths are in its scratch directory), and the restarts
+/// (one start is the test).
+const LEFT_OUT: [&str; 12] = [
     "ExecStart",
     "ExecStartPre",
-    "Type",
     "StateDirectory",
     "StateDirectoryMode",
     "User",
@@ -213,11 +212,7 @@ fn the_mount_reaches_the_host_namespace_from_the_unit() {
         "-p".to_owned(),
         format!("Group={}", rustix::process::getegid().as_raw()),
     ];
-    for option in ["Type=notify", "NotifyAccess=main"]
-        .map(str::to_owned)
-        .into_iter()
-        .chain(service_options())
-    {
+    for option in service_options() {
         args.push("-p".to_owned());
         args.push(option);
     }

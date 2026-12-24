@@ -758,8 +758,11 @@ After=tierstore@a.service tierstore@b.service
 This is right for either letter, at boot and after any number of updates, with nothing to edit:
 both instances are enabled and no marker decides which starts, so the `Wants=` starts both, and the
 one that handed its sockets and mount over drains and exits 0 (not a failure, so it fails nothing
-that wants it). The unit is `Type=simple`, so `After=` orders the unit after the process has started, not
-after it has made the mount; a unit that must see the mount waits for it. A unit that names one
+that wants it). The unit is `Type=notify`: an instance's start is done once its process says
+`READY=1`, which it says once it serves the mount (and, where `put` is enabled, the put directory in
+it) and its fronts, so `After=` orders the unit after the mount is there. In a hand-over the old
+instance had said it at its own start and the new one says it once it has taken the mount over, so
+the hand-over neither stops nor starts the unit. A unit that names one
 letter is right only until the next update: after it, the instance it names has drained and exited.
 
 Use `Wants=`, not `Requires=` or `BindsTo=`: after a hand-over the old instance ends by itself, and
@@ -1303,6 +1306,9 @@ install -d -m 0700 -o tierstore -g tierstore /var/lib/tierstore   # optional; sy
 systemctl enable --now tierstore@a
 ```
 
+`systemctl start`, `restart` and `enable --now` return once the instance serves (the unit is
+`Type=notify`; a cache that takes minutes to open makes them wait that long, and the start has no
+time limit: a start that hangs before it serves is ended by `systemctl stop`, not tried again).
 After `apt upgrade`, `systemctl restart tierstore@a` takes the new binary, with a gap in serving;
 under hostkeeper the update hook hands over instead.
 

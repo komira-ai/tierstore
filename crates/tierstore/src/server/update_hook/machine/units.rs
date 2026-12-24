@@ -13,7 +13,7 @@ use std::time::Duration;
 use std::path::PathBuf;
 
 use super::super::ports::{Family, Guard, Instance, PortError, PortKind, UnitState, Units};
-use super::runner::{Call, Runner, checked, run};
+use super::runner::{Call, RunError, Runner, checked, failed_run, run};
 
 /// Where the Debian and Ubuntu package puts `systemctl`.
 pub const DEFAULT_PROGRAM: &str = super::SYSTEMCTL_PROGRAM;
@@ -31,9 +31,10 @@ pub struct SystemdUnits<'a> {
 
 impl<'a> SystemdUnits<'a> {
     /// Calls `systemctl` through `runner`, for the instances of `tierstore@.service`
-    /// ([`SystemdUnits::of`] changes the template). A start that runs past `start_timeout`, a stop
-    /// (which waits for the drain) past `stop_timeout` and a look at the state past
-    /// `show_timeout` are killed and fail.
+    /// ([`SystemdUnits::of`] changes the template). A stop (which waits for the drain) past
+    /// `stop_timeout` and a look at the state past `show_timeout` are killed and fail; a start
+    /// past `start_timeout` is killed, and fails unless the unit is still starting or runs (see
+    /// [`Units::start`] of it).
     #[must_use]
     pub fn new(
         runner: &'a dyn Runner,
@@ -93,6 +94,35 @@ impl SystemdUnits<'_> {
     }
 }
 
+/// The sub-states of a service whose start is going on or done: its `ExecStartPre=` or
+/// `ExecStart=` runs and the process has not said `READY=1` yet (`start-pre`, `start`,
+/// `start-post`), or it has (`running`).
+const STARTING: [&str; 4] = ["running", "start", "start-post", "start-pre"];
+
+impl SystemdUnits<'_> {
+    /// The unit's `SubState` (`systemctl show --property=SubState --value`), within the time
+    /// limit of a look at the state.
+    ///
+    /// # Errors
+    /// The program failed.
+    fn sub_state(&self, instance: Instance) -> Result<String, PortError> {
+        let unit = self.family.unit(instance);
+        let call = Call::new(
+            &self.program,
+            &[
+                "show",
+                "--property=SubState",
+                "--value",
+                "--",
+                unit.as_str(),
+            ],
+            self.show_timeout,
+        );
+        let output = checked(run(self.runner, &call, KIND)?, &call, KIND)?;
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+}
+
 /// The state `systemctl show --property=ActiveState --value` printed, or `None` for a word that
 /// is none of the states.
 fn state_of(text: &str) -> Option<UnitState> {
@@ -107,6 +137,15 @@ fn state_of(text: &str) -> Option<UnitState> {
 }
 
 impl Units for SystemdUnits<'_> {
+    /// `systemctl start`, which returns once the unit's start is done: for the `Type=notify`
+    /// instances of `tierstore@.service`, once the process said `READY=1`, after its cache is open
+    /// and its mount and fronts serve, which may take longer than `start_timeout`. A start whose
+    /// `systemctl` is still waiting then, with the unit still starting (its `SubState` one of
+    /// `STARTING`), goes on in systemd (the killed client does not cancel the job) and is a
+    /// start begun, as it was when the unit was `Type=simple`: the steps that wait for the instance
+    /// to serve look at it within their own bound. A unit `running` by then has said it. Any other
+    /// state past the time is a failure: one waiting to be started again after a failed start
+    /// (`auto-restart`, which is `activating` too) among them.
     fn start(&self, instance: Instance) -> Result<(), PortError> {
         let unit = self.family.unit(instance);
         let call = Call::new(
@@ -114,7 +153,14 @@ impl Units for SystemdUnits<'_> {
             &["start", "--", unit.as_str()],
             self.start_timeout,
         );
-        checked(run(self.runner, &call, KIND)?, &call, KIND).map(|_| ())
+        let ran = self.runner.run(&call);
+        if matches!(ran, Err(RunError::Timeout(_)))
+            && STARTING.contains(&self.sub_state(instance)?.as_str())
+        {
+            return Ok(());
+        }
+        let output = ran.map_err(|error| failed_run(&call, &error, KIND))?;
+        checked(output, &call, KIND).map(|_| ())
     }
 
     fn stop(&self, instance: Instance) -> Result<(), PortError> {
