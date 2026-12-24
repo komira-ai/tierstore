@@ -100,7 +100,10 @@ async fn a_delete_the_hot_store_refuses_with_full_is_slow_down() {
     let full = Error::Full("k".to_owned());
     rig.hot_faults.fail_next_with(Op::DeleteIfMatch, full);
     let busy = Error::SlowDown("the hot tier has no room: k".to_owned());
-    assert_eq!(rig.delete("k").await, Err(busy));
+    // The proxy's delete, not the rig's: the hot tier's fullness is told apart where the proxy
+    // answers the client (`Inner::delete_object`).
+    assert_eq!(rig.proxy.delete("k").await, Err(busy));
+    let_the_others_run().await;
 
     assert!(rig.sleeper.asked().is_empty());
     assert_eq!(rig.shape("k").await, dirty_shape(true));
