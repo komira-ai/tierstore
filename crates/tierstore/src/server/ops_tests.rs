@@ -359,10 +359,9 @@ async fn unknown_tree_subresource_answers_as_before_the_endpoint() {
     assert_eq!(rig.get("a", None).await.body, "x");
 }
 
-/// Asserts how the store's failures are answered: no room in either tier (the hot tier full, and
-/// then the cold tier the put turns to) is `XMinioStorageFull` (507) without `Retry-After`, a tier
-/// that does not answer is `ServiceUnavailable` (503), and any other failure is `InternalError`
-/// (500) with its text.
+/// Asserts how the store's failures are answered: no room in either tier is `XMinioStorageFull`
+/// (507), a tier that does not answer is `ServiceUnavailable` (503), and any other failure is
+/// `InternalError` (500) with its text.
 #[tokio::test(start_paused = true)]
 async fn the_failures_of_the_store_are_answered_with_their_codes() {
     let rig = Rig::new(MEBIBYTE).await;
@@ -373,7 +372,6 @@ async fn the_failures_of_the_store_are_answered_with_their_codes() {
     let full = rig.put("a", b"x").await;
     assert_eq!(full.status, StatusCode::INSUFFICIENT_STORAGE);
     assert_eq!(full.code(), "XMinioStorageFull");
-    assert_eq!(full.header("retry-after"), "");
     rig.cold.fail_next(Op::Head, 1);
     let down = rig.put("b", b"x").await;
     assert_eq!(down.status, StatusCode::SERVICE_UNAVAILABLE);

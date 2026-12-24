@@ -28,8 +28,8 @@
 //!    stub is [`Error::Conflict`] (the key was deleted). Any other marker, or none, is
 //!    [`Error::AlreadyExists`].
 //! 4. **Wave 2**, in parallel: the object (create-only, to the hot tier alone, whatever the level:
-//!    a hot tier that answers [`Error::Full`] is a 503) and the marker (`DIRTY`, `gone = false`,
-//!    create-only). A streamed put over a hot tier that keeps write tokens
+//!    a hot tier that answers [`Error::Full`] is [`Error::SlowDown`], a 503) and the marker
+//!    (`DIRTY`, `gone = false`, create-only). A streamed put over a hot tier that keeps write tokens
 //!    ([`Backend::keeps_write_tokens`]) draws a token, writes its object with it and names it in
 //!    the marker (`put`), so that the copier clears the marker only once hot holds that object
 //!    (or the marker has stood for `orphan_after`); a put whose write carries no token (a held
