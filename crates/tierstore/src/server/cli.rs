@@ -798,9 +798,6 @@ async fn serve_until_signalled(cli: Cli) -> Result<(), Error> {
         }
         super::build_info::stderr_log::answer(&format!("{line} commit={COMMIT}\n"));
         super::config_load::content::say_default_note();
-        // The fronts serve: the unit (`Type=notify`) is ready, and a unit ordered after it starts.
-        #[cfg(target_os = "linux")]
-        super::treefs::tell_ready();
     };
     run_serving(&cli, stop, announce).await?;
     Ok(())
