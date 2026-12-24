@@ -93,7 +93,10 @@ pub(in crate::server) struct InProcTree {
 
 impl Drop for InProcTree {
     fn drop(&mut self) {
-        for held in &self.packs {
+        // Each held pack goes as it is released, so that the tree keeps no reference to an entry
+        // when the manager hears of it: one still held would make it look in use to the
+        // room-making the note wakes, which would let go of nothing and hear no later note.
+        for held in self.packs.drain(..) {
             held.entry.release(self.holder);
         }
         // The entries released may be the room a tree waiting for its turn needs.

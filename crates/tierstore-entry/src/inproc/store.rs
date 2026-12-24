@@ -931,6 +931,10 @@ impl EntryStore for InProcStore {
         let before = touched.len();
         touched.extend(forgotten.map(|e| e.pack().clone()));
         let open = (touched.len() - before) as u32; // One entry per pack; never 2^32 of them.
+        // The references this drop took go before the manager hears of the entries: one still
+        // held would make an entry look in use (`Kind::in_use`) to the room-making the note
+        // wakes, which would let go of nothing and hear no later note.
+        drop(entries);
         self.measure_packs(&mut self.map.lock(), &touched);
         ledger.release(freed);
         drop(ledger);
