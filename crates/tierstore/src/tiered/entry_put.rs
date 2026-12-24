@@ -21,9 +21,9 @@
 //!    released since, and a put at `Full` would land in the cold tier beside it. A cold tier that
 //!    cannot be asked is an [`Error::Unavailable`]: a new key is not accepted while it is down.
 //! 5. The object lands, create-only: in the hot tier, or in the cold tier when the hot tier is
-//!    full (a presigned put answers [`Error::Full`] instead). The completion of a multipart upload
-//!    lands in the tier that holds the upload (`uploads.rs`): the hot tier unless the upload was
-//!    begun while it was full. A streamed put does not wait for step 4 to write its body: while
+//!    full (a presigned put answers [`Error::SlowDown`] instead). The completion of a multipart
+//!    upload lands in the tier that holds the upload (`uploads.rs`): the hot tier unless the upload
+//!    was begun while it was full. A streamed put does not wait for step 4 to write its body: while
 //!    the tiers are asked, the hot tier takes the body where no read finds it
 //!    ([`Backend::stage_stream`](crate::Backend::stage_stream): a directory writes and syncs a
 //!    temporary file), and the object is made only once both tiers said they do not hold the
@@ -63,6 +63,19 @@ pub(super) enum Failed {
     Definite(Error),
     /// The store did not say whether the object landed: the entry is handed to the reconciler.
     Maybe(Error),
+}
+
+/// The answer of the proxy to a write the hot tier had no room for ([`Error::Full`]) and that it
+/// does not take to the cold tier: [`Error::SlowDown`], which the S3 front answers 503 with
+/// `Retry-After`. The hot tier makes room on its own (the proxy sends new keys to the cold tier
+/// while it is full, and the reconciler copies its objects there and evicts them), so a retry
+/// after a moment may succeed. A [`Error::Full`] of the cold tier is passed on as it is: the store
+/// itself has no room, which the S3 front answers 507. Any other error is passed on.
+pub(super) fn hot_full(error: Error) -> Error {
+    match error {
+        Error::Full(what) => Error::SlowDown(format!("the hot tier has no room: {what}")),
+        other => other,
+    }
 }
 
 /// Sorts the error of a landing: a store that did not answer may have written.
@@ -198,7 +211,8 @@ impl Inner {
         if self.hot_has(key).await? {
             return Err(Error::AlreadyExists(key.to_owned()));
         }
-        let seen = self.take_put(key).await?;
+        // The entry is in the hot tier: one it has no room for is its fullness, not the store's.
+        let seen = self.take_put(key).await.map_err(hot_full)?;
         let landed = self.land_checked(key, land).await;
         match landed {
             Ok(value) => self.land_put(key, &seen).await.map(|()| value),
@@ -287,7 +301,7 @@ impl Inner {
     ) -> Result<Option<PutAnswer>, Error> {
         let offered = Offered::new(body);
         self.put_on_entry(key, |checked| async move {
-            let full = || Failed::Definite(Error::Full(key.to_owned()));
+            let full = || Failed::Definite(hot_full(Error::Full(key.to_owned())));
             if matches!(self.level().await, Level::Full) {
                 if hot_only {
                     return Err(full());

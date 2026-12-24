@@ -475,7 +475,7 @@ arbiter of two writers. A plain put makes no HEAD: it is sent to the upstream as
 replaces the object where the upstream does (a proxy on `active-marks`, an S3 bucket; a proxy on the
 entry protocol creates only and answers 412 for a key it holds). The cache forgets its older copy of
 the key before the put and when the upstream has answered, also when it refused, and keeps the new
-copy under the tag the upstream answered; two puts of one key at once, one of them plain, keep no copy. A full upstream (507) is 503 `SlowDown` with `Retry-After`; an upstream that
+copy under the tag the upstream answered; two puts of one key at once, one of them plain, keep no copy. A full upstream (507) is 507 `XMinioStorageFull`, without `Retry-After`; an upstream that
 does not answer is 503. A delete drops the cache's copy and then deletes at the upstream, and a fill
 that was reading the object does not keep it; the completion of an upload drops the cache's copy of
 the key. Listings leave out the keys under `_journal/`, `_tiering/` and `_entries/`, always. The upstream key

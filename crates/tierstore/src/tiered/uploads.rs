@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use super::entry_put::{Checked, landing};
+use super::entry_put::{Checked, hot_full, landing};
 use super::marked_put::cold_upload;
 use super::pause::WriteRoute;
 use super::{Inner, Level, refuse_reserved};
@@ -73,7 +73,8 @@ impl Inner {
                 .hot
                 .create_upload(key)
                 .await
-                .map(|id| format!("{HOT_PREFIX}{id}"));
+                .map(|id| format!("{HOT_PREFIX}{id}"))
+                .map_err(hot_full);
         }
         if self.level().await < Level::Full {
             match self.hot.create_upload(key).await {
@@ -86,7 +87,8 @@ impl Inner {
     }
 
     /// Stores a part in the tier the id names. A hot tier that has no room for the part answers
-    /// [`Error::Full`], which the S3 front makes a 503 `SlowDown`; the part is not moved to the
+    /// [`Error::SlowDown`] (`hot_full`: the S3 front's 503 `SlowDown`), and a cold tier with no
+    /// room [`Error::Full`] (the S3 front's 507); the part is not moved to the
     /// cold tier, for the parts already stored are in the hot tier. The usage is not asked: an
     /// upload that began with room goes on until the tier itself refuses a part.
     pub(super) async fn send_part(
@@ -114,8 +116,8 @@ impl Inner {
 
     /// Completes an upload in the tier the id names, on the entry of its key: the object is made by
     /// that tier's own create-only completion. A hot tier that has no room to make the object
-    /// answers [`Error::Full`] and leaves the upload open, so that the same completion can be tried
-    /// again.
+    /// answers [`Error::SlowDown`] (`hot_full`) and leaves the upload open, so that the same
+    /// completion can be tried again; a cold tier with no room answers [`Error::Full`].
     pub(super) async fn complete_on_entry(
         &self,
         key: &str,
@@ -128,7 +130,8 @@ impl Inner {
             WriteRoute::Entries => None,
         };
         if let Some(markers) = markers {
-            return self.complete_marked(markers, key, id, parts).await;
+            let made = self.complete_marked(markers, key, id, parts).await;
+            return made.map_err(hot_full);
         }
         let (tier, id, hot) = match route(id) {
             Route::Hot(inner) => (&self.hot, inner, true),
@@ -167,12 +170,13 @@ impl Inner {
         }
     }
 
-    /// Latches the hot tier full when it answered `Full`; the answer goes on.
+    /// Latches the hot tier full when it answered `Full`, and answers that [`Error::SlowDown`]
+    /// (`hot_full`); any other answer goes on.
     fn note_full<T>(&self, answer: Result<T, Error>) -> Result<T, Error> {
         if matches!(answer, Err(Error::Full(_))) {
             self.latch_full();
         }
-        answer
+        answer.map_err(hot_full)
     }
 
     /// A page of the open uploads of both tiers, in key order (the cold tier's uploads of a key

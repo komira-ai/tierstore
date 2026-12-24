@@ -5,6 +5,9 @@ use objstore_s3::ObjectStoreError;
 
 use crate::Error;
 
+/// The code with which MinIO refuses a write for want of room (with the status 507).
+const STORAGE_FULL: &str = "XMinioStorageFull";
+
 /// The codes with which a store refuses a completion for the parts it names.
 const INVALID_PART_CODES: [&str; 3] = ["InvalidPart", "InvalidPartOrder", "EntityTooSmall"];
 
@@ -30,6 +33,10 @@ pub(super) fn map_error(error: ObjectStoreError, key: &str) -> Error {
         ObjectStoreError::Service { ref code, .. } if code == "ConditionalRequestConflict" => {
             Error::Unavailable(message)
         }
+        // MinIO's code for a drive below its free-space floor. MinIO sends it with 507, which
+        // `by_status` reads as full; the code says the same in an answer of another status, such
+        // as the 200 of a copy whose error comes in the body after the copy began.
+        ObjectStoreError::Service { ref code, .. } if code == STORAGE_FULL => Error::Full(message),
         ObjectStoreError::Service { status, .. } => by_status(status, key, message),
         _ => Error::Other(message),
     }

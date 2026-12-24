@@ -506,7 +506,7 @@ short as an object of the bytes that came, 0 of them for a body that failed befo
 
 | name | type | labels | increments when |
 |---|---|---|---|
-| `tierstore_s3_put_failures_total` | counter | `reason`: `timeout`, `incomplete`, `bad_digest`, `too_large`, `busy`, `exists`, `upstream`, `other` | a `PUT` of an object on the S3 listener whose body the front streams (no `If-Match`, no `If-None-Match` but `*`) was answered with an error, by the code of the answer |
+| `tierstore_s3_put_failures_total` | counter | `reason`: `timeout`, `incomplete`, `bad_digest`, `too_large`, `busy`, `full`, `exists`, `upstream`, `other` | a `PUT` of an object on the S3 listener whose body the front streams (no `If-Match`, no `If-None-Match` but `*`) was answered with an error, by the code of the answer |
 | `tierstore_cache_upstream_short_objects_total` | counter | `result`: `removed`, `left`, `failed`, `skipped` | a single PUT the cache sent its S3 upstream got no answer (its body or its connection failed) and the one HEAD of the key after it found an object of another length than the put declared, or could not be made, or was not made |
 | `tierstore_cache_upstream_failed_aborts` | gauge | none | the multipart uploads of the cache's S3 upstream whose abort failed (or found no room to run), kept to be aborted again when the store next answers; at most 1024 |
 | `tierstore_cache_upstream_failed_aborts_dropped_total` | counter | none | a failed abort was dropped from that list (it was full, or the abort was sent 8 times) and is left to the bucket's lifecycle rule (`AbortIncompleteMultipartUpload`) |
@@ -517,7 +517,8 @@ The reasons of a failed put on the front:
 - `incomplete`: the body ended before its length or could not be read, as when the client goes away (`IncompleteBody`).
 - `bad_digest`: the body is not the digest its request named (`BadDigest`, `XAmzContentSHA256Mismatch`, `InvalidDigest`).
 - `too_large`: the body is over the limit (`EntityTooLarge`).
-- `busy`: the server was taking as many bodies as it may, or the store had no room (`SlowDown`).
+- `busy`: the server was taking as many bodies as it may, or the hot tier had no room for now (`SlowDown`).
+- `full`: the store has no room: the cold tier, or the one store of a node over a single store, answered that it is full (507 `XMinioStorageFull`).
 - `exists`: a create-only put of a key that exists (`PreconditionFailed`).
 - `upstream`: the store did not answer, or failed (`ServiceUnavailable`, `InternalError`).
 - `other`: any other refusal.
