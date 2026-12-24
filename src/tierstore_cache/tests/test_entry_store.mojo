@@ -7,7 +7,8 @@
 # src/tests/store_tests.rs and src/inproc_tests/store_tests.rs): a second
 # opener of one data file is refused before it changes anything, a pack too
 # large is refused before any file is made, each failed step of an open is
-# named, and a held entry is never removed.
+# named, and a held entry is never removed; and, beyond them, a remove that
+# cannot unlink a file is refused by name.
 # =============================================================================
 
 from std.os import getenv, makedirs, remove
@@ -159,6 +160,25 @@ def test_a_held_entry_is_not_removed_and_an_unheld_one_is() raises:
     _ = entry^
 
 
+def test_a_remove_that_cannot_unlink_a_file_is_named() raises:
+    """A journal path that is a directory with a file in it cannot be
+    unlinked: the remove is refused, naming the step, not answered true."""
+    var store = EntryStore(_scratch("store-remove-refused"))
+    var entry = store.open(_pack("p"), UInt64(MIB))
+    makedirs(entry.paths.journal(), exist_ok=True)
+    _write(String(entry.paths.journal(), "/inside"), "inside")
+    var refusal = String("")
+    try:
+        _ = entry.remove()
+    except e:
+        refusal = String(e)
+    assert_true(
+        refusal.startswith("EntryError: pack `p`: unlink entry file: "),
+        String("unexpected: ", refusal),
+    )
+    _ = entry^
+
+
 def main() raises:
     test_a_second_open_of_an_open_pack_is_refused_and_changes_nothing()
     test_a_pack_of_more_cells_than_a_u32_counts_is_refused_before_any_file()
@@ -166,4 +186,5 @@ def main() raises:
     test_each_failed_step_of_an_open_is_named()
     test_holds_are_counted_per_holder()
     test_a_held_entry_is_not_removed_and_an_unheld_one_is()
+    test_a_remove_that_cannot_unlink_a_file_is_named()
     print("test_entry_store: PASS")

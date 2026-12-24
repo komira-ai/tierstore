@@ -2,7 +2,8 @@
 
 The local cache of the Mojo tierstore (`docs/design/mojo-tierstore.md`, section 2.3). It is written step by
 step, in the order of that page's section 6; today it holds the sidecar of an entry of the cache's `obj/`
-directory, read and written with komira's `json` package.
+directory, read and written with komira's `json` package, and the entry store of the cache's `packs-v2/`
+directory (step T6), on komira's `libc` and `crypto`.
 
 ## The sidecar
 
@@ -49,9 +50,89 @@ except e:
 assert_equal(message, "SidecarError: missing field `size`")
 ```
 
+## The entries of `packs-v2/`
+
+A pack (an object the cache keeps cell by cell) has one entry: the sparse data file
+`<cache>/packs-v2/<aa>/<bb>/<hash>.pack` of the pack's size, with its journal (`.jnl`) and snapshot (`.meta`)
+named beside it (`docs/stored-formats.md`, "Cache entry"). `<hash>` hashes the pack's key and root as the Rust
+release does, so both releases name an entry by the same file. `EntryStore.open` locks the data file, which
+keeps one open entry per pack, empties it and sets it to the pack's size. A cell (1 MiB; the last one has
+what is left) is claimed, published and then read; a held entry is not removed:
+
+<!-- mojo-hidden from std.testing import assert_equal, assert_false, assert_true -->
+```mojo
+from std.os import rmdir
+from std.tempfile import mkdtemp
+from tierstore_cache import EntryStore, HolderId, PackId, PackRoot
+
+var cache = mkdtemp()
+var store = EntryStore(cache)
+var pack = PackId("models/a.bin", PackRoot.digest(List[UInt8](length=32, fill=UInt8(2))))
+var entry = store.open(pack, UInt64((1 << 20) + 5))  # two cells: 1 MiB, then 5 bytes
+var hash = "ca0ad7f4424df218e020a432027658da4aef07dbd851ba8b1d71f5d5274bca1b"
+assert_equal(entry.paths.data(), String(cache, "/packs-v2/ca/0a/", hash, ".pack"))
+
+assert_true(entry.claim(1))
+assert_false(entry.claim(1))  # one claim wins
+var bytes = List[UInt8](length=5, fill=UInt8(0x61))
+entry.publish(1, Span(bytes))
+var buf = List[UInt8](length=1 << 20, fill=UInt8(0))
+assert_equal(entry.read_cell_into(1, Span(buf)), 5)
+
+entry.hold(HolderId(1))
+assert_false(entry.remove())  # held: its files stay
+assert_true(entry.release(HolderId(1)))
+assert_true(entry.remove())  # unlinked
+_ = entry^
+rmdir(String(cache, "/packs-v2/ca/0a"))
+rmdir(String(cache, "/packs-v2/ca"))
+rmdir(store.dir)
+rmdir(cache)
+```
+
+A second open of a pack that is open, in this process or in another, is refused, and a cell that is not
+`present` is not read:
+
+<!-- mojo-hidden from std.testing import assert_equal -->
+```mojo
+from std.os import remove, rmdir
+from std.tempfile import mkdtemp
+from tierstore_cache import EntryStore, PackId, PackRoot
+
+var cache = mkdtemp()
+var store = EntryStore(cache)
+var root = List[UInt8](length=16, fill=UInt8(2))
+var entry = store.open(PackId("p", PackRoot.etag(root^)), UInt64(1 << 20))
+var second = String()
+try:
+    _ = store.open(PackId("p", PackRoot.etag(List[UInt8](length=16, fill=UInt8(2)))), UInt64(1 << 20))
+except e:
+    second = String(e)
+assert_equal(
+    second,
+    "EntryError: pack `p`: not opened: another process holds its entry (its data file is locked); ask again once it lets go",
+)
+var buf = List[UInt8](length=1 << 20, fill=UInt8(0))
+var unread = String()
+try:
+    _ = entry.read_cell_into(0, Span(buf))
+except e:
+    unread = String(e)
+assert_equal(unread, "EntryError: pack `p`: cell 0 is absent, not present")
+var dir = entry.paths.dir
+remove(entry.paths.data())
+_ = entry^
+rmdir(dir)
+rmdir(String(cache, "/packs-v2/7e"))
+rmdir(store.dir)
+rmdir(cache)
+```
+
 ## Build files
 
 `BUCK` builds the package with komira's `mojo_library`; komira is the git external cell `komira` (`.buckconfig`).
 `buck2 build //src/tierstore_cache:tierstore_cache` runs every test of `tests/` and the examples above, and makes
 the package only when they all pass. `tests/test_sidecar_fixture.mojo` reads the Rust release's sidecar fixtures,
-`crates/tierstore/tests/stored_formats/fixtures/cache_sidecar*.json`, staged at their path by `test_data`.
+`crates/tierstore/tests/stored_formats/fixtures/cache_sidecar*.json`, and `tests/test_stored_formats_row.mojo` reads
+`docs/stored-formats.md`, each staged at its path by `test_data`. A test of the entries reads a cell into a buffer
+of komira's `BufferPool` (`byte_buffer`, a `test_deps` package: the library does not depend on it).
