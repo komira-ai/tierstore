@@ -89,6 +89,9 @@
 # "On Linux"), and a stop during a start is a stop as before. The bound is the whole start's, so
 # the ExecStartPre= steps have none either: a start that hangs before READY=1 stays activating, is
 # not tried again, and holds a `systemctl start` and the units ordered after it until it is stopped.
+# A start stopped while it waits for the other instance's mount lock exits 0 before READY=1: under
+# `systemctl stop` the stop job ends it, stopped; a stop signal sent outside a stop job ends it
+# with result 'protocol', which Restart=on-failure starts again.
 #
 # The drain is the defaults of `server.drain_lb_wait` (10 s) and `server.drain_deadline` (15 m),
 # which TimeoutStopSec= is above; the unit passes no flag for it.
