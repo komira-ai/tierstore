@@ -186,11 +186,11 @@ async fn under_the_entry_format_a_replacing_completion_creates_only() {
     assert!(rig.marks_log().is_empty());
 }
 
-/// Asserts that a hot tier which takes part of a body before it answers `Full` is not followed
-/// by the cold tier, with the landing on: the bytes it took cannot be sent again, so the put is
-/// answered `Full` for the client to retry, for a key the hot tier lacks and for one it holds,
-/// and nothing is written to the cold tier. The key that existed keeps its bytes and its lock is
-/// let go.
+/// Asserts that a hot tier which takes part of a body before it answers `Full` is not followed by
+/// the cold tier, with the landing on: the bytes it took cannot be sent again, so the put is
+/// answered `SlowDown` ("the hot tier has no room") for the client to retry, for a key the hot tier
+/// lacks and for one it holds, and nothing is written to the cold tier. The key that existed keeps
+/// its bytes and its lock is let go.
 #[tokio::test]
 async fn a_hot_tier_that_took_part_of_the_body_before_it_said_full_is_not_followed_by_cold() {
     let rig = taking().await;
@@ -205,11 +205,12 @@ async fn a_hot_tier_that_took_part_of_the_body_before_it_said_full_is_not_follow
                 .await
         }
     };
-    assert_eq!(put("new").await, Err(Error::Full("new".to_owned())));
+    let busy = |key: &str| Error::SlowDown(format!("the hot tier has no room: {key}"));
+    assert_eq!(put("new").await, Err(busy("new")));
     assert_eq!(rig.marker("new").await, None);
 
     rig.seed_hot("old", "kept").await;
-    assert_eq!(put("old").await, Err(Error::Full("old".to_owned())));
+    assert_eq!(put("old").await, Err(busy("old")));
     settle().await;
     assert_eq!(rig.hot_text("old").await.as_deref(), Some("kept"));
     assert!(rig.marker("old").await.is_none_or(|m| !m.st.is_held()));
@@ -217,7 +218,8 @@ async fn a_hot_tier_that_took_part_of_the_body_before_it_said_full_is_not_follow
 }
 
 /// Asserts that a body that ended with an error is not followed by the cold tier either, whatever
-/// the hot tier said: there is no body left to send.
+/// the hot tier said: there is no body left to send. The put is answered `SlowDown` ("the hot tier
+/// has no room"), as the hot tier's refusal is.
 #[tokio::test]
 async fn a_body_that_failed_is_not_sent_to_the_cold_tier() {
     let rig = taking().await;
@@ -227,7 +229,8 @@ async fn a_body_that_failed_is_not_sent_to_the_cold_tier() {
         .proxy
         .put_stream_replacing("k", Some(4), broken, &claim)
         .await;
-    assert_eq!(put, Err(Error::Full("k".to_owned())));
+    let busy = Error::SlowDown("the hot tier has no room: k".to_owned());
+    assert_eq!(put, Err(busy));
     assert!(rig.cold_faults.call_log().is_empty());
 }
 
@@ -329,4 +332,28 @@ async fn a_replacing_completion_reads_the_tag_again_when_it_is_refused() {
     done.await.unwrap();
     settle().await;
     assert_eq!(rig.hot_text("gone").await.as_deref(), Some("two"));
+}
+
+/// Asserts that a replacing completion the hot tier has no room for is `SlowDown` (the S3 front's
+/// 503 with `Retry-After`: the hot tier makes room on its own), not `Full` (the front's 507, a
+/// store with no room), for a key the hot tier lacks and for one it holds and the completion
+/// replaces under the lock; and that the key keeps what it held.
+#[tokio::test]
+async fn a_replacing_completion_the_hot_tier_has_no_room_for_is_slow_down() {
+    let rig = Rig::new().await;
+    let slow = Err(Error::SlowDown("the hot tier has no room: k".to_owned()));
+    let (id, parts) = upload(&rig, "k", "new").await;
+    let full = Error::Full("k".to_owned());
+    rig.hot_faults
+        .fail_next_with(Op::CompleteUpload, full.clone());
+    let done = rig.proxy.complete_upload_replacing("k", &id, &parts).await;
+    assert_eq!(done, slow);
+    assert_eq!(rig.hot_text("k").await, None);
+
+    rig.seed_hot("k", "old").await;
+    rig.hot_faults.fail_next_with(Op::CompleteUpload, full);
+    let done = rig.proxy.complete_upload_replacing("k", &id, &parts).await;
+    assert_eq!(done, slow);
+    settle().await;
+    assert_eq!(rig.hot_text("k").await.as_deref(), Some("old"));
 }

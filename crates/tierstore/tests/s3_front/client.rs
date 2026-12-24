@@ -205,11 +205,11 @@ async fn only_the_configured_key_is_served() {
         .unwrap();
 }
 
-/// Asserts that a put the store has no room for, in either tier, is answered 503 `SlowDown`,
-/// that a store that does not answer is 503 `ServiceUnavailable`, and that the next put, after
-/// the trouble, succeeds.
+/// Asserts that a put the store has no room for, in either tier (the hot tier full, and then the
+/// cold tier the put turns to), is answered 507 `XMinioStorageFull`, that a store that does not
+/// answer is 503 `ServiceUnavailable`, and that the next put, after the trouble, succeeds.
 #[tokio::test]
-async fn a_full_store_answers_slow_down() {
+async fn a_store_with_no_room_in_either_tier_answers_507() {
     let h = Harness::start(|_| {}).await;
     let store = h.store(CONDITIONAL);
     let no_room_hot = Error::Full("hot".to_owned());
@@ -218,7 +218,7 @@ async fn a_full_store_answers_slow_down() {
     h.cold.fail_next_with(Op::Put, no_room_cold);
     let body = Bytes::from_static(b"x");
     let full = store.put_new(&key("cas/full"), body.clone(), None).await;
-    assert_refused(full, 503, "SlowDown");
+    assert_refused(full, 507, "XMinioStorageFull");
     h.cold.fail_next(Op::Head, 1);
     let down = store.put_new(&key("cas/down"), body, None).await;
     assert_refused(down, 503, "ServiceUnavailable");

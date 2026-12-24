@@ -218,21 +218,24 @@ async fn a_put_through_the_cache_is_kept_and_read_without_a_tier_read() {
     assert_eq!(tiers.reads(), before);
 }
 
-/// Asserts that a hot-only put through the cache is answered `Full`, with nothing stored in
+/// Asserts that a hot-only put through the cache is answered `SlowDown`, with nothing stored in
 /// either tier, when the hot tier is full; and that a plain put at the same level goes to the
 /// cold tier. The first half fails when the cache turns a hot-only put into a plain one.
 #[tokio::test]
-async fn a_hot_only_put_through_the_cache_answers_full_and_stores_nothing_in_cold() {
+async fn a_hot_only_put_through_the_cache_answers_slowdown_and_stores_nothing_in_cold() {
     let rig = Rig::new();
     let proxy = Arc::new(rig.proxy("p1", 1000).await);
     set_usage(&rig, 1000, 0).await;
     let (_dir, cache) = cache_over(proxy, |_| {});
 
     for key in ["other/h", "img/h"] {
-        let full = cache
+        let refused = cache
             .put_stream_hot_only(key, Some(3), chunks(&["abc"]))
             .await;
-        assert!(matches!(full, Err(Error::Full(_))), "{key}: {full:?}");
+        assert!(
+            matches!(refused, Err(Error::SlowDown(_))),
+            "{key}: {refused:?}"
+        );
         assert_absent(&*rig.hot_mem, key).await;
         assert_absent(&*rig.cold_mem, key).await;
     }

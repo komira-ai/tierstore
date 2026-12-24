@@ -176,7 +176,7 @@ fn refused(reply: &Reply, what: &str) {
         "{what}: {}",
         reply.body
     );
-    let text = "<Message>The key is being changed by another request; retry.</Message>";
+    let text = "<Message>The store cannot take this request now; retry.</Message>";
     assert!(reply.body.contains(text), "{what}: {}", reply.body);
 }
 

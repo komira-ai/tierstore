@@ -102,14 +102,16 @@ async fn a_put_at_level_full_is_written_to_hot_by_the_fast_path() {
     }
 }
 
-/// Asserts that a put the hot store refuses with `Full` is `Full` (a 503 at the S3 front), not
-/// written to the cold tier, and leaves no object and no marker: the marker it made is removed.
+/// Asserts that a put the hot store refuses with `Full` is `SlowDown` ("the hot tier has no room",
+/// a 503 at the S3 front), not written to the cold tier, and leaves no object and no marker: the
+/// marker it made is removed.
 #[tokio::test]
-async fn a_put_the_hot_store_refuses_with_full_is_full_and_leaves_nothing() {
+async fn a_put_the_hot_store_refuses_with_full_is_slow_down_and_leaves_nothing() {
     let rig = MarkRig::new().await;
-    let full = || Error::Full("k".to_owned());
-    rig.hot_faults.fail_next_on(Op::Put, "k", full());
-    assert_eq!(rig.proxy.put("k", body("v")).await, Err(full()));
+    let busy = |key: &str| Error::SlowDown(format!("the hot tier has no room: {key}"));
+    rig.hot_faults
+        .fail_next_on(Op::Put, "k", Error::Full("k".to_owned()));
+    assert_eq!(rig.proxy.put("k", body("v")).await, Err(busy("k")));
     assert!(!rig.hot_has("k").await);
     assert!(!rig.cold_has("k").await);
     assert!(rig.marker("k").await.is_none());
@@ -117,7 +119,7 @@ async fn a_put_the_hot_store_refuses_with_full_is_full_and_leaves_nothing() {
     rig.hot_faults
         .fail_next_on(Op::Put, "p", Error::Full("p".to_owned()));
     let presigned = rig.proxy.put_stream_hot_only("p", Some(1), chunks(&["v"]));
-    assert_eq!(presigned.await, Err(Error::Full("p".to_owned())));
+    assert_eq!(presigned.await, Err(busy("p")));
     assert!(!rig.hot_has("p").await);
     assert!(!rig.cold_has("p").await);
     assert!(rig.marker("p").await.is_none());

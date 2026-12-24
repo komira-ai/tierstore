@@ -46,6 +46,7 @@ const SERIES: &[&str] = &[
     "tierstore_s3_put_failures_total{reason=\"bad_digest\"}",
     "tierstore_s3_put_failures_total{reason=\"too_large\"}",
     "tierstore_s3_put_failures_total{reason=\"busy\"}",
+    "tierstore_s3_put_failures_total{reason=\"full\"}",
     "tierstore_s3_put_failures_total{reason=\"exists\"}",
     "tierstore_s3_put_failures_total{reason=\"upstream\"}",
     "tierstore_s3_put_failures_total{reason=\"other\"}",
@@ -303,9 +304,20 @@ async fn metricz_without_a_source_is_the_line_naming_them_and_the_servers_own_se
     );
     let bounds = super::bounds::bound_families(0, 0);
     let limits = super::bounds::limit_families(32);
-    // The source line, two of the drain, nine of the failed puts, then the bodies' gauges and
-    // their limit.
-    let own = 12 + bounds.lines().count() + limits.lines().count();
+    let reasons = [
+        "timeout",
+        "incomplete",
+        "bad_digest",
+        "too_large",
+        "busy",
+        "full",
+        "exists",
+        "upstream",
+        "other",
+    ];
+    // The source line, two of the drain, the type line of the failed puts and one line for each
+    // reason, then the bodies' gauges and their limit.
+    let own = 4 + reasons.len() + bounds.lines().count() + limits.lines().count();
     assert_eq!(lines.len(), own, "{}", reply.body);
     for name in ["proxy", "OCI read front", "local cache"] {
         assert!(
@@ -320,21 +332,12 @@ async fn metricz_without_a_source_is_the_line_naming_them_and_the_servers_own_se
     );
     assert_eq!(lines[2], "tierstore_drain_late_requests_total 0");
     assert_eq!(lines[3], "# TYPE tierstore_s3_put_failures_total counter");
-    let reasons = [
-        "timeout",
-        "incomplete",
-        "bad_digest",
-        "too_large",
-        "busy",
-        "exists",
-        "upstream",
-        "other",
-    ];
-    for (line, reason) in lines[4..12].iter().zip(reasons) {
+    let end = 4 + reasons.len();
+    for (line, reason) in lines[4..end].iter().zip(reasons) {
         let want = format!("tierstore_s3_put_failures_total{{reason=\"{reason}\"}} 0");
         assert_eq!(*line, want);
     }
-    assert_eq!(lines[12..].join("\n") + "\n", bounds + &limits);
+    assert_eq!(lines[end..].join("\n") + "\n", bounds + &limits);
 }
 
 /// Asserts that a server with a proxy and an OCI front shows both blocks, the proxy's first, each
