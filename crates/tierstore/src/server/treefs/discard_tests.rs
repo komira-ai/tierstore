@@ -156,8 +156,9 @@ fn a_dead_mount_of_any_fuse_type_is_detached() {
 
 /// Asserts that a FUSE mount of another type is left, with nothing aborted, unless its connection
 /// is shown to be dead: its connection is shown and its look answers, says another error, or does
-/// not answer in time (a live connection that nothing reads), or says `ECONNREFUSED` (a connection
-/// whose `INIT` failed, which the kernel does not abort); the kernel has no directory of
+/// not answer in time (a live connection that nothing reads), or says `ECONNREFUSED` (what the
+/// kernel's `fuse_get_req` answers on a connection whose `INIT` failed, which it does not abort);
+/// the kernel has no directory of
 /// connections, or an empty one (sysfs's directory, where `fusectl` is not mounted on it), and its
 /// look answers; it has no connection number and its look answers. A mount of a type that is not
 /// FUSE's is left with no look. Catches a discard that detaches a live mount another process
@@ -376,9 +377,11 @@ fn over_a_dead_fuse_mount() {
 /// connection is not the last one: a second copy stays open (as one that a child another test is
 /// starting holds until its exec), the `stat` waits on the connection, which is still up, and
 /// when that copy closes the kernel aborts the connection and ends the `stat` with
-/// `ECONNABORTED`; a second `stat` says `ENOTCONN`, and a fresh start serves over the mount.
-/// Catches a check of the dead mount that takes the first `stat` for `ENOTCONN`, which failed
-/// with `left: ConnectionAborted, right: NotConnected` when a child of another test held a copy.
+/// `ECONNABORTED`; a second `stat` says `ENOTCONN`, and a fresh start serves over the mount. It
+/// pins the kernel's answer that [`stats_of_dead`] and the discard's look rely on; the discard's
+/// own handling of that answer is asserted by
+/// [`a_mount_whose_server_dies_while_the_look_waits_is_detached`]. Catches a check of the dead
+/// mount that takes the first `stat` after the test's close for `ENOTCONN`.
 #[test]
 fn a_stat_waiting_when_the_last_copy_of_the_descriptor_closes_says_aborted() {
     with_fuse(stat_waiting_at_the_last_close);
@@ -403,7 +406,9 @@ fn stat_waiting_at_the_last_close() {
 /// Asserts that a FUSE mount of type `fuse` whose server dies while the discard's look at it
 /// waits (the look's `stat` is the request the kernel holds when the last descriptor closes, so
 /// it says `ECONNABORTED`) is detached by the real detach, and the detach said, the whole line.
-/// The look waits as long as the `stat` takes. Catches a discard that takes only `ENOTCONN` for
+/// The look waits as long as the `stat` takes: no clock decides the test, and it cannot wait for
+/// ever, since a panic of the thread that holds the descriptor drops it as it unwinds, which
+/// aborts the connection and ends the `stat`. Catches a discard that takes only `ENOTCONN` for
 /// dead and leaves the mount, on which the start then fails with `File exists`.
 #[test]
 fn a_mount_whose_server_dies_while_the_look_waits_is_detached() {

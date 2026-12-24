@@ -416,8 +416,7 @@ start runs it, and that the take is the one hand-over of 3.1:
    2. Else **adopt** the descriptor systemd kept in the store under the name `fuse` (`LISTEN_FDS`, `LISTEN_FDNAMES`,
       `LISTEN_PID`: platform markers, allowed by S2; `server/treefs/sd.rs`).
    3. Else **mount afresh**: find any mount of type `fuse.tierstore-fs` at the mount point in `/proc/self/mountinfo` without
-      touching the mount point (a `stat` of a mount whose descriptor some process holds but does not read blocks; today's
-      `discard_dead_mount` does a `stat` and acts only on `ENOTCONN`). Such a mount has no server: nothing answered the
+      touching the mount point (a `stat` of a mount whose descriptor some process holds but does not read blocks). Such a mount has no server: nothing answered the
       hand-over and the store had nothing. Abort its connection and detach it, make the mount point, open `/dev/fuse`,
       `mount(2)`, and put the descriptor in the store (`FDSTORE=1`, `FDNAME=fuse`, and wait for the barrier, as today).
 

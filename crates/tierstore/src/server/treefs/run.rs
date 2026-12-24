@@ -215,8 +215,9 @@ fn make_directories(settings: &FsSettings) -> Result<(), StartError> {
 }
 
 /// What a fresh start does first: `discard`, which detaches a dead mount at the mount point, and
-/// then the directories. A dead mount answers `mkdir` with `EEXIST` and `stat` with `ENOTCONN`, so
-/// `create_dir_all` fails on it: it must be gone before the directories are made.
+/// then the directories. A dead mount answers `mkdir` with `EEXIST` and `stat` with `ENOTCONN`
+/// (`ECONNABORTED` for a `stat` that waited when the connection was aborted), so `create_dir_all`
+/// fails on it: it must be gone before the directories are made.
 fn begin(settings: &FsSettings, discard: impl FnOnce()) -> Result<(), StartError> {
     discard();
     make_directories(settings)
