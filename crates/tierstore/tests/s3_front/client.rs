@@ -214,7 +214,7 @@ async fn a_store_with_no_room_in_either_tier_answers_507() {
     let store = h.store(CONDITIONAL);
     let no_room_hot = Error::Full("hot".to_owned());
     let no_room_cold = Error::Full("cold".to_owned());
-    h.hot.fail_next_with(Op::Put, no_room_hot);
+    h.hot.fail_next_on(Op::Put, "cas/full", no_room_hot);
     h.cold.fail_next_with(Op::Put, no_room_cold);
     let body = Bytes::from_static(b"x");
     let full = store.put_new(&key("cas/full"), body.clone(), None).await;

@@ -367,7 +367,7 @@ async fn the_failures_of_the_store_are_answered_with_their_codes() {
     let rig = Rig::new(MEBIBYTE).await;
     let no_room_hot = Error::Full("hot".to_owned());
     let no_room_cold = Error::Full("cold".to_owned());
-    rig.hot.fail_next_with(Op::Put, no_room_hot);
+    rig.hot.fail_next_on(Op::Put, "a", no_room_hot);
     rig.cold.fail_next_with(Op::Put, no_room_cold);
     let full = rig.put("a", b"x").await;
     assert_eq!(full.status, StatusCode::INSUFFICIENT_STORAGE);

@@ -125,6 +125,19 @@ async fn a_put_the_hot_store_refuses_with_full_is_slow_down_and_leaves_nothing()
     assert!(rig.marker("p").await.is_none());
 }
 
+/// Asserts that an upload the hot store has no room to begin (`Full`) is `SlowDown` ("the hot tier
+/// has no room", a 503 at the S3 front) while the format says `active-marks`, and is not begun in
+/// the cold tier. Catches: the hot tier's fullness passed to the client as a full store's 507.
+#[tokio::test]
+async fn an_upload_the_hot_store_has_no_room_to_begin_is_slow_down() {
+    let rig = MarkRig::new().await;
+    let full = Error::Full("k".to_owned());
+    rig.hot_faults.fail_next_on(Op::CreateUpload, "k", full);
+    let busy = Error::SlowDown("the hot tier has no room: k".to_owned());
+    assert_eq!(rig.proxy.create_upload("k").await, Err(busy));
+    assert_eq!(rig.cold_ops("k"), []);
+}
+
 /// Asserts that the completion of a multipart upload of a new key makes the object in the hot tier
 /// by the tier's create-only completion, with a marker, and asks nothing of the cold tier and
 /// writes nothing to it.

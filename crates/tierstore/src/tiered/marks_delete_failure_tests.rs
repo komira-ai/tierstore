@@ -89,6 +89,24 @@ async fn a_delete_whose_hot_delete_is_refused_releases_its_lock_at_once() {
     assert!(rig.hot_has("k").await);
 }
 
+/// Asserts that a hot DELETE the store refuses because it has no room (`Full`) is answered as the
+/// hot tier's fullness, `SlowDown` (503), not as a full store (507): the delete removes, and only
+/// the hot tier is written. The lock is released at once and the object kept, as for any refusal.
+/// Catches: a full hot tier told to the client as a store to delete objects from.
+#[tokio::test]
+async fn a_delete_the_hot_store_refuses_with_full_is_slow_down() {
+    let rig = Rig::new().await;
+    rig.seed_both("k").await;
+    let full = Error::Full("k".to_owned());
+    rig.hot_faults.fail_next_with(Op::DeleteIfMatch, full);
+    let busy = Error::SlowDown("the hot tier has no room: k".to_owned());
+    assert_eq!(rig.delete("k").await, Err(busy));
+
+    assert!(rig.sleeper.asked().is_empty());
+    assert_eq!(rig.shape("k").await, dirty_shape(true));
+    assert!(rig.hot_has("k").await);
+}
+
 /// Asserts that a hot DELETE that finds the object already gone (the store says not found) is a
 /// delete like any other: answered, and the lock released to `DIRTY(gone)` with no margin to keep.
 #[tokio::test]
