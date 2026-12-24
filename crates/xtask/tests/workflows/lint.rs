@@ -12,24 +12,25 @@
 //!   [`macos_farm::CALLER`] calls [`macos_farm::CALL`], the workflow of the same commit, by its
 //!   path, and in `release.yml` alone the jobs of [`super::mac_check::CALLERS`] call mac-check.yml ([`macos_farm::local_call_allowed`]);
 //! - a job's `permissions` is not a mapping, or grants `write` for a scope that is not in
-//!   [`WRITE_ALLOWED`] (or [`macos_farm::WRITE_ALLOWED`]) for that workflow file and job, or
-//!   grants it under another `if:` than
-//!   the one the table gives. So `id-token` and `attestations` (the scopes that sign) are
-//!   written by the one `attest` job of `artifacts.yml`, on a push to `main` alone, `id-token`
-//!   also by the `set-desired` job of `hostkeeper-desired.yml`
-//!   (the token the hostkeeper coordinator admits, and the tailnet's federated identity
-//!   exchanges for a node), and by the release's `farm` job (the same token
-//!   for the farm), and by the release's `testing-upload` and `promote-latest` jobs (the
-//!   token the release-files role admits) and its twelve apt jobs that read and write the
-//!   repository (the token the apt role admits), six for the suite `testing` and six for `stable`, and the same twelve for the rpm tree, and by the release's `deploy` and `deploy-mac`
-//!   jobs (the token the hostkeeper coordinator admits, as for `set-desired`), by the `build`
-//!   job of the farm lane's `farm.yml`, the one job a pull request starts that holds a write scope
-//!   (the token the farm's network trusts, for farm-connect's join), and for the same join by
-//!   artifacts.yml's [`macos_farm::CALLER`] and the job it calls ([`macos_farm::FILE`]), and by
-//!   release.yml's [`super::mac_check::CALLERS`] and the job they call ([`super::mac_check::WRITE_ALLOWED`]); a token
-//!   issued in a called workflow names that file, so it cannot sign as artifacts.yml; `contents: write`
-//!   by the release's `publish` job alone; `issues` by `advisories.yml` and by the `red` job of
-//!   `release.yml` and of `beta.yml` (the issue `RELEASE-RED: tierstore <stage>`).
+//!   [`WRITE_ALLOWED`] (or [`super::desired::WRITE_ALLOWED`], [`macos_farm::WRITE_ALLOWED`]) for
+//!   that workflow file and job, or grants it under another `if:` than the one the table gives. So
+//!   `id-token` and `attestations` (the scopes that sign) are written by the one `attest` job of
+//!   `artifacts.yml`, on a push to `main` alone, `id-token` also by the `set-desired`,
+//!   `set-desired-linux-build` and `set-desired-mac` jobs of `hostkeeper-desired.yml` (the token
+//!   the hostkeeper coordinator admits, and the tailnet's federated identity exchanges for a node),
+//!   and by the release's `farm` job (the same token for the farm), and by the release's
+//!   `testing-upload` and `promote-latest` jobs (the token the release-files role admits) and its
+//!   twelve apt jobs that read and write the repository (the token the apt role admits), six for
+//!   the suite `testing` and six for `stable`, and the same twelve for the rpm tree, and by the
+//!   release's `deploy`, `deploy-linux-build` and `deploy-mac` jobs (the token the hostkeeper
+//!   coordinator admits, as for `set-desired`), by the `build` job of the farm lane's `farm.yml`,
+//!   the one job a pull request starts that holds a write scope (the token the farm's network
+//!   trusts, for farm-connect's join), and for the same join by artifacts.yml's
+//!   [`macos_farm::CALLER`] and the job it calls ([`macos_farm::FILE`]), and by release.yml's
+//!   [`super::mac_check::CALLERS`] and the job they call ([`super::mac_check::WRITE_ALLOWED`]); a
+//!   token issued in a called workflow names that file, so it cannot sign as artifacts.yml;
+//!   `contents: write` by the release's `publish` job alone; `issues` by `advisories.yml` and by
+//!   the `red` job of `release.yml` and of `beta.yml` (the issue `RELEASE-RED: tierstore <stage>`).
 //!
 //! - it is [`farm_lane::FILE`] and breaks a rule of its own ([`farm_lane::problems`]: its triggers,
 //!   job, rights, farm-connect's inputs, the buck2-farm build after it); or a step runs buck2's build
@@ -38,7 +39,6 @@
 //! Keys are matched exactly. What this does not evaluate it refuses: a YAML tag, a second
 //! document, an alias to an unfinished node, a document that does not parse.
 
-use super::desired::SET_IF as DESIRED_SET_IF;
 use super::farm_lane;
 use super::macos_farm;
 use super::yaml::{self, Node, Value};
@@ -70,18 +70,6 @@ pub const WRITE_ALLOWED: &[Allowed] = &[
         job: "attest",
         scope: "attestations",
         condition: macos_farm::ATTEST_IF,
-    },
-    Allowed {
-        file: "hostkeeper-desired.yml",
-        job: "set-desired",
-        scope: "id-token",
-        condition: DESIRED_SET_IF,
-    },
-    Allowed {
-        file: "hostkeeper-desired.yml",
-        job: "set-desired-mac",
-        scope: "id-token",
-        condition: DESIRED_SET_IF,
     },
     Allowed {
         file: "release.yml",
@@ -277,18 +265,6 @@ pub const WRITE_ALLOWED: &[Allowed] = &[
     },
     Allowed {
         file: "release.yml",
-        job: "deploy",
-        scope: "id-token",
-        condition: super::desired::DEPLOY_IF,
-    },
-    Allowed {
-        file: "release.yml",
-        job: "deploy-mac",
-        scope: "id-token",
-        condition: super::desired::DEPLOY_MAC_IF,
-    },
-    Allowed {
-        file: "release.yml",
         job: "red",
         scope: "issues",
         condition: super::red::RELEASE_RED_IF,
@@ -458,6 +434,7 @@ fn permission_problems(file: &str, name: &str, job: &Node) -> Vec<String> {
         }
         let allowed = WRITE_ALLOWED
             .iter()
+            .chain(super::desired::WRITE_ALLOWED)
             .chain(macos_farm::WRITE_ALLOWED)
             .chain(super::mac_check::WRITE_ALLOWED)
             .find(|a| a.file == file && a.job == name && a.scope == scope);
@@ -563,6 +540,7 @@ pub fn release_problems(text: &str) -> Vec<String> {
         "check-rpm",
         "deploy",
         "deploy-check",
+        "deploy-linux-build",
         "deploy-mac",
         "farm",
         "farm-check",
@@ -585,7 +563,7 @@ pub fn release_problems(text: &str) -> Vec<String> {
     expected.sort_unstable();
     if listed != expected {
         problems.push(format!(
-            "jobs are {listed:?}, not plan, verify, publish, the deploy (deploy-check, deploy, deploy-mac), formula, testing-upload, testing-pkg-upload, the install checks, the lab (farm-check, farm, soak), promote-check, promote-latest, promote-pkg, tap, the apt and rpm jobs and red {expected:?}"
+            "jobs are {listed:?}, not plan, verify, publish, the deploy (deploy-check, deploy, deploy-linux-build, deploy-mac), formula, testing-upload, testing-pkg-upload, the install checks, the lab (farm-check, farm, soak), promote-check, promote-latest, promote-pkg, tap, the apt and rpm jobs and red {expected:?}"
         ));
     }
     for (name, job) in jobs {
@@ -596,12 +574,12 @@ pub fn release_problems(text: &str) -> Vec<String> {
             let writes = level != "read" && level != "none";
             let scope = scope.as_str().unwrap_or_default();
             // `testing-upload` and `promote-latest` hold `id-token: write` for the release-files role, the apt
-            // jobs for the apt role, `farm`, `deploy` and `deploy-mac` for the hostkeeper coordinator,
+            // jobs for the apt role, `farm` and the deploy's three calls for the hostkeeper coordinator,
             // the callers of mac-check.yml for the farm's network, none anything that writes to the repository; `red`
             // `issues: write` alone. The channels, apt, farm, desired, mac_check and red checks pin them.
             let oidc = (name == "testing-upload"
                 || name == "promote-latest"
-                || ["farm", "deploy", "deploy-mac"].contains(&name)
+                || ["farm", "deploy", "deploy-linux-build", "deploy-mac"].contains(&name)
                 || super::mac_check::is_caller(name)
                 || super::apt::is_role_job(name))
                 && scope == "id-token"

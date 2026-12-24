@@ -33,6 +33,7 @@ mod checkout_tests;
 mod checks;
 mod checks_tests;
 mod desired;
+mod desired_deploy_tests;
 mod desired_tests;
 mod distribution_tests;
 mod expr;

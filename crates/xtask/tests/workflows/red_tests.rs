@@ -269,7 +269,12 @@ fn the_release_red_job_waits_for_every_job_and_runs_whatever_they_did() {
             "release.yml: red does not wait for tap: it reads the conclusion of every job of the run",
         ),
         (
-            "    needs: [plan, deploy, deploy-mac, ",
+            "    needs: [plan, deploy-linux-build, deploy-mac, ",
+            "    needs: [plan, deploy-mac, ",
+            "release.yml: red does not wait for deploy-linux-build: it reads the conclusion of every job of the run",
+        ),
+        (
+            "    needs: [plan, deploy-linux-build, deploy-mac, ",
             "    needs: [plan, deploy-mac, ",
             "release.yml: red does not wait for deploy: it reads the conclusion of every job of the run",
         ),
