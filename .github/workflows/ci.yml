@@ -237,17 +237,20 @@ jobs:
       - name: Run every test under coverage
         run: cargo "+$COVERAGE_TOOLCHAIN" llvm-cov nextest --workspace --features tierstore/s3 --locked --branch --no-report --no-fail-fast
       # The bind mount of `tierstore mount` and `tierstore unmount`
-      # (crates/tierstore/tests/mount_verb_integration.rs), which needs root and /dev/fuse, so it
-      # is `#[ignore]`d in the run above: this step runs that test binary alone, as root, with
-      # sudo as Cargo's runner of test binaries, given by the flag `--config`, which
+      # (crates/tierstore/tests/mount_verb_integration.rs) and the order systemd gives a unit
+      # started after an instance of the template (crates/tierstore/tests/unit_order_integration.rs:
+      # transient units, the instance's FUSE mount), which need root, /dev/fuse and, for the second,
+      # systemd, so they are `#[ignore]`d in the run above: this step runs those two test binaries
+      # alone, as root, with sudo as Cargo's runner of test binaries, given by the flag `--config`, which
       # cargo-llvm-cov passes on to nextest. The build is the one of the step above, made by
       # the runner's user with the same flags, so nothing is built again and nothing is built as
       # root; root runs only the test (and the `tierstore` it starts), whose coverage profiles the
       # report below merges. sudo keeps the one variable they need, LLVM_PROFILE_FILE, which
-      # cargo-llvm-cov sets (the runner's sudo ignores `-E`, the whole environment). The test
-      # fails, saying why, where it is not root or there is no /dev/fuse.
-      - name: Run the mount verb's bind mount test as root
-        run: cargo "+$COVERAGE_TOOLCHAIN" llvm-cov nextest --workspace --features tierstore/s3 --locked --branch --no-report --run-ignored only -E 'package(tierstore) & binary(mount_verb_integration)' --config "target.'cfg(unix)'.runner = ['sudo', '--preserve-env=LLVM_PROFILE_FILE']"
+      # cargo-llvm-cov sets (the runner's sudo ignores `-E`, the whole environment); an instance
+      # systemd starts gets none of it, and leaves its profile in its scratch directory. Each test
+      # fails, saying why, where it is not root or there is no /dev/fuse (or no systemd).
+      - name: Run the mount verb's bind mount test and the unit order test as root
+        run: cargo "+$COVERAGE_TOOLCHAIN" llvm-cov nextest --workspace --features tierstore/s3 --locked --branch --no-report --run-ignored only -E 'package(tierstore) & (binary(mount_verb_integration) | binary(unit_order_integration))' --config "target.'cfg(unix)'.runner = ['sudo', '--preserve-env=LLVM_PROFILE_FILE']"
       - name: Report
         env:
           LLVM_COV_FLAGS: -skip-functions
