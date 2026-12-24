@@ -13,7 +13,7 @@ use std::time::Duration;
 use std::path::PathBuf;
 
 use super::super::ports::{Family, Guard, Instance, PortError, PortKind, UnitState, Units};
-use super::runner::{Call, Runner, checked, run};
+use super::runner::{Call, RunError, Runner, checked, failed_run, run};
 
 /// Where the Debian and Ubuntu package puts `systemctl`.
 pub const DEFAULT_PROGRAM: &str = super::SYSTEMCTL_PROGRAM;
@@ -107,6 +107,13 @@ fn state_of(text: &str) -> Option<UnitState> {
 }
 
 impl Units for SystemdUnits<'_> {
+    /// `systemctl start`, which returns once the unit's start is done: for the `Type=notify`
+    /// instances of `tierstore@.service`, once the process said `READY=1`, after its cache is open
+    /// and its mount and fronts serve, which may take longer than `start_timeout`. A start whose
+    /// `systemctl` is still waiting then, with the unit `activating`, goes on in systemd (the
+    /// killed client does not cancel the job) and is a start begun, as it was when the unit was
+    /// `Type=simple`: the steps that wait for the instance to serve look at it within their own
+    /// bound. A unit `active` by then has said it; any other state past the time is a failure.
     fn start(&self, instance: Instance) -> Result<(), PortError> {
         let unit = self.family.unit(instance);
         let call = Call::new(
@@ -114,7 +121,17 @@ impl Units for SystemdUnits<'_> {
             &["start", "--", unit.as_str()],
             self.start_timeout,
         );
-        checked(run(self.runner, &call, KIND)?, &call, KIND).map(|_| ())
+        let ran = self.runner.run(&call);
+        if matches!(ran, Err(RunError::Timeout(_)))
+            && matches!(
+                self.state(instance)?,
+                UnitState::Activating | UnitState::Active
+            )
+        {
+            return Ok(());
+        }
+        let output = ran.map_err(|error| failed_run(&call, &error, KIND))?;
+        checked(output, &call, KIND).map(|_| ())
     }
 
     fn stop(&self, instance: Instance) -> Result<(), PortError> {

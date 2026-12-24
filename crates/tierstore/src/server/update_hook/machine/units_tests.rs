@@ -99,18 +99,78 @@ fn a_non_zero_exit_is_a_failure() {
     );
 }
 
-/// Asserts that a timeout is a failure of the start and of the stop.
+/// Asserts that a timeout of the stop is a failure, and so is a timeout of a start that leaves the
+/// unit failed, inactive or deactivating, or whose state cannot be read: each with the words of
+/// the command that ended it.
 #[test]
 fn a_timeout_is_a_failure() {
     let runner = FakeRunner::replying(vec![
-        Err(RunError::Timeout(START)),
         Err(RunError::Timeout(STOP)),
+        Err(RunError::Timeout(START)),
+        exit(0, "failed\n", ""),
+        Err(RunError::Timeout(START)),
+        exit(0, "inactive\n", ""),
+        Err(RunError::Timeout(START)),
+        exit(0, "deactivating\n", ""),
+        Err(RunError::Timeout(START)),
+        exit(1, "", "Failed to connect to bus\n"),
     ]);
-    assert!(units(&runner).start(Instance::A).is_err());
     let text = message(units(&runner).stop(Instance::A).unwrap_err());
     assert_eq!(
         text,
         "/usr/bin/systemctl stop -- tierstore@a.service: no end after 22s, killed"
+    );
+    for _ in ["failed", "inactive", "deactivating"] {
+        let text = message(units(&runner).start(Instance::A).unwrap_err());
+        assert_eq!(
+            text,
+            "/usr/bin/systemctl start -- tierstore@a.service: no end after 11s, killed"
+        );
+    }
+    let text = message(units(&runner).start(Instance::A).unwrap_err());
+    assert_eq!(
+        text,
+        "/usr/bin/systemctl show --property=ActiveState --value -- tierstore@a.service: exited 1: \
+         Failed to connect to bus"
+    );
+}
+
+/// Asserts that a start whose `systemctl` runs out of time while the unit is `activating` is a
+/// start begun, not a failure: a `Type=notify` instance is `activating` until it says `READY=1`,
+/// once its cache is open (which took minutes on a slow node), and the job goes on in systemd when
+/// the client is killed; and so is one whose unit is `active` by the look, having said it just
+/// then. The unit's state is looked at once after the start, with the short time limit of `show`.
+/// Catches a hook whose update fails, and is rolled back, on every node whose instance takes
+/// longer to serve than the start's time limit.
+#[test]
+fn a_start_cut_off_while_the_unit_is_activating_is_a_start_begun() {
+    let runner = FakeRunner::replying(vec![
+        Err(RunError::Timeout(START)),
+        exit(0, "activating\n", ""),
+        Err(RunError::Timeout(START)),
+        exit(0, "active\n", ""),
+    ]);
+    units(&runner).start(Instance::B).unwrap();
+    units(&runner).start(Instance::B).unwrap();
+    let start = Call::new(
+        "/usr/bin/systemctl",
+        &["start", "--", "tierstore@b.service"],
+        START,
+    );
+    let show = Call::new(
+        "/usr/bin/systemctl",
+        &[
+            "show",
+            "--property=ActiveState",
+            "--value",
+            "--",
+            "tierstore@b.service",
+        ],
+        SHOW,
+    );
+    assert_eq!(
+        runner.calls(),
+        vec![start.clone(), show.clone(), start, show]
     );
 }
 

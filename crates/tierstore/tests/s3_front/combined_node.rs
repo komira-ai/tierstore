@@ -10,7 +10,7 @@ use crate::files::{Files, activate_dir};
 
 /// The file of a node with a cache: directory tiers and the cache beside them in the scratch
 /// directory of `files`, and one policy that keeps `cas/`.
-fn node_file(files: &Files) -> String {
+pub(crate) fn node_file(files: &Files) -> String {
     let root = files.key.parent().unwrap().to_path_buf();
     let text = format!(
         r#"
