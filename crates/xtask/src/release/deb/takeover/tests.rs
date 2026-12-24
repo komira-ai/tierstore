@@ -98,6 +98,10 @@ fn lines(printed: &str) -> Vec<&str> {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the Debian postinst runs on Linux alone, with its tools (sha256sum, cmp); another system's tools are not the ones it runs with"
+)]
 fn each_known_text_is_removed_before_the_reload() {
     // Catches: an entry whose text the script does not hold byte for byte (its file would stay),
     // a removal after the reload (systemd would read the units with the file), a removal that
@@ -161,6 +165,10 @@ fn each_known_text_is_the_bytes_the_hand_placed_file_held() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the Debian postinst runs on Linux alone, with its tools (sha256sum, cmp); another system's tools are not the ones it runs with"
+)]
 fn a_file_one_byte_off_its_known_text_is_left_its_digest_named_and_the_install_succeeds() {
     // Catches: a comparison of less than every byte (a prefix, the lines without their ends, the
     // file without its last newline, which `$(cat)` would drop), a file of other bytes removed,
@@ -197,6 +205,10 @@ fn a_file_one_byte_off_its_known_text_is_left_its_digest_named_and_the_install_s
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the Debian postinst runs on Linux alone, with its tools (sha256sum, cmp); another system's tools are not the ones it runs with"
+)]
 fn a_guard_unit_with_the_hosts_own_nft_path_and_table_is_removed() {
     // Catches: a guard unit compared with the default values only (a host whose nft is elsewhere,
     // or whose guard's table has another name or family, would keep its file), and values taken
@@ -223,6 +235,10 @@ fn a_guard_unit_with_the_hosts_own_nft_path_and_table_is_removed() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the Debian postinst runs on Linux alone, with its tools (sha256sum, cmp); another system's tools are not the ones it runs with"
+)]
 fn a_guard_unit_with_an_extra_line_or_values_out_of_form_is_left_with_its_digest() {
     // Catches: a guard unit judged on its ExecStart= and ExecStop= lines alone (an extra line,
     // or another line changed, would be removed with the host's own setting in it), an ExecStop=
@@ -271,6 +287,10 @@ fn a_guard_unit_with_an_extra_line_or_values_out_of_form_is_left_with_its_digest
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the Debian postinst runs on Linux alone, with its tools (sha256sum, cmp); another system's tools are not the ones it runs with"
+)]
 fn a_link_or_a_directory_at_a_path_is_left_and_named_and_nothing_at_one_is_passed_over() {
     // Catches: a link followed (a link to a file of the known text, or to the package's own unit,
     // removed as if it were the file), a directory at a path that fails the install, and a path
@@ -320,6 +340,10 @@ fn a_link_or_a_directory_at_a_path_is_left_and_named_and_nothing_at_one_is_passe
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the Debian postinst runs on Linux alone, with its tools (sha256sum, cmp); another system's tools are not the ones it runs with"
+)]
 fn a_file_that_cannot_be_removed_is_left_and_named_and_the_install_succeeds() {
     // Catches: a postinst that fails the install when the removal of a file of the known text
     // fails (`set -e` on the rm), and one that says it removed a file that is still there.
@@ -345,6 +369,10 @@ fn a_file_that_cannot_be_removed_is_left_and_named_and_the_install_succeeds() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the Debian postinst runs on Linux alone, with its tools (sha256sum, cmp); another system's tools are not the ones it runs with"
+)]
 fn a_second_run_changes_nothing() {
     // Catches: a second configure (a reinstall, a forced install) that removes, edits or adds a
     // file the first one left, or fails because the first one removed what it looks for.
@@ -382,6 +410,10 @@ fn a_second_run_changes_nothing() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the Debian postinst runs on Linux alone, with its tools (sha256sum, cmp); another system's tools are not the ones it runs with"
+)]
 fn no_file_is_removed_but_on_configure_and_a_host_without_systemd_has_them_removed() {
     // Catches: a removal on the unwinding of a failed upgrade or removal (dpkg asks the postinst
     // then to put back what was there), and a removal that waits for a running systemd (a host
