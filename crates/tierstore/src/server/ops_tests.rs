@@ -359,19 +359,19 @@ async fn unknown_tree_subresource_answers_as_before_the_endpoint() {
     assert_eq!(rig.get("a", None).await.body, "x");
 }
 
-/// Asserts how the store's failures are answered: no room in either tier is `SlowDown` (503),
-/// a tier that does not answer is `ServiceUnavailable` (503), and any other failure is
+/// Asserts how the store's failures are answered: no room in either tier is `XMinioStorageFull`
+/// (507), a tier that does not answer is `ServiceUnavailable` (503), and any other failure is
 /// `InternalError` (500) with its text.
 #[tokio::test(start_paused = true)]
 async fn the_failures_of_the_store_are_answered_with_their_codes() {
     let rig = Rig::new(MEBIBYTE).await;
     let no_room_hot = Error::Full("hot".to_owned());
     let no_room_cold = Error::Full("cold".to_owned());
-    rig.hot.fail_next_with(Op::Put, no_room_hot);
+    rig.hot.fail_next_on(Op::Put, "a", no_room_hot);
     rig.cold.fail_next_with(Op::Put, no_room_cold);
     let full = rig.put("a", b"x").await;
-    assert_eq!(full.status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(full.code(), "SlowDown");
+    assert_eq!(full.status, StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(full.code(), "XMinioStorageFull");
     rig.cold.fail_next(Op::Head, 1);
     let down = rig.put("b", b"x").await;
     assert_eq!(down.status, StatusCode::SERVICE_UNAVAILABLE);

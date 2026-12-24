@@ -34,6 +34,7 @@
 use std::sync::Arc;
 
 use super::Inner;
+use super::entry_put::hot_full;
 use super::overwrite::stale;
 use super::pause::WriteRoute;
 use crate::stub::writes_stubs;
@@ -130,8 +131,8 @@ impl Inner {
             }
             Some(_) => {}
         }
-        self.swap_locked(markers, key, len, body, etag, marker)
-            .await
+        let swapped = self.swap_locked(markers, key, len, body, etag, marker);
+        swapped.await.map_err(hot_full)
     }
 
     /// What holds `key` given the hot HEAD's `hot`: the hot object or stub, or, where hot holds

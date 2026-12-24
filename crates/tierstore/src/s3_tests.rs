@@ -139,6 +139,35 @@ fn answers_of_the_client_are_the_errors_the_trait_documents() {
     assert!(odd.to_string().contains("odd"), "{odd}");
 }
 
+/// Asserts that MinIO's code for a drive with no room, `XMinioStorageFull`, is full in an answer
+/// of any status (its own 507, and the 200 of a copy whose error came in the body after the copy
+/// began), and that a store that says it is full only in the text of a 500 is unavailable, as
+/// any 500 is: SeaweedFS's S3 gateway answers a write that finds no writable volume
+/// `500 InternalError` with the generic text below, which no other answer of it differs from.
+/// Catches a copy refused for want of room read as an other error (500 `InternalError` at the
+/// front), and a generic 500 read as full.
+#[test]
+fn the_code_of_a_full_drive_is_full_at_any_status_and_a_500_is_unavailable() {
+    let floor = "Storage backend has reached its minimum free drive threshold.";
+    for status in [200, 500, 507] {
+        let refused = ObjectStoreError::Service {
+            status,
+            code: "XMinioStorageFull".to_owned(),
+            message: floor.to_owned(),
+        };
+        let said = format!("store answered {status} XMinioStorageFull: {floor}");
+        assert_eq!(map_error(refused, "k"), Error::Full(said), "{status}");
+    }
+    let generic = "We encountered an internal error, please try again.";
+    let seaweed = ObjectStoreError::Service {
+        status: 500,
+        code: "InternalError".to_owned(),
+        message: generic.to_owned(),
+    };
+    let said = format!("store answered 500 InternalError: {generic}");
+    assert_eq!(map_error(seaweed, "k"), Error::Unavailable(said));
+}
+
 /// Asserts that an answer of the store past its cap is an unavailable upstream, with the kind and
 /// the cap in its text: a provider that asks for it is told to try again, as for any upstream
 /// answer it cannot use.

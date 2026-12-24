@@ -26,8 +26,10 @@ pub(super) enum PutFailure {
     BadDigest,
     /// The body is longer than the limit (`EntityTooLarge`).
     TooLarge,
-    /// The server took as many bodies as it may, or the store had no room (`SlowDown`).
+    /// The server took as many bodies as it may, or the hot tier had no room for now (`SlowDown`).
     Busy,
+    /// The store has no room (`XMinioStorageFull`, a 507).
+    Full,
     /// The key exists, for a create-only put (`PreconditionFailed`).
     Exists,
     /// The store did not answer, or failed (`ServiceUnavailable`, `InternalError`).
@@ -37,12 +39,13 @@ pub(super) enum PutFailure {
 }
 
 /// The label of each [`PutFailure`], in the order of the enum.
-const REASONS: [&str; 8] = [
+const REASONS: &[&str] = &[
     "timeout",
     "incomplete",
     "bad_digest",
     "too_large",
     "busy",
+    "full",
     "exists",
     "upstream",
     "other",
@@ -57,6 +60,7 @@ impl PutFailure {
             "BadDigest" | "XAmzContentSHA256Mismatch" | "InvalidDigest" => Self::BadDigest,
             "EntityTooLarge" => Self::TooLarge,
             "SlowDown" => Self::Busy,
+            "XMinioStorageFull" => Self::Full,
             "PreconditionFailed" => Self::Exists,
             "ServiceUnavailable" | "InternalError" => Self::Upstream,
             _ => Self::Other,

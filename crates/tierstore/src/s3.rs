@@ -138,9 +138,11 @@
 //!   nameable (`a/`, say) is refused although another backend takes any string.
 //! - A request that did not complete, and the statuses 408, 429 and every 5xx but 501 and 507,
 //!   are [`Error::Unavailable`] (a server error may be gone on the next try). 507
-//!   (Insufficient Storage, which is how MinIO reports a full drive) is [`Error::Full`]. 403 (the
-//!   store refused the request's credentials) is [`Error::Denied`], with the store's code. 501 (Not
-//!   Implemented: the store does not do what was asked) and anything else that is not a success
+//!   (Insufficient Storage, which is how MinIO reports a full drive), and MinIO's code for it
+//!   (`XMinioStorageFull`) in an answer of any status, are [`Error::Full`]. A store that says it
+//!   is full only in the text of a 500 is unavailable. 403 (the store refused the request's
+//!   credentials) is [`Error::Denied`], with the store's code. 501 (Not Implemented: the store
+//!   does not do what was asked) and anything else that is not a success
 //!   is [`Error::Other`]. A 409 `ConditionalRequestConflict` (two writers racing a conditional
 //!   write of one key; the store does not say which won) is [`Error::Unavailable`]: the write may
 //!   have landed, so the caller reads the key to see whether the tag is the one it wrote, and does

@@ -237,21 +237,22 @@ async fn a_put_at_full_lands_in_cold_and_leaves_a_pending_entry() {
     }
 }
 
-/// Asserts that a presigned put while the hot tier is full is refused with `Full`, which the S3
-/// front answers 503, and leaves no object and no entry.
+/// Asserts that a presigned put while the hot tier is full is refused with `SlowDown` ("the hot
+/// tier has no room"), which the S3 front answers 503, and leaves no object and no entry.
 #[tokio::test]
 async fn a_presigned_put_at_full_is_refused_and_leaves_nothing() {
     let rig = Rig::active().await;
     rig.fill_hot().await;
     let put = rig.proxy.put_stream_hot_only("k", Some(1), chunks(&["v"]));
-    assert_eq!(put.await, Err(Error::Full("k".to_owned())));
+    let busy = Error::SlowDown("the hot tier has no room: k".to_owned());
+    assert_eq!(put.await, Err(busy));
     assert!(!rig.hot_has("k").await && !rig.cold_has("k").await);
     assert_eq!(rig.shape("k").await, None);
 }
 
 /// Asserts that a held put and a streamed put whose hot write is answered `Full` before it took a
 /// byte land in the cold tier instead and leave `(PUT, PENDING)` entries, and that a presigned put
-/// in the same case is refused with `Full` and leaves no entry.
+/// in the same case is refused with `SlowDown` ("the hot tier has no room") and leaves no entry.
 #[tokio::test]
 async fn a_hot_tier_that_answers_full_sends_a_put_to_cold_and_refuses_a_presigned_one() {
     let rig = Rig::active().await;
@@ -270,7 +271,8 @@ async fn a_hot_tier_that_answers_full_sends_a_put_to_cold_and_refuses_a_presigne
     let put = rig
         .proxy
         .put_stream_hot_only("presigned", Some(1), chunks(&["x"]));
-    assert_eq!(put.await, Err(Error::Full("presigned".to_owned())));
+    let busy = Error::SlowDown("the hot tier has no room: presigned".to_owned());
+    assert_eq!(put.await, Err(busy));
     assert_eq!(rig.shape("presigned").await, None);
     assert!(!rig.cold_has("presigned").await);
 }

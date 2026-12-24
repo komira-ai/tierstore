@@ -501,10 +501,11 @@ async fn a_plain_put_over_a_hot_tier_that_keeps_no_write_tokens_takes_the_lock()
 }
 
 /// Asserts that, with the landing off, a plain put the hot tier refuses with `Full`, over a key the
-/// hot tier lacks and over one it holds, is answered `Full` (the S3 front's 503), that the object a
-/// key held is kept, and that no marker is left by a put that made its own: the marker is made,
-/// moved to `CLEARING` and deleted. A marker that stood already is not touched. The cold tier is
-/// not asked.
+/// hot tier lacks and over one it holds, is answered as the hot tier's fullness (`Full` from the
+/// library's `put_plain`, `SlowDown`, the S3 front's 503, from the front's `put_stream_replacing`),
+/// that the object a key held is kept, and that no marker is left by a put that made its own: the
+/// marker is made, moved to `CLEARING` and deleted. A marker that stood already is not touched.
+/// The cold tier is not asked.
 /// Catches: a refused put that leaves the marker it made, and one that removes a marker another
 /// writer made.
 #[tokio::test]
@@ -523,12 +524,13 @@ async fn a_plain_put_whose_hot_tier_is_full_is_503_and_leaves_no_marker() {
     rig.seed_hot("k", "old").await;
     let stood = marker("k", MarkerState::Dirty, false, None);
     rig.seed_marker(&stood).await;
-    rig.hot_faults.fail_next_on(Op::Put, "k", full.clone());
+    rig.hot_faults.fail_next_on(Op::Put, "k", full);
     let refused = rig
         .proxy
         .put_stream_replacing("k", Some(3), chunks(&["new"]), &PutClaim::default())
         .await;
-    assert_eq!(refused, Err(full));
+    let busy = Error::SlowDown("the hot tier has no room: k".to_owned());
+    assert_eq!(refused, Err(busy));
     assert_eq!(rig.hot_text("k").await.as_deref(), Some("old"));
     assert_eq!(rig.marker("k").await, Some(stood));
     assert_eq!(rig.marks_log(), calls(&[(Op::Put, "k")]));

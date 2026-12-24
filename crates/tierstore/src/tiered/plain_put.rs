@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 use super::Inner;
 use super::Proxy;
-use super::entry_put::{landing, retry};
+use super::entry_put::{hot_full, landing, retry};
 use super::marked_put::Naming;
 use super::overwrite::{PlainPut, PutBody, PutClaim};
 use super::pause::{WriteRoute, Writing};
@@ -100,10 +100,11 @@ impl Inner {
     /// `put_plain`, and any other format to the create-only put of the trait.
     ///
     /// A hot tier that answers [`Error::Full`] before it took a byte of the body, whether it was
-    /// asked to create the key or to replace it, is answered 503 `SlowDown` (the error is passed
-    /// on), unless `emergency_cold_landing` is on, and then the body goes on to
-    /// `Inner::land_in_cold`. A hot tier that took part of the body before it refused it, or a
-    /// body that ended with an error, is passed on: those bytes cannot be sent again.
+    /// asked to create the key or to replace it, is answered [`Error::SlowDown`] (`hot_full`: the
+    /// S3 front's 503 `SlowDown`), unless `emergency_cold_landing` is on, and then the body goes
+    /// on to `Inner::land_in_cold`, where a cold tier with no room is [`Error::Full`]. A hot tier
+    /// that took part of the body before it refused it is answered [`Error::SlowDown`] too, and a
+    /// body that ended with an error is passed on: those bytes cannot be sent again.
     ///
     /// The answer names the object by the content tag the put gives (the hot tier's, which is the
     /// one a HEAD gives); a landing in the cold tier gives none, since that tag moves when the
@@ -132,7 +133,7 @@ impl Inner {
             {
                 self.land_in_cold(key, stream()).await?
             }
-            done => done?,
+            done => done.map_err(hot_full)?,
         };
         // The tag of a landing in the cold tier is not the one a HEAD gives later (`None`).
         Ok(put.tag.map(|tag| PutAnswer {

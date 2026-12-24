@@ -15,11 +15,12 @@
 //!    are made with the same parts.
 //!
 //! An upload begun in the cold tier is refused, as `complete_marked` does, and a hot tier with no
-//! room answers [`Error::Full`] with the upload left open; no completion lands in the cold tier.
+//! room (for the object or for its marker) answers [`Error::SlowDown`] with the upload left open;
+//! no completion lands in the cold tier.
 //! Under every other format the completion is the create-only one of the trait.
 
 use super::Inner;
-use super::entry_put::{landing, retry};
+use super::entry_put::{hot_full, landing, retry};
 use super::marked_put::{Naming, cold_upload};
 use super::pause::WriteRoute;
 use super::uploads::{Route as UploadRoute, route};
@@ -64,13 +65,12 @@ impl Inner {
                             return Err(retry(key, why));
                         }
                     },
-                    done => return done,
+                    done => return done.map_err(hot_full),
                 }
             }
         };
-        let mut lock = self
-            .take_lock(markers, key, MarkerWhy::Overwrite, marker, false)
-            .await?;
+        let taken = self.take_lock(markers, key, MarkerWhy::Overwrite, marker, false);
+        let mut lock = taken.await.map_err(hot_full)?;
         let write = |tag: Option<String>| async move {
             match tag {
                 Some(tag) => {
@@ -80,7 +80,8 @@ impl Inner {
                 None => self.hot.complete_upload(key, upload, parts).await,
             }
         };
-        let tag = self.replace_with(&mut lock, key, meta.tag, write).await?;
+        let replaced = self.replace_with(&mut lock, key, meta.tag, write).await;
+        let tag = replaced.map_err(hot_full)?;
         lock.release(MarkMove::Release { changed: false });
         Ok(tag)
     }

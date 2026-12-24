@@ -229,8 +229,9 @@ impl Backend for RunsOut {
 }
 
 /// Asserts that when the hot tier runs out of room after it took part of the body, the put fails
-/// with the capacity error (the bytes taken cannot be offered to the cold tier), nothing is
-/// written to the cold tier, nothing is journaled, and the next put goes to the cold tier.
+/// with `SlowDown` naming the hot tier's lack of room (the bytes taken cannot be offered to the
+/// cold tier), nothing is written to the cold tier, nothing is journaled, and the next put goes
+/// to the cold tier.
 #[tokio::test(start_paused = true)]
 async fn a_hot_tier_that_runs_out_after_taking_bytes_fails_the_put_and_latches_full() {
     let rig = Rig::new();
@@ -242,7 +243,10 @@ async fn a_hot_tier_that_runs_out_after_taking_bytes_fails_the_put_and_latches_f
         .unwrap();
 
     let failed = proxy.put_stream("k", None, chunks(&["ab", "cd"])).await;
-    assert_eq!(failed, Err(Error::Full("k".to_owned())));
+    assert_eq!(
+        failed,
+        Err(Error::SlowDown("the hot tier has no room: k".to_owned()))
+    );
     assert_absent(&*rig.cold_mem, "k").await;
 
     proxy.put_stream("j", None, chunks(&["ef"])).await.unwrap();

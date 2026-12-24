@@ -330,7 +330,7 @@ pub trait Backend: Send + Sync {
     }
 
     /// [`Backend::put_stream`] for a writer that cannot be trusted to race: a backend with more
-    /// than one tier writes the object to its first tier only, and answers [`Error::Full`] and
+    /// than one tier writes the object to its first tier only, and answers [`Error::SlowDown`] and
     /// stores nothing when that tier has no room (whatever part of the body it took), so that one
     /// create-only write into one tier decides which of two concurrent puts of a key wins. The
     /// default is [`Backend::put_stream`], for a backend with one place to put an object.
