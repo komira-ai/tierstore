@@ -416,8 +416,7 @@ start runs it, and that the take is the one hand-over of 3.1:
    2. Else **adopt** the descriptor systemd kept in the store under the name `fuse` (`LISTEN_FDS`, `LISTEN_FDNAMES`,
       `LISTEN_PID`: platform markers, allowed by S2; `server/treefs/sd.rs`).
    3. Else **mount afresh**: find any mount of type `fuse.tierstore-fs` at the mount point in `/proc/self/mountinfo` without
-      touching the mount point (a `stat` of a mount whose descriptor some process holds but does not read blocks; today's
-      `discard_dead_mount` does a `stat` and acts only on `ENOTCONN`). Such a mount has no server: nothing answered the
+      touching the mount point (a `stat` of a mount whose descriptor some process holds but does not read blocks). Such a mount has no server: nothing answered the
       hand-over and the store had nothing. Abort its connection and detach it, make the mount point, open `/dev/fuse`,
       `mount(2)`, and put the descriptor in the store (`FDSTORE=1`, `FDNAME=fuse`, and wait for the barrier, as today).
 
@@ -429,8 +428,8 @@ start runs it, and that the take is the one hand-over of 3.1:
    the mount over or ends. Every mount of this file system stacked at the mount point is aborted and detached in step iii,
    the table read again after each, down to a mount it leaves. A FUSE mount of another type there
    (`fuse`, as a mount an earlier release made can show) is detached too when its connection is dead (the kernel's
-   directory of connections, with `fusectl` mounted, does not show it, or a `stat` of the mount point, bounded on a thread of its own, says `ENOTCONN`), and
-   left when it may be live. A kept descriptor whose connection the kernel
+   directory of connections, with `fusectl` mounted, does not show it, or a `stat` of the mount point, bounded on a thread of its own, says `ENOTCONN`,
+   or `ECONNABORTED` when the connection was aborted while the `stat` waited), and left when it may be live. A kept descriptor whose connection the kernel
    aborted (its device says so to `poll(2)`) is not adopted in step ii: it is taken out of the store, and step iii follows.
 3. Open the cache (read-only until it holds the lock), take or bind the S3 and OCI sockets (in the same conversation, for a take), make the file system's state ready (the tree
    table, the attachments made again from their manifests, the control socket or, for a take, the one received, the put
