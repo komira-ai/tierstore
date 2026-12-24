@@ -287,6 +287,20 @@ def test_an_open_that_cannot_set_the_data_file_or_sync_its_directory_fails() rai
     )
 
 
+def test_the_order_check_counts_nothing_when_bytes_are_synced_before_the_durable_bit() raises:
+    """The count the crash tests rely on stays zero through a publish and a
+    commit: a durable bit is set only on a cell whose bytes were synced."""
+    var fs = MemFs()
+    var e = _open(fs)
+    _publish_all(e, [2], 1)
+    assert_equal(e.early_durable(), UInt32(0), "early durable after a publish")
+    _publish_all(e, [1], 1)
+    var report = e.commit_batch()
+    assert_equal(report.cells_durable, UInt32(2), "cells made durable by the commit")
+    assert_equal(e.early_durable(), UInt32(0), "early durable after the commit")
+    assert_true(e.load(UInt32(2)).value() == CellByte.of(CellState.PRESENT, True), "cell 2 present and durable")
+
+
 def test_the_order_check_counts_a_durable_bit_set_before_the_bytes_are_synced() raises:
     """The check the crash tests rely on (`early_durable` stays 0) sees the
     defect it is for: a `durable` bit set on a cell whose bytes were written
@@ -313,5 +327,6 @@ def main() raises:
     test_touches_keep_the_greatest_last_use()
     test_the_last_use_is_kept_by_a_close_and_restored()
     test_an_open_that_cannot_set_the_data_file_or_sync_its_directory_fails()
+    test_the_order_check_counts_nothing_when_bytes_are_synced_before_the_durable_bit()
     test_the_order_check_counts_a_durable_bit_set_before_the_bytes_are_synced()
     print("test_fake_entry: PASS")
