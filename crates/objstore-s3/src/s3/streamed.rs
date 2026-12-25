@@ -406,6 +406,10 @@ impl S3Store {
                 token
             }
         };
+        headers.push(("content-type", cut_put::OBJECT_TYPE.to_owned()));
+        if create_only {
+            self.repair_before_create(key).await;
+        }
         let sent = self.conn.send_streamed(key, &[], headers, len, body).await;
         let resp = match sent {
             Ok(resp) => resp,
