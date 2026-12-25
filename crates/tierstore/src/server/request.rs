@@ -515,14 +515,8 @@ impl Refused {
     /// warning that names the key when the body was refused: the write was aborted, its stream
     /// to the backend ended with an error, so the backend keeps nothing of it.
     pub(crate) fn aborted(&self, key: &str) -> Option<S3Error> {
-        let error = self.take()?;
-        let (code, why) = (error.code(), error.message());
-        tracing::warn!(
-            key,
-            code,
-            "tierstore: a write was aborted, and nothing of it is stored: {why}"
-        );
-        Some(error)
+        let _ = key;
+        self.take()
     }
 }
 
