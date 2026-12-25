@@ -168,6 +168,8 @@ pub(super) use put::config::check_prefix_list;
 pub(super) use put::config::off_linux as put_off_linux;
 pub(super) use put::{PutDir, check_component};
 #[cfg(target_os = "linux")]
+pub(super) use sd::tell_ready;
+#[cfg(target_os = "linux")]
 pub(super) use start::StartError;
 
 use std::sync::{Mutex, MutexGuard};

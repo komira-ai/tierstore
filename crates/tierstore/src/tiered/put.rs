@@ -9,6 +9,7 @@ use futures::stream;
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::Inner;
+use super::entry_put::hot_full;
 use super::pause::WriteRoute;
 use crate::{Error, PartBody, PutAnswer};
 use futures::StreamExt;
@@ -70,12 +71,16 @@ impl<'a> Offered<'a> {
 }
 
 impl Inner {
-    /// Puts a held body on the entry of `key`.
+    /// Puts a held body on the entry of `key`, or on its marker, where it is written to the hot
+    /// tier alone: a hot tier with no room is then [`Error::SlowDown`] (`hot_full`).
     pub(super) async fn put_object(&self, key: &str, body: Bytes) -> Result<(), Error> {
         let (route, _writing) = self.route_write(key).await?;
         match route {
             WriteRoute::Entries => self.put_held_on_entry(key, body).await,
-            WriteRoute::Marks(markers) => self.put_held_marked(markers, key, body).await,
+            WriteRoute::Marks(markers) => {
+                let put = self.put_held_marked(markers, key, body).await;
+                put.map_err(hot_full)
+            }
         }
     }
 
@@ -92,7 +97,10 @@ impl Inner {
         let (route, _writing) = self.route_write(key).await?;
         match route {
             WriteRoute::Entries => self.put_streamed_on_entry(key, len, body, hot_only).await,
-            WriteRoute::Marks(markers) => self.put_streamed_marked(markers, key, len, body).await,
+            WriteRoute::Marks(markers) => {
+                let put = self.put_streamed_marked(markers, key, len, body).await;
+                put.map_err(hot_full)
+            }
         }
     }
 }

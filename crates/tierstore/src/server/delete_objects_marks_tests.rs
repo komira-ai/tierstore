@@ -91,7 +91,7 @@ async fn delete_objects_lists_a_key_whose_lock_wait_ended_as_a_slowdown_error() 
     assert_eq!(reply.status, StatusCode::OK);
     assert_eq!(texts(&reply.body, "Key"), ["a", "b"]);
     let listed = errors(&reply.body);
-    let text = "The key is being changed by another request; retry.";
+    let text = "The store cannot take this request now; retry.";
     assert_eq!(
         listed,
         [("b".to_owned(), "SlowDown".to_owned(), text.to_owned())]

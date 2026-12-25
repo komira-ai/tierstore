@@ -3,10 +3,11 @@
 # `workflow_dispatch` from main ("Run workflow"), with one input, the released version `X.Y.Z`
 # (its tag without the v), an older one included (a rollback).
 #
-# A release is deployed by release.yml itself, by its jobs `deploy-check`, `deploy` and
-# `deploy-mac`, as soon as the suite `testing` lists its .debs: the same command, pin, audience and
-# inputs as the jobs below, so the same allow-list entries of the coordinator admit both. This
-# workflow is for a rollback or to set a release again; nothing starts it but a person.
+# A release is deployed by release.yml itself, by its jobs `deploy-check`, `deploy`,
+# `deploy-linux-build` and `deploy-mac`, as soon as the suite `testing` lists its .debs: the same
+# command, pin, audience and inputs as the jobs below, so the same allow-list entries of the
+# coordinator admit both. This workflow is for a rollback or to set a release again; nothing
+# starts it but a person.
 #
 # It is OFF until the repository variable TIERSTORE_SETS_DESIRED is `true`, exactly: unset, or
 # anything else, every job is skipped (their job-level `if:`), and so are release.yml's deploy
@@ -22,8 +23,9 @@
 #                                    identity's trust credential issues (such as `tag:ci`).
 # The coordinator lets the job's OIDC token set the version only through an allow-list entry for
 # this repository (by id), refs/heads/main, the events workflow_run and workflow_dispatch, the
-# audience below, the service tierstore, the host group all-in-one (an entry that names `host_groups`
-# must list it), and the `job_workflow_ref` of the called workflow pinned
+# audience below, the service tierstore, the host groups all-in-one, linux-build and mac-build (an
+# entry that names no `host_groups` admits every group that lists tierstore; one that names
+# `host_groups` must list all three), and the `job_workflow_ref` of the called workflow pinned
 # below (komira-ai/hostkeeper/.github/workflows/set-desired.yml@<that commit>). Moving the pin
 # moves the `job_workflow_ref`, so the entry moves with it.
 #
@@ -65,8 +67,13 @@
 #                 the Linux entries are ignored there, as the macOS entry is on the Linux hosts.
 #                 The targets must be the same as the first call's: the coordinator keeps one
 #                 release per version, whatever the host group, and refuses the version set again
-#                 with other targets (`release_exists`). It needs an entry of the coordinator's
-#                 allow-list for the host group mac-build, as the first call has one for all-in-one.
+#                 with other targets (`release_exists`). The allow-list entry of the first call
+#                 admits it when that entry names no `host_groups`, or names mac-build.
+#  - set-desired-linux-build  the same call again, for the host group `linux-build` (the Linux
+#                 build servers, which run every Linux job), with the same `targets`, pin and
+#                 wait, once `set-desired` set the version and its group converged: as
+#                 release.yml's `deploy-linux-build` waits for `deploy`. A failed `set-desired`
+#                 sends linux-build nothing.
 #
 # One run at a time, never cancelled (the group `hostkeeper-desired`): a second run by hand waits
 # for the first. The deploy of a release run is not in this group; a release set after a rollback
@@ -127,6 +134,31 @@ jobs:
     with:
       service: tierstore
       host_group: all-in-one
+      version: ${{ needs.check.outputs.package-version }}
+      targets: ${{ needs.check.outputs.targets }}
+      hostkeeper_version: 0.1.317
+      hostkeeper_commit: 30141591c292d8881ce5bc16c9d0b3ba7fcfdca1
+      coordinator_url: ${{ vars.HOSTKEEPER_COORDINATOR_URL }}
+      coordinator_ca: ${{ vars.HOSTKEEPER_COORDINATOR_CA }}
+      audience: tierstore-hostkeeper-desired
+      wait: true
+      max_polls: 180
+      join_tailnet: ${{ vars.HOSTKEEPER_TAILNET_CLIENT_ID != '' }}
+      tailnet_client_id: ${{ vars.HOSTKEEPER_TAILNET_CLIENT_ID }}
+      tailnet_audience: ${{ vars.HOSTKEEPER_TAILNET_AUDIENCE }}
+      tailnet_coordinator: ${{ vars.HOSTKEEPER_TAILNET_COORDINATOR }}
+      tailnet_tag: ${{ vars.HOSTKEEPER_TAILNET_TAG }}
+
+  set-desired-linux-build:
+    needs: [check, set-desired]
+    if: ${{ github.ref == 'refs/heads/main' && vars.TIERSTORE_SETS_DESIRED == 'true' && needs.check.outputs.set == 'true' && needs.set-desired.result == 'success' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: komira-ai/hostkeeper/.github/workflows/set-desired.yml@30141591c292d8881ce5bc16c9d0b3ba7fcfdca1 # v0.1.317
+    with:
+      service: tierstore
+      host_group: linux-build
       version: ${{ needs.check.outputs.package-version }}
       targets: ${{ needs.check.outputs.targets }}
       hostkeeper_version: 0.1.317

@@ -77,16 +77,27 @@ fn block(text: &str, key: &str) -> String {
     out
 }
 
-/// The `wait` input `hostkeeper-desired.yml` passes the client, in each of its two calls.
+/// The `wait` input `hostkeeper-desired.yml` passes the client, the same in each of its calls:
+/// one per host group (`all-in-one`, `linux-build`, `mac-build`), as many as the jobs whose
+/// `uses:` is the client.
 fn wait_input() -> String {
     let text = fs::read_to_string(WORKFLOW).unwrap();
+    let calls = text
+        .lines()
+        .filter(|l| {
+            l.starts_with("    uses: komira-ai/hostkeeper/.github/workflows/set-desired.yml@")
+        })
+        .count();
     let values: Vec<&str> = text
         .lines()
         .filter_map(|l| l.strip_prefix("      wait: "))
         .collect();
-    // One call for the Linux build nodes and one for the Macs: each passes the same `wait`.
-    assert_eq!(values.len(), 2, "one `wait` input per call: {values:?}");
-    assert_eq!(values[0], values[1], "the same `wait` in both calls");
+    assert!(calls > 0, "no job calls the client");
+    assert_eq!(values.len(), calls, "one `wait` input per call: {values:?}");
+    assert!(
+        values.iter().all(|v| *v == values[0]),
+        "the same `wait` in every call: {values:?}"
+    );
     values[0].trim().to_owned()
 }
 

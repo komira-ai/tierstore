@@ -237,18 +237,19 @@ async fn an_abort_follows_the_id_and_the_upload_is_gone() {
     assert_eq!(refused, Err(Error::Reserved(key.to_owned())));
 }
 
-/// Asserts that a hot tier with no room for a part answers `Full` (the S3 front makes it a 503) and
-/// keeps the upload, so that the same part is accepted when there is room, and the upload then
-/// completes in the hot tier: no part is sent to the cold tier.
+/// Asserts that a hot tier with no room for a part answers `SlowDown` ("the hot tier has no room",
+/// the S3 front makes it a 503) and keeps the upload, so that the same part is accepted when there
+/// is room, and the upload then completes in the hot tier: no part is sent to the cold tier.
 #[tokio::test]
 async fn a_part_the_hot_tier_has_no_room_for_is_refused_and_the_upload_goes_on() {
     let rig = Rig::active().await;
     let id = rig.proxy.create_upload("k").await.unwrap();
     let one = part(&rig, "k", &id, 1, "a").await;
     let full = Error::Full("k".to_owned());
-    rig.hot_faults.fail_next_with(Op::UploadPart, full.clone());
+    rig.hot_faults.fail_next_with(Op::UploadPart, full);
     let refused = rig.proxy.upload_part("k", &id, 2, chunks(&["b"])).await;
-    assert_eq!(refused, Err(full));
+    let busy = Error::SlowDown("the hot tier has no room: k".to_owned());
+    assert_eq!(refused, Err(busy));
     let two = part(&rig, "k", &id, 2, "b").await;
     let parts = [(1, one), (2, two)];
     rig.proxy.complete_upload("k", &id, &parts).await.unwrap();
@@ -273,20 +274,21 @@ async fn an_upload_that_began_with_room_goes_on_when_the_usage_reaches_the_budge
     assert_eq!(cold_upload_calls(&rig), [0; 4]);
 }
 
-/// Asserts that a hot tier with no room to make the object at completion answers `Full`, removes
-/// the entry the completion took and leaves the upload open, that the key is free for any other
-/// put meanwhile, and that the same completion is accepted when there is room.
+/// Asserts that a hot tier with no room to make the object at completion answers `SlowDown` ("the
+/// hot tier has no room"), removes the entry the completion took and leaves the upload open, that
+/// the key is free for any other put meanwhile, and that the same completion is accepted when there
+/// is room.
 #[tokio::test]
 async fn a_completion_the_hot_tier_has_no_room_for_is_refused_and_can_be_tried_again() {
     let rig = Rig::active().await;
     let id = rig.proxy.create_upload("k").await.unwrap();
     let one = part(&rig, "k", &id, 1, "a").await;
     let full = Error::Full("k".to_owned());
-    rig.hot_faults
-        .fail_next_with(Op::CompleteUpload, full.clone());
+    rig.hot_faults.fail_next_with(Op::CompleteUpload, full);
     let parts = [(1, one)];
     let refused = rig.proxy.complete_upload("k", &id, &parts).await;
-    assert_eq!(refused, Err(full));
+    let busy = Error::SlowDown("the hot tier has no room: k".to_owned());
+    assert_eq!(refused, Err(busy));
     assert_eq!(rig.shape("k").await, None);
     assert!(!rig.hot_has("k").await && !rig.cold_has("k").await);
     assert_eq!(

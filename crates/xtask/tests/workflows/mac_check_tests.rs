@@ -3,7 +3,7 @@
 //! both macOS paths and its attestation pass, and each way of weakening them that the module
 //! refuses is named by the exact problem.
 
-use super::desired_tests::deploy;
+use super::desired_deploy_tests::deploy;
 use super::lint::{RELEASE_IF, entries, entry, lint, release_problems};
 use super::mac_check::{
     ARGS_RUN, CALL, CALLER, CALLERS, COMMANDS, FILE, JOB, KILL_RUN, caller_problems,
@@ -551,7 +551,11 @@ fn deploy_waits_for_the_linux_suite_alone_and_deploy_mac_for_the_macos_test_alon
     let unheld = in_job(&text, "deploy", needs, "    needs: [deploy-check]\n");
     assert_eq!(
         deploy(&unheld),
-        vec![format!("deploy: needs are [\"deploy-check\"], {wanted}")]
+        vec![
+            format!("deploy: needs are [\"deploy-check\"], {wanted}"),
+            "deploy: `if` reads needs.check-linux, which is not in its needs [\"deploy-check\"]"
+                .to_owned()
+        ]
     );
     for weaker in [
         " }}",
@@ -620,9 +624,11 @@ fn deploy_waits_for_the_linux_suite_alone_and_deploy_mac_for_the_macos_test_alon
     );
     assert_eq!(
         deploy(&after),
-        vec![format!(
-            "deploy-mac: `if` is Some({DEPLOY_IF:?}), not {DEPLOY_MAC_IF}"
-        )]
+        vec![
+            format!("deploy-mac: `if` is Some({DEPLOY_IF:?}), not {DEPLOY_MAC_IF}"),
+            "deploy-mac: `if` reads needs.check-linux, which is not in its needs [\"check-mac\", \"deploy-check\"]"
+                .to_owned()
+        ]
     );
 }
 

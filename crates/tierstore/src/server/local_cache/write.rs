@@ -30,8 +30,8 @@
 //!   also kept on the node (see `keep`).
 //! - **Hot-only put** ([`put_stream_hot_only`](crate::Backend::put_stream_hot_only)): the same
 //!   put, sent to the upstream as its hot-only put, which a proxy answers
-//!   [`Full`](Error::Full) and stores nothing in when its first tier has no room; a write that
-//!   is not to race the other tier's puts (a presigned put) passes through the cache as it is.
+//!   [`SlowDown`](Error::SlowDown) and stores nothing in when its first tier has no room; a write
+//!   that is not to race the other tier's puts (a presigned put) passes through the cache as it is.
 //! - **Multipart** (create, part, complete, abort): passed to the upstream as they are and not
 //!   kept (the first read fills the object). A completion that succeeds drops the cache's entry
 //!   for the key, if it has one. A completion with no condition (S3's `CompleteMultipartUpload`

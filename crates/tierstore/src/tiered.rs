@@ -343,9 +343,9 @@ fn refuse_reserved(key: &str) -> Result<(), Error> {
 ///   last chunk, and the entry becomes pending after that. A body that ends with an error (a
 ///   checksum that does not match, a connection that was cut) leaves no object in either tier and
 ///   no entry. If the hot tier answers [`Error::Full`] after it took some of the body, the bytes
-///   cannot be offered to the cold tier, so the put fails with [`Error::Full`] (the tier is latched
-///   full, and the client's retry goes to the cold tier); if it took none, the cold tier gets the
-///   whole body as for a held put.
+///   cannot be offered to the cold tier, so the put fails with [`Error::SlowDown`] (the tier is
+///   latched full, and the client's retry goes to the cold tier); if it took none, the cold tier
+///   gets the whole body as for a held put.
 /// - **Delete** (`entry_delete.rs`) deletes the object from the cold tier at once and amends,
 ///   claims or creates the entry of the key; a delete that meets a copy in flight (an entry the
 ///   reconciler holds or has sealed) waits for the reconciler's release ([`DeleteWait`]) and is
@@ -370,7 +370,7 @@ fn refuse_reserved(key: &str) -> Result<(), Error> {
 ///   unchanged, so that an id of a release before the prefix names a cold upload. The parts are
 ///   passed on to that tier as they arrive, so the proxy holds no part, in memory or on disk, and
 ///   the uploads are the tiers' own (they outlive the proxy where the tier keeps them). A hot tier
-///   with no room for a part answers [`Error::Full`] and keeps the upload; the part is never moved
+///   with no room for a part answers [`Error::SlowDown`] and keeps the upload; no part is moved
 ///   to the cold tier. The completion is a put on the entry of the key whose object is made, in the
 ///   upload's tier, by that tier's own create-only completion, and so is refused with
 ///   [`Error::AlreadyExists`] where either tier holds the key; one made in the hot tier leaves a
@@ -399,9 +399,17 @@ fn refuse_reserved(key: &str) -> Result<(), Error> {
 /// copy-back. At the budget, or when the hot tier answers a put with [`Error::Full`], puts go
 /// straight to the cold tier, create-only, and the object's data never fails a put for lack of
 /// room in the hot tier. The entry of the key is made in the hot tier first, though: a hot tier
-/// too full to create or update that entry ([`Error::Full`] from it) fails the put before the
-/// cold tier is tried. Reads still use both tiers, and the hot tier is used again once the usage falls (or a
-/// [`ProxyConfig::usage_refresh`] after it said it was full).
+/// too full to create or update that entry ([`Error::Full`] from it) fails the put, with
+/// [`Error::SlowDown`], before the cold tier is tried. Reads still use both tiers, and the hot tier
+/// is used again once the usage falls (or a [`ProxyConfig::usage_refresh`] after it said it was
+/// full).
+///
+/// **No room.** The hot tier makes room on its own, so where the hot tier's [`Error::Full`] ends a
+/// write (a presigned put, a part or a completion of a hot upload, a put whose body the hot tier
+/// had begun to take, a write on a marker, the entry or the marker of a put or a delete), the proxy
+/// answers [`Error::SlowDown`], which a client retries after a moment (the S3 front's 503
+/// `SlowDown` with `Retry-After`). Where the cold tier has no room for a write sent to it, its
+/// [`Error::Full`] is the answer: the store itself is full (the S3 front's 507).
 ///
 /// **Known limits.**
 ///
@@ -687,10 +695,12 @@ impl Inner {
 
     /// Deletes the object on the entry of its key (see `entry_delete.rs`) under the format
     /// `active`, and on the marker of its key (see `marks_delete.rs`) under `active-marks`: refused
-    /// with [`Error::Unavailable`] while writes are paused or the format is neither.
+    /// with [`Error::Unavailable`] while writes are paused or the format is neither. What a delete
+    /// writes (the entry, the marker) is in the hot tier, so a store with no room for it is
+    /// [`Error::SlowDown`] (`entry_put::hot_full`).
     async fn delete_object(self: &Arc<Self>, key: &str) -> Result<(), Error> {
         let (route, writing) = self.route_write(key).await?;
-        match route {
+        let deleted = match route {
             WriteRoute::Entries => {
                 let _writing = writing;
                 self.delete_on_entry(key).await
@@ -699,7 +709,8 @@ impl Inner {
                 self.delete_on_marker(Arc::clone(markers), key, writing)
                     .await
             }
-        }
+        };
+        deleted.map_err(entry_put::hot_full)
     }
 }
 

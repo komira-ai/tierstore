@@ -302,7 +302,8 @@ async fn the_digests_of_a_put_go_to_the_upstream() {
 
 /// Asserts the reasons the front counts a failed streamed put under: a body that stops coming is
 /// `timeout`, one cut `incomplete`, a refused digest `bad_digest`, a body over the limit
-/// `too_large`, a server taking all it may `busy`, a key that exists `exists`, a store that failed
+/// `too_large`, a server taking all it may `busy`, a store with no room `full`, a key that exists
+/// `exists`, a store that failed
 /// `upstream`, and any other refusal `other`.
 #[test]
 fn a_failed_put_counts_under_the_reason_of_its_answer() {
@@ -315,6 +316,7 @@ fn a_failed_put_counts_under_the_reason_of_its_answer() {
         ("InvalidDigest", PutFailure::BadDigest),
         ("EntityTooLarge", PutFailure::TooLarge),
         ("SlowDown", PutFailure::Busy),
+        ("XMinioStorageFull", PutFailure::Full),
         ("PreconditionFailed", PutFailure::Exists),
         ("ServiceUnavailable", PutFailure::Upstream),
         ("InternalError", PutFailure::Upstream),

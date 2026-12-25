@@ -271,6 +271,20 @@ async fn an_if_match_put_whose_lock_grew_too_old_replaces_nothing() {
     assert_eq!(rig.marker("k").await.unwrap().st, MarkerState::Dirty);
 }
 
+/// Asserts that an `If-Match` put whose replace under the lock the hot tier refuses with `Full` is
+/// `SlowDown` ("the hot tier has no room", a 503 at the S3 front), not a full store's 507, and
+/// that the key keeps its object. Catches: the hot tier's fullness passed to the client as `Full`.
+#[tokio::test]
+async fn an_if_match_put_the_hot_tier_has_no_room_for_is_slow_down_and_keeps_the_object() {
+    let (rig, old) = holding_old().await;
+    let full = Error::Full("k".to_owned());
+    rig.hot_faults.fail_next_on(Op::PutIfMatch, "k", full);
+    let busy = Error::SlowDown("the hot tier has no room: k".to_owned());
+    assert_eq!(swap(&rig, "new", &old).await, Err(busy));
+    settle().await;
+    assert_eq!(rig.hot_text("k").await.as_deref(), Some("old"));
+}
+
 /// Asserts that an `If-Match` put of a key no tier holds is 404, one on a token the key does not
 /// hold is 412, and that neither takes a lock or writes: hot was asked one HEAD each and nothing
 /// else, the marks bucket only read, and the key keeps its object.

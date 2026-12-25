@@ -10,9 +10,9 @@
 | `artifacts.yml` | pull request (linux-x86_64 only), push to `main`; by hand | builds `tierstore` (`--features server`) for linux-x86_64, linux-arm64 and macos-arm64, each on a GitHub-hosted runner of its platform, packages it with its SBOM and as a hostkeeper package (and, for the Homebrew tap and apt, as a tap-named tarball and, on Linux, a Debian package and an RPM package), builds the macOS program of the release's black-box test as a tarball of its own (see "The Mac check"), writes the release index of the hostkeeper packages, makes `SHA256SUMS`. A pull request runs on Linux x86_64 alone: for it only the linux-x86_64 job runs, and the sums cover its files. The other platforms are built on a push to `main` and by hand: the linux-arm64 and macos-arm64 jobs build, package, run the binary, unpack the hostkeeper package and, on macOS, check the code signature; they run no test of the workspace (`beta.yml` does, below). `sums` waits for them, so their files are summed, signed and released only when they pass. A push to `main` builds every platform, and a run by hand (`gh workflow run artifacts.yml --ref <branch>`) builds and sums every platform of a branch and signs nothing. On a push to `main` it also builds the macOS installer unsigned and signs it with the Developer ID Installer identity (`sign-pkg`, then `check-pkg`; see "The macOS installer"), and signs (build provenance and SBOM attestations); the checks of what it signed are made by `release.yml`'s `verify`, before anything is tagged. The Linux binaries are linked against glibc 2.28 by `cargo zigbuild`, not against the runner's glibc, and each Linux job fails when the binary asks for a newer `GLIBC_` symbol version (see "The glibc floor of the Linux binaries"). On a push to `main` once the variable `MACOS_PACKAGE_ON_FARM` is `true`, the macOS files are made on a Mac of the build farm instead (`macos-arm64-farm`, which calls `macos-farm.yml`), and the hosted macOS job is skipped. |
 | `macos-farm.yml` | called by `artifacts.yml` alone (`workflow_call`) | the macOS job of `artifacts.yml` on a farm Mac: from a hosted Linux runner joined to the farm's network, `cargo xtask mac-farm` runs `cargo xtask release macos-assets` (the hosted job's steps, in order) as one remote action and brings back `dist/` and `pkg/`, which it uploads as the hosted job does. See [docs/mac-farm.md](mac-farm.md). |
 | `mac-check.yml` | called by `release.yml` alone (`workflow_call`, inputs `check`, `tag` and `commit`) | a black-box test of the release on the farm, by `check`: `mac`, the test of the release's macOS build on a farm Mac (the Buck2 target `//crates/tierstore-blackbox:released_macos_arm64`, which `deploy-mac` waits for; see [docs/mac-farm.md](mac-farm.md)), or `examples`, the examples of `examples/` on a clean install of the release (`//crates/tierstore-blackbox:examples_linux_x86_64` and `:examples_macos_arm64`, which `promote-check` waits for; see The examples on a clean install), or `linux`, the black-box suite of the release's `.deb` on the farm's Linux workers (the tests of `crates/tierstore-blackbox` that take the release's package, which `deploy` waits for; see "The release's gate" in [crates/tierstore-blackbox/README.md](../crates/tierstore-blackbox/README.md)). Through komira's buck2-farm action it runs the targets with the release's own files, given by their URLs on the published release, their SHA-256 and sizes (`cargo xtask release mac-check-args`), and the farm's Mac worker properties. |
-| `release.yml` | when `ci`, `artifacts` or `beta` finishes on a push to `main` (automatic, see Releases); by hand | `plan` decides which commit of `main` is released and as which tag (the newest whose build recorded that version); `verify` and `publish` attach the files that commit's push built and signed to a GitHub release, after checking them again; the release then goes through four stages (see The order of a release): `testing-upload`, `formula` and the `testing-apt-*` jobs publish it to testing, `check-apt`, `check-brew` and `check-install-sh` install it from there, `check-examples` runs the examples on a clean install of it on the farm (`mac-check.yml`), `farm-check`, `farm` and `soak` put it on the lab through hostkeeper when the lab is switched on (`TIERSTORE_LAB_INSTALL`) and configured, and `promote-check` then lets `promote-latest`, `tap` and the `stable-apt-*` jobs make it public. The deploy is not among these stages: `deploy-check`, then `deploy` (host group `all-in-one`) and `deploy-mac` (host group `mac-build`), set the release on the hostkeeper coordinator as soon as the suite `testing` lists it, beside the install checks and the lab, and none of them holds it, but that `deploy` also waits for `check-linux`, the black-box suite of the release's `.deb` on the farm, and sets the build nodes only when it passed, and `deploy-mac` for `check-mac`, the black-box test of the macOS build on a farm Mac (both `mac-check.yml`), and sets the Macs only when it passed (see The order of a release). Its last job, `red`, keeps the issue `RELEASE-RED: tierstore release` (see RELEASE-RED issues). Builds nothing of tierstore. |
+| `release.yml` | when `ci`, `artifacts` or `beta` finishes on a push to `main` (automatic, see Releases); by hand | `plan` decides which commit of `main` is released and as which tag (the newest whose build recorded that version); `verify` and `publish` attach the files that commit's push built and signed to a GitHub release, after checking them again; the release then goes through four stages (see The order of a release): `testing-upload`, `formula` and the `testing-apt-*` jobs publish it to testing, `check-apt`, `check-brew` and `check-install-sh` install it from there, `check-examples` runs the examples on a clean install of it on the farm (`mac-check.yml`), `farm-check`, `farm` and `soak` put it on the lab through hostkeeper when the lab is switched on (`TIERSTORE_LAB_INSTALL`) and configured, and `promote-check` then lets `promote-latest`, `tap` and the `stable-apt-*` jobs make it public. The deploy is not among these stages: `deploy-check`, then `deploy` (host group `all-in-one`), `deploy-linux-build` (host group `linux-build`, after `deploy`) and `deploy-mac` (host group `mac-build`), set the release on the hostkeeper coordinator as soon as the suite `testing` lists it, beside the install checks and the lab, and none of them holds it, but that `deploy` also waits for `check-linux`, the black-box suite of the release's `.deb` on the farm, and sets the build nodes only when it passed (and `deploy-linux-build` runs only once `deploy` succeeded), and `deploy-mac` for `check-mac`, the black-box test of the macOS build on a farm Mac (both `mac-check.yml`), and sets the Macs only when it passed (see The order of a release). Its last job, `red`, keeps the issue `RELEASE-RED: tierstore release` (see RELEASE-RED issues). Builds nothing of tierstore. |
 | `beta.yml` | push to `main`; by hand; main's merge queue (`beta-linux-arm64` alone); a pull request skips both jobs | runs every test of the workspace (`cargo test --locked --workspace --features tierstore/s3 --no-fail-fast`) on linux-arm64 (`ubuntu-24.04-arm`, job `beta-linux-arm64`) and macos-arm64 (`macos-15`, job `beta-macos-arm64`; the update hook's launchd steps and the macOS packaging are among the tests). `beta-linux-arm64` is a required check of the merge queue (see Merging into main), so a pull request lands only when it passed on the commit the queue built; a pull request starts the workflow only so that it reports it, as skipped. `beta-macos-arm64` runs after the merge alone, on a push to `main` and by hand: no check of a pull request or of the merge queue runs on macOS, so a macOS failure is first seen in the push run of the commit that merged, where it holds that commit's release and opens the issue below. A release waits for it: the release plan reads `ci.yml`, `artifacts.yml` and the push run of this workflow, so a commit whose run failed is passed over (see Releases); a run by hand is not a push run and counts for nothing. Its last job, `red` (on `main` only), keeps the issue `RELEASE-RED: tierstore beta` (see RELEASE-RED issues). One concurrency group per commit, never cancelled. |
-| `hostkeeper-desired.yml` | by hand from `main` only (input `version`) | sets the desired version of tierstore on the hostkeeper coordinator to the published release given, a rollback or a set again, by its apt targets (the testing `.deb` of each Linux platform) for the Linux build nodes and by its apt targets plus the signed macOS installer for the Macs (host group `mac-build`), and waits for each fleet to converge on it. No run of `release.yml` starts it: `release.yml` sets each new release itself (the deploy). Skipped while the repository variable `TIERSTORE_SETS_DESIRED` is not `true`. See [Setting the desired version on the hostkeeper coordinator](#setting-the-desired-version-on-the-hostkeeper-coordinator). |
+| `hostkeeper-desired.yml` | by hand from `main` only (input `version`) | sets the desired version of tierstore on the hostkeeper coordinator to the published release given, a rollback or a set again, by its apt targets (the testing `.deb` of each Linux platform) for the Linux build nodes (host groups `all-in-one`, then `linux-build`) and by its apt targets plus the signed macOS installer for the Macs (host group `mac-build`), and waits for each fleet to converge on it. No run of `release.yml` starts it: `release.yml` sets each new release itself (the deploy). Skipped while the repository variable `TIERSTORE_SETS_DESIRED` is not `true`. See [Setting the desired version on the hostkeeper coordinator](#setting-the-desired-version-on-the-hostkeeper-coordinator). |
 
 Every workflow is held to the same rules by `crates/xtask/tests/workflows`: every `uses:` is a
 40-digit commit SHA with a version comment, `permissions: {}` at the top, no
@@ -504,22 +504,25 @@ section 5). Nobody approves a step.
    **The deploy** does not wait for the stages below. As soon as the suite `testing` lists the
    release (the plan and the three `testing-apt-write` attempts are done), `deploy-check` runs
    `cargo xtask release desired --skip-superseded --min-hostkeeper 0.1.225` with the macOS
-   installer, and `deploy` (host group `all-in-one`) and `deploy-mac` (host group `mac-build`) call
-   hostkeeper's `set-desired.yml` at the same pin, audience and inputs as `hostkeeper-desired.yml`,
-   waiting for the fleet to converge (see Setting the desired version on the hostkeeper
-   coordinator). The deploy runs beside the install checks, the lab and the promotion, and none
-   of them holds it. Two black-box tests on the farm (`mac-check.yml`) each hold one part of it:
-   `deploy`, which sends the build nodes the release, also needs `check-linux`, which runs the
-   black-box suite of the release's `.deb` on the farm's Linux workers (see "The release's gate"
-   in `crates/tierstore-blackbox/README.md`), and runs only when `check-linux` succeeded; and
-   `deploy-mac` also needs `check-mac`, which runs the black-box test of the release's macOS build
-   on a farm Mac (see "The Mac check"), and runs only when `check-mac` succeeded. So a failed,
-   cancelled or skipped test sends its hosts nothing; neither deploy waits for the other's test,
-   nothing else waits for either, and `red` reports a failed test. It runs only when `TIERSTORE_SETS_DESIRED` is `true`. A release older than the
-   newest one published is not set (`--skip-superseded`: `set` is false), so a run that is late
-   never moves the fleet back. The fleet may therefore be on a release that a later stage then
-   fails: that is not undone, and the failure is reported by the issue `RELEASE-RED: tierstore
-   release` (see RELEASE-RED issues); the fix is a new release.
+   installer, and `deploy` (host group `all-in-one`), `deploy-linux-build` (host group
+   `linux-build`, the Linux build servers, which run every Linux job) and `deploy-mac` (host group
+   `mac-build`) call hostkeeper's `set-desired.yml` at the same pin, audience and inputs as
+   `hostkeeper-desired.yml`, waiting for the fleet to converge (see Setting the desired version on
+   the hostkeeper coordinator). The deploy runs beside the install checks, the lab and the
+   promotion, and none of them holds it. Two black-box tests on the farm (`mac-check.yml`) each hold
+   one part of it: `deploy`, which sends the build nodes the release, also needs `check-linux`,
+   which runs the black-box suite of the release's `.deb` on the farm's Linux workers (see "The
+   release's gate" in `crates/tierstore-blackbox/README.md`), and runs only when `check-linux`
+   succeeded; and `deploy-mac` also needs `check-mac`, which runs the black-box test of the
+   release's macOS build on a farm Mac (see "The Mac check"), and runs only when `check-mac`
+   succeeded. `deploy-linux-build` needs `deploy` and runs only when `deploy` succeeded, so
+   `check-linux` holds it too. So a failed, cancelled or skipped test sends its hosts nothing;
+   `deploy` and `deploy-mac` do not wait for each other's test, nothing else waits for either, and
+   `red` reports a failed test. It runs only when `TIERSTORE_SETS_DESIRED` is `true`. A release
+   older than the newest one published is not set (`--skip-superseded`: `set` is false), so a run
+   that is late never moves the fleet back. The fleet may therefore be on a release that a later
+   stage then fails: that is not undone, and the failure is reported by the issue `RELEASE-RED:
+   tierstore release` (see RELEASE-RED issues); the fix is a new release.
 3. **The lab**, through hostkeeper. `farm-check` holds the gate. The stage runs only when the
    repository variable `TIERSTORE_LAB_INSTALL` is exactly `true`, whatever the hostkeeper variables
    are (the deploy reads the same coordinator variables, and the hand-off here waits
@@ -866,13 +869,13 @@ installer (the host's repository entry `komira-testing`).
 `release.yml` sets that version for each release it makes (the deploy, see The order of a
 release), and `hostkeeper-desired.yml` sets it by hand:
 
-- in `release.yml`, `deploy-check`, `deploy` and `deploy-mac` run as soon as the suite `testing`
-  lists the release, beside the install checks, the lab and the promotion, which never hold them;
-  `deploy` alone also waits for `check-linux`, the black-box suite of the release's `.deb`, and
-  `deploy-mac` alone for `check-mac`, the black-box test of the macOS build (see "The Mac
-  check"). `--skip-superseded` leaves a release older than the newest published one unset. A failure of a
-  later stage opens or comments on the issue `RELEASE-RED: tierstore release`; the fleet stays on
-  the version set;
+- in `release.yml`, `deploy-check`, `deploy`, `deploy-linux-build` and `deploy-mac` run as soon as
+  the suite `testing` lists the release, beside the install checks, the lab and the promotion, which
+  never hold them; `deploy` alone also waits for `check-linux`, the black-box suite of the release's
+  `.deb` (and `deploy-linux-build` for `deploy`), and `deploy-mac` alone for `check-mac`, the
+  black-box test of the macOS build (see "The Mac check"). `--skip-superseded` leaves a release
+  older than the newest published one unset. A failure of a later stage opens or comments on the
+  issue `RELEASE-RED: tierstore release`; the fleet stays on the version set;
 - `hostkeeper-desired.yml`, by hand from `main` ("Run workflow"), with a released version
   `X.Y.Z`, an older one included (a rollback, or a set again). No run of `release.yml` starts it.
 
@@ -896,38 +899,43 @@ host that runs tierstore from apt `installer_dropped`. No release index is sent.
 
 The coordinator keeps **one release per version**, whatever the host group, and refuses the same
 version set again with other targets (`release_exists`); the same targets set again are taken. So
-the Linux build nodes' call and the Macs' call send the one `targets` output, each host is ordered
-its own platform's list and ignores the others. The lab stage, off while `TIERSTORE_LAB_INSTALL`
-is not `true`, sends the same `targets` (`release desired --macos-pkg`, through its older pinned
-client, which passes the targets through as they are), so whichever of the lab and the deploy sets
-a version first, the other is taken.
+the Linux build nodes' calls (`all-in-one`, `linux-build`) and the Macs' call send the one `targets`
+output, each host is ordered its own platform's list and ignores the others. The lab stage, off
+while `TIERSTORE_LAB_INSTALL` is not `true`, sends the same `targets` (`release desired
+--macos-pkg`, through its older pinned client, which passes the targets through as they are), so
+whichever of the lab and the deploy sets a version first, the other is taken.
 
-In `hostkeeper-desired.yml` the `set-desired` job (host group `all-in-one`) and, beside it, `set-desired-mac` (host group
-`mac-build`, with the same targets) then call; `deploy` and `deploy-mac` of `release.yml` do the same with the same inputs. They call hostkeeper's CI client (`set-desired.yml` of
-komira-ai/hostkeeper, pinned to v0.1.317, whose hkctl sends the targets as they are, the `apt`
-entries included; the call names the host group `all-in-one`, the Linux build nodes, so the version
-is one deployment to that group and the wait is on that group alone, and the coordinator's
-allow-list entry for this repository must admit that group), which proves that hostkeeper release,
-joins the runner to the tailnet (the
-coordinator's private listener is on the tailnet only), sets the version with the job's OIDC
-token, naming the release by its targets alone, and **waits for the fleet**: one call the
-coordinator holds for at most half an hour (`max_polls: 180`, the most the client takes). The job
-is green only when the coordinator reports the service converged on the version. A version no host
-can be ordered (every host `installer_dropped` or `no_build_for_host`) never converges, so the job
-ends red with `reason` `not_converged`, not green with `not_waited`; a roll still going after half
-an hour, a halt (`halted`) and a newer version set meanwhile (`superseded`) end it red too. The
-roll goes on whatever the job says: `hkctl releases status --service tierstore` shows each host and
-why it is not ordered.
+In `hostkeeper-desired.yml` the `set-desired` job (host group `all-in-one`), after it
+`set-desired-linux-build` (host group `linux-build`, once `set-desired` succeeded) and, beside them,
+`set-desired-mac` (host group `mac-build`), all with the same targets, then call; `deploy`,
+`deploy-linux-build` and `deploy-mac` of `release.yml` do the same with the same inputs. They call
+hostkeeper's CI client (`set-desired.yml` of komira-ai/hostkeeper, pinned to v0.1.317, whose hkctl
+sends the targets as they are, the `apt` entries included; each call names its host group, so the
+version is one deployment to that group and the wait is on that group alone, and the coordinator's
+allow-list entry for this repository must admit it: an entry that names no `host_groups` admits
+every group that lists tierstore, one that names them must list `all-in-one`, `linux-build` and
+`mac-build`), which proves that hostkeeper release, joins the runner to the tailnet (the
+coordinator's private listener is on the tailnet only), sets the version with the job's OIDC token,
+naming the release by its targets alone, and **waits for the fleet**: one call the coordinator holds
+for at most half an hour (`max_polls: 180`, the most the client takes). The job is green only when
+the coordinator reports the service converged on the version. A version no host can be ordered
+(every host `installer_dropped` or `no_build_for_host`) never converges, so the job ends red with
+`reason` `not_converged`, not green with `not_waited`; a roll still going after half an hour, a halt
+(`halted`) and a newer version set meanwhile (`superseded`) end it red too. The roll goes on
+whatever the job says: `hkctl releases status --service tierstore` shows each host and why it is not
+ordered.
 
 A halt stands on the coordinator until an operator lifts it. When a host reports a halt of a
 version (its update hook halted, or its rollback failed), the coordinator halts the service in the
 host's group. Setting a newer version does not clear that halt; it narrows it: every other host is
 ordered the new version, the host that reported it stays held, and the convergence stays `halted`
 (komira-ai/hostkeeper, `docs/operations/holds-and-force.md`). So the release that carries the fix
-for that halt is set, but its `deploy` and `deploy-mac` jobs end red within a second of the set
-with `the version X.Y.Z of tierstore is set; the wait ended with halted`. This is not a fault of
-the release, and no change in this repository mends it. A re-run before the halt is lifted ends
-red the same way. The operator steps, once the fixed version is set:
+for that halt is set, but the job of the halted group (`deploy`, `deploy-linux-build` or
+`deploy-mac`) ends red within a second of the set (and when that is `deploy`, `deploy-linux-build`,
+which waits for it, is skipped and the Linux build servers are not sent the release) with `the
+version X.Y.Z of tierstore is set; the wait ended with halted`. This is not a fault of the release,
+and no change in this repository mends it. A re-run before the halt is lifted ends red the same way.
+The operator steps, once the fixed version is set:
 
 1. `hk releases status --service tierstore` shows the halt, the version it was reported at, and
    the host that holds it.

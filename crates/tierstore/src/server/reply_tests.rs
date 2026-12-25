@@ -64,7 +64,8 @@ fn check(error: Error, status: u16, code: &str, fixed: Option<&str>) {
 }
 
 /// Asserts the status and the S3 code of each failure of the store: a key that is not there,
-/// one that is, a condition that does not hold, no room, a reserved key, a part a completion
+/// one that is, a condition that does not hold, no room (507 with MinIO's code for a full drive),
+/// a busy key, a reserved key, a part a completion
 /// names wrongly, a body that is not its digest, an object too large, a call the store does not
 /// do, a store that does not answer, an upstream that refused this server's key (the server's
 /// failure, not the client's: no 403, and the store's own answer goes to the log only), and any
@@ -88,15 +89,15 @@ fn each_failure_of_the_store_has_its_status_and_code() {
     );
     check(
         Error::Full(k()),
-        503,
-        "SlowDown",
-        Some("The store has no room for this request."),
+        507,
+        "XMinioStorageFull",
+        Some("The store has no room for this request; delete objects to make room."),
     );
     check(
         Error::SlowDown(k()),
         503,
         "SlowDown",
-        Some("The key is being changed by another request; retry."),
+        Some("The store cannot take this request now; retry."),
     );
     check(Error::Reserved(k()), 403, "AccessDenied", None);
     check(Error::InvalidKey(k()), 400, "KeyTooLongError", None);
@@ -144,6 +145,22 @@ fn a_busy_key_is_answered_slowdown_with_retry_after() {
     let sent = failed.into_answer("/b/k", "ID");
     assert_eq!(sent.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(sent.headers()["retry-after"], "1");
+}
+
+/// Asserts that a store with no room is answered 507 `XMinioStorageFull` without `Retry-After`
+/// (a retry succeeds only once room is made, so it is no throttle), with the store's own text for
+/// the log only. Catches a full store answered as the
+/// retryable 503 `SlowDown`, which a client that makes room when the store is full never sees.
+#[test]
+fn a_full_store_is_answered_507_without_retry_after() {
+    let failed = S3Error::from(Error::Full("no writable volumes".to_owned()));
+    assert_eq!(
+        failed.detail(),
+        Some("backend is full: no writable volumes")
+    );
+    let sent = failed.into_answer("/b/k", "ID");
+    assert_eq!(sent.status(), StatusCode::INSUFFICIENT_STORAGE);
+    assert!(sent.headers().get("retry-after").is_none());
 }
 
 /// Asserts that a write the outbox refuses is answered `SlowDown` (503) with `Retry-After: 1`,

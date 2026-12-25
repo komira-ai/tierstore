@@ -625,6 +625,10 @@ fn rooted(host: &Host, script: &str) -> String {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the RPM scriptlets run on Linux alone, with its sh and tools"
+)]
 fn post_makes_the_config_directory_only_where_nothing_is_and_starts_nothing() {
     // Catches: a %post that does not make /etc/tierstore (root, group tierstore, 0750) on a host
     // that has none, one that changes a host's /etc/tierstore or a file in it on an install or an
@@ -673,6 +677,10 @@ fn post_makes_the_config_directory_only_where_nothing_is_and_starts_nothing() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the RPM scriptlets run on Linux alone, with its sh and tools"
+)]
 fn postun_reloads_systemd_only_when_the_last_version_goes_and_leaves_the_host_files() {
     // Catches: a %postun that reloads on an upgrade (an argument above 0), deletes the host's
     // /etc/tierstore, or calls systemctl with no systemd.

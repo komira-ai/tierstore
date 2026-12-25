@@ -252,6 +252,34 @@ async fn a_cold_landing_whose_hot_delete_fails_is_503_and_dirty_and_never_acknow
     assert_eq!(rig.cold_text("k").await.as_deref(), Some("new"));
 }
 
+/// Asserts that, in a cold landing, no room in the hot tier and no room in the cold tier are told
+/// apart: a hot DELETE refused with `Full` is `SlowDown` (503), the lock released as `DIRTY` with
+/// the hot object kept, and a cold write refused with `Full` is the store's `Full` (507), with the
+/// hot object kept. Catches: either tier's fullness answered as the other's.
+#[tokio::test]
+async fn a_cold_landing_tells_a_full_hot_tier_from_a_full_cold_tier() {
+    let rig = landing().await;
+    rig.seed_hot("k", "old").await;
+    rig.hot_faults
+        .fail_next_with(Op::Delete, Error::Full("k".to_owned()));
+    let put = rig.proxy.land_in_cold("k", held("new")).await;
+    settle().await;
+    let busy = Error::SlowDown("the hot tier has no room: k".to_owned());
+    assert_eq!(put, Err(busy));
+    assert_eq!(rig.shape("k").await, dirty());
+    assert_eq!(rig.hot_text("k").await.as_deref(), Some("old"));
+
+    let rig = landing().await;
+    rig.seed_hot("k", "old").await;
+    let full = Error::Full("k".to_owned());
+    rig.cold_faults.fail_next_with(Op::Put, full.clone());
+    let put = rig.proxy.land_in_cold("k", held("new")).await;
+    settle().await;
+    assert_eq!(put, Err(full));
+    assert_eq!(rig.hot_text("k").await.as_deref(), Some("old"));
+    assert_eq!(rig.cold_text("k").await, None);
+}
+
 /// Asserts that a hot HEAD under the lock that fails answers 503 and releases the lock as `DIRTY`.
 #[tokio::test]
 async fn a_cold_landing_whose_hot_head_fails_is_unavailable_and_dirty() {

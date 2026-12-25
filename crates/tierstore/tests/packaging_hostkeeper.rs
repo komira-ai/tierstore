@@ -673,9 +673,12 @@ fn the_unit_grants_cap_sys_admin_and_no_other() {
 /// (docs/design/one-service.md section 1.4), each with its value: the device and the system calls
 /// of the mount, the descriptor store that keeps it across a restart, the restart wait (2 s,
 /// growing to 60 s) and no start limit, so that a mount without a server comes back fast, the
-/// runtime directories of the file system's state and of the mount point's parent, and the
-/// account, privilege, memory, umask and file limits. It would catch one of them dropped or changed, with which the one process cannot make
-/// the mount or loses it at a restart.
+/// runtime directories of the file system's state and of the mount point's parent, the account,
+/// privilege, memory, umask and file limits, and a start that is done once the process says
+/// `READY=1` (`Type=notify`, heard from the main process alone, with no bound that kills a slow
+/// open of the cache). It would catch one of them dropped or changed, with which the one process
+/// cannot make the mount or loses it at a restart, or a unit ordered after an instance starts
+/// before its mount is there.
 #[test]
 fn the_template_has_what_the_one_process_needs_to_make_and_keep_the_mount() {
     let template = read(TEMPLATE);
@@ -706,6 +709,9 @@ fn the_template_has_what_the_one_process_needs_to_make_and_keep_the_mount() {
         ("LockPersonality", "yes"),
         ("RestrictRealtime", "yes"),
         ("LimitNOFILE", "1048576"),
+        ("Type", "notify"),
+        ("NotifyAccess", "main"),
+        ("TimeoutStartSec", "infinity"),
     ] {
         assert_eq!(value(&template, key), want, "{key}");
     }

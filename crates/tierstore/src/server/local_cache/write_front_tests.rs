@@ -301,10 +301,11 @@ async fn a_body_that_does_not_hash_to_its_name_is_400_bad_digest() {
 
 /// Asserts how the refusals of the upstream reach the client, for a put whose HEAD found nothing:
 /// a conditional put it refuses because another writer was first is 412 `PreconditionFailed`; a
-/// full upstream (507 in S3) is 503 `SlowDown` with `Retry-After`; an upstream that does not
-/// answer is 503 `ServiceUnavailable`. In each the object is not stored and the stage directory is empty.
+/// full upstream (507 in S3) is 507 `XMinioStorageFull` without `Retry-After`, so a client that
+/// makes room when the store is full learns it is; an upstream that does not answer is 503
+/// `ServiceUnavailable`. In each the object is not stored and the stage directory is empty.
 #[tokio::test]
-async fn the_refusals_of_the_upstream_reach_the_client_as_412_and_503() {
+async fn the_refusals_of_the_upstream_reach_the_client_as_412_507_and_503() {
     let front = Front::new("tscache-wfront-refusals", true);
     let key = "cas/b/refused";
     let cases = [
@@ -313,7 +314,7 @@ async fn the_refusals_of_the_upstream_reach_the_client_as_412_and_503() {
             412,
             "PreconditionFailed",
         ),
-        (Error::Full("507".to_owned()), 503, "SlowDown"),
+        (Error::Full("507".to_owned()), 507, "XMinioStorageFull"),
         (
             Error::Unavailable("503".to_owned()),
             503,
@@ -326,9 +327,7 @@ async fn the_refusals_of_the_upstream_reach_the_client_as_412_and_503() {
             .full("PUT", key, &[("if-none-match", "*")], b"body")
             .await;
         assert_eq!(denied(&reply), (status, code.to_owned()), "{code}");
-        if code == "SlowDown" {
-            assert_eq!(reply.header("retry-after"), "1");
-        }
+        assert_eq!(reply.header("retry-after"), "", "{code}");
         assert!(!front.upstream_holds(key).await, "{code}");
         assert_eq!(front.rig.staged_files(), 0, "{code}");
     }

@@ -24,7 +24,11 @@ use crate::server::build_info::VERSION as BUILD_VERSION;
 pub(super) const SYSTEMCTL_PROGRAM: &str = super::machine::SYSTEMCTL_PROGRAM;
 /// Where macOS has `launchctl`.
 pub(super) const LAUNCHCTL_PROGRAM: &str = super::machine::LAUNCHCTL_PROGRAM;
-/// The longest `systemctl start` may run.
+/// The longest the hook waits for `systemctl start`, which returns once the instance said
+/// `READY=1` (the unit is `Type=notify`). A start still `activating` then goes on and is a start
+/// begun (`SystemdUnits::start`): the steps that wait for the release to serve look at it for up to
+/// `READY_ATTEMPTS` looks, which bound the start itself, as they did when the unit was
+/// `Type=simple` and this returned once the process ran.
 pub(super) const START_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// The longest `systemctl stop` may run: it returns when the drain is over.

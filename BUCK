@@ -69,6 +69,14 @@ _READ_BY_CRATES = [
     for path in _READ_BY_CRATES
 ]
 
+# Read by a test of a Mojo package of src/ (its BUCK file's `test_data`), exported by reference like the files above.
+export_file(
+    name = "docs/stored-formats.md",
+    src = "docs/stored-formats.md",
+    mode = "reference",
+    visibility = ["PUBLIC"],
+)
+
 # The Mojo packages of src/ (docs/design/mojo-tierstore.md, section 2.3), which the farm lane builds beside
 # `:ci` (.github/workflows/farm.yml). Building a package runs its tests and its README's examples first,
 # and the package exists only when they all pass. One line per package, sorted.

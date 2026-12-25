@@ -418,7 +418,12 @@ impl From<Error> for S3Error {
                 (StatusCode::PRECONDITION_FAILED, "PreconditionFailed")
             }
             Error::Conflict(_) => (StatusCode::CONFLICT, "ConditionalRequestConflict"),
-            Error::Full(_) | Error::SlowDown(_) => (StatusCode::SERVICE_UNAVAILABLE, "SlowDown"),
+            // No room in the store: 507 with MinIO's code for a full drive, which S3 clients that
+            // make room when the store is full look for. Not a throttle, so no `Retry-After`: a
+            // retry succeeds only once room is made. A tier of a proxy that fills and empties on
+            // its own (the hot tier) is answered `SlowDown` by the proxy instead.
+            Error::Full(_) => (StatusCode::INSUFFICIENT_STORAGE, "XMinioStorageFull"),
+            Error::SlowDown(_) => (StatusCode::SERVICE_UNAVAILABLE, "SlowDown"),
             Error::Reserved(_) => (StatusCode::FORBIDDEN, "AccessDenied"),
             Error::InvalidKey(_) => (StatusCode::BAD_REQUEST, "KeyTooLongError"),
             Error::InvalidSegment(_) => (StatusCode::BAD_REQUEST, "InvalidArgument"),
@@ -434,8 +439,10 @@ impl From<Error> for S3Error {
             }
         };
         let generic = match &error {
-            Error::Full(_) => Some("The store has no room for this request."),
-            Error::SlowDown(_) => Some("The key is being changed by another request; retry."),
+            Error::Full(_) => {
+                Some("The store has no room for this request; delete objects to make room.")
+            }
+            Error::SlowDown(_) => Some("The store cannot take this request now; retry."),
             Error::Unsupported(_) => Some("The store does not do this call."),
             Error::Unavailable(_) => Some("The store did not answer."),
             Error::Denied(_) => Some("The upstream store refused this server's request."),
@@ -450,7 +457,7 @@ impl From<Error> for S3Error {
             }
             None => Self::new(status, code, error.to_string()),
         };
-        if matches!(error, Error::Full(_) | Error::SlowDown(_)) {
+        if matches!(error, Error::SlowDown(_)) {
             refusal.headers.push(("retry-after", "1".to_owned()));
         }
         refusal

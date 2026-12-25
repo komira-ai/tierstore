@@ -33,6 +33,8 @@ mod keys;
 mod listeners;
 mod marks_if_match;
 mod marks_put;
+#[cfg(target_os = "linux")]
+mod notify;
 mod object_store_client;
 mod process_metrics;
 mod raw;
@@ -45,3 +47,4 @@ mod start_check;
 mod start_turn;
 mod support;
 mod unit_precheck;
+mod upstream_full;

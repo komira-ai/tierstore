@@ -31,6 +31,10 @@ const STUB_GETENT: &str =
 /// systemd running or not and the group `tierstore` there or not, and stand-ins of the programs
 /// the scripts call (`systemd-sysusers`, `getent`, `chgrp`, `systemctl`) first on `PATH`, which
 /// record each call. `mkdir` and the shell are the system's.
+///
+/// The scripts run on Linux alone, so a test that runs one on a host is ignored on other systems
+/// (`#[cfg_attr(not(target_os = "linux"), ignore = "...")]`): their shell and tools are not the ones
+/// the scripts run with (macOS has no `sha256sum`, which the Debian postinst calls).
 pub(crate) struct Host {
     dir: TestDir,
 }

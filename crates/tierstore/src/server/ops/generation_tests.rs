@@ -34,7 +34,7 @@ const MINUTE: u64 = 60_000;
 const PREFIX: &str = "wb/t1/";
 
 /// What a refusal of a put or a delete that does not go on says to the client.
-const SLOW_DOWN: &str = "The key is being changed by another request; retry.";
+const SLOW_DOWN: &str = "The store cannot take this request now; retry.";
 
 /// A node over the rig `rig`, whose keys under `wb/` are claimed a segment below it,
 /// with its claim objects in `store` and its deadlines on `boot`.

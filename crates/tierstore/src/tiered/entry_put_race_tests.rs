@@ -226,9 +226,11 @@ async fn the_removal_of_an_entry_that_does_not_answer_is_cut() {
 }
 
 /// Asserts that a streamed put whose hot tier answers `Full` after it took the body (it cannot be
-/// offered to the cold tier again) is answered `Full` and removes its entry.
+/// offered to the cold tier again) is answered `SlowDown` ("the hot tier has no room") and removes
+/// its entry.
 #[tokio::test]
-async fn a_streamed_put_the_hot_tier_fills_after_taking_the_body_is_full_and_leaves_no_entry() {
+async fn a_streamed_put_the_hot_tier_fills_after_taking_the_body_is_slow_down_and_leaves_no_entry()
+{
     let rig = Rig::active().await;
     let gate = rig.hot.gate(Op::Put, "k", Phase::Post);
     let proxy = rig.proxy.clone();
@@ -240,7 +242,8 @@ async fn a_streamed_put_the_hot_tier_fills_after_taking_the_body_is_full_and_lea
     gate.parked().await;
     assert!(gate.release_with(Error::Full("k".to_owned())));
     let answer = put.await.unwrap();
-    assert_eq!(answer, Err(Error::Full("k".to_owned())));
+    let busy = Error::SlowDown("the hot tier has no room: k".to_owned());
+    assert_eq!(answer, Err(busy));
     assert_eq!(rig.shape("k").await, None);
     assert!(!rig.cold_has("k").await);
 }

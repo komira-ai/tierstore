@@ -21,7 +21,7 @@
 use bytes::Bytes;
 
 use super::Inner;
-use super::entry_put::retry;
+use super::entry_put::{hot_full, retry};
 use super::lock_hold::Held;
 use super::overwrite::{PlainPut, PutBody};
 use super::put::Offered;
@@ -44,11 +44,13 @@ impl Inner {
             Err(Error::NotFound(_)) => None,
             Err(error) => return Err(error),
         };
-        let mut held = self
-            .take_lock(markers, key, MarkerWhy::ColdLand, marker?, true)
-            .await?;
+        // The lock and the removal of the hot object are writes of the hot tier's marker: no room
+        // for them is the hot tier's (`hot_full`), and no room in the cold tier is the store's.
+        let taken = self.take_lock(markers, key, MarkerWhy::ColdLand, marker?, true);
+        let mut held = taken.await.map_err(hot_full)?;
         self.write_cold(&mut held, key, body, cold_tag).await?;
-        self.remove_hot(markers, &mut held, key).await?;
+        let removed = self.remove_hot(markers, &mut held, key).await;
+        removed.map_err(hot_full)?;
         held.release(MarkMove::Settle);
         Ok(PlainPut {
             tag: None,

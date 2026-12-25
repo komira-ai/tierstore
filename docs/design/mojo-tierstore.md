@@ -1,8 +1,9 @@
 # tierstore in Mojo: the package map, the threads, the build and the switch
 
-Status: **steps T0 and T2 of section 6.2 are in this repository; nothing else on this page is built.** T0 is the
+Status: **steps T0, T2 and T6 of section 6.2 are in this repository; nothing else on this page is built.** T0 is the
 komira cell and one package, `src/tierstore_cache`, which reads and writes the cache sidecar with komira's `json`. T2
-is `src/tierstore_config`, which loads a node file with komira's `toml` and checks it as `--check-config` does. Both
+is `src/tierstore_config`, which loads a node file with komira's `toml` and checks it as `--check-config` does. T6
+adds the entry store of `packs-v2/` to `src/tierstore_cache`, on komira's `libc` and `crypto`. All three
 build from a commit of komira main (section 4.2). No other komira package work and
 no port work starts before the owner approves this page. The Rust tierstore keeps running every node until that node
 switches. Until then the Rust tree gets bug fixes, the build-agnostic clean-up, write-behind and the other changes of
@@ -470,7 +471,7 @@ same fixture files (rule B8).
 |---|---|---|
 | Tree record `TSTR`; tree lists version 2 and version 1; L2 list `TSL2TREE`; tree manifest version 1 | `tree_record.rs`, `tree_list*.rs`, `tierstore-list`, `tree_manifest.rs` | `crates/tierstore/tests/stored_formats/fixtures/`, `crates/tierstore-list/tests/fixtures/` |
 | The S3 front's local cache: `obj/aa/bb/<hex>` with its `.meta` sidecar, and the saved `index` | `server/local_cache/` | `cache_sidecar*.json`, `cache_index*.jsonl` |
-| Cache entry `packs-v2/aa/bb/<hash>.pack`, `.jnl`, `.meta` | `tierstore-journal`, `tierstore-entry` | golden bytes in `tierstore-journal/tests/format.rs`. Step T6 adds its row to `docs/stored-formats.md`. |
+| Cache entry `packs-v2/aa/bb/<hash>.pack`, `.jnl`, `.meta` | `tierstore-journal`, `tierstore-entry` | golden bytes in `tierstore-journal/tests/format.rs`; its row in `docs/stored-formats.md` ("Cache entry"), which a test of `src/tierstore_cache` reads. |
 | Tree store files (`trees/<T>/…`, `placements/`) | `server/local_cache/trees/` | none yet; step T9 adds them |
 | `tierstore fs` INIT record, trees table, put journal, put hand-over | `server/treefs/` | `fs_init_record*.txt`, `fs_trees_table.bin`, `fs_put_journal*.jsonl`, `fs_put_handover*.txt` |
 | Hand-over conversation `take 1` | `server/handoff/` | `handoff/fixtures/previous_offer.frames`, `previous_taker.frames` |

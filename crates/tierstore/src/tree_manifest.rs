@@ -398,10 +398,10 @@ impl Below {
     }
 
     /// Adds the subtree `child`, below a directory entry of a manifest whose children are at
-    /// `depth`.
-    fn absorb(&mut self, child: Self, depth: usize) -> Result<(), TreeError> {
+    /// `depth`, in a tree of `most` entries at most.
+    fn absorb(&mut self, child: Self, depth: usize, most: u64) -> Result<(), TreeError> {
         self.entries += child.entries;
-        if self.entries > MAX_ENTRIES {
+        if self.entries > most {
             return Err(TreeError::TreeTooLarge);
         }
         if depth + child.height > MAX_DEPTH {
@@ -443,18 +443,18 @@ fn parsed<E: fmt::Display>(
 /// Loads the manifest `digest` and opens a frame for it. Its children are at `depth`: a
 /// manifest with any is refused when that is over [`MAX_DEPTH`]. `opened` is the children of
 /// all the distinct manifests opened so far, which this one's are added to: each is held once,
-/// and every one is in the tree at least once, so a sum over [`MAX_ENTRIES`] is a tree over it
-/// and nothing more is loaded.
+/// and every one is in the tree at least once, so a sum over `most` (the tree's limit,
+/// [`MAX_ENTRIES`]) is a tree over it and nothing more is loaded.
 fn open(
     digest: &TreeDigest,
-    depth: usize,
+    (depth, most): (usize, u64),
     opened: &mut u64,
     load: &mut impl FnMut(&TreeDigest) -> Result<Arc<TreeManifest>, TreeError>,
 ) -> Result<Frame, TreeError> {
     let manifest = load(digest)?;
     let below = Below::of(&manifest);
     *opened += below.entries;
-    if *opened > MAX_ENTRIES {
+    if *opened > most {
         return Err(TreeError::TreeTooLarge);
     }
     if below.height > 0 && depth > MAX_DEPTH {
@@ -472,16 +472,18 @@ fn open(
 /// manifests gathered before), and counts its entries and levels, refusing a tree over a limit as
 /// soon as the walk passes it. It allocates per distinct manifest, never per entry, so a tree of
 /// 2^24 entries made of shared subtrees costs a few manifests, and the children of the manifests
-/// it holds never add up to more than [`MAX_ENTRIES`]. The walk keeps its own stack, so its depth
-/// is not the thread's.
+/// it holds never add up to more than `most`, the tree's limit of entries ([`MAX_ENTRIES`] for
+/// every caller but the tests of the walk). The walk keeps its own stack, so its depth is not the
+/// thread's.
 fn measure(
     root: &TreeDigest,
+    most: u64,
     mut load: impl FnMut(&TreeDigest) -> Result<Arc<TreeManifest>, TreeError>,
 ) -> Result<Measured, TreeError> {
     let mut manifests = HashMap::new();
     let mut finished: HashMap<TreeDigest, Below> = HashMap::new();
     let mut opened = 0;
-    let mut current = open(root, 1, &mut opened, &mut load)?;
+    let mut current = open(root, (1, most), &mut opened, &mut load)?;
     manifests.insert(*root, current.manifest.clone());
     let mut parents: Vec<Frame> = Vec::new();
     loop {
@@ -493,7 +495,7 @@ fn measure(
             current.next += 1;
             if let EntryKind::Dir { digest, .. } = &child.kind {
                 match finished.get(digest) {
-                    Some(known) => current.below.absorb(*known, depth)?,
+                    Some(known) => current.below.absorb(*known, depth, most)?,
                     None => {
                         descend = Some(*digest);
                         break;
@@ -502,7 +504,7 @@ fn measure(
             }
         }
         if let Some(digest) = descend {
-            let child = open(&digest, depth + 1, &mut opened, &mut load)?;
+            let child = open(&digest, (depth + 1, most), &mut opened, &mut load)?;
             manifests.insert(digest, child.manifest.clone());
             parents.push(std::mem::replace(&mut current, child));
         } else {
@@ -513,7 +515,7 @@ fn measure(
                     entries: current.below.entries,
                 });
             };
-            parent.below.absorb(current.below, depth - 1)?;
+            parent.below.absorb(current.below, depth - 1, most)?;
             current = parent;
         }
     }
@@ -530,7 +532,7 @@ pub fn flatten<E: fmt::Display>(
     root: &TreeDigest,
     mut fetch: impl FnMut(&TreeDigest) -> Result<Vec<u8>, E>,
 ) -> Result<Vec<TreeEntry>, TreeError> {
-    let measured = measure(root, |digest| parsed(digest, fetch(digest)))?;
+    let measured = measure(root, MAX_ENTRIES, |digest| parsed(digest, fetch(digest)))?;
     Ok(entries_of(root, &measured))
 }
 
@@ -574,10 +576,13 @@ fn entries_of(root: &TreeDigest, measured: &Measured) -> Vec<TreeEntry> {
     entries
 }
 
+/// The entries below `root` as the walk of [`flatten`] counts them, in a tree of `most` entries
+/// at most, with the manifests `fetch` gives.
 #[cfg(test)]
 pub(crate) fn count_entries<E: fmt::Display>(
     root: &TreeDigest,
+    most: u64,
     mut fetch: impl FnMut(&TreeDigest) -> Result<Vec<u8>, E>,
 ) -> Result<u64, TreeError> {
-    measure(root, |digest| parsed(digest, fetch(digest))).map(|m| m.entries)
+    measure(root, most, |digest| parsed(digest, fetch(digest))).map(|m| m.entries)
 }
