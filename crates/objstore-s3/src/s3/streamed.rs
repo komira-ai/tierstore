@@ -378,13 +378,15 @@ impl S3Store {
             .await
     }
 
-    /// [`put_whole_answered`](Self::put_whole_answered) with `headers` as they are, and the
-    /// PUT's own token (`x-amz-meta-write-token`): the one `headers` carry if they carry one (the
+    /// [`put_whole_answered`](Self::put_whole_answered) with `headers` as they are, and the PUT's
+    /// own token (`x-amz-meta-write-token`): the one `headers` carry if they carry one (the
     /// caller's, [`PutChecksums::write_token`]), else one drawn for this PUT; a 412 is
-    /// [`ObjectStoreError::AlreadyExists`] if `create_only` (the headers carry
-    /// `If-None-Match: *`). A PUT that got no answer is followed by the look at the key of
-    /// `cut_put.rs`, in a task of its own: its error is given at once. A PUT that never reached
-    /// the store is not looked after.
+    /// [`ObjectStoreError::AlreadyExists`] if `create_only` (the headers carry `If-None-Match: *`).
+    /// The PUT carries `Content-Type` ([`cut_put::OBJECT_TYPE`]). A PUT that got no answer is
+    /// followed by the look at the key of `cut_put.rs`, in a task of its own: its error is given at
+    /// once. A PUT that never reached the store is not looked after. A create-only PUT is preceded
+    /// by the repair of `cut_put.rs` where the store has a record of a PUT to the key that got no
+    /// answer.
     pub(super) async fn put_whole_with(
         &self,
         key: &ObjectKey,
@@ -404,6 +406,10 @@ impl S3Store {
                 token
             }
         };
+        headers.push(("content-type", cut_put::OBJECT_TYPE.to_owned()));
+        if create_only {
+            self.repair_before_create(key).await;
+        }
         let sent = self.conn.send_streamed(key, &[], headers, len, body).await;
         let resp = match sent {
             Ok(resp) => resp,

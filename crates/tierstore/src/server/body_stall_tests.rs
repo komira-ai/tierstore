@@ -13,6 +13,10 @@ use super::ops_tests::{completion, start};
 use super::pipes::{Stalled, attach, status_of, until};
 use super::testing::{BUCKET, Rig};
 
+/// The same bodies through a server straight over an S3 tier that keeps a PUT cut short.
+#[path = "put_abort_tests.rs"]
+mod put_abort;
+
 /// The idle time of the servers of these tests.
 const IDLE: Duration = Duration::from_secs(1);
 

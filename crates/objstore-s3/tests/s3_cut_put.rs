@@ -1,6 +1,6 @@
 //! A single PUT whose body fails, against the loopback S3 service of `s3::fake` made to keep a PUT
 //! cut short as SeaweedFS 4.54 can: what the store is left with under the key, and what the look
-//! after the PUT counts (`s3/cut_put.rs`).
+//! after the PUT, and the repair before a create-only PUT of its key, count (`s3/cut_put.rs`).
 
 #![allow(
     clippy::unwrap_used,
@@ -96,6 +96,14 @@ where
     F: Future<Output = Result<(), ObjectStoreError>> + Send + 'static,
 {
     s3.keep_cut_bodies();
+    held_cut_put(s3, heads, cuts, put).await
+}
+
+/// [`cut_put_after`] against a service that keeps cut bodies as it was told to before.
+async fn held_cut_put<F>(s3: &FakeS3, heads: u32, cuts: u64, put: F) -> ObjectStoreError
+where
+    F: Future<Output = Result<(), ObjectStoreError>> + Send + 'static,
+{
     s3.hold_heads(heads);
     let put = tokio::spawn(put);
     s3.wait_for(|s| s.cut_requests() == cuts).await;
@@ -123,6 +131,143 @@ async fn a_put_cut_before_its_first_byte_leaves_no_object() {
     assert_eq!((taken(&s3, "HEAD"), taken(&s3, "DELETE")), (1, 1));
     // The PUT, the HEAD and the DELETE: the cut PUT is one whose head the service read.
     assert_eq!(s3.requests_begun(), 3);
+}
+
+/// Asserts that a single PUT names its `Content-Type`, so that a store that keeps a PUT cut short
+/// only when it names none (SeaweedFS 4.54, whose MIME sniff drops the error of the read) keeps
+/// nothing of a create-only PUT cut before its first byte, nor of a plain one cut part way: no
+/// object, nothing for the look to remove, no DELETE; and a whole create-only PUT of the key then
+/// makes the object.
+/// Catches: a PUT without `Content-Type`, whose cut body the store makes an object of.
+#[tokio::test]
+async fn a_put_names_its_type_so_the_store_keeps_nothing_of_it_cut_short() {
+    let s3 = FakeS3::start().await;
+    let store = store(&s3);
+    s3.keep_untyped_cut_bodies();
+    let new = key("cas/typed-new");
+    let put = {
+        let (store, new) = (store.clone(), new.clone());
+        async move { store.put_stream(&new, 10, cut(&[])).await }
+    };
+    let failed = held_cut_put(&s3, 0, 1, put).await;
+    assert!(matches!(failed, ObjectStoreError::Body(_)), "{failed}");
+    let plain = key("ac/typed-plain");
+    let put = {
+        let (store, plain) = (store.clone(), plain.clone());
+        let pieces = cut(&[b"ab", b"cd"]);
+        async move {
+            let put = store.put_stream_replacing_answered(&plain, 10, pieces);
+            put.await.map(drop)
+        }
+    };
+    held_cut_put(&s3, 0, 2, put).await;
+    store.cleanups_idle().await;
+    assert_eq!((s3.object_len(&new), s3.object_len(&plain)), (None, None));
+    assert_eq!(store.cut_puts(), CutPuts::default());
+    assert_eq!(taken(&s3, "DELETE"), 0);
+
+    store
+        .put_stream(&new, 10, body(b"0123456789"))
+        .await
+        .unwrap();
+    assert_eq!(s3.object_len(&new), Some(10));
+}
+
+/// Asserts the repair before a create-only PUT: a cut PUT whose look failed (its HEAD answered
+/// 500) left a 0-byte object; the next create-only PUT of the key deletes that object first,
+/// counts it removed, and makes the whole object; the record is used once, so a create-only PUT
+/// after that sends no HEAD and is refused, as the key holds an object.
+/// Catches: a short object the look missed, which refuses every create-only PUT of its key.
+#[tokio::test]
+async fn a_create_only_put_removes_first_the_short_object_its_store_left_unlooked() {
+    let s3 = FakeS3::start().await;
+    let store = store(&s3);
+    let k = key("cas/missed");
+    s3.keep_cut_bodies();
+    s3.fail(Failure::Head(1));
+    let failed = store.put_stream(&k, 10, cut(&[])).await.unwrap_err();
+    assert!(matches!(failed, ObjectStoreError::Body(_)), "{failed}");
+    s3.wait_for(|s| s.object_len(&k) == Some(0)).await;
+    store.cleanups_idle().await;
+    assert_eq!(store.cut_puts(), counts(0, 0, 1));
+
+    store.put_stream(&k, 10, body(b"0123456789")).await.unwrap();
+    assert_eq!(s3.object_len(&k), Some(10));
+    assert_eq!(store.cut_puts(), counts(1, 0, 1));
+    assert_eq!(taken(&s3, "DELETE"), 1);
+
+    let heads = taken(&s3, "HEAD");
+    let again = store.put_stream(&k, 10, body(b"9876543210")).await;
+    assert!(
+        matches!(again, Err(ObjectStoreError::AlreadyExists(_))),
+        "{again:?}"
+    );
+    assert_eq!(taken(&s3, "HEAD"), heads);
+    assert_eq!(s3.object_len(&k), Some(10));
+}
+
+/// Asserts that a repair before a create-only PUT that cannot be made keeps the record for the
+/// next one: the repair's HEAD answered 500, then its DELETE answered 500, each leave the short
+/// object, count a failure, and let the PUT go to the store, which refuses it as the key holds an
+/// object; the create-only PUT after them removes the object and makes the whole one.
+/// Catches: a record dropped by a repair that failed, so the short object is never removed.
+#[tokio::test]
+async fn a_repair_that_fails_is_made_again_by_the_next_create_only_put() {
+    let s3 = FakeS3::start().await;
+    let store = store(&s3);
+    let k = key("cas/again");
+    s3.keep_cut_bodies();
+    s3.fail(Failure::Head(1));
+    store.put_stream(&k, 10, cut(&[])).await.unwrap_err();
+    s3.wait_for(|s| s.object_len(&k) == Some(0)).await;
+    store.cleanups_idle().await;
+    assert_eq!(store.cut_puts(), counts(0, 0, 1));
+
+    for (failure, failed) in [(Failure::Head(1), 2), (Failure::Delete(1), 3)] {
+        s3.fail(failure);
+        let refused = store.put_stream(&k, 10, body(b"0123456789")).await;
+        assert!(
+            matches!(refused, Err(ObjectStoreError::AlreadyExists(_))),
+            "{refused:?}"
+        );
+        assert_eq!(s3.object_len(&k), Some(0));
+        assert_eq!(store.cut_puts(), counts(0, 0, failed));
+    }
+
+    store.put_stream(&k, 10, body(b"0123456789")).await.unwrap();
+    assert_eq!(s3.object_len(&k), Some(10));
+    assert_eq!(store.cut_puts(), counts(1, 0, 3));
+}
+
+/// Asserts that the repair before a create-only PUT leaves a short object that no PUT of its own
+/// store made: another store's cut PUT left 0 bytes, this store's create-only PUT cut over it
+/// (refused, its look failed) has a record of the key, and its whole create-only PUT then looks,
+/// finds another PUT's token, deletes nothing, and is refused as the key holds an object.
+/// Catches: a repair that deletes any object of the wrong length, another writer's included.
+#[tokio::test]
+async fn a_create_only_put_leaves_a_short_object_another_put_made() {
+    let s3 = FakeS3::start().await;
+    let k = key("cas/theirs");
+    s3.keep_cut_bodies();
+    s3.fail(Failure::Head(1));
+    let other = store(&s3);
+    other.put_stream(&k, 10, cut(&[])).await.unwrap_err();
+    s3.wait_for(|s| s.object_len(&k) == Some(0)).await;
+    other.cleanups_idle().await;
+
+    let mine = store(&s3);
+    s3.fail(Failure::Head(1));
+    mine.put_stream(&k, 10, cut(&[b"01"])).await.unwrap_err();
+    mine.cleanups_idle().await;
+    assert_eq!(mine.cut_puts(), counts(0, 0, 1));
+    let refused = mine.put_stream(&k, 10, body(b"0123456789")).await;
+    assert!(
+        matches!(refused, Err(ObjectStoreError::AlreadyExists(_))),
+        "{refused:?}"
+    );
+    assert_eq!(s3.object_len(&k), Some(0));
+    assert_eq!(mine.cut_puts(), counts(0, 0, 1));
+    assert_eq!(taken(&s3, "DELETE"), 0);
 }
 
 /// Asserts that a plain PUT cut after some bytes, which the store keeps short over the object the

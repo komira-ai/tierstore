@@ -720,7 +720,7 @@ impl Server {
             None => storing.await,
         };
         let stored = joined(stored);
-        if let Some(error) = refused.take() {
+        if let Some(error) = refused.aborted(key) {
             return Err(error);
         }
         let answered = stored.map_err(|error| match writes {
@@ -975,7 +975,7 @@ impl Server {
         let backend = &self.backend;
         let storing = backend.upload_part_with_len(key, id, number, len, body);
         let stored = storing.await;
-        if let Some(error) = refused.take() {
+        if let Some(error) = refused.aborted(key) {
             return Err(error);
         }
         let etag = stored.map_err(upload_error)?;

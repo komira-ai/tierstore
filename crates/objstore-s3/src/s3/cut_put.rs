@@ -1,4 +1,4 @@
-//! The look at the key after a single PUT that got no answer.
+//! The look at the key after a single PUT that got no answer, and before a create-only PUT of it.
 //!
 //! A PUT whose body failed (its source ended with an error, or short of its length) or whose
 //! transport did (the connection went, or the store stopped reading for `request_timeout`) ends
@@ -31,10 +31,27 @@
 //! also says how many such tasks run at once). A PUT that never reached the store (the
 //! connection to it could not be made, or no credentials could be had to sign it) left nothing,
 //! and is not looked after.
+//!
+//! The look is one HEAD, and the store may make the short object after it: when it sees the
+//! connection close later than the look's wait, or when the look found no place or failed. So the
+//! store also keeps a record of the PUTs that got no answer (their key, the length they declared
+//! and their token; the last [`CUTS_KEPT`] of them, in memory), and before a create-only single
+//! PUT of a key it has a record of, which the object such a PUT left would refuse for ever, it
+//! looks at the key once more as above ([`S3Store::repair_before_create`]): the object of the
+//! wrong length that carries the token of one of them is deleted on its entity tag, counted as
+//! `removed` (or `failed`), and logged, before the PUT is sent. Any other object is left, and the
+//! create-only PUT is refused by the store as before. A record is used once.
+//!
+//! And so that the store does not keep a cut body in the first place, every single PUT carries a
+//! `Content-Type` ([`OBJECT_TYPE`]): SeaweedFS 4.54 sniffs the type
+//! only of a PUT without one, and that sniff is what drops the error of a body cut before its
+//! first byte; with the header the store's read of the body fails, and it keeps nothing.
 
+use std::collections::VecDeque;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher as _;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use bytes::Bytes;
 use reqwest::{Method, StatusCode};
@@ -46,6 +63,15 @@ use crate::{ObjectKey, ObjectStoreError};
 
 /// The metadata a single PUT names itself by.
 pub(super) const TOKEN_META: &str = "x-amz-meta-write-token";
+
+/// The `Content-Type` of every single PUT (module docs): the type S3 gives an object of bytes.
+/// The S3 front of tierstore answers a GET and a HEAD with this type whatever the store keeps
+/// (`object_headers` in its `server/ops.rs`).
+pub(super) const OBJECT_TYPE: &str = "application/octet-stream";
+
+/// How many PUTs that got no answer a store keeps a record of (module docs); past it the oldest
+/// record is dropped.
+pub(super) const CUTS_KEPT: usize = 256;
 
 /// What the looks after single PUTs that got no answer did, since the store was made (module
 /// docs). An [`S3Store`] and its clones count together.
@@ -61,12 +87,23 @@ pub struct CutPuts {
     pub failed: u64,
 }
 
-/// The counts of [`CutPuts`], shared by the clones of a store.
+/// The counts of [`CutPuts`], and the record of the PUTs that got no answer (module docs), shared
+/// by the clones of a store.
 #[derive(Debug, Default)]
 pub(super) struct CutCounts {
     removed: AtomicU64,
     left: AtomicU64,
     failed: AtomicU64,
+    /// The PUTs that got no answer, oldest first, at most [`CUTS_KEPT`].
+    kept: Mutex<VecDeque<Cut>>,
+}
+
+/// A PUT that got no answer: its key, the length it declared, and its token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Cut {
+    pub(super) key: ObjectKey,
+    pub(super) len: u64,
+    pub(super) token: String,
 }
 
 impl CutCounts {
@@ -77,6 +114,42 @@ impl CutCounts {
             left: self.left.load(Ordering::Relaxed),
             failed: self.failed.load(Ordering::Relaxed),
         }
+    }
+
+    fn kept(&self) -> MutexGuard<'_, VecDeque<Cut>> {
+        // No method panics while holding the lock, so a poisoned record is still whole.
+        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keeps the record of `cut`, dropping the oldest past [`CUTS_KEPT`].
+    pub(super) fn remember(&self, cut: Cut) {
+        let mut kept = self.kept();
+        if kept.len() >= CUTS_KEPT {
+            kept.pop_front();
+        }
+        kept.push_back(cut);
+    }
+
+    /// Drops the record of `cut`, if it is kept: its look removed the object it left.
+    pub(super) fn forget(&self, cut: &Cut) {
+        self.kept().retain(|kept| kept != cut);
+    }
+
+    /// Keeps again the records `cuts` [`CutCounts::take`] gave, for a repair that could not be
+    /// made.
+    pub(super) fn restore(&self, cuts: Vec<Cut>) {
+        for cut in cuts {
+            self.remember(cut);
+        }
+    }
+
+    /// The records of `key`, which are dropped: a record is used once.
+    pub(super) fn take(&self, key: &ObjectKey) -> Vec<Cut> {
+        let mut kept = self.kept();
+        let (taken, rest): (VecDeque<Cut>, VecDeque<Cut>) =
+            kept.drain(..).partition(|cut| cut.key == *key);
+        *kept = rest;
+        taken.into()
     }
 }
 
@@ -108,13 +181,13 @@ pub(super) enum Look {
     Remove(String),
 }
 
-/// The judgement of the module docs: [`Outcome::Nothing`] for no object or one of the length
-/// declared, [`Outcome::Left`] for another object of another length (or of a length the answer
-/// did not give), the removal of the PUT's own object of another length, or [`Outcome::Failed`]
-/// when it has no entity tag to delete it on.
+/// The judgement of the module docs: [`Outcome::Absent`] for no object, [`Outcome::Nothing`] for
+/// one of the length declared, [`Outcome::Left`] for another object of another length (or of a
+/// length the answer did not give), the removal of the PUT's own object of another length, or
+/// [`Outcome::Failed`] when it has no entity tag to delete it on.
 pub(super) fn judge(seen: Option<&Seen>, len: u64, token: &str) -> Look {
     let Some(seen) = seen else {
-        return Look::Done(Outcome::Nothing);
+        return Look::Done(Outcome::Absent);
     };
     if seen.size == Some(len) {
         return Look::Done(Outcome::Nothing);
@@ -131,6 +204,9 @@ pub(super) fn judge(seen: Option<&Seen>, len: u64, token: &str) -> Look {
 /// What the look came to, for its count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Outcome {
+    /// No object under the key: the store may still make the short object, so the record of
+    /// the PUT is kept.
+    Absent,
     Nothing,
     Removed,
     Left,
@@ -154,21 +230,69 @@ impl S3Store {
     /// [`S3Tuning::cut_put_look_after`](super::S3Tuning::cut_put_look_after) has passed: the
     /// PUT gives its error at once. The task is bounded as `cleanup.rs` says; one that finds no
     /// place is not made.
+    /// The PUT is also kept in the record that the repair before a create-only PUT reads.
     pub(super) fn look_after_cut(&self, key: &ObjectKey, len: u64, token: String) {
-        let key = key.clone();
+        let cut = Cut {
+            key: key.clone(),
+            len,
+            token,
+        };
+        self.conn.cut.remember(cut.clone());
         let after = self.conn.tuning.cut_put_look_after;
         self.conn.cleaner.look(after, move |conn| async move {
-            S3Store { conn }.look_within(&key, len, &token).await;
+            S3Store { conn }.look_within(&cut).await;
         });
     }
 
-    /// The look, ended as a failure at [`CLEANUP_DEADLINE`], and counted.
-    async fn look_within(&self, key: &ObjectKey, len: u64, token: &str) {
-        let looked = tokio::time::timeout(CLEANUP_DEADLINE, self.look(key, len, token)).await;
+    /// The look, ended as a failure at [`CLEANUP_DEADLINE`], and counted. A look that settled the
+    /// key (it removed the object, or found one this PUT did not leave short) drops the record of
+    /// the PUT; one that found no object, or failed, keeps it.
+    async fn look_within(&self, cut: &Cut) {
+        let Cut { key, len, token } = cut;
+        let looked = tokio::time::timeout(CLEANUP_DEADLINE, self.look(key, *len, token)).await;
         let outcome = looked.unwrap_or_else(|_| {
             tracing::warn!(%key, "the look at the key of a PUT that got no answer ran out of time");
             Outcome::Failed
         });
+        if !matches!(outcome, Outcome::Absent | Outcome::Failed) {
+            self.conn.cut.forget(cut);
+        }
+        self.count_look(key, *len, outcome);
+    }
+
+    /// The repair before a create-only single PUT of `key` (module docs): if the store has a
+    /// record of PUTs to the key that got no answer, one HEAD of the key, and the DELETE on its
+    /// entity tag of the object of the wrong length one of them left. Nothing it finds stops the
+    /// PUT: an object it leaves, or could not look at, is the store's to refuse it on. The records
+    /// of a key it could not look at, or whose object it could not delete, are kept for the next
+    /// create-only PUT.
+    pub(super) async fn repair_before_create(&self, key: &ObjectKey) {
+        let cuts = self.conn.cut.take(key);
+        let Some(first) = cuts.first() else {
+            return;
+        };
+        let seen = match self.head_written(key).await {
+            Ok(seen) => seen,
+            Err(error) => {
+                tracing::warn!(%key, %error, "could not look at the key before a create-only PUT");
+                self.count_look(key, first.len, Outcome::Failed);
+                self.conn.cut.restore(cuts);
+                return;
+            }
+        };
+        let ours = cuts
+            .iter()
+            .find_map(|cut| match judge(seen.as_ref(), cut.len, &cut.token) {
+                Look::Remove(etag) => Some((cut.len, etag)),
+                Look::Done(_) => None,
+            });
+        let Some((len, etag)) = ours else {
+            return;
+        };
+        let outcome = deleted(&self.delete_if_match(key, &etag).await);
+        if outcome == Outcome::Failed {
+            self.conn.cut.restore(cuts);
+        }
         self.count_look(key, len, outcome);
     }
 
@@ -190,7 +314,7 @@ impl S3Store {
     fn count_look(&self, key: &ObjectKey, len: u64, outcome: Outcome) {
         let counts = &self.conn.cut;
         let counter = match outcome {
-            Outcome::Nothing => return,
+            Outcome::Absent | Outcome::Nothing => return,
             Outcome::Removed => {
                 tracing::warn!(%key, len, "removed the object of the wrong length a PUT that got no answer left");
                 &counts.removed
@@ -251,7 +375,7 @@ mod tests {
     #[test]
     fn only_the_puts_own_object_of_another_length_is_removed() {
         let ours = "aa";
-        assert_eq!(judge(None, 10, ours), Look::Done(Outcome::Nothing));
+        assert_eq!(judge(None, 10, ours), Look::Done(Outcome::Absent));
         let whole = seen(Some(10), Some("\"t\""), Some(ours));
         assert_eq!(judge(Some(&whole), 10, ours), Look::Done(Outcome::Nothing));
         let theirs_whole = seen(Some(10), Some("\"t\""), None);
@@ -292,6 +416,43 @@ mod tests {
         };
         assert_eq!(deleted(&Err(service(412))), Outcome::Nothing);
         assert_eq!(deleted(&Err(service(500))), Outcome::Failed);
+    }
+
+    fn cut(name: &str, token: &str) -> Cut {
+        Cut {
+            key: ObjectKey::new(name).unwrap(),
+            len: 10,
+            token: token.to_owned(),
+        }
+    }
+
+    /// Asserts the record of the PUTs that got no answer: the records of a key are taken together
+    /// and once, the other keys' stay, a forgotten record is not taken, and past [`CUTS_KEPT`]
+    /// the oldest record is the one dropped.
+    #[test]
+    fn the_record_of_cut_puts_is_taken_once_by_key_and_keeps_the_newest() {
+        let counts = CutCounts::default();
+        counts.remember(cut("a", "1"));
+        counts.remember(cut("b", "2"));
+        counts.remember(cut("a", "3"));
+        counts.remember(cut("c", "4"));
+        counts.forget(&cut("c", "4"));
+        let a = ObjectKey::new("a").unwrap();
+        assert_eq!(counts.take(&a), [cut("a", "1"), cut("a", "3")]);
+        assert_eq!(counts.take(&a), []);
+        assert_eq!(counts.take(&ObjectKey::new("c").unwrap()), []);
+        assert_eq!(counts.take(&ObjectKey::new("b").unwrap()), [cut("b", "2")]);
+
+        for n in 0..=CUTS_KEPT {
+            counts.remember(cut(&format!("k{n}"), "t"));
+        }
+        assert_eq!(counts.take(&ObjectKey::new("k0").unwrap()), []);
+        let newest = format!("k{CUTS_KEPT}");
+        assert_eq!(
+            counts.take(&ObjectKey::new(&newest).unwrap()),
+            [cut(&newest, "t")]
+        );
+        assert_eq!(counts.kept().len(), CUTS_KEPT - 1);
     }
 
     /// Asserts that tokens are 32 hex digits and that two PUTs never carry the same one.
