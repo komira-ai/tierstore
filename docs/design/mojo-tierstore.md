@@ -1,10 +1,12 @@
 # tierstore in Mojo: the package map, the threads, the build and the switch
 
-Status: **steps T0, T2 and T6 of section 6.2 are in this repository; nothing else on this page is built.** T0 is the
+Status: **steps T0, T2, T6 and T7 of section 6.2 are in this repository; nothing else on this page is built.** T0 is the
 komira cell and one package, `src/tierstore_cache`, which reads and writes the cache sidecar with komira's `json`. T2
 is `src/tierstore_config`, which loads a node file with komira's `toml` and checks it as `--check-config` does. T6
-adds the entry store of `packs-v2/` to `src/tierstore_cache`, on komira's `libc` and `crypto`. All three
-build from a commit of komira main (section 4.2). No other komira package work and
+adds the entry store of `packs-v2/` to `src/tierstore_cache`, on komira's `libc` and `crypto`. T7 adds the journal
+of an entry (`.jnl` and `.meta`, on komira's `hashing`) and the file system in memory its crash tests run on; no
+entry of the store uses it yet, and the journal over the real files of a directory waits for a `rename(2)` and a
+read-write open in komira's `libc`. All four build from a commit of komira main (section 4.2). No other komira package work and
 no port work starts before the owner approves this page. The Rust tierstore keeps running every node until that node
 switches. Until then the Rust tree gets bug fixes, the build-agnostic clean-up, write-behind and the other changes of
 section 1.1, and nothing else.
