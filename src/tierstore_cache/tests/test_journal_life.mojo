@@ -414,7 +414,7 @@ def test_a_torn_journal_tail_is_dropped_before_any_new_record() raises:
     assert_equal(again.opened.records, UInt32(1), "the appended record is replayed")
     _assert_states(
         again.opened.states(),
-        List[CellState](CellState.PRESENT, CellState.PRESENT, CellState.PRESENT),
+        [CellState.PRESENT, CellState.PRESENT, CellState.PRESENT],
         "after the torn tail",
     )
 
@@ -435,7 +435,7 @@ def test_a_journal_left_from_an_earlier_epoch_is_not_replayed() raises:
     assert_equal(e.opened.records, UInt32(0), "no record replayed")
     _assert_states(
         e.opened.states(),
-        List[CellState](CellState.PRESENT, CellState.PRESENT),
+        [CellState.PRESENT, CellState.PRESENT],
         "after the stale journal",
     )
 
@@ -479,7 +479,7 @@ def test_a_missing_or_unreadable_journal_header_replays_nothing_and_trusts_the_s
         assert_true(e.opened.folded, String(what, ": folded"))
         _assert_states(
             e.opened.states(),
-            List[CellState](CellState.PRESENT, CellState.PRESENT),
+            [CellState.PRESENT, CellState.PRESENT],
             what,
         )
 
@@ -638,14 +638,14 @@ def test_a_failure_at_any_write_of_a_fold_fails_the_journal_until_it_is_reopened
         _ = e.commit_batch()
         fs.fail(steps[i].op, steps[i].file, UInt64(0), String("other"))
         var text = _close_error(e)
-        assert_true(len(text) > 0, String(name, ": the close did not fail"))
+        assert_true(text.byte_length() > 0, String(name, ": the close did not fail"))
         assert_true(text.startswith(_op_prefix(name)), String(name, ": ", text))
         assert_true(e.journal.failed(), String(name, ": the journal is not failed"))
         assert_equal(_commit_error(e), _failed_text(), String(name, ": commit after the failure"))
         assert_equal(_close_error(e), _failed_text(), String(name, ": close after the failure"))
         # What reached the disk still restores the committed cell.
         var again = _open(fs.crash(Crash.power(Keep.NOTHING)), _some(_boot_b()))
-        _assert_states(again.opened.states(), List[CellState](CellState.RECHECK), name)
+        _assert_states(again.opened.states(), [CellState.RECHECK], name)
 
 
 def test_the_first_fold_names_the_journal_durably_and_a_failure_there_fails_the_open() raises:
@@ -655,7 +655,7 @@ def test_the_first_fold_names_the_journal_durably_and_a_failure_there_fails_the_
     var fs = MemFs()
     fs.fail(Op.SYNC_DIR, _no_file(), UInt64(2), String("other"))
     var text = _open_error(fs, _some(_boot_a()))
-    assert_true(len(text) > 0, "the open did not fail")
+    assert_true(text.byte_length() > 0, "the open did not fail")
     assert_true(text.startswith(_op_prefix("fsync the entry directory")), text)
     var ok = MemFs()
     var e = _open(ok, _some(_boot_a()))
@@ -673,13 +673,13 @@ def test_an_open_that_cannot_read_its_files_or_punch_a_discard_fails() raises:
         var fs = _closed()
         fs.fail(Op.READ, _of(file), UInt64(0), String("permission denied"))
         var text = _open_error(fs, _some(_boot_a()))
-        assert_true(len(text) > 0, String(name, ": the open did not fail"))
+        assert_true(text.byte_length() > 0, String(name, ": the open did not fail"))
         assert_true(text.startswith(_op_prefix(name)), String(name, ": ", text))
     var fs = _closed()
     fs.corrupt(EntryFile.SNAPSHOT, UInt64(0), UInt8(0xFF))
     fs.fail(Op.PUNCH_DATA, _no_file(), UInt64(0), String("other"))
     var text = _open_error(fs, _some(_boot_a()))
-    assert_true(len(text) > 0, "the open did not fail")
+    assert_true(text.byte_length() > 0, "the open did not fail")
     assert_true(text.startswith(_op_prefix("punch the discarded data file")), text)
 
 
@@ -709,12 +709,12 @@ def test_a_failed_journal_append_of_a_commit_fails_the_journal() raises:
         var e = _open(fs, _some(_boot_a()))
         _publish(e, _cells(0), 1)
         fs.fail(op, _of(EntryFile.JOURNAL), UInt64(0), String("other"))
-        assert_true(len(_commit_error(e)) > 0, String(op, ": the commit did not fail"))
+        assert_true(_commit_error(e).byte_length() > 0, String(op, ": the commit did not fail"))
         assert_true(e.journal.failed(), String(op, ": the journal is not failed"))
         # The durable bit was set (the data was synced) but no restart trusts the cell
         # unless the record reached the disk.
         var again = _open(fs.crash(Crash.power(Keep.NOTHING)), _some(_boot_b()))
-        _assert_states(again.opened.states(), List[CellState](CellState.ABSENT), String(op))
+        _assert_states(again.opened.states(), [CellState.ABSENT], String(op))
 
 
 def test_a_fold_drops_the_cells_whose_recheck_failed_and_keeps_pending_ones_pending() raises:
@@ -746,7 +746,7 @@ def test_a_journal_header_of_another_boot_than_its_snapshot_is_folded_into_this_
     assert_true(e.opened.trust == Trust.SAME_BOOT, "no record of the other boot was replayed")
     _assert_states(
         e.opened.states(),
-        List[CellState](CellState.PRESENT, CellState.PRESENT),
+        [CellState.PRESENT, CellState.PRESENT],
         "after the other boot's header",
     )
     var jbytes = _file(e.fs(), EntryFile.JOURNAL)
@@ -802,10 +802,10 @@ def test_a_fold_that_fails_after_a_punch_or_a_commit_is_done_fails_the_journal_n
     var report = e.punch(runs)
     assert_equal(report.records, UInt32(1), "punch records")
     assert_true(e.journal.failed(), "the next call reports the fold's failure")
-    assert_true(len(_commit_error(e)) > 0, "a commit after the failed fold raises")
+    assert_true(_commit_error(e).byte_length() > 0, "a commit after the failed fold raises")
     # The punch is durable: the cell is not restored.
     var again = _open(fs.crash(Crash.PROCESS), _some(_boot_a()))
-    _assert_states(again.opened.states(), List[CellState](CellState.ABSENT), "after the punch")
+    _assert_states(again.opened.states(), [CellState.ABSENT], "after the punch")
 
     # The 64th record comes from a commit instead.
     var fs2 = MemFs()
@@ -816,7 +816,7 @@ def test_a_fold_that_fails_after_a_punch_or_a_commit_is_done_fails_the_journal_n
     assert_equal(commit.cells_durable, UInt32(1), "cells durable")
     assert_equal(commit.records, UInt32(1), "commit records")
     assert_true(e2.journal.failed(), "the journal is failed after the commit's fold")
-    assert_true(len(_close_error(e2)) > 0, "a close after the failed fold raises")
+    assert_true(_close_error(e2).byte_length() > 0, "a close after the failed fold raises")
     var again2 = _open(fs2.crash(Crash.PROCESS), _some(_boot_a()))
     var states = again2.opened.states()
     assert_equal(String(states[2]), String(CellState.PRESENT), "the commit is durable")
@@ -830,7 +830,7 @@ def test_a_journal_left_by_a_kill_before_its_name_was_synced_is_named_before_rec
     # directory sync of the journal's new name. Kill before that last sync.
     var fs = MemFs()
     fs.die_after(UInt64(10))
-    assert_true(len(_open_error(fs, _some(_boot_a()))) > 0, "the killed open must fail")
+    assert_true(_open_error(fs, _some(_boot_a())).byte_length() > 0, "the killed open must fail")
     # The same boot: the journal is visible and clean, so the open does not fold, but it syncs
     # the directory before a record goes into the journal.
     var restarted = fs.crash(Crash.PROCESS)
@@ -850,7 +850,7 @@ def test_a_clean_open_that_cannot_sync_its_directory_fails() raises:
     var fs = _closed()
     fs.fail(Op.SYNC_DIR, _no_file(), UInt64(0), String("other"))
     var text = _open_error(fs, _some(_boot_a()))
-    assert_true(len(text) > 0, "the open did not fail")
+    assert_true(text.byte_length() > 0, "the open did not fail")
     assert_true(text.startswith(_op_prefix("fsync the entry directory")), text)
 
 

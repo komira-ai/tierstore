@@ -317,7 +317,7 @@ def test_a_fold_drops_the_cells_whose_recheck_failed_and_keeps_pending_ones_pend
     e.journal.fold(UInt64(77))
     assert_equal(e.journal.pending(), 1, "pending records after the fold")
     var snap = _snapshot_of(e.fs())
-    _assert_members(snap.recheck.members(), List[UInt32](UInt32(1)), "the recheck set")
+    _assert_members(snap.recheck.members(), [UInt32(1)], "the recheck set")
     assert_equal(snap.last_use, UInt64(77), "the snapshot's last use")
     assert_true(snap.present.is_empty(), "the present set is empty")
 
@@ -415,7 +415,7 @@ def test_a_journal_left_by_a_kill_before_its_name_was_synced_is_named_before_rec
     record goes into it: a power loss afterwards keeps the name and the record."""
     var fs = MemFs()
     fs.die_after(UInt64(10))
-    assert_true(len(_open_error(fs, _boot_a())) > 0, "the open of the killed process fails")
+    assert_true(_open_error(fs, _boot_a()).byte_length() > 0, "the open of the killed process fails")
     var restarted = fs.crash(Crash.PROCESS)
     var e = _open(restarted, _boot_a())
     assert_false(e.opened.folded, "a clean journal of the same boot is not folded")

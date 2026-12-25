@@ -61,7 +61,7 @@ struct EntryFile(Copyable, Equatable, ImplicitlyCopyable, Movable, Writable):
             writer.write("snapshot temp")
 
 
-trait EntryFiles(Movable):
+trait EntryFiles(Movable, Deinitable):
     """The operations on an entry's files whose order the journal decides:
     what reaches the disk before what. Every one does blocking I/O on a real
     file system and raises when it fails, with no answer that could be

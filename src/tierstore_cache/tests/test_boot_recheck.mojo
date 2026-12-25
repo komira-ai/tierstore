@@ -170,9 +170,9 @@ def _written(fs: MemFs, boot: Optional[BootId]) raises -> FsEntry:
     """An entry with cells 0..3 committed and cell 3 published but not
     committed."""
     var entry = _open(fs, boot)
-    _publish(entry, List[Int](0, 1, 2), 1)
+    _publish(entry, [0, 1, 2], 1)
     _ = entry.commit_batch()
-    _publish(entry, List[Int](3), 1)
+    _publish(entry, [3], 1)
     return entry^
 
 
@@ -249,7 +249,7 @@ def test_a_corrupted_cell_fails_its_recheck_is_fetched_again_and_the_good_ones_b
     _assert_cell(after, 0, CellState.PRESENT, "after the recheck")
     _assert_cell(after, 1, CellState.ABSENT, "after the failed recheck")
     # The corrupted cell is claimable and is fetched again.
-    _publish(after, List[Int](1), 1)
+    _publish(after, [1], 1)
     var report = after.commit_batch()
     # Cell 0 (rechecked) and cell 1 (refetched) are committed in this boot.
     assert_equal(report.cells_durable, UInt32(2), "cells made durable")
@@ -257,9 +257,9 @@ def test_a_corrupted_cell_fails_its_recheck_is_fetched_again_and_the_good_ones_b
     # Cell 2 was never rechecked: after a process crash in boot B it is still
     # recheck, and cells 0 and 1 are trusted.
     var again = _open(lost.crash(Crash.PROCESS), _boot_b())
-    var want = List[CellState](
+    var want: List[CellState] = [
         CellState.PRESENT, CellState.PRESENT, CellState.RECHECK, CellState.ABSENT
-    )
+    ]
     _assert_states(again.opened.states(), want, "restored after the failed recheck")
     _assert_bytes(again.read_cell(1), _cell_bytes(1, 1), "refetched cell 1")
     _ = entry^
@@ -295,9 +295,9 @@ def test_a_failed_recheck_is_not_rechecked_again_after_a_restart() raises:
     assert_false(_recheck(after, 0, 1), "cell 0 fails its recheck")
     after.close()
     var again = _open(lost.crash(Crash.PROCESS), _boot_b())
-    var want = List[CellState](
+    var want: List[CellState] = [
         CellState.ABSENT, CellState.RECHECK, CellState.RECHECK, CellState.ABSENT
-    )
+    ]
     _assert_states(again.opened.states(), want, "restored after the failed recheck")
     _ = entry^
 
@@ -362,11 +362,11 @@ def test_distrusted_cells_come_back_recheck_after_a_fold() raises:
     not given present, the cell never committed absent."""
     var fs = MemFs()
     var e = _open(fs, _boot_a())
-    _publish(e, List[Int](0, 1, 2), 1)
+    _publish(e, [0, 1, 2], 1)
     _ = e.commit_batch()
-    _publish(e, List[Int](3), 1)
+    _publish(e, [3], 1)
     var distrusted = e.journal.distrust(
-        List[UInt32](UInt32(1), UInt32(2), UInt32(3), UInt32(CELLS + 1))
+        [UInt32(1), UInt32(2), UInt32(3), UInt32(CELLS + 1)]
     )
     assert_equal(len(distrusted), 2, "number of cells distrusted")
     assert_equal(distrusted[0], UInt32(1), "first cell distrusted")
@@ -374,9 +374,9 @@ def test_distrusted_cells_come_back_recheck_after_a_fold() raises:
     e.close()
 
     var again = _open(fs.crash(Crash.PROCESS), _boot_a())
-    var want = List[CellState](
+    var want: List[CellState] = [
         CellState.PRESENT, CellState.RECHECK, CellState.RECHECK, CellState.ABSENT
-    )
+    ]
     _assert_states(again.opened.states(), want, "restored after the distrust")
 
 
@@ -387,18 +387,18 @@ def test_a_retired_journal_writes_nothing_and_keeps_what_it_committed_before() r
     committed before it present and the one published after it absent."""
     var fs = MemFs()
     var e = _open(fs, _boot_a())
-    _publish(e, List[Int](0, 2), 1)
+    _publish(e, [0, 2], 1)
     _ = e.commit_batch()
     e.journal.retire()
     var journal_then = fs.current(EntryFile.JOURNAL)
     var snapshot_then = fs.current(EntryFile.SNAPSHOT)
 
-    _publish(e, List[Int](1), 1)
+    _publish(e, [1], 1)
     var report = e.commit_batch()
     assert_equal(report.data_syncs, UInt32(0), "retired commit data syncs")
     assert_equal(report.cells_durable, UInt32(0), "retired commit cells durable")
     assert_equal(report.records, UInt32(0), "retired commit records")
-    _evict(e, List[CellRun](CellRun(UInt32(2), UInt32(1))))
+    _evict(e, [CellRun(UInt32(2), UInt32(1))])
     e.close()
     _assert_opt_bytes(fs.current(EntryFile.JOURNAL), journal_then, "journal after the retirement")
     _assert_opt_bytes(fs.current(EntryFile.SNAPSHOT), snapshot_then, "snapshot after the retirement")
@@ -414,11 +414,11 @@ def test_a_punch_of_a_retired_journal_reports_nothing_done() raises:
     no byte released."""
     var fs = MemFs()
     var e = _open(fs, _boot_a())
-    _publish(e, List[Int](0), 1)
+    _publish(e, [0], 1)
     _ = e.commit_batch()
     e.journal.retire()
     assert_true(e.evict_cell_cas(UInt32(0), Transition.BEGIN_EVICT), "begin evict 0")
-    var report = e.punch(List[CellRun](CellRun(UInt32(0), UInt32(1))))
+    var report = e.punch([CellRun(UInt32(0), UInt32(1))])
     assert_equal(report.records, UInt32(0), "punch records")
     assert_equal(report.journal_syncs, UInt32(0), "punch journal syncs")
     assert_equal(report.bytes_punched, UInt64(0), "punch bytes released")

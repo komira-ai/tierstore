@@ -89,7 +89,7 @@ struct EntryJournal[F: EntryFiles](Movable):
     var size: UInt64
     # What the open restored.
     var opened: Recovery
-    var _files: F
+    var _files: Self.F
     var _cells: UInt32
     var _boot: Optional[BootId]
     # The epoch of the snapshot on disk and of the journal after it.
@@ -117,7 +117,7 @@ struct EntryJournal[F: EntryFiles](Movable):
     def __init__(
         out self,
         *,
-        var files: F,
+        var files: Self.F,
         var pack: PackId,
         size: UInt64,
         cells: UInt32,
@@ -147,7 +147,7 @@ struct EntryJournal[F: EntryFiles](Movable):
         self._dropped = CellSet(cells)
 
     @staticmethod
-    def open(var files: F, pack: PackId, size: UInt64, boot: Optional[BootId]) raises -> Self:
+    def open(var files: Self.F, pack: PackId, size: UInt64, boot: Optional[BootId]) raises -> Self:
         """Opens the journal of the entry of `pack` (`size` bytes) in boot
         `boot` (none when the boot id could not be read): loads the snapshot,
         replays the journal, and keeps in `opened` the byte of every cell to
@@ -193,7 +193,8 @@ struct EntryJournal[F: EntryFiles](Movable):
                 # that names the error's type.
                 why = String(e)
                 if why.startswith(_FORMAT_PREFIX):
-                    why = String(why[byte = _FORMAT_PREFIX.byte_length() : why.byte_length()])
+                    var rest = String(why[byte = _FORMAT_PREFIX.byte_length() : why.byte_length()])
+                    why = rest^
             if not snapshot:
                 discard = DiscardReason.snapshot(why)
             elif snapshot.value().pack != pack or snapshot.value().size != size:

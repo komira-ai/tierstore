@@ -227,7 +227,8 @@ def test_a_batch_of_runs_is_journaled_with_one_fsync_before_any_punch() raises:
     var data = _current(fs, EntryFile.DATA, "data file")
     assert_equal(len(data), Int(SIZE), "the punch keeps the size")
     _assert_zero(data, 0, MIB, "cell 0")
-    var kept = data[MIB : 2 * MIB].copy()
+    var kept = List[UInt8]()
+    kept.extend(data[MIB : 2 * MIB])
     _assert_bytes(kept, _cell_bytes(1, 1), "cell 1 kept")
     _assert_zero(data, 2 * MIB, len(data), "cells 2 and 3")
 

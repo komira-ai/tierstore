@@ -59,7 +59,8 @@ struct BootId(Copyable, Equatable, ImplicitlyCopyable, Movable, Writable):
         newline."""
         var trimmed = text.copy()
         if trimmed.endswith("\n"):
-            trimmed = String(trimmed[byte = 0 : trimmed.byte_length() - 1])
+            var cut = String(trimmed[byte = 0 : trimmed.byte_length() - 1])
+            trimmed = cut^
         var raw = trimmed.as_bytes()
         var digits = List[UInt8]()
         var group = 0
