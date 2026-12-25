@@ -1,7 +1,9 @@
 //! What the server reads of a request: the path, the query, the body, the hashes the body is
 //! held to, and the pieces a part is stored from.
 
+use std::io::{self, Write};
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -13,9 +15,12 @@ use hyper::body::{Body, Frame};
 use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
+use tracing::Level;
+use tracing::subscriber::with_default;
 
 use crate::Error;
 
+use super::build_info::stderr_log::LineLog;
 use super::chunked::Decoder;
 use super::digests::{Algorithm, TRAILABLE};
 use super::reply::S3Error;
@@ -455,6 +460,59 @@ async fn a_body_that_stalls_or_is_too_large_ends_its_stream_with_an_error() {
     let answer = refused.take().unwrap();
     let too_large = (StatusCode::PAYLOAD_TOO_LARGE, "EntityTooLarge");
     assert_eq!(answer.kind(), too_large);
+}
+
+/// A sink of log lines a test reads back.
+#[derive(Clone, Default)]
+struct Lines(Arc<Mutex<Vec<u8>>>);
+
+impl Lines {
+    fn text(&self) -> String {
+        let bytes = self.0.lock().expect("the buffer is not poisoned").clone();
+        String::from_utf8(bytes).expect("the lines are text")
+    }
+}
+
+impl Write for Lines {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let mut held = self.0.lock().expect("the buffer is not poisoned");
+        held.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Asserts that the refusal of a write's body, taken for the write of a key
+/// (`Refused::aborted`), is the answer to send and is logged as one warning that names the key and
+/// the code, in these words; and that a write whose body was not refused gives nothing and logs
+/// nothing.
+/// Catches: a put aborted for its body that leaves no line naming its key.
+#[tokio::test(start_paused = true)]
+async fn an_aborted_write_is_logged_with_its_key() {
+    let steps = vec![Step::Wait(Duration::from_secs(3600))];
+    let refused = Refused::default();
+    let reader = Reader::new(Scripted::new(steps), 100, IDLE);
+    collected(pieces(reader, unchecked(), refused.clone())).await;
+    let lines = Lines::default();
+    let taken = with_default(LineLog::new(lines.clone(), Level::INFO), || {
+        refused.aborted("cas/l/ab")
+    });
+    let timeout = (StatusCode::BAD_REQUEST, "RequestTimeout");
+    assert_eq!(taken.map(|answer| answer.kind()), Some(timeout));
+    assert_eq!(
+        lines.text(),
+        "tierstore: a write was aborted, and nothing of it is stored: No byte of the request \
+         body arrived within 30s. key=\"cas/l/ab\" code=\"RequestTimeout\"\n"
+    );
+    let quiet = Lines::default();
+    let none = with_default(LineLog::new(quiet.clone(), Level::INFO), || {
+        refused.aborted("cas/l/ab")
+    });
+    assert!(none.is_none());
+    assert_eq!(quiet.text(), "");
 }
 
 /// The head of an unsigned stream with a trailing checksum `name` of `length` bytes of data.

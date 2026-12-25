@@ -65,10 +65,12 @@ pub trait ObjectStore: Send + Sync + 'static {
     /// A store that keeps the bytes of a PUT whose body was cut short breaks this contract:
     /// SeaweedFS 4.54 can keep a PUT without `Content-Type` whose body carries no checksum as an
     /// object of the bytes that came, 0 of them when the body failed before its first byte (see
-    /// `s3/bound.rs`). The S3 store mends it there after the fact: its PUT carries a token of its
-    /// own, and one that got no answer is followed by one look at the key, which deletes an object
-    /// of another length than `len` that carries the token, and no other object (see
-    /// `s3/cut_put.rs`). A write whose key names the SHA-256 of the bytes is
+    /// `s3/bound.rs`). The S3 store's PUT carries a `Content-Type`, so SeaweedFS does not keep it,
+    /// and the store mends a store that keeps it anyway after the fact: its PUT carries a token of
+    /// its own, and one that got no answer is followed by one look at the key, and by one more
+    /// before the next create-only PUT of the key while the first found no object or failed, which
+    /// delete an object of another length than `len` that carries the token, and no other object
+    /// (see `s3/cut_put.rs`). A write whose key names the SHA-256 of the bytes is
     /// [`ObjectStore::put_stream_content_bound`], which sends the digest for the store to check,
     /// so that such a store refuses the body cut short and keeps nothing.
     fn put_stream(

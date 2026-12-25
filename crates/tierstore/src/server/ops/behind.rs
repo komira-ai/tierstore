@@ -246,7 +246,7 @@ impl Server {
             .outbox
             .put_or_void(slot, behind, key, create_only, len, body)
             .await;
-        if let Some(error) = refused.take() {
+        if let Some(error) = refused.aborted(key) {
             return Err(error);
         }
         let written = match put.map_err(S3Error::from)? {

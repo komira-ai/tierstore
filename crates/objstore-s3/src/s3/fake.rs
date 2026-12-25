@@ -34,10 +34,11 @@
 //!
 //! A request whose body ends before its `Content-Length` (the client went away) reaches nothing,
 //! unless a test makes the service keep the bytes that came of a PUT cut short, as SeaweedFS 4.54
-//! can ([`FakeS3::keep_cut_bodies`], `fake/cut.rs`). A test can hold every HEAD until it lets
-//! them go ([`FakeS3::hold_heads`], `fake/held.rs`), so that the service has taken such a PUT
-//! before it answers the HEAD a client sends after it; and stall or fail every request under a key
-//! prefix ([`FakeS3::serve_as`]): an upstream that hangs, or one that answers only errors.
+//! can ([`FakeS3::keep_cut_bodies`], [`FakeS3::keep_untyped_cut_bodies`], `fake/cut.rs`). A test
+//! can hold every HEAD until it lets them go ([`FakeS3::hold_heads`], `fake/held.rs`), so that the
+//! service has taken such a PUT before it answers the HEAD a client sends after it; and stall or
+//! fail every request under a key prefix ([`FakeS3::serve_as`]): an upstream that hangs, or one
+//! that answers only errors.
 //!
 //! A PUT that carries `x-amz-copy-source` is CopyObject, or UploadPartCopy with an upload id and a
 //! part number, with S3's four source conditions (`fake/copy.rs`).
@@ -260,8 +261,9 @@ struct State {
     ignore_delete_condition: bool,
     /// Checksums are taken and neither checked nor kept ([`FakeS3::ignore_checksums`]).
     ignore_checksums: bool,
-    /// A PUT whose body was cut short is taken with the bytes that came ([`FakeS3::keep_cut_bodies`]).
-    keep_cut: bool,
+    /// Which PUTs whose body was cut short are taken with the bytes that came
+    /// ([`FakeS3::keep_cut_bodies`], [`FakeS3::keep_untyped_cut_bodies`]).
+    keep_cut: cut::KeepCut,
     /// How many requests had a body cut short ([`FakeS3::cut_requests`]).
     cut: u64,
     /// How many requests the service has read the head of ([`FakeS3::requests_begun`]).
@@ -414,15 +416,23 @@ impl FakeS3 {
     }
 
     /// From now on takes a PUT of a whole object whose body ends before its `Content-Length`
-    /// with the bytes that came, as SeaweedFS 4.54 takes one without `Content-Type` (see
-    /// `fake/cut.rs`): its conditions and its `x-amz-checksum-sha256` decide as for any PUT, so
-    /// one that carries the checksum of the whole body is refused and one without it is kept.
+    /// with the bytes that came, whatever its `Content-Type`, as a store that keeps every such
+    /// PUT would (see `fake/cut.rs`): its conditions and its `x-amz-checksum-sha256` decide as for
+    /// any PUT, so one that carries the checksum of the whole body is refused and one without it
+    /// is kept.
     pub fn keep_cut_bodies(&self) {
-        self.lock().keep_cut = true;
+        self.lock().keep_cut = cut::KeepCut::Any;
+    }
+
+    /// As [`FakeS3::keep_cut_bodies`], for a PUT without `Content-Type` only, as SeaweedFS 4.54
+    /// takes one (its MIME sniff drops the error of the read); one that names its type is cut
+    /// and reaches nothing.
+    pub fn keep_untyped_cut_bodies(&self) {
+        self.lock().keep_cut = cut::KeepCut::Untyped;
     }
 
     /// How many requests so far had a body that ended before its `Content-Length`, taken or not
-    /// ([`FakeS3::keep_cut_bodies`]).
+    /// ([`FakeS3::keep_cut_bodies`], [`FakeS3::keep_untyped_cut_bodies`]).
     #[must_use]
     pub fn cut_requests(&self) -> u64 {
         self.lock().cut

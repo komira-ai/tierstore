@@ -502,12 +502,14 @@ What they do not count:
 
 Two families count the puts of an object that fail, and what is done about an object of the wrong
 length a failed put can leave in the upstream S3 store (some stores keep a PUT whose body was cut
-short as an object of the bytes that came, 0 of them for a body that failed before its first byte).
+short as an object of the bytes that came, 0 of them for a body that failed before its first byte;
+SeaweedFS 4.54 does so for a PUT without `Content-Type`, and every single PUT of tierstore names one,
+`application/octet-stream`, so that it keeps nothing).
 
 | name | type | labels | increments when |
 |---|---|---|---|
 | `tierstore_s3_put_failures_total` | counter | `reason`: `timeout`, `incomplete`, `bad_digest`, `too_large`, `busy`, `full`, `exists`, `upstream`, `other` | a `PUT` of an object on the S3 listener whose body the front streams (no `If-Match`, no `If-None-Match` but `*`) was answered with an error, by the code of the answer |
-| `tierstore_cache_upstream_short_objects_total` | counter | `result`: `removed`, `left`, `failed`, `skipped` | a single PUT the cache sent its S3 upstream got no answer (its body or its connection failed) and the one HEAD of the key after it found an object of another length than the put declared, or could not be made, or was not made |
+| `tierstore_cache_upstream_short_objects_total` | counter | `result`: `removed`, `left`, `failed`, `skipped` | a single PUT the cache sent its S3 upstream got no answer (its body or its connection failed) and the one HEAD of the key after it, or the one before a later create-only put of the key, found an object of another length than the put declared, or could not be made, or was not made |
 | `tierstore_cache_upstream_failed_aborts` | gauge | none | the multipart uploads of the cache's S3 upstream whose abort failed (or found no room to run), kept to be aborted again when the store next answers; at most 1024 |
 | `tierstore_cache_upstream_failed_aborts_dropped_total` | counter | none | a failed abort was dropped from that list (it was full, or the abort was sent 8 times) and is left to the bucket's lifecycle rule (`AbortIncompleteMultipartUpload`) |
 
@@ -529,6 +531,14 @@ The results of the look after a single PUT that got no answer:
 - `left`: the object did not carry that token: it was there before the put began (the store refused a create-only PUT on it), or another writer made it. It is left as it is.
 - `failed`: the HEAD or the DELETE failed, they did not end within 10 s, or the object had no entity tag; an object of the wrong length may have stayed.
 - `skipped`: the look was not made: 16 looks and aborts after failed writes were running already. An object of the wrong length may have stayed.
+
+The look is one HEAD, and the store may make the object after it. So the upstream keeps a record of
+the last 256 PUTs that got no answer, in memory, and the record of one whose look found no object,
+or failed, is kept until the next create-only put of its key on that node: one more HEAD before that
+put, and the object of the wrong length that carries the token of such a PUT is deleted on its
+entity tag first (`removed`; `failed` if the HEAD or the DELETE failed), so the put creates the key.
+Any other object stays, and the create-only put is 412 as for any key that exists. A restart forgets
+the record.
 
 An object of the length the put declared, or no object, counts nothing. A put the store answered
 (even with an error) is not looked after, nor is one that never reached it (the connection could not
