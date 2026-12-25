@@ -148,6 +148,9 @@ pub(super) async fn serve_combined_until_signalled(
         }
         super::build_info::stderr_log::answer(&format!("{line} commit={COMMIT}\n"));
         super::config_load::content::say_default_note();
+        // The fronts serve: the unit (`Type=notify`) is ready, and a unit ordered after it starts.
+        #[cfg(target_os = "linux")]
+        super::treefs::tell_ready();
     };
     let disk: Arc<dyn Disk> = Arc::new(SystemDisk);
     serve_combined(&settings, disk, stop, announce).await?;

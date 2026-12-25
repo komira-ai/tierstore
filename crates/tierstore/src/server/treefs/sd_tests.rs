@@ -9,7 +9,7 @@ use std::os::unix::net::UnixDatagram;
 use rustix::pipe::{PipeFlags, pipe_with};
 use tierstore_testkit::dir::TestDir;
 
-use super::{Environment, FUSE_NAME, Manager, Stored, environment, take};
+use super::{Environment, FUSE_NAME, Manager, Stored, environment, say_ready, take};
 use crate::server::treefs::testing::FakeManager;
 
 /// The environment of a unit whose descriptor store holds `names`, started as process `pid`.
@@ -176,4 +176,22 @@ fn a_manager_that_cannot_be_reached_and_too_many_descriptors_are_errors() {
     let many = vec![stdin.as_fd(); 300];
     let error = channel.send("FDSTORE=1", &many).unwrap_err();
     assert!(error.to_string().contains("too many"), "{error}");
+}
+
+/// Asserts that `say_ready` tells a manager that listens `READY=1`, once, and that a manager that
+/// cannot be reached leaves the process going on (the failure is said, not returned): a start
+/// whose unit cannot be told still serves. Catches a start of a node with no mount that never
+/// tells its `Type=notify` unit it is ready, and one that ends because the manager is gone.
+#[test]
+fn say_ready_tells_a_manager_that_listens_and_goes_on_past_one_that_is_gone() {
+    let dir = TestDir::under(std::env::temp_dir(), "tfs-sd-say");
+    let manager = FakeManager::start(&dir.path().join("notify.sock"));
+    let channel = Manager::new(Some(manager.socket().as_os_str()));
+    say_ready(&channel);
+    channel.barrier().unwrap();
+    assert_eq!(manager.texts(), ["READY=1", "BARRIER=1"]);
+    say_ready(&Manager::new(Some(
+        dir.path().join("nobody-home").as_os_str(),
+    )));
+    say_ready(&Manager::new(None));
 }

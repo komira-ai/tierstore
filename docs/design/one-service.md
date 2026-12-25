@@ -259,7 +259,7 @@ ExecStartPre=+/var/lib/hostkeeper/packages/tierstore/current/bin/tierstore updat
 ExecStartPre=/usr/local/libexec/tierstore/tierstore --config /etc/tierstore/config.toml --check-config
 ExecStart=/usr/local/libexec/tierstore/tierstore --config /etc/tierstore/config.toml
 KillSignal=SIGTERM
-TimeoutStartSec=300
+TimeoutStartSec=infinity
 TimeoutStopSec=960
 Restart=on-failure
 RestartSec=2
@@ -302,8 +302,10 @@ FileDescriptorStorePreserve=restart
   package directories are root's alone and the copy is root's. The second `ExecStartPre=` is the file check, as `tierstore`:
   a file the process refuses fails the start before it touches anything, so a start beside a serving instance leaves that
   instance running.
-- `TimeoutStopSec=960`: the S3 drain (10 s settle, 15 minutes deadline). `TimeoutStartSec=300`: above `params.handoff_wait`
-  plus the attachments made again.
+- `TimeoutStopSec=960`: the S3 drain (10 s settle, 15 minutes deadline). `TimeoutStartSec=infinity`: `READY=1` comes after
+  the cache is open, which took minutes on a slow disk and has no bound, so a bounded start would be killed and open the
+  cache again at every restart; the update hook bounds its own wait (3.6). (An earlier draft had 300 s, above
+  `params.handoff_wait` plus the attachments made again, before the cache's open was counted.)
 - `CPUWeight=1000`, `IOWeight=1000`: ten times the share of a unit at systemd's default of 100, the job agent's unit
   (and the jobs in it) among them, so that on a busy cache node the jobs wait and not their mounts and reads. Shares, not
   limits: an idle host gives the jobs every cycle the process does not use. `IOWeight=` acts where the device's IO
@@ -416,8 +418,7 @@ start runs it, and that the take is the one hand-over of 3.1:
    2. Else **adopt** the descriptor systemd kept in the store under the name `fuse` (`LISTEN_FDS`, `LISTEN_FDNAMES`,
       `LISTEN_PID`: platform markers, allowed by S2; `server/treefs/sd.rs`).
    3. Else **mount afresh**: find any mount of type `fuse.tierstore-fs` at the mount point in `/proc/self/mountinfo` without
-      touching the mount point (a `stat` of a mount whose descriptor some process holds but does not read blocks; today's
-      `discard_dead_mount` does a `stat` and acts only on `ENOTCONN`). Such a mount has no server: nothing answered the
+      touching the mount point (a `stat` of a mount whose descriptor some process holds but does not read blocks). Such a mount has no server: nothing answered the
       hand-over and the store had nothing. Abort its connection and detach it, make the mount point, open `/dev/fuse`,
       `mount(2)`, and put the descriptor in the store (`FDSTORE=1`, `FDNAME=fuse`, and wait for the barrier, as today).
 
@@ -429,8 +430,8 @@ start runs it, and that the take is the one hand-over of 3.1:
    the mount over or ends. Every mount of this file system stacked at the mount point is aborted and detached in step iii,
    the table read again after each, down to a mount it leaves. A FUSE mount of another type there
    (`fuse`, as a mount an earlier release made can show) is detached too when its connection is dead (the kernel's
-   directory of connections, with `fusectl` mounted, does not show it, or a `stat` of the mount point, bounded on a thread of its own, says `ENOTCONN`), and
-   left when it may be live. A kept descriptor whose connection the kernel
+   directory of connections, with `fusectl` mounted, does not show it, or a `stat` of the mount point, bounded on a thread of its own, says `ENOTCONN`,
+   or `ECONNABORTED` when the connection was aborted while the `stat` waited), and left when it may be live. A kept descriptor whose connection the kernel
    aborted (its device says so to `poll(2)`) is not adopted in step ii: it is taken out of the store, and step iii follows.
 3. Open the cache (read-only until it holds the lock), take or bind the S3 and OCI sockets (in the same conversation, for a take), make the file system's state ready (the tree
    table, the attachments made again from their manifests, the control socket or, for a take, the one received, the put
@@ -757,8 +758,9 @@ close-on-exec, and the `flock` on them. So a Mac hands over to the next image of
   markers, `fs_live` and `fs_next`, and `fs_launchd_label` go (section 5). The record keeps decoding `fs_live` and `fs_next`
   (B8: `tests/stored_formats/fixtures/hook_record_systemd_fs.json` stays and its test still passes); a release that no
   longer writes them reads them only to refuse an update of a node that still runs a `tierstore-fs` unit (section 4.1).
-- **The start wait.** `Type=notify` makes `systemctl start` return at `READY=1`, as for the fs unit today
-  (`FS_START_TIMEOUT`, 330 s in `update_hook/system.rs`); the hook then looks at `/readyz` for the target version as today.
+- **The start wait.** `Type=notify` makes `systemctl start` return at `READY=1`. The hook waits for it up to
+  `START_TIMEOUT` (120 s, `update_hook/system.rs`); a start still `activating` then is a start begun (its cache may take
+  minutes to open), and the hook then looks at `/readyz` for the target version as today, within the looks' own bound.
 
 ## 4. Migration: one window per group
 

@@ -85,15 +85,26 @@ pub(in crate::server) struct InProcTree {
     clock: Arc<dyn Clock>,
     lost: AtomicBool,
     lost_tx: watch::Sender<bool>,
+    /// Called by the tree's drop once it has told the manager that its entries may be unused:
+    /// what a room-making that the note woke on another thread may find from then on.
+    #[cfg(test)]
+    noted: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 impl Drop for InProcTree {
     fn drop(&mut self) {
-        for held in &self.packs {
+        // Each held pack goes as it is released, so that the tree keeps no reference to an entry
+        // when the manager hears of it: one still held would make it look in use to the
+        // room-making the note wakes, which would let go of nothing and hear no later note.
+        for held in self.packs.drain(..) {
             held.entry.release(self.holder);
         }
         // The entries released may be the room a tree waiting for its turn needs.
         self.store.limits().note_unused();
+        #[cfg(test)]
+        if let Some(noted) = self.noted.take() {
+            noted();
+        }
     }
 }
 
@@ -116,6 +127,8 @@ impl InProcTree {
             clock: parts.clock,
             lost: AtomicBool::new(false),
             lost_tx: watch::Sender::new(false),
+            #[cfg(test)]
+            noted: None,
         };
         for pack in 0..tree.list.pack_count() {
             // Cells of another size than the read path's are refused, as `open-pack` refuses them.
@@ -140,6 +153,12 @@ impl InProcTree {
             tree.packs.push(Held { entry, spec });
         }
         Ok(tree)
+    }
+
+    /// Calls `noted` once the tree's drop has told the manager that its entries may be unused.
+    #[cfg(test)]
+    pub(in crate::server) fn on_noted(&mut self, noted: impl FnOnce() + Send + Sync + 'static) {
+        self.noted = Some(Box::new(noted));
     }
 
     /// Whether the tree is lost (4.6). A lost tree stays lost until it is dropped.

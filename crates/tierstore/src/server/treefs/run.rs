@@ -6,7 +6,8 @@
 //! `mount_lock.rs`), is aborted and detached, with no look at the mount point; a FUSE mount of
 //! another type there (`fuse`, as a mount an earlier release made can show) is detached, with no
 //! abort, when its connection is dead (the kernel's directory of connections no longer shows it,
-//! or a `stat` of the mount point, bounded on a thread of its own, says `ENOTCONN`); the cache directory must be on a file system that is not stacked (the job's
+//! or a `stat` of the mount point, bounded on a thread of its own, says `ENOTCONN`, or
+//! `ECONNABORTED` when the connection was aborted while the `stat` waited); the cache directory must be on a file system that is not stacked (the job's
 //! overlay above this mount must stay within the kernel's depth of stacking); the neutral start is
 //! done (`Setup`: a table of tree numbers afresh, the attachments made again, the thread started
 //! that tells the cache which trees are attached once the cache answers, the control socket
@@ -214,8 +215,9 @@ fn make_directories(settings: &FsSettings) -> Result<(), StartError> {
 }
 
 /// What a fresh start does first: `discard`, which detaches a dead mount at the mount point, and
-/// then the directories. A dead mount answers `mkdir` with `EEXIST` and `stat` with `ENOTCONN`, so
-/// `create_dir_all` fails on it: it must be gone before the directories are made.
+/// then the directories. A dead mount answers `mkdir` with `EEXIST` and `stat` with `ENOTCONN`
+/// (`ECONNABORTED` for a `stat` that waited when the connection was aborted), so `create_dir_all`
+/// fails on it: it must be gone before the directories are made.
 fn begin(settings: &FsSettings, discard: impl FnOnce()) -> Result<(), StartError> {
     discard();
     make_directories(settings)
@@ -673,7 +675,11 @@ fn is_fuse(fstype: &str) -> bool {
 
 /// Why the FUSE mount `found` at `mountpoint` is dead, or `None` when it may be live: the kernel's
 /// directory of connections shows connections and none for its connection, or a look at the mount
-/// point (`look`, the `stat` of [`look_within`]) says `ENOTCONN`. A directory of connections that
+/// point (`look`, the `stat` of [`look_within`]) says `ENOTCONN` (the connection was dead when the
+/// `stat` was asked) or `ECONNABORTED` (it was aborted while the `stat` waited: the kernel ends so
+/// every request it holds when the last descriptor of the connection closes, as when its server
+/// dies, or a child of the server that still held a copy of the descriptor execs, after the `stat`
+/// was asked). A directory of connections that
 /// shows none says nothing (it is empty where `fusectl` is not mounted on it), and neither does
 /// one that is not there or cannot be read, nor a look that says anything else or does not
 /// answer.
@@ -696,7 +702,12 @@ fn dead(
         ));
     }
     match look(mountpoint) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotConnected => {
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotConnected | std::io::ErrorKind::ConnectionAborted
+            ) =>
+        {
             Some(format!("a stat of it says: {error}"))
         }
         _ => None,

@@ -10,7 +10,7 @@ use crate::files::Files;
 
 /// The file of a node over the cold directory beside the key of `files`, with `server_extra` in
 /// `[server]`.
-fn node_file(files: &Files, name: &str, server_extra: &str) -> String {
+pub(crate) fn node_file(files: &Files, name: &str, server_extra: &str) -> String {
     let root = files.key.parent().unwrap().to_path_buf();
     let text = format!(
         r#"

@@ -770,6 +770,10 @@ fn the_package_depends_on_the_glibc_the_binary_is_linked_against() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the Debian maintainer scripts run on Linux alone, with its sh and tools"
+)]
 fn postinst_configure_on_a_fresh_host_makes_the_config_directory_and_starts_nothing() {
     // Catches: a postinst that does not make /etc/tierstore (root, group tierstore, 0750) on a
     // host that has none, one that writes a configuration (the example as the live file) or a
@@ -795,6 +799,10 @@ fn postinst_configure_on_a_fresh_host_makes_the_config_directory_and_starts_noth
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the Debian maintainer scripts run on Linux alone, with its sh and tools"
+)]
 fn postinst_leaves_a_config_directory_that_is_there_as_it_is() {
     // Catches: a postinst that changes the group or the mode of a host's /etc/tierstore, or a
     // file in it, on an install or an upgrade (the farm's files there are root's and its own),
@@ -832,6 +840,10 @@ fn postinst_leaves_a_config_directory_that_is_there_as_it_is() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the Debian maintainer scripts run on Linux alone, with its sh and tools"
+)]
 fn postinst_makes_no_directory_without_the_group_and_no_reload_without_systemd() {
     // Catches: a postinst that fails the install when the account's group is not named
     // tierstore (a host whose account was made by hand), one that makes a directory the service
@@ -858,6 +870,10 @@ fn postinst_makes_no_directory_without_the_group_and_no_reload_without_systemd()
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the Debian maintainer scripts run on Linux alone, with its sh and tools"
+)]
 fn postinst_does_nothing_but_on_configure() {
     // Catches: a postinst that acts on the unwinding of a failed upgrade or removal, where dpkg
     // asks it to put back what was there and nothing else.
@@ -876,6 +892,10 @@ fn postinst_does_nothing_but_on_configure() {
 }
 
 #[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "the Debian maintainer scripts run on Linux alone, with its sh and tools"
+)]
 fn postrm_reloads_systemd_on_remove_and_purge_and_leaves_the_host_files() {
     // Catches: a postrm that deletes /etc/tierstore or a file in it (the host's configuration
     // and keys) on a purge, one that reloads on an upgrade, and one that calls systemctl with no

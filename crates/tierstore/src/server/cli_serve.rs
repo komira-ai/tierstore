@@ -200,6 +200,9 @@ pub async fn run_handing(
     });
     let stop = stopped_by(stop, offer);
     ready(addresses);
+    // The fronts serve: the unit (`Type=notify`) is ready, and a unit ordered after it starts.
+    #[cfg(target_os = "linux")]
+    super::treefs::tell_ready();
     let oci_drain = oci.as_ref().map(OciListener::drain);
     let (late_s3, late_oci) = (Arc::clone(&server), oci_drain.clone());
     let (watcher, oci_stopped) =

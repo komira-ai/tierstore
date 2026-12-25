@@ -72,7 +72,7 @@ use super::launch::{self, End, Platform, Started, ended, hang, leave_to_kernel};
 use super::mount_lock::{self, Held, MountLock};
 use super::recover::Connection;
 use super::run::{Kernel, Prepared, Running};
-use super::sd::Manager;
+use super::sd::{self, Manager};
 use super::start::StartError;
 use super::steps::Steps;
 
@@ -532,9 +532,7 @@ impl Served {
     /// Tells the service manager that the unit is ready (`READY=1`); a manager that cannot be told
     /// is said, and the process goes on.
     pub(in crate::server) fn ready(&self) {
-        if let Err(why) = self.manager.ready() {
-            tracing::warn!("tierstore: cannot tell the service manager it is ready: {why}");
-        }
+        sd::say_ready(&self.manager);
     }
 
     /// The connection to the instance the mount was taken from in the one hand-over, after its

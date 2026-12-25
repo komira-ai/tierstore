@@ -109,6 +109,23 @@ impl Environment {
     }
 }
 
+/// Tells the service manager that started this process, where one listens (`NOTIFY_SOCKET`), that
+/// the unit is ready (`READY=1`): the start of a node that serves no mount of its own (a storage
+/// node, a node over the cold tier alone, a storage node with a cache), once its fronts serve. The
+/// unit is `Type=notify` (`packaging/tierstore@.service`), so a unit ordered after it starts only
+/// then. A cache node's start says it through the manager its service holds ([`say_ready`]).
+pub(in crate::server) fn tell_ready() {
+    say_ready(&Manager::new(environment().notify_socket.as_deref()));
+}
+
+/// Tells `manager` that the unit is ready. A manager that cannot be told is said on stderr and the
+/// process goes on serving: the unit's start then ends as its manager ends one that never said so.
+pub(super) fn say_ready(manager: &Manager) {
+    if let Err(why) = manager.ready() {
+        tracing::warn!("tierstore: cannot tell the service manager it is ready: {why}");
+    }
+}
+
 /// An owned duplicate of the descriptor number `fd` of this process, which the service manager
 /// passed. The original stays open (a process that is not going to exec anything loses nothing by
 /// that).

@@ -48,7 +48,8 @@
 # one is refused with exit status 4 and does not disturb it.
 #
 # Before=js-agent-crun.service: on a build node, the job agent starts after the instances, whose
-# mount and cache its jobs read. It is an order only: an order on a unit that is not installed is
+# mount and cache its jobs read, and so (the unit is Type=notify, below) once an instance that is
+# starting serves its mount. It is an order only: an order on a unit that is not installed is
 # ignored, so a host without the agent needs nothing of it, and the agent's own start still waits
 # for what it needs.
 #
@@ -68,10 +69,29 @@
 # directories /run/tierstore-fs and /run/tierstore, kept across restarts; and the file system's
 # restart values, below.
 # RestrictNamespaces=yes stays: it is a system-call filter, not a namespace, and the process makes
-# no namespace. The unit is Type=simple: a start is done when the process runs, and the
-# READY=1 the process sends where a service manager listens is not waited for. There is no second
-# unit: `tierstore fs` is not a process, and the earlier layout's tierstore-fs@.service is
-# refused by `tierstore update-hook` (crates/tierstore/docs/update-hook.md "The second unit").
+# no namespace. There is no second unit: `tierstore fs` is not a process, and the earlier layout's
+# tierstore-fs@.service is refused by `tierstore update-hook` (crates/tierstore/docs/update-hook.md
+# "The second unit").
+#
+# Readiness: the unit is Type=notify, and a start is done when the process says READY=1. It says it
+# once it serves: its cache open, its mount served (on a node with an `fs` interface: the mount
+# root, and the put directory where `put` is enabled, answered by the process's readers) and its
+# fronts bound; a node with no mount says it once its fronts serve. So a unit ordered After= an
+# instance starts only once the instance serves its mount. In a hand-over the start that takes the
+# sockets says READY=1 once the instance that served has handed them over with the mount; that
+# instance said it at its own start (it hands nothing over before), then drains and exits 0, which
+# is not a failure and stops no unit ordered after it: a unit ordered After= both instances is
+# neither stopped nor started again by a hand-over. NotifyAccess=main: only the instance's own
+# process is heard; the check of ExecStartPre= sends nothing. TimeoutStartSec=infinity: a start
+# waits as long as its cache takes to open (minutes on a slow disk; there is no bound of it to add
+# to), since a start killed at a bound would open the cache again from its beginning at every
+# restart and never serve; the update hook bounds its own wait (crates/tierstore/docs/update-hook.md
+# "On Linux"), and a stop during a start is a stop as before. The bound is the whole start's, so
+# the ExecStartPre= steps have none either: a start that hangs before READY=1 stays activating, is
+# not tried again, and holds a `systemctl start` and the units ordered after it until it is stopped.
+# A start stopped while it waits for the other instance's mount lock exits 0 before READY=1: under
+# `systemctl stop` the stop job ends it, stopped; a stop signal sent outside a stop job ends it
+# with result 'protocol', which Restart=on-failure starts again.
 #
 # The drain is the defaults of `server.drain_lb_wait` (10 s) and `server.drain_deadline` (15 m),
 # which TimeoutStopSec= is above; the unit passes no flag for it.
@@ -111,7 +131,9 @@ Before=js-agent-crun.service
 StartLimitIntervalSec=0
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=infinity
 User=tierstore
 StateDirectory=tierstore
 StateDirectoryMode=0700
