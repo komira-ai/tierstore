@@ -160,6 +160,25 @@ LimitNOFILE=1048576
 # io.weight (the BFQ scheduler or io.cost), and is a no-op elsewhere.
 CPUWeight=1000
 IOWeight=1000
+# A memory floor (MemoryMin=): while the kernel reclaims memory and finds other memory it can take,
+# it takes none of this instance's below the floor. On a build node the jobs run with no memory cap,
+# and the host's swap is their margin; without a floor, a burst of jobs has the kernel reclaim this
+# process's memory as readily as theirs, and every mount and read of the jobs then waits on the
+# pages it pushed out. The floor is what the process must keep resident to serve builds, with no
+# margin: 2765M (2.7 GiB) of anonymous memory, the most the instances held on six build nodes
+# (memory.stat anon, 2.5 to 2.7 GiB each), and 2048M of page cache, the tree lists the process keeps
+# mapped, which every lookup in a build's tree reads (fs.tree_list_ram_bytes as the build nodes set
+# it, the budget the process holds them to, tierstore_fs_tree_list_mapped_bytes; the kernel may
+# drop such a page under pressure, and the lookup then waits on the disk). The rest of its page
+# cache is of its cache files, which a read the kernel's cache misses reads again from the cache's
+# own disk; the copy of a file a job reads hot is the mount's, charged to the job's cgroup, which no
+# floor here can keep. A floor is not a limit, and memory under it that the process does not use is
+# not held from anyone. It holds only as far as the slices above it hold: system-tierstore.slice
+# carries both instances' floors (packaging/system-tierstore.slice.d/10-resources.conf), and
+# system.slice, the host's, must carry that sum beside its other units' floors, since a child's
+# protection never exceeds its parent's. The unit sets no MemoryMax= or MemoryHigh=: a cap would end
+# or stall the process every job's mount and reads go through.
+MemoryMin=4813M
 UMask=0077
 NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_SYS_ADMIN

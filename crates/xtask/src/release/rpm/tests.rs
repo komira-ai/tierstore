@@ -94,7 +94,7 @@ fn the_package_lists_the_files_of_the_deb_at_the_same_modes_owned_by_root() {
                 none
             ),
             entry(
-                "/usr/lib/systemd/system/system-tierstore.slice.d/10-cpu-weight.conf",
+                "/usr/lib/systemd/system/system-tierstore.slice.d/10-resources.conf",
                 0o644,
                 false,
                 none
@@ -193,9 +193,9 @@ fn the_payload_holds_the_binary_the_packaging_files_the_licence_and_the_notice()
     assert_eq!(
         content(
             &bytes,
-            "/usr/lib/systemd/system/system-tierstore.slice.d/10-cpu-weight.conf"
+            "/usr/lib/systemd/system/system-tierstore.slice.d/10-resources.conf"
         ),
-        packaging("system-tierstore.slice.d/10-cpu-weight.conf")
+        packaging("system-tierstore.slice.d/10-resources.conf")
     );
     assert_eq!(
         content(&bytes, "/usr/lib/sysusers.d/tierstore.conf"),

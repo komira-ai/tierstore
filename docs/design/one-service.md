@@ -269,6 +269,7 @@ RestartPreventExitStatus=3 4
 LimitNOFILE=1048576
 CPUWeight=1000
 IOWeight=1000
+MemoryMin=4813M
 UMask=0077
 NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_SYS_ADMIN
@@ -310,6 +311,7 @@ FileDescriptorStorePreserve=restart
   (and the jobs in it) among them, so that on a busy cache node the jobs wait and not their mounts and reads. Shares, not
   limits: an idle host gives the jobs every cycle the process does not use. `IOWeight=` acts where the device's IO
   controller honours `io.weight` (BFQ or io.cost).
+- `MemoryMin=4813M`: a memory floor, not a limit (the template's comment says what it is made of; the slice has twice it).
 - The runtime directory keeps the name `/run/tierstore-fs`, so a process of the new layout reads the state a `tierstore fs`
   process left there (section 4.2), and `/run/tierstore` is the mount point's parent, as today.
 - The job runtime's unit orders itself after the mount by `After=` and `Wants=` on `tierstore@a.service tierstore@b.service`
