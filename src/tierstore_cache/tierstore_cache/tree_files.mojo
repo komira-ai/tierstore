@@ -38,6 +38,7 @@ from std.collections import Dict, Set
 
 from json import JsonValue, parse_json_bytes, write_json_string, write_u64_dec
 from libc.at_calls import at_cwd, renameat
+from libc.posix_io import RawWriteFd
 from tstr_codec import BuiltFile, BuiltRecord, TreeDigest
 
 from .journal_format import _valid_utf8
@@ -101,8 +102,9 @@ def write_new(path: String, bytes: Span[UInt8, _]) raises:
     After a success nothing is left beside `path`."""
     var beside = String(path, ".new")
     try:
-        with open(beside, "w") as file:
-            file.write_bytes(bytes)
+        var fd = RawWriteFd.open_truncate(beside)
+        fd.write_bytes(bytes)
+        fd.close()
     except e:
         raise Error(String("TreeFilesError: ", path, ": ", String(e)))
     try:

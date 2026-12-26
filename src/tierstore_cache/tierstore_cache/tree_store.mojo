@@ -388,7 +388,8 @@ struct TreeStore(Movable):
             return None
         var located = found.take()
         if located.path.endswith("/"):
-            located.path = String(located.path[byte = 0 : located.path.byte_length() - 1])
+            var trimmed = String(located.path[byte = 0 : located.path.byte_length() - 1])
+            located.path = trimmed^
         return located^
 
     def _locate(self, scope: String, key: String, now_ms: UInt64) -> Optional[Located]:

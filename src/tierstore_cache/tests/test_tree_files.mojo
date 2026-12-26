@@ -731,8 +731,8 @@ def test_a_file_is_written_beside_its_name_and_renamed() raises:
         write_new(missing, Span(first))
     except e:
         message = String(e)
-    assert_true(message.startswith("TreeFilesError: "))
-    assert_true(missing in message)
+    assert_true(message.startswith("TreeFilesError: "), message)
+    assert_true(missing in message, message)
 
 
 def main() raises:

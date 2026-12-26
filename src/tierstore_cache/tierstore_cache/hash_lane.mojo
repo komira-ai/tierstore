@@ -203,7 +203,7 @@ struct LaneStats(Copyable, Movable):
         self.mismatched = ByPriority()
 
 
-trait CellHasher(Movable):
+trait CellHasher(Deinitable, Movable):
     """What hashes a cell. `HashLane` calls it from its hash threads, several
     at once, with no lock held."""
 
@@ -243,6 +243,10 @@ struct CellJob(Movable):
         self.bytes = bytes^
         self.priority = priority
 
+    def _into_bytes(deinit self) -> List[UInt8]:
+        """The job's bytes; the rest of it is gone."""
+        return self.bytes^
+
 
 struct HashedCell(Movable):
     """A judged cell: its number, the verdict and its bytes, unchanged."""
@@ -272,8 +276,8 @@ struct _Cell(Movable):
         self.state = AtomicI32(_PENDING)
         self.cell = job.cell
         self.priority = job.priority
-        self.expected = job.expected^
-        self.bytes = Optional[List[UInt8]](job.bytes^)
+        self.expected = job.expected.copy()
+        self.bytes = Optional[List[UInt8]](job^._into_bytes())
         self.verdict = Verdict.MISMATCH
 
 

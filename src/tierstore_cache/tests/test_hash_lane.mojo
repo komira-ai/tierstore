@@ -344,7 +344,13 @@ def test_only_the_corrupt_cells_of_a_pack_fail_whatever_the_order() raises:
     var seen = List[Int]()
     for c in failed:
         seen.append(Int(c))
-    seen.sort()
+    for i in range(1, len(seen)):  # three cells: an insertion sort
+        var j = i
+        while j > 0 and seen[j] < seen[j - 1]:
+            var low = seen[j]
+            seen[j] = seen[j - 1]
+            seen[j - 1] = low
+            j -= 1
     assert_equal(seen[0], 3)
     assert_equal(seen[1], 5)
     assert_equal(seen[2], 8)

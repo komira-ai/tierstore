@@ -173,14 +173,14 @@ def test_a_ready_tree_whose_range_the_cache_lost_is_dropped_with_its_placement()
     assert_true(path_exists(tree_dir(root, lazy.root)))
 
 
-def _damage(case: Int, dir: String) raises:
-    """Breaks the directory `dir` of the small tree in the way `case` says."""
+def _damage(kind: Int, dir: String) raises:
+    """Breaks the directory `dir` of the small tree in the way `kind` says."""
     var records = String(dir, "/", RECORDS)
-    if case == 0:
+    if kind == 0:
         var bytes = bytes_of(records)
         bytes[len(bytes) - 1] = bytes[len(bytes) - 1] ^ 1
         write_file(records, Span(bytes))
-    elif case == 1:
+    elif kind == 1:
         var body = String("not a record")
         var digest = TreeDigest.of(body.as_bytes())
         var out = List[UInt8]()
@@ -191,28 +191,28 @@ def _damage(case: Int, dir: String) raises:
         _be32(out, body.byte_length())
         out.extend(body.as_bytes())
         write_file(records, Span(out))
-    elif case == 2:
+    elif kind == 2:
         var bytes = bytes_of(records)
         var cut = List[UInt8]()
         for i in range(len(bytes) - 3):
             cut.append(bytes[i])
         write_file(records, Span(cut))
-    elif case == 3:
+    elif kind == 3:
         var one = dir_tree("a")
         var twice = List[BuiltRecord]()
         twice.append(one.records[0].copy())
         twice.append(one.records[0].copy())
         var encoded = encode_records(twice)
         write_file(records, Span(encoded.bytes))
-    elif case == 4:
+    elif kind == 4:
         var other = dir_tree("other/dir")
         var only = List[BuiltRecord]()
         only.append(other.records[0].copy())
         var encoded = encode_records(only)
         write_file(records, Span(encoded.bytes))
-    elif case == 5:
+    elif kind == 5:
         assert_true(not remove_path(String(dir, "/", SOURCES)))
-    elif case == 6:
+    elif kind == 6:
         var junk = String("junk")
         write_file(String(dir, "/", SOURCES), junk.as_bytes())
     else:
@@ -221,21 +221,21 @@ def _damage(case: Int, dir: String) raises:
         write_file(dir, text.as_bytes())
 
 
-def _expected(case: Int) -> String:
-    """The reason (or the start of it) the damage `case` is dropped for."""
-    if case == 0:
+def _expected(kind: Int) -> String:
+    """The reason (or the start of it) the damage `kind` is dropped for."""
+    if kind == 0:
         return "a record does not hash to its name"
-    if case == 1:
+    if kind == 1:
         return "a record: "
-    if case == 2:
+    if kind == 2:
         return "records: the records are not the length the index says"
-    if case == 3:
+    if kind == 3:
         return "a record is listed twice"
-    if case == 4:
+    if kind == 4:
         return "the root's record is not there"
-    if case == 5:
+    if kind == 5:
         return "sources: "
-    if case == 6:
+    if kind == 6:
         return "sources: bad magic"
     return "records: "
 
@@ -249,22 +249,22 @@ def test_a_tree_directory_that_does_not_hold_up_is_dropped_and_removed() raises:
     digest is dropped with its reason, and a staging directory a crash left is
     removed without one. Catches: a damaged tree kept, a reason that differs,
     a directory left behind, or a staging directory taken for a tree."""
-    for case in range(8):
-        var root = scratch(String("tree-start-damaged-", case))
+    for kind in range(8):
+        var root = scratch(String("tree-start-damaged-", kind))
         var store = open_store(root)
         var built = small_tree()
         var made = put(store, built, at_one(fs_at("jobs/1")))
         var dir = tree_dir(root, built.root)
-        _damage(case, dir)
+        _damage(kind, dir)
         make_directory(String(trees_dir(root), "/not-a-digest"))
         make_directory(String(trees_dir(root), "/.new-7"))
         var again = open_store(root)
         var reason = _why(again, built.root.hex(), False)
-        var label = String("case ", case, ": ", reason)
-        if case == 0 or case == 2 or case == 3 or case == 4 or case == 6:
-            assert_equal(reason, _expected(case), label)
+        var label = String("kind ", kind, ": ", reason)
+        if kind == 0 or kind == 2 or kind == 3 or kind == 4 or kind == 6:
+            assert_equal(reason, _expected(kind), label)
         else:
-            assert_true(reason.startswith(_expected(case)), label)
+            assert_true(reason.startswith(_expected(kind)), label)
         assert_equal(_why(again, "not-a-digest", False), "not a digest")
         assert_equal(_why(again, ".new-7", False), "not dropped")
         assert_equal(_why(again, made.placement.as_str(), True), "its tree is gone", label)

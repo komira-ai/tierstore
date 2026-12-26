@@ -256,7 +256,7 @@ at.append(Location.s3("build-cas", "rec/"))
 var store = TreeStore.open(root, TreesConfig(), True, UInt64(1000), AllHeld())
 var made = store.create(built, at, UInt64(60_000), False, UInt64(1000))
 assert_true(made.new_tree)
-var found = store.locate_s3("build-cas", "rec/bin/cc", UInt64(1000)).value()
+var found = store.locate_s3("build-cas", "rec/bin/cc", UInt64(1000)).value().copy()
 assert_equal(found.path, "bin/cc")
 var again = TreeStore.open(root, TreesConfig(), True, UInt64(61_000), AllHeld())
 assert_equal(len(again.trees()), 0)  # the lease ended: the placement and its tree are dropped
