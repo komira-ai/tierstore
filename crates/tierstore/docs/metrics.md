@@ -759,13 +759,23 @@ descriptors (`staged_files`). Every process started by the binary has these seri
 The tree store's placements, the mount provider's sources and the file system's attachments of
 runs are charged, one slot each, and each of their accounts is shown whole from the moment its
 holder starts: `resource="placements"` (budget `trees.max_placements`), `resource="sources"`
-(budget `trees.max_sources`) and `resource="attachments"` (budget 65,536). Each item of the three
+(budget `trees.max_sources`) and `resource="attachments"` (budget the bound derived at start, below). Each item of the three
 is in use for as long as it is held (a placement until it ends and nothing holds it, a source
 until its `Release` or a `Sweep`, an attachment until its run detaches), so `in_use` equals
 `held` and `unused` is 0; a start charges the placements and attachments it reads back whatever
 the budget, so `held` may be above `budget` after a start, and a new one is refused until enough
 end. A refusal names the resource, its budget, what is held and what was needed, and is counted
 in `tierstore_resource_refusals_total`.
+
+Four tables of entries have a bound the start derives from the memory budget: the put directory's
+directories the kernel knows (`put_dirs`), its committed names (`committed_names`), the runs'
+attachments (`attachments`) and the spans of one tree (`tree_spans`). Each takes a sixteenth of
+the memory budget, divided by the bytes one entry costs (measured by a test of the release), and
+at least 1; the directories, each of which holds an inode of the kernel, are at most the
+descriptors' budget too. Each bound is its resource's budget, logged at start with its source,
+the bytes of an entry and the part of the memory, and `tierstore_resource_budget_source` says its
+source (`memory` or `descriptors`). The bounds are worked out once at start: a hand-over does not
+split them, and every process has them, whatever it holds.
 
 The tree lists the mount provider's preparations hold are charged by their bytes, and the account is
 shown whole from the provider's start: `resource="tree_lists"`, its budget an eighth of the memory
@@ -794,7 +804,7 @@ and as many again for an OCI front): the slots taken, a call refused for want of
 The bytes of the S3 front's GETs (`concurrent_read_bytes`): the budget is
 `server.max_concurrent_reads` times 16 MiB, two 8 MiB chunks of a cache's fill, and what is held
 the permits taken times the same, an estimate from above rather than a count; a GET refused is a
-refusal. The fs core's spans of a tree (`tree_spans`, 65,536, the bound of one tree): what the fullest
+refusal. The fs core's spans of a tree (`tree_spans`, the bound of one tree derived at start, below): what the fullest
 tree in memory holds; the spans of a closed pack file are the unused part, which the bound drops
 first, and a span not kept at the bound is a refusal. The directories the fs core knows (`known_dirs`, 65,536): the map is cleared whole at
 its bound, which is no refusal (`tierstore_fs_known_dirs_cleared_total` counts it). The reads of
@@ -804,7 +814,7 @@ a tree taken out for the bound is not a refusal, and the held bytes near the bud
 node that takes trees out shows.
 The put directory's record of the directories let go of (`let_go_record`, 524,288): the records
 kept, each for 48 hours; a directory let go of is no refusal.
-The runs' attachments (`attachments`, 65,536): the trees a run has attached, and an attach refused
+The runs' attachments (`attachments`, the bound derived at start): the trees a run has attached, and an attach refused
 because the limit was reached is a refusal (the control socket answers `ok: false` with the reason;
 an attach of a tree the run has is never refused). The tree
 store's trees of records (`record_bytes`, 4 GiB): the account of
@@ -864,7 +874,8 @@ of it; an object past that is refused with the manager's refusal,
 
 | name | type | labels | value |
 |---|---|---|---|
-| `tierstore_resource_budget` | gauge | `resource` (`descriptors`, `memory`, and the charged or reported `cache_disk`, `cache_reserved`, `s3_connections`, `front_connections`, `placements`, `sources`, `attachments`, `tree_lists`, `tree_spans`, `known_dirs`, `let_go_record`, `tree_reads`, `detached_slots`, `record_bytes`, `idle_tree_bytes`, `concurrent_read_bytes`, `fetch_buffer_bytes`) | the budget of the resource: what is left of the limit read at start after the carve-outs and the headroom (descriptors), half the lower of RAM and the cgroup's limit (memory, bytes), each split while the two processes of a hand-over run (half the memory, and half of tierstore's part of the table of open files, the process's own limit kept); the budget of `packs-v2/` the evictor's last pass set (`cache_disk`, bytes); the bound the settings give (connections); `trees.max_placements`, `trees.max_sources` and 65,536 for the placements, the sources and the attachments; an eighth of the memory budget, and never under 256 MiB, or `trees.tree_lists_bytes` when set, for the tree lists; the holder's own bound for the rest (above) |
+| `tierstore_resource_budget` | gauge | `resource` (`descriptors`, `memory`, and the charged or reported `cache_disk`, `cache_reserved`, `s3_connections`, `front_connections`, `placements`, `sources`, `attachments`, `tree_lists`, `tree_spans`, `known_dirs`, `let_go_record`, `tree_reads`, `detached_slots`, `record_bytes`, `idle_tree_bytes`, `concurrent_read_bytes`, `fetch_buffer_bytes`) | the budget of the resource: what is left of the limit read at start after the carve-outs and the headroom (descriptors), half the lower of RAM and the cgroup's limit (memory, bytes), each split while the two processes of a hand-over run (half the memory, and half of tierstore's part of the table of open files, the process's own limit kept); the budget of `packs-v2/` the evictor's last pass set (`cache_disk`, bytes); the bound the settings give (connections); `trees.max_placements` and `trees.max_sources` for the placements and the sources; a sixteenth of the memory budget divided by the bytes of an entry, at least 1, for `put_dirs`, `committed_names`, `attachments` and `tree_spans` (`put_dirs` at most the descriptors' budget), each shown from the start; an eighth of the memory budget, and never under 256 MiB, or `trees.tree_lists_bytes` when set, for the tree lists; the holder's own bound for the rest (above) |
+| `tierstore_resource_budget_source` | gauge | `resource` (`descriptors`, `memory`, `put_dirs`, `committed_names`, `attachments`, `tree_spans`), `source` (for `descriptors` and `memory` the source the start logs, such as `rlimit` or `ram`; for the four tables `memory` or `descriptors`) | 1 for the source of each budget read or derived at start, the same on every scrape of a process |
 | `tierstore_resource_carved` | gauge | `resource` (`descriptors`), `user` (`s3`, `front`, `oci_front`, `handoff`, `staged_files`, `fs_core`) | what is taken out of the budget for the user; a user the process does not have has no series; `fs_core` is what the fs core holds open at its last look around |
 | `tierstore_resource_held` | gauge | `resource` (every resource but `descriptors` and `memory`, and those two on a node with a read path) | what is charged against the budget, or read from its holders at this scrape: the read path's pack entries (descriptors, memory and `cache_disk` in bytes, on a node with a read path), the bytes the trees it admitted reserve (`cache_reserved`), the places of the S3 pools taken, the fronts' open connections, the placements the tree store holds, the sources of the provider's table, the attachments of runs, and the rest as above |
 | `tierstore_resource_in_use` | gauge | `resource` | what of `held` cannot be let go: for the pack entries' descriptors and memory, exact for the closed ones and those a mount holds, sampled at the last census for those held through a reference; for `cache_disk`, the bytes of the groups the mounts hold, each counted once (an account of holds); all of it for the connections, these three and the rest, but the spans of closed pack files and the idle tree bytes |
@@ -1381,8 +1392,8 @@ its count or its refusals change (`attach_failures`, whose count falls at a deta
 | `attach_failures` | the most failures any one tree holds for its attachments, of runs and of a lookup, which keep them once between them | 1000 | the failures not kept because the tree held the limit already, once for each attachment of the tree (a failure of a path it holds is replaced, not counted) |
 | `control_connections` | the connections of the control socket served now, a thread each | 256 | always 0: at the limit the socket accepts no more until a connection closes, and the next waits in the backlog |
 | `put_commits` | the commits of renames counted now, which run on a thread of their own | 256 | always 0: a rename past the limit runs on the thread of its request |
-| `put_committed` | the committed names the put directory's store shows until their TTL | 262144 | the committed names evicted, oldest first: for a commit at the limit (one and up to 16 more, never below 80 % of the limit), and at a sweep that finds more than 90 % of the limit (down to 80 %) (a commit is never refused; an evicted name is answered as an expired one) |
-| `put_dirs` | the directories the put directory has told the kernel of and neither the kernel forgot nor the put directory let go of | 65536 | the lookups of a new directory answered "not there" (`ENOENT`) and the `mkdir`s answered `EDQUOT` because the limit was held and none could go |
+| `put_committed` | the committed names the put directory's store shows until their TTL | the bound derived at start (`tierstore_resource_budget{resource="committed_names"}`) | the committed names evicted, oldest first: for a commit at the limit (one and up to 16 more, never below 80 % of the limit), and at a sweep that finds more than 90 % of the limit (down to 80 %) (a commit is never refused; an evicted name is answered as an expired one) |
+| `put_dirs` | the directories the put directory has told the kernel of and neither the kernel forgot nor the put directory let go of | the bound derived at start (`tierstore_resource_budget{resource="put_dirs"}`) | the lookups of a new directory answered "not there" (`ENOENT`) and the `mkdir`s answered `EDQUOT` because the limit was held and none could go |
 | `put_readdir_items` | the most entries one listing call of a put directory has given since the start (`.` and `..` included) | 4096 | the listing calls that gave the limit and stopped there, a short page that is not the end (the kernel asks again from the last position) |
 | `put_staged` | the staged files of the put directory's store, an open descriptor each | 131072, or the descriptors the process carved out for staged files when fewer | the creates refused with `EDQUOT` because the store held the limit, before any file or journal line was written |
 

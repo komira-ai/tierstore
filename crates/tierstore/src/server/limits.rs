@@ -44,6 +44,13 @@
 //!   carve-out of the descriptors (user `fs_core`), set to what it holds at each of its looks
 //!   around (`treefs/core/limits.rs`): no constant bounds them, so no number is carved out at start.
 //!
+//! - **The tables of entries.** The put directory's directories and committed names, the
+//!   attachments of runs and the spans of a tree: each may fill a sixteenth of the memory budget,
+//!   and its bound is that part divided by the measured bytes of one entry, at most the
+//!   descriptors' budget for the directories, whose entries the kernel holds too (source `memory`
+//!   or `descriptors`; `limits_tables.rs`). Each is the budget of its resource in this manager,
+//!   which the table's holder takes when it is made.
+//!
 //! The other bounded tables and memory users report to the same manager where they are made,
 //! each with its own bound as the budget: the spans, pins, known directories, reads and idle tree
 //! bytes of the fs core (`treefs/core/limits.rs`), the record of the put directory's directories
@@ -55,7 +62,8 @@
 //! constant (1,024 descriptors, 1 GiB of RAM) and its source says `fallback (unread: <why>)`. Each
 //! budget is logged once at start with its unit and its source (`rlimit`, `rlimit (not raised:
 //! <why>)`, `maxfilesperproc`, `file-max`, `table-share`, `cgroup`, `ram` or the fallback), each
-//! carve-out with its user, and `/metricz` shows the budgets and the carve-outs ([`render`]).
+//! carve-out with its user, and `/metricz` shows the budgets, the source of each budget read or
+//! derived at start and the carve-outs ([`render`]).
 //! The accounts of the resources charged or reported other than the descriptors and the memory are
 //! shown whole; on a node with a read path so are those two and the cache's bytes, which its pack
 //! entries are charged and whose budget its evictor's passes set
@@ -80,6 +88,8 @@ use tierstore_limits::{Manager, Resource, Row, Snapshot};
 use crate::server::config::Settings;
 use crate::server::detached::MAX_DETACHED;
 
+use tables::{Bound, Table};
+
 /// The descriptors a process is taken to have when its soft limit cannot be read.
 pub(in crate::server) const FALLBACK_DESCRIPTORS: u64 = 1024;
 /// The RAM a process is taken to have when the machine's cannot be read.
@@ -95,6 +105,8 @@ pub(in crate::server) const MOST_STAGED: u64 = 131_072;
 pub(in crate::server) const BUDGET: &str = "tierstore_resource_budget";
 /// The family of the carve-outs on `/metricz`: `tierstore_limits::CARVED`, spelled out likewise.
 pub(in crate::server) const CARVED: &str = "tierstore_resource_carved";
+/// The family of the sources of the budgets a start reads or derives, on `/metricz`.
+pub(in crate::server) const BUDGET_SOURCE: &str = "tierstore_resource_budget_source";
 
 /// The part of the memory budget that the tree lists of the mount provider's preparations may
 /// hold: an eighth.
@@ -631,8 +643,10 @@ impl Machine {
         of_user.fold(0, |total, (_, n)| total.saturating_add(*n))
     }
 
-    /// Logs one line for each budget read at start (the descriptors, the memory and the tree lists)
-    /// and each carve-out, and a warning when the carve-outs take
+    /// Logs one line for each budget read at start (the descriptors, the memory and the tree lists),
+    /// one for each bound of a table derived from them, with the bytes of an entry, the table's
+    /// part of the memory and, for the put directory's directories, the descriptors' budget, and
+    /// one for each carve-out, and a warning when the carve-outs take
     /// more than half of the descriptors. The line of the descriptors also says the raise of the
     /// soft limit (before, after, and what stopped it there) and the machine's table of open files
     /// with tierstore's part of it.
@@ -670,6 +684,19 @@ impl Machine {
             source = %source,
             "tierstore: the budget of a resource"
         );
+        for bound in self.bounds() {
+            let resource = bound.table.resource();
+            tracing::info!(
+                resource = resource.label(),
+                budget = bound.most,
+                unit = resource.unit(),
+                source = %bound.by,
+                entry_bytes = bound.table.entry_bytes(),
+                share = bound.share,
+                descriptors = bound.descriptors,
+                "tierstore: the budget of a resource"
+            );
+        }
         for (user, n) in &self.carves {
             tracing::info!(
                 resource = Resource::Descriptors.label(),
@@ -699,6 +726,12 @@ impl Machine {
         }
     }
 
+    /// The bounds of the tables derived from the memory budget and the descriptors' budget
+    /// (`limits_tables.rs`), in the order of [`Table::ALL`].
+    pub(in crate::server) fn bounds(&self) -> [Bound; 4] {
+        Table::ALL.map(|table| tables::derive(table, self.memory.budget, self.descriptors.budget))
+    }
+
     /// The budget of the elastic pool of a total of `total` descriptors as the manager is given
     /// it: less the headroom, the floor kept, with the carve-outs, which the manager takes out of
     /// the budget it is given itself.
@@ -707,7 +740,8 @@ impl Machine {
         total.saturating_sub(self.headroom).max(floor)
     }
 
-    /// The manager of these budgets, with the carve-outs taken. The descriptors' budget is
+    /// The manager of these budgets, with the carve-outs taken and the bounds of the tables
+    /// ([`Machine::bounds`]) as the budgets of their resources. The descriptors' budget is
     /// tierstore's part of the machine's table of open files, which a hand-over splits, and their
     /// process's own limit is the rest of the total, which it does not: alone, the budget used is
     /// that of the elastic pool ([`Read::budget`]).
@@ -750,7 +784,14 @@ impl Machine {
                 "constant",
             )
             // A mount that waits for room makes it on the blocking pool, never on the runtime.
-            .blocking(Arc::new(crate::blocking::WorkLane))
+            .blocking(Arc::new(crate::blocking::WorkLane));
+        // The bounds of the tables, which their holders take from here when they are made.
+        let manager = self
+            .bounds()
+            .iter()
+            .fold(manager, |builder, bound| {
+                builder.budget(bound.table.resource(), bound.most, bound.by.to_string())
+            })
             .build();
         for (user, n) in &self.carves {
             manager.carve(Resource::Descriptors, user, *n);
@@ -777,9 +818,11 @@ pub(in crate::server) fn manager() -> &'static Manager {
 
 static MANAGER: OnceLock<Manager> = OnceLock::new();
 
-/// The families of `manager` that `/metricz` shows now: the budgets of the descriptors and the
-/// memory and of every resource an adopter charges or a holder reports at each export (the
-/// connections) (`tierstore_resource_budget`), the carve-outs
+/// The families of `manager` that `/metricz` shows now: the budgets of the descriptors, the
+/// memory, the tables whose bounds the start derives ([`Table`]) and every resource an adopter
+/// charges or a holder reports at each export (the connections) (`tierstore_resource_budget`),
+/// in the order of the resources, the source of each of the budgets read or derived at start
+/// (`tierstore_resource_budget_source`, one sample of 1 labelled with it), the carve-outs
 /// (`tierstore_resource_carved`), and the rest of the account of each resource an adopter charges:
 /// what is held (`tierstore_resource_held`), in use (`tierstore_resource_in_use`) and unused
 /// (`tierstore_resource_unused`), the peak of in use (`tierstore_resource_in_use_peak`), the waits
@@ -791,20 +834,31 @@ pub(in crate::server) fn render(manager: &Manager) -> String {
     let snapshot = manager.snapshot();
     let mut text = format!(
         "# HELP {BUDGET} The budget of each resource: the limit read at start, less the \
-         carve-outs and the headroom, or the bound the settings give.\n# TYPE {BUDGET} gauge\n"
+         carve-outs and the headroom, the bound of a table derived from the memory, or the bound \
+         the settings give.\n# TYPE {BUDGET} gauge\n"
     );
-    for resource in SHOWN {
-        let budget = manager.row(resource).budget;
-        text.push_str(&format!("{BUDGET}{{resource=\"{resource}\"}} {budget}\n"));
-    }
     let charged: Vec<Row> = snapshot
         .rows
         .into_iter()
         .filter(|row| !SHOWN.contains(&row.resource) || manager.is_adopted(row.resource))
         .collect();
-    for row in charged.iter().filter(|row| !SHOWN.contains(&row.resource)) {
-        let (resource, budget) = (row.resource, row.budget);
+    for resource in Resource::ALL {
+        let budget = match charged.iter().find(|row| row.resource == resource) {
+            Some(row) => row.budget,
+            None if read_at_start(resource) => manager.row(resource).budget,
+            None => continue,
+        };
         text.push_str(&format!("{BUDGET}{{resource=\"{resource}\"}} {budget}\n"));
+    }
+    text.push_str(&format!(
+        "# HELP {BUDGET_SOURCE} Where the budget of each resource read or derived at start came \
+         from, as the start logs it.\n# TYPE {BUDGET_SOURCE} gauge\n"
+    ));
+    for resource in Resource::ALL.into_iter().filter(|&r| read_at_start(r)) {
+        let source = label(&manager.row(resource).source);
+        text.push_str(&format!(
+            "{BUDGET_SOURCE}{{resource=\"{resource}\",source=\"{source}\"}} 1\n"
+        ));
     }
     let carves = snapshot.carves;
     if !carves.is_empty() {
@@ -828,10 +882,26 @@ pub(in crate::server) fn render(manager: &Manager) -> String {
     text
 }
 
-/// The resources whose budgets `/metricz` shows whether or not anything is charged against them.
+/// The resources whose budgets `/metricz` shows whether or not anything is charged against them,
+/// beside the tables ([`Table`]), and whose accounts it shows only once an adopter charges them.
 const SHOWN: [Resource; 2] = [Resource::Descriptors, Resource::Memory];
 
-#[cfg(test)]
+/// Whether the budget of `resource` is one a start reads or derives, which `/metricz` shows with
+/// its source whether or not anything is charged against it: the descriptors', the memory's and
+/// the bounds of the tables.
+fn read_at_start(resource: Resource) -> bool {
+    SHOWN.contains(&resource) || Table::ALL.iter().any(|table| table.resource() == resource)
+}
+
+/// `text` as the value of a label of the text format: its backslashes, quotes and newlines
+/// escaped.
+fn label(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+/// The bounds of the tables, derived from the budgets.
 #[path = "limits_tables.rs"]
 pub(in crate::server) mod tables;
 

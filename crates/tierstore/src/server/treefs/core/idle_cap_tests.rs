@@ -177,7 +177,10 @@ fn the_idle_bytes_and_the_spans_are_shown_by_the_resource_manager() {
     }
     let newest = heap_of(core, 3);
     core.trees.set_idle_cap(newest);
-    let limits = Manager::unlimited();
+    // The bound of the spans of a tree the process derived, as a start sets it.
+    let limits = Manager::builder()
+        .budget(Resource::TreeSpans, 4_096, "memory")
+        .build();
     core.use_limits(limits.clone());
     assert_eq!(core.trim_idle(), 2);
     core.report_tree_memory();
@@ -185,7 +188,7 @@ fn the_idle_bytes_and_the_spans_are_shown_by_the_resource_manager() {
     assert_eq!((idle.held, idle.budget), (newest, newest));
     assert_eq!(core.trees.counts.evicted.load(Ordering::Acquire), 2);
     let spans = limits.row(Resource::TreeSpans);
-    assert_eq!((spans.held, spans.budget), (0, 65_536));
+    assert_eq!((spans.held, spans.budget), (0, 4_096));
 }
 
 /// Asserts that the core's report to the node leaves out the holders the process's resource

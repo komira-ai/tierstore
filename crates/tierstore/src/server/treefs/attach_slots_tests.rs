@@ -80,9 +80,10 @@ fn in_use_equals_held_for_attachments() {
 
 /// Asserts that the attachments given a manager keep the bound of attachments the process derived
 /// at start (a stand-in of 5, from the memory) as their budget, with its source, export the
-/// account before any attachment, and charge it from then on, and that the manager the
-/// attachments had before keeps nothing of them. Catches a start whose attachments are charged to
-/// a manager `/metricz` does not show, and a bound of the release put in place of the process's.
+/// account before any attachment, and charge it from then on up to that bound, the attach past it
+/// refused, and that the manager the attachments had before keeps nothing of them. Catches a start
+/// whose attachments are charged to a manager `/metricz` does not show, and a bound of the release
+/// put in place of the process's.
 #[test]
 fn the_attachments_are_charged_to_the_manager_they_are_given() {
     let dir = TestDir::under(std::env::temp_dir(), "tfs-attach-slots-limits");

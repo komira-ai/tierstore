@@ -207,7 +207,7 @@ pub(super) enum AttachError {
     /// attachments file from now on.
     #[error("this instance is being replaced by its successor: ask its control socket")]
     Replaced,
-    /// Every slot of the attachments' account is held (`MOST_ATTACHMENTS`), as the refusal says.
+    /// Every slot of the attachments' account is held (the derived bound), as the refusal says.
     #[error("too many attachments: {0}: detach a run first")]
     Attachments(tierstore_limits::Refusal),
 }

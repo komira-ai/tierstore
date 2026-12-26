@@ -7,7 +7,6 @@
 use rustix::io::Errno;
 use tracing::Level;
 
-use super::super::bounds::MOST_PUT_DIRS;
 use super::super::let_go::MOST_LET_GO;
 use super::super::testing::{SpaceRig, logs};
 use super::dir_ino;
@@ -46,12 +45,20 @@ fn walk_kept(rig: &SpaceRig, stem: &str, range: std::ops::Range<usize>) -> Vec<u
     dirs
 }
 
-/// Asserts the marks of the release's bound and of the tests' bound: 90 % and 80 %, rounded down.
+/// Asserts the marks of a bound of 65,536, of a bound not a multiple of 100 (898,171), of the
+/// tests' bound and of the largest a manager may give: 90 % and 80 %,
+/// rounded down, whatever the bound. Catches a mark that overflows on a bound the process derived
+/// (an unlimited manager's), and a rounding that differs from the manager's marks.
 #[test]
 fn the_marks_are_ninety_and_eighty_percent_of_the_bound() {
-    assert_eq!(marks(MOST_PUT_DIRS), (58_982, 52_428));
+    assert_eq!(marks(65_536), (58_982, 52_428));
+    assert_eq!(marks(898_171), (808_353, 718_536));
     assert_eq!(marks(MOST), (90, 80));
     assert_eq!(marks(8), (7, 6));
+    assert_eq!(
+        marks(usize::MAX),
+        (usize::MAX / 100 * 90 + 13, usize::MAX / 100 * 80 + 12)
+    );
 }
 
 /// Asserts that a sweep of a table at its bound whose [`KEPT`] least recently named

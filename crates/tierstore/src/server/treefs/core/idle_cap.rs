@@ -24,8 +24,8 @@
 //! sweep, so that no read waits for that lock; one that finds a hand-over waiting for the ends
 //! takes out no tree that a lookup attached, since its end would wait. A tree that a run has
 //! attached or a request is on is never taken out for the bound: when every tree in memory is held,
-//! a read is admitted all the same, and what is held is bounded by the attachments
-//! (`MOST_ATTACHMENTS`) and the requests themselves.
+//! a read is admitted all the same, and what is held is bounded by the attachments (the bound
+//! the process derived, `attach.rs`) and the requests themselves.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;

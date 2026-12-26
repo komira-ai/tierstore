@@ -14,7 +14,7 @@ use tokio::sync::Semaphore;
 use tracing::Level;
 use tracing::subscriber::{DefaultGuard, set_default};
 
-use super::bounds::{MOST_COMMITTED, MOST_STAGED};
+use super::bounds::MOST_STAGED;
 use super::commit::PutOutcome;
 use super::error::PutError;
 use super::names::{PutDir, Sha256Digest};
@@ -35,6 +35,14 @@ pub(in crate::server::treefs) const START_MS: u64 = 1_800_000_000_000;
 
 /// The id of the mount a [`SpaceRig`]'s put directory reports its holders as.
 pub(super) const MOUNT: &str = "put-test";
+
+/// The committed names a rig's store holds unless a test lowers them: 262,144, the bound of a
+/// process whose part of the memory holds that many.
+pub(super) const COMMITTED: u64 = 262_144;
+
+/// The directories the put directory over a rig's store tells the kernel of at most unless a
+/// test lowers them: 65,536.
+pub(super) const DIRS: u64 = 65_536;
 
 /// The prefix the settings of a rig allow.
 pub(super) const PREFIX: &str = "cas/b/";
@@ -76,7 +84,8 @@ pub(in crate::server::treefs) struct Rig {
     /// The settings of the next store the rig opens.
     pub settings: PutSettings,
     /// The budgets of staged files and of committed names of the manager of the next store the rig
-    /// opens ([`MOST_STAGED`] and [`MOST_COMMITTED`] unless a test lowers them).
+    /// opens ([`MOST_STAGED`] and [`COMMITTED`] unless a test lowers them); the put directory over
+    /// it tells the kernel of [`DIRS`] directories at most.
     pub budgets: (u64, u64),
     /// The process's manager the next store the rig opens takes its budgets from, as a start's
     /// does (`store_limits::for_process`), in place of [`Rig::budgets`]; none unless a test sets
@@ -97,7 +106,7 @@ impl Rig {
             disk: Arc::new(FakeDisk::new()),
             room: Arc::new(|_| {}),
             settings: settings(),
-            budgets: (MOST_STAGED as u64, MOST_COMMITTED as u64),
+            budgets: (MOST_STAGED as u64, COMMITTED),
             process: None,
         }
     }
@@ -129,7 +138,11 @@ impl Rig {
     pub(super) fn manager(&self) -> tierstore_limits::Manager {
         match &self.process {
             Some(process) => store_limits::for_process(process),
-            None => store_limits::manager((self.budgets.0, "test"), (self.budgets.1, "test")),
+            None => store_limits::manager(
+                (self.budgets.0, "test"),
+                (self.budgets.1, "test"),
+                (DIRS, "test"),
+            ),
         }
     }
 

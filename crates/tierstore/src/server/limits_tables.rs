@@ -36,9 +36,9 @@ pub(in crate::server) const MEMORY_PART: u64 = 16;
 
 /// The heap bytes of one directory the put directory told the kernel of: its entry in the table
 /// of directories (its path, a typical job's `cas/b/<64 hex>/<32 hex>`), its item on the manager's
-/// list and the handle the list finds it by. Measured at 4,100 directories:
-/// `put_directory_costs_its_measured_bytes` (`treefs/put/limits_cost_tests.rs`).
-pub(in crate::server) const PUT_DIR_HEAP_BYTES: u64 = 400;
+/// list and the handle the list finds it by. Measured at 4,100 directories: 559 bytes, rounded up
+/// to 560 (`put_directory_costs_its_measured_bytes`, `treefs/put/limits_cost_tests.rs`).
+pub(in crate::server) const PUT_DIR_HEAP_BYTES: u64 = 560;
 
 /// The kernel's bytes of one directory it was told of, held until it forgets it: an inode of FUSE
 /// (`struct fuse_inode`, 864 bytes, rounded to 896 by its cache's alignment to 64-byte lines), a
@@ -51,14 +51,17 @@ pub(in crate::server) const PUT_DIR_HEAP_BYTES: u64 = 400;
 pub(in crate::server) const PUT_DIR_KERNEL_BYTES: u64 = 896 + 192 + 32;
 
 /// The heap bytes of one committed name of the put directory's store: its entries in the store's
-/// tables, for a name of a typical job's directory. Measured at 4,097 names:
-/// `committed_name_costs_its_measured_bytes` (`treefs/put/store_limits_cost_tests.rs`).
-pub(in crate::server) const COMMITTED_NAME_BYTES: u64 = 300;
+/// tables, for a name of a typical job's directory. Measured at 4,097 names: 584 bytes
+/// (`committed_name_costs_its_measured_bytes`, `treefs/put/store_limits_cost_tests.rs`).
+pub(in crate::server) const COMMITTED_NAME_BYTES: u64 = 584;
 
 /// The heap bytes of one attachment of a run to a tree, for a run of the longest name
-/// (`attach::MAX_RUN`, 128 bytes): its record, the run's name and the maps' nodes. Measured at
-/// 4,097 attachments: `attachment_costs_its_measured_bytes` (`treefs/attach_cost_tests.rs`).
-pub(in crate::server) const ATTACHMENT_HEAP_BYTES: u64 = 300;
+/// (`attach::MAX_RUN`, 128 bytes), each the one attachment of its run, the most one costs: its
+/// record, the run's name, the run's own map of trees (a node of a B-tree, whole, for its one
+/// entry) and the tree's entry of failures. Measured at 4,097 attachments: 1,996 bytes, rounded
+/// up to 2,000 (`attachment_costs_its_measured_bytes`, `treefs/attach_cost_tests.rs`). A run of
+/// several trees costs less for each.
+pub(in crate::server) const ATTACHMENT_HEAP_BYTES: u64 = 2_000;
 
 /// The bytes of one attachment's line in the attachments file of the runtime directory (memory,
 /// on the tmpfs of `/run`): a digest of 64 hex digits, a space, a run of the longest name (128
@@ -66,9 +69,9 @@ pub(in crate::server) const ATTACHMENT_HEAP_BYTES: u64 = 300;
 pub(in crate::server) const ATTACHMENT_LINE_BYTES: u64 = 64 + 1 + 128 + 1;
 
 /// The heap bytes of one span a tree in memory keeps: its entry in the tree's map of spans (the
-/// blob's digest, the base and the weak handle of the pack's file). Measured at 4,097 spans:
-/// `span_costs_its_measured_bytes` (`treefs/core/loaded_cost_tests.rs`).
-pub(in crate::server) const SPAN_BYTES: u64 = 80;
+/// blob's digest, the base and the weak handle of the pack's file). Measured at 4,097 spans: 97
+/// bytes, rounded up to 104 (`span_costs_its_measured_bytes`, `treefs/core/loaded_cost_tests.rs`).
+pub(in crate::server) const SPAN_BYTES: u64 = 104;
 
 /// A table whose bound the start derives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

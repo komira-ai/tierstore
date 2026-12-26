@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use tierstore_limits::{MANAGER_ITEM_BYTES, Manager, Refusal, Resource, Why};
 
-use super::super::bounds::{MOST_COMMITTED, MOST_STAGED};
+use super::super::bounds::MOST_STAGED;
 use super::super::commit::{KEY_RUNNING, PutOutcome};
 use super::super::error::PutError;
 use super::super::names::PutDir;
@@ -350,7 +350,6 @@ fn the_committed_names_and_the_directories_take_the_bounds_the_process_derived()
         let row = limits.row(resource);
         assert_eq!((row.budget, row.source.as_str()), bound, "{resource}");
     }
-    assert_ne!(MOST_COMMITTED as u64, 1_234);
     let small = Manager::builder()
         .budget(Resource::CommittedNames, 1, "memory")
         .build();
