@@ -3,7 +3,7 @@
 # of one pack, held in a sparse data file that this entry has locked.
 #
 # The port of the Rust release's `FileEntry` (crates/tierstore-entry/src/
-# entry.rs) as it is before a journal (step T7) or an evictor (step T8):
+# entry.rs) as it is before a journal (step T7):
 #
 #   - Open (`EntryStore.open`). The data file `<hash>.pack` is opened, made
 #     if it is missing, and locked with `flock(LOCK_EX)`, which belongs to the
@@ -25,6 +25,9 @@
 #     the size) never gives fewer bytes, or zeros, as the cell's.
 #   - Holds. A holder's holds are counted; an entry any holder holds is not
 #     removed (`remove`).
+#   - Use. `touch` records the greatest time of a use, `last_use` gives it
+#     (0 until a touch), and `used_cells` counts the cells the evictor counts
+#     as use: `present`, `claimed` and `recheck`.
 #
 # Each method takes the entry whole (`mut self` for a change), so one call
 # runs at a time on an entry; the form that readers share comes with the step
@@ -84,6 +87,8 @@ struct PackEntry(Movable):
     var _cells: List[UInt8]
     # The holds of each holder, by its id; a holder with none is not listed.
     var _holds: Dict[UInt64, Int]
+    # The greatest `now_ms` of a `touch`; 0 until one.
+    var _last_use: UInt64
 
     def __init__(
         out self,
@@ -103,6 +108,7 @@ struct PackEntry(Movable):
         self._data = _data^
         self._cells = List[UInt8](length=Int(cell_count(_size)), fill=CellState.ABSENT.bits())
         self._holds = Dict[UInt64, Int]()
+        self._last_use = 0
 
     @staticmethod
     def _open(pack: PackId, size: UInt64, paths: EntryPaths) raises -> PackEntry:
@@ -228,6 +234,28 @@ struct PackEntry(Movable):
         else:
             self._holds[holder.value] = count - 1
         return True
+
+    def touch(mut self, now_ms: UInt64):
+        """A use at `now_ms`: the last use is the greatest time given."""
+        if now_ms > self._last_use:
+            self._last_use = now_ms
+
+    def last_use(self) -> UInt64:
+        """The greatest time given to `touch`; 0 if none was."""
+        return self._last_use
+
+    def used_cells(self) -> UInt64:
+        """The cells that count as use: `present`, `claimed` and `recheck`."""
+        var n = UInt64(0)
+        for i in range(len(self._cells)):
+            var bits = self._cells[i]
+            if (
+                bits == CellState.PRESENT.bits()
+                or bits == CellState.CLAIMED.bits()
+                or bits == CellState.RECHECK.bits()
+            ):
+                n += 1
+        return n
 
     def holders(self) -> Int:
         """The holders that hold the entry now."""
