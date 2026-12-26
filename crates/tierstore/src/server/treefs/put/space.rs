@@ -234,7 +234,8 @@ pub(super) fn errno(error: &PutError) -> Errno {
 
 impl PutSpace {
     /// A put directory over `store`, uploading through `uploader`, for the process of
-    /// `generation`.
+    /// `generation`; it tells the kernel of as many directories at most as the budget of put
+    /// directories of the store's manager (`store_limits::for_process`).
     pub(in crate::server) fn new(
         store: StagedStore,
         uploader: Uploader,
@@ -242,6 +243,8 @@ impl PutSpace {
         deadline: Duration,
         clock: Arc<dyn Clock>,
     ) -> Arc<Self> {
+        // The bound of the directories the process derived, which the store's manager carries.
+        let dirs = store.limits.row(tierstore_limits::Resource::PutDirs);
         Arc::new_cyclic(|space| Self {
             store,
             uploader,
@@ -250,7 +253,7 @@ impl PutSpace {
             deadline,
             clock,
             state: Mutex::new(State::default()),
-            limits: limits::Limits::new(space),
+            limits: limits::Limits::new(space, (dirs.budget, dirs.source)),
             listings: Listings::new(),
             changes: Changes::new(),
             held: AtomicBool::new(false),

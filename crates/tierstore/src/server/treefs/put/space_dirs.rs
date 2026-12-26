@@ -8,14 +8,14 @@
 //! - no request named it for the stage TTL (`fs.put.stage_ttl_secs`, longer than any job), at a
 //!   sweep;
 //! - it is among the least recently named directories that may go, and a sweep finds the table
-//!   above its high mark (`PUT_DIRS_HIGH_PERCENT` of `MOST_PUT_DIRS`, `bounds.rs`), or a hand-over
+//!   above its high mark (`PUT_DIRS_HIGH_PERCENT` of its bound, `bounds.rs`), or a hand-over
 //!   left it there: the resource manager's sweep (`limits.rs`) walks its list from where its last
 //!   pass stopped, in the order of the namings, as far as its cap of a pass, and lets go of those
 //!   that may go until the table is at its low mark (`PUT_DIRS_LOW_PERCENT`), so that a job start
 //!   finds room;
 //! - it is among the first that may go on the manager's list from where its last pass stopped
 //!   (round to the oldest once it reaches the most recently named), and a new directory finds the
-//!   table at its bound (`MOST_PUT_DIRS`): the backstop of a burst between two sweeps, which lets
+//!   table at its bound (the process's, `limits.rs`): the backstop of a burst between two sweeps, which lets
 //!   go of one and a small batch more.
 //!
 //! The sweep and the room-making ask about every directory in use they meet (up to the manager's
@@ -47,11 +47,12 @@ use crate::server::treefs::locked;
 
 /// The high and low marks of a table of `most` directories ([`PUT_DIRS_HIGH_PERCENT`] and
 /// [`PUT_DIRS_LOW_PERCENT`] of it, rounded down): the manager's marks of 900 and 800 thousandths
-/// of its budget, as counts of directories.
+/// of its budget, as counts of directories. Worked out without overflow for any `most`.
 pub(super) fn marks(most: usize) -> (usize, usize) {
+    let percent = |part: usize| most / 100 * part + most % 100 * part / 100;
     (
-        most * PUT_DIRS_HIGH_PERCENT / 100,
-        most * PUT_DIRS_LOW_PERCENT / 100,
+        percent(PUT_DIRS_HIGH_PERCENT),
+        percent(PUT_DIRS_LOW_PERCENT),
     )
 }
 

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use tierstore_limits::{MANAGER_ITEM_BYTES, Manager, Refusal, Resource, Why};
 
-use super::super::bounds::{MOST_COMMITTED, MOST_STAGED};
+use super::super::bounds::MOST_STAGED;
 use super::super::commit::{KEY_RUNNING, PutOutcome};
 use super::super::error::PutError;
 use super::super::names::PutDir;
@@ -309,8 +309,7 @@ fn same_name_commit_during_the_unlocked_window_keeps_one_name() {
 }
 
 /// Asserts that the budget of staged files of a process's store is the descriptors the process
-/// carved out for them, named so, or [`MOST_STAGED`] when it carved none; and that its budget of
-/// committed names is [`MOST_COMMITTED`].
+/// carved out for them, named so, or [`MOST_STAGED`] when it carved none.
 #[test]
 fn the_budget_of_staged_files_is_what_the_process_carved_out_for_them() {
     let process = Manager::builder()
@@ -330,11 +329,39 @@ fn the_budget_of_staged_files_is_what_the_process_carved_out_for_them() {
         (row.budget, row.source.as_str()),
         (MOST_STAGED as u64, "MOST_STAGED")
     );
-    for manager in [carved, none] {
-        let row = manager.row(Resource::CommittedNames);
-        assert_eq!(
-            (row.budget, row.source.as_str()),
-            (MOST_COMMITTED as u64, "MOST_COMMITTED")
-        );
+}
+
+/// Asserts that the budgets of committed names and of the put directory's directories of a
+/// process's store are the bounds the process derived at start (stand-ins of 1,234 from the
+/// memory and 567 from the descriptors), each with its source, and not the constants of the
+/// release; and that a commit past the derived bound evicts the oldest name, as at any bound.
+/// Catches a store whose tables are bounded by constants whatever the process's budgets.
+#[test]
+fn the_committed_names_and_the_directories_take_the_bounds_the_process_derived() {
+    let process = Manager::builder()
+        .budget(Resource::CommittedNames, 1_234, "memory")
+        .budget(Resource::PutDirs, 567, "descriptors")
+        .build();
+    let limits = for_process(&process);
+    for (resource, bound) in [
+        (Resource::CommittedNames, (1_234, "memory")),
+        (Resource::PutDirs, (567, "descriptors")),
+    ] {
+        let row = limits.row(resource);
+        assert_eq!((row.budget, row.source.as_str()), bound, "{resource}");
     }
+    let small = Manager::builder()
+        .budget(Resource::CommittedNames, 1, "memory")
+        .build();
+    let mut rig = Rig::new("put-store-derived-committed");
+    rig.process = Some(small);
+    let store = rig.open();
+    let out = dir("cas/b/1/n");
+    for name in ["a", "b"] {
+        let part = format!("{name}.part");
+        staged(&store, &out, &part, name.as_bytes());
+        commit(&store, &out, &part, name, PutOutcome::Created).unwrap();
+    }
+    assert_eq!(names_of(&store, &out), ["b"]);
+    assert_eq!(held(&store, Resource::CommittedNames), (1, 0));
 }

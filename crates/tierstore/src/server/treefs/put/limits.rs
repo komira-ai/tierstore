@@ -1,7 +1,9 @@
 //! The directories the kernel was told of, on a resource manager (`tierstore-limits`): each holds a
 //! lease of one [`Resource::PutDirs`] on the manager's one list, whose stamp is the order of its
 //! namings (a count of them, not a time, so that two namings in one millisecond are in order). The
-//! manager's budget of put directories is [`MOST_PUT_DIRS`]; its sweep and its room-making ask the
+//! manager's budget of put directories is the bound the process derived at start from its memory
+//! and its descriptors (`server/limits_tables.rs`), which the store's manager carries
+//! (`store_limits::for_process`); its sweep and its room-making ask the
 //! put directory, as the kind of these items, which directories are in use (those that may not go,
 //! `space_dirs.rs`) and let go of the others into the record of those let go of (`let_go.rs`).
 //!
@@ -26,7 +28,6 @@ use std::sync::{Arc, Weak};
 
 use tierstore_limits::{Charge, ItemRef, Kind, KindId, LetGo, Manager, Reservation, Resource};
 
-use super::super::bounds::MOST_PUT_DIRS;
 use super::{Dir, PutSpace};
 use crate::server::treefs::locked;
 
@@ -75,12 +76,12 @@ fn one() -> Charge {
 }
 
 impl Limits {
-    /// The manager of the put directory `space`, with a budget of [`MOST_PUT_DIRS`] put
-    /// directories: a crossing of its high mark wakes the sweep's thread.
-    pub(super) fn new(space: &Weak<PutSpace>) -> Self {
+    /// The manager of the put directory `space`, with a budget of `most` put directories, read
+    /// from `source`: a crossing of its high mark wakes the sweep's thread.
+    pub(super) fn new(space: &Weak<PutSpace>, (most, source): (u64, String)) -> Self {
         let wake = Weak::clone(space);
         let manager = Manager::builder()
-            .budget(Resource::PutDirs, MOST_PUT_DIRS as u64, "MOST_PUT_DIRS")
+            .budget(Resource::PutDirs, most, source.clone())
             .on_pressure(Arc::new(move |_: Resource| {
                 let _ = wake.upgrade().map(|space| space.wake_sweep());
             }))
@@ -90,8 +91,8 @@ impl Limits {
             space: Weak::clone(space),
         }));
         tracing::info!(
-            "tierstore fs: the put directory tells the kernel of {MOST_PUT_DIRS} directories at \
-             most (MOST_PUT_DIRS)"
+            "tierstore fs: the put directory tells the kernel of {most} directories at most \
+             (source {source})"
         );
         Self {
             manager,
@@ -290,3 +291,7 @@ impl Kind for Dirs {
 #[cfg(test)]
 #[path = "limits_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "limits_cost_tests.rs"]
+mod cost_tests;

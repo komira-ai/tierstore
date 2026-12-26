@@ -5,7 +5,7 @@
 use tierstore_limits::{Manager, Refusal, Resource, Row, Why};
 use tierstore_testkit::dir::TestDir;
 
-use super::{Attachments, Full, MOST_ATTACHMENTS};
+use super::{Attachments, Full};
 use crate::tree_manifest::TreeDigest;
 
 fn tree(seed: &[u8]) -> TreeDigest {
@@ -78,19 +78,26 @@ fn in_use_equals_held_for_attachments() {
     assert_eq!((row.held, row.in_use, row.in_use_peak), (0, 0, 3));
 }
 
-/// Asserts that the attachments given a manager make [`MOST_ATTACHMENTS`] its budget of
-/// attachments, export the account before any attachment, and charge it from then on, and that
-/// the manager the attachments had before keeps nothing of them. Catches a start whose
-/// attachments are charged to a manager `/metricz` does not show.
+/// Asserts that the attachments given a manager keep the bound of attachments the process derived
+/// at start (a stand-in of 5, from the memory) as their budget, with its source, export the
+/// account before any attachment, and charge it from then on up to that bound, the attach past it
+/// refused, and that the manager the attachments had before keeps nothing of them. Catches a start
+/// whose attachments are charged to a manager `/metricz` does not show, and a bound of the release
+/// put in place of the process's.
 #[test]
 fn the_attachments_are_charged_to_the_manager_they_are_given() {
     let dir = TestDir::under(std::env::temp_dir(), "tfs-attach-slots-limits");
     let mut attachments = Attachments::new(dir.path());
     let before = attachments.limits().clone();
-    let process = Manager::unlimited();
+    let process = Manager::builder()
+        .budget(Resource::Attachments, 5, "memory")
+        .build();
     attachments.set_limits(process.clone());
     let row = process.row(Resource::Attachments);
-    assert_eq!((row.budget, row.held), (MOST_ATTACHMENTS as u64, 0));
+    assert_eq!(
+        (row.budget, row.held, row.source.as_str()),
+        (5, 0, "memory")
+    );
     assert!(
         process
             .snapshot()
@@ -102,4 +109,12 @@ fn the_attachments_are_charged_to_the_manager_they_are_given() {
     assert!(!attachments.add_replayed("run", 1, tree(b"a")));
     assert_eq!(process.row(Resource::Attachments).held, 1);
     assert_eq!(before.row(Resource::Attachments).held, 0);
+    for run in ["two", "three", "four", "five"] {
+        assert_eq!(attachments.add(run, 1, tree(b"a")), Ok(true), "{run}");
+    }
+    assert!(matches!(
+        attachments.add("six", 1, tree(b"a")),
+        Err(Full(_))
+    ));
+    assert_eq!(process.row(Resource::Attachments).held, 5);
 }

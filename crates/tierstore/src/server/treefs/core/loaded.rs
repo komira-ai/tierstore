@@ -19,21 +19,26 @@
 //! trees, the one named longest ago leaves first until they fit (`core/idle_cap.rs`); a tree that
 //! only a lookup attached counts in them, and leaves with the end of that attachment. A tree that
 //! a run has attached or a request is on is never taken out for the cap, so a read is always
-//! admitted and the trees of runs are bounded by the attachments themselves
-//! (`MOST_ATTACHMENTS`). A tree's map of spans
-//! ([`Loaded::keep_span`]) holds at most [`MOST_SPANS`] entries; an entry past the bound is not
-//! kept and is counted ([`Counts`]).
+//! admitted and the trees of runs are bounded by the attachments themselves (`attach.rs`). A
+//! tree's map of spans ([`Loaded::keep_span`]) holds at most the spans the process derived at
+//! start from its memory (`server/limits_tables.rs`), which the core is given with the process's
+//! manager (`core/limits.rs`; none before, so a core given none bounds no map); an entry past the
+//! bound is not kept and is counted ([`Counts`]).
 
 use std::collections::HashMap;
 use std::fs::File;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use arc_swap::ArcSwap;
 use tierstore_limits::Resource;
 
+// What an entry of a tree's map of spans is counted as in the bytes the bound of the idle trees
+// sums, as a test measured it; the bound of the spans of a tree is derived with it too. A job
+// opens a few thousand distinct files, 50,000 at the most.
+use crate::server::runtime::limits::tables::SPAN_BYTES;
 use crate::tree_manifest::TreeDigest;
 
 use super::super::locked;
@@ -59,15 +64,6 @@ const COUNT: u64 = UNCOUNTED - 1;
 /// before the first is taken out.
 pub(super) const MOST_IDLE_TREE_BYTES: u64 = 4 << 30;
 
-/// The most entries of the map of spans of one tree. An entry is about 80 bytes (the 32-byte
-/// digest, the base, the weak handle and the table's own overhead), so 65,536 entries are about
-/// 5 MiB; a job opens a few thousand distinct files, 50,000 at the most.
-pub(super) const MOST_SPANS: usize = 65_536;
-
-/// What an entry of a tree's map of spans is counted as in the bytes the bound of the idle trees
-/// sums (see [`MOST_SPANS`]).
-const SPAN_BYTES: u64 = 80;
-
 /// What the bounds of this module counted, since the process started: shared by every tree of a
 /// [`Trees`], so that a tree that leaves memory takes none of it away.
 #[derive(Debug, Default)]
@@ -84,6 +80,10 @@ pub(super) struct Counts {
     /// The process's resource manager, once the core is given it, told of each span not
     /// kept (`core/limits.rs`).
     pub(super) limits: Noted,
+    /// The most entries the map of spans of one tree holds: the bound the process derived, its
+    /// budget of [`Resource::TreeSpans`], set when the core is given the process's manager
+    /// (`core/limits.rs`); none before, and then a map is not bounded.
+    pub(super) most_spans: OnceLock<usize>,
 }
 
 /// The lookups of a tree's inodes that the kernel has not forgotten, as far as this process
@@ -191,8 +191,9 @@ pub(super) struct Loaded {
     /// where it begins, and the pack's file it was read from while that is open
     /// ([`Loaded::held_span`]).
     spans: Mutex<HashMap<TreeDigest, (u64, Weak<File>)>>,
-    /// The most entries `spans` holds.
-    most_spans: usize,
+    /// The most entries `spans` holds, when a test sets it for this tree alone; otherwise the
+    /// bound the trees share ([`Counts::most_spans`]).
+    most_spans: Option<usize>,
     /// What the bounds counted, shared with the other trees of the map.
     counts: Arc<Counts>,
 }
@@ -207,7 +208,7 @@ impl Loaded {
             used: AtomicU64::new(used),
             looked_into: AtomicBool::new(false),
             spans: Mutex::new(HashMap::new()),
-            most_spans: MOST_SPANS,
+            most_spans: None,
             counts: Arc::default(),
         }
     }
@@ -215,8 +216,16 @@ impl Loaded {
     /// The tree with its bound on the spans at `spans` entries.
     #[cfg(test)]
     pub(super) fn with_bound(mut self, spans: usize) -> Self {
-        self.most_spans = spans;
+        self.most_spans = Some(spans);
         self
+    }
+
+    /// The most entries the map of spans holds: the test's bound of this tree, or the bound the
+    /// trees share, or none.
+    fn most_spans(&self) -> usize {
+        self.most_spans
+            .or_else(|| self.counts.most_spans.get().copied())
+            .unwrap_or(usize::MAX)
     }
 
     /// Makes the tree count what its bounds refuse in `counts`.
@@ -225,15 +234,17 @@ impl Loaded {
     }
 
     /// Keeps the span `bytes` the file of the blob `digest` was given, for [`Loaded::held_span`].
-    /// The map holds [`MOST_SPANS`] entries at the most: when it is full, the entries of files
+    /// The map holds the bound of the spans at the most ([`Counts::most_spans`]): when it is
+    /// full, the entries of files
     /// that are closed are dropped first, and a span that still does not fit is not kept and is
     /// counted; the open that gave it is answered, and the next open of the blob asks the node
     /// again.
     pub(super) fn keep_span(&self, digest: &TreeDigest, bytes: &FileBytes) {
+        let most = self.most_spans();
         let mut spans = locked(&self.spans);
-        if spans.len() >= self.most_spans && !spans.contains_key(digest) {
+        if spans.len() >= most && !spans.contains_key(digest) {
             spans.retain(|_, (_, file)| file.strong_count() > 0);
-            if spans.len() >= self.most_spans {
+            if spans.len() >= most {
                 let _ = self.counts.spans_skipped.fetch_add(1, Ordering::AcqRel);
                 self.counts.limits.refused(Resource::TreeSpans);
                 return;
@@ -243,8 +254,8 @@ impl Loaded {
     }
 
     /// The bytes the tree holds on the heap, as the bound of the idle trees counts them: the
-    /// tree's own ([`Tree::heap_bytes`]) and its spans, each at the size its bound is worked out
-    /// with, which are at most about 5 MiB together.
+    /// tree's own ([`Tree::heap_bytes`]) and its spans, each at the measured size its bound is
+    /// worked out with (`SPAN_BYTES`).
     pub(super) fn held_bytes(&self) -> u64 {
         let spans = u64::try_from(self.span_count()).unwrap_or(u64::MAX);
         self.tree
@@ -452,3 +463,7 @@ impl Trees {
 #[cfg(test)]
 #[path = "loaded_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "loaded_cost_tests.rs"]
+mod cost_tests;

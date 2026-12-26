@@ -3,8 +3,10 @@
 //! path calls the manager unless the bound is reached; the manager reads what is held when
 //! `/metricz` is rendered.
 //!
-//! - **Spans** ([`Resource::TreeSpans`]): the budget is the bound of one tree ([`MOST_SPANS`]),
-//!   and what is held the most entries one tree in memory has, so the account says how near the
+//! - **Spans** ([`Resource::TreeSpans`]): the budget is the bound of one tree, which the process
+//!   derived at start from its memory (`server/limits_tables.rs`) and the core takes from the
+//!   manager for every tree ([`Counts::most_spans`](super::loaded::Counts)), and what is held the
+//!   most entries one tree in memory has, so the account says how near the
 //!   fullest tree is to its bound. Those whose pack's file is open are in use; the rest are what
 //!   the bound drops first to make room. A span not kept at the bound is a refusal.
 //! - **The bytes of the idle trees** ([`Resource::IdleTreeBytes`]): the budget is the core's cap
@@ -29,7 +31,7 @@ use std::sync::{Arc, OnceLock};
 use tierstore_limits::{Manager, Resource};
 
 #[cfg(doc)]
-use super::loaded::{MOST_IDLE_TREE_BYTES, MOST_SPANS};
+use super::loaded::MOST_IDLE_TREE_BYTES;
 use super::{Core, locked};
 
 /// The user of the carve-out of the descriptors that the core's open files of the cache are.
@@ -80,7 +82,10 @@ impl Core {
         let counts = &self.trees.counts;
         counts.limits.set(limits);
         self.tree_reads.limits.set(limits);
-        limits.set_budget(Resource::TreeSpans, count(super::loaded::MOST_SPANS));
+        let spans = limits.row(Resource::TreeSpans).budget;
+        let _first = counts
+            .most_spans
+            .set(usize::try_from(spans).unwrap_or(usize::MAX));
         limits.set_budget(Resource::IdleTreeBytes, self.trees.idle_cap());
         limits.set_budget(
             Resource::KnownDirs,

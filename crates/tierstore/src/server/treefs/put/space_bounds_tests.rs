@@ -3,10 +3,10 @@
 //! are lowered through the space, as the constants are too large to reach.
 
 use rustix::io::Errno;
-use tierstore_limits::Resource;
+use tierstore_limits::{Manager, Resource};
 
 use super::super::bounds::{Gauge, Listings};
-use super::super::testing::{MOUNT, SpaceRig};
+use super::super::testing::{MOUNT, Rig, SpaceRig};
 use super::{PutItem, PutSpace};
 use crate::server::treefs::ino;
 use crate::server::treefs::locked;
@@ -231,4 +231,33 @@ fn the_node_is_told_the_staged_files_and_committed_names_the_store_holds() {
     assert_eq!(space.lookup(dir, "d"), Ok(None));
     assert!(space.lookup(dir, "e").unwrap().is_some());
     assert_eq!(shown(&rig, "put_dirs"), (4, 65_536, 0));
+}
+
+/// Asserts that the put directory's bound of directories is the one the process derived at start
+/// (a stand-in of 3, from the memory), carried to it by its store's manager
+/// (`store_limits::for_process`): the budget of the space's manager with its source, the limit the
+/// node is shown, and the bound a lookup and a `mkdir` of a new directory meet when none of the
+/// three told of may go (`cas`, `cas/b` and one that holds a staged file), answered and counted as
+/// at any bound. Catches a put directory bounded by a constant of the release whatever the
+/// process's memory and descriptors.
+#[test]
+fn the_put_directory_is_bounded_at_the_directories_the_process_derived() {
+    let mut store = Rig::new("put-dirs-derived");
+    store.process = Some(
+        Manager::builder()
+            .budget(Resource::PutDirs, 3, "memory")
+            .build(),
+    );
+    let rig = SpaceRig::of(store, 1, false);
+    let space = &rig.space;
+    let row = space.dirs_row();
+    assert_eq!((row.budget, row.source.as_str()), (3, "memory"));
+    let first = walk(space, "cas/b/x1");
+    let (_, fh) = space.create(first, "f.part").unwrap();
+    space.release(fh);
+    let prefix = walk(space, "cas/b");
+    assert_eq!(space.lookup(prefix, "x2"), Ok(None));
+    assert_eq!(space.mkdir(prefix, "y"), Err(Errno::DQUOT));
+    assert_eq!(locked(&space.state).dirs.len(), 3);
+    assert_eq!(shown(&rig, "put_dirs"), (3, 3, 2));
 }
