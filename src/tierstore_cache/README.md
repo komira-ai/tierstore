@@ -194,6 +194,74 @@ reserved (else `budget`), the whole budget (else `oversize`), and what the devic
 cache's entries (else `enospc`, after the device was asked for room). A `Reservation` gives its bytes back when it is
 destroyed.
 
+## The hash lane
+
+`hash_threads` is the Rust rule for how many hash threads a node runs: `ceil(1.2 x target / core)`, the cache write
+ceiling over one core's SHA-256 rate, from 1 to the CPUs and at most `QUEUE_CELLS` (32). `HashLane.start(n, ...)`
+runs exactly `n` threads, the I/O lane of a komira `PerCoreAsyncRuntime` (`async_rt`), for the life of the lane, and
+judges each cell against the SHA-256 it should have. At most 32 cells are held at once, 16 of them recheck cells;
+`submit` never waits: it gives a ticket, or hands the job back ("full", "recheck full") for the caller to submit
+again. Fills are hashed before recheck cells. The bytes go in and come back with the verdict, never copied:
+
+<!-- mojo-hidden from std.testing import assert_equal, assert_true -->
+```mojo
+from crypto import sha256
+from tierstore_cache import (
+    BytesPerSec,
+    CellJob,
+    DEFAULT_TARGET_RATE,
+    HashLane,
+    Sha256Cells,
+    Verdict,
+    VerifyPriority,
+    hash_threads,
+)
+
+var n = hash_threads(DEFAULT_TARGET_RATE, BytesPerSec(UInt64(290_000_000)), 88)
+assert_equal(n, 3)  # 500 MB/s on a core without SHA-NI
+var lane = HashLane[Sha256Cells].start(n, Sha256Cells())
+var bytes = List[UInt8](length=1000, fill=7)
+var expected = sha256(Span(bytes))
+var sub = lane.submit(CellJob(UInt32(0), expected^, bytes^, VerifyPriority.FILL))
+assert_true(sub.accepted())
+var done = sub.take_ticket().wait()
+assert_true(done.verdict == Verdict.MATCH)
+assert_equal(len(done.bytes), 1000)  # the same buffer, back to the caller
+lane.shutdown()
+```
+
+## The tree store
+
+`TreeStore` keeps the node-local trees beside the cache, in the files the Rust release writes and reads
+(`docs/stored-formats.md`, "Tree store files"): `trees/<T>/records` and `sources` for a tree of records (or `image`
+for a version 2 tree list), `ready` once its ranges were held, and one JSON file `placements/<id>` per placement, the
+tree at a set of locations (a bucket prefix of the S3 front, or a path under the mount). `create` writes a new tree
+under `trees/.new-<n>` and renames it whole; the same tree at the same locations again only moves the lease. `open`
+reads the directory back and drops, with the Rust reasons (`dropped()`), what does not read or hash to its name, a
+placement whose lease ended, and the trees no placement reaches. Time is an argument; nothing reads a clock:
+
+<!-- mojo-hidden from std.testing import assert_equal, assert_true -->
+```mojo
+from std.tempfile import mkdtemp
+from tstr_codec import NewEntry, TreeDigest, TreeLimits, build_tree
+from tierstore_cache import Location, TreesConfig, TreeStore
+from tierstore_cache.tree_store_testing import AllHeld
+
+var root = mkdtemp()
+var entries = List[NewEntry]()
+entries.append(NewEntry.file("bin/cc", TreeDigest.of("cc".as_bytes()), 2))
+var built = build_tree(None, entries, TreeLimits())
+var at = List[Location]()
+at.append(Location.s3("build-cas", "rec/"))
+var store = TreeStore.open(root, TreesConfig(), True, UInt64(1000), AllHeld())
+var made = store.create(built, at, UInt64(60_000), False, UInt64(1000))
+assert_true(made.new_tree)
+var found = store.locate_s3("build-cas", "rec/bin/cc", UInt64(1000)).value()
+assert_equal(found.path, "bin/cc")
+var again = TreeStore.open(root, TreesConfig(), True, UInt64(61_000), AllHeld())
+assert_equal(len(again.trees()), 0)  # the lease ended: the placement and its tree are dropped
+```
+
 ## Build files
 
 `BUCK` builds the package with komira's `mojo_library`; komira is the git external cell `komira` (`.buckconfig`).
@@ -202,5 +270,6 @@ the package only when they all pass. `tests/test_sidecar_fixture.mojo` reads the
 `crates/tierstore/tests/stored_formats/fixtures/cache_sidecar*.json`, `tests/test_saved_index_fixture.mojo` its saved
 index fixtures, `cache_index*.jsonl`, and `tests/test_stored_formats_row.mojo` reads
 `docs/stored-formats.md`, each staged at its path by `test_data`. A test of the entries reads a cell into a buffer
-of komira's `BufferPool` (`byte_buffer`, a `test_deps` package: the library does not depend on it). The journal's
+of komira's `BufferPool` (`byte_buffer`). `tests/test_tree_store_fixture.mojo` writes and reads the tree store
+fixtures of the Rust release, `crates/tierstore/tests/stored_formats/fixtures/tree_store/`. The journal's
 tests run on `MemFs` and read no clock: a crash is a call that fails, at an operation the test names.

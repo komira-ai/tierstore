@@ -1,14 +1,17 @@
 # tierstore in Mojo: the package map, the threads, the build and the switch
 
-Status: **steps T0, T2, T6, T7 and T8 of section 6.2 are in this repository; nothing else on this page is built.** T0 is the
+Status: **steps T0, T2, T6, T7, T8 and T9 of section 6.2 are in this repository; nothing else on this page is built.** T0 is the
 komira cell and one package, `src/tierstore_cache`, which reads and writes the cache sidecar with komira's `json`. T2
 is `src/tierstore_config`, which loads a node file with komira's `toml` and checks it as `--check-config` does. T6
 adds the entry store of `packs-v2/` to `src/tierstore_cache`, on komira's `libc` and `crypto`. T7 adds the journal
 of an entry (`.jnl` and `.meta`, on komira's `hashing`) and the file system in memory its crash tests run on; no
-entry of the store uses it yet, and the journal over the real files of a directory waits for a `rename(2)` and a
-read-write open in komira's `libc`. T8 adds the evictor of `packs-v2/` (whole unheld entries, least recently
+entry of the store uses it yet, and the journal over the real files of a directory waits for a read-write open in
+komira's `libc` (its `renameat` is in the pinned commit since T9). T8 adds the evictor of `packs-v2/` (whole unheld entries, least recently
 used first; the cell groups of held entries wait for holds of a group), its lock, admission, the `obj/` index on
-komira's `containers` (`LruIndex`) and the reader of its saved index. All five build from a commit of komira main (section 4.2). No other komira package work and
+komira's `containers` (`LruIndex`) and the reader of its saved index. T9 adds the hash lane (a fixed number of
+hash threads on komira's `async_rt` I/O lane, sized by the Rust rule) and the tree store: the files `trees/<T>/` and
+`placements/<id>`, written and read as the Rust release does (shared fixtures), on komira's `tstr_codec` and
+`tstree_codec`; its pins, leases held by attachments and reads, and the tree core wait for later steps. All six build from a commit of komira main (section 4.2). No other komira package work and
 no port work starts before the owner approves this page. The Rust tierstore keeps running every node until that node
 switches. Until then the Rust tree gets bug fixes, the build-agnostic clean-up, write-behind and the other changes of
 section 1.1, and nothing else.
@@ -476,7 +479,7 @@ same fixture files (rule B8).
 | Tree record `TSTR`; tree lists version 2 and version 1; L2 list `TSL2TREE`; tree manifest version 1 | `tree_record.rs`, `tree_list*.rs`, `tierstore-list`, `tree_manifest.rs` | `crates/tierstore/tests/stored_formats/fixtures/`, `crates/tierstore-list/tests/fixtures/` |
 | The S3 front's local cache: `obj/aa/bb/<hex>` with its `.meta` sidecar, and the saved `index` | `server/local_cache/` | `cache_sidecar*.json`, `cache_index*.jsonl` |
 | Cache entry `packs-v2/aa/bb/<hash>.pack`, `.jnl`, `.meta` | `tierstore-journal`, `tierstore-entry` | golden bytes in `tierstore-journal/tests/format.rs`; its row in `docs/stored-formats.md` ("Cache entry"), which a test of `src/tierstore_cache` reads. |
-| Tree store files (`trees/<T>/…`, `placements/`) | `server/local_cache/trees/` | none yet; step T9 adds them |
+| Tree store files (`trees/<T>/…`, `placements/`) | `server/local_cache/trees/` | `crates/tierstore/tests/stored_formats/fixtures/tree_store/` (a records tree and an image tree with their placements; the Rust test `tree_store.rs` writes and reads them) |
 | `tierstore fs` INIT record, trees table, put journal, put hand-over | `server/treefs/` | `fs_init_record*.txt`, `fs_trees_table.bin`, `fs_put_journal*.jsonl`, `fs_put_handover*.txt` |
 | Hand-over conversation `take 1` | `server/handoff/` | `handoff/fixtures/previous_offer.frames`, `previous_taker.frames` |
 | The hook records (`state.json` of `update-hook` and of `config-hook`) | `server/update_hook/record.rs`, `server/update_hook/config_hook/` | `hook_record_*.json` |
