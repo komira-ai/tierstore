@@ -46,13 +46,33 @@ Modules:
                        the order of use, within a byte and a count budget.
   - saved_index.mojo : the saved index `index` of `obj/`, read and loaded
                        as the Rust release writes it.
+  - hash_plan.mojo   : `hash_threads`, how many hash threads a node runs
+                       for its cache write ceiling, and
+                       `measure_core_sha_rate`.
+  - hash_lane.mojo   : `HashLane`, the fixed lane of hash threads on
+                       async_rt's I/O lane that judges each 1 MiB cell
+                       against its SHA-256, at most `QUEUE_CELLS` held.
+  - tree_location.mojo : `Location`, `PlacementId` and the table that finds
+                       the placement a key or a path falls under.
+  - tree_files.mojo  : the files of the tree store (`trees/<T>/records`,
+                       `sources`, `image`, `ready`, `placements/<id>`), as the
+                       Rust release writes and reads them.
+  - tree_state.mojo  : `TreesConfig`, `SpanCheck`, `Dropped` and what the
+                       tree store holds in memory.
+  - tree_start.mojo  : reading the tree store's directory back at a start.
+  - tree_store.mojo  : `TreeStore`: create a tree and its placement, read
+                       them back, locate a key or a path.
+  - tree_store_testing.mojo : scratch directories, fake `SpanCheck`s and
+                       small trees for the tree store's tests.
 
 Every error raised by this package starts with `SidecarError:` (the
 sidecar), `EntryError:` (the entries of `packs-v2/` and their journal),
 `FormatError:` (the bytes of a journal or a snapshot), `BootIdError:`,
 `MemFs:` (the file system of the crash tests), `LockError:` (the evictor
-lock), `EvictError:`, `AdmissionError:`, `ObjIndexError:` or
-`SavedIndexError:`. The public API takes
+lock), `EvictError:`, `AdmissionError:`, `ObjIndexError:`,
+`SavedIndexError:`, `HashLaneError:`, `TreeFilesError:`,
+`PlacementFileError:` or `TreeStoreError:`; `LocationError` and `Corrupt`
+carry the Rust release's words. The public API takes
 and returns owned values (`String`, the integers, the structs) and borrowed
 spans of bytes; no raw pointers. Two values are shared on purpose, as
 `ArcPointer`: an open entry of `OpenEntries` (between the set, its readers
@@ -116,3 +136,39 @@ from .saved_index import (
     stage_stamp,
 )
 from .sidecar import Origin, Sidecar, parse_sidecar
+from .hash_lane import (
+    ByPriority,
+    CellHasher,
+    CellJob,
+    HashLane,
+    HashSubmission,
+    HashTicket,
+    HashedCell,
+    LaneStats,
+    PARKING_BACKEND,
+    Sha256Cells,
+    Verdict,
+    VerifyPriority,
+    start_measured_lane,
+)
+from .hash_plan import (
+    BytesPerSec,
+    DEFAULT_TARGET_RATE,
+    QUEUE_CELLS,
+    RECHECK_CELLS,
+    hash_threads,
+    measure_core_sha_rate,
+)
+from .tree_files import (
+    Corrupt,
+    PlacementFile,
+    Sources,
+    decode_placement,
+    encode_placement,
+    encode_records,
+    parse_records,
+    sources_of,
+)
+from .tree_location import Located, Location, LocationError, PlacementId
+from .tree_state import Dropped, SpanCheck, TreesConfig
+from .tree_store import Created, PlacementInfo, TreeStore, TreeStoreError
