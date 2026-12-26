@@ -29,9 +29,11 @@ use std::fmt;
 
 use tierstore_limits::Resource;
 
-/// The part of the memory budget each table may fill: a sixteenth. The four tables together fill
-/// at most a quarter of it, beside the eighth of the tree lists (`limits.rs`), which leaves the
-/// rest to the caches and to what no table counts.
+/// The part of the memory budget each table may fill: a sixteenth. The put directory's two tables
+/// and the attachments together fill at most three sixteenths of it, beside the eighth of the tree
+/// lists (`limits.rs`). The bound of the spans is the most one tree keeps, so a tree's map may fill
+/// a sixteenth: what the trees hold between them is bounded by the attachments and the cap of the
+/// idle trees (`treefs/core/loaded.rs`), not by this part.
 pub(in crate::server) const MEMORY_PART: u64 = 16;
 
 /// The heap bytes of one directory the put directory told the kernel of: its entry in the table

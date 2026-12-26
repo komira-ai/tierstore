@@ -274,3 +274,21 @@ fn metricz_shows_each_derived_bound_and_its_source() {
         "{text}"
     );
 }
+
+/// Asserts that a source holding a quote, a backslash and a line end, as the text of why a limit
+/// was not read may, is shown on `/metricz` escaped as the text format of the page asks, by exact
+/// equality of its sample. Catches a source that breaks the page for every scraper.
+#[test]
+fn metricz_escapes_a_source_that_holds_a_quote_a_backslash_or_a_line_end() {
+    let manager = tierstore_limits::Manager::builder()
+        .budget(
+            tierstore_limits::Resource::Descriptors,
+            1_024,
+            "fallback (unread: a \"b\" c\\d\ne)",
+        )
+        .build();
+    let text = render(&manager);
+    let sample = "tierstore_resource_budget_source{resource=\"descriptors\",source=\"fallback \
+                  (unread: a \\\"b\\\" c\\\\d\\ne)\"} 1";
+    assert!(text.lines().any(|line| line == sample), "{sample}\n{text}");
+}

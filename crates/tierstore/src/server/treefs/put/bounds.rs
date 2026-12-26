@@ -69,14 +69,15 @@ pub(super) const MOST_STAGED: usize = 131_072;
 // (`PUT_DIRS_LOW_PERCENT`).
 
 /// The share of the directories' bound, in percent, above which a sweep lets go of the least
-/// recently named directories that may go (`space_dirs.rs`): 90, so 58,982 of a bound of 65,536.
+/// recently named directories that may go (`space_dirs.rs`): 90, of the bound the process
+/// derived (`limits.rs`).
 /// The table keeps room below its bound this way, so that a job start between two sweeps neither
 /// lets go of a directory under the lock nor finds the bound with none that may go.
 #[cfg(any(target_os = "linux", test))]
 pub(super) const PUT_DIRS_HIGH_PERCENT: usize = 90;
 
 /// The share of the directories' bound, in percent, that a sweep above the high mark
-/// ([`PUT_DIRS_HIGH_PERCENT`]) brings the table down to: 80, so 52,428 of a bound of 65,536.
+/// ([`PUT_DIRS_HIGH_PERCENT`]) brings the table down to: 80, of the same bound.
 #[cfg(any(target_os = "linux", test))]
 pub(super) const PUT_DIRS_LOW_PERCENT: usize = 80;
 
