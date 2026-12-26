@@ -5,7 +5,9 @@ load("@komira//tools/build/mojo:defs.bzl", "mojo_library")
 # (pack_id.mojo, pack_layout.mojo, cells.mojo, pack_entry.mojo, entry_store.mojo), on komira's `libc` and
 # `crypto`, and the journal of an entry (cell_set.mojo, boot_id.mojo, journal_format.mojo, entry_files.mojo,
 # journal_replay.mojo, entry_journal.mojo) with the file system in memory its crash tests run on (fake_fs.mojo,
-# fake_entry.mojo), on komira's `hashing`.
+# fake_entry.mojo), on komira's `hashing`; the evictor of `packs-v2/` and its lock (open_entries.mojo,
+# evictor_lock.mojo, evictor.mojo), admission (admission.mojo), and the `obj/` index with its saved index
+# (obj_index.mojo, saved_index.mojo), on komira's `containers`.
 #
 # `buck2 build //src/tierstore_cache:tierstore_cache` runs every test of `test_srcs` and the examples of
 # README.md, and makes the package only once they all pass.
@@ -14,19 +16,20 @@ mojo_library(
     srcs = glob(["tierstore_cache/*.mojo"]),
     # Nothing publishes this package: it is built into the tierstore binary of this repository.
     conda = False,
-    # The full closure: crypto needs awslc and encoding.
+    # The full closure: crypto needs awslc and encoding, containers needs atomic_alias.
     deps = [
+        "komira//src/atomic_alias:atomic_alias",
         "komira//src/awslc:awslc",
+        "komira//src/containers:containers",
         "komira//src/crypto:crypto",
         "komira//src/encoding:encoding",
         "komira//src/hashing:hashing",
         "komira//src/json:json",
         "komira//src/libc:libc",
     ],
-    # A test reads a cell into a buffer of a `BufferPool`; byte_buffer needs atomic_alias, host_probe, simd_ops
-    # and libc (which is in `deps`).
+    # A test reads a cell into a buffer of a `BufferPool`; byte_buffer needs atomic_alias and libc (both in
+    # `deps`), host_probe and simd_ops.
     test_deps = [
-        "komira//src/atomic_alias:atomic_alias",
         "komira//src/byte_buffer:byte_buffer",
         "komira//src/host_probe:host_probe",
         "komira//src/simd_ops:simd_ops",
@@ -37,25 +40,37 @@ mojo_library(
         "tests/test_sidecar_fixture.mojo": {
             "crates/tierstore/tests/stored_formats/fixtures": "//crates/tierstore:tests/stored_formats/fixtures",
         },
+        # The saved index of the Rust release's stored-format tests (crates/tierstore/tests/stored_formats/
+        # cache_index.rs), at their path in the repository: both releases load the same files.
+        "tests/test_saved_index_fixture.mojo": {
+            "crates/tierstore/tests/stored_formats/fixtures": "//crates/tierstore:tests/stored_formats/fixtures",
+        },
         # The table of the files tierstore keeps, whose "Cache entry" row names the files this package makes.
         "tests/test_stored_formats_row.mojo": {
             "docs/stored-formats.md": "//:docs/stored-formats.md",
         },
     },
     test_srcs = [
+        "tests/test_admission.mojo",
         "tests/test_batched_punch.mojo",
         "tests/test_boot_id.mojo",
         "tests/test_boot_recheck.mojo",
         "tests/test_cell_sets.mojo",
         "tests/test_entry_cells.mojo",
         "tests/test_entry_store.mojo",
+        "tests/test_evictor.mojo",
+        "tests/test_evictor_lock.mojo",
         "tests/test_fake_entry.mojo",
         "tests/test_fake_fs.mojo",
         "tests/test_journal_crash.mojo",
         "tests/test_journal_failures.mojo",
         "tests/test_journal_format.mojo",
         "tests/test_journal_life.mojo",
+        "tests/test_obj_index.mojo",
+        "tests/test_open_entries.mojo",
         "tests/test_pack_paths.mojo",
+        "tests/test_saved_index_fixture.mojo",
+        "tests/test_saved_index_refusals.mojo",
         "tests/test_short_pack.mojo",
         "tests/test_sidecar_fixture.mojo",
         "tests/test_sidecar_refusals.mojo",
