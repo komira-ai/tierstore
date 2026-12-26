@@ -444,6 +444,7 @@ fn start_logs_one_line_per_resource_and_per_carveout() {
              total=17179869184",
         ),
         budget("resource=\"tree_lists\" budget=1073741824 unit=\"bytes\" source=memory"),
+        tables_tests::logged_bounds(&machine),
         carve("s3", 128),
         carve("front", 8192),
         carve("oci_front", 64),
@@ -492,7 +493,8 @@ async fn metricz_has_budget_and_carved_rows_and_no_held_rows_of_what_nothing_cha
     assert!(!none.contains("tierstore_resource_"), "{none}");
 }
 
-/// Asserts that the rendered families of a machine with no carve-out have the two budgets and no
+/// Asserts that the rendered families of a machine with no carve-out have the budgets alone, the
+/// descriptors', the memory's and the derived bounds of the tables, and the source of each, and no
 /// carve-out family at all. Catches a `# TYPE` line of a family with no sample.
 #[test]
 fn render_without_carveouts_has_the_budgets_alone() {
@@ -500,17 +502,27 @@ fn render_without_carveouts_has_the_budgets_alone() {
     let text = render(&machine.manager());
     assert!(!text.contains(CARVED), "{text}");
     let samples: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
-    assert_eq!(
-        samples,
-        [
-            "tierstore_resource_budget{resource=\"descriptors\"} 1792",
-            "tierstore_resource_budget{resource=\"memory\"} 8589934592",
-        ]
-    );
+    let (budgets, sources) = tables_tests::shown(&machine);
+    let expected = [
+        vec![
+            "tierstore_resource_budget{resource=\"descriptors\"} 1792".to_owned(),
+            "tierstore_resource_budget{resource=\"memory\"} 8589934592".to_owned(),
+        ],
+        budgets,
+        vec![
+            "tierstore_resource_budget_source{resource=\"descriptors\",source=\"rlimit\"} 1"
+                .to_owned(),
+            "tierstore_resource_budget_source{resource=\"memory\",source=\"ram\"} 1".to_owned(),
+        ],
+        sources,
+    ]
+    .concat();
+    assert_eq!(samples, expected);
 }
 
 /// Asserts that a resource an adopter charges (the placements here) is shown whole beside the
-/// budgets of the descriptors and the memory: its budget among theirs, under one `# TYPE` line,
+/// budgets of the descriptors, the memory and the derived bounds of the tables: its budget among
+/// theirs in the order of the resources, under one `# TYPE` line, with no source of its own,
 /// and every other family of its account, held, in use, unused, the peak, the waits, the
 /// refusals and the sweep's back-off, by exact equality of the samples. Catches a charged account
 /// that `/metricz` leaves out, or a second budget family.
@@ -530,12 +542,28 @@ fn render_shows_the_charged_accounts_whole_beside_the_budgets() {
         "{text}"
     );
     let samples: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
+    let (budgets, sources) = tables_tests::shown(&machine);
+    let expected = [
+        vec![
+            "tierstore_resource_budget{resource=\"descriptors\"} 1792".to_owned(),
+            "tierstore_resource_budget{resource=\"memory\"} 8589934592".to_owned(),
+        ],
+        budgets[..2].to_vec(),
+        vec!["tierstore_resource_budget{resource=\"placements\"} 4".to_owned()],
+        budgets[2..].to_vec(),
+        vec![
+            "tierstore_resource_budget_source{resource=\"descriptors\",source=\"rlimit\"} 1"
+                .to_owned(),
+            "tierstore_resource_budget_source{resource=\"memory\",source=\"ram\"} 1".to_owned(),
+        ],
+        sources,
+    ]
+    .concat();
+    let (head, tail) = samples.split_at(expected.len().min(samples.len()));
+    assert_eq!(head, expected);
     assert_eq!(
-        samples,
+        tail,
         [
-            "tierstore_resource_budget{resource=\"descriptors\"} 1792",
-            "tierstore_resource_budget{resource=\"memory\"} 8589934592",
-            "tierstore_resource_budget{resource=\"placements\"} 4",
             "tierstore_resource_held{resource=\"placements\"} 3",
             "tierstore_resource_in_use{resource=\"placements\"} 3",
             "tierstore_resource_unused{resource=\"placements\"} 0",
@@ -948,3 +976,7 @@ mod overlap_tests;
 /// The raise of the soft limit of descriptors at start.
 #[path = "limits_raise_tests.rs"]
 mod raise_tests;
+
+/// The bounds of the tables derived from the budgets.
+#[path = "limits_tables_tests.rs"]
+mod tables_tests;

@@ -290,3 +290,7 @@ impl Kind for Dirs {
 #[cfg(test)]
 #[path = "limits_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "limits_cost_tests.rs"]
+mod cost_tests;

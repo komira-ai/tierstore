@@ -75,4 +75,28 @@ impl Allocated {
     pub(in crate::server) fn took_large(&mut self) -> bool {
         self.0.change_and_reset().bytes_allocated >= LARGE
     }
+
+    /// The heap bytes the process holds more than when the count began or was last taken: those
+    /// allocated and grown by `realloc`, less those freed and shrunk (none when it holds fewer);
+    /// the count begins again.
+    pub(in crate::server) fn kept(&mut self) -> u64 {
+        let change = self.0.change_and_reset();
+        let kept = change
+            .bytes_allocated
+            .saturating_sub(change.bytes_deallocated);
+        u64::try_from(kept).unwrap()
+    }
+}
+
+/// Asserts that `constant`, the bytes the bounds of the tables count for one entry of `what`
+/// (`server/limits_tables.rs`), is what a test measured, `measured` bytes an entry: at least that,
+/// and no more than an eighth and 8 bytes above it, so that it is the measure, rounded up, and not
+/// a guess. The message says the measure, for a constant to be set to it.
+pub(in crate::server) fn assert_measured(what: &str, measured: u64, constant: u64) {
+    let rounded = measured.div_ceil(8) * 8;
+    assert!(
+        measured <= constant && constant <= measured + measured / 8 + 8,
+        "one {what} measured {measured} bytes of heap (rounded up, {rounded}): the constant that \
+         counts it is {constant}"
+    );
 }

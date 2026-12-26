@@ -253,3 +253,7 @@ impl Kind for Names {
 #[cfg(test)]
 #[path = "store_limits_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "store_limits_cost_tests.rs"]
+mod cost_tests;

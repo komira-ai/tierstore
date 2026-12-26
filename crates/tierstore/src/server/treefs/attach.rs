@@ -619,3 +619,7 @@ mod slots_tests;
 #[cfg(test)]
 #[path = "attach_stall_tests.rs"]
 mod stall_tests;
+
+#[cfg(test)]
+#[path = "attach_cost_tests.rs"]
+mod cost_tests;

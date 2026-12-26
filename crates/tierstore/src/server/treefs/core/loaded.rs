@@ -452,3 +452,7 @@ impl Trees {
 #[cfg(test)]
 #[path = "loaded_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "loaded_cost_tests.rs"]
+mod cost_tests;

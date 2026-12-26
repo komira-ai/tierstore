@@ -78,6 +78,10 @@ pub(in crate::server::treefs) struct Rig {
     /// The budgets of staged files and of committed names of the manager of the next store the rig
     /// opens ([`MOST_STAGED`] and [`MOST_COMMITTED`] unless a test lowers them).
     pub budgets: (u64, u64),
+    /// The process's manager the next store the rig opens takes its budgets from, as a start's
+    /// does (`store_limits::for_process`), in place of [`Rig::budgets`]; none unless a test sets
+    /// it.
+    pub process: Option<tierstore_limits::Manager>,
 }
 
 impl Rig {
@@ -94,6 +98,7 @@ impl Rig {
             room: Arc::new(|_| {}),
             settings: settings(),
             budgets: (MOST_STAGED as u64, MOST_COMMITTED as u64),
+            process: None,
         }
     }
 
@@ -120,9 +125,12 @@ impl Rig {
         .unwrap()
     }
 
-    /// A manager of a store with the rig's budgets.
+    /// A manager of a store with the rig's budgets, or with those of its process when it has one.
     pub(super) fn manager(&self) -> tierstore_limits::Manager {
-        store_limits::manager((self.budgets.0, "test"), (self.budgets.1, "test"))
+        match &self.process {
+            Some(process) => store_limits::for_process(process),
+            None => store_limits::manager((self.budgets.0, "test"), (self.budgets.1, "test")),
+        }
     }
 
     /// Opens a store over the stage.

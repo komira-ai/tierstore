@@ -15,15 +15,26 @@ use crate::server::treefs::ino;
 use crate::server::treefs::testing::{Rig, open_cached, sample, until};
 use crate::tree_manifest::TreeDigest;
 
+/// The bound of the spans of one tree the managers of these tests derived, as a start does
+/// (`server/limits_tables.rs`): a stand-in.
+const SPANS: u64 = 1_000;
+
 /// A rig over the sample tree with a run attached (tree number 1), whose core reports to a
-/// manager of its own.
-fn reported(name: &str) -> (Rig, Manager) {
+/// manager of its own, whose bound of the spans of a tree is `spans`.
+fn reported_at(name: &str, spans: u64) -> (Rig, Manager) {
     let rig = Rig::new(name, sample());
     let root = rig.upstream.built.lock().unwrap().root.clone();
     let _ = rig.core.attach(&root, "run-1").unwrap();
-    let limits = Manager::unlimited();
+    let limits = Manager::builder()
+        .budget(Resource::TreeSpans, spans, "memory")
+        .build();
     rig.core.use_limits(limits.clone());
     (rig, limits)
+}
+
+/// [`reported_at`] the bound [`SPANS`].
+fn reported(name: &str) -> (Rig, Manager) {
+    reported_at(name, SPANS)
 }
 
 /// The tree of the rig's attach read again, kept in the core's map as the tree `number`, with its
@@ -69,7 +80,7 @@ fn numbers(limits: &Manager, resource: Resource) -> (u64, u64, u64) {
 #[test]
 fn tree_spans_rows_report_budget_held_in_use() {
     let (rig, limits) = reported("tfs-limits-spans");
-    assert_eq!(numbers(&limits, Resource::TreeSpans), (65_536, 0, 0));
+    assert_eq!(numbers(&limits, Resource::TreeSpans), (SPANS, 0, 0));
     let (fuller, other) = (kept(&rig, 70, 8), kept(&rig, 71, 8));
     let (open, closed) = (
         Arc::new(File::open(&rig.cache).unwrap()),
@@ -82,10 +93,34 @@ fn tree_spans_rows_report_budget_held_in_use() {
         fuller.keep_span(&digest(first), &span(&closed));
     }
     other.keep_span(&digest(9), &span(&open));
-    assert_eq!(numbers(&limits, Resource::TreeSpans), (65_536, 5, 5));
+    assert_eq!(numbers(&limits, Resource::TreeSpans), (SPANS, 5, 5));
     drop(closed);
-    assert_eq!(numbers(&limits, Resource::TreeSpans), (65_536, 5, 2));
+    assert_eq!(numbers(&limits, Resource::TreeSpans), (SPANS, 5, 2));
     assert_eq!(limits.row(Resource::TreeSpans).unused, 3);
+}
+
+/// Asserts that a tree in memory keeps at most the spans the process derived for one tree (a
+/// stand-in of 2, from the memory), the budget its manager shows with its source: the tree the
+/// run attached before the core was given the manager and a tree read after it both keep two
+/// spans of open files and refuse the third, each refusal told to the manager. Catches a tree
+/// bounded by a constant of the release whatever the process's memory, and a tree read before the
+/// start gave the core its manager left unbounded.
+#[test]
+fn a_tree_keeps_at_most_the_spans_the_process_derived() {
+    let (rig, limits) = reported_at("tfs-limits-spans-derived", 2);
+    let row = limits.row(Resource::TreeSpans);
+    assert_eq!((row.budget, row.source.as_str()), (2, "memory"));
+    let before = rig.core.tree(1).unwrap();
+    let tree = rig.core.read_tree(&before.digest).unwrap();
+    let after = rig.core.trees.keep(72, Loaded::new(before.digest, tree, 0));
+    let open = Arc::new(File::open(&rig.cache).unwrap());
+    for (refusals, loaded) in (1..).zip([&before, &after]) {
+        for first in 0..3 {
+            loaded.keep_span(&digest(first), &span(&open));
+        }
+        assert_eq!(loaded.span_count(), 2);
+        assert_eq!(limits.row(Resource::TreeSpans).refusals, refusals);
+    }
 }
 
 /// Asserts that a tree's map of spans at its bound drops the spans of closed pack files before it
@@ -268,6 +303,7 @@ fn the_core_accounts_and_the_fs_core_carve_out_are_on_metricz() {
     let _ = rig.core.attach(&root, "run-1").unwrap();
     let limits = Manager::builder()
         .budget(Resource::Descriptors, 1_000, "rlimit")
+        .budget(Resource::TreeSpans, 4_096, "memory")
         .build();
     rig.core.use_limits(limits.clone());
     let core = &rig.core;
@@ -291,7 +327,7 @@ fn the_core_accounts_and_the_fs_core_carve_out_are_on_metricz() {
     let lines = [
         "tierstore_resource_budget{resource=\"descriptors\"} 999".to_owned(),
         "tierstore_resource_carved{resource=\"descriptors\",user=\"fs_core\"} 1".to_owned(),
-        "tierstore_resource_budget{resource=\"tree_spans\"} 65536".to_owned(),
+        "tierstore_resource_budget{resource=\"tree_spans\"} 4096".to_owned(),
         "tierstore_resource_held{resource=\"tree_spans\"} 4".to_owned(),
         "tierstore_resource_in_use{resource=\"tree_spans\"} 4".to_owned(),
         "tierstore_resource_refusals_total{resource=\"tree_spans\"} 1".to_owned(),

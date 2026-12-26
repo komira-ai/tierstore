@@ -832,5 +832,9 @@ pub(in crate::server) fn render(manager: &Manager) -> String {
 const SHOWN: [Resource; 2] = [Resource::Descriptors, Resource::Memory];
 
 #[cfg(test)]
+#[path = "limits_tables.rs"]
+pub(in crate::server) mod tables;
+
+#[cfg(test)]
 #[path = "limits_tests.rs"]
 mod tests;
