@@ -3,7 +3,8 @@
 The local cache of the Mojo tierstore (`docs/design/mojo-tierstore.md`, section 2.3). It is written step by
 step, in the order of that page's section 6; today it holds the sidecar of an entry of the cache's `obj/`
 directory, read and written with komira's `json` package, and the entry store of the cache's `packs-v2/`
-directory (step T6), on komira's `libc` and `crypto`.
+directory (step T6), on komira's `libc` and `crypto`, the journal of an entry (step T7), and the evictor and
+admission (step T8), on komira's `containers`.
 
 ## The sidecar
 
@@ -157,12 +158,49 @@ assert_true(after.state(1).value() == CellState.PRESENT)
 assert_true(after.state(2).value() == CellState.ABSENT)
 ```
 
+## Eviction and admission
+
+`ObjIndex` holds the objects of `obj/` in the order of their last use, on komira's `LruIndex`: a byte budget (the
+cache's) and a count budget (the bound on objects, 16,777,216 unless lowered) hold after every call. An insert past
+either evicts the least recently used objects and names them, oldest first, so the caller removes their files; an
+object larger than the whole budget is refused. `evict_pass` removes the oldest down to the low water mark once the
+bytes or the objects are past the high one:
+
+<!-- mojo-hidden from std.testing import assert_equal, assert_false, assert_true -->
+```mojo
+from tierstore_cache import ObjEntry, ObjIndex, Origin
+
+var index = ObjIndex(UInt64(100), 3)  # 100 bytes, 3 objects
+var evicted = List[String]()
+for name in ["a", "b", "c"]:
+    _ = index.insert(ObjEntry(String(name), UInt64(30), String("t"), UInt64(1), Origin.OBJECT, UInt64(0), True), evicted)
+_ = index.used("a")  # "a" is now the most recently used
+assert_true(index.insert(ObjEntry(String("d"), UInt64(30), String("t"), UInt64(1), Origin.OBJECT, UInt64(0), True), evicted))
+assert_equal(evicted[0], "b")  # the count budget: the oldest goes
+assert_equal(len(index), 3)
+assert_false(index.insert(ObjEntry(String("e"), UInt64(101), String("t"), UInt64(1), Origin.OBJECT, UInt64(0), True), evicted))
+```
+
+`decode_saved_index` reads the saved index `index` that the Rust release writes (`docs/stored-formats.md`, "Cache
+saved index"), and `load_held` loads it only when `.stage/` still has the stamp the file says. An entry by extents
+is checked and counted, not kept: this cache has no `extents-v1/`.
+
+`Evictor.evict` brings the use of the open `packs-v2/` entries (`OpenEntries`) down to a target: whole unheld
+entries, least recently used first. An entry a holder holds is never removed, and nothing is evicted in the grace
+window after the evictor is made. Making an evictor takes `EvictorLock`, the `flock` on `packs-v2/.lock`.
+
+`Admission.reserve` admits a job's bytes when they fit 900 thousandths of the budget beside the bytes already
+reserved (else `budget`), the whole budget (else `oversize`), and what the device can give, its free bytes and the
+cache's entries (else `enospc`, after the device was asked for room). A `Reservation` gives its bytes back when it is
+destroyed.
+
 ## Build files
 
 `BUCK` builds the package with komira's `mojo_library`; komira is the git external cell `komira` (`.buckconfig`).
 `buck2 build //src/tierstore_cache:tierstore_cache` runs every test of `tests/` and the examples above, and makes
 the package only when they all pass. `tests/test_sidecar_fixture.mojo` reads the Rust release's sidecar fixtures,
-`crates/tierstore/tests/stored_formats/fixtures/cache_sidecar*.json`, and `tests/test_stored_formats_row.mojo` reads
+`crates/tierstore/tests/stored_formats/fixtures/cache_sidecar*.json`, `tests/test_saved_index_fixture.mojo` its saved
+index fixtures, `cache_index*.jsonl`, and `tests/test_stored_formats_row.mojo` reads
 `docs/stored-formats.md`, each staged at its path by `test_data`. A test of the entries reads a cell into a buffer
 of komira's `BufferPool` (`byte_buffer`, a `test_deps` package: the library does not depend on it). The journal's
 tests run on `MemFs` and read no clock: a crash is a call that fails, at an operation the test names.
