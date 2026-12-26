@@ -33,7 +33,9 @@ comparison without Buck2 (`cargo test -p xtask --test buildrules_table`). You ne
 with the `Cargo.lock` cargo writes for it, and when the farm lane fails it regenerates the files on the farm and offers
 them as the artifact `sync-patch`. Its summary prints the two commands that take it, run at the root of a checkout of
 the pull request's branch, merged with `main` (the run builds that merge); commit what they change and push. Running `buildrules sync` and committing what it writes
-does the same. What the farm cannot sync, and why: [docs/farm.md](docs/farm.md), "A stale table in a pull request".
+does the same. A new, renamed or removed target (a file `tests/<name>.rs`, say) needs the regenerated files too, though no manifest
+changes: `lint` names the target, but the farm lane does not fail and offers no patch, so run the sync yourself.
+What the farm cannot sync, and why: [docs/farm.md](docs/farm.md), "A stale table in a pull request".
 
 ## Coverage
 
