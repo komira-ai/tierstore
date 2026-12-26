@@ -45,6 +45,12 @@ mojo_library(
         "tests/test_saved_index_fixture.mojo": {
             "crates/tierstore/tests/stored_formats/fixtures": "//crates/tierstore:tests/stored_formats/fixtures",
         },
+        # The tree store files of the Rust release's stored-format tests (crates/tierstore/tests/stored_formats/
+        # tree_store.rs, fixtures/tree_store/) and the version 2 tree list its image tree holds: both releases write
+        # and read the same bytes.
+        "tests/test_tree_store_fixture.mojo": {
+            "crates/tierstore/tests/stored_formats/fixtures": "//crates/tierstore:tests/stored_formats/fixtures",
+        },
         # The table of the files tierstore keeps, whose "Cache entry" row names the files this package makes.
         "tests/test_stored_formats_row.mojo": {
             "docs/stored-formats.md": "//:docs/stored-formats.md",
@@ -62,6 +68,8 @@ mojo_library(
         "tests/test_evictor_lock.mojo",
         "tests/test_fake_entry.mojo",
         "tests/test_fake_fs.mojo",
+        "tests/test_hash_lane.mojo",
+        "tests/test_hash_plan.mojo",
         "tests/test_journal_crash.mojo",
         "tests/test_journal_failures.mojo",
         "tests/test_journal_format.mojo",
@@ -76,6 +84,11 @@ mojo_library(
         "tests/test_sidecar_refusals.mojo",
         "tests/test_sidecar_write.mojo",
         "tests/test_stored_formats_row.mojo",
+        "tests/test_tree_files.mojo",
+        "tests/test_tree_location.mojo",
+        "tests/test_tree_store_create.mojo",
+        "tests/test_tree_store_fixture.mojo",
+        "tests/test_tree_store_start.mojo",
     ],
     visibility = ["PUBLIC"],
 )

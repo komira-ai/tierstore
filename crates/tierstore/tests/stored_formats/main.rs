@@ -25,3 +25,4 @@ mod tree_list;
 mod tree_list_v2;
 mod tree_manifest;
 mod tree_record;
+mod tree_store;
