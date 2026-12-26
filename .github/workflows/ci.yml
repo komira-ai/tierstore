@@ -111,7 +111,9 @@ jobs:
         if: ${{ !cancelled() }}
       # The Buck2 build's generated table (buildrules.lock.bzl) is current: every Cargo.toml,
       # Cargo.lock and rust-toolchain.toml has the SHA-256 the table records, the comparison the
-      # farm's `//:check` makes, here without Buck2 (crates/xtask/tests/buildrules_table.rs). The
+      # farm's `//:check` makes, here without Buck2 (crates/xtask/tests/buildrules_table.rs), and
+      # the table has a unit for every target Cargo has and no other, which no digest and no farm
+      # check says (a new file under tests/ changes no manifest; buildrules_table/targets.rs). The
       # farm lane is advisory, so without this step a pull request that changes a manifest or the
       # lock without `buildrules sync` would merge, and a release's Linux build would be the first
       # to fail on it.

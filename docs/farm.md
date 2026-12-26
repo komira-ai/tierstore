@@ -57,6 +57,11 @@ The same comparison runs without Buck2 in CI's required `lint` job
 in a required check and does not merge, though the farm lane is advisory. It names each file whose
 SHA-256 is not the one the table records.
 
+That test also compares the table's units with the targets Cargo has (`cargo metadata`), which `//:check` does
+not. Cargo finds a target by its file, so adding, renaming or removing a file such as `tests/<name>.rs` changes no
+manifest: `//:check` passes, and the farm lane is green without having built or linted the new target. The test
+names each target that has no unit in the table (`MISSING ...`) and each unit whose target is gone (`GONE ...`).
+
 ### A stale table in a pull request
 
 When the build of `farm.yml` fails, four more steps of the same job, as buildrules' docs/how.md
@@ -92,6 +97,15 @@ patch; these need `buildrules sync` where there is a network:
   `Cargo.lock` cargo writes for it);
 - a change of `rust-toolchain.toml`: the sync runs the Rust of the table.
 
+When only a target was added or removed (`MISSING` or `GONE` above), the farm lane has nothing to
+fail on, so it offers no patch. Run `buildrules sync`, or, on a machine that reaches the farm (below, "Running it
+yourself"), the same sync there, and commit what changed:
+
+```sh
+buck2 build //:sync_patch --out ../sync-patch
+git apply ../sync-patch/offer/sync.patch
+```
+
 A new member is synced on the farm: the root `BUCK` lists every member in
 `cargo_workspace(members = [...])`, the same directories as `Cargo.toml`'s `[workspace] members`, and
 `:sync_patch` stages each listed member from its own package, so it adds one the table does not list
@@ -118,7 +132,7 @@ and linted on the farm, and each says so in its `[package.metadata.buildrules.ac
 
 | member | why its tests stay hosted |
 |---|---|
-| `tierstore` | its FUSE tests mount through `/dev/fuse` and `fusermount3`; many tests bind a Unix socket under `TMPDIR` (#170); and some targets hold `#[ignore]`d tests (helper processes, the MinIO tests run by hand) or, on Linux, no test (`tests/fs_macos.rs`) |
+| `tierstore` | its FUSE tests mount through `/dev/fuse` and `fusermount3`; many tests bind a Unix socket under `TMPDIR` (#170); and some targets hold `#[ignore]`d tests (helper processes, the MinIO tests run by hand, and `mount_verb_integration` and `unit_order_integration`, which need root, `/dev/fuse` and, the second, systemd, and which ci.yml's `test` job runs as root) or, on Linux, no test (`tests/fs_macos.rs`) |
 | `tsfuse` | its tests mount FUSE file systems through `/dev/fuse` and `fusermount3`, and re-run their own binary with `#[ignore]`d child tests selected |
 | `fsbench` | its benchmark tests mount FUSE file systems |
 | `tierstore-testkit` | the tests of its socket directories bind a Unix socket under `TMPDIR` (#170) |
