@@ -381,8 +381,9 @@ fn tree_lists_are_an_eighth_of_the_memory_budget_and_never_under_the_largest_lis
 }
 
 /// Asserts that a soft limit and a RAM that cannot be read fall back to 1,024 descriptors and
-/// 1 GiB, and that the log lines say so with the error, word for word. Catches a fallback that
-/// is silent, and one that drops the cause.
+/// 1 GiB, and that the log lines say so with the error, word for word, the bounds of the tables
+/// derived from the fallbacks (the put directory's directories by the 768 descriptors, fewer than
+/// the memory's 19,972). Catches a fallback that is silent, and one that drops the cause.
 #[test]
 fn unreadable_value_falls_back_and_logs_unread() {
     let os = Fake {
@@ -408,7 +409,16 @@ fn unreadable_value_falls_back_and_logs_unread() {
          tierstore: the budget of a resource resource=\"memory\" budget=536870912 \
          unit=\"bytes\" source=fallback (unread: RAM: no sysinfo) total=1073741824\n\
          tierstore: the budget of a resource resource=\"tree_lists\" budget=268435456 \
-         unit=\"bytes\" source=the largest tree list\n"
+         unit=\"bytes\" source=the largest tree list\n\
+         tierstore: the budget of a resource resource=\"put_dirs\" budget=768 \
+         unit=\"directories\" source=descriptors entry_bytes=1680 share=33554432 \
+         descriptors=768\n\
+         tierstore: the budget of a resource resource=\"committed_names\" budget=57456 \
+         unit=\"names\" source=memory entry_bytes=584 share=33554432\n\
+         tierstore: the budget of a resource resource=\"attachments\" budget=15293 \
+         unit=\"attachments\" source=memory entry_bytes=2194 share=33554432\n\
+         tierstore: the budget of a resource resource=\"tree_spans\" budget=322638 \
+         unit=\"spans\" source=memory entry_bytes=104 share=33554432\n"
     );
     let capped = Fake {
         cap: Some(512),
