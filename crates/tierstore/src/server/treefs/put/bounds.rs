@@ -4,10 +4,13 @@
 //! - [`MOST_READDIR_ITEMS`]: the entries one READDIR or READDIRPLUS call lists.
 //! - [`MOST_STAGED`]: the staged files of the store, each with an open descriptor (the budget of
 //!   the store's manager, `store_limits.rs`).
-//! - [`MOST_COMMITTED`]: the committed names the store shows until their TTL (likewise).
-//! - [`MOST_PUT_DIRS`]: the directories the kernel was told of.
+//! - The committed names the store shows until their TTL, and the directories the kernel was told
+//!   of: bounds the process derives at start from its memory (the directories at most its
+//!   descriptors), `server/limits_tables.rs`, the budgets of the store's manager and of the put
+//!   directory's (`store_limits::for_process`, `limits.rs`); the marks of the directories' sweep
+//!   are here ([`PUT_DIRS_HIGH_PERCENT`], [`PUT_DIRS_LOW_PERCENT`]).
 //!
-//! Each is a constant of the release, not a key of the file. At a bound nothing is dropped
+//! The first two are constants of the release, not keys of the file. At a bound nothing is dropped
 //! silently: a listing stops at a short page that is not the end, a create is refused with the
 //! errno of the directory's own quota (`EDQUOT`), a commit evicts the oldest committed names (one
 //! and a small batch more), and a new directory lets go of the least recently named that may go
@@ -44,42 +47,37 @@ pub(super) const MOST_READDIR_ITEMS: usize = 4096;
 /// budget if they are more.
 pub(super) const MOST_STAGED: usize = 131_072;
 
-/// The most committed names the store holds: 262,144. A committed name stays 10 minutes
-/// (`fs.put.committed_ttl_secs`), so 300 job starts a minute leave the names of 3,000 jobs, at about
-/// 87 names each (an assumption, not a measure: the count of a job's files is the job's); each is a
-/// small entry (about 300 bytes, 80 MiB in all, inferred). It is the budget of committed names of
-/// the store's manager: past it a commit first evicts the oldest committed names (one and a small
-/// batch more, never below 80% of it), which a lookup then answers as ones that expired
-/// (`ENOENT`); no commit is refused for it. A sweep that finds more than 90% of it evicts the
-/// oldest down to 80%.
-pub(super) const MOST_COMMITTED: usize = 262_144;
-
-/// The most directories the kernel is told of at once: 65,536, each about 200 bytes with the order
-/// of its last naming (13 MiB in all, inferred). The kernel sends a FORGET for a directory only
-/// when it evicts it, which a node with free memory may never do, so the table does not wait for
-/// one: a new directory past the bound lets go of the least recently named directories (one and a
-/// small batch more) whose answer stays the same without them (nothing of the store at or below it,
-/// not the prefix or above it; `space_dirs.rs`), and a sweep lets go of those no request named for
-/// the stage TTL. A directory let go of is kept in a record of its own (`let_go.rs`, bounded by 48
-/// hours and 524,288 directories), from which a request by its number or a lookup of its path tells
-/// of it again as it was, under the number it had. Only when no directory may go is a lookup of a
-/// new one answered that the name is not there (`ENOENT`), a `mkdir` `EDQUOT`; a directory already
-/// told of is never refused. The bound is the backstop of a burst between two sweeps: a sweep that
-/// finds the table above its high mark ([`PUT_DIRS_HIGH_PERCENT`]) first lets go of the least
-/// recently named directories that may go, however far back, down to its low mark
-/// ([`PUT_DIRS_LOW_PERCENT`]).
-#[cfg(any(target_os = "linux", test))]
-pub(super) const MOST_PUT_DIRS: usize = 65_536;
+// The committed names: the bound the process derived (`server/limits_tables.rs`) is the budget of
+// committed names of the store's manager. Past it a commit first evicts the oldest committed
+// names (one and a small batch more, never below 80% of it), which a lookup then answers as ones
+// that expired (`ENOENT`); no commit is refused for it. A sweep that finds more than 90% of it
+// evicts the oldest down to 80%.
+//
+// The directories the kernel is told of at once: the bound the process derived is the budget of
+// the put directory's manager (`limits.rs`). The kernel sends a FORGET for a directory only when
+// it evicts it, which a node with free memory may never do, so the table does not wait for one: a
+// new directory past the bound lets go of the least recently named directories (one and a small
+// batch more) whose answer stays the same without them (nothing of the store at or below it, not
+// the prefix or above it; `space_dirs.rs`), and a sweep lets go of those no request named for the
+// stage TTL. A directory let go of is kept in a record of its own (`let_go.rs`, bounded by 48 hours
+// and 524,288 directories), from which a request by its number or a lookup of its path tells of it
+// again as it was, under the number it had. Only when no directory may go is a lookup of a new one
+// answered that the name is not there (`ENOENT`), a `mkdir` `EDQUOT`; a directory already told of
+// is never refused. The bound is the backstop of a burst between two sweeps: a sweep that finds
+// the table above its high mark (`PUT_DIRS_HIGH_PERCENT`) first lets go of the least recently
+// named directories that may go, however far back, down to its low mark
+// (`PUT_DIRS_LOW_PERCENT`).
 
 /// The share of the directories' bound, in percent, above which a sweep lets go of the least
-/// recently named directories that may go (`space_dirs.rs`): 90, so 58,982 of [`MOST_PUT_DIRS`].
+/// recently named directories that may go (`space_dirs.rs`): 90, of the bound the process
+/// derived (`limits.rs`).
 /// The table keeps room below its bound this way, so that a job start between two sweeps neither
 /// lets go of a directory under the lock nor finds the bound with none that may go.
 #[cfg(any(target_os = "linux", test))]
 pub(super) const PUT_DIRS_HIGH_PERCENT: usize = 90;
 
 /// The share of the directories' bound, in percent, that a sweep above the high mark
-/// ([`PUT_DIRS_HIGH_PERCENT`]) brings the table down to: 80, so 52,428 of [`MOST_PUT_DIRS`].
+/// ([`PUT_DIRS_HIGH_PERCENT`]) brings the table down to: 80, of the same bound.
 #[cfg(any(target_os = "linux", test))]
 pub(super) const PUT_DIRS_LOW_PERCENT: usize = 80;
 

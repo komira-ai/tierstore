@@ -7,6 +7,9 @@
 //! of its own), not first in a release's Linux build. The fix it names is the farm lane's patch
 //! (docs/farm.md, "A stale table in a pull request") or `buildrules sync`.
 //!
+//! The digests do not change when a target Cargo finds by its file is added or removed, so
+//! `buildrules_table/targets.rs` compares the table's units with Cargo's targets as well.
+//!
 //! The checks are pure functions of the table's text and of a reader of files, so each is tested
 //! against edited texts and files as well as against the real ones.
 //!
@@ -29,6 +32,9 @@
 use std::path::PathBuf;
 
 use sha2::{Digest, Sha256};
+
+#[path = "buildrules_table/targets.rs"]
+mod targets;
 
 const TABLE: &str = "buildrules.lock.bzl";
 const LOCK: &str = "Cargo.lock";

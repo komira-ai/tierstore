@@ -136,7 +136,8 @@ impl Node {
         let room = (volume.clone() as Arc<dyn Disk>, node.cache.room());
         let limits = super::store_limits::manager(
             (super::bounds::MOST_STAGED as u64, "test"),
-            (super::bounds::MOST_COMMITTED as u64, "test"),
+            (super::testing::COMMITTED, "test"),
+            (super::testing::DIRS, "test"),
         );
         let opened = StagedStore::open(put, &stage, &node.config.path, clock, room, limits);
         Self {

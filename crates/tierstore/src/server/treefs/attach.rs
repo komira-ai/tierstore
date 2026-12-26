@@ -10,8 +10,9 @@
 //! attachment ends (`core/implicit.rs`). They are kept once for the tree, by path, each with the
 //! number of its record, and an attachment answers the ones recorded since it was made, so that
 //! the memory they take does not grow with the attachments of the tree. A run's attachments are at
-//! most [`MOST_ATTACHMENTS`], the budget of the attachments' account in the process's resource
-//! manager (`tierstore-limits`), each charged one slot of it while it lasts: the attach that would
+//! most the budget of the attachments' account in the process's resource manager
+//! (`tierstore-limits`), the bound the process derived at start from its memory
+//! (`server/limits_tables.rs`), each charged one slot of it while it lasts: the attach that would
 //! pass it is refused with the numbers of the account ([`Attachments::add`]), an attach the run
 //! has already is never refused, and a start makes the file's attachments again whatever the
 //! budget ([`Attachments::add_replayed`]). The
@@ -49,16 +50,6 @@ pub(super) const MAX_RUN: usize = 128;
 /// answer.
 pub(super) const MOST_FAILURES: usize = 1000;
 
-/// The most attachments of runs the mount keeps, a run's attachment of a tree each. A node starts
-/// about 300 jobs a minute, each attaching a few trees (its inputs' shared trees, its view and its
-/// image) and detaching them when it ends, which takes minutes: some 3,000 runs and 12,000
-/// attachments are live at once, so 65,536 is more than five times that. An attachment is about
-/// 150 bytes (its record, the run's name, the map's nodes), so the most is about 10 MB, and the
-/// attachments file, rewritten whole at each change, about 6 MB. The attach that would pass it is
-/// refused with `AttachError::Attachments` (`core.rs`): the executor that is refused an attach
-/// materialises the job's inputs instead (`docs/design/virtual-build-fs.md`).
-pub(super) const MOST_ATTACHMENTS: usize = 65_536;
-
 /// Why a run's attachment was not made: every slot of the attachments' account is held, as the
 /// refusal says with its numbers.
 #[derive(Debug, PartialEq, Eq)]
@@ -69,10 +60,14 @@ fn one() -> Charge {
     Charge::of(Resource::Attachments, 1)
 }
 
-/// Makes [`MOST_ATTACHMENTS`] the budget of the attachments in `limits`, which exports their
-/// account from now on.
-fn budget(limits: &Manager) {
-    limits.set_budget(Resource::Attachments, MOST_ATTACHMENTS as u64);
+/// Has `limits` export the account of the attachments from now on; its budget of them is the
+/// bound the process derived at start (`server/limits_tables.rs`), kept as it is. A node starts
+/// about 300 jobs a minute, each attaching a few trees (its inputs' shared trees, its view and its
+/// image) and detaching them when it ends, which takes minutes: some 3,000 runs and 12,000
+/// attachments are live at once. The attach that would pass the bound is refused with
+/// `AttachError::Attachments` (`core.rs`): the executor that is refused an attach materialises the
+/// job's inputs instead (`docs/design/virtual-build-fs.md`).
+fn adopt(limits: &Manager) {
     limits.adopt(Resource::Attachments);
 }
 
@@ -152,7 +147,7 @@ pub(super) struct Attachments {
     /// each counted once for each attachment of the tree.
     omitted: u64,
     /// The resource manager whose account of the attachments charges each attachment of a run,
-    /// its budget [`MOST_ATTACHMENTS`].
+    /// its budget the bound the process derived.
     limits: Manager,
     /// The attaches refused since the start because the attachments were at their most.
     refused: u64,
@@ -170,11 +165,11 @@ impl std::fmt::Debug for Attachments {
 }
 
 impl Attachments {
-    /// No attachments, kept in `<dir>/attachments`, charged to a resource manager of their own
-    /// ([`Attachments::set_limits`] gives them the process's).
+    /// No attachments, kept in `<dir>/attachments`, charged to a resource manager of their own,
+    /// which bounds nothing ([`Attachments::set_limits`] gives them the process's).
     pub(super) fn new(dir: &Path) -> Self {
         let limits = Manager::unlimited();
-        budget(&limits);
+        adopt(&limits);
         Self {
             file: dir.join(FILE),
             runs: BTreeMap::new(),
@@ -188,11 +183,11 @@ impl Attachments {
         }
     }
 
-    /// Charges the attachments to `limits` from now on, whose budget of attachments becomes
-    /// [`MOST_ATTACHMENTS`]: given before the first attachment of a run is made (the slots of
-    /// those made before stay charged where they were).
+    /// Charges the attachments to `limits` from now on, whose budget of attachments, the bound the
+    /// process derived, is theirs: given before the first attachment of a run is made (the slots
+    /// of those made before stay charged where they were).
     pub(super) fn set_limits(&mut self, limits: Manager) {
-        budget(&limits);
+        adopt(&limits);
         self.limits = limits;
     }
 
@@ -291,8 +286,8 @@ impl Attachments {
     /// refused; a record kept for it gives the new attachment its stall.
     ///
     /// # Errors
-    /// [`Full`] for a new attachment while every slot of the account is held (at most
-    /// [`MOST_ATTACHMENTS`]): it is counted (`Attachments::refused`) and nothing is changed.
+    /// [`Full`] for a new attachment while every slot of the account is held (at most its
+    /// budget): it is counted (`Attachments::refused`) and nothing is changed.
     pub(super) fn add(&mut self, run: &str, number: u64, digest: TreeDigest) -> Result<bool, Full> {
         self.insert(run, number, digest, false)
     }
@@ -619,3 +614,7 @@ mod slots_tests;
 #[cfg(test)]
 #[path = "attach_stall_tests.rs"]
 mod stall_tests;
+
+#[cfg(test)]
+#[path = "attach_cost_tests.rs"]
+mod cost_tests;
