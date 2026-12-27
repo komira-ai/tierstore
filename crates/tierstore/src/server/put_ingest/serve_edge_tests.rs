@@ -5,8 +5,9 @@
 //! arrives after the committed file.
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
 
 use tierstore_testkit::dir::TestDir;
 use tokio::sync::Notify;
@@ -14,7 +15,6 @@ use tokio::sync::Notify;
 use super::store::Refusal;
 use super::testing::{Bench, commit, sha};
 use super::{ABANDONED_MS, PutIngest, Report};
-use crate::Clock;
 use crate::server::local_cache::Tick;
 use crate::server::local_cache::testing::{TURNS, wait_until};
 
@@ -38,12 +38,15 @@ fn modes_do_not_bind(name: &str, why: &str) -> bool {
     readable
 }
 
+/// The time the directory `dir` was last changed, in milliseconds since the epoch.
+fn changed(dir: &Path) -> u64 {
+    let changed = std::fs::metadata(dir).unwrap().modified().unwrap();
+    u64::try_from(changed.duration_since(UNIX_EPOCH).unwrap().as_millis()).unwrap()
+}
+
 /// The milliseconds a clock must show for the directory `dir` to have been unchanged for a day.
 fn a_day_after(dir: &Path) -> u64 {
-    let changed = std::fs::metadata(dir).unwrap().modified().unwrap();
-    let changed = changed.duration_since(std::time::UNIX_EPOCH).unwrap();
-    let day = ABANDONED_MS;
-    u64::try_from(changed.as_millis()).unwrap() + day + 1000
+    changed(dir) + ABANDONED_MS + 1000
 }
 
 /// Asserts that a root that does not exist at the start is reported as taken (no watcher, a
@@ -160,37 +163,19 @@ async fn an_unreadable_file_is_left_and_stored_once_it_can_be_read() {
     bench.stop().await;
 }
 
-/// A clock that removes one file the first time it is read after the file is named.
-struct Vanishing {
-    victim: Mutex<Option<PathBuf>>,
-}
-
-impl Clock for Vanishing {
-    fn now(&self) -> u64 {
-        let mut victim = self.victim.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(path) = victim.take() {
-            std::fs::remove_file(path).unwrap();
-        }
-        0
-    }
-}
-
 /// Asserts that a committed file that is gone when its put opens it ends without a report, and
 /// without a refusal or a stored object: the next object committed is the next thing reported.
 #[tokio::test]
 async fn a_file_gone_before_its_put_ends_without_a_report() {
     let mut bench = Bench::new("ingest-edge-gone");
     let dir = bench.job("b1", "n1");
-    let clock = Arc::new(Vanishing {
-        victim: Mutex::new(None),
-    });
-    bench.spawn_clocked(bench.cache.clone(), clock.clone());
-    bench.wait(|report| *report == Report::Watching).await;
-    *clock.victim.lock().unwrap() = Some(dir.join("pack"));
+    bench.start().await;
+    bench.gone_at_its_put("cas/b/b1/n1/pack");
     let bytes = b"gone at its put".to_vec();
     commit(&dir, "pack", &bytes, sha(&bytes));
     let next = b"the next one".to_vec();
     commit(&dir, "next", &next, sha(&next));
+    bench.putting("cas/b/b1/n1/pack").await;
     assert_eq!(
         bench.outcome().await,
         Report::Stored {
@@ -214,10 +199,17 @@ async fn a_scan_leaves_a_running_put_and_its_directory_alone() {
     let bytes = b"held in its put".to_vec();
     commit(&dir, "pack", &bytes, sha(&bytes));
     bench.putting("cas/b/b1/n1/pack").await;
-    bench.clock.set(a_day_after(&dir));
+    // The job's directory alone is made a day old: those made for the scan are of now.
+    let now = changed(&dir);
+    let old = UNIX_EPOCH + Duration::from_millis(now - ABANDONED_MS);
+    let opened = std::fs::File::open(&dir).unwrap();
+    opened.set_modified(old).unwrap();
+    bench.clock.set(now);
     bench.scan("mark").await;
     idle().await;
     assert!(dir.join("pack").exists());
+    // The directory that asked for the scan is young, whatever the age of the job's.
+    assert!(bench.root.join("cas/b/mark").exists());
     assert!(bench.quiet());
     held.add_permits(1000);
     assert_eq!(

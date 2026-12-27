@@ -4,7 +4,7 @@
 //! use: the three renames, and the marker that stays.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
@@ -15,6 +15,9 @@ use crate::server::local_cache::testing::Rig;
 use crate::server::treefs::PutDir;
 use crate::{Backend as _, TestClock, TreeDigest};
 
+/// A report, and what is done when the ingest tells it.
+type At = (Report, Box<dyn FnOnce() + Send>);
+
 /// A cache, a put root and the ingest of the root into the cache.
 pub(super) struct Bench {
     pub(super) rig: Rig,
@@ -24,6 +27,8 @@ pub(super) struct Bench {
     pub(super) prefixes: Vec<String>,
     /// The clock of the ingest: the time of the grace and of abandoned directories.
     pub(super) clock: Arc<TestClock>,
+    /// What is done at a report ([`Bench::at`]).
+    at: Arc<Mutex<Option<At>>>,
     reports: Option<mpsc::UnboundedReceiver<Report>>,
     halt: Arc<Notify>,
     task: Option<JoinHandle<()>>,
@@ -42,6 +47,7 @@ impl Bench {
             root,
             prefixes: cas_b(),
             clock: Arc::new(TestClock::new()),
+            at: Arc::default(),
             reports: None,
             halt: Arc::new(Notify::new()),
             task: None,
@@ -55,16 +61,34 @@ impl Bench {
         dir
     }
 
-    /// Starts the ingest of the root into `cache`, and does not wait.
-    pub(super) fn spawn_on(&mut self, cache: LocalCache) {
-        let clock: Arc<dyn crate::Clock> = self.clock.clone();
-        self.spawn_clocked(cache, clock);
+    /// Has the file committed as `key` removed when its put is told to start, once: after the
+    /// ingest found it, by an event or by a scan, and before the put opens it.
+    pub(super) fn gone_at_its_put(&self, key: &str) {
+        let (path, key) = (self.root.join(key), key.to_owned());
+        self.at(Report::Putting { key }, move || {
+            std::fs::remove_file(path).unwrap();
+        });
     }
 
-    /// Starts the ingest of the root into `cache` on `clock`, and does not wait.
-    pub(super) fn spawn_clocked(&mut self, cache: LocalCache, clock: Arc<dyn crate::Clock>) {
-        let (tell, reports) = mpsc::unbounded_channel();
-        let ingest = PutIngest::new(cache, self.root.clone(), &self.prefixes).telling(clock, tell);
+    /// Has `act` done when the ingest next tells `report`, once and before the ingest goes on: no
+    /// event and no scan is taken between what the report says and `act`.
+    pub(super) fn at(&self, report: Report, act: impl FnOnce() + Send + 'static) {
+        *self.at.lock().unwrap_or_else(PoisonError::into_inner) = Some((report, Box::new(act)));
+    }
+
+    /// Starts the ingest of the root into `cache`, and does not wait.
+    pub(super) fn spawn_on(&mut self, cache: LocalCache) {
+        let (to_bench, reports) = mpsc::unbounded_channel();
+        let at = Arc::clone(&self.at);
+        let tell = move |report: Report| {
+            let mut at = at.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((_, act)) = at.take_if(|(of, _)| *of == report) {
+                act();
+            }
+            let _ = to_bench.send(report);
+        };
+        let ingest = PutIngest::new(cache, self.root.clone(), &self.prefixes)
+            .telling(self.clock.clone(), tell);
         let halt = Arc::clone(&self.halt);
         self.task = Some(tokio::spawn(ingest.serve(halt)));
         self.reports = Some(reports);
@@ -126,11 +150,19 @@ impl Bench {
         self.wait(|report| *report == want).await;
     }
 
-    /// Makes a whole scan run, and waits for its end: a directory appears under `cas/b`, which the
-    /// watcher says.
+    /// Makes a whole scan run that starts after this is called, and waits for its end: the
+    /// directory `marker` appears under `cas/b`, which the watcher says, and then
+    /// `<marker>-again`. The end of a scan after the first may be that of one that was running
+    /// already (on macOS an event of what was made before the start can come after it, and each
+    /// is a scan); the scans run one after another, so the next to end started after the first
+    /// directory was made. The reports made before are taken.
     pub(super) async fn scan(&mut self, marker: &str) {
-        std::fs::create_dir_all(self.root.join("cas/b").join(marker)).unwrap();
-        self.wait(|report| *report == Report::Scanned).await;
+        let reports = self.reports.as_mut().expect("a started ingest");
+        let _ = std::iter::from_fn(|| reports.try_recv().ok()).count();
+        for name in [marker.to_owned(), format!("{marker}-again")] {
+            std::fs::create_dir_all(self.root.join("cas/b").join(name)).unwrap();
+            self.wait(|report| *report == Report::Scanned).await;
+        }
     }
 
     /// The bytes of the object `key` in the upstream, or none.

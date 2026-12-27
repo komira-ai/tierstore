@@ -100,3 +100,36 @@ pub(in crate::server) fn assert_measured(what: &str, measured: u64, constant: u6
          counts it is {constant}"
     );
 }
+
+mod tests {
+    use super::assert_measured;
+
+    /// Asserts that a constant of the measure itself, and one an eighth and 8 bytes above it, the
+    /// most it may be, are taken.
+    #[test]
+    fn a_constant_from_the_measure_to_an_eighth_and_8_bytes_above_it_is_taken() {
+        assert_measured("entry", 1_996, 1_996);
+        assert_measured("entry", 1_996, 1_996 + 249 + 8);
+    }
+
+    /// Asserts that a constant below the measure is refused with both and the measure rounded up:
+    /// a table bounded with it would take more than its part of the memory.
+    #[test]
+    #[should_panic(
+        expected = "one entry measured 2084 bytes of heap (rounded up, 2088): the constant that \
+                    counts it is 2083"
+    )]
+    fn a_constant_below_the_measure_is_refused() {
+        assert_measured("entry", 2_084, 2_083);
+    }
+
+    /// Asserts that a constant one byte past an eighth and 8 bytes above the measure is refused.
+    #[test]
+    #[should_panic(
+        expected = "one entry measured 1996 bytes of heap (rounded up, 2000): the constant that \
+                    counts it is 2254"
+    )]
+    fn a_constant_far_above_the_measure_is_refused() {
+        assert_measured("entry", 1_996, 1_996 + 249 + 8 + 1);
+    }
+}

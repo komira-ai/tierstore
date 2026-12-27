@@ -4,12 +4,9 @@
 //! between two instances, and the ingest removes the marker when it stores, refuses or abandons the
 //! file, or finds it gone.
 
-use std::sync::{Arc, Mutex, PoisonError};
-
 use super::store::Refusal;
 use super::testing::{Bench, commit, commit_marked, mark, sha, stage};
 use super::{ABANDONED_MS, GRACE_MS, Report};
-use crate::Clock;
 use crate::server::local_cache::testing::wait_until;
 
 /// Asserts the hand-off: an instance that saw the marker and the staged bytes is stopped before the
@@ -146,36 +143,45 @@ async fn a_marker_whose_pack_never_comes_goes_with_its_abandoned_directory() {
     bench.stop().await;
 }
 
-/// A clock that removes one file the first time it is read after the file is named.
-struct Vanishing {
-    victim: Mutex<Option<std::path::PathBuf>>,
-}
-
-impl Clock for Vanishing {
-    fn now(&self) -> u64 {
-        let mut victim = self.victim.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(path) = victim.take() {
-            std::fs::remove_file(path).unwrap();
-        }
-        0
-    }
-}
-
 /// Asserts that a committed pack that is gone when its put opens it (finished by someone else)
 /// has its marker removed, and then its emptied directory, with nothing stored.
 #[tokio::test]
 async fn a_pack_gone_before_its_put_takes_its_marker_and_directory() {
     let mut bench = Bench::new("ingest-marker-gone");
     let dir = bench.job("b1", "n1");
-    let clock = Arc::new(Vanishing {
-        victim: Mutex::new(None),
-    });
-    bench.spawn_clocked(bench.cache.clone(), clock.clone());
-    bench.wait(|report| *report == Report::Watching).await;
-    *clock.victim.lock().unwrap() = Some(dir.join("pack"));
+    bench.start().await;
+    bench.gone_at_its_put("cas/b/b1/n1/pack");
     let bytes = b"gone at its put".to_vec();
     let marker = commit_marked(&dir, "pack", &bytes, sha(&bytes));
     bench.putting("cas/b/b1/n1/pack").await;
+    wait_until("the marker of the gone pack is removed", || {
+        !marker.exists()
+    })
+    .await;
+    wait_until("its emptied directory is removed", || !dir.exists()).await;
+    assert!(bench.quiet());
+    assert_eq!(bench.object("cas/b/b1/n1/pack").await, None);
+    bench.stop().await;
+}
+
+/// Asserts that a committed pack the first whole scan finds, gone when its put opens it, has its
+/// put started, its marker removed and then its emptied directory, with nothing stored: as one an
+/// event tells of. The pack is committed before the ingest starts, so that the scan is what finds
+/// it on every system.
+#[tokio::test]
+async fn a_pack_a_scan_finds_gone_before_its_put_takes_its_marker_and_directory() {
+    let mut bench = Bench::new("ingest-marker-gone-scan");
+    let dir = bench.job("b1", "n1");
+    let bytes = b"gone at its put".to_vec();
+    let marker = commit_marked(&dir, "pack", &bytes, sha(&bytes));
+    bench.gone_at_its_put("cas/b/b1/n1/pack");
+    bench.spawn_on(bench.cache.clone());
+    assert_eq!(
+        bench.next().await,
+        Report::Putting {
+            key: "cas/b/b1/n1/pack".to_owned()
+        }
+    );
     wait_until("the marker of the gone pack is removed", || {
         !marker.exists()
     })
@@ -224,9 +230,9 @@ async fn the_three_renames_and_the_marker_are_taken_side_by_side() {
 }
 
 /// Asserts that a file the job put at the path while the put of the pack before it ran (a new inode
-/// with the same bytes) keeps the marker when the first is stored, so that the next scan still
-/// finds its declaration and puts it (the object there already: `created: false`), and only then
-/// does the marker go, with the directory.
+/// with the same bytes) is left, and keeps the marker, when the first is stored, so that the next
+/// scan still finds its declaration and puts it (the object there already: `created: false`), and
+/// only then does the marker go, with the directory.
 #[tokio::test]
 async fn a_file_put_at_the_path_during_its_put_keeps_the_marker() {
     let mut bench = Bench::new("ingest-marker-replaced");
@@ -238,6 +244,16 @@ async fn a_file_put_at_the_path_during_its_put_keeps_the_marker() {
     bench.putting("cas/b/b1/n1/pack").await;
     let part = stage(&dir, "pack", &first);
     std::fs::rename(&part, dir.join("pack")).unwrap();
+    // Looked at as the first is told stored: a late event of the second has it put at once after.
+    let (tell, left) = std::sync::mpsc::channel();
+    let (pack, its_marker) = (dir.join("pack"), marker.clone());
+    let stored = Report::Stored {
+        key: "cas/b/b1/n1/pack".to_owned(),
+        created: true,
+    };
+    bench.at(stored, move || {
+        let _ = tell.send((std::fs::read(pack).ok(), its_marker.exists()));
+    });
     held.add_permits(1000);
     assert_eq!(
         bench.outcome().await,
@@ -246,8 +262,7 @@ async fn a_file_put_at_the_path_during_its_put_keeps_the_marker() {
             created: true
         }
     );
-    assert_eq!(std::fs::read(dir.join("pack")).unwrap(), first);
-    assert!(marker.exists());
+    assert_eq!(left.try_recv(), Ok((Some(first.clone()), true)));
     std::fs::create_dir_all(bench.root.join("cas/b/mark")).unwrap();
     assert_eq!(
         bench.outcome().await,
