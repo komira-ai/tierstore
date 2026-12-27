@@ -13,6 +13,14 @@ use super::{Fake, GIB, every_user, logged};
 /// The budget of the descriptors of [`Fake::linux`] of 1,048,576 with [`every_user`].
 const DESCRIPTORS: u64 = 898_619;
 
+/// The bytes of a put directory's directory, those of an attachment, and the attachments that fit
+/// a sixteenth of 512 MiB: a lease is larger on macOS (`limits_tables.rs`).
+pub(super) const ENTRIES: (u64, u64, u64) = if cfg!(target_os = "macos") {
+    (1_696, 2_282, 14_703)
+} else {
+    (1_680, 2_194, 15_293)
+};
+
 /// The lines a start logs of the derived bounds of `machine`, in order.
 pub(super) fn logged_bounds(machine: &Machine) -> String {
     Table::ALL

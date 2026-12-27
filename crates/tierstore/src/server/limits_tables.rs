@@ -39,8 +39,12 @@ pub(in crate::server) const MEMORY_PART: u64 = 16;
 /// The heap bytes of one directory the put directory told the kernel of: its entry in the table
 /// of directories (its path, a typical job's `cas/b/<64 hex>/<32 hex>`), its item on the manager's
 /// list and the handle the list finds it by. Measured at 4,100 directories: 559 bytes, rounded up
-/// to 560 (`put_directory_costs_its_measured_bytes`, `treefs/put/limits_cost_tests.rs`).
-pub(in crate::server) const PUT_DIR_HEAP_BYTES: u64 = 560;
+/// to 560, and on macOS 571, rounded up to 576 (`put_directory_costs_its_measured_bytes`,
+/// `treefs/put/limits_cost_tests.rs`). An entry holds its charge, a `tierstore_limits::Lease`,
+/// whose `std::sync::Mutex` is 8 bytes larger on macOS (a pointer to a lock of the system) than on
+/// Linux (a futex), and a node of the table has room for 11 entries, not all of them filled.
+pub(in crate::server) const PUT_DIR_HEAP_BYTES: u64 =
+    if cfg!(target_os = "macos") { 576 } else { 560 };
 
 /// The kernel's bytes of one directory it was told of, held until it forgets it: an inode of FUSE
 /// (`struct fuse_inode`, 864 bytes, rounded to 896 by its cache's alignment to 64-byte lines), a
@@ -61,9 +65,15 @@ pub(in crate::server) const COMMITTED_NAME_BYTES: u64 = 584;
 /// (`attach::MAX_RUN`, 128 bytes), each the one attachment of its run, the most one costs: its
 /// record, the run's name, the run's own map of trees (a node of a B-tree, whole, for its one
 /// entry) and the tree's entry of failures. Measured at 4,097 attachments: 1,996 bytes, rounded
-/// up to 2,000 (`attachment_costs_its_measured_bytes`, `treefs/attach_cost_tests.rs`). A run of
-/// several trees costs less for each.
-pub(in crate::server) const ATTACHMENT_HEAP_BYTES: u64 = 2_000;
+/// up to 2,000, and on macOS 2,084, rounded up to 2,088: the 8 bytes a lease is larger there
+/// ([`PUT_DIR_HEAP_BYTES`]) in each of the 11 entries the node has room for
+/// (`attachment_costs_its_measured_bytes`, `treefs/attach_cost_tests.rs`). A run of several trees
+/// costs less for each.
+pub(in crate::server) const ATTACHMENT_HEAP_BYTES: u64 = if cfg!(target_os = "macos") {
+    2_088
+} else {
+    2_000
+};
 
 /// The bytes of one attachment's line in the attachments file of the runtime directory (memory,
 /// on the tmpfs of `/run`): a digest of 64 hex digits, a space, a run of the longest name (128
