@@ -7,6 +7,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
 
 use tierstore_testkit::dir::TestDir;
 use tokio::sync::Notify;
@@ -37,12 +38,15 @@ fn modes_do_not_bind(name: &str, why: &str) -> bool {
     readable
 }
 
+/// The time the directory `dir` was last changed, in milliseconds since the epoch.
+fn changed(dir: &Path) -> u64 {
+    let changed = std::fs::metadata(dir).unwrap().modified().unwrap();
+    u64::try_from(changed.duration_since(UNIX_EPOCH).unwrap().as_millis()).unwrap()
+}
+
 /// The milliseconds a clock must show for the directory `dir` to have been unchanged for a day.
 fn a_day_after(dir: &Path) -> u64 {
-    let changed = std::fs::metadata(dir).unwrap().modified().unwrap();
-    let changed = changed.duration_since(std::time::UNIX_EPOCH).unwrap();
-    let day = ABANDONED_MS;
-    u64::try_from(changed.as_millis()).unwrap() + day + 1000
+    changed(dir) + ABANDONED_MS + 1000
 }
 
 /// Asserts that a root that does not exist at the start is reported as taken (no watcher, a
@@ -195,7 +199,12 @@ async fn a_scan_leaves_a_running_put_and_its_directory_alone() {
     let bytes = b"held in its put".to_vec();
     commit(&dir, "pack", &bytes, sha(&bytes));
     bench.putting("cas/b/b1/n1/pack").await;
-    bench.clock.set(a_day_after(&dir));
+    // The job's directory alone is made a day old: those made for the scan are of now.
+    let now = changed(&dir);
+    let old = UNIX_EPOCH + Duration::from_millis(now - ABANDONED_MS);
+    let opened = std::fs::File::open(&dir).unwrap();
+    opened.set_modified(old).unwrap();
+    bench.clock.set(now);
     bench.scan("mark").await;
     idle().await;
     assert!(dir.join("pack").exists());

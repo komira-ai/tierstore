@@ -140,11 +140,19 @@ impl Bench {
         self.wait(|report| *report == want).await;
     }
 
-    /// Makes a whole scan run, and waits for its end: a directory appears under `cas/b`, which the
-    /// watcher says.
+    /// Makes a whole scan run that starts after this is called, and waits for its end: the
+    /// directory `marker` appears under `cas/b`, which the watcher says, and then
+    /// `<marker>-again`. The end of a scan after the first may be that of one that was running
+    /// already (on macOS an event of what was made before the start can come after it, and each
+    /// is a scan); the scans run one after another, so the next to end started after the first
+    /// directory was made. The reports made before are taken.
     pub(super) async fn scan(&mut self, marker: &str) {
-        std::fs::create_dir_all(self.root.join("cas/b").join(marker)).unwrap();
-        self.wait(|report| *report == Report::Scanned).await;
+        let reports = self.reports.as_mut().expect("a started ingest");
+        while reports.try_recv().is_ok() {}
+        for name in [marker.to_owned(), format!("{marker}-again")] {
+            std::fs::create_dir_all(self.root.join("cas/b").join(name)).unwrap();
+            self.wait(|report| *report == Report::Scanned).await;
+        }
     }
 
     /// The bytes of the object `key` in the upstream, or none.
