@@ -186,6 +186,36 @@ async fn a_pack_gone_before_its_put_takes_its_marker_and_directory() {
     bench.stop().await;
 }
 
+/// Asserts that a committed pack the first whole scan finds, gone when its put opens it, has its
+/// put started, its marker removed and then its emptied directory, with nothing stored: as one an
+/// event tells of. The pack is committed before the ingest starts, so that the scan is what finds
+/// it on every system.
+#[tokio::test]
+async fn a_pack_a_scan_finds_gone_before_its_put_takes_its_marker_and_directory() {
+    let mut bench = Bench::new("ingest-marker-gone-scan");
+    let dir = bench.job("b1", "n1");
+    let bytes = b"gone at its put".to_vec();
+    let marker = commit_marked(&dir, "pack", &bytes, sha(&bytes));
+    let clock = Arc::new(Vanishing {
+        victim: Mutex::new(Some(dir.join("pack"))),
+    });
+    bench.spawn_clocked(bench.cache.clone(), clock);
+    assert_eq!(
+        bench.next().await,
+        Report::Putting {
+            key: "cas/b/b1/n1/pack".to_owned()
+        }
+    );
+    wait_until("the marker of the gone pack is removed", || {
+        !marker.exists()
+    })
+    .await;
+    wait_until("its emptied directory is removed", || !dir.exists()).await;
+    assert!(bench.quiet());
+    assert_eq!(bench.object("cas/b/b1/n1/pack").await, None);
+    bench.stop().await;
+}
+
 /// Asserts that the three renames are still taken beside the marker: a pack committed by them is
 /// stored while another name of the same directory has its marker made and its bytes staged (the
 /// marker stays), and that one is stored when it is committed, its marker and the directory then
