@@ -199,6 +199,8 @@ async fn a_scan_leaves_a_running_put_and_its_directory_alone() {
     bench.scan("mark").await;
     idle().await;
     assert!(dir.join("pack").exists());
+    // The directory that asked for the scan is young, whatever the age of the job's.
+    assert!(bench.root.join("cas/b/mark").exists());
     assert!(bench.quiet());
     held.add_permits(1000);
     assert_eq!(
