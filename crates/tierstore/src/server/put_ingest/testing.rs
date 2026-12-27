@@ -158,7 +158,7 @@ impl Bench {
     /// directory was made. The reports made before are taken.
     pub(super) async fn scan(&mut self, marker: &str) {
         let reports = self.reports.as_mut().expect("a started ingest");
-        while reports.try_recv().is_ok() {}
+        let _ = std::iter::from_fn(|| reports.try_recv().ok()).count();
         for name in [marker.to_owned(), format!("{marker}-again")] {
             std::fs::create_dir_all(self.root.join("cas/b").join(name)).unwrap();
             self.wait(|report| *report == Report::Scanned).await;
