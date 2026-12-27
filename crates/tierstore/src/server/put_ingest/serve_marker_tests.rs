@@ -4,12 +4,9 @@
 //! between two instances, and the ingest removes the marker when it stores, refuses or abandons the
 //! file, or finds it gone.
 
-use std::sync::{Arc, Mutex, PoisonError};
-
 use super::store::Refusal;
 use super::testing::{Bench, commit, commit_marked, mark, sha, stage};
 use super::{ABANDONED_MS, GRACE_MS, Report};
-use crate::Clock;
 use crate::server::local_cache::testing::wait_until;
 
 /// Asserts the hand-off: an instance that saw the marker and the staged bytes is stopped before the
@@ -146,33 +143,14 @@ async fn a_marker_whose_pack_never_comes_goes_with_its_abandoned_directory() {
     bench.stop().await;
 }
 
-/// A clock that removes one file the first time it is read after the file is named.
-struct Vanishing {
-    victim: Mutex<Option<std::path::PathBuf>>,
-}
-
-impl Clock for Vanishing {
-    fn now(&self) -> u64 {
-        let mut victim = self.victim.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(path) = victim.take() {
-            std::fs::remove_file(path).unwrap();
-        }
-        0
-    }
-}
-
 /// Asserts that a committed pack that is gone when its put opens it (finished by someone else)
 /// has its marker removed, and then its emptied directory, with nothing stored.
 #[tokio::test]
 async fn a_pack_gone_before_its_put_takes_its_marker_and_directory() {
     let mut bench = Bench::new("ingest-marker-gone");
     let dir = bench.job("b1", "n1");
-    let clock = Arc::new(Vanishing {
-        victim: Mutex::new(None),
-    });
-    bench.spawn_clocked(bench.cache.clone(), clock.clone());
-    bench.wait(|report| *report == Report::Watching).await;
-    *clock.victim.lock().unwrap() = Some(dir.join("pack"));
+    bench.start().await;
+    bench.gone_at_its_put("cas/b/b1/n1/pack");
     let bytes = b"gone at its put".to_vec();
     let marker = commit_marked(&dir, "pack", &bytes, sha(&bytes));
     bench.putting("cas/b/b1/n1/pack").await;
@@ -196,10 +174,8 @@ async fn a_pack_a_scan_finds_gone_before_its_put_takes_its_marker_and_directory(
     let dir = bench.job("b1", "n1");
     let bytes = b"gone at its put".to_vec();
     let marker = commit_marked(&dir, "pack", &bytes, sha(&bytes));
-    let clock = Arc::new(Vanishing {
-        victim: Mutex::new(Some(dir.join("pack"))),
-    });
-    bench.spawn_clocked(bench.cache.clone(), clock);
+    bench.gone_at_its_put("cas/b/b1/n1/pack");
+    bench.spawn_on(bench.cache.clone());
     assert_eq!(
         bench.next().await,
         Report::Putting {

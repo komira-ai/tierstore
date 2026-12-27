@@ -112,7 +112,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::FutureExt as _;
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, watch};
 use tokio::task::{self, JoinSet};
 
 use super::local_cache::{LocalCache, Mode};
@@ -161,7 +161,7 @@ pub(in crate::server) enum Report {
     Watching,
     /// A whole scan of the root is done.
     Scanned,
-    /// The put of the object `key` started.
+    /// The put of the object `key` starts: its file is not opened before this is told.
     Putting { key: String },
     /// The object `key` is stored: `created` when this put made it.
     Stored { key: String, created: bool },
@@ -173,6 +173,9 @@ pub(in crate::server) enum Report {
     Abandoned { dir: PathBuf },
 }
 
+/// What is told each report, before the ingest goes on.
+type Tell = Box<dyn Fn(Report) + Send + Sync>;
+
 /// The ingest of one root into one cache.
 pub(in crate::server) struct PutIngest {
     cache: LocalCache,
@@ -180,7 +183,7 @@ pub(in crate::server) struct PutIngest {
     /// Which directories under the root are put directories.
     layout: Layout,
     clock: Arc<dyn Clock>,
-    reports: Option<mpsc::UnboundedSender<Report>>,
+    tell: Option<Tell>,
     /// What the queue holds at most (`bounds`).
     bounds: Bounds,
 }
@@ -194,7 +197,7 @@ impl PutIngest {
             root,
             layout: Layout::new(prefixes),
             clock: Arc::new(SystemClock),
-            reports: None,
+            tell: None,
             bounds: Bounds::default(),
         }
     }
@@ -205,16 +208,16 @@ impl PutIngest {
         Self { bounds, ..self }
     }
 
-    /// The same, on `clock`, telling what it does to `reports`.
+    /// The same, on `clock`, telling `tell` what it does.
     #[cfg(test)]
     pub(in crate::server) fn telling(
         self,
         clock: Arc<dyn Clock>,
-        reports: mpsc::UnboundedSender<Report>,
+        tell: impl Fn(Report) + Send + Sync + 'static,
     ) -> Self {
         Self {
             clock,
-            reports: Some(reports),
+            tell: Some(Box::new(tell)),
             ..self
         }
     }
@@ -246,8 +249,8 @@ impl PutIngest {
     }
 
     fn report(&self, report: Report) {
-        if let Some(reports) = &self.reports {
-            let _ = reports.send(report);
+        if let Some(tell) = &self.tell {
+            tell(report);
         }
     }
 }

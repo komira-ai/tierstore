@@ -4,7 +4,7 @@
 //! use: the three renames, and the marker that stays.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
@@ -24,6 +24,8 @@ pub(super) struct Bench {
     pub(super) prefixes: Vec<String>,
     /// The clock of the ingest: the time of the grace and of abandoned directories.
     pub(super) clock: Arc<TestClock>,
+    /// The object whose file is removed when its put starts ([`Bench::gone_at_its_put`]).
+    going: Arc<Mutex<Option<String>>>,
     reports: Option<mpsc::UnboundedReceiver<Report>>,
     halt: Arc<Notify>,
     task: Option<JoinHandle<()>>,
@@ -42,6 +44,7 @@ impl Bench {
             root,
             prefixes: cas_b(),
             clock: Arc::new(TestClock::new()),
+            going: Arc::default(),
             reports: None,
             halt: Arc::new(Notify::new()),
             task: None,
@@ -55,16 +58,27 @@ impl Bench {
         dir
     }
 
-    /// Starts the ingest of the root into `cache`, and does not wait.
-    pub(super) fn spawn_on(&mut self, cache: LocalCache) {
-        let clock: Arc<dyn crate::Clock> = self.clock.clone();
-        self.spawn_clocked(cache, clock);
+    /// Has the file committed as `key` removed when its put is told to start, once: after the
+    /// ingest found it, by an event or by a scan, and before the put opens it.
+    pub(super) fn gone_at_its_put(&self, key: &str) {
+        *self.going.lock().unwrap_or_else(PoisonError::into_inner) = Some(key.to_owned());
     }
 
-    /// Starts the ingest of the root into `cache` on `clock`, and does not wait.
-    pub(super) fn spawn_clocked(&mut self, cache: LocalCache, clock: Arc<dyn crate::Clock>) {
-        let (tell, reports) = mpsc::unbounded_channel();
-        let ingest = PutIngest::new(cache, self.root.clone(), &self.prefixes).telling(clock, tell);
+    /// Starts the ingest of the root into `cache`, and does not wait.
+    pub(super) fn spawn_on(&mut self, cache: LocalCache) {
+        let (to_bench, reports) = mpsc::unbounded_channel();
+        let (going, root) = (Arc::clone(&self.going), self.root.clone());
+        let tell = move |report: Report| {
+            if let Report::Putting { key } = &report {
+                let mut going = going.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(gone) = going.take_if(|gone| gone == key) {
+                    std::fs::remove_file(root.join(gone)).unwrap();
+                }
+            }
+            let _ = to_bench.send(report);
+        };
+        let ingest = PutIngest::new(cache, self.root.clone(), &self.prefixes)
+            .telling(self.clock.clone(), tell);
         let halt = Arc::clone(&self.halt);
         self.task = Some(tokio::spawn(ingest.serve(halt)));
         self.reports = Some(reports);
