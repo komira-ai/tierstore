@@ -15,6 +15,9 @@ use crate::server::local_cache::testing::Rig;
 use crate::server::treefs::PutDir;
 use crate::{Backend as _, TestClock, TreeDigest};
 
+/// A report, and what is done when the ingest tells it.
+type At = (Report, Box<dyn FnOnce() + Send>);
+
 /// A cache, a put root and the ingest of the root into the cache.
 pub(super) struct Bench {
     pub(super) rig: Rig,
@@ -24,8 +27,8 @@ pub(super) struct Bench {
     pub(super) prefixes: Vec<String>,
     /// The clock of the ingest: the time of the grace and of abandoned directories.
     pub(super) clock: Arc<TestClock>,
-    /// The object whose file is removed when its put starts ([`Bench::gone_at_its_put`]).
-    going: Arc<Mutex<Option<String>>>,
+    /// What is done at a report ([`Bench::at`]).
+    at: Arc<Mutex<Option<At>>>,
     reports: Option<mpsc::UnboundedReceiver<Report>>,
     halt: Arc<Notify>,
     task: Option<JoinHandle<()>>,
@@ -44,7 +47,7 @@ impl Bench {
             root,
             prefixes: cas_b(),
             clock: Arc::new(TestClock::new()),
-            going: Arc::default(),
+            at: Arc::default(),
             reports: None,
             halt: Arc::new(Notify::new()),
             task: None,
@@ -61,19 +64,26 @@ impl Bench {
     /// Has the file committed as `key` removed when its put is told to start, once: after the
     /// ingest found it, by an event or by a scan, and before the put opens it.
     pub(super) fn gone_at_its_put(&self, key: &str) {
-        *self.going.lock().unwrap_or_else(PoisonError::into_inner) = Some(key.to_owned());
+        let (path, key) = (self.root.join(key), key.to_owned());
+        self.at(Report::Putting { key }, move || {
+            std::fs::remove_file(path).unwrap();
+        });
+    }
+
+    /// Has `act` done when the ingest next tells `report`, once and before the ingest goes on: no
+    /// event and no scan is taken between what the report says and `act`.
+    pub(super) fn at(&self, report: Report, act: impl FnOnce() + Send + 'static) {
+        *self.at.lock().unwrap_or_else(PoisonError::into_inner) = Some((report, Box::new(act)));
     }
 
     /// Starts the ingest of the root into `cache`, and does not wait.
     pub(super) fn spawn_on(&mut self, cache: LocalCache) {
         let (to_bench, reports) = mpsc::unbounded_channel();
-        let (going, root) = (Arc::clone(&self.going), self.root.clone());
+        let at = Arc::clone(&self.at);
         let tell = move |report: Report| {
-            if let Report::Putting { key } = &report {
-                let mut going = going.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(gone) = going.take_if(|gone| gone == key) {
-                    std::fs::remove_file(root.join(gone)).unwrap();
-                }
+            let mut at = at.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((_, act)) = at.take_if(|(of, _)| *of == report) {
+                act();
             }
             let _ = to_bench.send(report);
         };
