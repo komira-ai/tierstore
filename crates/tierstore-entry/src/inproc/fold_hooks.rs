@@ -13,10 +13,10 @@
 //! ([`Step::AwaitsOpen`]) and a store's close that waits for them ([`Step::CloseAwaitsOpens`]), and
 //! the hooks can hold the file work of the opens of chosen packs until a test opens a [`Gate`]: so
 //! a test runs other calls of the store while an open is in its file work. They can also make the
-//! file work of chosen packs panic once it passes the gate ([`FoldHooks::panic_opens`]), and that
-//! watcher sees the mark of an open that failed end ([`Step::FailedOpenEnds`]), the opens that
-//! wait woken: a watcher that blocks there holds the failed open's thread at that point, while
-//! every other call of the store tells it its steps.
+//! file work of chosen packs panic once it passes the gate ([`FoldHooks::panic_opens`]), and the
+//! watcher of the opens is told when the mark of a failed open has ended and the opens that wait
+//! for it are woken ([`Step::FailedOpenEnds`]): a watcher that blocks on that step holds the failed
+//! open's thread there, while every other call of the store still tells it its steps.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -148,8 +148,8 @@ impl FoldHooks {
         }
     }
 
-    /// Calls `watch` with every step of an open's own ([`Step::Opens`], [`Step::AwaitsOpen`]) from
-    /// now on.
+    /// Calls `watch` with every step of an open's own ([`Step::Opens`], [`Step::AwaitsOpen`],
+    /// [`Step::FailedOpenEnds`]) and the store close's [`Step::CloseAwaitsOpens`] from now on.
     pub(crate) fn watch_opens(&self, watch: impl Fn(Step) + Send + Sync + 'static) {
         *lock(&self.opens_watch) = Some(Arc::new(watch));
     }
