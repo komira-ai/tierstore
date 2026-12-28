@@ -1091,7 +1091,7 @@ times are in the answer to `Mount` (`MountResponse.prepare_ms` and `prepare_step
 | `tierstore_prepare_seconds_bucket` | counter | `le` | the trees placed at or under `le` seconds |
 | `tierstore_prepare_seconds_sum` | counter | none | the seconds of every sample, to the millisecond |
 | `tierstore_prepare_seconds_count` | counter | none | the trees placed |
-| `tierstore_prepare_step_seconds` | histogram | `step`: `turn`, `sidecar`, `list`, `parse`, `place`; `le` (on `_bucket`) as above | one sample per step a preparation ended: the seconds the step took |
+| `tierstore_prepare_step_seconds` | histogram | `step`: `turn`, `sidecar`, `list`, `parse`, `place`, `size`, `roots`, `open`; `le` (on `_bucket`) as above | one sample per step a preparation ended: the seconds the step took |
 | `tierstore_prepare_step_seconds_bucket` | counter | `step`, `le` | the steps at or under `le` seconds |
 | `tierstore_prepare_step_seconds_sum` | counter | `step` | the seconds of every sample of the step, to the millisecond |
 | `tierstore_prepare_step_seconds_count` | counter | `step` | the steps ended |
@@ -1101,6 +1101,16 @@ once the list is checked and walked, the place once the tree is placed. What it 
 
 - A step a release of the source cut short, and a parse or place that refused the tree.
 - The read of a sidecar of a tree this process placed from its list for want of one: the provider remembers up to 4096 such trees, the oldest forgotten first, and reads their list at once. Such a preparation still counts in `tierstore_l2_sidecar_missing_total` (below).
+
+Three more labels are spans that overlap the steps above, each named as the log of a `Mount` that
+waits names the stage, and are not in the answer to `Mount`:
+
+- `size`: each read's wait for the store's answer that gives the size of the sidecar or the list (the
+  first part of `turn`), sampled whatever the answer was.
+- `roots`: the listing of the tree's roots, which runs beside the read of its list, so that a slow
+  listing shows as a long `parse`; sampled when the listing ends, whatever it found.
+- `open`: from the tree placed until its root is written and the read path has opened its session;
+  sampled for a tree placed only.
 
 The median of each step, over an hour:
 

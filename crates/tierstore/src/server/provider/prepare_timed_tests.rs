@@ -133,6 +133,9 @@ async fn each_step_of_a_tree_with_a_sidecar_is_timed_and_answered() {
     sampled(&rig, Step::List, "0", 0);
     sampled(&rig, Step::Parse, "0", 1);
     sampled(&rig, Step::Place, "0", 1);
+    sampled(&rig, Step::Size, "0", 2);
+    sampled(&rig, Step::Roots, "0", 1);
+    sampled(&rig, Step::Open, "0", 1);
     placed(&rig, "0.018", 1);
     let metricz = rig.bench.rig.cache.metrics();
     for line in [
@@ -145,6 +148,42 @@ async fn each_step_of_a_tree_with_a_sidecar_is_timed_and_answered() {
     ] {
         assert!(metricz.contains(line), "{line} in {metricz}");
     }
+}
+
+/// Asserts that the wait for the store's answer to the read of the sidecar, 5 ms while the test
+/// held it, is sampled as the span `size` and is the whole of `turn` (the list admitted at once),
+/// and that the spans `roots` and `open` are sampled once each, 0 on a clock the test did not move
+/// meanwhile; and that the answer to `Mount` has the steps alone, none of the spans.
+#[tokio::test]
+async fn the_wait_for_the_stores_answer_is_sampled_as_size_and_not_answered() {
+    let rig = Rig::new("prov-timed-size").await;
+    let sidecar = sidecar_key_of(&rig.key);
+    let gate = rig.bench.rig.tamper.hold_key(&sidecar);
+    let (job, seen) = rig.provider.hold(id("js.1"), &rig.key);
+    let preparing = tokio::spawn(run(Arc::clone(&rig.provider.shared), job));
+    until("the sidecar is asked for", || {
+        rig.bench.rig.calls_on(Op::Get, &sidecar) == 1
+    })
+    .await;
+    rig.bench.rig.clock.advance(5);
+    gate.add_permits(1);
+    preparing.await.expect("the preparation ends");
+    assert_eq!(*seen.borrow(), Stage::Placed);
+    let expected = Timings {
+        total_ms: 5,
+        steps: vec![
+            (Step::Turn, 5),
+            (Step::Sidecar, 0),
+            (Step::Parse, 0),
+            (Step::Place, 0),
+        ],
+    };
+    assert_eq!(mounted(&rig, "js.1").await, Some(expected));
+    sampled(&rig, Step::Size, "0.005", 1);
+    sampled(&rig, Step::Turn, "0.005", 1);
+    sampled(&rig, Step::Roots, "0", 1);
+    sampled(&rig, Step::Open, "0", 1);
+    placed(&rig, "0.005", 1);
 }
 
 /// Asserts that a tree with no sidecar is timed with the read of its list, 13 ms while the test
