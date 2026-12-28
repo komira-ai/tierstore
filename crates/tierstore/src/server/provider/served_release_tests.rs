@@ -16,7 +16,7 @@ use tierstore_fetch_api::entry::Entry as _;
 use tracing::Level;
 use tracing::subscriber::set_default;
 
-use super::testing::{READ_ONLY, Rig, source};
+use super::testing::{Rig, source};
 use crate::server::build_info::stderr_log::LineLog;
 use crate::server::local_cache::served::testing::Served;
 use crate::server::local_cache::testing::until;
