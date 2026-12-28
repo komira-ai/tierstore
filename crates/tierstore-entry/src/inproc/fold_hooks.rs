@@ -127,7 +127,8 @@ impl FoldHooks {
 
     /// Tells the watcher of `step`, if one is set.
     pub(crate) fn saw(&self, step: Step) {
-        if let Some(watch) = lock(&self.watch).as_ref() {
+        let watch = lock(&self.watch).clone();
+        if let Some(watch) = watch {
             watch(step);
         }
     }
