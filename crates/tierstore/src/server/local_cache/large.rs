@@ -126,6 +126,8 @@ mod sweep_tests;
 pub(in crate::server) mod testing;
 #[cfg(test)]
 mod upstream_tests;
+#[cfg(test)]
+mod whole_tests;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

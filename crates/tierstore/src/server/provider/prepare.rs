@@ -13,12 +13,17 @@
 //! answers with) and counted (`tierstore_list_refused_total{reason}`); a sidecar that is there and
 //! malformed is refused as such and never placed.
 //!
-//! The sidecar, and the list when it is read, is opened through the cache as the S3 front opens
-//! an object ([`Backend::open_read`]): held by the cache, it is read from the cache's file; else
-//! it is one GET of the store, its bytes given as they arrive and copied into the cache beside the
-//! read, with no HEAD before or after it and no wait for the copy to be kept. A read that finds a
-//! copy of the object already being made, no fill permit free, or a cache that holds no lock, is
-//! the same one GET with no copy kept.
+//! The sidecar, and the list when it is read, is opened through the cache as a whole object
+//! ([`LocalCache::open_whole`]): held by the cache, it is read from the cache's file; else it is
+//! one GET of the store, its bytes given as they arrive and copied into the cache beside the read,
+//! with no HEAD before or after it and no wait for the copy to be kept. A read that finds a copy of
+//! the object already being made, no fill permit free, or a cache that holds no lock, is the same
+//! one GET with no copy kept. However large the object is (a tree list of a few MiB is over the
+//! `whole_fill_limit` of a build node), it is never read through the path of the large objects:
+//! that path's read buffers, the fetch engine's cells and its queues are shared by every large read
+//! of the node, another job's tree or an artifact, and a preparation that waited for them waited
+//! behind reads that have nothing to do with its tree. The provider bounds the object itself
+//! (`max_list_bytes`, the admission of module `lists`) and reads it whole.
 //!
 //! A tree whose sidecar is not there (the store answers it has no such object) is placed from the
 //! list `<prefix>l/<id>` the ref names, as the release before the sidecar placed every tree: the
@@ -47,16 +52,19 @@
 //! wait for nothing more.
 //!
 //! Each step is timed on the cache's clock as it ends (module `timings`), from the `Prepare` that
-//! began the preparation: the admission of its list (`turn`: from the step before until the list
-//! is admitted, its size learned and its wait in the queue), the read of the sidecar, the read of
-//! the list, the
-//! parse (the check of what was read, the walk of it, and the wait for the blocking thread that
-//! does them), and the place (the tree store's create, and the check that the source is still
-//! this preparation's). Each is sampled in `tierstore_prepare_step_seconds{step}`, the whole of a
-//! tree placed in `tierstore_prepare_seconds`, and the times of a tree placed are the answer's to
-//! the `Mount`s of its source. Meanwhile it says what it does, and since when, for the log of
-//! those `Mount`s (module `waits`): it asks for its list's size, waits for its admission if it must,
-//! then reads, then makes and places the tree, then writes its root and opens its session.
+//! began the preparation: the admission of its list (`turn`: from the step before until the list is
+//! admitted, its size learned and its wait in the queue), the read of the sidecar, the read of the
+//! list, the parse (the check of what was read, the walk of it, and the wait for the blocking
+//! thread that does them), and the place (the tree store's create, and the check that the source is
+//! still this preparation's). Each is sampled in `tierstore_prepare_step_seconds{step}`, the whole
+//! of a tree placed in `tierstore_prepare_seconds`, and the times of a tree placed are the answer's
+//! to the `Mount`s of its source. Three spans that overlap those steps are sampled under the same
+//! family, named as the log names its stages: `size`, each read's wait for the store's answer that
+//! gives the object's size; `roots`, the listing of the tree's roots beside the read; and `open`,
+//! from the tree placed until its root is written and its session opened. Meanwhile it says what it
+//! does, and since when, for the log of those `Mount`s (module `waits`): it asks for its list's
+//! size, waits for its admission if it must, then reads, then makes and places the tree, then
+//! writes its root and opens its session.
 //!
 //! A tree placed from its list is neither pinned nor marked ready, and no read of its files is
 //! queued or made: each file is read by its first open, through the span path of the tree store
@@ -78,7 +86,7 @@
 //! the list, at once, and a stop of the process fails a preparation still waiting.
 //!
 //! [`TreeListL2::open_sidecar`]: tierstore_list::TreeListL2::open_sidecar
-//! [`Backend::open_read`]: crate::Backend::open_read
+//! [`LocalCache::open_whole`]: crate::server::local_cache::LocalCache::open_whole
 //! [`TreeStore::create`]: crate::server::local_cache::trees::TreeStore::create
 //! [`TreeStore::fetch_span`]: crate::server::local_cache::trees::TreeStore::fetch_span
 //! [`TreeStore::create_image`]: crate::server::local_cache::trees::TreeStore::create_image
@@ -104,8 +112,8 @@ use crate::server::local_cache::trees::{
 };
 use crate::server::local_cache::{LocalCache, PrepareStep as Step};
 use crate::{
-    Backend as _, BuiltTree, Error, Opened, TreeDigest, TreeImage, TreeLimits, TreeListError,
-    build_tree, is_tree_list_v2, parse_tree_list,
+    BuiltTree, Error, Opened, TreeDigest, TreeImage, TreeLimits, TreeListError, build_tree,
+    is_tree_list_v2, parse_tree_list,
 };
 
 /// What the refusal of a tree the store has neither a manifest nor a list of begins with; the
@@ -197,7 +205,7 @@ async fn place(shared: &Shared, job: &Job) -> Result<Made, Stage> {
         biased;
         () = gone(&mut stage) => return Err(Stage::Released),
         both = async {
-            tokio::join!(read_tree(shared, job, &mut laps), roots::look(shared, &job.digest))
+            tokio::join!(read_tree(shared, job, &mut laps), listed_roots(shared, &job.digest))
         } => both,
     };
     // Held until the tree is made or refused: the list and its walk are dropped by then.
@@ -256,7 +264,8 @@ async fn place(shared: &Shared, job: &Job) -> Result<Made, Stage> {
     match shared.owner(&job.id, &job.released) {
         Owner::Ours => {
             laps.lap(Step::Place);
-            job.timings.progress.set(Doing::Open, shared.cache.now_ms());
+            let opening = shared.cache.now_ms();
+            job.timings.progress.set(Doing::Open, opening);
             // A tree whose roots are all times gets the root of its lease end before its source is
             // placed; one past its expiry, or whose root is not written, is not left placed.
             if let Lifetime::Until(expiry) = lifetime {
@@ -293,6 +302,8 @@ async fn place(shared: &Shared, job: &Job) -> Result<Made, Stage> {
                     return Err(Stage::Released);
                 }
             }
+            let opened = shared.cache.now_ms().saturating_sub(opening);
+            shared.cache.prepare_step(Step::Open, opened);
             Ok(Made {
                 timings: laps.placed(),
                 list,
@@ -304,6 +315,16 @@ async fn place(shared: &Shared, job: &Job) -> Result<Made, Stage> {
             Err(Stage::Released)
         }
     }
+}
+
+/// What the roots of tree `digest` say ([`roots::look`]), the listing's span sampled as `roots`
+/// when it ends, whatever it found.
+async fn listed_roots(shared: &Shared, digest: &TreeDigest) -> Result<Lifetime, String> {
+    let began = shared.cache.now_ms();
+    let lifetime = roots::look(shared, digest).await;
+    let listed = shared.cache.now_ms().saturating_sub(began);
+    shared.cache.prepare_step(Step::Roots, listed);
+    lifetime
 }
 
 /// What a preparation begun, or waiting for admission, when the process stops fails with.
@@ -442,9 +463,15 @@ async fn read_admitted(
 }
 
 /// The answer of the cache to a read of the whole object `key`, which a failure calls `what`, or
-/// none if the store has no such object: its size and its body, none of which is read yet.
+/// none if the store has no such object: its size and its body, none of which is read yet. Read
+/// whole, never through the large objects' path (module docs); the wait for the answer is sampled
+/// as `size`, whatever the answer was.
 async fn open(shared: &Shared, key: &str, what: &str) -> Result<Option<Opened>, Stage> {
-    match shared.cache.open_read(key, None).await {
+    let began = shared.cache.now_ms();
+    let opened = shared.cache.open_whole(key).await;
+    let answered = shared.cache.now_ms().saturating_sub(began);
+    shared.cache.prepare_step(Step::Size, answered);
+    match opened {
         Ok(opened) => Ok(Some(opened)),
         Err(Error::NotFound(_)) => Ok(None),
         Err(why) => Err(Stage::Failed(format!("{what} was not read: {why}"))),
@@ -548,12 +575,13 @@ async fn read_object(shared: &Shared, key: &str, what: &str) -> Result<Option<Ve
 }
 
 /// The object `key`, or none if it is over the largest tree list: none of it is read then. It is
-/// opened as the S3 front opens an object ([`Backend::open_read`](crate::Backend::open_read)):
-/// one GET of the store when the cache does not hold it, whose bytes are given as they arrive and
-/// copied into the cache beside the read, with no HEAD before or after it and no wait for the copy.
+/// opened as a whole object ([`LocalCache::open_whole`]): one GET of the store when the cache does
+/// not hold it, whose bytes are given as they arrive and copied into the cache beside the read,
+/// with no HEAD before or after it and no wait for the copy, and never through the large objects'
+/// path (module docs).
 async fn read_whole(shared: &Shared, key: &str) -> Result<Option<Vec<u8>>, Error> {
     let most = shared.settings.max_list_bytes;
-    let opened = shared.cache.open_read(key, None).await?;
+    let opened = shared.cache.open_whole(key).await?;
     let size = usize::try_from(opened.served()).ok();
     let Some(size) = size.filter(|size| *size <= most) else {
         return Ok(None);

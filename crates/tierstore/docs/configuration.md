@@ -518,7 +518,7 @@ The upstream is `[cold_store]`, with any `kind`. In place of `endpoint` it may h
 
 ## `[cache]`
 
-The new cache of a cache node (`docs/design/fetch-cache-serve.md` of the repository, sections 7 to 9 and 13): the S3 front's GETs of large objects (larger than `local_cache.whole_fill_limit`) that miss in `local_cache.path` are served from `packs-v2/`, filled cell by cell (1 MiB) by the fetch engine, and never kept whole in `obj/`. Smaller objects, HEADs, writes and every other read are served as before.
+The new cache of a cache node (`docs/design/fetch-cache-serve.md` of the repository, sections 7 to 9 and 13): the S3 front's GETs of large objects (larger than `local_cache.whole_fill_limit`) that miss in `local_cache.path` are served from `packs-v2/`, filled cell by cell (1 MiB) by the fetch engine, and never kept whole in `obj/`. Smaller objects, HEADs, writes and every other read are served as before. The mount provider's reads of a tree's L2 sidecar and list are never the fetch engine's, whatever their size: they are read whole through `obj/` (a GET that misses, copied as it passes; a hit after it), so a preparation shares none of the read buffers or queues of the S3 front's large reads.
 
 Every cache node whose cold store is of kind `s3` has this read path, with the table or without it (the default is not in a release yet; 0.3.225 and the releases after it up to this one build it only from the table):
 

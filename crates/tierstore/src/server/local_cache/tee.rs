@@ -10,6 +10,14 @@
 //! engine's read (after a `LOCATE`), and gives its connection, its place and its permit back
 //! unused, before the engine's first cell is waited for.
 //!
+//! A read of the whole object by [`LocalCache::open_whole`] (the mount provider's reads of a tree's
+//! L2 sidecar and list, which the provider bounds and admits itself and reads whole into memory) is
+//! never the engine's, whatever its size and `whole_fill_limit`: the book of the large objects is
+//! not asked, no `LOCATE` follows the answer, and the read is the GET's, copied into `obj/` as it
+//! passes as any whole read that misses is, then a hit there. So such a read takes no read buffer
+//! of the path, no lane of it, no cell of the engine and no place in the engine's queues, which
+//! every other large read of the node (another job's tree, an artifact) shares.
+//!
 //! - **A hit** is read as before: the index's meta, then the file (`open_kept`). An old hit is
 //!   checked once, by the cache's HEAD that gives the meta (module `revalidate`), and the read of
 //!   the file is not checked again.
@@ -94,6 +102,16 @@ use super::layout::{Name, Origin, Sidecar};
 use super::metrics::{add, bump};
 use super::stream::{Verify, eager};
 use super::{Inner, LocalCache, locked, refuse_reserved};
+
+/// Whether a read that misses may be the engine's (module `large`): the S3 front's reads may, a
+/// read by [`LocalCache::open_whole`] may not (module docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Route {
+    /// An object over `whole_fill_limit` is read by the engine, as the S3 front reads it.
+    Engine,
+    /// The object is read whole through `obj/`, whatever its size.
+    Whole,
+}
 
 /// Why a copy's writer ends when the cache no longer owns its directory.
 const LOCK_LOST: &str = "the cache lost the lock of its directory";
@@ -468,13 +486,35 @@ impl LocalCache {
         key: &str,
         span: Option<Span>,
     ) -> Result<Opened, Error> {
-        let inner = &self.inner;
-        if let Some(opened) = inner.open_large(key, span).await? {
+        if let Some(opened) = self.inner.open_large(key, span).await? {
             return Ok(opened);
         }
+        self.open_routed(key, span, Route::Engine).await
+    }
+
+    /// A read of the whole object `key` that is never the engine's, however large it is: the
+    /// GET of the upstream, copied into `obj/` as it passes, or the hit there (module docs). For a
+    /// caller that bounds the object's size itself and reads it whole: the mount provider's reads
+    /// of a tree's sidecar and list, which share nothing of the large objects' path with the reads
+    /// of other trees.
+    ///
+    /// # Errors
+    /// As [`Backend::open_read`](crate::Backend::open_read)'s.
+    pub(in crate::server) async fn open_whole(&self, key: &str) -> Result<Opened, Error> {
+        self.open_routed(key, None, Route::Whole).await
+    }
+
+    /// The read of `span` of `key` through `obj/`, a miss of it the engine's only by `route`.
+    async fn open_routed(
+        &self,
+        key: &str,
+        span: Option<Span>,
+        route: Route,
+    ) -> Result<Opened, Error> {
+        let inner = &self.inner;
         refuse_reserved(key)?;
         let Some(name) = inner.served_name(key) else {
-            return inner.passed(key, span, None).await;
+            return inner.passed(key, span, None, route).await;
         };
         // A range whose first byte a partial entry holds is served from it (`extents::front`).
         if let Some(span) = span
@@ -491,11 +531,11 @@ impl LocalCache {
         // call to the upstream, whatever comes of the read.
         bump(&inner.counters.misses);
         if !inner.read_write() {
-            return inner.passed(key, span, None).await;
+            return inner.passed(key, span, None, route).await;
         }
         match span {
-            None => inner.tee(key, &name).await,
-            Some(_) => inner.passed(key, span, Some(name)).await,
+            None => inner.tee(key, &name, route).await,
+            Some(_) => inner.passed(key, span, Some(name), route).await,
         }
     }
 
@@ -574,12 +614,14 @@ impl Inner {
     /// The upstream's GET of `span` of `key`, given on; with `then`, the name of a kept key whose
     /// range misses, teed into the partial entry of its object (`extents::front`). A range from
     /// the first byte takes the key's place first: if it is all of the object, it is copied as it
-    /// passes as a whole read is (see the module).
+    /// passes as a whole read is (see the module). An answer over `whole_fill_limit` is left for
+    /// the engine's read only by [`Route::Engine`].
     async fn passed(
         self: &Arc<Self>,
         key: &str,
         span: Option<Span>,
         then: Option<Name>,
+        route: Route,
     ) -> Result<Opened, Error> {
         let from_start = matches!(span, Some(Span::From { first: 0, .. }));
         // The writes through the cache before the GET: one after it may be of a version the
@@ -593,7 +635,7 @@ impl Inner {
             let opened = self.upstream_open(key, span).await;
             let opened = opened.inspect_err(|error| denied(key, error))?;
             // The answer says the object is large: it is let go before the engine's read.
-            if let Some(routed) = self.locate_answered(key, opened.meta.size).await {
+            if let Some(routed) = self.routed(route, key, opened.meta.size).await {
                 drop(opened);
                 return routed.read(key, span).await;
             }
@@ -611,7 +653,7 @@ impl Inner {
                 return Err(error);
             }
         };
-        if let Some(routed) = self.locate_answered(key, opened.meta.size).await {
+        if let Some(routed) = self.routed(route, key, opened.meta.size).await {
             drop(opened);
             end.send(Outcome::Released);
             return routed.read(key, span).await;
@@ -655,16 +697,16 @@ impl Inner {
     }
 
     /// A whole read of a kept key that misses: the upstream's GET, given on and copied into the
-    /// cache as it passes.
-    async fn tee(self: &Arc<Self>, key: &str, name: &Name) -> Result<Opened, Error> {
+    /// cache as it passes (or the engine's read of a large object, by [`Route::Engine`]).
+    async fn tee(self: &Arc<Self>, key: &str, name: &Name, route: Route) -> Result<Opened, Error> {
         let Some(end) = self.claim(key, name) else {
-            return self.passed(key, None, None).await;
+            return self.passed(key, None, None, route).await;
         };
         // The copy is of the directory the cache owns as the GET is sent; its writer makes its
         // stage file off the reader's way (see the module).
         let generation = self.generation();
         match self.upstream_open(key, None).await {
-            Ok(opened) => match self.locate_answered(key, opened.meta.size).await {
+            Ok(opened) => match self.routed(route, key, opened.meta.size).await {
                 None => self.copied(key, opened, (end, generation)).await,
                 // The answer says the object is large: the engine's read (or its error), and no
                 // copy here. The answer, its connection and the place are let go first: the
@@ -680,6 +722,16 @@ impl Inner {
                 end.send(Outcome::Stopped(Stop::Upstream(error.clone())));
                 Err(error)
             }
+        }
+    }
+
+    /// The engine's read of `key`, whose GET answered that it has `size` bytes, if `route` lets a
+    /// read be the engine's and the engine takes it ([`Self::locate_answered`]); none if not, and
+    /// the read goes on with the GET's answer.
+    async fn routed(&self, route: Route, key: &str, size: u64) -> Option<super::large::Routed> {
+        match route {
+            Route::Engine => self.locate_answered(key, size).await,
+            Route::Whole => None,
         }
     }
 

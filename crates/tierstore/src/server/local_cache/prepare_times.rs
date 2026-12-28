@@ -9,8 +9,19 @@
 //! step is sampled when it ends: a read whatever it found (the object, none, a failure), the parse
 //! once the list is checked and walked, the place once the tree is placed; a step a release cut
 //! short, or a parse or place that refused the tree, is not. The whole is sampled for a tree
-//! placed only. The spans are on the cache's clock, the wall clock of the node, to the
-//! millisecond: a span across a step of the clock back is 0.
+//! placed only.
+//!
+//! Three more spans of a preparation, which overlap the steps above and are not steps of the answer
+//! to `Mount`, are sampled under the same family as they end, each named as the stage the log of a
+//! `Mount` that waits names it (`provider/waits.rs`): `size`, each read's wait for the store's
+//! answer that gives the size of the sidecar or the list (the first part of `turn`, whatever the
+//! answer was); `roots`, the listing of the tree's roots, which runs beside the read of its list
+//! and so is part of no step above (a slow listing shows as a long `parse`, which is lapped once
+//! both have ended); and `open`, from the tree placed until its root is written and the read path
+//! has opened its session, sampled for a tree placed only.
+//!
+//! The spans are on the cache's clock, the wall clock of the node, to the millisecond: a span
+//! across a step of the clock back is 0.
 
 use std::fmt::Write as _;
 use std::sync::Mutex;
@@ -50,16 +61,26 @@ pub(in crate::server) enum Step {
     Parse,
     /// The placement of the tree at the source's path.
     Place,
+    /// A read's wait for the store's answer that gives the size of the sidecar or the list: a span,
+    /// not a step of the answer to `Mount` (module docs).
+    Size,
+    /// The listing of the tree's roots, beside the read of its list: a span (module docs).
+    Roots,
+    /// From the tree placed until the read path has opened its session: a span (module docs).
+    Open,
 }
 
 impl Step {
-    /// Every step, in the order a preparation takes them.
-    pub(in crate::server) const ALL: [Self; 5] = [
+    /// Every step, in the order a preparation takes them, then the spans.
+    pub(in crate::server) const ALL: [Self; 8] = [
         Self::Turn,
         Self::Sidecar,
         Self::List,
         Self::Parse,
         Self::Place,
+        Self::Size,
+        Self::Roots,
+        Self::Open,
     ];
 
     /// The name of the step: its `step` label on `/metricz`, and its name in the answer to
@@ -71,6 +92,9 @@ impl Step {
             Self::List => "list",
             Self::Parse => "parse",
             Self::Place => "place",
+            Self::Size => "size",
+            Self::Roots => "roots",
+            Self::Open => "open",
         }
     }
 
@@ -82,6 +106,9 @@ impl Step {
             Self::List => 2,
             Self::Parse => 3,
             Self::Place => 4,
+            Self::Size => 5,
+            Self::Roots => 6,
+            Self::Open => 7,
         }
     }
 }
