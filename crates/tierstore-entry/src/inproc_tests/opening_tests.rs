@@ -415,3 +415,68 @@ fn a_close_waits_for_an_open_in_flight_and_closes_its_entry() {
         "the entry made is folded"
     );
 }
+
+/// Asserts that when the file work of an open panics while an open of another pack waits for it
+/// (seen as a step), its entry's charge over the budget, which holds one entry, the waiting open is
+/// admitted and gets its entry: the panicking open gives its reservation back before its mark ends
+/// and wakes the opens that wait. The panicking thread is held where the mark has ended (the step
+/// of the failed open's end) until the waiting open has returned, so the waiting open sees the
+/// budget as the panicking open left it at that point, never as it is later. Catches a mark that
+/// wakes the waiting opens while the reservation of the open that panicked still holds the budget,
+/// so the waiting open is refused although the charge is about to be freed.
+#[test]
+fn an_open_that_waits_for_an_open_whose_file_work_panics_is_admitted() {
+    let dir = scratch("inproc-opening-panic");
+    let m = Manager::builder()
+        .budget(Descriptors, FDS_PER_ENTRY, "test")
+        .build();
+    let s = Arc::new(charged(&dir, &m));
+    let (tell, seen) = mpsc::channel();
+    let (returned, waited) = mpsc::channel::<()>();
+    let waited = Mutex::new(waited);
+    s.hooks().watch_opens(move |step| {
+        let ended = step == Step::FailedOpenEnds(pack("a"));
+        let _ = tell.send(step);
+        if ended {
+            // An error is a dropped sender: the waiting open's thread is gone.
+            let _ = waited.lock().unwrap().recv();
+        }
+    });
+    let gate = Arc::new(Gate::default());
+    s.hooks().hold_opens([pack("a")], Arc::clone(&gate));
+    s.hooks().panic_opens([pack("a")]);
+    let panicking = {
+        let s = Arc::clone(&s);
+        thread::spawn(move || s.open(&spec("a", MIB)))
+    };
+    assert_eq!(seen.recv().unwrap(), Step::Opens(pack("a")));
+    let waiting = {
+        let s = Arc::clone(&s);
+        thread::spawn(move || {
+            let opened = s.open(&spec("b", MIB));
+            returned.send(()).unwrap();
+            opened
+        })
+    };
+    assert_eq!(seen.recv().unwrap(), Step::AwaitsOpen(pack("b")));
+    gate.open();
+    assert!(
+        panicking.join().is_err(),
+        "the file work of the open of a panics"
+    );
+    match waiting.join().unwrap() {
+        Ok(entry) => assert_eq!(entry.pack(), &pack("b")),
+        Err(error) => panic!("the waiting open is admitted, not refused: {error:?}"),
+    }
+    // A spurious wake of the waiting open before the panic is one more wait, not a step here.
+    assert_eq!(
+        seen.try_iter()
+            .filter(|step| *step != Step::AwaitsOpen(pack("b")))
+            .collect::<Vec<_>>(),
+        vec![Step::FailedOpenEnds(pack("a")), Step::Opens(pack("b"))],
+        "the panicking open's mark ended, then the waiting open made its files"
+    );
+    assert_eq!(s.packs(), vec![pack("b")]);
+    assert_eq!(s.open_counts().refused, 0);
+    assert_eq!(s.open_counts().open, 1, "the panicking open's mark is gone");
+}

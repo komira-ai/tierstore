@@ -50,7 +50,7 @@ use tierstore_limits::{Owner, Why};
 
 use super::super::charge::cost_of;
 #[cfg(test)]
-use super::super::fold_hooks::Step;
+use super::super::fold_hooks::{FoldHooks, Step};
 use super::super::{InProcEntry, pooled};
 use super::{Entries, InProcStore, Map, unused};
 use crate::layout::entry_dir;
@@ -117,6 +117,9 @@ struct Opening<'a> {
     pack: PackId,
     stem: PathBuf,
     ended: bool,
+    /// The store's test hooks, told when the mark of a failed open ends.
+    #[cfg(test)]
+    hooks: &'a FoldHooks,
 }
 
 impl Opening<'_> {
@@ -133,6 +136,10 @@ impl Drop for Opening<'_> {
             self.map.lock().opening.end(&self.pack, &self.stem);
         }
         self.map.closed.notify_all();
+        #[cfg(test)]
+        if !self.ended {
+            self.hooks.saw_open(Step::FailedOpenEnds(self.pack.clone()));
+        }
     }
 }
 
@@ -236,6 +243,8 @@ impl InProcStore {
             pack: spec.pack.clone(),
             stem: closed.clone(),
             ended: false,
+            #[cfg(test)]
+            hooks: &self.hooks,
         };
         drop(map);
         #[cfg(test)]

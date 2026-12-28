@@ -12,7 +12,11 @@
 //! work out of the map of entries ([`Step::Opens`]), each open that waits for an open in flight
 //! ([`Step::AwaitsOpen`]) and a store's close that waits for them ([`Step::CloseAwaitsOpens`]), and
 //! the hooks can hold the file work of the opens of chosen packs until a test opens a [`Gate`]: so
-//! a test runs other calls of the store while an open is in its file work.
+//! a test runs other calls of the store while an open is in its file work. They can also make the
+//! file work of chosen packs panic once it passes the gate ([`FoldHooks::panic_opens`]), and that
+//! watcher sees the mark of an open that failed end ([`Step::FailedOpenEnds`]), the opens that
+//! wait woken: a watcher that blocks there holds the failed open's thread at that point, while
+//! every other call of the store tells it its steps.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,6 +40,9 @@ pub(crate) enum Step {
     AwaitsOpen(PackId),
     /// The store's close waits for the opens in flight to end.
     CloseAwaitsOpens,
+    /// An open of `pack` that failed, by an error or a panic of its file work, has ended its mark
+    /// and woken the opens that wait, and is about to return or go on unwinding.
+    FailedOpenEnds(PackId),
     /// An open of `pack`, its entry's charge over the store's budget, starts a round of making
     /// room ([`Manager::reserve_uncounted`](tierstore_limits::Manager::reserve_uncounted)), with
     /// the map of entries unlocked.
@@ -56,8 +63,9 @@ pub(crate) enum Step {
     Noted,
 }
 
-/// The watcher of the steps.
-type Watch = Box<dyn Fn(Step) + Send + Sync>;
+/// The watcher of the steps, called out of the lock that keeps it, so that a watcher that blocks
+/// never holds another thread's steps.
+type Watch = Arc<dyn Fn(Step) + Send + Sync>;
 
 /// A gate the opens a test holds wait at until the test opens it, all of them at once.
 #[derive(Debug, Default)]
@@ -96,6 +104,7 @@ pub(crate) struct FoldHooks {
     folds: AtomicU64,
     opens_watch: Mutex<Option<Watch>>,
     opens: Mutex<Option<HeldOpens>>,
+    panics: Mutex<BTreeSet<PackId>>,
 }
 
 impl std::fmt::Debug for FoldHooks {
@@ -107,7 +116,7 @@ impl std::fmt::Debug for FoldHooks {
 impl FoldHooks {
     /// Calls `watch` with every step from now on.
     pub(crate) fn watch(&self, watch: impl Fn(Step) + Send + Sync + 'static) {
-        *lock(&self.watch) = Some(Box::new(watch));
+        *lock(&self.watch) = Some(Arc::new(watch));
     }
 
     /// Holds every fold from now on until a `()` comes on `go`, one per fold; once the sender of
@@ -142,12 +151,13 @@ impl FoldHooks {
     /// Calls `watch` with every step of an open's own ([`Step::Opens`], [`Step::AwaitsOpen`]) from
     /// now on.
     pub(crate) fn watch_opens(&self, watch: impl Fn(Step) + Send + Sync + 'static) {
-        *lock(&self.opens_watch) = Some(Box::new(watch));
+        *lock(&self.opens_watch) = Some(Arc::new(watch));
     }
 
     /// Tells the watcher of the opens' steps of `step`, if one is set.
     pub(crate) fn saw_open(&self, step: Step) {
-        if let Some(watch) = lock(&self.opens_watch).as_ref() {
+        let watch = lock(&self.opens_watch).clone();
+        if let Some(watch) = watch {
             watch(step);
         }
     }
@@ -158,8 +168,15 @@ impl FoldHooks {
         *lock(&self.opens) = Some((packs.into_iter().collect(), gate));
     }
 
+    /// Makes the file work of every open of one of `packs` panic from now on, once it has passed
+    /// the gate if its opens are held.
+    pub(crate) fn panic_opens(&self, packs: impl IntoIterator<Item = PackId>) {
+        lock(&self.panics).extend(packs);
+    }
+
     /// Before the file work of an open of `pack`, with the map of entries unlocked: tells the
-    /// watcher of the opens' steps, then waits at the gate if the opens of `pack` are held.
+    /// watcher of the opens' steps, then waits at the gate if the opens of `pack` are held, then
+    /// panics if they are made to.
     pub(crate) fn before_open(&self, pack: &PackId) {
         self.saw_open(Step::Opens(pack.clone()));
         let gate = lock(&self.opens)
@@ -168,6 +185,9 @@ impl FoldHooks {
             .map(|(_, gate)| Arc::clone(gate));
         if let Some(gate) = gate {
             gate.pass();
+        }
+        if lock(&self.panics).contains(pack) {
+            panic!("the file work of the open of {pack:?} panics, as its test asked");
         }
     }
 }
