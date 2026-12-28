@@ -759,6 +759,8 @@ impl InProcStore {
             map.closed.forget(&closed);
             self.limits.lease(reservation, me, charge, stamp)
         };
+        #[cfg(test)]
+        self.hooks.before_open(&spec.pack);
         let entry = InProcEntry::open(spec, layout, (&dir, &stem), self.boot, self.punch, charge)?;
         let held = map.held.named.is_held(&spec.pack);
         Self::put_open(&mut map, spec.pack.clone(), entry.clone());
