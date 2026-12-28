@@ -31,15 +31,16 @@ of them in a folder, give the same tree at any path, and their tree list is
 the object its id names:
 
 <!-- mojo-hidden
-from std.os import getenv, makedirs
+from std.os import makedirs
 from std.pathlib import Path
 from std.testing import assert_equal, assert_true
+from tierstore_trees.testing import scratch
 -->
 ```mojo
 from tstr_codec import TreeDigest
 from tierstore_trees import tree_from_folder
 
-var tmp = getenv("TEST_TMPDIR", ".")
+var tmp = scratch("readme")
 var names = List[String]()
 names.append("one")
 names.append("another/place")
@@ -61,17 +62,17 @@ A put to a store in memory sends the pack, the list and the manifest, then
 the root `never`; a second put of the same tree sends nothing:
 
 <!-- mojo-hidden
-from std.os import getenv, makedirs
+from std.os import makedirs
 from std.pathlib import Path
 from std.testing import assert_equal, assert_true
+from tierstore_trees.testing import scratch
 -->
 ```mojo
 from tierstore_trees import (
     CountingDice, LinesSpeaker, LockKind, MemoryStore, Put, VirtualTicks, tree_from_folder,
 )
 
-var root = String(getenv("TEST_TMPDIR", "."), "/readme_put")
-makedirs(root, exist_ok=True)
+var root = scratch("readme_put")
 Path(String(root, "/data.txt")).write_text("bytes of a file\n")
 var tree = tree_from_folder(root, "cas/")
 var put = Put(MemoryStore(), VirtualTicks(0), CountingDice(1), LinesSpeaker(), "cas/", LockKind.PUT)

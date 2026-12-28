@@ -98,10 +98,7 @@ struct SystemDice(Dice):
 
     def draw(mut self) raises -> UInt64:
         var bytes = List[UInt8](length=8, fill=0)
-        try:
-            system_entropy(Span(bytes))
-        except:
-            raise Error("the system's random source failed")
+        system_entropy(Span(bytes))
         var value = UInt64(0)
         for i in range(8):
             value |= UInt64(bytes[i]) << UInt64(8 * i)

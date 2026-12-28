@@ -203,24 +203,20 @@ struct Body(ChunkSource, Movable):
                 self._left = self._files[self._next].size
             var disk = self._disk(self._next)
             var reader = FileDescriptor(self._open.value())
-            if self._left == 0:
-                var one = List[UInt8](length=1, fill=0)
-                var more: Int
-                try:
-                    more = Int(reader.read_bytes(Span(one)))
-                except e:
-                    return self._fail(String(disk, ": cannot read: ", e))
-                if more > 0 or not (digest_of(self._file) == self._files[self._next].sha256):
-                    return self._changed(disk)
-                self._open = None
-                self._next += 1
-                continue
-            var want = Int(min(UInt64(len(dst)), self._left))
+            # Once the file's bytes are read, one more byte is asked for: a
+            # file that has more has grown since the walk.
+            var want = Int(min(UInt64(len(dst)), self._left)) if self._left > 0 else 1
             var got: Int
             try:
                 got = Int(reader.read_bytes(dst[0:want]))
             except e:
                 return self._fail(String(disk, ": cannot read: ", e))
+            if self._left == 0:
+                if got > 0 or not (digest_of(self._file) == self._files[self._next].sha256):
+                    return self._changed(disk)
+                self._open = None
+                self._next += 1
+                continue
             if got == 0:
                 return self._changed(disk)
             self._file.update(dst[0:got])

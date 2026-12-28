@@ -17,7 +17,7 @@ from libc.at_calls import at_cwd, fchmodat, symlinkat
 from libc.unix_socket import unix_listen
 from tierstore_config.host import effective_uid
 
-from tierstore_trees.folder_tree import bounded, special_kind, tree_from_folder
+from tierstore_trees.folder_tree import Taker, bounded, join_path, read_file, special_kind, tree_from_folder, tree_within
 from tierstore_trees.testing import scratch, write_file
 
 comptime FOLDER = ".tierstore/"
@@ -140,6 +140,56 @@ def test_an_unreadable_file_or_folder_is_refused_naming_it() raises:
     assert_true(said_dir.startswith(String(dir, ": cannot read: ")), said_dir)
 
 
+def test_a_tree_whose_list_is_over_its_bound_is_refused() raises:
+    """A tree whose list would be over the bound given is refused, saying its
+    size and the bound."""
+    var root = scratch("list_bound")
+    write_file(String(root, "/a.txt"), _bytes_of("bytes\n"), 0o644)
+    var said = String("made a tree")
+    try:
+        _ = tree_within(root, FOLDER, 10)
+    except e:
+        said = String(e)
+    assert_true(said.startswith("the tree's list would be "), said)
+    assert_true(said.endswith(" bytes, over 10"), said)
+
+
+struct _Kept(Movable, Taker):
+    var bytes: List[UInt8]
+
+    def __init__(out self):
+        self.bytes = List[UInt8]()
+
+    def take(mut self, bytes: Span[UInt8, _]):
+        self.bytes.extend(bytes)
+
+
+def _read_said(disk: String, size: UInt64) -> String:
+    """What `read_file` of `disk`, expected `size` bytes, gives: its bytes,
+    or its error."""
+    var buffer = List[UInt8](length=4, fill=0)
+    var kept = _Kept()
+    try:
+        read_file(disk, size, buffer, kept)
+    except e:
+        return String(e)
+    return String(unsafe_from_utf8=Span(kept.bytes))
+
+
+def test_a_file_that_is_not_the_size_the_walk_read_has_changed() raises:
+    """A file read in pieces gives its bytes when it is the size the walk
+    read; a file shorter or longer than that has changed; a file that is not
+    there cannot be read. A folder's path joins with or without its slash."""
+    var root = scratch("read_sizes")
+    var disk = join_path(String(root, "/"), "ten.txt")
+    assert_equal(disk, join_path(root, "ten.txt"))
+    write_file(disk, _bytes_of("0123456789"), 0o644)
+    assert_equal(_read_said(disk, 10), "0123456789")
+    assert_equal(_read_said(disk, 11), String(disk, ": changed while it was being read"))
+    assert_equal(_read_said(disk, 6), String(disk, ": changed while it was being read"))
+    assert_true(_read_said(String(root, "/none"), 1).startswith(String(root, "/none: cannot read: ")))
+
+
 def main() raises:
     test_a_name_that_is_not_utf8_is_refused_naming_its_folder()
     test_a_link_target_that_is_not_utf8_is_refused_naming_the_link()
@@ -148,4 +198,6 @@ def main() raises:
     test_a_fifo_and_a_device_are_named_by_their_kind()
     test_a_root_that_is_not_a_folder_is_refused_naming_it()
     test_an_unreadable_file_or_folder_is_refused_naming_it()
+    test_a_tree_whose_list_is_over_its_bound_is_refused()
+    test_a_file_that_is_not_the_size_the_walk_read_has_changed()
     print("test_bad_names: PASS")

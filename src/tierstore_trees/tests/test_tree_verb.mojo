@@ -20,7 +20,7 @@ from tierstore_config.host import effective_uid
 
 from tierstore_trees.folder_tree import tree_from_folder
 from tierstore_trees.memory_store import MemoryStore
-from tierstore_trees.seams import CountingDice, LinesSpeaker, VirtualTicks
+from tierstore_trees.seams import CountingDice, LinesSpeaker, SystemDice, SystemSpeaker, SystemTicks, VirtualTicks
 from tierstore_trees.testing import scratch, write_file
 from tierstore_trees.tree_lock import LockKind
 from tierstore_trees.tree_put import Put
@@ -145,11 +145,24 @@ def test_a_time_to_live_is_a_number_and_a_unit() raises:
         assert_equal(
             said, String('"', text, '" is not a time to live; use a number above 0 and s, m, h or d, as in 7d')
         )
+    # A quote, a backslash and control bytes are escaped as Rust's `{:?}`
+    # escapes them; other text, `é` among it, stays as it is.
+    var odd = String('7"\\\t\n\r', chr(0), chr(27), chr(127), "é")
+    var said = String("parsed")
+    try:
+        _ = parse_ttl(odd)
+    except e:
+        said = String(e)
+    assert_equal(
+        said,
+        '"7\\"\\\\\\t\\n\\r\\0\\u{1b}\\u{7f}é" is not a time to live; use a number above 0 and s, m, h or d, as in 7d',
+    )
 
 
 def test_the_command_line_is_checked_before_anything_is_read() raises:
     """`--help` prints the usage and exits 0; a bad `--ttl`, a missing folder,
-    an unknown flag or verb exit 2 with the usage on stderr; a missing key file
+    an unknown flag or verb, a flag given twice or without its value exit 2
+    with the usage on stderr; after `--` every argument is a folder; a missing key file
     and a folder that is not there exit 1 naming them; `tree_main` runs the
     same checks on this process."""
     var dir = scratch("verb_args")
@@ -163,7 +176,14 @@ def test_the_command_line_is_checked_before_anything_is_read() raises:
     assert_equal(_run(_argv("put", "--config", node))[0], 2)
     assert_equal(_run(_argv("put", "--config", node, "--fast", MODEL))[0], 2)
     assert_equal(_run(_argv("put", "--config", node, MODEL, MODEL))[0], 2)
-    assert_equal(_run(_argv("put", "--config"))[0], 2)
+    var no_value = _run(_argv("put", "--config"))
+    assert_equal(no_value[0], 2)
+    assert_equal(no_value[2][0], "error: a value is required for '--config <PATH>' but none was supplied")
+    var twice = _run(_argv("put", "--ttl", "1d", "--ttl=2d", MODEL))
+    assert_equal(twice[0], 2)
+    assert_equal(twice[2][0], "error: the argument '--ttl <DURATION>' cannot be used multiple times")
+    var two_keys = _run(_argv("put", "--key-file", "a", "--key-file", "b", MODEL))
+    assert_equal(two_keys[2][0], "error: the argument '--key-file <PATH>' cannot be used multiple times")
     assert_equal(_run(_argv("send", MODEL))[0], 2)
     assert_equal(_run(_argv())[0], 2)
     var missing = String(dir, "/no.key")
@@ -175,6 +195,11 @@ def test_the_command_line_is_checked_before_anything_is_read() raises:
     var folder = _run(_argv("put", "--config=" + node, gone))
     assert_equal(folder[0], 1)
     assert_true(folder[2][0].startswith(String("tierstore tree put: ", gone, ": cannot read: ")), folder[2][0])
+    # After `--` a folder may start with `-`: here one that is not there.
+    var dashed = _run(_argv("put", "--config", node, "--", "-gone"))
+    assert_equal(dashed[0], 1)
+    assert_true(dashed[2][0].startswith("tierstore tree put: -gone: cannot read: "), dashed[2][0])
+    assert_equal(_run(_argv("put", "--config", node, "--", MODEL, MODEL))[0], 2)
     assert_equal(tree_main(_argv("put")), 2)
 
 
@@ -197,8 +222,8 @@ def test_a_key_that_may_not_write_the_folder_fails_with_403_naming_the_lock() ra
 def test_a_node_file_gives_its_front_its_folder_and_its_key() raises:
     """The first address of the S3 front, on loopback when it is a wildcard,
     the bucket, the region (us-east-1 when none is set), the key file and the
-    folder (`cas/` when none is set); a file with no S3 front and a file
-    that is not there are refused naming the file."""
+    folder (`cas/` when none is set); a file that is not there is refused
+    naming it."""
     var dir = scratch("verb_node")
     var named = read_node(_node(dir, 'addresses = ["127.0.0.1:9302", "127.0.0.1:9303"]', FOLDER), _this_host())
     assert_equal(named.endpoint, "http://127.0.0.1:9302")
@@ -279,6 +304,20 @@ def test_a_put_that_fails_says_why_and_exits_1() raises:
     assert_true(speaker.err_lines()[0].startswith(String("tierstore tree put: ", FOLDER, "locks/put-")), speaker.err_lines()[0])
 
 
+def test_the_systems_clock_dice_and_output_answer() raises:
+    """The system's clock reads a time after 1970 and sleeps 0 ms, its dice
+    draw, and its output prints a line to stdout and one to stderr. Nothing
+    here is timed."""
+    var ticks = SystemTicks()
+    assert_true(ticks.now_ms() > 0)
+    ticks.sleep_ms(0)
+    var dice = SystemDice()
+    _ = dice.draw()
+    var speaker = SystemSpeaker()
+    speaker.print_out("test_tree_verb: a line to stdout")
+    speaker.print_err("test_tree_verb: a line to stderr")
+
+
 def main() raises:
     test_a_time_to_live_is_a_number_and_a_unit()
     test_the_command_line_is_checked_before_anything_is_read()
@@ -288,4 +327,5 @@ def main() raises:
     test_a_time_is_said_in_utc_to_the_second()
     test_every_limit_of_trees_is_named_when_a_tree_passes_it()
     test_a_put_that_fails_says_why_and_exits_1()
+    test_the_systems_clock_dice_and_output_answer()
     print("test_tree_verb: PASS")

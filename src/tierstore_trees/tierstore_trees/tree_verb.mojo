@@ -16,8 +16,9 @@
 # Any failure prints `tierstore tree put: <why>` and exits 1.
 #
 # Where the command differs from the Rust release's: the usage text is this
-# module's, not clap's (the same exit statuses, the same refusal of a time to
-# live); the node file is refused in the Mojo loader's words, which refuse a
+# module's, not clap's (the same exit statuses, the same refusals of a time to
+# live, of a repeated flag and of a missing value; `--` ends the flags, as
+# there); the node file is refused in the Mojo loader's words, which refuse a
 # file that serves HTTPS before this command would; and the counts of the
 # report are the walk's, not a second reading of the list (the same
 # numbers).
@@ -55,10 +56,41 @@ def default_config() -> String:
 # ---- the arguments ----------------------------------------------------------
 
 
+def _quoted(text: String) -> String:
+    """`text` in double quotes, as Rust's `{:?}` writes a string: a quote, a
+    backslash, a tab, a line feed, a carriage return and NUL escaped, any
+    other control byte as `\\u{..}` in hex."""
+    var out = List[UInt8]()
+    out.append(34)
+    for b in text.as_bytes():
+        if b == 34 or b == 92:
+            out.append(92)
+            out.append(b)
+        elif b == 9:
+            out.extend("\\t".as_bytes())
+        elif b == 10:
+            out.extend("\\n".as_bytes())
+        elif b == 13:
+            out.extend("\\r".as_bytes())
+        elif b == 0:
+            out.extend("\\0".as_bytes())
+        elif b < 32 or b == 127:
+            var digits = "0123456789abcdef".as_bytes()
+            out.extend("\\u{".as_bytes())
+            if b >= 16:
+                out.append(digits[Int(b >> 4)])
+            out.append(digits[Int(b & 15)])
+            out.append(125)
+        else:
+            out.append(b)
+    out.append(34)
+    return String(unsafe_from_utf8=Span(out))
+
+
 def parse_ttl(text: String) raises -> UInt64:
     """A time to live, a number above 0 and a unit (s, m, h or d), in
     seconds."""
-    var why = String('"', text, '" is not a time to live; use a number above 0 and s, m, h or d, as in 7d')
+    var why = String(_quoted(text), " is not a time to live; use a number above 0 and s, m, h or d, as in 7d")
     var bytes = text.as_bytes()
     var digits = 0
     while digits < len(bytes) and bytes[digits] >= 48 and bytes[digits] <= 57:
@@ -114,10 +146,16 @@ def parse_put_args(argv: List[String]) raises -> PutArgs:
         raise Error(String("error: unrecognized subcommand '", argv[2], "'"))
     var args = PutArgs()
     var dirs = List[String]()
+    var seen = List[String]()
     var i = 3
     while i < len(argv):
         var arg = argv[i]
         i += 1
+        if arg == "--":
+            while i < len(argv):
+                dirs.append(argv[i])
+                i += 1
+            break
         if arg == "--help" or arg == "-h":
             args.help = True
             continue
@@ -132,9 +170,13 @@ def parse_put_args(argv: List[String]) raises -> PutArgs:
             value = String(arg[byte = eq + 1 :])
         if name != "--config" and name != "--key-file" and name != "--ttl":
             raise Error(String("error: unexpected argument '", arg, "' found"))
+        var shown = String(name, " <DURATION>") if name == "--ttl" else String(name, " <PATH>")
+        if name in seen:
+            raise Error(String("error: the argument '", shown, "' cannot be used multiple times"))
+        seen.append(name)
         if not value:
             if i >= len(argv):
-                raise Error(String("error: a value is required for '", name, "' but none was supplied"))
+                raise Error(String("error: a value is required for '", shown, "' but none was supplied"))
             value = argv[i]
             i += 1
         if name == "--config":
@@ -188,11 +230,9 @@ def read_node(path: String, host: HostFacts) raises -> Node:
     """The node file at `path`, as `host` reads it."""
     var loaded = load_config(path, host, RunFlags.none())
     ref settings = loaded.settings
-    var listen = List[String]()
-    if settings.has("interface.s3.addresses"):
-        listen = settings.list("interface.s3.addresses")
-    if len(listen) == 0:
-        raise Error(String(path, ": the file has no s3 interface"))
+    # The loader refuses a node file without an `s3` interface, and one whose
+    # interface has no address.
+    var listen = settings.list("interface.s3.addresses")
     return Node(
         String("http://", loopback(listen[0])),
         settings.text("server.bucket"),

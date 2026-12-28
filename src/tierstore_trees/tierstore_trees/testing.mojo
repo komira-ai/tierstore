@@ -6,6 +6,10 @@
 # `make_mixed` makes the folder of the Rust release's golden test, step for
 # step, so its tree has the id that test pins; `fixture_bytes` is that test's
 # generator of bytes, a xorshift from a seed.
+#
+# `scratch` reads TEST_TMPDIR, the folder the test runner sets for each test
+# (as src/tierstore_config's tests do): a mode marker of the runner, not
+# configuration; nothing outside the tests and the README examples calls it.
 # =============================================================================
 
 from std.os import getenv, makedirs

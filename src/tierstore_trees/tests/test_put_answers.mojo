@@ -18,7 +18,7 @@ from tstr_codec import TreeDigest
 from tierstore_trees.folder_tree import FolderTree, tree_from_folder
 from tierstore_trees.memory_store import MemoryStore
 from tierstore_trees.seams import CountingDice, LinesSpeaker, VirtualTicks
-from tierstore_trees.store import tried_again
+from tierstore_trees.store import Body, answer_text, tried_again
 from tierstore_trees.testing import scratch, write_file
 from tierstore_trees.tree_lock import LockKind
 from tierstore_trees.tree_put import Put, root_expiry
@@ -204,6 +204,26 @@ def test_a_packed_file_changed_between_the_reads_fails_the_put_naming_it() raise
         assert_false(put.store.holds(tree.objects[0].key))
         assert_false(put.store.holds(String(FOLDER, "l/", tree.id.hex())))
         assert_false(put.store.holds(String(FOLDER, "l2/", tree.id.hex())))
+    # A folder where the file was opens but cannot be read; a body asked
+    # again after its fault gives the same fault.
+    var dir_root = _small("made_a_folder")
+    var dir_tree = tree_from_folder(dir_root, FOLDER)
+    remove(String(dir_root, "/a.txt"))
+    makedirs(String(dir_root, "/a.txt"))
+    var body = Body(dir_root, dir_tree.objects[0])
+    var chunk = List[UInt8](length=64, fill=0)
+    var first = String("read")
+    try:
+        _ = body.read_chunk(Span(chunk))
+    except e:
+        first = String(e)
+    assert_true(first.startswith(String(dir_root, "/a.txt: cannot read: ")), first)
+    var again = String("read")
+    try:
+        _ = body.read_chunk(Span(chunk))
+    except e:
+        again = String(e)
+    assert_equal(again, first)
     var root = _small("removed")
     var tree = tree_from_folder(root, FOLDER)
     remove(String(root, "/a.txt"))
@@ -326,6 +346,46 @@ def test_which_answers_are_tried_again() raises:
     for status in not_again:
         assert_false(tried_again(String("StoreError[MALFORMED] PUT s3://b/k status=", status)), String(status))
     assert_false(tried_again("cas/l/x: changed while it was being put; put the folder again"))
+    assert_false(tried_again("StoreError[TRANSPORT with no end"))
+
+
+def test_a_refusal_is_said_by_its_status_or_else_its_words() raises:
+    """An answer is said by its status; a refusal with no status by the words
+    after its kind; any other error as it is."""
+    assert_equal(answer_text("StoreError[PERMISSION_DENIED] PUT s3://b/k status=403"), "store answered 403")
+    assert_equal(answer_text("StoreError[TRANSPORT] PUT s3://b/k: connection reset"), "PUT s3://b/k: connection reset")
+    assert_equal(answer_text("cas/l/x: changed"), "cas/l/x: changed")
+
+
+def test_the_store_in_memory_refuses_as_s3_would() raises:
+    """A body that is not the size or the SHA-256 given is refused with 400
+    BAD_DIGEST and not stored; an answer of 400 is MALFORMED; reading a key
+    that holds nothing raises naming it."""
+    var store = MemoryStore()
+    var bytes = _repeat("q", 5)
+    var body = Body(bytes.copy())
+    var said = String("stored")
+    try:
+        store.create("cas/x", 5, body, TreeDigest.of(Span(_repeat("r", 5))))
+    except e:
+        said = String(e)
+    assert_equal(said, "StoreError[BAD_DIGEST] CREATE mem://cas/x status=400")
+    assert_false(store.holds("cas/x"))
+    store.answer_once("CREATE", "cas/x", 400)
+    var refused = String("stored")
+    var again = Body(bytes.copy())
+    try:
+        store.create("cas/x", 5, again, TreeDigest.of(Span(bytes)))
+    except e:
+        refused = String(e)
+    assert_true(refused.startswith("StoreError[MALFORMED] "), refused)
+    assert_true(refused.endswith("status=400"), refused)
+    var missing = String("read")
+    try:
+        _ = store.bytes_of("cas/none")
+    except e:
+        missing = String(e)
+    assert_equal(missing, "the store holds nothing at cas/none")
 
 
 def test_a_roots_name_is_never_or_twenty_digits() raises:
@@ -348,5 +408,7 @@ def main() raises:
     test_a_put_cut_after_the_third_create_leaves_no_manifest_and_a_rerun_sends_what_is_missing()
     test_a_tree_is_whole_unless_every_root_of_it_has_passed()
     test_which_answers_are_tried_again()
+    test_a_refusal_is_said_by_its_status_or_else_its_words()
+    test_the_store_in_memory_refuses_as_s3_would()
     test_a_roots_name_is_never_or_twenty_digits()
     print("test_put_answers: PASS")

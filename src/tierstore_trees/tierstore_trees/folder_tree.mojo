@@ -138,14 +138,13 @@ struct PlannedObject(Copyable, Equatable, Movable):
     var files: List[PlannedFile]
 
     def __eq__(self, other: Self) -> Bool:
-        if self.key != other.key or self.size != other.size or not (self.kind == other.kind):
-            return False
-        if not (self.sha256 == other.sha256) or len(self.files) != len(other.files):
-            return False
-        for i in range(len(self.files)):
-            if not (self.files[i] == other.files[i]):
-                return False
-        return True
+        return (
+            self.key == other.key
+            and self.size == other.size
+            and self.kind == other.kind
+            and self.sha256 == other.sha256
+            and self.files == other.files
+        )
 
 
 struct FolderTree(Copyable, Movable):
@@ -241,19 +240,11 @@ def tree_within(root: String, prefix: String, max: Int) raises -> FolderTree:
             )
     for i in range(len(walked.links)):
         entries.append(ListEntry.symlink(walked.links[i].path.copy(), walked.links[i].target.copy()))
-    var list: List[UInt8]
-    try:
-        list = encode_v2(TreeList(entries^))
-    except e:
-        raise Error(String("the tree's list: ", e))
+    var list = encode_v2(TreeList(entries^))
     _within("list", len(list), max)
     var id = TreeDigest.of(Span(list))
     var cells = _Cells(packer.cells.copy())
-    var manifest: List[UInt8]
-    try:
-        manifest = sidecar_from_v2(Span(list), cells)
-    except e:
-        raise Error(String("the tree's manifest: ", e))
+    var manifest = sidecar_from_v2(Span(list), cells)
     _within("manifest", len(manifest), max)
     var bytes = UInt64(0)
     for i in range(len(walked.files)):
@@ -353,15 +344,20 @@ def _not_utf8(said: String) -> Bool:
     return said.find("not UTF-8") >= 0
 
 
+def _unread(disk: String, not_utf8: String, said: String) -> Error:
+    """The refusal of `disk` that could not be read, `said` the reason: the
+    `not_utf8` refusal when a name in it was not UTF-8."""
+    if _not_utf8(said):
+        return Error(String(disk, ": ", not_utf8))
+    return Error(String(disk, ": cannot read: ", said))
+
+
 def _entries(disk_dir: String) raises -> List[DirEntry]:
     """The entries of the folder `disk_dir`, sorted by name, bytewise."""
     try:
         return list_dir(disk_dir)
     except e:
-        var said = String(e)
-        if _not_utf8(said):
-            raise Error(String(disk_dir, ": the name of an entry is not UTF-8"))
-        raise Error(String(disk_dir, ": cannot read: ", said))
+        raise _unread(disk_dir, "the name of an entry is not UTF-8", String(e))
 
 
 def _target(disk: String) raises -> String:
@@ -370,20 +366,14 @@ def _target(disk: String) raises -> String:
     try:
         target = readlink(disk)
     except e:
-        var said = String(e)
-        if _not_utf8(said):
-            raise Error(String(disk, ": the link target is not UTF-8"))
-        raise Error(String(disk, ": cannot read: ", said))
+        raise _unread(disk, "the link target is not UTF-8", String(e))
     bounded(disk, "link target", target.byte_length(), MAX_TARGET_BYTES)
     return target^
 
 
-def _special(disk: String) -> String:
+def _special(disk: String) raises -> String:
     """What the entry at `disk`, not followed, is in words."""
-    try:
-        return special_kind(Int(lstat(disk).st_mode))
-    except:
-        return String("a device")
+    return special_kind(Int(lstat(disk).st_mode))
 
 
 def stable_order(keys: List[String]) -> List[Int]:
@@ -683,16 +673,13 @@ struct _Packer(Movable):
             self._end_pack()
         if not self.open:
             self.open = _OpenPack()
+        # A failure here fails the whole tree, so the pack taken out is not
+        # put back.
         var open = self.open.take()
         var offset = open.cells.size()
         open.again = Sha256()
-        try:
-            read_file(file.disk, file.size, self.buffer, open)
-        except e:
-            self.open = open^
-            raise e^
+        read_file(file.disk, file.size, self.buffer, open)
         if not (digest_of(open.again) == sha256):
-            self.open = open^
             raise Error(String(file.disk, ": changed while it was being read"))
         open.files.append(PlannedFile(file.path.copy(), file.size, sha256))
         self.open = open^

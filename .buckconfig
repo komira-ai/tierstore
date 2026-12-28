@@ -52,8 +52,8 @@
 # `libc`'s `fd_calls` and `path_calls` and `crypto`'s `sha256` for the entry store of src/tierstore_cache,
 # `byte_buffer`'s `BufferPool` for its tests, and `libc`'s `renameat`, komira-ai/komira#2801, for its tree
 # store; `objectstore_s3`'s streamed put, komira-ai/komira#2875, with the SHA-256 of the body it sends,
-# komira-ai/komira#2887, for `tree put` of src/tierstore_trees) and komira-ai/komira#2605, whose tools/build/mojo/cxx.bzl loads under the buck2 release farm.yml
-# installs (2026-11-15).
+# komira-ai/komira#2887, for `tree put` of src/tierstore_trees) and komira-ai/komira#2605, whose
+# tools/build/mojo/cxx.bzl loads under the buck2 release farm.yml installs (2026-11-15).
 # komira's own .buckconfig at that commit pins an older buildrules, e4921f02fb38a4bdd8b00b6bcc0c9329afb2575d;
 # komira main pins fbb876ccbb57b9b4055947b82349224517b683a4 since komira-ai/komira#2825. Only the pin above is
 # read (buildrules is one cell, and the root's pin wins). A bump is one change: this line, and toolchains/mojo_pins.bzl and
