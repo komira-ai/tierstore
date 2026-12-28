@@ -111,7 +111,8 @@ impl Openings {
 
 /// The mark of a pack being opened ([`Entries::opening`]). Ended with the entry in the map
 /// ([`Opening::end`]), or dropped when the open fails (also by a panic of its file work), it
-/// takes the pack out of the set and wakes the opens that wait.
+/// takes the pack out of the set and wakes the opens that wait. The open's reservation is bound
+/// after it, so a failed open has given its charge back by then.
 struct Opening<'a> {
     map: &'a Map,
     pack: PackId,
@@ -246,17 +247,13 @@ impl InProcStore {
             #[cfg(test)]
             hooks: &self.hooks,
         };
+        // Bound after the mark, so dropped before it on every exit, a panic of the file work
+        // included: the charge goes back before the mark ends and wakes the opens that wait.
+        let reservation = reservation;
         drop(map);
         #[cfg(test)]
         self.hooks.before_open(&spec.pack);
-        let opened = match InProcEntry::open(spec, layout, (&dir, &stem), self.boot, self.punch) {
-            Ok(opened) => opened,
-            Err(error) => {
-                // The charge goes back before an open that waits for the pack is woken.
-                drop(reservation);
-                return Err(error);
-            }
-        };
+        let opened = InProcEntry::open(spec, layout, (&dir, &stem), self.boot, self.punch)?;
         let mut map = self.map.lock();
         let entry = opened.register(|me, charge, stamp| {
             // The closed record's charge goes before the open entry's is made: the entry's files
