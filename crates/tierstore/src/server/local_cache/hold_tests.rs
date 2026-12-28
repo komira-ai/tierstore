@@ -8,10 +8,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 
 use super::hold::{Trace, remove_if_there};
-use super::testing::{Rig, wait_advancing};
-use super::{Mode, Tick, layout};
+use super::saved_index::{self, Loaded};
+use super::testing::{Rig, pattern, settled, until, wait_advancing, wait_until};
+use super::{LocalCache, Mode, Tick, layout, locked};
+use crate::Backend as _;
 
 /// Asserts that a cache holds the lock when it opens with the lock free, and that a second cache
 /// over the directory while the first is open is read-only, finds the lock held at every try,
@@ -307,4 +310,112 @@ fn clearing_the_objects_removes_a_name_that_has_only_one_of_its_two_files() {
         assert!(!layout::meta_path(root, hex).exists(), "{hex}");
     }
     assert_eq!(std::fs::read(&other).unwrap(), b"left");
+}
+
+/// Runs the lock loop of `cache` with a lock interval no test reaches, halts it, calls `release`
+/// once the loop has seen the halt, and gives the loop's task. The tests run on one thread: from
+/// its halt the loop runs on until it waits for something, before `release` is called.
+async fn halt_then(cache: &LocalCache, release: impl FnOnce()) -> JoinHandle<()> {
+    let halted = Arc::new(Notify::new());
+    let on_halt = Arc::clone(&halted);
+    cache.inner.set_trace(Trace {
+        at_halt: Some(Arc::new(move || on_halt.notify_one())),
+        ..Trace::default()
+    });
+    let halt = Arc::new(Notify::new());
+    let looping = {
+        let (cache, halt) = (cache.clone(), Arc::clone(&halt));
+        tokio::spawn(async move { cache.hold(Duration::from_secs(3600), halt).await })
+    };
+    halt.notify_one();
+    halted.notified().await;
+    release();
+    looping
+}
+
+/// Asserts that a cache that holds the lock and is halted while a fill is in flight writes its
+/// saved index after that fill has published its object: the file then has the stamp `.stage/`
+/// has (`saved_index::behind` is false, so the next start over the directory loads it read-write
+/// and answers read-write from its first request) and holds the object. Catches a stop that writes
+/// the file at the halt, before the fills it started end, which leaves a file behind `.stage/`
+/// after a clean stop: the next start then defers its take of the lock to its first tick and
+/// answers read-only until it.
+#[tokio::test]
+async fn a_loop_halted_with_a_fill_in_flight_writes_the_saved_index_after_the_fill() {
+    let rig = Rig::new("tscache-hold-halt-fill");
+    let cache = rig.locked();
+    assert_eq!(cache.mode(), Mode::ReadWrite);
+    rig.put("cas/held", &pattern(30)).await;
+    let gate = rig.tamper.hold_key("cas/held");
+    let reading = tokio::spawn({
+        let cache = cache.clone();
+        async move { cache.get("cas/held", None).await }
+    });
+    let inner = Arc::clone(&cache.inner);
+    wait_until("the fill is in the table", || {
+        !locked(&inner.flights).is_empty()
+    })
+    .await;
+    let looping = halt_then(&cache, || gate.add_permits(1)).await;
+    assert_eq!(reading.await.unwrap().unwrap().to_vec(), pattern(30));
+    looping.await.unwrap();
+    settled(&cache).await;
+    let root = &rig.config.path;
+    assert!(rig.has_file("cas/held"), "the fill published the object");
+    assert!(
+        !saved_index::behind(root),
+        "the saved index was written before the fill changed .stage/"
+    );
+    let Loaded::Read(file) = saved_index::read(root) else {
+        panic!("no saved index");
+    };
+    assert_eq!(file.entries.len(), 1, "the saved index holds the object");
+}
+
+/// Asserts that a cache that holds the lock and is halted during a pass of the eviction ends its
+/// loop, and writes its saved index, only once the pass has ended: the loop is still running
+/// after the halt while the pass is, and ends once it is over. Catches a stop that waits for the
+/// fills alone, and not for the other writes to the directory.
+#[tokio::test]
+async fn a_loop_halted_during_an_eviction_pass_ends_after_the_pass() {
+    let rig = Rig::new("tscache-hold-halt-evict");
+    let cache = rig.locked();
+    cache.inner.evicting.store(true, Ordering::SeqCst);
+    let looping = halt_then(&cache, || {}).await;
+    for _ in 0..1000 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!looping.is_finished(), "the pass is in flight");
+    assert!(matches!(
+        saved_index::read(&rig.config.path),
+        Loaded::Absent
+    ));
+    cache.inner.evicting.store(false, Ordering::SeqCst);
+    looping.await.unwrap();
+    assert!(matches!(
+        saved_index::read(&rig.config.path),
+        Loaded::Read(_)
+    ));
+}
+
+/// Asserts that a cache that waits for another holder's lock, halted while it counts a write in
+/// flight, ends its loop without waiting for it and writes no saved index: only the holder of the
+/// lock writes the file, and a read-only instance has no write of its own to wait for. Catches a
+/// stop of a read-only instance that waits on what it counts, or writes the file of a directory
+/// another process holds.
+#[tokio::test]
+async fn a_read_only_loop_halted_with_a_write_counted_ends_without_waiting_and_writes_nothing() {
+    let rig = Rig::new("tscache-hold-halt-read-only");
+    let holder = rig.locked();
+    let waiter = rig.locked();
+    assert_eq!(waiter.mode(), Mode::ReadOnly);
+    waiter.inner.evicting.store(true, Ordering::SeqCst);
+    let looping = halt_then(&waiter, || {}).await;
+    until("the read-only loop ended", || looping.is_finished()).await;
+    looping.await.unwrap();
+    assert!(matches!(
+        saved_index::read(&rig.config.path),
+        Loaded::Absent
+    ));
+    assert_eq!(holder.mode(), Mode::ReadWrite);
 }
