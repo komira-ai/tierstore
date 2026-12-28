@@ -50,7 +50,7 @@ use tierstore_limits::{Owner, Why};
 
 use super::super::charge::cost_of;
 #[cfg(test)]
-use super::super::fold_hooks::Step;
+use super::super::fold_hooks::{FoldHooks, Step};
 use super::super::{InProcEntry, pooled};
 use super::{Entries, InProcStore, Map, unused};
 use crate::layout::entry_dir;
@@ -111,12 +111,16 @@ impl Openings {
 
 /// The mark of a pack being opened ([`Entries::opening`]). Ended with the entry in the map
 /// ([`Opening::end`]), or dropped when the open fails (also by a panic of its file work), it
-/// takes the pack out of the set and wakes the opens that wait.
+/// takes the pack out of the set and wakes the opens that wait. The open's reservation is bound
+/// after it, so a failed open has given its charge back by then.
 struct Opening<'a> {
     map: &'a Map,
     pack: PackId,
     stem: PathBuf,
     ended: bool,
+    /// The store's test hooks, told when the mark of a failed open ends.
+    #[cfg(test)]
+    hooks: &'a FoldHooks,
 }
 
 impl Opening<'_> {
@@ -133,6 +137,10 @@ impl Drop for Opening<'_> {
             self.map.lock().opening.end(&self.pack, &self.stem);
         }
         self.map.closed.notify_all();
+        #[cfg(test)]
+        if !self.ended {
+            self.hooks.saw_open(Step::FailedOpenEnds(self.pack.clone()));
+        }
     }
 }
 
@@ -236,18 +244,16 @@ impl InProcStore {
             pack: spec.pack.clone(),
             stem: closed.clone(),
             ended: false,
+            #[cfg(test)]
+            hooks: &self.hooks,
         };
+        // Bound after the mark, so dropped before it on every exit, a panic of the file work
+        // included: the charge goes back before the mark ends and wakes the opens that wait.
+        let reservation = reservation;
         drop(map);
         #[cfg(test)]
         self.hooks.before_open(&spec.pack);
-        let opened = match InProcEntry::open(spec, layout, (&dir, &stem), self.boot, self.punch) {
-            Ok(opened) => opened,
-            Err(error) => {
-                // The charge goes back before an open that waits for the pack is woken.
-                drop(reservation);
-                return Err(error);
-            }
-        };
+        let opened = InProcEntry::open(spec, layout, (&dir, &stem), self.boot, self.punch)?;
         let mut map = self.map.lock();
         let entry = opened.register(|me, charge, stamp| {
             // The closed record's charge goes before the open entry's is made: the entry's files
