@@ -8,6 +8,7 @@
 //! `/metricz`), and then passes the connection's bytes on.
 
 use std::future::Future;
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use objstore_s3::{ByteRange, ObjectKey, ObjectStore};
+use rustix::fs::{CWD, FileType, Mode as FileMode, OFlags};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, oneshot};
@@ -32,7 +34,7 @@ use super::config::{PerRun, settings_from_text};
 use super::config_cache::CacheSettings;
 use super::config_combined::CombinedSettings;
 use super::local_cache::Disk;
-use super::local_cache::testing::{Rig, age, digest, pattern, tree, wait_until};
+use super::local_cache::testing::{Rig, age, digest, index_behind, pattern, tree, wait_until};
 use super::lock::try_take;
 use crate::server::local_cache::testing::FakeDisk;
 use crate::{Backend, Op};
@@ -404,6 +406,77 @@ async fn warm_cache_node(node: &Node, upstream: &Arc<dyn Backend>, keys: &[&str]
     free_lock(&node.cache_dir().join(".lock")).await;
 }
 
+/// The first tick of the lock of the next start over a warm directory, held. The directory is
+/// left as a stop leaves it whose last fill ended after the stop wrote its saved index (a fill
+/// publishes its object through `.stage/` after its reader has the bytes, and a stop does not
+/// wait for it): `.stage/` changed since the file was written, so the next start takes the file
+/// for one a crash left, serves read-only on it, and reads the directory at its first tick, which
+/// runs at once. This makes that change itself (a file made and removed in `.stage/`, as every
+/// fill does), and holds the tick: the sidecar of one object is a FIFO, at which the tick's read
+/// of the directory waits (an open on such a file reads no object's files) until
+/// [`release`](Self::release), or the drop of this, gives it its bytes and puts the file back.
+struct FirstTick {
+    sidecar: PathBuf,
+    bytes: Vec<u8>,
+    released: bool,
+}
+
+impl FirstTick {
+    /// Leaves `root` behind its saved index, with the first tick of the next start held at the
+    /// sidecar of `key`.
+    fn hold(root: &Path, key: &str) -> Self {
+        let late = root.join(".stage").join("late-fill");
+        std::fs::write(&late, b"").unwrap();
+        std::fs::remove_file(&late).unwrap();
+        assert!(index_behind(root), "a fill ran since the saved index");
+        let sidecar = sidecar_file(root, key);
+        let bytes = std::fs::read(&sidecar).unwrap();
+        std::fs::remove_file(&sidecar).unwrap();
+        let mode = FileMode::RUSR | FileMode::WUSR;
+        rustix::fs::mknodat(CWD, &sidecar, FileType::Fifo, mode, 0).unwrap();
+        Self {
+            sidecar,
+            bytes,
+            released: false,
+        }
+    }
+
+    /// Gives the held tick the sidecar's bytes and puts the file back as it was: a reader that
+    /// takes nothing lets the write go whether or not the tick waits already, and keeps the
+    /// bytes in the pipe for the tick until the file is back.
+    fn release(&mut self) {
+        if std::mem::replace(&mut self.released, true) {
+            return;
+        }
+        let flags = OFlags::RDONLY | OFlags::NONBLOCK;
+        let keeping = rustix::fs::open(&self.sidecar, flags, FileMode::empty()).unwrap();
+        let mut fifo = std::fs::File::options()
+            .write(true)
+            .open(&self.sidecar)
+            .unwrap();
+        fifo.write_all(&self.bytes).unwrap();
+        drop(fifo);
+        std::fs::remove_file(&self.sidecar).unwrap();
+        std::fs::write(&self.sidecar, &self.bytes).unwrap();
+        drop(keeping);
+    }
+}
+
+impl Drop for FirstTick {
+    /// A test that ends before its release lets the tick go too, so that no thread of the
+    /// blocking lanes waits at the FIFO after it.
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// The sidecar of the object of `key` under the cache directory `root`.
+fn sidecar_file(root: &Path, key: &str) -> PathBuf {
+    let mut sidecar = data_file(root, key).into_os_string();
+    sidecar.push(".meta");
+    PathBuf::from(sidecar)
+}
+
 /// Waits, in a bounded number of turns, until nothing holds the lock `lock`.
 async fn free_lock(lock: &Path) {
     let mut freed = false;
@@ -453,6 +526,7 @@ async fn a_cache_node_successor_over_a_warm_directory_writes_nothing_until_the_o
     warm_cache_node(&node, &for_nodes, &["cas/warm0", "cas/warm1"]).await;
     let root = node.cache_dir();
     assert_eq!(assert_no_stray_sidecars(&root), 2);
+    let tick = FirstTick::hold(&root, "cas/warm0");
 
     let first = cache_settings(&node, &socket, 9411, QUIET);
     let second = cache_settings(&node, &socket, 9412, "");
@@ -465,6 +539,7 @@ async fn a_cache_node_successor_over_a_warm_directory_writes_nothing_until_the_o
             body.clone(),
         );
         async move {
+            let _tick = tick;
             let shared = pair.old.s3;
             let (status, text) = probe(shared, "/readyz").await;
             assert_eq!((status, text.as_str()), (200, "ready read-write"));
@@ -681,12 +756,14 @@ async fn a_storage_node_successor_over_a_warm_directory_writes_nothing_until_the
     warm_storage_node(&node, &socket, &["cas/warm0", "cas/warm1"]).await;
     let root = node.cache_dir();
     assert_eq!(assert_no_stray_sidecars(&root), 2);
+    let tick = FirstTick::hold(&root, "cas/warm0");
 
     let first = combined_settings(&node, &socket, 9421, QUIET);
     let second = combined_settings(&node, &socket, 9422, "");
     let work = |mut pair: Pair| {
         let (root, body, hot) = (root.clone(), body.clone(), node.hot());
         async move {
+            let _tick = tick;
             let shared = pair.old.s3;
             let (status, text) = probe(shared, "/readyz").await;
             assert_eq!((status, text.as_str()), (200, "ready read-write"));
