@@ -12,6 +12,8 @@
 # =============================================================================
 
 from std.collections import Optional
+from std.io import FileDescriptor
+from std.pathlib import Path
 from std.testing import assert_equal, assert_false, assert_true
 
 from http_core.transport.scripted import ScriptedConnector, ScriptedStream
@@ -20,7 +22,15 @@ from tierstore_config.host import effective_uid
 
 from tierstore_trees.folder_tree import tree_from_folder
 from tierstore_trees.memory_store import MemoryStore
-from tierstore_trees.seams import CountingDice, LinesSpeaker, SystemDice, SystemSpeaker, SystemTicks, VirtualTicks
+from tierstore_trees.seams import (
+    CountingDice,
+    LinesSpeaker,
+    SystemDice,
+    SystemSpeaker,
+    SystemTicks,
+    VirtualTicks,
+    little_endian,
+)
 from tierstore_trees.testing import scratch, write_file
 from tierstore_trees.tree_lock import LockKind
 from tierstore_trees.tree_put import Put
@@ -305,17 +315,32 @@ def test_a_put_that_fails_says_why_and_exits_1() raises:
 
 
 def test_the_systems_clock_dice_and_output_answer() raises:
-    """The system's clock reads a time after 1970 and sleeps 0 ms, its dice
-    draw, and its output prints a line to stdout and one to stderr. Nothing
-    here is timed."""
+    """The system's clock reads a time after 1970 and sleeps 0 ms; its dice
+    read 8 bytes least significant first, and draw; its output prints each
+    line, ended by a line feed, to the descriptor of its kind and nothing to
+    the other. Nothing here is timed."""
     var ticks = SystemTicks()
     assert_true(ticks.now_ms() > 0)
     ticks.sleep_ms(0)
+    var bytes = List[UInt8]()
+    for b in range(1, 10):
+        bytes.append(UInt8(b))
+    assert_equal(little_endian(Span(bytes)), UInt64(0x0807060504030201))
+    bytes[7] = 0xFF
+    assert_equal(little_endian(Span(bytes)), UInt64(0xFF07060504030201))
     var dice = SystemDice()
     _ = dice.draw()
-    var speaker = SystemSpeaker()
-    speaker.print_out("test_tree_verb: a line to stdout")
-    speaker.print_err("test_tree_verb: a line to stderr")
+    var dir = scratch("system_speaker")
+    var out_path = String(dir, "/stdout.txt")
+    var err_path = String(dir, "/stderr.txt")
+    with open(out_path, "w") as out_file:
+        with open(err_path, "w") as err_file:
+            var speaker = SystemSpeaker(FileDescriptor(out_file), FileDescriptor(err_file))
+            speaker.print_out("an id")
+            speaker.print_err("a report")
+            speaker.print_out("another id")
+    assert_equal(Path(out_path).read_text(), "an id\nanother id\n")
+    assert_equal(Path(err_path).read_text(), "a report\n")
 
 
 def main() raises:

@@ -48,11 +48,11 @@ from .tree_lock import (
     LAPSE_MS,
     LockKind,
     RENEW_MS,
+    _decimal,
+    _twenty_digits,
     counts,
-    decimal,
     lock_name,
     parse_lock,
-    twenty_digits,
 )
 
 comptime BUDGET_MS: UInt64 = 60_000
@@ -63,14 +63,14 @@ comptime LONGEST_WAIT_MS: UInt64 = 5_000
 """The longest wait before a request is tried again."""
 
 
-def saturating_add(a: UInt64, b: UInt64) -> UInt64:
+def _saturating_add(a: UInt64, b: UInt64) -> UInt64:
     """`a + b`, or the largest number when that is past 64 bits."""
     if a > UInt64.MAX - b:
         return UInt64.MAX
     return a + b
 
 
-def saturating_sub(a: UInt64, b: UInt64) -> UInt64:
+def _saturating_sub(a: UInt64, b: UInt64) -> UInt64:
     """`a - b`, or 0 when `b` is larger."""
     if b > a:
         return 0
@@ -89,7 +89,7 @@ struct Expiry(Copyable, Movable):
         """The root's name: `never`, or twenty digits."""
         if self.never:
             return String("never")
-        return twenty_digits(self.at)
+        return _twenty_digits(self.at)
 
 
 def root_expiry(name: String) -> Optional[UInt64]:
@@ -102,7 +102,7 @@ def root_expiry(name: String) -> Optional[UInt64]:
     for b in name.as_bytes():
         if b < 48 or b > 57:
             return None
-    return decimal(name)
+    return _decimal(name)
 
 
 @fieldwise_init
@@ -137,7 +137,7 @@ struct Tries(Movable):
         var now = ticks.now_ms()
         if not self.first:
             self.first = now
-        var left = saturating_sub(BUDGET_MS, saturating_sub(now, self.first.value()))
+        var left = _saturating_sub(BUDGET_MS, _saturating_sub(now, self.first.value()))
         if left == 0:
             raise Error(String(self.key, ": ", answer_text(said), ", and so for ", BUDGET_MS // 1000, " s of tries"))
         ticks.sleep_ms(min(self.wait, left))
@@ -228,7 +228,7 @@ struct Put[S: TreeStore, T: Ticks, D: Dice, P: Speaker](Movable):
             var expiry = Expiry(True, 0)
             if ttl_s:
                 var ms = ttl_s.value() * 1000 if ttl_s.value() <= UInt64.MAX // 1000 else UInt64.MAX
-                expiry = Expiry(False, saturating_add(self.ticks.now_ms(), ms))
+                expiry = Expiry(False, _saturating_add(self.ticks.now_ms(), ms))
             self._create_empty(String(self.prefix, "roots/", id, "/", expiry.name()))
             return Done(bytes, objects, expiry^)
 
@@ -382,7 +382,7 @@ struct Put[S: TreeStore, T: Ticks, D: Dice, P: Speaker](Movable):
 
     def _write_lock(mut self, now: UInt64) raises:
         """Writes a new lock of its own, lapsing half an hour from `now`."""
-        var key = String(self.prefix, "locks/", lock_name(self.kind, saturating_add(now, AHEAD_MS), self.dice.draw()))
+        var key = String(self.prefix, "locks/", lock_name(self.kind, _saturating_add(now, AHEAD_MS), self.dice.draw()))
         self._create_empty(key)
         self._keys.append(key^)
         self._last = now
@@ -409,7 +409,7 @@ struct Put[S: TreeStore, T: Ticks, D: Dice, P: Speaker](Movable):
         if not self._holding or self._lapsed or self._renewing:
             return
         var now = self.ticks.now_ms()
-        var since = saturating_sub(now, self._last)
+        var since = _saturating_sub(now, self._last)
         if since > LAPSE_MS:
             self._lapsed = True
             return
@@ -427,7 +427,7 @@ struct Put[S: TreeStore, T: Ticks, D: Dice, P: Speaker](Movable):
         """Whether the hold had lapsed; then the lock is taken again."""
         if not self._holding:
             return False
-        if saturating_sub(self.ticks.now_ms(), self._last) > LAPSE_MS:
+        if _saturating_sub(self.ticks.now_ms(), self._last) > LAPSE_MS:
             self._lapsed = True
         if not self._lapsed:
             return False

@@ -98,3 +98,222 @@ except e:
     said = String(e)
 assert_equal(said, '"7w" is not a time to live; use a number above 0 and s, m, h or d, as in 7d')
 ```
+
+## The parts of a put
+
+The walk's pieces. A path joins its folder with or without the folder's
+slash. A tree over the size its caller allows, an entry over its bound, and
+an entry a tree cannot hold are refused naming them. A file of no bytes
+never ends a pack. The Rust release's golden folder (`make_mixed`) has its
+golden id:
+
+<!-- mojo-hidden from std.testing import assert_equal, assert_false, assert_true -->
+```mojo
+from tierstore_trees import tree_from_folder, tree_within
+from tierstore_trees.folder_tree import bounded, ends_pack, join_path, special_kind
+from tierstore_trees.testing import fixture_bytes, make_mixed, scratch, write_file
+
+var root = scratch("readme_walk")
+var file = join_path(root, "data.bin")
+assert_equal(join_path(String(root, "/"), "data.bin"), file)
+write_file(file, fixture_bytes(1, 100), 0o644)
+assert_equal(tree_within(root, "cas/", 1 << 20).files, 1)
+var said = String()
+try:
+    _ = tree_within(root, "cas/", 10)
+except e:
+    said = String(e)
+assert_true(said.startswith("the tree's list would be "), said)
+try:
+    bounded("a/b", "name", 300, 255)
+except e:
+    said = String(e)
+assert_equal(said, "a/b: the name is 300 bytes, over 255")
+assert_equal(special_kind(0o010644), "a FIFO")
+assert_false(ends_pack("data.bin", 0))
+var mixed = scratch("readme_mixed")
+make_mixed(mixed, False)
+assert_equal(
+    tree_from_folder(mixed, ".tierstore/").id.hex(),
+    "b8790c8c832e922b24ba5bac77b9bd5e21419db14338044a3be46322056e11e5",
+)
+```
+
+What a put does with an answer of the store: 409, 5xx and no answer at all
+are tried again, and the rest are not; a refusal is said by its status. A
+root is named `never` or by twenty digits of milliseconds:
+
+<!-- mojo-hidden from std.testing import assert_equal, assert_false, assert_true -->
+```mojo
+from tierstore_trees.store import already_there, answer_text, store_status, tried_again
+from tierstore_trees.tree_put import root_expiry
+
+var busy = String("StoreError[TRANSPORT] PutObject s3://b/k status=503")
+assert_equal(store_status(busy), 503)
+assert_true(tried_again(busy))
+assert_equal(answer_text(busy), "store answered 503")
+assert_true(already_there("StoreError[ALREADY_EXISTS] PutObject s3://b/k status=412"))
+assert_false(tried_again("StoreError[PERMISSION_DENIED] PutObject s3://b/k status=403"))
+assert_equal(root_expiry("never").value(), UInt64.MAX)
+assert_equal(root_expiry("00000000000604800000").value(), UInt64(604_800_000))
+assert_false(root_expiry("0000000000060480000x"))
+```
+
+A lock is named by its kind, its expiry and a random number, and counts from
+an hour ahead of now to half an hour past it. A random number is 8 bytes
+read least significant first:
+
+<!-- mojo-hidden from std.testing import assert_equal, assert_false, assert_true -->
+```mojo
+from tierstore_trees import LockKind
+from tierstore_trees.seams import little_endian
+from tierstore_trees.tree_lock import counts, lock_name, parse_lock
+
+var name = lock_name(LockKind.PUT, 1_800_000, 1)
+assert_equal(name, "put-00000000000001800000-0000000000000001")
+var lock = parse_lock(name).value()
+assert_true(lock.kind == LockKind.PUT)
+assert_equal(lock.expiry, UInt64(1_800_000))
+assert_false(parse_lock("put-1-2"))
+assert_true(counts(1_800_000, 0))
+assert_false(counts(0, 1_800_001))
+var bytes = List[UInt8]()
+for b in range(1, 9):
+    bytes.append(UInt8(b))
+assert_equal(little_endian(Span(bytes)), UInt64(0x0807060504030201))
+```
+
+The command's pieces: a wildcard front is reached on loopback, a time is
+said in UTC to the second, and a tree over a `[trees]` limit is warned of
+on stderr before the put, which still sends it and prints the id:
+
+<!-- mojo-hidden from std.testing import assert_equal -->
+```mojo
+from tierstore_trees import CountingDice, Limits, LinesSpeaker, LockKind, MemoryStore, Put, VirtualTicks, finish_put
+from tierstore_trees import tree_from_folder
+from tierstore_trees.testing import scratch, write_file
+from tierstore_trees.tree_verb import loopback, passed, utc_seconds, warn_limits
+
+assert_equal(loopback("0.0.0.0:9300"), "127.0.0.1:9300")
+assert_equal(utc_seconds(1_797_661_815_000), "2026-12-19T06:30:15Z")
+var root = scratch("readme_limits")
+var data = List[UInt8]()
+for _ in range(8):
+    data.append(UInt8(97))
+write_file(String(root, "/a.txt"), data, 0o644)
+var tree = tree_from_folder(root, "cas/")
+var tight = Limits(1_000_000, 4096, 1_000_000, 1)
+var lines = passed(tree.list, tree.bytes, tight)
+assert_equal(len(lines), 1)
+assert_equal(
+    lines[0],
+    "the tree passes the [trees] limit trees.max_bytes = 1: its files are 8 bytes; a node that keeps that limit refuses to mount it",
+)
+var speaker = LinesSpeaker()
+var put = Put(MemoryStore(), VirtualTicks(0), CountingDice(1), speaker.copy(), "cas/", LockKind.PUT)
+warn_limits(put.speaker, tree, tight)
+assert_equal(finish_put(put, root, tree, None), 0)
+assert_equal(speaker.err_lines()[0], String("tierstore tree put: warning: ", lines[0]))
+assert_equal(speaker.out_lines()[0], tree.id.hex())
+```
+
+The node file gives the put its front, bucket, region, key file and folder
+(`cas/` when it names none), and `tree_main` is the command on this process
+(here only its help, which reads nothing):
+
+<!-- mojo-hidden from std.testing import assert_equal -->
+```mojo
+from tierstore_config import HostFacts
+from tierstore_config.host import effective_uid
+from tierstore_trees import read_node, tree_main
+from tierstore_trees.testing import scratch, write_file
+
+var dir = scratch("readme_node")
+var node = String(dir, "/node.toml")
+var text = String(
+    '[[interface]]\ntype = "s3"\nparams = { port = 9300 }\n\n[server]\nproxy_id = "node-1"\n',
+    'bucket = "tier-bucket"\naccess_key_file = "', dir, '/access.key"\n\n[local_cache]\npath = "',
+    dir, '/cache"\nbudget = "1GiB"\n\n[cold_store]\nkind = "s3"\nbucket = "build-cas"\n',
+    'endpoint = "http://127.0.0.1:8333"\ncredentials_file = "', dir, '/upstream.key"\n\n',
+    '[[policy]]\nprefix = ""\ncache = true\n',
+)
+var bytes = List[UInt8]()
+bytes.extend(Span(text.as_bytes()))
+write_file(node, bytes, 0o644)
+var read = read_node(node, HostFacts(euid=effective_uid(), memory_bytes=0))
+assert_equal(read.endpoint, "http://127.0.0.1:9300")
+assert_equal(read.bucket, "tier-bucket")
+assert_equal(read.prefix, "cas/")
+var argv = List[String]()
+argv.append("tierstore")
+argv.append("tree")
+argv.append("put")
+argv.append("--help")
+assert_equal(tree_main(argv), 0)
+```
+
+Two examples need a module of their own. A file is read in pieces and
+handed to a `Taker`; a file that is not the size its walk read has changed:
+
+```mojo module
+from std.testing import assert_equal
+
+from tierstore_trees.folder_tree import Taker, read_file
+from tierstore_trees.testing import fixture_bytes, scratch, write_file
+
+
+struct Counted(Movable, Taker):
+    var bytes: Int
+
+    def __init__(out self):
+        self.bytes = 0
+
+    def take(mut self, bytes: Span[UInt8, _]):
+        self.bytes += len(bytes)
+
+
+def main() raises:
+    var file = String(scratch("readme_read"), "/data.bin")
+    write_file(file, fixture_bytes(1, 100), 0o644)
+    var buffer = List[UInt8](length=16, fill=0)
+    var counted = Counted()
+    read_file(file, 100, buffer, counted)
+    assert_equal(counted.bytes, 100)
+    var said = String()
+    try:
+        read_file(file, 99, buffer, counted)
+    except e:
+        said = String(e)
+    assert_equal(said, String(file, ": changed while it was being read"))
+```
+
+`tree_main_with` runs the whole command on the connections, host, clock,
+dice and output it is given; a connector factory and the host are functions
+that capture nothing:
+
+```mojo module
+from std.testing import assert_equal, assert_true
+
+from http_core.transport.scripted import ScriptedConnector
+from tierstore_config import HostFacts
+from tierstore_trees import CountingDice, LinesSpeaker, VirtualTicks, tree_main_with
+
+
+def _no_connection() raises -> ScriptedConnector:
+    return ScriptedConnector()
+
+
+def _host() -> HostFacts:
+    return HostFacts(euid=0, memory_bytes=0)
+
+
+def main() raises:
+    var argv = List[String]()
+    argv.append("tierstore")
+    argv.append("tree")
+    argv.append("put")
+    argv.append("--help")
+    var speaker = LinesSpeaker()
+    assert_equal(tree_main_with(argv, _no_connection, _host, VirtualTicks(0), CountingDice(1), speaker.copy()), 0)
+    assert_true(speaker.out_lines()[0].startswith("Usage: tierstore tree put"))
+```

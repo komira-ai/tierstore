@@ -9,7 +9,8 @@
 #     added at each reading, stands for a put that takes long.
 #   - `SystemDice` draws 8 bytes of the system's entropy, read little-endian
 #     as the Rust release reads them; `CountingDice` counts up from a start.
-#   - `SystemSpeaker` prints to stdout and stderr as it goes; `LinesSpeaker`
+#   - `SystemSpeaker` prints to stdout and stderr (or two descriptors it is
+#     given) as it goes; `LinesSpeaker`
 #     keeps the lines, shared by its copies, so a test keeps one copy and
 #     hands the other to the put.
 # =============================================================================
@@ -99,10 +100,16 @@ struct SystemDice(Dice):
     def draw(mut self) raises -> UInt64:
         var bytes = List[UInt8](length=8, fill=0)
         system_entropy(Span(bytes))
-        var value = UInt64(0)
-        for i in range(8):
-            value |= UInt64(bytes[i]) << UInt64(8 * i)
-        return value
+        return little_endian(Span(bytes))
+
+
+def little_endian(bytes: Span[UInt8, _]) -> UInt64:
+    """The first 8 bytes of `bytes` (at least 8) as a number, the first byte
+    the least significant, as the Rust release reads its random bytes."""
+    var value = UInt64(0)
+    for i in range(8):
+        value |= UInt64(bytes[i]) << UInt64(8 * i)
+    return value
 
 
 struct CountingDice(Dice):
@@ -120,16 +127,25 @@ struct CountingDice(Dice):
 
 
 struct SystemSpeaker(Speaker):
-    """Prints each line as it comes."""
+    """Prints each line as it comes, to the process's stdout and stderr, or
+    to the two descriptors it is given."""
+
+    var stdout: FileDescriptor
+    var stderr: FileDescriptor
 
     def __init__(out self):
-        pass
+        self.stdout = FileDescriptor(1)
+        self.stderr = FileDescriptor(2)
+
+    def __init__(out self, stdout: FileDescriptor, stderr: FileDescriptor):
+        self.stdout = stdout
+        self.stderr = stderr
 
     def print_out(mut self, line: String):
-        print(line)
+        print(line, file=self.stdout, flush=True)
 
     def print_err(mut self, line: String):
-        print(line, file=FileDescriptor(2))
+        print(line, file=self.stderr, flush=True)
 
 
 struct _Lines(Movable):

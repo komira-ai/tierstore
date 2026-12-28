@@ -26,7 +26,7 @@ from crypto import Sha256
 from objectstore.refined_store import ChunkSource
 from tstr_codec import TreeDigest
 
-from .folder_tree import PlannedFile, PlannedObject, digest_of, join_path
+from .folder_tree import PlannedFile, PlannedObject, _digest_of, join_path
 
 
 @fieldwise_init
@@ -191,7 +191,7 @@ struct Body(ChunkSource, Movable):
         while True:
             if not self._open:
                 if self._next == len(self._files):
-                    if not (digest_of(self._whole) == self._sha256):
+                    if not (_digest_of(self._whole) == self._sha256):
                         return self._changed(self._disk(len(self._files) - 1))
                     return 0
                 var path = self._disk(self._next)
@@ -212,7 +212,7 @@ struct Body(ChunkSource, Movable):
             except e:
                 return self._fail(String(disk, ": cannot read: ", e))
             if self._left == 0:
-                if got > 0 or not (digest_of(self._file) == self._files[self._next].sha256):
+                if got > 0 or not (_digest_of(self._file) == self._files[self._next].sha256):
                     return self._changed(disk)
                 self._open = None
                 self._next += 1

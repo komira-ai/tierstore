@@ -186,7 +186,7 @@ struct FolderTree(Copyable, Movable):
         self.bytes = bytes
 
 
-def object_key(prefix: String, hex: String) -> String:
+def _object_key(prefix: String, hex: String) -> String:
     """The key of the object named `hex` in the folder `prefix`:
     `<prefix>l/<hex>`."""
     return String(prefix, "l/", hex)
@@ -213,7 +213,7 @@ def tree_from_folder(root: String, prefix: String) raises -> FolderTree:
 def tree_within(root: String, prefix: String, max: Int) raises -> FolderTree:
     """`tree_from_folder` with the bound `max` on the list and the
     manifest."""
-    var walked = walk(root)
+    var walked = _walk(root)
     var packer = _Packer(prefix)
     var places = List[_Place]()
     for i in range(len(walked.files)):
@@ -296,7 +296,7 @@ struct Walked(Movable):
         self.links = List[FoundLink]()
 
 
-def mode_of(bits: Int) -> UInt16:
+def _mode_of(bits: Int) -> UInt16:
     """The mode of a file whose permission bits are `bits`: 0755 if its owner
     may run it, else 0644."""
     if bits & 0o100 == 0:
@@ -329,7 +329,7 @@ def join_path(dir: String, name: String) -> String:
     return String(dir, "/", name)
 
 
-def bytes_before(a: String, b: String) -> Bool:
+def _bytes_before(a: String, b: String) -> Bool:
     """Whether `a` sorts before `b`, bytewise."""
     var x = a.as_bytes()
     var y = b.as_bytes()
@@ -376,7 +376,7 @@ def _special(disk: String) raises -> String:
     return special_kind(Int(lstat(disk).st_mode))
 
 
-def stable_order(keys: List[String]) -> List[Int]:
+def _stable_order(keys: List[String]) -> List[Int]:
     """The positions of `keys` in the order of the keys, bytewise, equal keys
     in their order in `keys` (a stable merge sort)."""
     var n = len(keys)
@@ -394,7 +394,7 @@ def stable_order(keys: List[String]) -> List[Int]:
             var j = mid
             var k = start
             while i < mid and j < end:
-                if bytes_before(keys[order[j]], keys[order[i]]):
+                if _bytes_before(keys[order[j]], keys[order[i]]):
                     scratch[k] = order[j]
                     j += 1
                 else:
@@ -421,14 +421,14 @@ def _sort_files(mut files: List[FoundFile]):
     var keys = List[String](capacity=len(files))
     for i in range(len(files)):
         keys.append(files[i].path.copy())
-    var order = stable_order(keys)
+    var order = _stable_order(keys)
     var sorted = List[FoundFile](capacity=len(files))
     for i in range(len(order)):
         sorted.append(files[order[i]].copy())
     files = sorted^
 
 
-def walk(root: String) raises -> Walked:
+def _walk(root: String) raises -> Walked:
     """Walks the folder `root` without following a link below it. Each
     folder's entries are taken in the order of their names, and the folders
     in the order of a stack, as the Rust release does, so the first entry
@@ -465,7 +465,7 @@ def walk(root: String) raises -> Walked:
                 pending.append(path^)
                 pending_disk.append(disk^)
             elif kind == FileKind.REGULAR:
-                walked.files.append(FoundFile(path^, disk^, mode_of(entry.stat.mode), UInt64(entry.stat.size)))
+                walked.files.append(FoundFile(path^, disk^, _mode_of(entry.stat.mode), UInt64(entry.stat.size)))
             elif kind == FileKind.SYMLINK:
                 var target = _target(disk)
                 walked.links.append(FoundLink(path^, target^))
@@ -509,7 +509,7 @@ def read_file[T: Taker](disk: String, size: UInt64, mut buffer: List[UInt8], mut
         raise Error(String(disk, ": changed while it was being read"))
 
 
-def digest_of(mut hasher: Sha256) -> TreeDigest:
+def _digest_of(mut hasher: Sha256) -> TreeDigest:
     """The SHA-256 a hasher has taken."""
     var out = List[UInt8](length=32, fill=0)
     hasher.finalize_into(Span(out))
@@ -643,7 +643,7 @@ struct _Packer(Movable):
             return self._whole(file)
         var hash = _Hash()
         read_file(file.disk, file.size, self.buffer, hash)
-        var sha256 = digest_of(hash.sha256)
+        var sha256 = _digest_of(hash.sha256)
         var hex = sha256.hex()
         var found = self.packed.get(hex)
         if found:
@@ -657,8 +657,8 @@ struct _Packer(Movable):
         in one read."""
         var taker = _HashCells()
         read_file(file.disk, file.size, self.buffer, taker)
-        var sha256 = digest_of(taker.sha256)
-        var key = object_key(self.prefix, sha256.hex())
+        var sha256 = _digest_of(taker.sha256)
+        var key = _object_key(self.prefix, sha256.hex())
         self.cells[key] = taker.cells.finish()
         var files = List[PlannedFile]()
         files.append(PlannedFile(file.path.copy(), file.size, sha256))
@@ -679,7 +679,7 @@ struct _Packer(Movable):
         var offset = open.cells.size()
         open.again = Sha256()
         read_file(file.disk, file.size, self.buffer, open)
-        if not (digest_of(open.again) == sha256):
+        if not (_digest_of(open.again) == sha256):
             raise Error(String(file.disk, ": changed while it was being read"))
         open.files.append(PlannedFile(file.path.copy(), file.size, sha256))
         self.open = open^
@@ -693,8 +693,8 @@ struct _Packer(Movable):
         if not self.open:
             return
         var open = self.open.take()
-        var sha256 = digest_of(open.sha256)
-        var key = object_key(self.prefix, sha256.hex())
+        var sha256 = _digest_of(open.sha256)
+        var key = _object_key(self.prefix, sha256.hex())
         var cells = open.cells.finish()
         var size = cells.size
         self.cells[key] = cells^
@@ -711,7 +711,7 @@ struct _Packer(Movable):
         var firsts = List[String](capacity=len(self.objects))
         for i in range(len(self.objects)):
             firsts.append(self.objects[i].files[0].path.copy())
-        var order = stable_order(firsts)
+        var order = _stable_order(firsts)
         var kept = List[PlannedObject]()
         var seen = Dict[String, Bool]()
         for i in range(len(order)):

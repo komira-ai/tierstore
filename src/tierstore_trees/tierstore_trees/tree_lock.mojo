@@ -90,14 +90,14 @@ def _padded(value: UInt64, width: Int, digits: String) -> String:
     return String(unsafe_from_utf8=Span(out))
 
 
-def twenty_digits(value: UInt64) -> String:
+def _twenty_digits(value: UInt64) -> String:
     """`value` in decimal, twenty digits."""
     return _padded(value, 20, "0123456789")
 
 
 def lock_name(kind: LockKind, expiry: UInt64, random: UInt64) -> String:
     """The name of a lock, below `<folder>locks/`."""
-    return String(kind.word(), "-", twenty_digits(expiry), "-", _padded(random, 16, "0123456789abcdef"))
+    return String(kind.word(), "-", _twenty_digits(expiry), "-", _padded(random, 16, "0123456789abcdef"))
 
 
 def _all_of(text: String, digits: String) -> Bool:
@@ -111,7 +111,7 @@ def _all_of(text: String, digits: String) -> Bool:
     return True
 
 
-def decimal(text: String) -> Optional[UInt64]:
+def _decimal(text: String) -> Optional[UInt64]:
     """Twenty decimal digits as a number, none past 64 bits."""
     var value = UInt64(0)
     for b in text.as_bytes():
@@ -141,7 +141,7 @@ def parse_lock(name: String) -> Optional[Lock]:
         return None
     if random.byte_length() != 16 or not _all_of(random, "0123456789abcdef"):
         return None
-    var time = decimal(expiry)
+    var time = _decimal(expiry)
     if not time:
         return None
     return Lock(kind, time.value())

@@ -45,7 +45,7 @@ comptime VERB = "tierstore tree put"
 comptime USAGE = "Usage: tierstore tree put [OPTIONS] <DIR>"
 
 
-def default_config() -> String:
+def _default_config() -> String:
     """The node file of a node installed on this system."""
     comptime if CompilationTarget.is_macos():
         return String("/usr/local/tierstore/etc/tierstore.toml")
@@ -130,14 +130,14 @@ struct PutArgs(Movable):
     var help: Bool
 
     def __init__(out self):
-        self.config = default_config()
+        self.config = _default_config()
         self.key_file = None
         self.ttl_s = None
         self.dir = String()
         self.help = False
 
 
-def parse_put_args(argv: List[String]) raises -> PutArgs:
+def _parse_put_args(argv: List[String]) raises -> PutArgs:
     """The arguments of `tierstore tree put ...`, `argv` from the program's
     name on; raises the usage error."""
     if len(argv) < 3:
@@ -376,7 +376,7 @@ def tree_main_with[
     `speaker`: the exit status."""
     var args: PutArgs
     try:
-        args = parse_put_args(argv)
+        args = _parse_put_args(argv)
     except e:
         speaker.print_err(String(e))
         speaker.print_err("")

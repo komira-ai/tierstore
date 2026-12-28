@@ -16,7 +16,7 @@ from std.collections import Dict, Optional
 
 from tstr_codec import TreeDigest
 
-from .folder_tree import bytes_before, stable_order
+from .folder_tree import _bytes_before, _stable_order
 from .store import Body, KeyPage, TreeStore
 
 
@@ -110,7 +110,7 @@ struct MemoryStore(Movable, TreeStore):
         for entry in self._objects.items():
             if entry.key.startswith(prefix):
                 found.append(entry.key.copy())
-        var order = stable_order(found)
+        var order = _stable_order(found)
         var out = List[String](capacity=len(found))
         for i in range(len(order)):
             out.append(found[order[i]].copy())
@@ -187,7 +187,7 @@ struct MemoryStore(Movable, TreeStore):
         var keys = List[String]()
         var more = False
         for key in all:
-            if after and not bytes_before(after.value(), key):
+            if after and not _bytes_before(after.value(), key):
                 continue
             if len(keys) == self.page_size:
                 more = True
