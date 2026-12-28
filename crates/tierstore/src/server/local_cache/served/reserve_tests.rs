@@ -14,7 +14,7 @@
 )]
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 
 use tierstore_entry::inproc::{FDS_PER_ENTRY, open_charge};
 use tierstore_fetch_api::entry::{Entry as _, EntryError, EntrySpec, EntryStore as _};
@@ -540,18 +540,6 @@ async fn same_tree_second_mount_waits_on_the_opening_mutex_then_reuses_the_sessi
     assert_eq!(holders(&served, &b), vec![1, 1, 1]);
 }
 
-/// Pauses each mount `served` admits, before its opens, until the test sends on the sender: the
-/// flag is set once a mount is paused.
-fn paused(served: &Served) -> (Arc<AtomicBool>, mpsc::Sender<()>) {
-    let (asked, (go, wait)) = (Arc::new(AtomicBool::new(false)), mpsc::channel::<()>());
-    let (flag, wait) = (asked.clone(), Mutex::new(wait));
-    served.trees.jobs.pause_admitted(Arc::new(move || {
-        flag.store(true, Ordering::SeqCst);
-        let _ = crate::blocking::busy::parked(|| wait.lock().expect("the answer").recv());
-    }));
-    (asked, go)
-}
-
 /// Asserts that a second mount of a tree waits for the tree's opening until its own deadline at
 /// most: with the first mount held once admitted, before its opens, the second is refused at its
 /// deadline, naming the opening it waited for; the first, let go on, opens the tree. Catches an
@@ -560,7 +548,7 @@ fn paused(served: &Served) -> (Arc<AtomicBool>, mpsc::Sender<()>) {
 async fn a_second_mount_of_a_tree_waits_for_its_opening_until_its_deadline_at_most() {
     let manager = manager(100, 1024);
     let served = served("served-reserve-opening", &manager);
-    let (asked, go) = paused(&served);
+    let (asked, go) = served.paused();
     let a = tree("a", 2, "s", None);
     let first = mount(&served, &a);
     until("the mount was admitted", || asked.load(Ordering::SeqCst)).await;
@@ -592,7 +580,7 @@ async fn a_second_mount_of_a_tree_waits_for_its_opening_until_its_deadline_at_mo
 async fn no_open_pack_is_refused_unknown_pack_for_a_full_budget() {
     let manager = manager(3 * PER_PACK + 3 * FDS_PER_ENTRY + 1, 1024);
     let served = served("served-reserve-full", &manager);
-    let (asked, go) = paused(&served);
+    let (asked, go) = served.paused();
     let a = tree("a", 3, "s", None);
     let mounting = mount(&served, &a);
     until("the mount was admitted", || asked.load(Ordering::SeqCst)).await;
