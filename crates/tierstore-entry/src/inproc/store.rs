@@ -1,15 +1,18 @@
 //! [`InProcStore`]: the node cache's entries in process (5.6).
 //!
-//! **Locks.** As in the Linux store: the map of entries is locked while an entry is opened
-//! (making its directory, opening and locking its data file, replaying its journal) or removed
-//! (unlinking its files), while a holder attaches, and while a holder is dropped on the packs a
-//! caller names (`drop_holder_on`, which visits only those entries); never across a read, a
-//! write, a sync or a punch of a cell, and the read path never takes it (5.5). A let-go takes an
-//! entry out of the map under the lock and closes it (a fold of its journal: a snapshot written
-//! and synced, a rename, a directory sync) after the lock is released, so no open waits for a
-//! fold but an open of that same pack, which waits until the entry is closed and its data file
-//! unlocked. The order is: the map of entries, then the map of holders, then an entry's own
-//! locks.
+//! **Locks.** The map of entries is locked while an open looks the pack up, reserves its entry's
+//! charge and marks it opening, and again while it puts the entry in the map; never across the
+//! entry's file work (making its directory, opening and locking its data file, replaying its
+//! journal), which runs out of the lock with the pack marked opening, so the opens of different
+//! packs make their files at once and an open of the same pack waits for the mark
+//! (`store_open.rs`). It is locked while a closed entry is removed (unlinking its files), while a
+//! holder attaches, and while a holder is dropped on the packs a caller names (`drop_holder_on`,
+//! which visits only those entries); never across a read, a write, a sync or a punch of a cell, and
+//! the read path never takes it (5.5). A let-go takes an entry out of the map under the lock and
+//! closes it (a fold of its journal: a snapshot written and synced, a rename, a directory sync)
+//! after the lock is released, so no open waits for a fold but an open of that same pack, which
+//! waits until the entry is closed and its data file unlocked. The order is: the map of entries,
+//! then the map of holders, then an entry's own locks.
 //!
 //! **Closed entries.** An entry a let-go or a drop takes out of the map keeps its files on the
 //! volume, so the store counts it closed (`closed.rs`), by the blocks of its files, until its
@@ -57,11 +60,11 @@ use tierstore_fetch_api::entry::{
 };
 use tierstore_fetch_api::holds::{Released, groups_bytes};
 use tierstore_fetch_api::ids::{HolderId, PackId, PackKey, PackRoot};
-use tierstore_fetch_api::page::{CounterRegion, StatePageLayout};
+use tierstore_fetch_api::page::CounterRegion;
 use tierstore_journal::{BootId, DirFiles, EntryFiles, FileKind};
-use tierstore_limits::{Charge, KindId, Lease, Manager, Owner, Reservation, Why};
+use tierstore_limits::{Charge, KindId, Lease, Manager, Reservation};
 
-use super::charge::{On, cost_of};
+use super::charge::On;
 use super::closed::{self, Closed};
 #[cfg(test)]
 use super::fold_hooks::{FoldHooks, Step};
@@ -70,16 +73,19 @@ use super::holes::REMOVAL_ORDER;
 use super::kind::{LET_GO_BATCH, OpenEntries};
 use super::pooled;
 use super::{InProcEntry, lock};
-use crate::layout::{StoreError, entry_dir, packs_dir, region_end, unlink};
+use crate::layout::{StoreError, packs_dir, region_end, unlink};
 
 // The charge of held groups; the holds of whole packs and the removal of closed entries that
-// keeps what a hold names; the bytes of the closed entries and the count of those left.
+// keeps what a hold names; the bytes of the closed entries and the count of those left; the open
+// of a pack, out of the map's lock.
 #[path = "store_charged.rs"]
 mod charged;
 #[path = "store_holds.rs"]
 mod holds;
 #[path = "store_left.rs"]
 mod left;
+#[path = "store_open.rs"]
+mod opening;
 
 pub use charged::{HeldNow, PackHold};
 
@@ -122,7 +128,7 @@ pub struct ClosedEntries {
 pub(super) struct Map {
     pub(super) entries: Mutex<Entries>,
     /// Notified each time a let-go has closed an entry and taken its pack out of
-    /// [`Entries::closing`].
+    /// [`Entries::closing`], and each time an open's mark leaves [`Entries::opening`].
     pub(super) closed: Condvar,
 }
 
@@ -138,6 +144,9 @@ pub(super) struct Entries {
     /// ([`InProcStore::count_left`]) takes the stem as the store's own, so an entry dropped and
     /// not counted yet is never counted as left.
     pub(super) closing: BTreeMap<PackId, PathBuf>,
+    /// The packs an open has marked and is making the files of, out of the map's lock
+    /// (`store_open.rs`): not in `open` yet, and never in `closing`.
+    opening: opening::Openings,
     /// The entries closed or left on the volume and not opened again ([`closed`]). A let-go
     /// counts its entry here after the entry is dropped and before its pack leaves `closing`, so
     /// the count sees the files as the volume has them once no descriptor is open, and an open
@@ -155,6 +164,7 @@ impl Entries {
         Self {
             open: BTreeMap::new(),
             closing: BTreeMap::new(),
+            opening: opening::Openings::default(),
             closed: Closed::new(manager),
             held: Held::default(),
             measured: charged::Measured::default(),
@@ -206,8 +216,8 @@ impl Limits {
 /// The open entries of a store against their bound ([`InProcStore::open_counts`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenCounts {
-    /// The entries whose data file is open now: those in the map, and those a let-go took out of
-    /// it and is still closing.
+    /// The entries whose data file is open now: those in the map, those a let-go took out of it
+    /// and is still closing, and those an open is making.
     pub open: usize,
     /// The most of them the budget of descriptors of the store's manager holds
     /// ([`entries_limit`](super::entries_limit)): the store has no bound of the count of its own.
@@ -308,7 +318,7 @@ impl InProcStore {
         let limit = super::entries_limit(self.limits());
         let map = self.map.lock();
         OpenCounts {
-            open: map.open.len() + map.closing.len(),
+            open: map.open.len() + map.closing.len() + map.opening.count(),
             limit,
             refused: self.refused.load(Ordering::Relaxed),
         }
@@ -392,12 +402,20 @@ impl InProcStore {
     }
 
     /// Closes every open entry ([`InProcEntry::close`]: a fold of its journal), as the process
-    /// does before it exits, once the closes of a let-go in flight have ended; the first error,
-    /// after every entry was tried. A store dropped without it is a process crash: the next open
-    /// replays the journals.
+    /// does before it exits, once the closes of a let-go in flight and the opens in flight have
+    /// ended (so an entry an open makes meanwhile is closed too); the first error, after every
+    /// entry was tried. A store dropped without it is a process crash: the next open replays the
+    /// journals.
     pub fn close(&self) -> Result<(), EntryError> {
-        let entries: Vec<Arc<InProcEntry>> =
-            self.lock_no_closing().open.values().cloned().collect();
+        let mut map = self.lock_no_closing();
+        while map.opening.count() > 0 {
+            #[cfg(test)]
+            self.hooks.saw_open(Step::CloseAwaitsOpens);
+            drop(self.wait_closed(map));
+            map = self.lock_no_closing();
+        }
+        let entries: Vec<Arc<InProcEntry>> = map.open.values().cloned().collect();
+        drop(map);
         let mut first = Ok(());
         for e in &entries {
             let closed = e.close();
@@ -675,108 +693,13 @@ impl Drop for Closing {
     }
 }
 
-impl InProcStore {
-    /// [`EntryStore::open`], or [`EntryStore::open_as`] with `pool` the owner of the holder's pool:
-    /// a new entry's charge is drawn from that pool if it covers it, once; a pack open already
-    /// gives back what the pool held for it (`pooled.rs`).
-    fn open_for(
-        &self,
-        spec: &EntrySpec,
-        mut pool: Option<Owner>,
-    ) -> Result<Arc<dyn Entry>, EntryError> {
-        let layout = StatePageLayout::for_pack(spec.size);
-        let manager = &self.limits.manager.0;
-        // The reservation a round of room-making gave, and whether one ran.
-        let (mut reserved, mut made_room) = (None, false);
-        let mut map = self.map.lock();
-        let (reservation, layout) = loop {
-            while map.closing.contains_key(&spec.pack) {
-                #[cfg(test)]
-                self.hooks.saw(Step::OpenWaits(spec.pack.clone()));
-                map = self.wait_closed(map);
-            }
-            if let Some(e) = map.open.get(&spec.pack) {
-                if e.size() != spec.size {
-                    return Err(EntryError::SizeMismatch {
-                        pack: spec.pack.clone(),
-                        size: spec.size,
-                        existing: e.size(),
-                    });
-                }
-                pooled::give_back(manager, pool, spec.size);
-                return Ok(e.clone());
-            }
-            let Some(layout) = layout else {
-                return Err(EntryError::TooLarge {
-                    pack: spec.pack.clone(),
-                    size: spec.size,
-                });
-            };
-            // A pack held by name at another size is refused before anything is reserved.
-            map.held.named.check(&spec.pack, spec.size)?;
-            let cost = cost_of(&layout);
-            // The pool is drawn on once: an open past it reserves as any other open does.
-            let over = match reserved
-                .take()
-                .or_else(|| pooled::draw(manager, pool.take(), &cost, &self.beyond_pool))
-                .map_or_else(|| manager.try_reserve_uncounted(&cost), Ok)
-            {
-                Ok(reservation) => break (reservation, layout),
-                Err(over) => over,
-            };
-            if made_room {
-                // A close in flight gives back its entry's charge when it ends.
-                if !map.closing.is_empty() {
-                    #[cfg(test)]
-                    self.hooks.saw(Step::AwaitsCloses);
-                    map = self.wait_closed(map);
-                    continue;
-                }
-                // Every entry holding the budget is in use: no room can be made. An entry still
-                // unused is one another let-go is taking, which room-making passes over.
-                if !map.open.values().any(unused) {
-                    self.refused.fetch_add(1, Ordering::Relaxed);
-                    manager.note_refusal(over.resource);
-                    return Err(EntryError::Budget {
-                        pack: spec.pack.clone(),
-                        refusal: Box::new(over.refusal(Why::Full)),
-                    });
-                }
-            }
-            // The manager calls back into the store's kind, which takes the map's lock.
-            drop(map);
-            #[cfg(test)]
-            self.hooks.saw(Step::MakesRoom(spec.pack.clone()));
-            reserved = manager.reserve_uncounted(&cost).ok();
-            made_room = true;
-            map = self.map.lock();
-        };
-        let (dir, stem) = entry_dir(&self.dir, &spec.pack);
-        let closed = dir.join(&stem);
-        let charge = |me: &Weak<InProcEntry>, charge, stamp| {
-            // The closed record's charge goes before the open entry's is made: the entry's files
-            // are never charged twice.
-            map.closed.forget(&closed);
-            self.limits.lease(reservation, me, charge, stamp)
-        };
-        #[cfg(test)]
-        self.hooks.before_open(&spec.pack);
-        let entry = InProcEntry::open(spec, layout, (&dir, &stem), self.boot, self.punch, charge)?;
-        let held = map.held.named.is_held(&spec.pack);
-        Self::put_open(&mut map, spec.pack.clone(), entry.clone());
-        if held {
-            // Its holds by name, counted by its closed entry, are counted by its cells now.
-            self.measure_packs(&mut map, [&spec.pack]);
-        }
-        Ok(entry)
-    }
-}
-
 impl EntryStore for InProcStore {
     /// An open of a pack a let-go is closing waits until it is closed ([`Entries::closing`]),
-    /// then opens it again. An open of a pack that is not open whose entry's charge does not fit
-    /// the budget makes room, waits for a close in flight, or is refused (module docs); one whose
-    /// charge fits waits for no let-go.
+    /// then opens it again; an open of a pack another open is making waits for that open
+    /// ([`Entries::opening`]), then gets its entry, or opens the pack itself if that open failed.
+    /// An open of a pack that is not open whose entry's charge does not fit the budget makes room,
+    /// waits for a close or an open in flight, or is refused (module docs); one whose charge fits
+    /// waits for no let-go.
     fn open(&self, spec: &EntrySpec) -> Result<Arc<dyn Entry>, EntryError> {
         self.open_for(spec, None)
     }

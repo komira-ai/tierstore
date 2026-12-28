@@ -2,7 +2,8 @@
 //! open is in its file work (held there by the store's test hooks), the map is free, the opens of
 //! other packs make their files at once, a second open of the same pack waits for the first and
 //! gets its entry, and a removal, a removal of closed entries, a count of the entries left, a hold,
-//! a holder's drop and a let-go each go on without it and leave the pack's entry whole.
+//! a holder's drop and a let-go each go on without it and leave the pack's entry whole; an open
+//! over the budget and a store's close wait for it.
 //!
 //! Every wait is an explicit step of the hooks or the end of a call on another thread: no test
 //! reads a clock or races an open.
@@ -22,11 +23,14 @@ use tierstore_fetch_api::entry::{Entry, EntryError, EntryStore};
 use tierstore_fetch_api::ids::{HolderId, PackId};
 use tierstore_fetch_api::page::CounterRegion;
 use tierstore_journal::FileKind;
+use tierstore_limits::Manager;
+use tierstore_limits::Resource::Descriptors;
 use tierstore_testkit::dir::TestDir;
 
+use super::charge_tests::charged;
 use super::{BOOT, MIB, cell_bytes, open, pack, publish, scratch, spec, state, store};
 use crate::inproc::fold_hooks::{Gate, Step};
-use crate::inproc::{ClosedEntries, InProcStore};
+use crate::inproc::{ClosedEntries, FDS_PER_ENTRY, InProcStore, cost};
 
 /// A store whose opens of the packs a test names are held in their file work until the test opens
 /// [`Held::gate`], and whose opens' steps come on [`Held::seen`].
@@ -121,7 +125,7 @@ fn the_opens_of_different_packs_make_their_files_at_once_out_of_the_map() {
         .collect();
     assert_eq!(
         started,
-        names[1..].iter().map(|name| pack(name)).collect(),
+        names[1..].iter().map(|name| pack(name)).collect::<BTreeSet<_>>(),
         "every other open is in its file work while the first is in its own"
     );
     assert!(h.store.map_is_free());
@@ -242,12 +246,12 @@ fn closed_one(s: &InProcStore, name: &str) {
 /// Asserts that while the open of a closed pack is held in its file work: a removal of the pack
 /// answers `false` at once (it is not open); a removal of closed entries removes another closed
 /// entry and keeps the pack's files; a let-go and a drop of the unused entries find nothing; an
-/// attach and a get find no entry; a hold of groups of the pack is kept by name, and refused at
-/// another size than the open's; a holder that held the pack by name and is dropped meanwhile
-/// holds nothing of the entry. Once the open is done: the entry has its committed cell (its files
-/// were kept), the hold of the holder still there and not the dropped one's, its closed record is
-/// forgotten (so the closed bytes are none) and one entry is open. Before, each of these calls
-/// waited for the open's file work.
+/// attach and a get find no entry; a hold of groups of the pack at another size than the open's is
+/// refused (before any hold by name could), and one at its size is kept by name; a holder that held
+/// the pack by name and is dropped meanwhile holds nothing of the entry. Once the open is done: the
+/// entry has its committed cell (its files were kept), the hold of the holder still there and not
+/// the dropped one's, its closed record is forgotten (so the closed bytes are none) and one entry
+/// is open. Before, each of these calls waited for the open's file work.
 #[test]
 fn calls_while_a_pack_opens_go_on_and_leave_its_entry_whole() {
     let dir = scratch("inproc-opening-races");
@@ -276,17 +280,18 @@ fn calls_while_a_pack_opens_go_on_and_leave_its_entry_whole() {
         s.attach(&pack("a"), HolderId(1), region),
         Err(EntryError::UnknownPack { .. })
     ));
-    assert_eq!(
-        s.hold_groups(HolderId(1), &spec("a", 2 * MIB), &[0])
-            .unwrap(),
-        1
-    );
+    // Refused by the open's size alone: no hold of the pack by name exists yet.
     match s.hold_groups(HolderId(2), &spec("a", MIB), &[0]) {
         Err(EntryError::SizeMismatch { size, existing, .. }) => {
             assert_eq!((size, existing), (MIB, 2 * MIB));
         }
         other => panic!("a hold at another size than the open's is refused, not {other:?}"),
     }
+    assert_eq!(
+        s.hold_groups(HolderId(1), &spec("a", 2 * MIB), &[0])
+            .unwrap(),
+        1
+    );
     assert_eq!(
         s.hold_groups(HolderId(3), &spec("a", 2 * MIB), &[0])
             .unwrap(),
@@ -341,5 +346,69 @@ fn a_count_of_the_entries_left_keeps_the_record_of_one_being_opened() {
     assert_eq!(
         state(&h.store.entry(&pack("a")).unwrap(), 0),
         CellState::Present
+    );
+}
+
+/// The store of a new scratch directory `name` whose manager's budget of descriptors holds one
+/// entry, and another store of the same directory, which has pack `a` open (its data file
+/// locked), so an open of `a` in the first fails.
+fn one_entry_and_a_held_elsewhere(name: &str) -> (TestDir, Arc<InProcStore>, InProcStore) {
+    let dir = scratch(name);
+    let m = Manager::builder()
+        .budget(Descriptors, FDS_PER_ENTRY, "test")
+        .build();
+    let s = Arc::new(charged(&dir, &m));
+    let other = store(&dir, Some(BOOT));
+    other.open(&spec("a", MIB)).unwrap();
+    (dir, s, other)
+}
+
+/// Asserts that an open whose entry's charge does not fit the budget, held by an open in flight
+/// (in its file work), and finding no entry to let go of, waits for that open (seen as a step)
+/// rather than being refused; once that open fails (another store has its data file locked) and
+/// gives its charge back, the waiting open gets its entry. Catches a refusal at the budget while
+/// an open in flight holds the charge it gives back on failure.
+#[test]
+fn an_open_over_the_budget_waits_for_an_open_in_flight_that_gives_its_charge_back() {
+    let (dir, s, other) = one_entry_and_a_held_elsewhere("inproc-opening-budget");
+    let h = Held::of(dir, s, &["a"]);
+    let first = h.open("a", MIB);
+    h.in_file_work("a");
+    let second = h.open("b", MIB);
+    assert_eq!(h.next(), Step::AwaitsOpen(pack("b")));
+    assert!(h.store.get(&pack("b")).is_none(), "not refused, not opened");
+    h.gate.open();
+    match first.join().unwrap() {
+        Err(EntryError::HeldByOtherProcess { pack: p }) => assert_eq!(p, pack("a")),
+        other => panic!("the first open fails, not {:?}", other.err()),
+    }
+    second.join().unwrap().unwrap();
+    assert_eq!(h.store.packs(), vec![pack("b")]);
+    assert_eq!(h.store.open_counts().refused, 0);
+    drop(other);
+}
+
+/// Asserts that a store's close, while an open is in its file work, waits for it (seen as a
+/// step) and then closes the entry it made too: the close folds that entry's journal. Catches a
+/// close that leaves an entry made by an open in flight unfolded.
+#[test]
+fn a_close_waits_for_an_open_in_flight_and_closes_its_entry() {
+    let h = Held::new("inproc-opening-close", &["a"]);
+    let opening = h.open("a", MIB);
+    h.in_file_work("a");
+    let closing = {
+        let s = Arc::clone(&h.store);
+        thread::spawn(move || {
+            let before = cost::costs();
+            s.close().map(|()| cost::costs().since(before).folds)
+        })
+    };
+    assert_eq!(h.next(), Step::CloseAwaitsOpens);
+    h.gate.open();
+    opening.join().unwrap().unwrap();
+    assert_eq!(
+        closing.join().unwrap().unwrap(),
+        1,
+        "the entry made is folded"
     );
 }

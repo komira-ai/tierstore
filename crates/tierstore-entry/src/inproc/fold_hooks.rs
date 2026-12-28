@@ -9,10 +9,10 @@
 //! request woken by the note would.
 //!
 //! And a watcher of their own ([`FoldHooks::watch_opens`]) sees each open start its entry's file
-//! work out of the map of entries ([`Step::Opens`]) and each open that waits for another open of
-//! its pack ([`Step::AwaitsOpen`]), and the hooks can hold the file work of the opens of chosen
-//! packs until a test opens a [`Gate`]: so a test runs other calls of the store while an open is in
-//! its file work.
+//! work out of the map of entries ([`Step::Opens`]), each open that waits for an open in flight
+//! ([`Step::AwaitsOpen`]) and a store's close that waits for them ([`Step::CloseAwaitsOpens`]), and
+//! the hooks can hold the file work of the opens of chosen packs until a test opens a [`Gate`]: so
+//! a test runs other calls of the store while an open is in its file work.
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,8 +31,11 @@ pub(crate) enum Step {
     OpenWaits(PackId),
     /// An open of `pack` starts its entry's file work, out of the map of entries.
     Opens(PackId),
-    /// An open of `pack` waits for another open of the same pack to end.
+    /// An open of `pack` waits for another open of the same pack to end, or, its entry's charge
+    /// over the budget once room was made, for any open in flight to end.
     AwaitsOpen(PackId),
+    /// The store's close waits for the opens in flight to end.
+    CloseAwaitsOpens,
     /// An open of `pack`, its entry's charge over the store's budget, starts a round of making
     /// room ([`Manager::reserve_uncounted`](tierstore_limits::Manager::reserve_uncounted)), with
     /// the map of entries unlocked.

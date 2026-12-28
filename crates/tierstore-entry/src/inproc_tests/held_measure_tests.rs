@@ -2,7 +2,7 @@
 //! holder's end and the open of a pack held by name measure the packs they change, and the
 //! evictor's measure (`measure_held`) measures every pack. A store just handed over to has many
 //! entries open and many packs held by name, by the mounts placed before it, while the fills of
-//! those mounts' packs open each pack's entry, one open at a time under the map's lock: a measure
+//! those mounts' packs open each pack's entry, each put in the map under the map's lock: a measure
 //! of every pack at each of those opens is a walk of the store per fill.
 //!
 //! Catches an open, a hold or a holder's end that looks at the packs it does not change; and a
