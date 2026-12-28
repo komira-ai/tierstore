@@ -142,6 +142,20 @@ def _credentials(flag: String, path: String, host: HostFacts) raises -> Key:
     return Key(flag, id^, secret^)
 
 
+def read_access_key(flag: String, path: String, host: HostFacts) raises -> Key:
+    """The id and the secret of the key file at `path`, which the setting or
+    flag `flag` names, to sign requests with: an access key in either form,
+    else a scoped key; for a file that is neither, the access key's
+    refusal."""
+    try:
+        return _credentials(flag, path, host)
+    except plain:
+        try:
+            return _scoped(flag, path, host)
+        except:
+            raise plain^
+
+
 def _check_credentials(flag: String, path: String, id: String, secret: String) raises:
     var plain = id.byte_length() > 0 and secret.byte_length() > 0
     for b in id.as_bytes():

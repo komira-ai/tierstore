@@ -70,3 +70,20 @@ assert_equal(
     "tierstore: this release checks a node file and serves none yet: give --check-config with --config\n",
 )
 ```
+
+`tree put` signs its requests with `read_access_key`: an access key in
+either form, else a scoped key. A file that is neither is refused in an
+access key's words, and one that cannot be read with the read's words:
+
+<!-- mojo-hidden from std.testing import assert_equal -->
+```mojo
+from tierstore_config import HostFacts
+from tierstore_config.keys import read_access_key
+
+var said = String()
+try:
+    _ = read_access_key("--key-file", "no-such.key", HostFacts(euid=0, memory_bytes=0))
+except e:
+    said = String(e)
+assert_equal(said, "--key-file no-such.key: No such file or directory (os error 2)")
+```

@@ -452,9 +452,11 @@ with generated pins files, and a buildrules `mojo_package` such as `src/json` lo
 target platform (`komira//tools/build/platforms:host`) differs from the one tierstore's Rust targets use
 (`buildrules//platforms:linux_x86_64`). Step T0 had to settle each point; the next paragraph says how.
 
-**What step T0 settled.** `toolchains/BUCK` calls `komira_toolchains(omit = ["proto", "rust"])` beside
+**What step T0 settled.** `toolchains/BUCK` calls `komira_toolchains(omit = ["proto"])` beside
 `rust_toolchains`, `mopm_toolchains` and `mojo_toolchains`, with komira's `mojo_pins.bzl` and `mopm_pins.bzl`
-(`:mojo_proto` builds its plugin with komira's own `:rust`, and nothing here generates Mojo from a `.proto`).
+(nothing here generates Mojo from a `.proto`). komira's Rust toolchain is named `:komira_rust` since
+komira-ai/komira#2747, so it stands beside buildrules' `:rust`; step T1 declares it, for the generator of
+`aws_s3`'s client that `objectstore_s3` needs.
 Every cell is configured for one platform, `tierstore//platforms:linux_x86_64`, which carries buildrules'
 constraints and the prelude's, and it is also the configuration of the one execution platform, so the Rust
 targets and the Mojo targets run on the same workers. `.buckconfig` aliases komira's `tests` cell to `komira`, as
