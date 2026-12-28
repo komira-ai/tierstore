@@ -125,7 +125,10 @@ fn the_opens_of_different_packs_make_their_files_at_once_out_of_the_map() {
         .collect();
     assert_eq!(
         started,
-        names[1..].iter().map(|name| pack(name)).collect::<BTreeSet<_>>(),
+        names[1..]
+            .iter()
+            .map(|name| pack(name))
+            .collect::<BTreeSet<_>>(),
         "every other open is in its file work while the first is in its own"
     );
     assert!(h.store.map_is_free());
