@@ -11,6 +11,7 @@ from std.os import getenv, makedirs, stat
 from std.testing import assert_equal, assert_false, assert_true
 
 from tierstore_config import CheckRun, HostFacts, RunFlags, Settings, check_config_run, load_config
+from tierstore_config.keys import read_access_key
 from std.os import symlink
 
 comptime GIB: UInt64 = 1 << 30
@@ -169,6 +170,7 @@ def _one(name: String, setting: String, text: String, line: String) raises:
     _key_refused(name, String(setting, ' = ["@/k.key"]\n'), files, texts, line)
 
 
+comptime JSON_TEXT = "not JSON of exactly access_key_id and secret_access_key, both non-empty strings"
 comptime S0 = "sssssssssssssssssssssss0"
 comptime S1 = "sssssssssssssssssssssss1"
 
@@ -341,6 +343,40 @@ def test_the_checks_after_the_load() raises:
     assert_equal(run.status, 0)
 
 
+def _key_said(path: String, host: HostFacts) -> String:
+    """The id and secret `read_access_key` reads, or its refusal."""
+    try:
+        var key = read_access_key("--key-file", path, host)
+        return String(key.id, " ", key.secret)
+    except e:
+        return String(e)
+
+
+def test_a_key_to_sign_with_is_an_access_key_or_a_scoped_key() raises:
+    """`tree put` signs with either form of an access key or with a scoped
+    key; a file that is neither is refused in the words of an access key, and
+    a file that cannot be read with the read's words."""
+    var dir = _node_dir("sign_with")
+    var host = _host(dir)
+    var lines = _key(dir, "lines.key", "AKIDLINES\n  secret-of-lines  \n")
+    assert_equal(_key_said(lines, host), "AKIDLINES secret-of-lines")
+    var json = _key(dir, "json.key", '{"access_key_id": "AKIDJSON", "secret_access_key": "secret-of-json"}')
+    assert_equal(_key_said(json, host), "AKIDJSON secret-of-json")
+    var scoped = _key(
+        dir,
+        "scoped.key",
+        String(
+            '{"access_key_id": "AKIDSCOPED", "secret_access_key": "', S0, '", "read_prefixes": ["cas/"], ',
+            '"write_prefixes": ["cas/"], "delete_prefixes": []}',
+        ),
+    )
+    assert_equal(_key_said(scoped, host), String("AKIDSCOPED ", S0))
+    var neither = _key(dir, "neither.key", '{"access_key_id": "AKIDNONE"}')
+    assert_equal(_key_said(neither, host), String("--key-file ", neither, ": ", JSON_TEXT))
+    var gone = String(dir, "/gone.key")
+    assert_equal(_key_said(gone, host), String("--key-file ", gone, ": No such file or directory (os error 2)"))
+
+
 def main() raises:
     test_a_key_file_must_be_the_owners_alone()
     test_the_two_forms_of_an_access_key()
@@ -349,3 +385,4 @@ def main() raises:
     test_the_ids_of_the_keys_are_distinct()
     test_a_secret_shorter_than_the_least_is_refused()
     test_the_checks_after_the_load()
+    test_a_key_to_sign_with_is_an_access_key_or_a_scoped_key()

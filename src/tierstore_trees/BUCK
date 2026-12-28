@@ -90,6 +90,7 @@ mojo_library(
         "tests/test_lock.mojo",
         "tests/test_modes_and_links.mojo",
         "tests/test_put_answers.mojo",
+        "tests/test_s3_store.mojo",
         "tests/test_second_put.mojo",
         "tests/test_tree_ids.mojo",
         "tests/test_tree_verb.mojo",

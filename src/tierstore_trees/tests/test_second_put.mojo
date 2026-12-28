@@ -42,10 +42,10 @@ def test_a_first_put_sends_every_byte_and_a_second_sends_nothing() raises:
     var speaker = LinesSpeaker()
     var put = Put(MemoryStore(), VirtualTicks(0), CountingDice(1), speaker, FOLDER, LockKind.PUT)
     assert_equal(finish_put(put, MODEL, tree, None), 0)
-    assert_equal(len(speaker.out()), 1)
-    assert_equal(speaker.out()[0], MODEL_ID)
+    assert_equal(len(speaker.out_lines()), 1)
+    assert_equal(speaker.out_lines()[0], MODEL_ID)
     assert_equal(
-        speaker.err()[len(speaker.err()) - 1],
+        speaker.err_lines()[len(speaker.err_lines()) - 1],
         "files 2, folders 1, bytes 84, packs 1, whole objects 0, uploaded 1212 bytes in 3 objects, kept until deleted",
     )
     var pack = tree.objects[0].key.copy()
@@ -60,10 +60,10 @@ def test_a_first_put_sends_every_byte_and_a_second_sends_nothing() raises:
 
     var before = len(put.store.log)
     assert_equal(finish_put(put, MODEL, tree, None), 0)
-    assert_equal(len(speaker.out()), 2)
-    assert_equal(speaker.out()[1], MODEL_ID)
+    assert_equal(len(speaker.out_lines()), 2)
+    assert_equal(speaker.out_lines()[1], MODEL_ID)
     assert_equal(
-        speaker.err()[len(speaker.err()) - 1],
+        speaker.err_lines()[len(speaker.err_lines()) - 1],
         "files 2, folders 1, bytes 84, packs 1, whole objects 0, uploaded 0 bytes in 0 objects, kept until deleted",
     )
     var creates = _creates(put.store.log, before)
@@ -84,7 +84,7 @@ def test_a_put_with_a_time_to_live_writes_its_root_and_says_until_when() raises:
     assert_equal(finish_put(put, MODEL, tree, None), 0)
     var before = len(put.store.log)
     assert_equal(finish_put(put, MODEL, tree, Optional[UInt64](7 * 86_400)), 0)
-    assert_true(speaker.err()[len(speaker.err()) - 1].endswith(", kept until 2026-12-19T06:30:15Z"))
+    assert_true(speaker.err_lines()[len(speaker.err_lines()) - 1].endswith(", kept until 2026-12-19T06:30:15Z"))
     var root = String(FOLDER, "roots/", MODEL_ID, "/00000001797661815000")
     assert_true(put.store.holds(root))
     var writes = List[String]()

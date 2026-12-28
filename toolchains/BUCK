@@ -11,13 +11,13 @@ load(":rust_pins.bzl", "EXTRA_RUST_VERSIONS")
 # Every Rust version buildrules pins, plus the ones buildrules-pins.toml adds (rust_pins.bzl, written by `buildrules sync`).
 rust_toolchains(extra = EXTRA_RUST_VERSIONS)
 
-# komira's Mojo toolchain (`:mojo`, which komira's mojo_library takes) and its C/C++ toolchain (`:cxx`, which a
-# library adopted from buildrules' `mojo_package`, such as komira//src/json:json, links with). Not its Rust
-# toolchain: `:rust` is buildrules' above, the one the Cargo workspace builds with. Not its Mojo proto toolchain,
-# whose plugin is built with komira's own `:rust`; no package here generates Mojo from a `.proto`.
+# komira's Mojo toolchain (`:mojo`, which komira's mojo_library takes), its C/C++ toolchain (`:cxx`, which a
+# library adopted from buildrules' `mojo_package`, such as komira//src/json:json, links with) and its Rust
+# toolchain, `:komira_rust`, with which komira builds the generator of aws_s3's client (komira//tools/build/
+# proto-codegen:aws-client-gen) for src/tierstore_trees; it stands beside `:rust`, buildrules' above, the one the
+# Cargo workspace builds with. Not its Mojo proto toolchain: no package here generates Mojo from a `.proto`.
 komira_toolchains(omit = [
     "proto",
-    "rust",
 ])
 
 # The toolchains of the komira libraries built with buildrules' `mojo_package` (komira//src/json): the pinned

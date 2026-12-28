@@ -94,7 +94,7 @@ def test_a_put_waits_while_a_collections_lock_counts() raises:
     var speaker = LinesSpeaker()
     var put = Put(store^, VirtualTicks(now), CountingDice(1), speaker, FOLDER, LockKind.PUT)
     _ = put.put(root, tree, None)
-    assert_equal(speaker.err()[0], "tierstore tree put: waiting for a collection")
+    assert_equal(speaker.err_lines()[0], "tierstore tree put: waiting for a collection")
     assert_equal(len(put.ticks.sleeps), 1)
     assert_equal(put.ticks.sleeps[0], UInt64(30_000 + 2))
     var mine = _verbs(put.store.log, "CREATE", String(FOLDER, "locks/put-"))
@@ -115,7 +115,7 @@ def test_a_lock_of_another_put_does_not_make_a_put_wait() raises:
     var put = Put(store^, VirtualTicks(0), CountingDice(1), speaker, FOLDER, LockKind.PUT)
     _ = put.put(root, tree, None)
     assert_equal(len(put.ticks.sleeps), 0)
-    assert_equal(len(speaker.err()), 0)
+    assert_equal(len(speaker.err_lines()), 0)
 
 
 def test_a_lock_the_store_may_not_delete_is_left_to_lapse() raises:

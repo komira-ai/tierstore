@@ -12,12 +12,11 @@
 # =============================================================================
 
 from std.collections import Optional
-from std.os import makedirs, stat
 from std.testing import assert_equal, assert_false, assert_true
 
 from http_core.transport.scripted import ScriptedConnector, ScriptedStream
-from libc.at_calls import at_cwd, fchmodat
 from tierstore_config import HostFacts
+from tierstore_config.host import effective_uid
 
 from tierstore_trees.folder_tree import tree_from_folder
 from tierstore_trees.memory_store import MemoryStore
@@ -35,6 +34,7 @@ from tierstore_trees.tree_verb import (
     tree_main,
     tree_main_with,
     utc_seconds,
+    warn_limits,
 )
 
 comptime MODEL = "crates/tierstore/examples/trees/model"
@@ -48,11 +48,9 @@ def _bytes(text: String) -> List[UInt8]:
     return out^
 
 
-def _host(dir: String) raises -> HostFacts:
+def _this_host() -> HostFacts:
     """This process as the host: the owner of the files it writes."""
-    var probe = String(dir, "/ids")
-    write_file(probe, List[UInt8](), 0o600)
-    return HostFacts(euid=UInt32(Int(stat(probe).st_uid)), memory_bytes=0)
+    return HostFacts(euid=effective_uid(), memory_bytes=0)
 
 
 def _node(dir: String, front: String, folder: String) raises -> String:
@@ -115,12 +113,12 @@ def _refused_403() raises -> ScriptedConnector:
     return ScriptedConnector.with_stream(ScriptedStream.from_read_script(answer^))
 
 
-def _run(argv: List[String], host: HostFacts) -> Tuple[Int, List[String], List[String]]:
+def _run(argv: List[String]) -> Tuple[Int, List[String], List[String]]:
     """`tree_main_with` of `argv` with no connection: its status, stdout and
     stderr lines."""
     var speaker = LinesSpeaker()
-    var code = tree_main_with(argv, _no_connection, VirtualTicks(0), CountingDice(1), speaker, host)
-    return (code, speaker.out(), speaker.err())
+    var code = tree_main_with(argv, _no_connection, _this_host, VirtualTicks(0), CountingDice(1), speaker)
+    return (code, speaker.out_lines(), speaker.err_lines())
 
 
 def test_a_time_to_live_is_a_number_and_a_unit() raises:
@@ -155,27 +153,26 @@ def test_the_command_line_is_checked_before_anything_is_read() raises:
     and a folder that is not there exit 1 naming them; `tree_main` runs the
     same checks on this process."""
     var dir = scratch("verb_args")
-    var host = _host(dir)
     var node = _node(dir, 'addresses = ["127.0.0.1:9300"]', FOLDER)
-    var help = _run(_argv("put", "--help"), host)
+    var help = _run(_argv("put", "--help"))
     assert_equal(help[0], 0)
     assert_true(help[1][0].startswith("Usage: tierstore tree put"))
-    var ttl = _run(_argv("put", "--config", node, "--ttl", "0d", MODEL), host)
+    var ttl = _run(_argv("put", "--config", node, "--ttl", "0d", MODEL))
     assert_equal(ttl[0], 2)
     assert_true(ttl[2][0].startswith("error: invalid value '0d' for '--ttl <DURATION>': "), ttl[2][0])
-    assert_equal(_run(_argv("put", "--config", node), host)[0], 2)
-    assert_equal(_run(_argv("put", "--config", node, "--fast", MODEL), host)[0], 2)
-    assert_equal(_run(_argv("put", "--config", node, MODEL, MODEL), host)[0], 2)
-    assert_equal(_run(_argv("put", "--config"), host)[0], 2)
-    assert_equal(_run(_argv("send", MODEL), host)[0], 2)
-    assert_equal(_run(_argv(), host)[0], 2)
+    assert_equal(_run(_argv("put", "--config", node))[0], 2)
+    assert_equal(_run(_argv("put", "--config", node, "--fast", MODEL))[0], 2)
+    assert_equal(_run(_argv("put", "--config", node, MODEL, MODEL))[0], 2)
+    assert_equal(_run(_argv("put", "--config"))[0], 2)
+    assert_equal(_run(_argv("send", MODEL))[0], 2)
+    assert_equal(_run(_argv())[0], 2)
     var missing = String(dir, "/no.key")
-    var key = _run(_argv("put", "--config", node, "--key-file", missing, MODEL), host)
+    var key = _run(_argv("put", "--config", node, "--key-file", missing, MODEL))
     assert_equal(key[0], 1)
     assert_true(key[2][0].startswith(String("tierstore tree put: --key-file ", missing, ": ")), key[2][0])
     assert_equal(len(key[1]), 0)
     var gone = String(dir, "/gone")
-    var folder = _run(_argv("put", "--config=" + node, gone), host)
+    var folder = _run(_argv("put", "--config=" + node, gone))
     assert_equal(folder[0], 1)
     assert_true(folder[2][0].startswith(String("tierstore tree put: ", gone, ": cannot read: ")), folder[2][0])
     assert_equal(tree_main(_argv("put")), 2)
@@ -186,16 +183,15 @@ def test_a_key_that_may_not_write_the_folder_fails_with_403_naming_the_lock() ra
     the first request, is answered 403, so the put exits 1 naming the lock
     key and prints no id."""
     var dir = scratch("verb_403")
-    var host = _host(dir)
     var node = _node(dir, "port = 9300", FOLDER)
     var speaker = LinesSpeaker()
     var code = tree_main_with(
-        _argv("put", "--config", node, MODEL), _refused_403, VirtualTicks(0), CountingDice(1), speaker, host
+        _argv("put", "--config", node, MODEL), _refused_403, _this_host, VirtualTicks(0), CountingDice(1), speaker
     )
     assert_equal(code, 1)
-    assert_equal(len(speaker.out()), 0)
+    assert_equal(len(speaker.out_lines()), 0)
     var lock = String(FOLDER, "locks/put-00000000000001800000-0000000000000001")
-    assert_true(speaker.err()[0].startswith(String("tierstore tree put: ", lock, ": store answered 403")), speaker.err()[0])
+    assert_true(speaker.err_lines()[0].startswith(String("tierstore tree put: ", lock, ": store answered 403")), speaker.err_lines()[0])
 
 
 def test_a_node_file_gives_its_front_its_folder_and_its_key() raises:
@@ -204,20 +200,19 @@ def test_a_node_file_gives_its_front_its_folder_and_its_key() raises:
     folder (`cas/` when none is set); a file with no S3 front and a file
     that is not there are refused naming the file."""
     var dir = scratch("verb_node")
-    var host = _host(dir)
-    var named = read_node(_node(dir, 'addresses = ["127.0.0.1:9302", "127.0.0.1:9303"]', FOLDER), host)
+    var named = read_node(_node(dir, 'addresses = ["127.0.0.1:9302", "127.0.0.1:9303"]', FOLDER), _this_host())
     assert_equal(named.endpoint, "http://127.0.0.1:9302")
     assert_equal(named.bucket, "tier-bucket")
     assert_equal(named.region, "us-east-1")
     assert_equal(named.key_file, String(dir, "/access.key"))
     assert_equal(named.prefix, FOLDER)
-    var wildcard = read_node(_node(dir, "port = 9300", ""), host)
+    var wildcard = read_node(_node(dir, "port = 9300", ""), _this_host())
     assert_equal(wildcard.endpoint, "http://127.0.0.1:9300")
     assert_equal(wildcard.prefix, "cas/")
     var gone = String(dir, "/gone.toml")
     var said = String("read")
     try:
-        _ = read_node(gone, host)
+        _ = read_node(gone, _this_host())
     except e:
         said = String(e)
     assert_true(gone in said, said)
@@ -248,7 +243,7 @@ def test_every_limit_of_trees_is_named_when_a_tree_passes_it() raises:
     stderr first and still succeeds."""
     var tree = tree_from_folder(MODEL, FOLDER)
     var tight = Limits(1, 1, 1, 1)
-    var lines = passed(Span(tree.list), tree.bytes, tight)
+    var lines = passed(tree.list, tree.bytes, tight)
     assert_equal(len(lines), 4)
     assert_true(lines[0].startswith("the tree passes the [trees] limit trees.max_entries = 1: "), lines[0])
     assert_true(lines[1].startswith("the tree passes the [trees] limit trees.max_depth = 1: "), lines[1])
@@ -259,14 +254,15 @@ def test_every_limit_of_trees_is_named_when_a_tree_passes_it() raises:
     )
     for i in range(3):
         assert_true(lines[i].endswith("; a node that keeps that limit refuses to mount it"), lines[i])
-    assert_equal(len(passed(Span(tree.list), tree.bytes, Limits.defaults())), 0)
+    assert_equal(len(passed(tree.list, tree.bytes, Limits.defaults())), 0)
 
     var speaker = LinesSpeaker()
     var put = Put(MemoryStore(), VirtualTicks(0), CountingDice(1), speaker, FOLDER, LockKind.PUT)
-    assert_equal(finish_put(put, MODEL, tree, None, Limits(1, 4096, 1_000_000, 32 << 30)), 0)
-    assert_equal(len(speaker.err()), 2)
-    assert_true(speaker.err()[0].startswith("tierstore tree put: warning: the tree passes the [trees] limit trees.max_entries = 1: "))
-    assert_equal(len(speaker.out()), 1)
+    warn_limits(put.speaker, tree, Limits(1, 4096, 1_000_000, 32 << 30))
+    assert_equal(finish_put(put, MODEL, tree, None), 0)
+    assert_equal(len(speaker.err_lines()), 2)
+    assert_true(speaker.err_lines()[0].startswith("tierstore tree put: warning: the tree passes the [trees] limit trees.max_entries = 1: "))
+    assert_equal(len(speaker.out_lines()), 1)
 
 
 def test_a_put_that_fails_says_why_and_exits_1() raises:
@@ -278,9 +274,9 @@ def test_a_put_that_fails_says_why_and_exits_1() raises:
     var speaker = LinesSpeaker()
     var put = Put(store^, VirtualTicks(0), CountingDice(1), speaker, FOLDER, LockKind.PUT)
     assert_equal(finish_put(put, MODEL, tree, None), 1)
-    assert_equal(len(speaker.out()), 0)
-    assert_equal(len(speaker.err()), 1)
-    assert_true(speaker.err()[0].startswith(String("tierstore tree put: ", FOLDER, "locks/put-")), speaker.err()[0])
+    assert_equal(len(speaker.out_lines()), 0)
+    assert_equal(len(speaker.err_lines()), 1)
+    assert_true(speaker.err_lines()[0].startswith(String("tierstore tree put: ", FOLDER, "locks/put-")), speaker.err_lines()[0])
 
 
 def main() raises:
