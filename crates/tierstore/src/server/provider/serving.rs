@@ -47,7 +47,7 @@ use objstore_s3::s3::RequestClass;
 use tierstore_list::TreeListL2;
 
 use super::names::SourceId;
-use super::prepare::{Job, read_sidecar};
+use super::prepare::{Job, gone, read_sidecar};
 use super::sources::{Shared, Stage};
 use crate::server::local_cache::Unavailable;
 use crate::server::local_cache::served::{Rebuilding, ServeError, ServedTrees};
@@ -103,9 +103,17 @@ fn mounted_unopened(why: &ServeError) -> Mounted {
 /// the list kept if the tree is served. With `lazy` (`trees.prepare_prefetch = "none"`) no session
 /// is opened and nothing is ensured.
 ///
+/// A release of the source ends the opening of the session at once. The release forgot the
+/// source in the read path, and with it, once no other source holds the tree, the tree's list,
+/// which the mount protocol server reads at each pack's open: an open that went on would have
+/// its packs refused as packs the server does not know (`UnknownPack`). Dropping the open lets go
+/// of what it holds (its admission, its holds, its client, whose lifeline then hangs up) and of
+/// the tree's opening, which another source of the tree may wait for.
+///
 /// # Errors
-/// `Failed` when the tree's list is not an image of the tree; `Unmade` when the session could not
-/// be opened otherwise (module docs). The read path then forgets the source.
+/// `Released` when the source is released while the session opens; `Failed` when the tree's list
+/// is not an image of the tree; `Unmade` when the session could not be opened otherwise (module
+/// docs). The caller forgets the source in the read path if it is still the preparation's.
 pub(super) async fn serve(
     shared: &Shared,
     job: &Job,
@@ -120,7 +128,13 @@ pub(super) async fn serve(
     if lazy {
         return Ok(Some(list));
     }
-    match served.open_for(&job.digest, Some(&path)).await {
+    let mut stage = job.stage.subscribe();
+    let opened = tokio::select! {
+        biased;
+        () = gone(&mut stage) => return Err(Stage::Released),
+        opened = served.open_for(&job.digest, Some(&path)) => opened,
+    };
+    match opened {
         Ok(session) => {
             let ensures = served.prepare(&job.digest, &session);
             tracing::info!(
@@ -130,10 +144,7 @@ pub(super) async fn serve(
             );
             Ok(Some(list))
         }
-        Err(why) => {
-            served.release(&path);
-            Err(unopened(&why))
-        }
+        Err(why) => Err(unopened(&why)),
     }
 }
 
