@@ -299,8 +299,6 @@ pub(super) struct Trace {
     pub(super) promote_round: Option<Hook>,
     /// In `hold`, after each tick of the loop.
     pub(super) after_tick: Option<Hook>,
-    /// In `hold`, once the loop was halted, before the last write of the saved index.
-    pub(super) at_halt: Option<Hook>,
     /// In a read that found the file of an entry gone or short, before it drops the entry.
     pub(super) before_lost_drop: Option<Hook>,
 }
@@ -631,15 +629,6 @@ impl Inner {
         }
     }
 
-    /// Makes the call a test set for the halt of the loop, if there is one.
-    #[cfg(test)]
-    fn trace_at_halt(&self) {
-        let hook = locked(&self.hold.trace).at_halt.clone();
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-
     /// Makes the call a test set before the drop of an entry whose file a read found gone or short,
     /// if there is one.
     #[cfg(test)]
@@ -754,8 +743,6 @@ impl LocalCache {
             #[cfg(test)]
             self.inner.trace_after_tick();
         }
-        #[cfg(test)]
-        self.inner.trace_at_halt();
         // Halted: the cache gives up the lock, and the next holder reads the index.
         self.inner.save_index(true);
     }
