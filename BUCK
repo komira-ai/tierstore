@@ -85,6 +85,7 @@ filegroup(
     srcs = [
         "//src/tierstore_cache:tierstore_cache",
         "//src/tierstore_config:tierstore_config",
+        "//src/tierstore_trees:tierstore_trees",
     ],
 )
 

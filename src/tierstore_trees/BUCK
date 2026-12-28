@@ -1,0 +1,98 @@
+load("@komira//tools/build/mojo:defs.bzl", "mojo_library")
+
+# The trees of the Mojo tierstore (docs/design/mojo-tierstore.md, section 2.3): `tierstore tree put <dir>`
+# (step T1). folder_tree.mojo makes the tree of a folder, its list, id, manifest and objects, on komira's
+# `tstree_codec`, `tstr_codec`, `libc` and `crypto`; store.mojo is what a put asks of the store, s3_store.mojo
+# that over komira's `objectstore_s3` and memory_store.mojo that in memory, for the tests; tree_lock.mojo and
+# tree_put.mojo are the put lock and the put; tree_verb.mojo is the command, which reads the node file with
+# src/tierstore_config; seams.mojo is the clock, the dice and the output the put runs on, and testing.mojo the
+# folders the tests make.
+#
+# `buck2 build //src/tierstore_trees:tierstore_trees` runs every test of `test_srcs` and the examples of
+# README.md, and makes the package only once they all pass.
+mojo_library(
+    name = "tierstore_trees",
+    srcs = glob(["tierstore_trees/*.mojo"]),
+    # Nothing publishes this package: it is built into the tierstore binary of this repository.
+    conda = False,
+    # The full closure (rule M11): objectstore_s3's is most of this list (aws_s3, aws_core, http_client,
+    # http_core, net, objectstore, fs, async_rt and theirs); tierstore_config adds toml, json, proto_codec and
+    # protobuf; the tree codecs add tstr_codec and tstree_codec.
+    deps = [
+        "//src/tierstore_config:tierstore_config",
+        "komira//src/arrow:arrow",
+        "komira//src/arrow_ipc:arrow_ipc",
+        "komira//src/async_api:async_api",
+        "komira//src/async_rt:async_rt",
+        "komira//src/atomic_alias:atomic_alias",
+        "komira//src/aws_core:aws_core",
+        "komira//src/aws_s3:aws_s3",
+        "komira//src/awslc:awslc",
+        "komira//src/byte_buffer:byte_buffer",
+        "komira//src/clock:clock",
+        "komira//src/column_kernels:column_kernels",
+        "komira//src/compression:compression",
+        "komira//src/containers:containers",
+        "komira//src/counters:counters",
+        "komira//src/crypto:crypto",
+        "komira//src/dynamic_filter:dynamic_filter",
+        "komira//src/encoding:encoding",
+        "komira//src/fork_join:fork_join",
+        "komira//src/fs:fs",
+        "komira//src/hashing:hashing",
+        "komira//src/host_probe:host_probe",
+        "komira//src/http_client:http_client",
+        "komira//src/http_core:http_core",
+        "komira//src/join_assembly:join_assembly",
+        "komira//src/json:json",
+        "komira//src/libc:libc",
+        "komira//src/log:log",
+        "komira//src/lz4:lz4",
+        "komira//src/metrics:metrics",
+        "komira//src/name_registry:name_registry",
+        "komira//src/net:net",
+        "komira//src/objectstore:objectstore",
+        "komira//src/objectstore_s3:objectstore_s3",
+        "komira//src/plan_expr:plan_expr",
+        "komira//src/plan_ir:plan_ir",
+        "komira//src/plan_stats:plan_stats",
+        "komira//src/proto_codec:proto_codec",
+        "komira//src/protobuf:protobuf",
+        "komira//src/retry:retry",
+        "komira//src/scalar_arithmetic:scalar_arithmetic",
+        "komira//src/scan_source:scan_source",
+        "komira//src/simd_ops:simd_ops",
+        "komira//src/spsc_ring:spsc_ring",
+        "komira//src/sync:sync",
+        "komira//src/toml:toml",
+        "komira//src/trace:trace",
+        "komira//src/tstr_codec:tstr_codec",
+        "komira//src/tstree_codec:tstree_codec",
+        "komira//src/xml:xml",
+        "komira//src/zlib:zlib",
+        "komira//tools/build/mojo/runtime_paths:runtime_paths",
+    ],
+    test_data = {
+        # The folder `model` of the Rust docs (crates/tierstore/docs/trees.md), whose id they print: both
+        # releases give it the same id.
+        "tests/test_second_put.mojo": {
+            "crates/tierstore/examples/trees": "//crates/tierstore:examples/trees",
+        },
+        "tests/test_tree_ids.mojo": {
+            "crates/tierstore/examples/trees": "//crates/tierstore:examples/trees",
+        },
+        "tests/test_tree_verb.mojo": {
+            "crates/tierstore/examples/trees": "//crates/tierstore:examples/trees",
+        },
+    },
+    test_srcs = [
+        "tests/test_bad_names.mojo",
+        "tests/test_lock.mojo",
+        "tests/test_modes_and_links.mojo",
+        "tests/test_put_answers.mojo",
+        "tests/test_second_put.mojo",
+        "tests/test_tree_ids.mojo",
+        "tests/test_tree_verb.mojo",
+    ],
+    visibility = ["PUBLIC"],
+)
