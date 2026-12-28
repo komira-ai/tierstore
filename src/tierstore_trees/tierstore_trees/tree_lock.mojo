@@ -70,7 +70,7 @@ struct LockKind(Equatable, ImplicitlyCopyable, Movable):
 
 
 @fieldwise_init
-struct Lock(Copyable, Movable):
+struct Lock(ImplicitlyCopyable, Movable):
     """What a lock's name says: its kind and its time."""
 
     var kind: LockKind

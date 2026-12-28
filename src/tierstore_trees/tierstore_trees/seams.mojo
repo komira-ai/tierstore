@@ -22,7 +22,7 @@ from clock import now_unix_ms
 from crypto import system_entropy
 
 
-trait Ticks(Movable):
+trait Ticks(Deinitable, Movable):
     """The clock of a put."""
 
     def now_ms(mut self) -> UInt64:
@@ -34,7 +34,7 @@ trait Ticks(Movable):
         ...
 
 
-trait Dice(Movable):
+trait Dice(Deinitable, Movable):
     """The random numbers of a put: the random part of a lock's name and the
     wait while another's lock counts."""
 
@@ -43,7 +43,7 @@ trait Dice(Movable):
         ...
 
 
-trait Speaker(Copyable, Movable):
+trait Speaker(Copyable, Deinitable, Movable):
     """Where the lines of the command go."""
 
     def print_out(mut self, line: String):

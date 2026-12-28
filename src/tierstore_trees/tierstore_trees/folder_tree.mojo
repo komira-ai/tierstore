@@ -38,6 +38,7 @@
 # =============================================================================
 
 from std.collections import Dict, Optional
+from std.builtin.swap import swap
 from std.io import FileDescriptor
 from std.os import lstat, stat
 
@@ -257,7 +258,9 @@ def tree_within(root: String, prefix: String, max: Int) raises -> FolderTree:
     var bytes = UInt64(0)
     for i in range(len(walked.files)):
         bytes += walked.files[i].size
-    return FolderTree(list^, id, manifest^, packer.objects^, len(walked.files), len(walked.dirs), bytes)
+    var objects = List[PlannedObject]()
+    swap(objects, packer.objects)
+    return FolderTree(list^, id, manifest^, objects^, len(walked.files), len(walked.dirs), bytes)
 
 
 def _within(what: String, size: Int, max: Int) raises:
@@ -709,7 +712,9 @@ struct _Packer(Movable):
         var size = cells.size
         self.cells[key] = cells^
         self.pack_keys.append(key.copy())
-        self.objects.append(PlannedObject(key^, sha256, size, ObjectKind.PACK, open.files^))
+        var files = List[PlannedFile]()
+        swap(files, open.files)
+        self.objects.append(PlannedObject(key^, sha256, size, ObjectKind.PACK, files^))
 
     def finish(mut self):
         """Ends the last pack, puts the objects in the order of their first

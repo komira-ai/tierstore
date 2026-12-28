@@ -40,7 +40,7 @@ def test_a_first_put_sends_every_byte_and_a_second_sends_nothing() raises:
     lock and the root, which is there already."""
     var tree = tree_from_folder(MODEL, FOLDER)
     var speaker = LinesSpeaker()
-    var put = Put(MemoryStore(), VirtualTicks(0), CountingDice(1), speaker, FOLDER, LockKind.PUT)
+    var put = Put(MemoryStore(), VirtualTicks(0), CountingDice(1), speaker.copy(), FOLDER, LockKind.PUT)
     assert_equal(finish_put(put, MODEL, tree, None), 0)
     assert_equal(len(speaker.out_lines()), 1)
     assert_equal(speaker.out_lines()[0], MODEL_ID)
@@ -80,7 +80,7 @@ def test_a_put_with_a_time_to_live_writes_its_root_and_says_until_when() raises:
     else."""
     var tree = tree_from_folder(MODEL, FOLDER)
     var speaker = LinesSpeaker()
-    var put = Put(MemoryStore(), VirtualTicks(1_797_057_015_000), CountingDice(1), speaker, FOLDER, LockKind.PUT)
+    var put = Put(MemoryStore(), VirtualTicks(1_797_057_015_000), CountingDice(1), speaker.copy(), FOLDER, LockKind.PUT)
     assert_equal(finish_put(put, MODEL, tree, None), 0)
     var before = len(put.store.log)
     assert_equal(finish_put(put, MODEL, tree, Optional[UInt64](7 * 86_400)), 0)

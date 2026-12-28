@@ -38,7 +38,7 @@ struct KeyPage(Movable):
     var next: Optional[String]
 
 
-trait TreeStore(Movable):
+trait TreeStore(Deinitable, Movable):
     """The requests of a put: HEAD, a create-only PUT of a body of a named
     SHA-256, DELETE, and a listing in pages."""
 

@@ -117,7 +117,7 @@ def _run(argv: List[String]) -> Tuple[Int, List[String], List[String]]:
     """`tree_main_with` of `argv` with no connection: its status, stdout and
     stderr lines."""
     var speaker = LinesSpeaker()
-    var code = tree_main_with(argv, _no_connection, _this_host, VirtualTicks(0), CountingDice(1), speaker)
+    var code = tree_main_with(argv, _no_connection, _this_host, VirtualTicks(0), CountingDice(1), speaker.copy())
     return (code, speaker.out_lines(), speaker.err_lines())
 
 
@@ -186,7 +186,7 @@ def test_a_key_that_may_not_write_the_folder_fails_with_403_naming_the_lock() ra
     var node = _node(dir, "port = 9300", FOLDER)
     var speaker = LinesSpeaker()
     var code = tree_main_with(
-        _argv("put", "--config", node, MODEL), _refused_403, _this_host, VirtualTicks(0), CountingDice(1), speaker
+        _argv("put", "--config", node, MODEL), _refused_403, _this_host, VirtualTicks(0), CountingDice(1), speaker.copy()
     )
     assert_equal(code, 1)
     assert_equal(len(speaker.out_lines()), 0)
@@ -257,7 +257,7 @@ def test_every_limit_of_trees_is_named_when_a_tree_passes_it() raises:
     assert_equal(len(passed(tree.list, tree.bytes, Limits.defaults())), 0)
 
     var speaker = LinesSpeaker()
-    var put = Put(MemoryStore(), VirtualTicks(0), CountingDice(1), speaker, FOLDER, LockKind.PUT)
+    var put = Put(MemoryStore(), VirtualTicks(0), CountingDice(1), speaker.copy(), FOLDER, LockKind.PUT)
     warn_limits(put.speaker, tree, Limits(1, 4096, 1_000_000, 32 << 30))
     assert_equal(finish_put(put, MODEL, tree, None), 0)
     assert_equal(len(speaker.err_lines()), 2)
@@ -272,7 +272,7 @@ def test_a_put_that_fails_says_why_and_exits_1() raises:
     var store = MemoryStore()
     store.refuse("CREATE", "", 403)
     var speaker = LinesSpeaker()
-    var put = Put(store^, VirtualTicks(0), CountingDice(1), speaker, FOLDER, LockKind.PUT)
+    var put = Put(store^, VirtualTicks(0), CountingDice(1), speaker.copy(), FOLDER, LockKind.PUT)
     assert_equal(finish_put(put, MODEL, tree, None), 1)
     assert_equal(len(speaker.out_lines()), 0)
     assert_equal(len(speaker.err_lines()), 1)
