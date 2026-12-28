@@ -144,6 +144,8 @@ mod mount_waits_tests;
 #[cfg(test)]
 mod names_tests;
 #[cfg(test)]
+mod prepare_apart_tests;
+#[cfg(test)]
 mod prepare_bound_tests;
 #[cfg(test)]
 mod prepare_image_tests;

@@ -235,35 +235,12 @@ impl LargeRig {
         (limit, config): (usize, EngineConfig),
         front: impl FnOnce(Arc<dyn EntryStore>) -> Arc<dyn EntryStore>,
     ) -> Self {
-        let clock = ManualClock::new();
-        let parts = EngineParts {
-            store: engine_store.clone(),
-            upstream: upstream.clone(),
-            budget: Arc::new(Unlimited),
-            // An object of the S3 front has no cell digests: the engine never asks the pool.
-            verifier: Arc::new(
-                HashPool::start(NonZeroUsize::MIN, Arc::new(clock.clone())).unwrap(),
-            ),
-            // No test moves the engine's clock: no timer of the engine fires.
-            timer: Arc::new(ManualTimer::new(clock)),
-            cache_metrics: None,
-        };
-        let engine = Arc::new(FetchEngine::new(
-            parts,
-            config,
-            &tokio::runtime::Handle::current(),
-        ));
-        let large = LargeObjects::with_limit(
-            LargeParts {
-                engine: engine.clone(),
-                upstream: upstream.clone(),
-                store: front(engine_store),
-                holder: HOLDER,
-            },
-            limit,
+        let (engine, large) = attached(
+            &rig,
+            (upstream.clone(), engine_store),
+            (limit, config, READ_BUFFERS),
+            front,
         );
-        let large = Arc::new(large.with_read_buffers(READ_BUFFERS));
-        assert!(rig.cache.route_large(large.clone()));
         Self {
             rig,
             upstream,
@@ -474,4 +451,98 @@ pub(in crate::server) fn cache_settings(text: &str) -> CacheSettings {
         .unwrap()
         .into_cache()
         .unwrap()
+}
+
+/// The engine over `engine_store` and the path of large objects over it, its book of at most
+/// `limit` objects, the engine's settings `config` and a pool of `buffers` read buffers, attached
+/// to the cache of `rig`.
+fn attached(
+    rig: &Rig,
+    (upstream, engine_store): (Arc<Gated>, Arc<dyn EntryStore>),
+    (limit, config, buffers): (usize, EngineConfig, usize),
+    front: impl FnOnce(Arc<dyn EntryStore>) -> Arc<dyn EntryStore>,
+) -> (Arc<FetchEngine>, Arc<LargeObjects>) {
+    let clock = ManualClock::new();
+    let parts = EngineParts {
+        store: engine_store.clone(),
+        upstream: upstream.clone(),
+        budget: Arc::new(Unlimited),
+        // An object of the S3 front has no cell digests: the engine never asks the pool.
+        verifier: Arc::new(HashPool::start(NonZeroUsize::MIN, Arc::new(clock.clone())).unwrap()),
+        // No test moves the engine's clock: no timer of the engine fires.
+        timer: Arc::new(ManualTimer::new(clock)),
+        cache_metrics: None,
+    };
+    let engine = Arc::new(FetchEngine::new(
+        parts,
+        config,
+        &tokio::runtime::Handle::current(),
+    ));
+    let large = LargeObjects::with_limit(
+        LargeParts {
+            engine: engine.clone(),
+            upstream,
+            store: front(engine_store),
+            holder: HOLDER,
+        },
+        limit,
+    );
+    let large = Arc::new(large.with_read_buffers(buffers));
+    assert!(rig.cache.route_large(large.clone()));
+    (engine, large)
+}
+
+/// The path of large objects attached to the cache of another rig (the provider's bench): its
+/// engine over the in-memory entry store and a fake upstream of its own, as [`LargeRig`]'s, with a
+/// pool of read buffers of the test's size. The cache's own upstream already holds the objects
+/// (the rig put them there); [`Attached::stored`] gives the engine's the same.
+pub(in crate::server) struct Attached {
+    upstream: Arc<Gated>,
+    large: Arc<LargeObjects>,
+}
+
+impl Attached {
+    /// The path attached to the cache of `rig`, its reads of present cells taking their buffers
+    /// from a pool of `buffers`.
+    pub(in crate::server) fn to(rig: &Rig, buffers: usize) -> Self {
+        let upstream = Arc::new(Gated::new());
+        let store: Arc<dyn EntryStore> = Arc::new(MemEntryStore::new());
+        let settings = (usize::MAX, EngineConfig::default(), buffers);
+        let (_, large) = attached(rig, (upstream.clone(), store), settings, |store| store);
+        Self { upstream, large }
+    }
+
+    /// Puts `bytes` as `key` in the engine's upstream, its location of one generation and a hot
+    /// copy: `LOCATE` routes a read of it to the engine.
+    pub(in crate::server) fn stored(&self, key: &str, bytes: &Bytes) {
+        let generation = generation(1);
+        let size = bytes.len() as u64;
+        let object = FakeObject {
+            generation,
+            bytes: bytes.clone(),
+            location: Location {
+                generation,
+                size: Some(size),
+                sources: vec![hot(size)],
+                conflicts: Vec::new(),
+            },
+        };
+        self.upstream.fake.insert(PackKey(key.to_owned()), object);
+    }
+
+    /// The keys the `LOCATE`s asked, in order.
+    pub(in crate::server) fn located(&self) -> Vec<String> {
+        let locates = self.upstream.fake.locates();
+        locates.into_iter().map(|key| key.0).collect()
+    }
+
+    /// The read buffers the reads of present cells hold now.
+    pub(in crate::server) fn buffers_in_use(&self) -> usize {
+        self.large.buffers.in_use()
+    }
+
+    /// The reads that found no read buffer free and waited for theirs.
+    pub(in crate::server) fn buffer_waits(&self) -> u64 {
+        self.large.buffers.waits()
+    }
 }

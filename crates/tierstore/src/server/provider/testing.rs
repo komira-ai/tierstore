@@ -19,6 +19,7 @@ use tonic::Status;
 
 use super::sources::Settings;
 use super::{Provider, ProviderError};
+use crate::server::local_cache::CacheConfig;
 use crate::server::local_cache::pack_testing::Pack;
 use crate::server::local_cache::testing::until;
 use crate::server::local_cache::trees::TreesConfig;
@@ -225,6 +226,18 @@ impl Rig {
         let mut settings = settings();
         settings.mountpoint = mountpoint.to_path_buf();
         let provider = Provider::with(bench.store.clone(), bench.rig.cache.clone(), settings);
+        let key = put_pack_list(&bench).await;
+        Self {
+            bench,
+            key,
+            provider,
+        }
+    }
+
+    /// The same, over a cache whose settings `change` makes from the bench's.
+    pub(super) async fn over_cache(name: &str, change: impl FnOnce(&mut CacheConfig)) -> Self {
+        let bench = Bench::with_cache(name, TreesConfig::default(), change).await;
+        let provider = Provider::with(bench.store.clone(), bench.rig.cache.clone(), settings());
         let key = put_pack_list(&bench).await;
         Self {
             bench,
