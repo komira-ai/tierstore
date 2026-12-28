@@ -131,14 +131,17 @@ listed.
   `UnknownPack` for a tree it does not know, a pack index with no record, another cell size, or an
   entry with no descriptors. It sends store errors with their own codes
   (`attach_refusal`, exhaustive since komira-ai/tierstore#822).
-- `InProcStore::open` (`crates/tierstore-entry/src/inproc/store.rs`) holds the map of entries
-  locked for the whole open. A cold open makes the entry's directory, opens and `flock`s its data
-  file, reads and replays its snapshot and journal, and folds them (with `fdatasync`, a rename and
-  a directory `fsync`) unless the last close was clean in this boot. It then scans the data file
-  for holes when cells recovered present, and makes the state memfd and, on Linux, a second
-  read-only data descriptor. An open makes no request upstream. A warm open (the entry is open
-  already) is one lookup under that lock. The `flock` does not wait: a lock held by another
-  process fails at once as an `Io` error.
+- `InProcStore::open` (`crates/tierstore-entry/src/inproc/store_open.rs`) holds the map of entries
+  locked twice: once to look the pack up, reserve the entry's charge and mark the pack opening, and
+  once to put the made entry in the map and end the mark. The file work runs between the two with
+  the map free, so the opens of different packs make their files at once, and a second open of a
+  pack marked opening waits for the first and gets its entry. A cold open makes the entry's
+  directory, opens and `flock`s its data file, reads and replays its snapshot and journal, and folds
+  them (with `fdatasync`, a rename and a directory `fsync`) unless the last close was clean in this
+  boot. It then scans the data file for holes when cells recovered present, and makes the state
+  memfd and, on Linux, a second read-only data descriptor. An open makes no request upstream. A warm
+  open (the entry is open already) is one lookup under the lock. The `flock` does not wait: a lock
+  held by another process fails at once as an `Io` error.
 - The store knows a closed entry (one let go of, or one an earlier process left) only by the stem
   of its path (`crates/tierstore-entry/src/inproc/closed.rs`), not by its `PackId`; a removal of
   closed entries reads an entry's pack from its snapshot, once for as long as the entry is counted,

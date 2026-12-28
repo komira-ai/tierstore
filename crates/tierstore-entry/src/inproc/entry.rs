@@ -102,6 +102,57 @@ pub(crate) fn io_err(pack: &PackId, op: &'static str) -> impl FnOnce(io::Error) 
     move |source| EntryError::Io { pack, op, source }
 }
 
+/// An entry whose files [`InProcEntry::open`] has opened, locked and replayed, not charged yet:
+/// [`Opened::register`] makes it the entry. Dropped instead, it closes its files, which unlocks
+/// its data file.
+#[derive(Debug)]
+pub(crate) struct Opened {
+    pack: PackId,
+    size: u64,
+    layout: StatePageLayout,
+    files: Files,
+    journal: EntryJournal<Files>,
+    cells: Cells,
+    #[cfg(target_os = "linux")]
+    data_ro: std::fs::File,
+    /// The groups of the entry's cells.
+    groups: u32,
+    punch: bool,
+    /// The last use the snapshot records.
+    last_use: u64,
+    /// The cells that count as use.
+    used: u64,
+}
+
+impl Opened {
+    /// The entry, its lease given by `register`, called once with the entry, the charge of what
+    /// it holds and its last use. No file work and no failure: the store calls it under its
+    /// map's lock, with the entry's place in the map.
+    pub(crate) fn register(
+        self,
+        register: impl FnOnce(&Weak<InProcEntry>, Charge, u64) -> Lease,
+    ) -> Arc<InProcEntry> {
+        let charge = charge_of(&self.layout, self.used);
+        Arc::new_cyclic(|me| InProcEntry {
+            pack: self.pack,
+            size: self.size,
+            layout: self.layout,
+            files: self.files,
+            journal: self.journal,
+            cells: self.cells,
+            #[cfg(target_os = "linux")]
+            data_ro: self.data_ro,
+            readers: (0..self.groups).map(|_| AtomicU32::new(0)).collect(),
+            holders: Mutex::new(BTreeMap::new()),
+            groups: GroupHolds::new(self.groups),
+            attached: Mutex::new(BTreeMap::new()),
+            punch: self.punch,
+            folded: AtomicU64::new(self.last_use),
+            charged: Charged::new(register(me, charge, self.last_use), self.used),
+        })
+    }
+}
+
 /// Removes the journal and the snapshots of the entry of `files`; one that is not there is not
 /// an error.
 fn remove_journal_state(files: &DirFiles) -> io::Result<()> {
@@ -165,16 +216,16 @@ impl InProcEntry {
     /// with the op `"flock"`. `layout` is the pack's ([`StatePageLayout::for_pack`] of its size),
     /// which the caller found before it charged the entry.
     ///
-    /// Once every step has succeeded, `register` is called once with the entry, the charge of what
-    /// it holds and its last use, and gives the lease the entry keeps.
+    /// This is the whole of the entry's file work: what it returns is made into the entry by
+    /// [`Opened::register`], which does none, so the store runs this out of its map's lock and the
+    /// registration under it.
     pub(crate) fn open(
         spec: &EntrySpec,
         layout: StatePageLayout,
         (dir, stem): (&Path, &str),
         boot: Option<BootId>,
         punch: bool,
-        register: impl FnOnce(&Weak<Self>, Charge, u64) -> Lease,
-    ) -> Result<Arc<Self>, EntryError> {
+    ) -> Result<Opened, EntryError> {
         let pack = &spec.pack;
         std::fs::create_dir_all(dir).map_err(io_err(pack, "make entry directory"))?;
         let created = !dir
@@ -237,8 +288,7 @@ impl InProcEntry {
             .iter()
             .filter(|b| counts_as_use(b.state()))
             .count() as u64;
-        let charge = charge_of(&layout, used);
-        Ok(Arc::new_cyclic(|me| Self {
+        Ok(Opened {
             pack: pack.clone(),
             size: spec.size,
             layout,
@@ -247,14 +297,11 @@ impl InProcEntry {
             cells,
             #[cfg(target_os = "linux")]
             data_ro,
-            readers: (0..groups).map(|_| AtomicU32::new(0)).collect(),
-            holders: Mutex::new(BTreeMap::new()),
-            groups: GroupHolds::new(groups),
-            attached: Mutex::new(BTreeMap::new()),
+            groups,
             punch,
-            folded: AtomicU64::new(recovery.last_use),
-            charged: Charged::new(register(me, charge, recovery.last_use), used),
-        }))
+            last_use: recovery.last_use,
+            used,
+        })
     }
 
     /// The cells that count as use (`present + claimed + recheck`), as the tally each transition

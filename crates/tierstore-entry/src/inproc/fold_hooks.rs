@@ -7,9 +7,16 @@
 //! the entries a drop touches and looks at the others while it runs, and the moment the drop has
 //! told the manager its entries may be unused ([`Step::Noted`]), so a test makes room there as a
 //! request woken by the note would.
+//!
+//! And a watcher of their own ([`FoldHooks::watch_opens`]) sees each open start its entry's file
+//! work out of the map of entries ([`Step::Opens`]), each open that waits for an open in flight
+//! ([`Step::AwaitsOpen`]) and a store's close that waits for them ([`Step::CloseAwaitsOpens`]), and
+//! the hooks can hold the file work of the opens of chosen packs until a test opens a [`Gate`]: so
+//! a test runs other calls of the store while an open is in its file work.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 use tierstore_fetch_api::ids::PackId;
 
@@ -22,6 +29,13 @@ pub(crate) enum Step {
     Folding(PackId),
     /// An open of `pack` waits for a let-go's close of the same pack.
     OpenWaits(PackId),
+    /// An open of `pack` starts its entry's file work, out of the map of entries.
+    Opens(PackId),
+    /// An open of `pack` waits for another open of the same pack to end, or, its entry's charge
+    /// over the budget once room was made, for any open in flight to end.
+    AwaitsOpen(PackId),
+    /// The store's close waits for the opens in flight to end.
+    CloseAwaitsOpens,
     /// An open of `pack`, its entry's charge over the store's budget, starts a round of making
     /// room ([`Manager::reserve_uncounted`](tierstore_limits::Manager::reserve_uncounted)), with
     /// the map of entries unlocked.
@@ -45,12 +59,43 @@ pub(crate) enum Step {
 /// The watcher of the steps.
 type Watch = Box<dyn Fn(Step) + Send + Sync>;
 
+/// A gate the opens a test holds wait at until the test opens it, all of them at once.
+#[derive(Debug, Default)]
+pub(crate) struct Gate {
+    open: Mutex<bool>,
+    opened: Condvar,
+}
+
+impl Gate {
+    /// Lets every open that waits at the gate, and every later one, go on.
+    pub(crate) fn open(&self) {
+        *lock(&self.open) = true;
+        self.opened.notify_all();
+    }
+
+    /// Waits until the gate is open.
+    fn pass(&self) {
+        let mut open = lock(&self.open);
+        while !*open {
+            open = self
+                .opened
+                .wait(open)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// The packs whose opens are held, and the gate they wait at.
+type HeldOpens = (BTreeSet<PackId>, Arc<Gate>);
+
 /// The hooks of one store: none set in a store a test did not set them in.
 #[derive(Default)]
 pub(crate) struct FoldHooks {
     watch: Mutex<Option<Watch>>,
     hold: Mutex<Option<mpsc::Receiver<()>>>,
     folds: AtomicU64,
+    opens_watch: Mutex<Option<Watch>>,
+    opens: Mutex<Option<HeldOpens>>,
 }
 
 impl std::fmt::Debug for FoldHooks {
@@ -91,6 +136,38 @@ impl FoldHooks {
         if let Some(go) = lock(&self.hold).as_ref() {
             // An error is a dropped sender: the folds are no longer held.
             let _ = go.recv();
+        }
+    }
+
+    /// Calls `watch` with every step of an open's own ([`Step::Opens`], [`Step::AwaitsOpen`]) from
+    /// now on.
+    pub(crate) fn watch_opens(&self, watch: impl Fn(Step) + Send + Sync + 'static) {
+        *lock(&self.opens_watch) = Some(Box::new(watch));
+    }
+
+    /// Tells the watcher of the opens' steps of `step`, if one is set.
+    pub(crate) fn saw_open(&self, step: Step) {
+        if let Some(watch) = lock(&self.opens_watch).as_ref() {
+            watch(step);
+        }
+    }
+
+    /// Holds the file work of every open of one of `packs` from now on at `gate`, until the test
+    /// opens it.
+    pub(crate) fn hold_opens(&self, packs: impl IntoIterator<Item = PackId>, gate: Arc<Gate>) {
+        *lock(&self.opens) = Some((packs.into_iter().collect(), gate));
+    }
+
+    /// Before the file work of an open of `pack`, with the map of entries unlocked: tells the
+    /// watcher of the opens' steps, then waits at the gate if the opens of `pack` are held.
+    pub(crate) fn before_open(&self, pack: &PackId) {
+        self.saw_open(Step::Opens(pack.clone()));
+        let gate = lock(&self.opens)
+            .as_ref()
+            .filter(|(packs, _)| packs.contains(pack))
+            .map(|(_, gate)| Arc::clone(gate));
+        if let Some(gate) = gate {
+            gate.pass();
         }
     }
 }
