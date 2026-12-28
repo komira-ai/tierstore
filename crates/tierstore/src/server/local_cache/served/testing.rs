@@ -8,7 +8,11 @@ use std::io;
 #[cfg(target_os = "linux")]
 use std::os::fd::BorrowedFd;
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::{Mutex, mpsc};
 
 #[cfg(target_os = "linux")]
 use tierstore_entry::inproc::FDS_PER_ENTRY;
@@ -227,6 +231,24 @@ impl Served {
             waits,
             dir,
         }
+    }
+
+    /// Pauses each mount the trees admit from now on, before its opens, until the test sends on
+    /// the sender (each send lets one go on; once it is dropped, none waits): the flag is set once
+    /// a mount is paused.
+    #[cfg(target_os = "linux")]
+    pub(in crate::server) fn paused(&self) -> (Arc<AtomicBool>, mpsc::Sender<()>) {
+        let (asked, (go, wait)) = (Arc::new(AtomicBool::new(false)), mpsc::channel::<()>());
+        let (flag, wait) = (asked.clone(), Mutex::new(wait));
+        self.trees.jobs.pause_admitted(Arc::new(move || {
+            flag.store(true, Ordering::SeqCst);
+            let _ = crate::blocking::busy::parked(|| {
+                wait.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .recv()
+            });
+        }));
+        (asked, go)
     }
 
     /// Publishes the one cell of the first pack of `tree`, whose bytes are `bytes`.

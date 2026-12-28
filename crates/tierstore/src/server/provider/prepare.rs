@@ -284,15 +284,12 @@ async fn place(shared: &Shared, job: &Job) -> Result<Made, Stage> {
             // A tree the read path serves is opened (and Prepare's ensures asked) before the
             // `Mount` is answered (`serving.rs`); one the read path refuses is not left placed.
             let lazy = shared.store.config().prepare_prefetch == PreparePrefetch::None;
-            let list = match serve(shared, job, list, lazy).await {
-                Ok(list) => list,
-                Err(stage) => {
-                    let _ = shared.store.release_now(&created.placement);
-                    return Err(stage);
-                }
-            };
-            // A release while the tree was being opened found nothing of it to forget yet; a
-            // preparation begun again meanwhile has the source, and its placement, now.
+            let served = serve(shared, job, list, lazy).await;
+            // A release while the tree was being opened ended the open (`serving.rs`). It may
+            // have come before the source was recorded in the read path, which then holds it
+            // still: the record and the placement are forgotten here. A preparation begun again
+            // meanwhile has the source, its record in the read path and its placement now: none
+            // is this one's to forget, whatever the open gave.
             match shared.owner(&job.id, &job.released) {
                 Owner::Ours => {}
                 Owner::Newer => return Err(Stage::Released),
@@ -302,6 +299,14 @@ async fn place(shared: &Shared, job: &Job) -> Result<Made, Stage> {
                     return Err(Stage::Released);
                 }
             }
+            let list = match served {
+                Ok(list) => list,
+                Err(stage) => {
+                    forget_served(shared, &job.id);
+                    let _ = shared.store.release_now(&created.placement);
+                    return Err(stage);
+                }
+            };
             let opened = shared.cache.now_ms().saturating_sub(opening);
             shared.cache.prepare_step(Step::Open, opened);
             Ok(Made {
@@ -596,7 +601,7 @@ async fn read_whole(shared: &Shared, key: &str) -> Result<Option<Vec<u8>>, Error
 
 /// Resolves once `stage` is released; never if its sender is gone without a release (a
 /// preparation holds the sender while it runs).
-async fn gone(stage: &mut watch::Receiver<Stage>) {
+pub(super) async fn gone(stage: &mut watch::Receiver<Stage>) {
     let released = stage
         .wait_for(|stage| *stage == Stage::Released)
         .await
