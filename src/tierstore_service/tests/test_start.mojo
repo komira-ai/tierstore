@@ -18,7 +18,7 @@ from libc.anonymous_map import AnonymousMap
 from tierstore_config import RunFlags
 
 from tierstore_service import LaneSizes, Service, start_service
-from tierstore_service.testing import HeldJob, RequestTask, node_file, node_host, skipped_off_linux
+from tierstore_service.testing import HeldJob, RequestTask, connects, node_file, node_host, port_of, skipped_off_linux
 
 comptime POOLS = "max_concurrent_reads = 16\nmax_connections = 32\n"
 comptime CACHE = "read_buffers = 8\n"
@@ -103,6 +103,18 @@ def test_the_io_lane_has_the_rust_releases_threads_when_the_file_gives_none() ra
     assert_equal(service.io_lane().threads(), 64)
     assert_equal(service.io_lane().queue(), 4096)
     _ = service^
+
+
+def test_an_io_lane_above_its_upper_bound_is_refused_naming_its_bounds() raises:
+    """`server.max_blocking_threads = 4097`, one past the Rust release's
+    most: the start is refused with the file's path, the key and its bounds,
+    16 and 4096, before anything is mapped or bound. Catches a lane sized
+    past the bound the Rust release keeps."""
+    var file = node_file("start-lane-high", "max_blocking_threads = 4097\nmax_concurrent_reads = 1\n")
+    assert_equal(
+        _refusal(file, 2, 64 << 30),
+        String("config file ", file, ": server.max_blocking_threads: 4097 is not between 16 and 4096"),
+    )
 
 
 def test_the_read_pool_answers_none_when_each_buffer_is_out() raises:
@@ -202,14 +214,41 @@ def test_a_file_the_checks_refuse_is_refused_at_start() raises:
     assert_equal(message, String("server.access_key_file ", dir, "/access.key: is not owned by the user the server runs as"))
 
 
+def test_lent_sockets_stay_open_through_the_settle_until_they_are_closed() raises:
+    """A front borrows the sockets (`lend_sockets`, one descriptor for the
+    one address): the settle takes their addresses off and leaves them
+    taking connections; `close_listeners` closes them, and a second call
+    does nothing. The service keeps its file's settings. Catches: a settle
+    that closes a socket under a front's thread, or sockets a front can
+    never close."""
+    var file = node_file("start-lent", 'max_concurrent_reads = 1\ndrain_lb_wait = "1s"\ndrain_deadline = "1m"\n')
+    var service = start_service[RequestTask, HeldJob](file, node_host(file), RunFlags.none())
+    assert_equal(service.settings().text("server.bucket"), "build-cas")
+    var port = port_of(service.addresses()[0])
+    var fds = service.lend_sockets()
+    assert_equal(len(fds), 1)
+    assert_true(fds[0] >= 0)
+    service.begin_drain(0)
+    # No request is in flight, so the drain ends at the settle itself.
+    assert_true(Bool(service.drain_step(1_000 * 1_000_000)))
+    assert_equal(len(service.addresses()), 0)
+    assert_true(connects(port))
+    service.close_listeners()
+    assert_false(connects(port))
+    service.close_listeners()
+    _ = service^
+
+
 def main() raises:
     test_a_pool_larger_than_the_nodes_limit_is_refused_at_start()
     test_a_pool_larger_than_the_hosts_memory_is_refused_at_start()
     test_the_lanes_and_pools_take_their_sizes_from_the_file_and_the_host()
     test_the_io_lane_has_the_rust_releases_threads_when_the_file_gives_none()
+    test_an_io_lane_above_its_upper_bound_is_refused_naming_its_bounds()
     test_the_read_pool_answers_none_when_each_buffer_is_out()
     test_the_notes_of_the_load_are_kept()
     test_an_address_that_cannot_be_bound_stops_the_start_naming_it()
     test_the_loopback_socket_that_cannot_be_bound_is_named_as_such()
     test_the_front_listens_on_its_addresses_and_the_loopback_of_their_port()
     test_a_file_the_checks_refuse_is_refused_at_start()
+    test_lent_sockets_stay_open_through_the_settle_until_they_are_closed()
