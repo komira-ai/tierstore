@@ -15,9 +15,12 @@
 #   a_put_the_store_answered_is_not_looked_after,
 #   every_put_carries_a_token_of_its_own,
 #   a_put_names_its_type_so_the_store_keeps_nothing_of_it_cut_short (as the
-#     `Content-Type` each single PUT names, the cases `..._names_the_type`
-#     and `..._octet_stream_type`; CutStore records the type a PUT names and
-#     does not model the store's sniff of a PUT that names none),
+#     `Content-Type` each single PUT names:
+#     every_single_put_names_the_octet_stream_type,
+#     a_cut_put_and_the_create_only_put_after_its_repair_name_the_type,
+#     a_put_sent_on_to_the_next_endpoint_names_the_type and
+#     a_multipart_upload_names_no_type; CutStore records the type a PUT
+#     names and does not model the store's sniff of a PUT that names none),
 # the cases of crates/objstore-s3/tests/s3_cleanup.rs that are about the look
 # (a_put_that_never_reached_the_store_is_not_looked_after; the look's own
 # deadline), the unit tests of crates/objstore-s3/src/s3/cut_put.rs
