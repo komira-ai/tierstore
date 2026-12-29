@@ -29,6 +29,11 @@
 # of a key it has a record of, it looks at the key once more, so an object
 # the store made after the look is removed before the create is refused on
 # it. A record is used once.
+#
+# And so that the store does not keep a cut body in the first place, every
+# single PUT names `Content-Type: application/octet-stream` (`OBJECT_TYPE`, the
+# Rust release's): SeaweedFS sniffs the type only of a PUT that names none,
+# and that sniff is what drops the error of a body cut before its first byte.
 # =============================================================================
 
 from objectstore import Path
@@ -37,6 +42,9 @@ from .health import mix
 
 comptime TOKEN_META = "write-token"
 """The user metadata a single PUT names itself by."""
+comptime OBJECT_TYPE = "application/octet-stream"
+"""The `Content-Type` every single PUT names: the type S3 gives an object of
+bytes."""
 comptime CUTS_KEPT = 256
 """How many PUTs that got no answer the record keeps; past it the oldest is
 dropped."""

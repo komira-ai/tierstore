@@ -86,6 +86,7 @@ filegroup(
         "//src/tierstore_cache:tierstore_cache",
         "//src/tierstore_config:tierstore_config",
         "//src/tierstore_fetch:tierstore_fetch",
+        "//src/tierstore_service:tierstore_service",
         "//src/tierstore_trees:tierstore_trees",
         "//src/tierstore_upstream:tierstore_upstream",
     ],

@@ -7,6 +7,11 @@
 # UTF-8, without saying which name, so that refusal names the folder; the
 # Rust release names the entry. Every other refusal names the entry, in the
 # Rust release's words.
+#
+# komira's `list_dir` and `readlink` give that refusal no kind and no type of
+# its own, only words; the walk tells it from any other failure by `not
+# UTF-8` in them. Their words are pinned whole here, so that a change of them
+# fails a test rather than turning the refusal into `cannot read`.
 # =============================================================================
 
 from std.os import chdir, makedirs
@@ -14,6 +19,8 @@ from std.pathlib import Path, cwd
 from std.testing import assert_equal, assert_true
 
 from libc.at_calls import at_cwd, fchmodat, symlinkat
+from libc.dir_walk import list_dir
+from libc.path_calls import readlink
 from libc.unix_socket import unix_listen
 from tierstore_config.host import effective_uid
 
@@ -68,6 +75,40 @@ def test_a_link_target_that_is_not_utf8_is_refused_naming_the_link() raises:
     target.append(UInt8(0xFE))
     symlinkat(String(unsafe_from_utf8=Span(target)), at_cwd(), String(root, "/link"))
     assert_equal(_refusal(root), String(root, "/link: the link target is not UTF-8"))
+
+
+def test_komiras_words_for_a_name_or_a_target_not_utf8_name_it_not_utf8() raises:
+    """komira's own refusals, whole: `list_dir` of a folder that holds a name
+    ending in the byte 0xFF, and `readlink` of a link whose target is the
+    byte 0xFE. Both hold `not UTF-8`, the words the walk looks for; a folder
+    that is not there is refused in words that do not."""
+    var root = scratch("komira_words")
+    makedirs(String(root, "/inner"), exist_ok=True)
+    var name = _bytes_of(String(root, "/inner/bad"))
+    name.append(UInt8(0xFF))
+    Path(String(unsafe_from_utf8=Span(name))).write_bytes(Span(_bytes_of("x")))
+    var target = List[UInt8]()
+    target.append(UInt8(0xFE))
+    symlinkat(String(unsafe_from_utf8=Span(target)), at_cwd(), String(root, "/link"))
+    var listed = String("listed")
+    try:
+        _ = list_dir(String(root, "/inner"))
+    except e:
+        listed = String(e)
+    assert_equal(listed, String("list_dir('", root, "/inner'): an entry's name is not UTF-8"))
+    var read = String("read")
+    try:
+        _ = readlink(String(root, "/link"))
+    except e:
+        read = String(e)
+    assert_equal(read, String("readlink('", root, "/link'): the target is not UTF-8"))
+    var missing = String("listed")
+    try:
+        _ = list_dir(String(root, "/none"))
+    except e:
+        missing = String(e)
+    assert_true(missing.startswith(String("list_dir('", root, "/none'): ")), missing)
+    assert_true(missing.find("not UTF-8") < 0, missing)
 
 
 def test_a_name_a_path_or_a_target_over_its_bound_is_refused() raises:
@@ -193,6 +234,7 @@ def test_a_file_that_is_not_the_size_the_walk_read_has_changed() raises:
 def main() raises:
     test_a_name_that_is_not_utf8_is_refused_naming_its_folder()
     test_a_link_target_that_is_not_utf8_is_refused_naming_the_link()
+    test_komiras_words_for_a_name_or_a_target_not_utf8_name_it_not_utf8()
     test_a_name_a_path_or_a_target_over_its_bound_is_refused()
     test_a_socket_is_refused_naming_its_path()
     test_a_fifo_and_a_device_are_named_by_their_kind()

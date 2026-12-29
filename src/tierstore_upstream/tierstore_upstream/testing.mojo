@@ -19,6 +19,10 @@
 #   tick(clock, op, ns)      every call of kind `op` moves `clock` on by `ns`
 #                            before it runs (a request that takes that long)
 #
+# It also records what each write that reached it named as its request's
+# `Content-Type` (`content_types`): the PutOptions of every put_stream and
+# create_upload, in the order they came, whether or not the call then failed.
+#
 # Its `head` raises a miss as `StoreError[NOT_FOUND]`, as komira's S3 store
 # does (objectstore_s3's HeadObject); the in-memory store's `head` raises it
 # as text that names no kind, and the upstream reads kinds.
@@ -132,6 +136,10 @@ struct _CutPlan(Movable):
     var clock: Optional[ManualClock]
     var tick_op: UInt8
     var tick_ns: UInt64
+    # The kind (STORE_OP_PUT or STORE_OP_CREATE_UPLOAD) and the Content-Type
+    # ("" for none) of each write that reached the store, in order.
+    var sent_ops: List[UInt8]
+    var sent_types: List[String]
 
     def __init__(out self):
         self.keep_cuts = False
@@ -140,6 +148,8 @@ struct _CutPlan(Movable):
         self.clock = Optional[ManualClock]()
         self.tick_op = UInt8(0)
         self.tick_ns = 0
+        self.sent_ops = List[UInt8]()
+        self.sent_types = List[String]()
 
 
 struct CutStore[S: RefinedStore](
@@ -187,10 +197,28 @@ struct CutStore[S: RefinedStore](
         self._plan[].tick_op = op
         self._plan[].tick_ns = ns
 
+    def content_types(self, op: UInt8) -> List[String]:
+        """The `Content-Type` each call of kind `op` (STORE_OP_PUT for
+        put_stream, STORE_OP_CREATE_UPLOAD for create_upload) that reached
+        the store named in its PutOptions, in order; "" for one that named
+        none."""
+        ref plan = self._plan[]
+        var out = List[String]()
+        for i in range(len(plan.sent_ops)):
+            if plan.sent_ops[i] == op:
+                out.append(plan.sent_types[i])
+        return out^
+
     def _enter(self, op: UInt8):
         ref plan = self._plan[]
         if plan.clock and plan.tick_op == op:
             plan.clock.value().advance_ns(plan.tick_ns)
+
+    def _sent(self, op: UInt8, opts: PutOptions):
+        """Record the `Content-Type` a write of kind `op` named."""
+        ref plan = self._plan[]
+        plan.sent_ops.append(op)
+        plan.sent_types.append(opts.content_type.value().text() if opts.content_type else String())
 
     # ---- ObjectStore ----
 
@@ -261,6 +289,7 @@ struct CutStore[S: RefinedStore](
         opts: PutOptions = PutOptions(),
     ) raises -> ObjectMeta:
         self._enter(STORE_OP_PUT)
+        self._sent(STORE_OP_PUT, opts)
         ref plan = self._plan[]
         var cut = Optional[_PutCut]()
         if len(plan.put_cuts) > 0:
@@ -304,6 +333,7 @@ struct CutStore[S: RefinedStore](
 
     def create_upload(self, path: Path, opts: PutOptions = PutOptions()) raises -> UploadId:
         self._enter(STORE_OP_CREATE_UPLOAD)
+        self._sent(STORE_OP_CREATE_UPLOAD, opts)
         return self._inner.create_upload(path, opts)
 
     def upload_part[B: ChunkSource](
