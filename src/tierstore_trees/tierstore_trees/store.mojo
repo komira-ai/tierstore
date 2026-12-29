@@ -8,7 +8,10 @@
 # What a put makes of it:
 #
 #   - tried again (`tried_again`): an answer of 409 or of 500 and above, and a
-#     request that got no answer (a TRANSPORT error with no status);
+#     request that got no answer, the three kinds komira names one by how far
+#     it got (NOT_SENT, STALLED, TRANSPORT) with no status: the Rust release's
+#     `again`, which tries again an answer of 409 or of 500 and above and
+#     every transport error, and nothing else;
 #   - written by another (`already_there`): an ALREADY_EXISTS refusal of a
 #     create, S3's 412 to `If-None-Match: *`;
 #   - said (`answer_text`): `store answered <status>` when the store answered,
@@ -24,6 +27,7 @@ from std.io import FileDescriptor
 
 from crypto import Sha256
 from objectstore.refined_store import ChunkSource
+from objectstore.types import STORE_ERR_NOT_SENT, STORE_ERR_STALLED, STORE_ERR_TRANSPORT, StoreError
 from tstr_codec import TreeDigest
 
 from .folder_tree import PlannedFile, PlannedObject, _digest_of, join_path
@@ -89,10 +93,12 @@ def _kind(said: String) -> String:
 
 def tried_again(said: String) -> Bool:
     """Whether a put tries a request again after the refusal `said`: an
-    answer of 409 or of 500 and above, or no answer at all."""
+    answer of 409 or of 500 and above, or no answer at all (NOT_SENT,
+    STALLED or TRANSPORT, with no status)."""
     var status = store_status(said)
     if status == 0:
-        return _kind(said) == "TRANSPORT"
+        var kind = StoreError.kind_of(said)
+        return kind == STORE_ERR_NOT_SENT or kind == STORE_ERR_STALLED or kind == STORE_ERR_TRANSPORT
     return status == 409 or status >= 500
 
 

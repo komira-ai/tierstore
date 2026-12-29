@@ -140,7 +140,8 @@ assert_equal(
 ```
 
 What a put does with an answer of the store: 409, 5xx and no answer at all
-are tried again, and the rest are not; a refusal is said by its status. A
+(NOT_SENT, STALLED or TRANSPORT, with no status) are tried again, and the
+rest are not; a refusal is said by its status. A
 root is named `never` or by twenty digits of milliseconds:
 
 <!-- mojo-hidden from std.testing import assert_equal, assert_false, assert_true -->
@@ -154,6 +155,8 @@ assert_true(tried_again(busy))
 assert_equal(answer_text(busy), "store answered 503")
 assert_true(already_there("StoreError[ALREADY_EXISTS] PutObject s3://b/k status=412"))
 assert_false(tried_again("StoreError[PERMISSION_DENIED] PutObject s3://b/k status=403"))
+assert_true(tried_again("StoreError[NOT_SENT] HEAD s3://b/k: HttpError[CONNECT_FAILED] refused"))
+assert_true(tried_again("StoreError[STALLED] PutObject s3://b/k: HttpError[TIMEOUT] no answer"))
 assert_equal(root_expiry("never").value(), UInt64.MAX)
 assert_equal(root_expiry("00000000000604800000").value(), UInt64(604_800_000))
 assert_false(root_expiry("0000000000060480000x"))
