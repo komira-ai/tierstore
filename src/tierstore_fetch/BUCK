@@ -1,0 +1,91 @@
+load("@komira//tools/build/mojo:defs.bzl", "mojo_library")
+
+# The fetch engine of the Mojo tierstore (docs/design/mojo-tierstore.md, section 2.3, step T10): single flight per
+# pack, claims, the class queues, part sizing, hedges, retries, the pinned generation, the lost path and the
+# dirty-byte cap, ported from crates/tierstore-fetch and the types of crates/tierstore-fetch-api. The engine owns
+# its state and does no I/O: it hands its caller actions (open, LOCATE, GET, verify, publish) and takes their
+# results back as events, on an injected clock.
+# ids.mojo, upstream.mojo, budget.mojo and entry.mojo are the types and traits the engine is built on; config.mojo
+# its settings; plan.mojo the part plan; queue.mojo the class queues; route.mojo the choice of a copy; baseline.mojo
+# the baselines of its timeouts; gate.mojo the dirty-byte cap and the buffer slots; wants.mojo the bound of the
+# wanted cells; stats.mojo its counters; action.mojo what it hands its caller; fill.mojo, engine.mojo,
+# engine_state.mojo, engine_waits.mojo, engine_pump.mojo, resolve.mojo, op.mojo, attempt.mojo and settle.mojo the
+# engine; testing_budget.mojo, testing_entry.mojo, testing_upstream.mojo and testing_rig.mojo the doubles and the
+# driver its tests run it with, re-exported by testing.mojo.
+#
+# `buck2 build //src/tierstore_fetch:tierstore_fetch` runs every test of `test_srcs` and the examples of
+# README.md, and makes the package only once they all pass.
+mojo_library(
+    name = "tierstore_fetch",
+    srcs = glob(["tierstore_fetch/*.mojo"]),
+    # Nothing publishes this package: it is built into the tierstore binary of this repository.
+    conda = False,
+    # The full closure (rule M11): tierstore_cache's (the cell states, pack ids and runs; komira's byte_buffer for
+    # the cell buffer pool, clock, containers and crypto are in it).
+    deps = [
+        "//src/tierstore_cache:tierstore_cache",
+        "komira//src/arrow:arrow",
+        "komira//src/arrow_ipc:arrow_ipc",
+        "komira//src/async_api:async_api",
+        "komira//src/async_rt:async_rt",
+        "komira//src/atomic_alias:atomic_alias",
+        "komira//src/awslc:awslc",
+        "komira//src/byte_buffer:byte_buffer",
+        "komira//src/clock:clock",
+        "komira//src/column_kernels:column_kernels",
+        "komira//src/compression:compression",
+        "komira//src/containers:containers",
+        "komira//src/counters:counters",
+        "komira//src/crypto:crypto",
+        "komira//src/dynamic_filter:dynamic_filter",
+        "komira//src/encoding:encoding",
+        "komira//src/hashing:hashing",
+        "komira//src/host_probe:host_probe",
+        "komira//src/join_assembly:join_assembly",
+        "komira//src/json:json",
+        "komira//src/libc:libc",
+        "komira//src/log:log",
+        "komira//src/lz4:lz4",
+        "komira//src/metrics:metrics",
+        "komira//src/name_registry:name_registry",
+        "komira//src/plan_expr:plan_expr",
+        "komira//src/plan_ir:plan_ir",
+        "komira//src/plan_stats:plan_stats",
+        "komira//src/retry:retry",
+        "komira//src/scalar_arithmetic:scalar_arithmetic",
+        "komira//src/scan_source:scan_source",
+        "komira//src/simd_ops:simd_ops",
+        "komira//src/spsc_ring:spsc_ring",
+        "komira//src/sync:sync",
+        "komira//src/trace:trace",
+        "komira//src/tstr_codec:tstr_codec",
+        "komira//src/tstree_codec:tstree_codec",
+        "komira//src/zlib:zlib",
+        "komira//tools/build/mojo/runtime_paths:runtime_paths",
+    ],
+    test_srcs = [
+        "tests/test_dirty_cap.mojo",
+        "tests/test_edges.mojo",
+        "tests/test_gate.mojo",
+        "tests/test_generation.mojo",
+        "tests/test_harness.mojo",
+        "tests/test_hedge.mojo",
+        "tests/test_late_events.mojo",
+        "tests/test_lost.mojo",
+        "tests/test_order.mojo",
+        "tests/test_paths.mojo",
+        "tests/test_plan.mojo",
+        "tests/test_profiles.mojo",
+        "tests/test_queue.mojo",
+        "tests/test_races.mojo",
+        "tests/test_retries.mojo",
+        "tests/test_route.mojo",
+        "tests/test_single_flight.mojo",
+        "tests/test_surface.mojo",
+        "tests/test_units.mojo",
+        "tests/test_values.mojo",
+        "tests/test_verify.mojo",
+        "tests/test_wants.mojo",
+    ],
+    visibility = ["PUBLIC"],
+)
