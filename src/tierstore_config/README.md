@@ -44,6 +44,22 @@ interface) and refused above `server.memory_limit` or the host's memory.
 gives the threads of the I/O lane (section 3.2): 16 unless the file gives a
 count, from 1 to 4096. The Rust release warns about both and ignores them.
 
+`load_checked` is that load and those checks for a start: it answers the
+settings and the notes of a file that passes, and raises the line
+`--check-config` prints (after `tierstore: `) for one that does not:
+
+<!-- mojo-hidden from std.testing import assert_equal -->
+```mojo
+from tierstore_config import HostFacts, RunFlags, load_checked
+
+var said = String()
+try:
+    _ = load_checked("no-such-node.toml", HostFacts(euid=0, memory_bytes=0), RunFlags.none())
+except e:
+    said = String(e)
+assert_equal(said, "reading the config file no-such-node.toml: No such file or directory (os error 2)")
+```
+
 A file that cannot be read is refused with its path, and so is a run
 without `--check-config`, since this release serves no node yet:
 

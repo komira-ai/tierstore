@@ -27,6 +27,45 @@ serves no request of its own yet: the S3 front (step T5) takes requests through 
   sockets, so a connection the kernel had queued is reset; the Rust release's door, which accepts and serves those
   first, comes with the accept loop of the S3 front (step T5).
 
+A service started from a node file (the helpers of `tierstore_service.testing` write one with its key files under
+`$TEST_TMPDIR`): a job on its I/O lane, a buffer of its read pool, and its drain while a request runs:
+
+<!-- mojo-hidden from std.testing import assert_equal, assert_false, assert_true -->
+```mojo
+from async_rt.work_stealing.step_io import StepIo
+from tierstore_config import RunFlags
+from tierstore_service import Drained, start_service
+from tierstore_service.testing import Board, HeldJob, RequestTask, await_result, node_file, node_host
+
+comptime MS: UInt64 = 1_000_000
+var file = node_file("readme", 'max_concurrent_reads = 1\ndrain_lb_wait = "1s"\ndrain_deadline = "1m"\n')
+var service = start_service[RequestTask, HeldJob](file, node_host(file), RunFlags.none())
+assert_equal(len(service.addresses()), 1)  # 127.0.0.1 on the port the kernel gave
+
+var board = Board()
+board.release()  # the job runs to its end at once
+var io = StepIo()
+var submitted = service.io_lane().submit(io, HeldJob(board, 7))
+assert_false(submitted.busy())
+var call = submitted.take_call()
+assert_equal(await_result(call), 7)
+
+var buffer = service.lease_read_buffer()
+assert_true(Bool(buffer))
+_ = buffer^
+
+var request = service.admit()
+service.begin_drain(0)
+assert_false(service.ready())
+assert_false(Bool(service.drain_step(999 * MS)))  # still listening and taking requests
+assert_false(Bool(service.drain_step(1_000 * MS)))  # settled: listeners closed, the request still runs
+assert_equal(len(service.addresses()), 0)
+assert_false(Bool(service.admit()))
+_ = request^
+var ended = service.drain_step(1_000 * MS)
+assert_equal(ended.value(), Drained(0))
+```
+
 A drain, step by step on times it is given: the request taken before the settle runs to its end, and none is taken
 after it:
 
