@@ -1,0 +1,102 @@
+# The beta check of the Mojo S3 front (docs/design/mojo-tierstore.md, section 5.3, item 3): the Rust
+# release's object-store conformance runner (crates/objstore-conformance) against the Mojo front,
+# `buck2 test //src/tierstore_front:rust_conformance` on the build farm. It runs on the merged
+# commit, on each push to main, and by hand; no pull request starts it, and no release waits for it
+# (the unit tests of the front are the pull request's, in `//:mojo` of farm.yml). The test
+# (src/tierstore_front/tests/test_rust_conformance.mojo) starts the front over an in-memory upstream
+# on a loopback port and runs the runner against it; it fails unless the runner passes every case.
+#
+# The job reaches the farm as farm.yml's does: komira's farm-connect joins the farm's private
+# network with this job's OIDC token (the one write scope it holds, which the workflow lint allows
+# to this job alone, under its exact `if:`: crates/xtask/tests/workflows/beta_front.rs), and the
+# test goes through komira's buck2-farm action, both pinned to farm.yml's komira commit, with
+# assert_remote built from komira's sources at it, and fails unless every summary line says
+# `local: 0`. Every step has a time limit of its own, under the job's.
+name: beta-front
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+# A run of each commit runs to its end.
+concurrency:
+  group: beta-front-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  conformance:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      # For farm-connect's tailnet join alone: the OIDC token the farm's network trusts.
+      id-token: write
+    env:
+      BUCK2_VERSION: 2026-11-15
+      BUCK2_SHA256: 51d209f834c3509bc83024bf4ede62cd907135e7b289b29ed69d763dcde67b04
+      # The Zig komira builds assert_remote with (its toolchain `zig_next`).
+      ZIG_VERSION: 0.15.2
+      ZIG_SHA256: 02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 10
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+        timeout-minutes: 10
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 10
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-build-farm-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-build-farm-
+      - name: Install buck2 (pinned version and checksum)
+        timeout-minutes: 20
+        run: cargo xtask fetch --url "https://github.com/facebook/buck2/releases/download/$BUCK2_VERSION/buck2-x86_64-unknown-linux-gnu.zst" --sha256 "$BUCK2_SHA256" --out "$RUNNER_TEMP/bin/buck2" --extract zst
+      - name: Install Zig (pinned version and checksum)
+        timeout-minutes: 10
+        run: cargo xtask fetch --url "https://ziglang.org/download/$ZIG_VERSION/zig-x86_64-linux-$ZIG_VERSION.tar.xz" --sha256 "$ZIG_SHA256" --out "$RUNNER_TEMP/zig" --extract tar.xz --tree
+      - name: komira's assert_remote sources, at the actions' commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 10
+        with:
+          repository: komira-ai/komira
+          ref: b2080fe989248adf9b47d4bd14c0ecefa0802f79
+          path: target/komira
+          sparse-checkout: tools/build/ci/assert_remote/*.zig
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Build assert_remote
+        timeout-minutes: 10
+        run: '"$RUNNER_TEMP/zig/zig" build-exe -OReleaseSafe -fstrip -target x86_64-linux-musl -femit-bin="$RUNNER_TEMP/bin/assert_remote" target/komira/tools/build/ci/assert_remote/assert_remote.zig'
+      - name: Connect to the farm
+        uses: komira-ai/komira/.github/actions/farm-connect@b2080fe989248adf9b47d4bd14c0ecefa0802f79
+        timeout-minutes: 30
+        with:
+          ts-client-id: ${{ vars.TS_CLIENT_ID }}
+          ts-audience: ${{ vars.TS_AUDIENCE }}
+          farm-address: ${{ vars.FARM_ADDRESS }}
+          farm-instance: ${{ vars.FARM_INSTANCE }}
+          farm-properties: ${{ vars.FARM_LINUX_X86_64_PROPERTIES }}
+          tls: ${{ vars.FARM_TLS || 'false' }}
+      - name: buck2 has the farm's worker property set
+        timeout-minutes: 10
+        run: cargo xtask farm-check --buck2 "$RUNNER_TEMP/bin/buck2"
+      - name: buck2 test //src/tierstore_front:rust_conformance on the farm, local 0
+        uses: komira-ai/komira/.github/actions/buck2-farm@b2080fe989248adf9b47d4bd14c0ecefa0802f79
+        timeout-minutes: 90
+        with:
+          args: test //src/tierstore_front:rust_conformance
+          assert-remote: ${{ runner.temp }}/bin/assert_remote
+          buck2: ${{ runner.temp }}/bin/buck2
+      - name: Stop buck2
+        if: ${{ always() }}
+        timeout-minutes: 5
+        run: '"$RUNNER_TEMP/bin/buck2" kill'

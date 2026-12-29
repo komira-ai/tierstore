@@ -21,6 +21,12 @@
 # `bind_v6` sets the option.
 # Closing the listeners closes every socket: from then on the kernel refuses
 # a connect to their ports.
+#
+# A front that accepts on the sockets from threads of its own borrows their
+# descriptors (`lend`). From then on the settle of a drain (`settle`) only
+# forgets their addresses: the sockets stay open while the front's threads
+# may still poll them, and the front closes them (`close`) once its threads
+# have ended, so no descriptor is closed under a thread that waits on it.
 # =============================================================================
 
 from std.collections import Optional
@@ -124,11 +130,13 @@ struct Listeners(Movable):
 
     var _sockets: Slab[TcpListener]
     var _addresses: List[String]
+    var _lent: Bool
 
     def __init__(out self):
         """No socket."""
         self._sockets = Slab[TcpListener]()
         self._addresses = List[String]()
+        self._lent = False
 
     @staticmethod
     def bind(configured: List[String], backlog: Int32) raises -> Listeners:
@@ -165,6 +173,25 @@ struct Listeners(Movable):
     def count(self) -> Int:
         """The open sockets."""
         return len(self._sockets)
+
+    def lend(mut self) -> List[Int32]:
+        """The descriptor of each open socket, in the order of `addresses`,
+        for a front to accept on until it calls `close`; from now on
+        `settle` leaves the sockets open (see the header)."""
+        self._lent = True
+        var fds = List[Int32](capacity=len(self._sockets))
+        for i in range(len(self._sockets)):
+            fds.append(self._sockets[i].fd())
+        return fds^
+
+    def settle(mut self):
+        """The settle of a drain: closes every socket, or, when they are
+        lent, forgets their addresses and leaves them open for the front to
+        close."""
+        if self._lent:
+            self._addresses.clear()
+            return
+        self.close()
 
     def close(mut self):
         """Closes every socket. A second call does nothing."""

@@ -9,6 +9,10 @@ load("@komira//tools/build/mojo:defs.bzl", "mojo_library")
 # README.md, and makes the package only once they all pass.
 mojo_library(
     name = "tierstore_service",
+    # testing.mojo is in srcs, though only tests and README examples use it: komira's mojo_library has no
+    # test-only module of a package. A `test_deps` package may not depend on this one (buck2 refuses the
+    # cycle), and README examples see `deps` alone, while testing.mojo needs this package's private helpers
+    # (listeners.mojo's) and its types, and the tests of tierstore_front start a service with it.
     srcs = glob(["tierstore_service/*.mojo"]),
     # Nothing publishes this package: it is built into the tierstore binary of this repository.
     conda = False,

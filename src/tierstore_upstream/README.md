@@ -1,7 +1,7 @@
 # tierstore_upstream
 
-The upstream of the Mojo tierstore (docs/design/mojo-tierstore.md, step T3
-of section 6, section 2.3): the store tierstore reads from and writes to,
+The upstream of the Mojo tierstore (docs/design/mojo-tierstore.md, steps T3
+and T5 of section 6, section 2.3): the store tierstore reads from and writes to,
 over the endpoints of one logical store, each a komira `objectstore`
 RefinedStore. It ports the Rust release's endpoint failover and health
 (crates/objstore-s3/src/s3/failover.rs, health.rs), its repair of cut PUTs
@@ -14,6 +14,17 @@ RefinedStore. It ports the Rust release's endpoint failover and health
   before its sink had a byte; at most `endpoint_attempts` sends in all. A
   write whose body was read, a write or a delete that stalled, and anything
   cut, is not sent again: it may have landed.
+- The verbs the S3 front passes through (step T5) go the same way:
+  `list_page` (sent on after a failed connect or a stall, as `head` is),
+  and `delete`, `copy_object`, `create_upload`, `upload_part`,
+  `complete_upload` and `abort_upload`, sent on only after a failed
+  connect. `upload_part` stores a part of the length its caller states and
+  refuses a body that ends short of it or goes on past it.
+- `S3Store` and `s3_upstream` make an `Upstream` over komira's
+  `objectstore_s3`, one store per endpoint, each with path addressing, one
+  attempt per request (the upstream sends a request on) and the request
+  timeout given; an endpoint that is not an `http://` URL is refused by
+  name, as this release dials plain TCP.
 - `write` makes an object of a length the caller states: one PUT up to
   `single_put_max`, else a multipart upload whose parts follow S3's rules
   (`part_size_of`). Every single PUT carries a token of its own (the user
@@ -72,7 +83,6 @@ assert_equal(up.set_aside()[0], True)
 
 ## What is left to later steps
 
-The S3 binding (an `Upstream` over komira's `objectstore_s3`, from the node
-file), the RAM cache and the verbs of listing and copying come with the
-steps that use them (section 6). The Rust release's logs of the looks and
+The RAM cache comes with the step that uses it (section 6). An `https://`
+endpoint is refused: this release's S3 store has no TLS dialer. The Rust release's logs of the looks and
 the clean-up are not ported; their counts are what this package keeps.

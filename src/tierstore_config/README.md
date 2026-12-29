@@ -30,6 +30,14 @@ the line and column the Rust release's TOML reader adds.
 - `RunFlags` holds the drain flags of the release before
   (`--drain-lb-wait`, `--drain-deadline`).
 
+The keys of `[server]` are those of the Rust release, with its defaults and
+bounds (`server.mojo`: the plain numbers in the order that release reads
+them, then the paths, names and lists). A key of `[server]` that neither
+release knows is warned and ignored, as the Rust release does,
+so a file written for a later release still loads; the warning is one line
+on standard error, `tierstore: config key server.<name> is not known to this
+release and is ignored` (`unknown_key_line`).
+
 What this release serves, and so what it accepts, is a cache node:
 `[local_cache]` over an s3 `[cold_store]`, with s3, mount-provider and fs
 interfaces. A part of the Rust release it does not serve (`[hot_store]`,

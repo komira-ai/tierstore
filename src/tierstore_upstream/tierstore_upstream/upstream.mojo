@@ -33,6 +33,15 @@
 # error. An abort that fails is kept and sent again when the store next
 # answers.
 #
+# PASS-THROUGH (the S3 front, step T5). `list_page`, `delete`,
+# `copy_object` and a client's own multipart upload (`create_upload`,
+# `upload_part`, `complete_upload`, `abort_upload`) are sent as the verbs
+# above are, by the same failover: a listing is a read (a GET), sent again
+# after a stall as `head` is; the others are sent again only when they never
+# reached the store, as the Rust release's store sends every request but a
+# GET or a HEAD (crates/objstore-s3/src/s3/mod.rs, `send`). A client's upload
+# is the client's: its failure is the client's to abort, as S3 leaves it.
+#
 # The work after a failed write (the looks, the aborts, the passes over the
 # failed aborts) and the probes never run inside the request that caused
 # them: `run_pending` runs what is due, so a caller is never held by them.
@@ -52,6 +61,8 @@ from objectstore import (
     CompletedPart,
     ContentType,
     GetRange,
+    ListCursor,
+    ListPage,
     ObjectMeta,
     Path,
     PutOptions,
@@ -295,6 +306,53 @@ struct Upstream[S: RefinedStore, C: Clock](Movable):
                     raise e^
             sends += 1
 
+    def list_page(mut self, prefix: Path, start: Optional[ListCursor], max_keys: Int) raises -> ListPage:
+        """One page of the keys under `prefix`, at most `max_keys`, after
+        `start` (from the first for none); sent again as `head` is."""
+        var sends = 1
+        while True:
+            var index = self._pick()
+            try:
+                var page = self._endpoints[index].list_page(prefix, start, max_keys)
+                self._answered(index)
+                return page^
+            except e:
+                if not self._again(index, String(e), sends, True, True):
+                    raise e^
+            sends += 1
+
+    def delete(mut self, path: Path) raises:
+        """Deletes the object `path`; a key with no object is no error. Sent
+        again only after a send that never reached the store."""
+        var sends = 1
+        while True:
+            var index = self._pick()
+            try:
+                self._endpoints[index].delete(path)
+                self._answered(index)
+                return
+            except e:
+                if not self._again(index, String(e), sends, False, True):
+                    raise e^
+            sends += 1
+
+    def copy_object(mut self, source: Path, source_etag: String, dest: Path) raises -> ObjectMeta:
+        """Copies the object `source` to `dest` in the store, on the
+        condition that `source` has the entity tag `source_etag` when it is
+        not empty, and gives the meta of the copy. Sent again only after a
+        send that never reached the store."""
+        var sends = 1
+        while True:
+            var index = self._pick()
+            try:
+                var meta = self._endpoints[index].copy_object(source, source_etag, dest)
+                self._answered(index)
+                return meta^
+            except e:
+                if not self._again(index, String(e), sends, False, True):
+                    raise e^
+            sends += 1
+
     # ---- Writes ----
 
     def write[B: ChunkSource](
@@ -351,7 +409,7 @@ struct Upstream[S: RefinedStore, C: Clock](Movable):
             ).to_error()
         var part_bytes = part.value()
         var opts = _token_options(self._next_token())
-        var upload = self._create_upload(path, opts)
+        var upload = self.create_upload(path, opts)
         try:
             var parts = List[CompletedPart]()
             var number = 1
@@ -363,13 +421,15 @@ struct Upstream[S: RefinedStore, C: Clock](Movable):
                 parts.append(CompletedPart(number, etag))
                 left -= n
                 number += 1
-            var meta = self._complete_upload(path, upload, parts, precond)
+            var meta = self.complete_upload(path, upload, parts, precond)
             return meta^
         except e:
             self._hand_abort(path, upload.text)
             raise e^
 
-    def _create_upload(mut self, path: Path, opts: PutOptions) raises -> UploadId:
+    def create_upload(mut self, path: Path, opts: PutOptions) raises -> UploadId:
+        """Begins a multipart upload of `path` with `opts` and gives its id.
+        Sent again only after a send that never reached the store."""
         var sends = 1
         while True:
             var index = self._pick()
@@ -381,6 +441,19 @@ struct Upstream[S: RefinedStore, C: Clock](Movable):
                 if not self._again(index, String(e), sends, False, True):
                     raise e^
             sends += 1
+
+    def upload_part[B: ChunkSource](
+        mut self, path: Path, upload: UploadId, number: Int, length: Int64, mut body: B
+    ) raises -> String:
+        """Sends part `number` of `upload`, the `length` bytes of `body`, and
+        gives its entity tag. A body that ends short of `length` or goes on
+        past it raises, and the part is not stored. Sent again only after a
+        send that took no byte of the body and never reached the store.
+        Raises `MALFORMED` for a negative length."""
+        if length < 0:
+            raise StoreError.malformed(String("part ", number, " of ", path.raw(), ": a length of ", length)).to_error()
+        var window = _BodyWindow(Pointer(to=body), length, True)
+        return self._upload_part(path, upload, number, window)
 
     def _upload_part[B: ChunkSource, o: MutOrigin](
         mut self, path: Path, upload: UploadId, number: Int, mut window: _BodyWindow[B, o]
@@ -397,9 +470,12 @@ struct Upstream[S: RefinedStore, C: Clock](Movable):
                     raise e^
             sends += 1
 
-    def _complete_upload(
+    def complete_upload(
         mut self, path: Path, upload: UploadId, parts: List[CompletedPart], precond: WritePrecondition
     ) raises -> ObjectMeta:
+        """Joins `parts` of `upload` into the object `path`, under
+        `precond`, and gives its meta. Sent again only after a send that
+        never reached the store."""
         var sends = 1
         while True:
             var index = self._pick()
@@ -407,6 +483,22 @@ struct Upstream[S: RefinedStore, C: Clock](Movable):
                 var meta = self._endpoints[index].complete_upload(path, upload, parts, precond)
                 self._answered(index)
                 return meta^
+            except e:
+                if not self._again(index, String(e), sends, False, True):
+                    raise e^
+            sends += 1
+
+    def abort_upload(mut self, path: Path, upload: UploadId) raises:
+        """Aborts `upload` of `path`. Sent again only after a send that
+        never reached the store; the store's error, an upload it does not
+        hold among them, is raised."""
+        var sends = 1
+        while True:
+            var index = self._pick()
+            try:
+                self._endpoints[index].abort_upload(path, upload)
+                self._answered(index)
+                return
             except e:
                 if not self._again(index, String(e), sends, False, True):
                     raise e^
@@ -621,17 +713,8 @@ struct Upstream[S: RefinedStore, C: Clock](Movable):
         done (aborted, or gone already)."""
         upload.tries += 1
         try:
-            var sends = 1
-            while True:
-                var index = self._pick()
-                try:
-                    self._endpoints[index].abort_upload(upload.key, UploadId(upload.id))
-                    self._answered(index)
-                    return True
-                except e:
-                    if not self._again(index, String(e), sends, False, True):
-                        raise e^
-                sends += 1
+            self.abort_upload(upload.key, UploadId(upload.id))
+            return True
         except e:
             return StoreError.kind_of(String(e)) == STORE_ERR_NOT_FOUND
 

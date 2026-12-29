@@ -2,7 +2,8 @@
 
 The service of the Mojo tierstore (`docs/design/mojo-tierstore.md`, section 3 and step T4 of section 6.2): its start
 from a node file, the sizes of its lanes and pools, its I/O lane, the listeners of its S3 front, and its drain. It
-serves no request of its own yet: the S3 front (step T5) takes requests through it.
+serves no request of its own: the S3 front (tierstore_front, step T5) serves its sockets and counts its requests
+through its `RequestGate`. `Service.settings()` gives the settings of the node file it was started from.
 
 - `start_service[T, J](path, host, flags)` starts the service of the node file at `path`. It loads and checks the
   file as `--check-config` does (tierstore_config's `load_checked`), so pools that add up past
@@ -29,8 +30,11 @@ serves no request of its own yet: the S3 front (step T5) takes requests through 
   The end shuts the runtime down once, which waits for the jobs the I/O lane is running: a read or a write already in
   the kernel is not cut. So the drain ends at most the longest such call after `server.drain_deadline`; with nothing
   running on the lane, at the deadline. The settle closes the listening sockets, so a connection the kernel had
-  queued is reset; the Rust release's door, which accepts and serves those first, comes with the accept loop of the
-  S3 front (step T5).
+  queued is reset. A front that serves the sockets from threads of its own (tierstore_front) borrows them with
+  `Service.lend_sockets`: the settle then leaves them open, takes their addresses off `addresses()`, and the front
+  closes them with `Service.close_listeners` once its threads have ended. The front takes no connection after the
+  settle, so a connection queued then is still reset when it closes them: the Rust release's door, which accepts
+  and serves those first, is not ported.
 
 A service started from a node file (the helpers of `tierstore_service.testing` write one with its key files under
 `$TEST_TMPDIR`): a job on its I/O lane, a buffer of its read pool, and its drain while a request runs:
