@@ -192,3 +192,39 @@ impl FoldHooks {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, mpsc};
+
+    use super::{FoldHooks, Step};
+
+    /// Asserts that `saw` tells nothing while no watcher is set, and that once one is set it calls
+    /// the watcher with the step it was given and with the lock that keeps the watcher free: the
+    /// watcher itself takes that lock with `try_lock`, which fails at once, never waits, while the
+    /// lock is held. Catches a `saw` that calls its watcher under the lock, so that a watcher that
+    /// blocks holds every other thread's steps.
+    #[test]
+    fn saw_calls_its_watcher_with_the_watch_lock_free() {
+        let hooks = Arc::new(FoldHooks::default());
+        let (tell, told) = mpsc::channel();
+        hooks.saw(Step::Noted);
+        let weak = Arc::downgrade(&hooks);
+        hooks.watch(move |step| {
+            let free = weak
+                .upgrade()
+                .is_some_and(|hooks| hooks.watch.try_lock().is_ok());
+            let _ = tell.send((step, free));
+        });
+        assert_eq!(
+            told.try_recv(),
+            Err(mpsc::TryRecvError::Empty),
+            "no watcher: nothing told"
+        );
+        hooks.saw(Step::Noted);
+        assert_eq!(told.try_recv(), Ok((Step::Noted, true)));
+        hooks.saw(Step::CloseAwaitsOpens);
+        assert_eq!(told.try_recv(), Ok((Step::CloseAwaitsOpens, true)));
+        assert_eq!(told.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+}
