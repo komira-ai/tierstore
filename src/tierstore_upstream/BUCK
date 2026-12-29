@@ -1,0 +1,64 @@
+load("@komira//tools/build/mojo:defs.bzl", "mojo_library")
+
+# The upstream of the Mojo tierstore (docs/design/mojo-tierstore.md, section 2.3, step T3): the store tierstore
+# reads from and writes to, over the endpoints of one logical store, each a komira `objectstore` RefinedStore.
+# upstream.mojo is the upstream: its requests, the failover between endpoints, the single PUT and the multipart
+# write, and the work after a failed write; health.mojo is the health of the endpoints (set aside, probes);
+# fate.mojo reads a store error as what became of a request; cut_put.mojo is the look after a PUT that got no
+# answer and the repair before a create-only PUT; cleanup.mojo the aborts of failed uploads and their passes;
+# bodies.mojo the windows a body and a sink are read and given through; testing.mojo the bodies, sinks and the
+# store that cuts requests that the tests use.
+#
+# `buck2 build //src/tierstore_upstream:tierstore_upstream` runs every test of `test_srcs` and the examples of
+# README.md, and makes the package only once they all pass.
+mojo_library(
+    name = "tierstore_upstream",
+    srcs = glob(["tierstore_upstream/*.mojo"]),
+    # Nothing publishes this package: it is built into the tierstore binary of this repository.
+    conda = False,
+    # The full closure (rule M11): the closure of komira's objectstore, which holds clock and containers.
+    deps = [
+        "komira//src/arrow:arrow",
+        "komira//src/arrow_ipc:arrow_ipc",
+        "komira//src/async_api:async_api",
+        "komira//src/async_rt:async_rt",
+        "komira//src/atomic_alias:atomic_alias",
+        "komira//src/byte_buffer:byte_buffer",
+        "komira//src/clock:clock",
+        "komira//src/column_kernels:column_kernels",
+        "komira//src/compression:compression",
+        "komira//src/containers:containers",
+        "komira//src/counters:counters",
+        "komira//src/dynamic_filter:dynamic_filter",
+        "komira//src/fs:fs",
+        "komira//src/hashing:hashing",
+        "komira//src/host_probe:host_probe",
+        "komira//src/join_assembly:join_assembly",
+        "komira//src/libc:libc",
+        "komira//src/log:log",
+        "komira//src/lz4:lz4",
+        "komira//src/metrics:metrics",
+        "komira//src/name_registry:name_registry",
+        "komira//src/objectstore:objectstore",
+        "komira//src/plan_expr:plan_expr",
+        "komira//src/plan_ir:plan_ir",
+        "komira//src/plan_stats:plan_stats",
+        "komira//src/retry:retry",
+        "komira//src/scalar_arithmetic:scalar_arithmetic",
+        "komira//src/scan_source:scan_source",
+        "komira//src/simd_ops:simd_ops",
+        "komira//src/spsc_ring:spsc_ring",
+        "komira//src/sync:sync",
+        "komira//src/trace:trace",
+        "komira//src/zlib:zlib",
+        "komira//tools/build/mojo/runtime_paths:runtime_paths",
+    ],
+    test_srcs = [
+        "tests/test_abort_retry.mojo",
+        "tests/test_cut_put.mojo",
+        "tests/test_failover.mojo",
+        "tests/test_health.mojo",
+        "tests/test_upstream_api.mojo",
+    ],
+    visibility = ["PUBLIC"],
+)
