@@ -9,8 +9,9 @@ load("@komira//tools/build/mojo:defs.bzl", "mojo_library")
 # its settings; plan.mojo the part plan; queue.mojo the class queues; route.mojo the choice of a copy; baseline.mojo
 # the baselines of its timeouts; gate.mojo the dirty-byte cap and the buffer slots; wants.mojo the bound of the
 # wanted cells; stats.mojo its counters; action.mojo what it hands its caller; fill.mojo, engine.mojo,
-# resolve.mojo, op.mojo, attempt.mojo and settle.mojo the engine; testing.mojo the doubles its tests drive it
-# with.
+# engine_state.mojo, engine_waits.mojo, engine_pump.mojo, resolve.mojo, op.mojo, attempt.mojo and settle.mojo the
+# engine; testing_budget.mojo, testing_entry.mojo, testing_upstream.mojo and testing_rig.mojo the doubles and the
+# driver its tests run it with, re-exported by testing.mojo.
 #
 # `buck2 build //src/tierstore_fetch:tierstore_fetch` runs every test of `test_srcs` and the examples of
 # README.md, and makes the package only once they all pass.
@@ -20,7 +21,7 @@ mojo_library(
     # Nothing publishes this package: it is built into the tierstore binary of this repository.
     conda = False,
     # The full closure (rule M11): tierstore_cache's (the cell states, pack ids and runs; komira's byte_buffer for
-    # the cell buffer pool, clock and crypto are in it), with the objectstore and fs of tierstore_upstream's.
+    # the cell buffer pool, clock, containers and crypto are in it).
     deps = [
         "//src/tierstore_cache:tierstore_cache",
         "komira//src/arrow:arrow",
@@ -38,7 +39,6 @@ mojo_library(
         "komira//src/crypto:crypto",
         "komira//src/dynamic_filter:dynamic_filter",
         "komira//src/encoding:encoding",
-        "komira//src/fs:fs",
         "komira//src/hashing:hashing",
         "komira//src/host_probe:host_probe",
         "komira//src/join_assembly:join_assembly",
@@ -48,7 +48,6 @@ mojo_library(
         "komira//src/lz4:lz4",
         "komira//src/metrics:metrics",
         "komira//src/name_registry:name_registry",
-        "komira//src/objectstore:objectstore",
         "komira//src/plan_expr:plan_expr",
         "komira//src/plan_ir:plan_ir",
         "komira//src/plan_stats:plan_stats",
