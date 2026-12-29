@@ -114,7 +114,7 @@ struct RequestGate(Copyable, Movable):
 
 
 @fieldwise_init
-struct Drained(Copyable, Equatable, Movable, Writable):
+struct Drained(Copyable, Equatable, ImplicitlyCopyable, Movable, Writable):
     """How a drain ended: the requests cut at its deadline (0 when every
     request ended)."""
 

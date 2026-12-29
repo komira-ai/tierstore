@@ -43,7 +43,7 @@ comptime READ_BUFFERS_PER_READ: Int = 2
 
 
 @fieldwise_init
-struct LaneSizes(Copyable, Equatable, Movable, Writable):
+struct LaneSizes(Copyable, Equatable, ImplicitlyCopyable, Movable, Writable):
     """The sizes of the lanes and the pools of one start."""
 
     var workers: Int

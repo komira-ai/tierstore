@@ -92,10 +92,12 @@ def test_a_request_whose_lane_is_busy_ends_with_the_answer_busy() raises:
     var board = Board()
     var io = StepIo()
     var calls = Slab[BlockingCall[HeldJob]].with_capacity(1 + lane.queue())
-    for i in range(1 + lane.queue()):
+    var first = lane.submit(io, HeldJob(board, 0))
+    calls.append(first.take_call())
+    board.wait_entered(1)
+    for i in range(1, 1 + lane.queue()):
         var taken = lane.submit(io, HeldJob(board, i))
         calls.append(taken.take_call())
-    board.wait_entered(1)
     var request = service.admit()
     assert_true(Bool(request))
     var task = service.spawn(RequestTask(request.take(), lane, HeldJob(board, 99)))

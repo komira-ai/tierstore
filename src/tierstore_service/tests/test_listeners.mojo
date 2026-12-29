@@ -61,7 +61,7 @@ def test_the_sockets_are_bound_in_order_and_closed_together() raises:
     assert_equal(listeners.count(), 2)
     var addresses = listeners.addresses()
     assert_equal(len(addresses), 2)
-    assert_equal(String(addresses[0][byte=0:20]), "[0:0:0:0:0:0:0:1]:")
+    assert_equal(String(addresses[0][byte=0:18]), "[0:0:0:0:0:0:0:1]:")
     assert_equal(String(addresses[1][byte=0:10]), "127.0.0.1:")
     for address in addresses:
         assert_equal(address.endswith(":0"), False)
