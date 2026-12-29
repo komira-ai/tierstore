@@ -17,7 +17,9 @@ RefinedStore. It ports the Rust release's endpoint failover and health
 - `write` makes an object of a length the caller states: one PUT up to
   `single_put_max`, else a multipart upload whose parts follow S3's rules
   (`part_size_of`). Every single PUT carries a token of its own (the user
-  metadata `write-token`).
+  metadata `write-token`) and names `Content-Type: application/octet-stream`
+  (`OBJECT_TYPE`), as the Rust release's does, so a store that sniffs the
+  type of an untyped PUT does not keep one cut short.
 - `Health` sets an endpoint aside after it failed (2 s, doubling, at most
   30 s, jittered), never the last one in turn, and names a probe of it when
   its time is up; an answered probe puts it back.
@@ -32,7 +34,8 @@ RefinedStore. It ports the Rust release's endpoint failover and health
   `set_aside` says which endpoints are aside.
 - `testing.mojo` has the bodies (`Held`, `Failing`), the sink (`Collected`)
   and the store that cuts and stalls requests (`CutStore`) that the tests
-  use.
+  use; `CutStore.content_types` says which `Content-Type` each write that
+  reached it named.
 
 A write to two endpoints, the first refusing its connection: the write lands
 through the second, and the first is set aside:

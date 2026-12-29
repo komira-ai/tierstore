@@ -27,6 +27,7 @@ from .cut_put import (
     LOOK_NOTHING,
     LOOK_REMOVED,
     Look,
+    OBJECT_TYPE,
     Seen,
     TOKEN_META,
     judge,
