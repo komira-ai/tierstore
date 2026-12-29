@@ -21,7 +21,8 @@
 # `run_pending`.
 #
 # CUT-PUT REPAIR (cut_put.rs). A write of at most `single_put_max` bytes is
-# one PUT carrying its token. A PUT that got no answer (it stalled, its
+# one PUT carrying its token and naming `Content-Type: application/octet-stream`
+# (`OBJECT_TYPE`), as the Rust release's PUT does. A PUT that got no answer (it stalled, its
 # connection went, or its body failed) is followed, once
 # `cut_put_look_after_ns` has passed, by the look at its key; a PUT that never
 # reached the store is not. A create-only PUT is preceded by the repair of a
@@ -49,6 +50,7 @@ from objectstore import (
     ChunkSink,
     ChunkSource,
     CompletedPart,
+    ContentType,
     GetRange,
     ObjectMeta,
     Path,
@@ -78,6 +80,7 @@ from .cut_put import (
     LOOK_LEFT,
     LOOK_NOTHING,
     LOOK_REMOVED,
+    OBJECT_TYPE,
     TOKEN_META,
     Cut,
     CutPuts,
@@ -318,7 +321,7 @@ struct Upstream[S: RefinedStore, C: Clock](Movable):
         mut self, path: Path, length: Int64, precond: WritePrecondition, mut body: B
     ) raises -> ObjectMeta:
         var token = self._next_token()
-        var opts = _token_options(token)
+        var opts = _token_options(token, Optional[ContentType](ContentType(OBJECT_TYPE)))
         if precond.is_create():
             self._repair_before_create(path)
         var window = _BodyWindow(Pointer(to=body), length, True)
@@ -650,8 +653,9 @@ struct Upstream[S: RefinedStore, C: Clock](Movable):
         self._aborts.end(self._clock.now_ns(), failed^, jitter)
 
 
-def _token_options(token: String) raises -> PutOptions:
-    """The options of a write that names itself by `token`."""
+def _token_options(token: String, var content_type: Optional[ContentType] = None) raises -> PutOptions:
+    """The options of a write that names itself by `token`, naming
+    `content_type` when it is set."""
     var meta = UserMetadata()
     meta.set(TOKEN_META, token)
-    return PutOptions(user_metadata=meta^)
+    return PutOptions(user_metadata=meta^, content_type=content_type^)

@@ -14,6 +14,13 @@
 #   a_cut_put_the_store_kept_nothing_of_counts_nothing,
 #   a_put_the_store_answered_is_not_looked_after,
 #   every_put_carries_a_token_of_its_own,
+#   a_put_names_its_type_so_the_store_keeps_nothing_of_it_cut_short (as the
+#     `Content-Type` each single PUT names:
+#     every_single_put_names_the_octet_stream_type,
+#     a_cut_put_and_the_create_only_put_after_its_repair_name_the_type,
+#     a_put_sent_on_to_the_next_endpoint_names_the_type and
+#     a_multipart_upload_names_no_type; CutStore records the type a PUT
+#     names and does not model the store's sniff of a PUT that names none),
 # the cases of crates/objstore-s3/tests/s3_cleanup.rs that are about the look
 # (a_put_that_never_reached_the_store_is_not_looked_after; the look's own
 # deadline), the unit tests of crates/objstore-s3/src/s3/cut_put.rs
@@ -21,8 +28,11 @@
 # the_record_of_cut_puts_is_taken_once_by_key_and_keeps_the_newest,
 # each_put_has_a_token_of_its_own) and the bound on the looks of cleanup.rs
 # (with_every_place_taken_no_task_is_spawned, its look part). Not ported: the
-# `Content-Type` and digest cases (komira's objectstore_s3 sends those) and the
-# content-bound write (a later step's).
+# digest case (a_put_that_names_its_digests_...: a write of this upstream
+# names no digest, as the Rust store's `put_stream` names none; komira's
+# objectstore_s3 sends the SHA-256 of the body of every single PutObject
+# itself, as `x-amz-checksum-sha256`) and the content-bound write (a later
+# step's).
 #
 # The store under the endpoint is tierstore_upstream's CutStore with
 # `keep_cuts`: it keeps a PUT that got no whole body as SeaweedFS does.
@@ -38,6 +48,7 @@ from objectstore import (
     PutOptions,
     STORE_ERR_ALREADY_EXISTS,
     STORE_ERR_NOT_FOUND,
+    STORE_OP_CREATE_UPLOAD,
     STORE_OP_DELETE_IF_MATCH,
     STORE_OP_HEAD,
     STORE_OP_PUT,
@@ -425,6 +436,98 @@ def test_every_put_carries_a_token_of_its_own() raises:
     assert_true(_is_hex32(ta) and _is_hex32(tb))
 
 
+comptime OCTETS = "[application/octet-stream]"
+"""One write that named `Content-Type: application/octet-stream`, as `_types`
+writes it."""
+
+
+def _types(e: Endpoint, op: UInt8) -> String:
+    """The `Content-Type` each write of kind `op` that reached the store under
+    `e` named, in order, each in brackets: "[]" for one that named none, ""
+    for no write."""
+    var named = e.inner().content_types(op)
+    var out = String()
+    for i in range(len(named)):
+        out += String("[", named[i], "]")
+    return out^
+
+
+def test_every_single_put_names_the_octet_stream_type() raises:
+    """A plain single PUT and a create-only one each name `Content-Type:
+    application/octet-stream`, as the Rust store's PUT does, and so does a
+    write of exactly `single_put_max` bytes. Catches: a PUT without a type,
+    whose body cut before its first byte SeaweedFS keeps as an object of 0
+    bytes."""
+    var mem = Mem()
+    var clock = ManualClock(start_ns=T0)
+    var e0 = Endpoint(CutStore[Mem](mem.clone()))
+    var tuning = UpstreamTuning(seed=SEED)
+    tuning.single_put_max = 6
+    var eps = Slab[Endpoint]()
+    eps.append(e0.clone())
+    var up = Up(eps^, clock.copy(), tuning)
+    _whole_write(up, "plain", 3, WritePrecondition.none())
+    _whole_write(up, "new", 3, _create())
+    _whole_write(up, "edge", 6, _create())
+    assert_equal(_types(e0, STORE_OP_PUT), String(OCTETS) * 3)
+    assert_equal(mem.get(Path.parse("edge")), bytes_of(6))
+
+
+def test_a_cut_put_and_the_create_only_put_after_its_repair_name_the_type() raises:
+    """A create-only PUT whose body failed named the type, and so does the
+    create-only PUT of its key sent after the repair (the HEAD and the DELETE
+    of the 0-byte object the look missed). Catches: the type set on one path
+    of the single PUT and not the other."""
+    var mem = Mem()
+    var clock = ManualClock(start_ns=T0)
+    var e0 = _keeping(mem)
+    var up = _up(clock, e0)
+    _cut_write(up, "k", 10, 0, _create())
+    e0.fail_next(STORE_OP_HEAD, 1)
+    assert_equal(_look_now(up, clock), 1)
+    assert_equal(_types(e0, STORE_OP_PUT), String(OCTETS))
+    _whole_write(up, "k", 10, _create())
+    assert_equal(_counts(up), "removed=1 left=0 failed=1")
+    assert_equal(_types(e0, STORE_OP_PUT), String(OCTETS) * 2)
+    assert_equal(mem.get(Path.parse("k")), bytes_of(10))
+
+
+def test_a_put_sent_on_to_the_next_endpoint_names_the_type() raises:
+    """A PUT whose first send never reached a store is sent to the next
+    endpoint with the type. Catches: options rebuilt for a send again without
+    the type."""
+    var mem = Mem()
+    var clock = ManualClock(start_ns=T0)
+    var e0 = Endpoint(CutStore[Mem](mem.clone()))
+    var e1 = Endpoint(CutStore[Mem](mem.clone()))
+    var eps = Slab[Endpoint]()
+    eps.append(e0.clone())
+    eps.append(e1.clone())
+    var up = Up(eps^, clock.copy(), UpstreamTuning(seed=SEED))
+    e0.fail_next_with(STORE_OP_PUT, StoreError.not_sent(String("connect refused (test)")))
+    _whole_write(up, "k", 4, _create())
+    assert_equal(_types(e0, STORE_OP_PUT), "")
+    assert_equal(_types(e1, STORE_OP_PUT), String(OCTETS))
+
+
+def test_a_multipart_upload_names_no_type() raises:
+    """A write one byte past `single_put_max` is a multipart upload, whose
+    CreateMultipartUpload names no type, as the Rust store's does: no single
+    PUT is sent. Catches: the bound between the two writes moved."""
+    var mem = Mem()
+    var clock = ManualClock(start_ns=T0)
+    var e0 = Endpoint(CutStore[Mem](mem.clone()))
+    var tuning = UpstreamTuning(seed=SEED)
+    tuning.single_put_max = 6
+    var eps = Slab[Endpoint]()
+    eps.append(e0.clone())
+    var up = Up(eps^, clock.copy(), tuning)
+    _whole_write(up, "big", 7, _create())
+    assert_equal(_types(e0, STORE_OP_CREATE_UPLOAD), "[]")
+    assert_equal(_types(e0, STORE_OP_PUT), "")
+    assert_equal(mem.get(Path.parse("big")), bytes_of(7))
+
+
 def test_a_look_past_its_deadline_deletes_nothing() raises:
     """A look whose HEAD took past the look's deadline (10 s) does not send its
     DELETE: the object stays, and the look counts a failure. Catches: a look
@@ -571,6 +674,10 @@ def main() raises:
     test_a_put_the_store_answered_is_not_looked_after()
     test_a_put_that_never_reached_the_store_is_not_looked_after()
     test_every_put_carries_a_token_of_its_own()
+    test_every_single_put_names_the_octet_stream_type()
+    test_a_cut_put_and_the_create_only_put_after_its_repair_name_the_type()
+    test_a_put_sent_on_to_the_next_endpoint_names_the_type()
+    test_a_multipart_upload_names_no_type()
     test_a_look_past_its_deadline_deletes_nothing()
     test_with_every_place_taken_a_look_is_not_made_and_is_counted()
     test_only_the_puts_own_object_of_another_length_is_removed()
