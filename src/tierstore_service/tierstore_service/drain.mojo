@@ -17,7 +17,14 @@
 #
 # A request is taken with `RequestGate.admit`, which answers none once the
 # service has settled; the `Admitted` it answers counts the request until it
-# is dropped. `DrainRun` moves the phases on the times it is given, so a test
+# is dropped. The count and the settle share one atomic word (the settle is
+# its `_CLOSED` bit), so a request is either counted before the settle or
+# refused without touching the count: the drain never counts a refused one.
+#
+# The settle closes the listening sockets: a connection the kernel had
+# queued and nothing had accepted is reset. The Rust release's door first
+# accepts and serves those; that comes with the accept loop of the S3 front
+# (step T5), which this step does not have. `DrainRun` moves the phases on the times it is given, so a test
 # drives it with a manual clock and reads no time of its own.
 # =============================================================================
 
@@ -37,16 +44,22 @@ comptime SETTLED: Int32 = 2
 
 comptime NS_PER_MS: UInt64 = 1_000_000
 
+comptime _CLOSED: Int32 = 1 << 30
+"""The bit of the request word that the settle sets; below it, the count of
+requests taken and not ended."""
+
 
 struct _GateCell(Movable):
     """What every handle of one gate shares."""
 
     var phase: AtomicI32
-    var in_flight: AtomicI32
+    var requests: AtomicI32
+    """The count of requests taken and not ended, with `_CLOSED` set once the
+    service has settled."""
 
     def __init__(out self):
         self.phase = AtomicI32(SERVING)
-        self.in_flight = AtomicI32(Int32(0))
+        self.requests = AtomicI32(Int32(0))
 
 
 struct Admitted(Movable):
@@ -58,8 +71,8 @@ struct Admitted(Movable):
         self._cell = ArcPointer[_GateCell](copy=cell)
 
     def __deinit__(deinit self):
-        _ = self._cell[].in_flight.fetch_sub(Int32(1))
-        _ = wake_all_by_address(self._cell[].in_flight)
+        _ = self._cell[].requests.fetch_sub(Int32(1))
+        _ = wake_all_by_address(self._cell[].requests)
 
 
 struct RequestGate(Copyable, Movable):
@@ -75,15 +88,13 @@ struct RequestGate(Copyable, Movable):
     def admit(self) -> Optional[Admitted]:
         """The request, counted until its `Admitted` is dropped, or none once
         the service has settled."""
-        # Counted first, then the phase read: a settle that stores its phase
-        # before this count reads the count with it, and one after it is seen
-        # here (both are sequentially consistent).
-        _ = self._cell[].in_flight.fetch_add(Int32(1))
-        if self._cell[].phase.load() == SETTLED:
-            _ = self._cell[].in_flight.fetch_sub(Int32(1))
-            _ = wake_all_by_address(self._cell[].in_flight)
-            return None
-        return Admitted(self._cell)
+        var word = self._cell[].requests.load()
+        while True:
+            if word & _CLOSED != 0:
+                return None
+            if self._cell[].requests.compare_exchange(word, word + 1):
+                return Admitted(self._cell)
+            word = self._cell[].requests.load()
 
     def phase(self) -> Int32:
         """`SERVING`, `NOT_READY` or `SETTLED`."""
@@ -95,7 +106,7 @@ struct RequestGate(Copyable, Movable):
 
     def in_flight(self) -> Int:
         """The requests taken and not ended."""
-        return Int(self._cell[].in_flight.load())
+        return Int(self._cell[].requests.load() & (_CLOSED - 1))
 
     def begin(self) -> Bool:
         """Begins the drain; true for the call that began it."""
@@ -105,12 +116,20 @@ struct RequestGate(Copyable, Movable):
     def settle(self):
         """Takes no new request from now on."""
         self._cell[].phase.store(SETTLED)
+        var word = self._cell[].requests.load()
+        while word & _CLOSED == 0:
+            if self._cell[].requests.compare_exchange(word, word | _CLOSED):
+                break
+            word = self._cell[].requests.load()
 
     def wait_for_an_end(self, seen: Int, timeout_ns: Int64):
         """Waits until the count of requests is no longer `seen`, or for
         about `timeout_ns` (a bound, not a promise: the caller reads the
         count and the time again)."""
-        _ = wait_on_address(self._cell[].in_flight, expected=Int32(seen), timeout_ns=timeout_ns)
+        var word = self._cell[].requests.load()
+        if Int(word & (_CLOSED - 1)) != seen:
+            return
+        _ = wait_on_address(self._cell[].requests, expected=word, timeout_ns=timeout_ns)
 
 
 @fieldwise_init

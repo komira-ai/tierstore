@@ -23,6 +23,9 @@ serves no request of its own yet: the S3 front (step T5) takes requests through 
   requests through `server.drain_lb_wait`; then `drain_step` closes the listeners and the `RequestGate` takes no new
   request; the drain ends when the requests taken (each an `Admitted`) have ended, or at `server.drain_deadline`
   after the settle with those still running counted as cut (`Drained`). `Service.drain(clock)` runs it to its end.
+  The end shuts the runtime down, which waits for the jobs the I/O lane is running. The settle closes the listening
+  sockets, so a connection the kernel had queued is reset; the Rust release's door, which accepts and serves those
+  first, comes with the accept loop of the S3 front (step T5).
 
 A drain, step by step on times it is given: the request taken before the settle runs to its end, and none is taken
 after it:

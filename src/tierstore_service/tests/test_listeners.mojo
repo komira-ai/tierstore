@@ -85,7 +85,19 @@ def test_a_text_that_is_no_socket_address_is_refused_naming_it() raises:
         assert_equal(_refusal(String(text)), String("binding ", text, ": not a socket address"))
 
 
+def test_an_ipv6_address_with_hex_groups_is_read_and_refused_at_bind() raises:
+    """An address of the documentation prefix, whose groups have the hex
+    digits a to f, is read as an address and refused by the kernel (no
+    interface holds it), not refused as text. Catches hex groups read as
+    no address."""
+    assert_equal(
+        _refusal("[2001:db8:0:0:0:0:0:abcd]:0"),
+        "binding [2001:db8:0:0:0:0:0:abcd]:0: bind() failed",
+    )
+
+
 def main() raises:
     test_a_cache_node_serves_each_port_on_loopback_too()
     test_the_sockets_are_bound_in_order_and_closed_together()
     test_a_text_that_is_no_socket_address_is_refused_naming_it()
+    test_an_ipv6_address_with_hex_groups_is_read_and_refused_at_bind()

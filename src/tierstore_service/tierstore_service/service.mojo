@@ -22,7 +22,11 @@
 #
 # The drain (drain.mojo) is begun with `begin_drain` and moved on with
 # `drain_step`, or run to its end by `drain` on a clock: at the settle it
-# closes the listeners, and at its end it shuts the runtime down.
+# closes the listeners, and at its end it shuts the runtime down. The
+# shutdown waits for the job each I/O lane thread is running (a read or a
+# write in the kernel is not cut), so a drain cut at its deadline answers
+# once those jobs have returned; the Rust release, which ends its process
+# at the deadline, does not wait for them.
 # =============================================================================
 
 from std.collections import Optional
@@ -148,8 +152,9 @@ struct Service[T: StealableTask, J: BlockingJob](Movable):
 
     def drain_step(mut self, now_ns: UInt64) raises -> Optional[Drained]:
         """Moves the drain to `now_ns`: closes the listeners at the settle,
-        and at the end shuts the runtime down and answers how the drain
-        ended. Raises when no drain has begun."""
+        and at the end shuts the runtime down (waiting for the jobs the I/O
+        lane is running) and answers how the drain ended. Raises when no
+        drain has begun."""
         if not self._drain:
             raise Error("tierstore: no drain has begun")
         var moved = self._drain.value().step(now_ns)

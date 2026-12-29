@@ -107,6 +107,7 @@ def test_the_deadline_cuts_the_requests_still_running() raises:
     var drained = service.drain_step(T0 + 10_000 * MS + 15 * 60_000 * MS)
     assert_true(Bool(drained))
     assert_equal(drained.value(), Drained(2))
+    assert_true(drained.value() != Drained(0))
     assert_equal(String(drained.value()), "Drained(abandoned=2)")
     _ = a^
     _ = b^
@@ -170,6 +171,27 @@ def test_waits_past_the_largest_time_stop_there() raises:
     _ = held^
 
 
+def test_a_refused_request_is_never_counted() raises:
+    """Once settled, a gate refuses every request without counting it, and a
+    second settle changes nothing; the request taken before the settle is
+    still counted, and its end is seen. Catches a refused request counted for
+    a moment (a drain at its deadline would count it as cut), and a settle
+    that shows in the count."""
+    var gate = RequestGate()
+    var held = gate.admit()
+    gate.settle()
+    gate.settle()
+    assert_equal(gate.phase(), SETTLED)
+    for _ in range(3):
+        assert_false(Bool(gate.admit()))
+    assert_equal(gate.in_flight(), 1)
+    gate.wait_for_an_end(0, Int64(0))
+    _ = held^
+    assert_equal(gate.in_flight(), 0)
+    assert_false(Bool(gate.admit()))
+    assert_equal(gate.in_flight(), 0)
+
+
 struct _Drainer(ThreadBody):
     var service: Service[RequestTask, HeldJob]
     var clock: ManualClock
@@ -211,4 +233,5 @@ def main() raises:
     test_a_second_begin_keeps_the_first_drain()
     test_the_phases_of_a_gate_and_its_run()
     test_waits_past_the_largest_time_stop_there()
+    test_a_refused_request_is_never_counted()
     test_drain_on_a_clock_runs_until_the_last_request_ends()
