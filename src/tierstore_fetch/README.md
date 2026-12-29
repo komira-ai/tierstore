@@ -60,6 +60,73 @@ assert_equal(total_len(rig.get_ranges(pack)), 8 * MIB)
 assert_true(rig.entry_bytes(pack, 0, 8 * MIB) == pack.bytes())
 ```
 
+The engine without the Rig: its caller takes each action `poll()` hands
+out, does it, and answers with the action's event. One wait for a pack of
+one cell: the caller opens the entry, answers the LOCATE, serves the GET in
+one chunk, checks the cell's SHA-256 the VERIFY hands it, and writes the
+cell the PUBLISH hands it:
+
+```mojo module
+from clock import ManualClock
+from crypto import sha256
+from std.testing import assert_equal, assert_true
+from tierstore_fetch import (
+    ACTION_GET, ACTION_LOCATE, ACTION_OPEN, ACTION_PUBLISH, ACTION_VERIFY, VERDICT_MATCH, VERDICT_MISMATCH, ClientId, DriveSignals, EngineConfig,
+    FetchEngine, JobReader, Located, Source, WaitOutcome,
+)
+from tierstore_fetch.testing import (
+    MIB, MemEntry, MemEntryStore, Pack, TestBudget, generation, hot, location, same_digest,
+)
+
+
+struct Copied(JobReader):
+    var bytes: List[UInt8]
+
+    def __init__(out self):
+        self.bytes = List[UInt8]()
+
+    def read[o: Origin](mut self, bytes: Span[UInt8, o]):
+        self.bytes.extend(bytes)
+
+
+def main() raises:
+    var pack = Pack.new("by-hand", MIB, 5)
+    var store = MemEntryStore()
+    var engine = FetchEngine[TestBudget, ManualClock, MemEntry](TestBudget(8), ManualClock(start_ns=0), EngineConfig())
+    var id = engine.wait(pack.spec, pack.all(), ClientId(1))
+    var kinds = List[UInt8]()
+    while True:
+        var next = engine.poll()
+        if not next:
+            break
+        var a = next.value().copy()
+        kinds.append(a.kind)
+        if a.kind == ACTION_OPEN:
+            engine.opened(a.id, store.open(a.pack.value(), a.size))
+        elif a.kind == ACTION_LOCATE:
+            var sources: List[Source] = [hot(1, pack.size())]
+            engine.located(a.id, Located.found(location(generation(1), pack.size(), sources^)))
+        elif a.kind == ACTION_GET:
+            engine.get_answer(a.id, a.request.value().generation, DriveSignals.none())
+            var body = pack.bytes()
+            assert_equal(engine.get_chunk(a.id, Span(body)), len(body))
+            engine.get_end(a.id)
+        elif a.kind == ACTION_VERIFY:
+            var copied = Copied()
+            engine.read_job(a.id, copied)
+            var same = same_digest(sha256(Span(copied.bytes)), a.expected.value())
+            engine.verified(a.id, VERDICT_MATCH if same else VERDICT_MISMATCH)
+        elif a.kind == ACTION_PUBLISH:
+            var copied = Copied()
+            engine.read_job(a.id, copied)
+            store.get(a.pack.value()).value().publish(a.cell, Span(copied.bytes))
+            engine.published(a.id, True)
+    assert_equal(kinds, [ACTION_OPEN, ACTION_LOCATE, ACTION_GET, ACTION_VERIFY, ACTION_PUBLISH])
+    assert_true(engine.outcome(id).value() == WaitOutcome.ready())
+    assert_equal(engine.budget().free(), 8)
+    engine.end_wait(id)
+```
+
 ## What is left to later steps
 
 The engine's caller over real I/O (the upstream of T3, the cache entries of

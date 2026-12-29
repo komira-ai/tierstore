@@ -398,8 +398,24 @@ struct UpstreamError(Copyable, Movable, Writable):
         return e^
 
     def write_to[W: Writer](self, mut writer: W):
-        """The kind, the key and the device."""
-        writer.write("upstream error ", self.kind, " of `", self.key, "` on ", self.device)
+        """The message of the Rust `UpstreamError` of the same kind: the key,
+        the device and the kind's fields."""
+        writer.write('"', self.key, '": ')
+        if self.kind == UPSTREAM_NOT_FOUND:
+            writer.write("not found at ", self.device)
+        elif self.kind == UPSTREAM_PRECONDITION_FAILED:
+            writer.write(self.device, " holds another generation (")
+            if self.actual:
+                writer.write(self.actual.value())
+            else:
+                writer.write("not said")
+            writer.write(")")
+        elif self.kind == UPSTREAM_UNAVAILABLE:
+            writer.write(self.device, " unavailable (retry after ", self.retry_after_ms, " ms)")
+        elif self.kind == UPSTREAM_CORRUPT:
+            writer.write(self.device, " found a crc mismatch at ", self.offset)
+        else:
+            writer.write("transport to ", self.device, ": ", self.reason)
 
 
 @fieldwise_init

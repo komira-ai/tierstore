@@ -81,6 +81,7 @@ mojo_library(
         "tests/test_retries.mojo",
         "tests/test_route.mojo",
         "tests/test_single_flight.mojo",
+        "tests/test_surface.mojo",
         "tests/test_units.mojo",
         "tests/test_values.mojo",
         "tests/test_verify.mojo",
