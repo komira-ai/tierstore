@@ -48,7 +48,7 @@
   git_origin = https://github.com/komira-ai/buildrules
   commit_hash = 51aa2c3ea4af06b5781f5c4914fa001ae6359f83
 
-# komira main at the commit below, which has the packages src/ needs (`toml` for src/tierstore_config;
+# komira main at the commit below, the merge of komira-ai/komira#2947, which has the packages src/ needs (`toml` for src/tierstore_config;
 # `libc`'s `fd_calls` and `path_calls` and `crypto`'s `sha256` for the entry store of src/tierstore_cache,
 # `byte_buffer`'s `BufferPool` for its tests, and `libc`'s `renameat`, komira-ai/komira#2801, for its tree
 # store; `objectstore_s3`'s streamed put, komira-ai/komira#2875, with the SHA-256 of the body it sends,
@@ -63,7 +63,7 @@
 # mopm_pins.bzl from komira's tools/build/cells/toolchains/ at the new commit.
 [external_cell_komira]
   git_origin = https://github.com/komira-ai/komira.git
-  commit_hash = 0863c5e4deb6b2fbda33d13f396de1d35214ce73
+  commit_hash = 31690f341f683f60a7c3057063afd4dc80b640c5
 
 # The farm's linux x86_64 worker property set, for buildrules, which reads it from this (the root)
 # cell. In CI, komira's farm-connect action (.github/workflows/farm.yml) writes it under

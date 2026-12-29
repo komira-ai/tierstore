@@ -70,6 +70,34 @@ assert_equal(second.calls(STORE_OP_PUT), Int64(1))
 assert_equal(up.set_aside()[0], True)
 ```
 
+A single PUT names `Content-Type: application/octet-stream`, and the store
+that took it says so:
+
+<!-- mojo-hidden
+from std.testing import assert_equal
+-->
+```mojo
+from clock import ManualClock
+from containers.slab import Slab
+from objectstore import Path, STORE_OP_PUT, SharedInMemoryConditionalStore, WritePrecondition
+from tierstore_upstream import CutStore, Held, OBJECT_TYPE, Upstream, UpstreamTuning, bytes_of
+
+comptime Mem = SharedInMemoryConditionalStore
+
+var mem = Mem()
+var store = CutStore[Mem](mem.clone())
+var endpoints = Slab[CutStore[Mem]]()
+endpoints.append(store.clone())
+var up = Upstream[CutStore[Mem], ManualClock](endpoints^, ManualClock(), UpstreamTuning(seed=1))
+
+var body = Held(bytes_of(3))
+_ = up.write(Path.parse("models/b"), 3, WritePrecondition.none(), body)
+var types = store.content_types(STORE_OP_PUT)
+assert_equal(len(types), 1)
+assert_equal(types[0], String("application/octet-stream"))
+assert_equal(types[0], String(OBJECT_TYPE))
+```
+
 ## What is left to later steps
 
 The S3 binding (an `Upstream` over komira's `objectstore_s3`, from the node
