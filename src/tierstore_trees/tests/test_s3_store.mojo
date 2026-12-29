@@ -13,9 +13,17 @@
 # answered 412 is ALREADY_EXISTS and one answered 500 keeps its status (the
 # put tries it again); a listing gives its keys and the token of the next
 # page.
+#
+# A put whose first dial is refused: komira names that request NOT_SENT, and
+# the put tries it again. The connections answer as a bucket that holds
+# nothing would (a HEAD 404, any other request 200), and only the first dial
+# of the process is refused: a connector factory keeps no state, so the count
+# of dials lives in the process.
 # =============================================================================
 
 from std.collections import Optional
+from std.ffi import _Global
+from std.memory import ArcPointer
 from std.os import getenv
 from std.pathlib import Path
 from std.testing import assert_equal, assert_false, assert_true
@@ -27,12 +35,18 @@ from encoding import base64_encode
 from http_core.transport.io_stream import Connector, IoStream, NEGOTIATED_HTTP_1_1, StreamIo, TRANSPORT_KIND_KERNEL_TCP
 from http_core.transport.scripted import ScriptedConnector, ScriptedStream
 
+from tierstore_trees.folder_tree import tree_from_folder
 from tierstore_trees.s3_store import S3TreeStore
+from tierstore_trees.seams import CountingDice, LinesSpeaker, VirtualTicks
 from tierstore_trees.store import Body, already_there, store_status, tried_again
+from tierstore_trees.testing import scratch, write_file
+from tierstore_trees.tree_lock import LockKind
+from tierstore_trees.tree_put import Put
 from tstr_codec import TreeDigest
 
 comptime _Store = S3TreeStore[ScriptedConnector]
 comptime _Logged = S3TreeStore[_LoggingConnector]
+comptime _Refusing = S3TreeStore[_RefusesFirstConnector]
 
 
 def _bytes(s: String) -> List[UInt8]:
@@ -234,6 +248,93 @@ def _holds(sent: List[UInt8], part: List[UInt8]) -> Bool:
     return False
 
 
+def _new_dials() -> ArcPointer[Int]:
+    return ArcPointer[Int](0)
+
+
+comptime _Dials = _Global["tierstore_trees_test_s3_store_dials", _new_dials]
+"""The dials `_RefusesFirstConnector`s were asked for, in the process."""
+
+
+def _dials() raises -> ArcPointer[Int]:
+    return _Dials.get_or_create_ptr()[].copy()
+
+
+struct _EmptyBucketStream(IoStream, Movable, Deinitable):
+    """Answers the request written to it as a bucket that holds nothing: a
+    HEAD 404, any other request 200 with an ETag; then closes."""
+
+    var _answer: ScriptedStream
+    var _chosen: Bool
+
+    def __init__(out self):
+        self._answer = ScriptedStream.empty()
+        self._chosen = False
+
+    def try_read[
+        RT: Runtime, o: Origin[mut=True],
+    ](mut self, mut reactor: Reactor[RT.Sink], dst: Span[UInt8, o]) raises -> StreamIo:
+        if not self._chosen:
+            raise Error("the connection was read before a request was written to it")
+        return self._answer.try_read[RT, o](reactor, dst)
+
+    def try_write[RT: Runtime](mut self, mut reactor: Reactor[RT.Sink], src: Span[UInt8, _]) raises -> StreamIo:
+        if not self._chosen:
+            var head = String(unsafe_from_utf8=src[0 : min(len(src), 5)])
+            if head == "HEAD ":
+                self._answer = ScriptedStream.from_read_script(_reply(404, "Not Found", ""))
+            else:
+                self._answer = ScriptedStream.from_read_script(_reply(200, "OK", 'ETag: "e1"\r\n'))
+            self._chosen = True
+        return StreamIo.ready(Int64(len(src)))
+
+    def unread(mut self, src: Span[UInt8, _]) raises:
+        self._answer.unread(src)
+
+    def close(var self):
+        pass
+
+    def negotiated_protocol(self) -> UInt8:
+        return NEGOTIATED_HTTP_1_1
+
+    def fd(self) -> Int32:
+        return Int32(-1)
+
+
+struct _RefusesFirstConnector(Connector, Movable, Deinitable):
+    """Refuses the first dial of the process, as a connect to a port no one
+    listens on is; each other dial is an `_EmptyBucketStream`."""
+
+    comptime Stream = _EmptyBucketStream
+
+    def __init__(out self):
+        pass
+
+    def connect[RT: Runtime](
+        mut self, mut reactor: Reactor[RT.Sink], ip_be: UInt32, port: UInt16
+    ) raises -> _EmptyBucketStream:
+        _ = ip_be
+        _ = port
+        var dials = _dials()
+        dials[] += 1
+        if dials[] == 1:
+            raise Error("connect: ECONNREFUSED")
+        return _EmptyBucketStream()
+
+    def transport_kind(self) -> UInt8:
+        return TRANSPORT_KIND_KERNEL_TCP
+
+    def is_tls(self) -> Bool:
+        return False
+
+    def set_dial_host(mut self, var host: String):
+        _ = host^
+
+
+def _mk_refuses_first() raises -> _RefusesFirstConnector:
+    return _RefusesFirstConnector()
+
+
 def _pattern(n: Int, seed: Int) -> List[UInt8]:
     var out = List[UInt8](capacity=n)
     for i in range(n):
@@ -328,10 +429,31 @@ def test_a_listing_reads_its_pages() raises:
     assert_false(end.next)
 
 
+def test_a_put_whose_first_dial_is_refused_tries_it_again_and_sends_the_tree() raises:
+    """The put's first request, the HEAD of the manifest, is refused at the
+    dial, which komira names NOT_SENT: the put waits 100 ms, tries the HEAD
+    again, and sends the tree's pack, list, manifest and root, each request
+    on a connection of its own."""
+    _dials()[] = 0
+    var root = scratch("first_dial_refused")
+    write_file(String(root, "/a.txt"), _bytes("aaaaaaaaaa"), 0o644)
+    var tree = tree_from_folder(root, "cas/")
+    var store = _Refusing("http://127.0.0.1:9300", "us-east-1", "tier-bucket", "AKIDTREEPUT", "secretsecretsecret", _mk_refuses_first)
+    var put = Put(store^, VirtualTicks(0), CountingDice(1), LinesSpeaker(), "cas/", LockKind.PUT)
+    var done = put.send(root, tree, None)
+    assert_equal(done.objects, UInt64(3))
+    assert_equal(len(put.ticks.sleeps), 1)
+    assert_equal(put.ticks.sleeps[0], UInt64(100))
+    # The refused dial, the HEAD of the manifest again, the HEAD and the PUT
+    # of the pack, and the PUTs of the list, the manifest and the root.
+    assert_equal(_dials()[], 7)
+
+
 def main() raises:
     test_a_head_gives_none_for_no_object_and_the_length_of_one()
     test_a_create_refused_keeps_its_answer()
     test_a_create_sends_its_key_its_bytes_and_their_sha256_only_if_none_is_there()
     test_a_remove_sends_one_delete_of_its_key()
     test_a_listing_reads_its_pages()
+    test_a_put_whose_first_dial_is_refused_tries_it_again_and_sends_the_tree()
     print("test_s3_store: PASS")
