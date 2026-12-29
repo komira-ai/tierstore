@@ -71,7 +71,7 @@ def test_a_full_io_lane_answers_busy_and_does_not_grow() raises:
         _ = refused.take_call()
     except e:
         message = String(e)
-    assert_equal(message, "tierstore: the I/O lane is busy (io_lane_queue=1024)")
+    assert_equal(message, "tierstore: the I/O lane is busy (io_queue=1024)")
     var after = service.metrics()
     assert_equal(after.blocking_refused, 1)
     assert_equal(after.blocking_busy, THREADS)
@@ -109,7 +109,7 @@ def test_a_request_whose_lane_is_busy_ends_with_the_answer_busy() raises:
     var task = service.spawn(RequestTask(request.take(), lane, HeldJob(board, 99)))
     var outcome = task^.join()
     assert_equal(outcome.kind(), OUTCOME_ERR)
-    assert_equal(outcome.message(), "tierstore: the I/O lane is busy (io_lane_queue=1024)")
+    assert_equal(outcome.message(), "tierstore: the I/O lane is busy (io_queue=1024)")
     assert_equal(service.gate().in_flight(), 0)
     board.release()
     for i in range(len(calls)):

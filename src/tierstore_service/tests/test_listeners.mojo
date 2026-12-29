@@ -62,18 +62,16 @@ def _wanted() -> List[String]:
 
 def test_every_listener_serves() raises:
     """Every socket of the set takes a connection, and there are as many as
-    were asked for, on ports of their own. (That each answers `/healthz`
-    comes with the S3 front, T5.) Catches a set that binds only its first
-    address."""
+    were asked for, each with the port the kernel gave; the two IPv4 sockets
+    on ports of their own (an IPv6 socket may share a number with one of
+    them). (That each answers `/healthz` comes with the S3 front, T5.)
+    Catches a set that binds only its first address."""
     var listeners = Listeners.bind(_wanted(), Int32(16))
     var bound = listeners.addresses()
     assert_equal(len(bound), 3)
-    var ports = List[UInt16]()
+    assert_true(port_of(bound[0]) != port_of(bound[1]))
     for at in bound:
-        var port = port_of(at)
-        assert_true(port != 0)
-        assert_false(port in ports)
-        ports.append(port)
+        assert_true(port_of(at) != 0)
         assert_true(connects_to(at), String(at, " takes no connection"))
     listeners.close()
 
@@ -227,7 +225,7 @@ def test_a_text_that_is_no_socket_address_is_refused_naming_it() raises:
     text bound as some other address."""
     var texts = _l(
         "localhost:80 1.2.3:80 256.0.0.1:80 127.0.0.1:65536 127.0.0.1:123456 127.0.0.1 "
-        + "[0:0:0:0:0:0:1]:80 [0:0:0:0:0:0:0:g]:80 0:0:0:0:0:0:0:1]:80"
+        "[0:0:0:0:0:0:1]:80 [0:0:0:0:0:0:0:g]:80 0:0:0:0:0:0:0:1]:80"
     )
     assert_equal(len(texts), 9)
     for text in texts:

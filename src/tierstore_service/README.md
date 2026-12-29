@@ -50,7 +50,8 @@ assert_equal(len(service.addresses()), 1)  # 127.0.0.1 on the port the kernel ga
 var board = Board()
 board.release()  # the job runs to its end at once
 var io = StepIo()
-var submitted = service.io_lane().submit(io, HeldJob(board, 7))
+var lane = service.io_lane()
+var submitted = lane.submit(io, HeldJob(board, 7))
 assert_false(submitted.busy())
 var call = submitted.take_call()
 assert_equal(await_result(call), 7)

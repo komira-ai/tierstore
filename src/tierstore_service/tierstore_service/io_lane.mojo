@@ -45,7 +45,7 @@ struct IoSubmission[J: BlockingJob](Movable):
         """The call of a job the lane took, to poll for its result. Raises
         when the lane was busy, or the call was taken already."""
         if self._busy:
-            raise Error(String("tierstore: the I/O lane is busy (io_lane_queue=", self._queue, ")"))
+            raise Error(String("tierstore: the I/O lane is busy (io_queue=", self._queue, ")"))
         if not self._call:
             raise Error("tierstore: the call of this job was taken already")
         return self._call.take()
