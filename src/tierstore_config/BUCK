@@ -34,6 +34,7 @@ mojo_library(
         "tests/test_fs_interface.mojo",
         "tests/test_interfaces.mojo",
         "tests/test_key_files.mojo",
+        "tests/test_load_checked.mojo",
         "tests/test_memory_limit.mojo",
         "tests/test_not_served.mojo",
         "tests/test_old_and_new_names.mojo",

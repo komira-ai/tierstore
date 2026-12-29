@@ -1,9 +1,9 @@
 # =============================================================================
 # test_server_table.mojo: `[server]` of a cache node: the node's id, the
 # facts file, the numbers with their ranges, the domains, the drain waits,
-# the hand-over socket and the memory limit, each refused in the Rust
-# release's words. Every case is the test node of the helpers below with
-# one change; `@` stands for its directory.
+# the hand-over socket, the threads of the I/O lane and the memory limit,
+# each refused in the Rust release's words. Every case is the test node of
+# the helpers below with one change; `@` stands for its directory.
 # =============================================================================
 
 from std.ffi import external_call
@@ -294,6 +294,20 @@ def test_the_handoff_socket() raises:
         "local_cache.path: must be an absolute path to be compared with server.handoff_socket")
 
 
+def test_the_io_lane_threads_are_from_1_to_4096() raises:
+    """16 when the file gives none; 0 and 4097 are refused in the words of
+    the other counts. Catches a lane of no thread, or a lane the file cannot
+    size."""
+    _refused("io-zero", "io_lane_threads = 0\n", "", "", "", "server.io_lane_threads: 0 is not between 1 and 4096")
+    _refused("io-big", "io_lane_threads = 4097\n", "", "", "", "server.io_lane_threads: 4097 is not between 1 and 4096")
+    var dir = _node_dir("io-default")
+    var loaded = load_config(_node(dir, "", ""), _host(dir), RunFlags.none())
+    assert_equal(loaded.settings.number("server.io_lane_threads"), UInt64(16))
+    var given = _node_dir("io-given")
+    loaded = load_config(_node(given, "io_lane_threads = 4096\n", ""), _host(given), RunFlags.none())
+    assert_equal(loaded.settings.number("server.io_lane_threads"), UInt64(4096))
+
+
 def test_the_memory_limit_is_a_size_above_zero() raises:
     """Catches a limit of 0, which no node fits."""
     _refused("mem-zero", "memory_limit = 0\n", "", "", "", "server.memory_limit: 0 is not between 1 and 18446744073709551615")
@@ -325,5 +339,6 @@ def main() raises:
     test_the_domains_are_domain_names()
     test_backend_check_wait_is_not_for_a_cache_node()
     test_the_handoff_socket()
+    test_the_io_lane_threads_are_from_1_to_4096()
     test_the_memory_limit_is_a_size_above_zero()
     test_a_value_of_the_wrong_kind_is_refused_without_its_value()
