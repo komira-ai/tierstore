@@ -4,9 +4,11 @@
 # Each list is the field list of the Rust release's table (its serde struct,
 # in declaration order), so a key the Rust release reads is never "unknown"
 # here, whether this release serves it, refuses it by name, or refuses it in
-# this shape of node. `server.memory_limit` is this release's own: the limit
-# the memory pools must fit in (memory.mojo); the Rust release warns about it
-# and ignores it, as it does any key it does not know.
+# this shape of node. `server.io_lane_threads` and `server.memory_limit` are
+# this release's own: the threads of the I/O lane (docs/design/mojo-tierstore.md,
+# section 3.2) and the limit the memory pools must fit in (memory.mojo); the
+# Rust release warns about each and ignores it, as it does any key it does not
+# know.
 # =============================================================================
 
 def top_keys() -> List[String]:
@@ -26,7 +28,7 @@ def server_keys() -> List[String]:
         "s3_read_retry_wait s3_endpoint_attempts header_timeout accept_pause listen_backlog door_grace "
         "door_look put_pieces_queued oci_handshake_timeout max_connections max_concurrent_reads "
         "max_blocking_threads s3_chunks_waiting dir_copy_chunk dir_read_chunk s3_single_put_max "
-        "s3_part_bytes drain_lb_wait drain_deadline handoff_socket handoff_wait memory_limit"
+        "s3_part_bytes drain_lb_wait drain_deadline handoff_socket handoff_wait io_lane_threads memory_limit"
     )
 
 

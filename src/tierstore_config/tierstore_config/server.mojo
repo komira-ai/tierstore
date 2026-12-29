@@ -13,6 +13,9 @@
 #   release before (`--drain-lb-wait`, `--drain-deadline`) give, never both;
 # - `handoff_socket` (default `<state dir>/handoff.sock`) and `handoff_wait`;
 # - `backend_check_wait`, which a cache node does not take;
+# - `io_lane_threads`, this release's count of the threads of the I/O lane
+#   (docs/design/mojo-tierstore.md, section 3.2): 16 unless the file gives
+#   one, from 1 to 4096;
 # - `memory_limit`, this release's limit of the memory pools (memory.mojo).
 #
 # The key files and the bucket's name are checked by `--check-config` after
@@ -190,6 +193,8 @@ def _tuning() -> List[Tunable]:
     rows.append(size("dir_read_chunk", 64 * KIB, 1, GIB))
     rows.append(count("s3_chunks_waiting", 32, 1, 1, 1024))
     rows.append(count("max_blocking_threads", 32, 64, 16, 4096))
+    # This release's own, beside the blocking threads of the Rust release.
+    rows.append(count("io_lane_threads", 32, 16, 1, 4096))
     rows.append(count("put_pieces_queued", 32, 4, 1, 4096))
     rows.append(count("max_connections", 32, 8192, 1, 1_000_000))
     rows.append(count("max_concurrent_reads", 32, 512, 1, 1_000_000))

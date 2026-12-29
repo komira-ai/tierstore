@@ -19,6 +19,9 @@ the line and column the Rust release's TOML reader adds.
   the checks the Rust release makes before it starts: the key files of
   `[server]` (owned by the user the server runs as, mode 0600, of the right
   form), distinct key ids, the shortest secret, the bucket's name.
+- `load_checked(path, host, flags)` is the same load and the same checks for a
+  start (tierstore_service): it raises the line a refusal prints after
+  `tierstore: `, and keeps the notes of a file it loads.
 - `HostFacts` is what the checks read of the host: the user the process runs
   as, the memory, `STATE_DIRECTORY`, and the user and group names.
   `HostFacts.read` reads the user from this process and the names from the
@@ -37,6 +40,9 @@ on the Rust release.
 Beside the Rust release's checks, the memory the file asks for is added up
 (section 3.4: the pools of reads, cache buffers, connections and the fs
 interface) and refused above `server.memory_limit` or the host's memory.
+`server.io_lane_threads`, this release's own key as `server.memory_limit` is,
+gives the threads of the I/O lane (section 3.2): 16 unless the file gives a
+count, from 1 to 4096. The Rust release warns about both and ignores them.
 
 A file that cannot be read is refused with its path, and so is a run
 without `--check-config`, since this release serves no node yet:
