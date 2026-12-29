@@ -7,18 +7,24 @@
 # `<VERB> <key> <status>` and answers from a script: once, or always, for a
 # verb and a key. The clock is virtual: a wait moves it on and is logged, so
 # the waits are asserted as numbers, never timed.
+#
+# A request that got no answer is raised in komira's words for it
+# (`s3_send_error`), from a store that fails its first request so.
 # =============================================================================
 
 from std.collections import Optional
 from std.os import makedirs, remove
 from std.testing import assert_equal, assert_false, assert_true
 
+from http_client.error import HTTP_ERROR_CONNECT_FAILED, HTTP_ERROR_NONE, HTTP_ERROR_STALLED
+from objectstore.types import STORE_ERR_NOT_SENT, STORE_ERR_STALLED, STORE_ERR_TRANSPORT, StoreError
+from objectstore_s3.errors import s3_send_error
 from tstr_codec import TreeDigest
 
 from tierstore_trees.folder_tree import FolderTree, tree_from_folder
 from tierstore_trees.memory_store import MemoryStore
 from tierstore_trees.seams import CountingDice, LinesSpeaker, VirtualTicks
-from tierstore_trees.store import Body, answer_text, tried_again
+from tierstore_trees.store import Body, KeyPage, TreeStore, answer_text, tried_again
 from tierstore_trees.testing import scratch, write_file
 from tierstore_trees.tree_lock import LockKind
 from tierstore_trees.tree_put import Put, root_expiry
@@ -121,6 +127,67 @@ def test_conflicts_and_server_errors_are_tried_again_and_a_refusal_is_not() rais
     assert_true(said.startswith(String(pack, ": store answered 403")), said)
     assert_equal(len(denied.ticks.sleeps), 0)
     assert_false(denied.store.holds(String(FOLDER, "l2/", tree.id.hex())))
+
+
+struct _FirstGetsNoAnswer(Movable, TreeStore):
+    """The store in memory, but its first request raises `said`."""
+
+    var inner: MemoryStore
+    var said: Optional[String]
+
+    def __init__(out self, said: String):
+        self.inner = MemoryStore()
+        self.said = said.copy()
+
+    def _first(mut self) raises:
+        if self.said:
+            var said = self.said.take()
+            raise Error(said^)
+
+    def length(mut self, key: String) raises -> Optional[UInt64]:
+        self._first()
+        return self.inner.length(key)
+
+    def create(mut self, key: String, size: UInt64, mut body: Body, sha256: TreeDigest) raises:
+        self._first()
+        self.inner.create(key, size, body, sha256)
+
+    def remove(mut self, key: String) raises:
+        self._first()
+        self.inner.remove(key)
+
+    def page(mut self, prefix: String, after: Optional[String]) raises -> KeyPage:
+        self._first()
+        return self.inner.page(prefix, after)
+
+
+def test_a_request_that_got_no_answer_is_tried_again_however_far_it_got() raises:
+    """komira names a request that got no answer by how far it got: NOT_SENT
+    (the dial failed), STALLED (sent, and no byte of an answer within the
+    request timeout) or TRANSPORT (anything else). Each, raised by the put's
+    first request, the HEAD of the manifest, is tried again after 100 ms, and
+    the put then sends the tree, as the Rust release tries every transport
+    error again."""
+    var root = _small("no_answer")
+    var tree = tree_from_folder(root, FOLDER)
+    var manifest = String(FOLDER, "l2/", tree.id.hex())
+    var outcomes = List[UInt8]()
+    outcomes.append(HTTP_ERROR_CONNECT_FAILED)
+    outcomes.append(HTTP_ERROR_STALLED)
+    outcomes.append(HTTP_ERROR_NONE)
+    var kinds = List[UInt8]()
+    kinds.append(STORE_ERR_NOT_SENT)
+    kinds.append(STORE_ERR_STALLED)
+    kinds.append(STORE_ERR_TRANSPORT)
+    for i in range(len(outcomes)):
+        var said = String(s3_send_error(outcomes[i], "HEAD", String("s3://tier-bucket/", manifest), "no answer"))
+        assert_equal(StoreError.kind_of(said), kinds[i], said)
+        var put = Put(_FirstGetsNoAnswer(said), VirtualTicks(0), CountingDice(1), LinesSpeaker(), FOLDER, LockKind.PUT)
+        var done = put.send(root, tree, None)
+        assert_equal(done.objects, UInt64(3), said)
+        assert_equal(len(put.ticks.sleeps), 1, said)
+        assert_equal(put.ticks.sleeps[0], UInt64(100), said)
+        assert_true(put.store.inner.holds(manifest), said)
 
 
 def test_a_store_that_always_answers_503_fails_the_put_after_the_budget() raises:
@@ -328,8 +395,9 @@ def test_a_tree_is_whole_unless_every_root_of_it_has_passed() raises:
 
 
 def test_which_answers_are_tried_again() raises:
-    """409, 500, 503, 599 and an answer that never came are tried again; 400,
-    403, 404, 412 and a body the put itself ended are not."""
+    """409, 500, 503, 599 and an answer that never came (TRANSPORT, NOT_SENT,
+    STALLED) are tried again; 400, 403, 404, 412, a body the put itself
+    ended and any other kind with no status are not."""
     var again = List[Int]()
     again.append(409)
     again.append(500)
@@ -338,6 +406,9 @@ def test_which_answers_are_tried_again() raises:
     for status in again:
         assert_true(tried_again(String("StoreError[TRANSPORT] PUT s3://b/k status=", status)), String(status))
     assert_true(tried_again("StoreError[TRANSPORT] PUT s3://b/k: connection reset"))
+    assert_true(tried_again("StoreError[NOT_SENT] HEAD s3://b/k: HttpError[CONNECT_FAILED] connect refused"))
+    assert_true(tried_again("StoreError[STALLED] PutObject s3://b/k: HttpError[TIMEOUT] no answer"))
+    assert_true(tried_again("StoreError[NOT_SENT] no credential for s3://b: none is configured"))
     var not_again = List[Int]()
     not_again.append(400)
     not_again.append(403)
@@ -347,6 +418,13 @@ def test_which_answers_are_tried_again() raises:
         assert_false(tried_again(String("StoreError[MALFORMED] PUT s3://b/k status=", status)), String(status))
     assert_false(tried_again("cas/l/x: changed while it was being put; put the folder again"))
     assert_false(tried_again("StoreError[TRANSPORT with no end"))
+    # With no status, only a request that got no answer is tried again, as the
+    # Rust release tries its transport errors and nothing else with no status.
+    assert_false(tried_again("StoreError[THROTTLED] PUT s3://b/k: slow down"))
+    assert_false(tried_again("StoreError[CONFLICT] PUT s3://b/k: busy"))
+    assert_false(tried_again("StoreError[NOT_FOUND] HEAD s3://b/k: none"))
+    assert_false(tried_again("StoreError[UNKNOWN] HEAD s3://b/k: what"))
+    assert_false(tried_again("HEAD s3://b/k: NOT_SENT"))
 
 
 def test_a_refusal_is_said_by_its_status_or_else_its_words() raises:
@@ -401,6 +479,7 @@ def test_a_roots_name_is_never_or_twenty_digits() raises:
 def main() raises:
     test_a_put_writes_the_objects_then_the_list_then_the_manifest_then_the_root()
     test_conflicts_and_server_errors_are_tried_again_and_a_refusal_is_not()
+    test_a_request_that_got_no_answer_is_tried_again_however_far_it_got()
     test_a_store_that_always_answers_503_fails_the_put_after_the_budget()
     test_an_object_of_the_wrong_length_is_deleted_and_written_again()
     test_a_packed_file_changed_between_the_reads_fails_the_put_naming_it()
