@@ -96,8 +96,10 @@ def test_drain_finishes_the_running_requests_and_refuses_new_ones() raises:
 def test_the_deadline_cuts_the_requests_still_running() raises:
     """Two requests run past the settle: one millisecond before the
     deadline the drain goes on; at the deadline it ends with both counted as
-    cut. Catches a deadline not kept, kept from the start of the drain
-    instead of the settle, or a cut count of the wrong requests."""
+    cut; a step after the end answers the same, with the runtime shut down
+    once. Catches a deadline not kept, kept from the start of the drain
+    instead of the settle, a cut count of the wrong requests, or an end that
+    moves on."""
     var service = _service("drain-cut", "10s", "15m")
     var a = service.admit()
     var b = service.admit()
@@ -109,6 +111,8 @@ def test_the_deadline_cuts_the_requests_still_running() raises:
     assert_equal(drained.value(), Drained(2))
     assert_true(drained.value() != Drained(0))
     assert_equal(String(drained.value()), "Drained(abandoned=2)")
+    var again = service.drain_step(T0 + 10_000 * MS + 16 * 60_000 * MS)
+    assert_equal(again.value(), Drained(2))
     _ = a^
     _ = b^
     _ = service^

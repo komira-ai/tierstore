@@ -19,6 +19,7 @@
 from std.collections import Optional
 from std.memory import ArcPointer
 from std.os import getenv, makedirs, stat
+from std.sys.info import CompilationTarget
 
 from async_rt.ops.waker_sink import NoopSink
 from async_rt.runtime.blocking_runtime import BlockingRuntime
@@ -35,6 +36,7 @@ from tierstore_config import HostFacts
 
 from .drain import Admitted
 from .io_lane import IoLane
+from .listeners import _host_text, _ipv4, _ipv6
 from .service import ServiceHost
 
 comptime GIB: UInt64 = 1 << 30
@@ -115,6 +117,48 @@ def connects(port: UInt16) -> Bool:
         ref reactor = rt.reactor()
         var stream = TcpStream.connect_loopback[NoopSink](reactor, port)
         _ = stream^
+        _ = rt^
+        return True
+    except:
+        return False
+
+
+def skipped_off_linux(test: String) -> Bool:
+    """True, with the reason on standard output, where the test `test` is not
+    run: it binds 127.0.0.2, which only Linux routes to loopback without
+    configuration (macOS has 127.0.0.1 alone until an alias is added)."""
+    if CompilationTarget.is_macos():
+        print(String(test, ": skipped: it binds 127.0.0.2, which macOS does not route to loopback"))
+        return True
+    return False
+
+
+def connects_to(address: String) -> Bool:
+    """Whether a connect to `address` (as `Listeners.addresses` writes it) is
+    taken by a listening socket; a wildcard is dialed by way of loopback, as
+    a client on this host reaches it. False when the kernel refuses it."""
+    try:
+        var port = port_of(address)
+        var host = _host_text(address)
+        var rt = BlockingRuntime[NoopSink].new(NoopSink(_placeholder=UInt8(0)))
+        ref reactor = rt.reactor()
+        var v6 = _ipv6(host)
+        if v6:
+            var bytes = v6.value()
+            var wildcard = True
+            for i in range(16):
+                if bytes[i] != 0:
+                    wildcard = False
+            if wildcard:
+                bytes[15] = 1
+            var stream = TcpStream.connect_v6[NoopSink](reactor, bytes, port)
+            _ = stream^
+        else:
+            var v4 = _ipv4(host)
+            if not v4 or host == "0.0.0.0":
+                v4 = _ipv4("127.0.0.1")
+            var stream = TcpStream.connect[NoopSink](reactor, v4.value(), port)
+            _ = stream^
         _ = rt^
         return True
     except:

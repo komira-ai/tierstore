@@ -40,10 +40,6 @@ on the Rust release.
 Beside the Rust release's checks, the memory the file asks for is added up
 (section 3.4: the pools of reads, cache buffers, connections and the fs
 interface) and refused above `server.memory_limit` or the host's memory.
-`server.io_lane_threads`, this release's own key as `server.memory_limit` is,
-gives the threads of the I/O lane (section 3.2): 16 unless the file gives a
-count, from 1 to 4096. The Rust release warns about both and ignores them.
-
 `load_checked` is that load and those checks for a start: it answers the
 settings and the notes of a file that passes, and raises the line
 `--check-config` prints (after `tierstore: `) for one that does not:

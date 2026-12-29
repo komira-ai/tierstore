@@ -18,7 +18,7 @@ from libc.anonymous_map import AnonymousMap
 from tierstore_config import RunFlags
 
 from tierstore_service import LaneSizes, Service, start_service
-from tierstore_service.testing import HeldJob, RequestTask, node_file, node_host
+from tierstore_service.testing import HeldJob, RequestTask, node_file, node_host, skipped_off_linux
 
 comptime POOLS = "max_concurrent_reads = 16\nmax_connections = 32\n"
 comptime CACHE = "read_buffers = 8\n"
@@ -74,22 +74,34 @@ def test_a_pool_larger_than_the_hosts_memory_is_refused_at_start() raises:
 
 
 def test_the_lanes_and_pools_take_their_sizes_from_the_file_and_the_host() raises:
-    """3 CPUs, 5 threads of the I/O lane, 32 connections and 4 reads: 3
-    workers, 5 threads and 320 places for the I/O lane, 48 tasks, 373
-    registrations and 8 read buffers, written in one line, and the runtime
+    """3 CPUs, `server.max_blocking_threads = 20`, 32 connections and 4
+    reads: 3 workers, 20 threads and 1280 places for the I/O lane, 48 tasks,
+    1348 registrations and 8 read buffers, written in one line, and the runtime
     runs 3 workers. Catches a lane sized by a constant, or by the machine
     rather than the CPUs the process may use."""
-    var file = node_file("start-sizes", "io_lane_threads = 5\nmax_connections = 32\nmax_concurrent_reads = 4\n")
+    var file = node_file("start-sizes", "max_blocking_threads = 20\nmax_connections = 32\nmax_concurrent_reads = 4\n")
     var service = start_service[RequestTask, HeldJob](file, node_host(file, cpus=3), RunFlags.none())
     var sizes = service.sizes()
-    assert_true(sizes == LaneSizes(workers=3, io_threads=5, io_queue=320, max_tasks=48, max_registrations=373, read_buffers=8))
-    assert_false(sizes != LaneSizes(workers=3, io_threads=5, io_queue=320, max_tasks=48, max_registrations=373, read_buffers=8))
+    assert_true(sizes == LaneSizes(workers=3, io_threads=20, io_queue=1280, max_tasks=48, max_registrations=1348, read_buffers=8))
+    assert_false(sizes != LaneSizes(workers=3, io_threads=20, io_queue=1280, max_tasks=48, max_registrations=1348, read_buffers=8))
     assert_equal(
         String(sizes),
-        "lanes: workers=3 io_lane_threads=5 io_lane_queue=320 tasks=48 registrations=373 read_buffers=8 of 1048576 bytes",
+        "lanes: workers=3 io_threads=20 io_queue=1280 tasks=48 registrations=1348 read_buffers=8 of 1048576 bytes",
     )
     assert_equal(len(service.metrics().workers), 3)
     assert_equal(len(service.notes()), 0)
+    _ = service^
+
+
+def test_the_io_lane_has_the_rust_releases_threads_when_the_file_gives_none() raises:
+    """No `server.max_blocking_threads`: the lane has the Rust release's 64
+    threads and 4096 places. Catches a lane sized apart from the key a
+    Rust node's file already has."""
+    var file = node_file("start-default-lane", "max_concurrent_reads = 1\n")
+    var service = start_service[RequestTask, HeldJob](file, node_host(file), RunFlags.none())
+    assert_equal(service.sizes().io_threads, 64)
+    assert_equal(service.io_lane().threads(), 64)
+    assert_equal(service.io_lane().queue(), 4096)
     _ = service^
 
 
@@ -141,6 +153,8 @@ def test_the_loopback_socket_that_cannot_be_bound_is_named_as_such() raises:
     a cache node adds, is held: refused in the Rust release's words for the
     loopback socket. Catches the added socket left out, or named as if the
     file had asked for it."""
+    if skipped_off_linux("test_the_loopback_socket_that_cannot_be_bound_is_named_as_such"):
+        return
     var holder = TcpListener.bind_loopback(UInt16(0), Int32(1))
     var port = holder.local_port()
     var file = node_file("start-loop", "max_concurrent_reads = 1\n", addresses=String('["127.0.0.2:', port, '"]'))
@@ -158,6 +172,8 @@ def test_the_front_listens_on_its_addresses_and_the_loopback_of_their_port() rai
     """The front on 127.0.0.2:P: it listens there and on 127.0.0.1:P, in that
     order, with the port the file gave. Catches the loopback socket not
     bound, or bound first."""
+    if skipped_off_linux("test_the_front_listens_on_its_addresses_and_the_loopback_of_their_port"):
+        return
     var probe = TcpListener.bind_loopback(UInt16(0), Int32(1))
     var port = probe.local_port()
     _ = probe^
@@ -190,6 +206,7 @@ def main() raises:
     test_a_pool_larger_than_the_nodes_limit_is_refused_at_start()
     test_a_pool_larger_than_the_hosts_memory_is_refused_at_start()
     test_the_lanes_and_pools_take_their_sizes_from_the_file_and_the_host()
+    test_the_io_lane_has_the_rust_releases_threads_when_the_file_gives_none()
     test_the_read_pool_answers_none_when_each_buffer_is_out()
     test_the_notes_of_the_load_are_kept()
     test_an_address_that_cannot_be_bound_stops_the_start_naming_it()

@@ -15,7 +15,10 @@
 # cannot be bound is named in the Rust release's words for it.
 #
 # The sockets are komira's `TcpListener` (SO_REUSEADDR, non-blocking). An
-# IPv6 socket keeps the system's IPV6_V6ONLY, where the Rust release sets it.
+# IPv6 socket keeps the system's IPV6_V6ONLY, where the Rust release sets it:
+# so on Linux, whose default is off, `0.0.0.0:P` and `[::]:P` cannot both be
+# bound, and a file that lists both is refused at the second until komira's
+# `bind_v6` sets the option.
 # Closing the listeners closes every socket: from then on the kernel refuses
 # a connect to their ports.
 # =============================================================================

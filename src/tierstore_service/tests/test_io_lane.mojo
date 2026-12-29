@@ -24,8 +24,12 @@ from tierstore_service import IO_QUEUE_PER_THREAD, IoLane, Service, start_servic
 from tierstore_service.testing import Board, HeldJob, RequestTask, await_result, node_file, node_host
 
 
-def _service(name: String, threads: Int) raises -> Service[RequestTask, HeldJob]:
-    var file = node_file(name, String("io_lane_threads = ", threads, "\nmax_concurrent_reads = 1\n"))
+comptime THREADS: Int = 16
+"""The fewest threads `server.max_blocking_threads` allows."""
+
+
+def _service(name: String) raises -> Service[RequestTask, HeldJob]:
+    var file = node_file(name, String("max_blocking_threads = ", THREADS, "\nmax_concurrent_reads = 1\n"))
     return start_service[RequestTask, HeldJob](file, node_host(file), RunFlags.none())
 
 
@@ -35,27 +39,27 @@ def _await_busy(service: Service[RequestTask, HeldJob], count: Int):
 
 
 def test_a_full_io_lane_answers_busy_and_does_not_grow() raises:
-    """A lane of 2 threads and 128 places: both threads are held and every
+    """A lane of 16 threads and 1024 places: every thread is held and every
     place is taken. The next job is answered busy at once; it is counted as
-    refused, never runs, and the lane keeps 2 threads busy and 128 jobs
+    refused, never runs, and the lane keeps 16 threads busy and 1024 jobs
     queued. Once the held jobs are let go, every job taken runs, all on the
-    lane's 2 threads. Catches a lane that adds a thread for a full queue,
+    lane's 16 threads. Catches a lane that adds a thread for a full queue,
     one that waits instead of answering, and one that queues past its
     places."""
-    var service = _service("io-full", 2)
+    var service = _service("io-full")
     var lane = service.io_lane()
-    assert_equal(lane.threads(), 2)
-    assert_equal(lane.queue(), 2 * IO_QUEUE_PER_THREAD)
+    assert_equal(lane.threads(), THREADS)
+    assert_equal(lane.queue(), THREADS * IO_QUEUE_PER_THREAD)
     var board = Board()
     var io = StepIo()
-    var calls = Slab[BlockingCall[HeldJob]].with_capacity(2 + lane.queue())
-    for i in range(2):
+    var calls = Slab[BlockingCall[HeldJob]].with_capacity(THREADS + lane.queue())
+    for i in range(THREADS):
         var held = lane.submit(io, HeldJob(board, i))
         calls.append(held.take_call())
-    board.wait_entered(2)
-    _await_busy(service, 2)
+    board.wait_entered(THREADS)
+    _await_busy(service, THREADS)
     for i in range(lane.queue()):
-        var queued = lane.submit(io, HeldJob(board, 2 + i))
+        var queued = lane.submit(io, HeldJob(board, THREADS + i))
         assert_false(queued.busy())
         calls.append(queued.take_call())
     assert_equal(service.metrics().blocking_queue_depth, lane.queue())
@@ -67,35 +71,37 @@ def test_a_full_io_lane_answers_busy_and_does_not_grow() raises:
         _ = refused.take_call()
     except e:
         message = String(e)
-    assert_equal(message, "tierstore: the I/O lane is busy (io_lane_queue=128)")
+    assert_equal(message, "tierstore: the I/O lane is busy (io_lane_queue=1024)")
     var after = service.metrics()
     assert_equal(after.blocking_refused, 1)
-    assert_equal(after.blocking_busy, 2)
+    assert_equal(after.blocking_busy, THREADS)
     assert_equal(after.blocking_queue_depth, lane.queue())
 
     board.release()
     for i in range(len(calls)):
         assert_equal(await_result(calls[i]), i)
-    assert_equal(board.ran(), 2 + lane.queue())
-    assert_equal(len(board.threads()), 2)
+    assert_equal(board.ran(), THREADS + lane.queue())
+    assert_equal(len(board.threads()), THREADS)
     _ = calls^
     _ = service^
 
 
 def test_a_request_whose_lane_is_busy_ends_with_the_answer_busy() raises:
-    """A lane of 1 thread with its thread held and its 64 places taken: a
+    """A lane of 16 threads, each held, and its 1024 places taken: a
     request's task is answered busy, ends with that error, and its request is
     ended (none in flight). Catches a task that waits on a full lane, or
     holds its request when refused."""
-    var service = _service("io-task-busy", 1)
+    var service = _service("io-task-busy")
     var lane = service.io_lane()
     var board = Board()
     var io = StepIo()
-    var calls = Slab[BlockingCall[HeldJob]].with_capacity(1 + lane.queue())
-    var first = lane.submit(io, HeldJob(board, 0))
-    calls.append(first.take_call())
-    board.wait_entered(1)
-    for i in range(1, 1 + lane.queue()):
+    var calls = Slab[BlockingCall[HeldJob]].with_capacity(THREADS + lane.queue())
+    for i in range(THREADS):
+        var held = lane.submit(io, HeldJob(board, i))
+        calls.append(held.take_call())
+    board.wait_entered(THREADS)
+    _await_busy(service, THREADS)
+    for i in range(THREADS, THREADS + lane.queue()):
         var taken = lane.submit(io, HeldJob(board, i))
         calls.append(taken.take_call())
     var request = service.admit()
@@ -103,7 +109,7 @@ def test_a_request_whose_lane_is_busy_ends_with_the_answer_busy() raises:
     var task = service.spawn(RequestTask(request.take(), lane, HeldJob(board, 99)))
     var outcome = task^.join()
     assert_equal(outcome.kind(), OUTCOME_ERR)
-    assert_equal(outcome.message(), "tierstore: the I/O lane is busy (io_lane_queue=64)")
+    assert_equal(outcome.message(), "tierstore: the I/O lane is busy (io_lane_queue=1024)")
     assert_equal(service.gate().in_flight(), 0)
     board.release()
     for i in range(len(calls)):
@@ -116,7 +122,7 @@ def test_a_request_runs_its_job_on_the_lane_and_ends_with_it() raises:
     """A request's task hands its job to the lane, parks, and is woken by the
     job's result; its request is counted until then. Catches a task that
     ends its request before its job, or is never woken."""
-    var service = _service("io-task", 1)
+    var service = _service("io-task")
     var board = Board()
     var request = service.admit()
     var task = service.spawn(RequestTask(request.take(), service.io_lane(), HeldJob(board, 7)))

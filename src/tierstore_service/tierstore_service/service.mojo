@@ -80,6 +80,9 @@ struct Service[T: StealableTask, J: BlockingJob](Movable):
     var _lb_wait_ms: UInt64
     var _deadline_ms: UInt64
     var _drain: Optional[DrainRun]
+    var _shut_down: Bool
+    """Whether the end of the drain has shut the runtime down: it does so
+    once, at the first step that answers how the drain ended."""
 
     def __init__(
         out self,
@@ -100,6 +103,7 @@ struct Service[T: StealableTask, J: BlockingJob](Movable):
         self._lb_wait_ms = lb_wait_ms
         self._deadline_ms = deadline_ms
         self._drain = None
+        self._shut_down = False
 
     def sizes(self) -> LaneSizes:
         """The sizes of the lanes and pools, set at start."""
@@ -163,7 +167,9 @@ struct Service[T: StealableTask, J: BlockingJob](Movable):
             moved = self._drain.value().step(now_ns)
         if moved != DRAIN_ENDED:
             return None
-        self._runtime.signal_shutdown_all()
+        if not self._shut_down:
+            self._runtime.signal_shutdown_all()
+            self._shut_down = True
         return self._drain.value().drained()
 
     def drain[C: Clock](mut self, clock: C) raises -> Drained:

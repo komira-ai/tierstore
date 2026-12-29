@@ -9,10 +9,12 @@
 # - workers: the CPUs the process may use, as komira's `host_probe` counts
 #   them (`service_worker_count`); the caller gives the count, so a test
 #   gives its own. They run the work-stealing runtime's tasks.
-# - the I/O lane: `server.io_lane_threads` threads (16 unless the file gives
-#   a count), the runtime's blocking pool, and a queue of
-#   `IO_QUEUE_PER_THREAD` places per thread. A job past a full queue is
-#   answered "busy", and no thread is added.
+# - the I/O lane: `server.max_blocking_threads` threads (64 unless the file
+#   gives a count, from 16 to 4096, the Rust release's key, default and
+#   bounds for the threads of its blocking calls), the runtime's blocking
+#   pool, and a queue of `IO_QUEUE_PER_THREAD` places per thread. A job past
+#   a full queue is answered "busy", and no thread is added; the Rust release
+#   has a call past its slots wait for one instead.
 # - tasks: one per connection (`server.max_connections`), and
 #   `SERVICE_TASKS` beside them for the service's own (a listener's accept,
 #   the drain).
@@ -71,9 +73,9 @@ struct LaneSizes(Copyable, Equatable, ImplicitlyCopyable, Movable, Writable):
         writer.write(
             "lanes: workers=",
             self.workers,
-            " io_lane_threads=",
+            " io_threads=",
             self.io_threads,
-            " io_lane_queue=",
+            " io_queue=",
             self.io_queue,
             " tasks=",
             self.max_tasks,
@@ -91,7 +93,7 @@ def lane_sizes(settings: Settings, workers: Int) raises -> LaneSizes:
     """The sizes of a start with `settings` on a host whose process may use
     `workers` CPUs (see the header). A count below 1 is refused by the
     runtime, as `host_probe` refuses it."""
-    var io_threads = Int(settings.number("server.io_lane_threads"))
+    var io_threads = Int(settings.number("server.max_blocking_threads"))
     var io_queue = io_threads * IO_QUEUE_PER_THREAD
     var max_tasks = Int(settings.number("server.max_connections")) + SERVICE_TASKS
     var read_buffers = Int(settings.number("server.max_concurrent_reads")) * READ_BUFFERS_PER_READ

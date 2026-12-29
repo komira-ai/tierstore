@@ -10,12 +10,15 @@ serves no request of its own yet: the S3 front (step T5) takes requests through 
   the lanes and pools (`LaneSizes`, written to the log), maps the read pool, starts komira's work-stealing runtime
   (`T` its tasks, `J` the jobs of its I/O lane) and binds the S3 front last. `ServiceHost` is what it reads of the
   host: the facts the file is checked against and the CPUs the process may use.
-- `lane_sizes(settings, workers)`: the workers are the CPUs; the I/O lane has `server.io_lane_threads` threads (16
-  unless the file gives a count) and `IO_QUEUE_PER_THREAD` places of its queue per thread; the tasks are
+- `lane_sizes(settings, workers)`: the workers are the CPUs; the I/O lane has `server.max_blocking_threads` threads
+  (the Rust release's key for the threads of its blocking calls, with its default, 64, and its bounds, 16 to 4096)
+  and `IO_QUEUE_PER_THREAD` places of its queue per thread; the tasks are
   `server.max_connections` and `SERVICE_TASKS`; the read pool holds `READ_BUFFERS_PER_READ` buffers of
   `READ_BUFFER_BYTES` for each of `server.max_concurrent_reads`. Nothing grows after the start.
 - `Service.io_lane()` is the I/O lane, the runtime's blocking pool: `IoLane.submit` hands it a job and never
-  waits. A full queue answers busy (`IoSubmission.busy`), the job is not run, and no thread is added.
+  waits. A full queue answers busy (`IoSubmission.busy`), the job is not run, and no thread is added. Here the two
+  releases differ: the Rust release has a call that finds every slot of its lane taken wait for one, holding no
+  thread, and refuses none.
 - `Service.lease_read_buffer()` lends a buffer of the read pool, or none when each is out.
 - `Listeners` are the sockets of the S3 front: the file's addresses in order, and `127.0.0.1` on each of their ports
   (`bind_set`), since a cache node has a local cache. An address that cannot be bound stops the start, named.
@@ -23,9 +26,11 @@ serves no request of its own yet: the S3 front (step T5) takes requests through 
   requests through `server.drain_lb_wait`; then `drain_step` closes the listeners and the `RequestGate` takes no new
   request; the drain ends when the requests taken (each an `Admitted`) have ended, or at `server.drain_deadline`
   after the settle with those still running counted as cut (`Drained`). `Service.drain(clock)` runs it to its end.
-  The end shuts the runtime down, which waits for the jobs the I/O lane is running. The settle closes the listening
-  sockets, so a connection the kernel had queued is reset; the Rust release's door, which accepts and serves those
-  first, comes with the accept loop of the S3 front (step T5).
+  The end shuts the runtime down once, which waits for the jobs the I/O lane is running: a read or a write already in
+  the kernel is not cut. So the drain ends at most the longest such call after `server.drain_deadline`; with nothing
+  running on the lane, at the deadline. The settle closes the listening sockets, so a connection the kernel had
+  queued is reset; the Rust release's door, which accepts and serves those first, comes with the accept loop of the
+  S3 front (step T5).
 
 A service started from a node file (the helpers of `tierstore_service.testing` write one with its key files under
 `$TEST_TMPDIR`): a job on its I/O lane, a buffer of its read pool, and its drain while a request runs:
@@ -88,14 +93,14 @@ assert_equal(drain.step(20_001 * MS), DRAIN_ENDED)
 assert_equal(drain.drained().value(), Drained(0))
 ```
 
-The sockets of a front on `10.0.0.5:9000` and `[::1]:9001`:
+The sockets of a front on `192.0.2.10:9000` and `[::1]:9001`:
 
 <!-- mojo-hidden from std.testing import assert_equal -->
 ```mojo
 from tierstore_service import bind_set
 
 var configured = List[String]()
-configured.append("10.0.0.5:9000")
+configured.append("192.0.2.10:9000")
 configured.append("[0:0:0:0:0:0:0:1]:9001")
-assert_equal(", ".join(bind_set(configured)), "10.0.0.5:9000, [0:0:0:0:0:0:0:1]:9001, 127.0.0.1:9000, 127.0.0.1:9001")
+assert_equal(", ".join(bind_set(configured)), "192.0.2.10:9000, [0:0:0:0:0:0:0:1]:9001, 127.0.0.1:9000, 127.0.0.1:9001")
 ```

@@ -79,9 +79,9 @@ def _refusal(file: String, host: HostFacts) raises -> String:
 def test_a_file_that_loads_and_passes_the_checks_keeps_its_notes() raises:
     """The settings of the file and the note of a key it ignores. Catches the
     checks' notes dropped, or the settings not those of the file."""
-    var file = _node("lc-pass", 'grant_max_lifetime = "1h"\nio_lane_threads = 3\n')
+    var file = _node("lc-pass", 'grant_max_lifetime = "1h"\nmax_blocking_threads = 20\n')
     var loaded = load_checked(file, _host(file), RunFlags.none())
-    assert_equal(loaded.settings.number("server.io_lane_threads"), UInt64(3))
+    assert_equal(loaded.settings.number("server.max_blocking_threads"), UInt64(20))
     assert_equal(len(loaded.notes), 1)
     assert_equal(
         loaded.notes[0], "tierstore: server.grant_max_lifetime is ignored: the read grant was removed; use a presigned GET URL"
@@ -101,10 +101,10 @@ def test_a_file_that_cannot_be_read_is_refused_with_its_path() raises:
 def test_a_file_the_load_refuses_is_refused_with_its_path_and_key() raises:
     """The line `--check-config` prints for it. Catches a load refusal
     without the file's path."""
-    var file = _node("lc-load", "io_lane_threads = 0\n")
+    var file = _node("lc-load", "max_blocking_threads = 15\n")
     assert_equal(
         _refusal(file, _host(file)),
-        String("config file ", file, ": server.io_lane_threads: 0 is not between 1 and 4096"),
+        String("config file ", file, ": server.max_blocking_threads: 15 is not between 16 and 4096"),
     )
 
 
