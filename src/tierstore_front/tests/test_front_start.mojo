@@ -1,14 +1,20 @@
 # =============================================================================
 # test_front_start.mojo: the start of the S3 front over a started service
-# (front.mojo), its refusals and notes, its threads to the end of a drain,
-# and a request held in the handler (handler.mojo) holding the drain.
+# (front.mojo), its refusals and notes, the descriptors it borrows, its
+# threads to the end of a drain, and a request held in the handler
+# (handler.mojo) holding the drain.
 # =============================================================================
 
+from std.sys.info import CompilationTarget
 from std.testing import assert_equal, assert_false, assert_true
 
 from aws_core import FixedClock
 from containers.slab import Slab
-from libc.at_calls import at_cwd, fchmodat
+from http_server.routing import Router
+from http_server.server import HttpServer
+from http_server.server_config import HttpServerConfig
+from libc.at_calls import OpenFlags, at_cwd, fchmodat, openat
+from libc.file_calls import fstat
 from objectstore import Path, SharedInMemoryConditionalStore
 from tierstore_config import RunFlags
 from tierstore_front import FrontCounts, front_threads, start_front
@@ -17,6 +23,7 @@ from tierstore_front.testing import (
     WRITES,
     Client,
     MemoryUpstream,
+    element_of,
     fixture_build,
     memory_endpoint,
     memory_upstreams,
@@ -74,9 +81,13 @@ def test_a_front_of_fewer_threads_than_sockets_is_refused() raises:
 
 def test_the_keys_the_front_does_not_serve_are_named_in_its_notes() raises:
     """A node with a read-only key file: the front starts, its notes name
-    `server.read_only_key_files`, and the read-only key is refused, while
-    the access key is served. Catches: a key file of the node silently
-    taken as the full key's, or silently dropped."""
+    `server.read_only_key_files`, a GET and a PUT signed with the read-only
+    key are each answered 403 `InvalidAccessKeyId` and the PUT stores
+    nothing, while the access key is served. The Rust release answers a key
+    its server was not given the same (`UNKNOWN_KEY` in
+    crates/tierstore/src/server/auth.rs; its test signs with a read-only key
+    a server without it). Catches: a key file of the node silently taken as
+    the full key's, or silently dropped."""
     var dir = scratch("front-notes")
     var ro = String(dir, "/read-only.key")
     with open(ro, "w") as f:
@@ -86,20 +97,80 @@ def test_the_keys_the_front_does_not_serve_are_named_in_its_notes() raises:
     var host = node_host(file)
     var service = start_service[RequestTask, HeldJob](file, host, RunFlags.none())
     var port = port_of(service.addresses()[0])
-    var front = start_front(
-        service,
-        memory_upstreams(memory_endpoint(SharedInMemoryConditionalStore()), 1),
-        FixedClock(NOW),
-        host,
-        fixture_build(),
-    )
+    var mem = SharedInMemoryConditionalStore()
+    _ = mem.put(Path.parse("data/kept"), bytes_of(3))
+    var front = start_front(service, memory_upstreams(memory_endpoint(mem), 1), FixedClock(NOW), host, fixture_build())
     var notes = front.notes()
     assert_equal(len(notes), 1)
     assert_equal(
         notes[0], "tierstore: server.read_only_key_files is not served by this release's S3 front; its keys are refused"
     )
+    var reader = Client(port, key_id="AKIDREADONLY", secret="fixture-secret-of-read-only")
+    var read = reader.send("GET", "/build-cas/data/kept")
+    assert_equal(status_of(read), "403 Forbidden")
+    assert_equal(element_of(read, "Code"), "InvalidAccessKeyId")
+    var write = reader.send("PUT", "/build-cas/data/b", body="b")
+    assert_equal(status_of(write), "403 Forbidden")
+    assert_equal(element_of(write, "Code"), "InvalidAccessKeyId")
+    assert_equal(len(mem.list_with_delimiter(Path.parse("data/")).objects), 1)
     assert_equal(status_of(Client(port).send("PUT", "/build-cas/data/a", body="a")), "200 OK")
+    assert_equal(len(mem.list_with_delimiter(Path.parse("data/")).objects), 2)
     _ = front^.stop(service)
+
+
+def test_a_descriptor_a_server_could_not_take_is_left_open_for_its_owner() raises:
+    """`HttpServer.from_listening_fd`, which each thread of the front wraps
+    a lent socket with (`start_front`), raises on a descriptor its reactor
+    cannot take (a file: epoll refuses it), and leaves that descriptor
+    open: once the failed construction is over the descriptor still answers
+    `fstat`, and it is closed when its owner closes it, so it is closed
+    once. Catches: a server construction that closes, on its failure path,
+    a descriptor it was lent, which `start_front`'s failure path would
+    leave for the service's `close_listeners` to close again."""
+    comptime if CompilationTarget.is_macos():
+        # kqueue takes a file for reading, so the construction does not fail.
+        print("test_a_descriptor_a_server_could_not_take_is_left_open_for_its_owner: skipped: kqueue accepts a file")
+        return
+    var path = String(scratch("front-lent-fd"), "/not-a-socket")
+    with open(path, "w") as f:
+        f.write("x")
+    var owned = openat(at_cwd(), path, OpenFlags.READ_ONLY)
+    var raw = owned.raw()
+    var said = String("constructed")
+    try:
+        _ = HttpServer.from_listening_fd(config=HttpServerConfig.default_ephemeral(), router=Router(), listen_fd=raw)
+    except e:
+        said = String(e)
+    assert_true(said != "constructed", said)
+    assert_equal(fstat(raw).size, 1)  # still open: the server did not close it
+    _ = owned^  # its owner closes it
+    var closed = False
+    try:
+        _ = fstat(raw)
+    except:
+        closed = True
+    assert_true(closed)  # its owner closed it
+
+
+def test_a_server_over_a_lent_socket_leaves_it_open_until_the_service_closes_it() raises:
+    """A server built, as each thread of the front builds one, over a socket
+    the service lent (`lend_sockets`), then dropped: the socket still takes
+    connections, and only the service's `close_listeners` closes it, after
+    which the kernel refuses a connect. Catches: a thread's server that
+    closes the service's socket when it ends, leaving `close_listeners` to
+    close a descriptor already closed."""
+    var file = node_file("front-lent-socket", cache=WRITES)
+    var host = node_host(file)
+    var service = start_service[RequestTask, HeldJob](file, host, RunFlags.none())
+    var port = port_of(service.addresses()[0])
+    var fds = service.lend_sockets()
+    var server = HttpServer.from_listening_fd(
+        config=HttpServerConfig.default_ephemeral(), router=Router(), listen_fd=fds[0]
+    )
+    _ = server^
+    assert_true(connects(port))
+    service.close_listeners()
+    assert_false(connects(port))
 
 
 def test_the_front_runs_a_thread_for_each_worker_and_each_answers() raises:
@@ -209,6 +280,8 @@ def main() raises:
     test_a_read_cache_node_is_refused_at_the_start_of_the_front()
     test_a_front_of_fewer_threads_than_sockets_is_refused()
     test_the_keys_the_front_does_not_serve_are_named_in_its_notes()
+    test_a_descriptor_a_server_could_not_take_is_left_open_for_its_owner()
+    test_a_server_over_a_lent_socket_leaves_it_open_until_the_service_closes_it()
     test_the_front_runs_a_thread_for_each_worker_and_each_answers()
     test_the_front_ends_with_the_drain_and_closes_its_sockets()
     test_a_request_in_the_handler_holds_the_drain_until_it_is_answered()

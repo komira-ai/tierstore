@@ -9,7 +9,8 @@
 #   `node_file`) and its front over an in-memory store, checking signatures
 #   at the fixed time `NOW`.
 # - `Client` sends a request to the front on a connection of its own,
-#   signed with the node file's access key at `NOW`, and gives back the
+#   signed with the node file's access key (or the key it is given) at
+#   `NOW`, and gives back the
 #   whole answer; `status_of`, `header_of`, `body_of`, `element_of` read it.
 #   `Client.begin` sends only the first bytes of a request and hands back
 #   the connection (`Pending`), so a test holds the request in the front's
@@ -151,24 +152,30 @@ def _answer_end(got: List[UInt8], bodyless: Bool) raises -> Int:
 
 
 struct Client(Movable):
-    """Signed requests to a front on 127.0.0.1 (module header)."""
+    """Signed requests to a front on 127.0.0.1 (module header), with the
+    key `key_id` and `secret`: the node file's access key unless another is
+    given."""
 
     var port: UInt16
+    var key_id: String
+    var secret: String
 
-    def __init__(out self, port: UInt16):
+    def __init__(out self, port: UInt16, key_id: String = KEY_ID, secret: String = SECRET):
         self.port = port
+        self.key_id = key_id
+        self.secret = secret
 
     def wire(
         self, method: String, target: String, extra: List[Header] = List[Header](), body: String = ""
     ) raises -> List[UInt8]:
         """The bytes of `method target` with the headers `extra` and `body`,
-        signed with the access key at `NOW`."""
+        signed with the client's key at `NOW`."""
         var headers = List[Header]()
         headers.append(Header(String("Host"), String("127.0.0.1:", Int(self.port))))
         for h in extra:
             headers.append(h.copy())
         var ctx = SigV4SigningContext(
-            AwsCredential(String(KEY_ID), String(SECRET), String("")),
+            AwsCredential(self.key_id, self.secret, String("")),
             String("us-east-1"),
             String("s3"),
             amz_date_from_unix(NOW),
@@ -190,7 +197,7 @@ struct Client(Movable):
         self, method: String, target: String, extra: List[Header] = List[Header](), body: String = ""
     ) raises -> String:
         """`method target` with the headers `extra` and `body`, signed with the
-        access key at `NOW`: the whole answer."""
+        client's key at `NOW`: the whole answer."""
         return self.exchange(self.wire(method, target, extra, body), method == "HEAD")
 
     def begin(self, request: List[UInt8], first: Int) raises -> Pending:
