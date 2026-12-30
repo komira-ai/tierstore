@@ -99,10 +99,15 @@ def test_a_listing_stops_when_the_sink_takes_no_more() raises:
     full buffer, whose entries the kernel would never see."""
     var core = fixture_core("fs-list-stop")
     var root = found(core, ROOT, "rec").attr.ino
-    assert_equal(_joined(_listed(core, root, 0, 1).names()), ".")
-    assert_equal(_joined(_listed(core, root, 0, 2).names()), ". ..")
-    assert_equal(_joined(_listed(core, root, 0, 3).names()), ". .. bin")
-    assert_equal(_joined(_listed(core, root, 3, 2).names()), "cc empty.h")
+    var cases = List[Tuple[UInt64, Int, String]]()
+    cases.append((UInt64(0), 1, String(".")))
+    cases.append((UInt64(0), 2, String(". ..")))
+    cases.append((UInt64(0), 3, String(". .. bin")))
+    cases.append((UInt64(3), 2, String("cc empty.h")))
+    for i in range(len(cases)):
+        var listing = _listed(core, root, cases[i][0], cases[i][1])
+        assert_equal(_joined(listing.names()), cases[i][2])
+        assert_equal(listing.past_full, 0)
 
 
 def test_an_image_directory_lists_its_children_in_name_order() raises:

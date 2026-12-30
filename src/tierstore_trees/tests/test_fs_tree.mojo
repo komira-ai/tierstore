@@ -131,6 +131,22 @@ def test_an_entry_that_is_not_below_a_directory_before_it_is_refused() raises:
         )
 
 
+def test_a_flat_tree_of_more_entries_than_the_mount_numbers_is_refused() raises:
+    """A tree of three entries is refused `too many entries` where the most is
+    two, and taken where it is three. Catches: a tree whose indices run past
+    the 24 bits of an inode number's index."""
+    var entries = _root_and_d()
+    entries.append(FlatEntry(UInt32(1), "e", 0o700, FlatKind.DIR))
+    var flat = _flat(entries^)
+    var said = String("taken")
+    try:
+        _ = tree_of_flat(flat, "a/b", 2)
+    except e:
+        said = String(e)
+    assert_equal(said, "the flattened tree at a/b is damaged: too many entries")
+    assert_equal(tree_of_flat(flat, "a/b", 3).len(), 3)
+
+
 def test_a_file_with_an_unknown_pack_or_a_bad_digest_is_refused() raises:
     """A file naming the pack past the list is `a pack`; a digest `xyz` or in
     upper case is `a digest`. Catches: a read that indexes past the packs, or
@@ -239,6 +255,7 @@ def main() raises:
     test_files_without_exec_bits_empty_files_and_links_are_read_as_they_are()
     test_a_flat_tree_with_no_root_is_refused_naming_its_path()
     test_an_entry_that_is_not_below_a_directory_before_it_is_refused()
+    test_a_flat_tree_of_more_entries_than_the_mount_numbers_is_refused()
     test_a_file_with_an_unknown_pack_or_a_bad_digest_is_refused()
     test_children_are_found_by_name_and_a_directory_links_its_subdirectories()
     test_an_image_becomes_a_tree_numbered_by_its_place_in_the_list()

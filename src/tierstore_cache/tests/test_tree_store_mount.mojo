@@ -19,7 +19,7 @@ from tstr_codec import NewEntry, TreeDigest
 
 from tierstore_cache.tree_files import tree_dir
 from tierstore_cache.tree_location import PlacementId
-from tierstore_cache.tree_mount import FlatKind, FlatTree
+from tierstore_cache.tree_mount import FlatKind, FlatTree, MountErrorKind, flatten
 from tierstore_cache.tree_state import make_directory, read_file, write_file
 from tierstore_cache.tree_store import TreeStore
 from tierstore_cache.tree_store_testing import (
@@ -261,6 +261,26 @@ def test_a_tree_with_damaged_records_or_sources_is_not_flattened() raises:
     )
 
 
+def test_a_tree_of_more_entries_than_the_mount_numbers_is_not_flattened() raises:
+    """The small tree (ten entries) is refused `too large`, `the tree has
+    more than 9 entries`, where the most is nine, and flattened whole where
+    it is ten. Catches: a flattening that runs past the entries an inode
+    number's index can number."""
+    var root = scratch("mount-large")
+    var store = open_store(root)
+    var made = put(store, small_tree(), at_one(fs_at("jobs")))
+    var closure = List[TreeDigest]()
+    closure.append(made.tree)
+    var said = String("flattened")
+    try:
+        _ = flatten(root, made.tree, closure, List[String](), 9)
+    except e:
+        assert_true(e.kind == MountErrorKind.TOO_LARGE)
+        said = String(e)
+    assert_equal(said, "the tree has more than 9 entries")
+    assert_equal(len(flatten(root, made.tree, closure, List[String](), 10).entries), 10)
+
+
 def main() raises:
     test_the_fixture_tree_of_records_flattens_as_the_rust_release_flattens_it()
     test_a_placement_is_flattened_root_first_and_depth_first_in_name_order()
@@ -268,3 +288,4 @@ def main() raises:
     test_a_path_is_the_placement_above_it_or_nothing()
     test_a_placement_that_is_unknown_bucket_only_or_released_is_not_flattened()
     test_a_tree_with_damaged_records_or_sources_is_not_flattened()
+    test_a_tree_of_more_entries_than_the_mount_numbers_is_not_flattened()

@@ -19,13 +19,16 @@
 #     whose lease ended, the lookup of a key or a path, and, for the mount
 #     provider (step T11), the release of a placement (`release`, the Rust
 #     `release_now`), the renewal of its lease (`renew`) and the paths under
-#     the mount that placements hold (`fs_paths`, the Rust `mount_paths`).
+#     the mount that placements hold (`fs_paths`, the Rust `mount_paths`);
+#     for the tree core of the mount (step T12), where a path under the mount
+#     is (`mount_place`) and the tree of a placement, an image or flattened
+#     (`mount_tree`, tree_mount.mojo).
 #   - Later: pins, the budget of the records held in memory, the images staged
 #     ahead of a create, attachments and read holds (so a release ends a
 #     placement at once: nothing holds one yet), sweep, the account of the
-#     placements in a resource manager, resolve, stat, list and fetch (the tree
-#     core, step T12), and the cache's lock (the caller says whether it holds
-#     it: `owned`).
+#     placements in a resource manager, resolve, stat, list and fetch (the
+#     reads of the S3 front), and the cache's lock (the caller says whether it
+#     holds it: `owned`).
 #
 # The store holds no clock: `now_ms` is an argument of `open`, of each create
 # and of each lookup. A placement is alive while its lease has not ended
@@ -59,6 +62,7 @@ from .tree_files import (
     write_new,
 )
 from .tree_location import Located, Location, LocationTable, PlacementId, meets, under
+from .tree_mount import MountError, MountPlace, MountTree, flatten
 from .tree_start import drop_unreached, read_directory
 from .tree_state import (
     Dropped,
@@ -723,6 +727,59 @@ struct TreeStore(Movable):
         for i in range(len(keyed)):
             out.append(String(keyed[i][byte = 0 : keyed[i].byte_length() - 1]))
         return out^
+
+    # ---- what the mount asks (tree_mount.mojo) --------------------------------
+
+    def root(self) -> String:
+        """The cache directory the store is in: an image tree's file is
+        `image_path(root, tree)`."""
+        return self._root.copy()
+
+    def mount_place(self, path: String, now_ms: UInt64) -> MountPlace:
+        """Where the path `path` under the mount (names joined by `/`, none at
+        either end) is at `now_ms` (the Rust `mount_place`): the fs location
+        of an alive placement; a directory above the fs location of one (a
+        bucket location makes none, and a path that only begins with the
+        letters of a location is not above it); else nothing, a path inside a
+        location included."""
+        var found = self.locate_fs(path, now_ms)
+        if found:
+            if found.value().path.byte_length() == 0:
+                return MountPlace.placement(found.value().placement.copy())
+            return MountPlace.nothing()
+        var below = String(path, "/")
+        for i in range(len(self._state.placements)):
+            if self._state.placements[i].expires_ms <= now_ms:
+                continue
+            for j in range(len(self._state.placements[i].locations)):
+                var location = self._state.placements[i].locations[j].copy()
+                if not location.is_s3() and String(location.path(), "/").startswith(below):
+                    return MountPlace.dir()
+        return MountPlace.nothing()
+
+    def mount_tree(self, id: PlacementId, now_ms: UInt64) raises MountError -> MountTree:
+        """The tree of the placement `id` for the mount, at the paths of its fs
+        locations in the order of the placement (the Rust `mount_tree`): an
+        image by its digest, with nothing read; a tree of records flattened
+        (tree_mount.mojo). Raises `NO_PLACEMENT` for a placement that is not
+        alive at `now_ms` or has no fs location, and what `flatten` raises."""
+        var at = self._alive(id, now_ms)
+        if at < 0:
+            raise MountError.no_placement()
+        var paths = List[String]()
+        for j in range(len(self._state.placements[at].locations)):
+            if not self._state.placements[at].locations[j].is_s3():
+                paths.append(self._state.placements[at].locations[j].path())
+        if len(paths) == 0:
+            raise MountError.no_placement()
+        var tree = self._state.placements[at].tree
+        var held = self._state.tree_at(tree.hex())
+        if held < 0:
+            raise MountError.no_placement()
+        if self._state.trees[held].is_image:
+            return MountTree(paths^, Optional(tree), None)
+        var flat = flatten(self._root, tree, self._state.trees[held].closure, paths.copy())
+        return MountTree(paths^, None, Optional(flat^))
 
     def _alive(self, id: PlacementId, now_ms: UInt64) -> Int:
         """The position of the placement `id` if its lease has not ended at
