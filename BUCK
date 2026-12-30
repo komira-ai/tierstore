@@ -89,6 +89,7 @@ filegroup(
         "//src/tierstore_fetch:tierstore_fetch",
         "//src/tierstore_front:tierstore_front",
         "//src/tierstore_fs:tierstore_fs",
+        "//src/tierstore_hook:tierstore_hook",
         # The program of the farm measurement of section 3.5, compiled only: building it measures nothing.
         "//src/tierstore_measure:shared_host_bin",
         "//src/tierstore_measure:tierstore_measure",

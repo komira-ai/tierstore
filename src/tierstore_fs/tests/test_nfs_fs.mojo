@@ -2,7 +2,9 @@
 # test_nfs_fs.mojo: the file system the NFS front serves, asked directly (the
 # Rust release's crates/tierstore/src/server/treefs/nfs/fs_tests.rs and
 # fdcache_tests.rs), over the sample tree placed at `files` (testing.mojo),
-# whose entries are the tree owner's (uid 1000, gid 1001).
+# whose entries are the tree owner's (uid 1000, gid 1001). Its READs fill a
+# file in the READ that opens it, as a test's do, or, deferred as the
+# front's, ask for the fill, which the test runs and lands by hand.
 # =============================================================================
 
 from std.testing import assert_equal, assert_true
@@ -13,11 +15,12 @@ from tierstore_cache import FlatKind
 from tierstore_trees import Attr, FsErrno
 from tierstore_trees.fs_ino import ROOT, TREES, ino_of, tree_of_ino
 from tierstore_trees.fs_placed import dir_ino
-from tierstore_trees.fs_testing import OWNER_GID, OWNER_UID, walk
+from tierstore_trees.fs_testing import OWNER_GID, OWNER_UID, at_paths, empty_core, place, walk
 from tierstore_trees.testing import write_file
+from tstr_codec import BlobSource, NewEntry, TreeDigest, TreeLimits, build_tree
 
 from tierstore_fs.nfs_files import OpenFiles
-from tierstore_fs.nfs_fs import class_bits, fattr, granted, handled, presented, status_of
+from tierstore_fs.nfs_fs import MOST_FILLS, class_bits, fattr, fill, granted, handled, presented, status_of
 from tierstore_fs.nfs_testing import EPOCH, TestNfs, nfs_of
 from tierstore_fs.testing import BIG_LEN, CC_LEN, pattern, sample_core
 
@@ -102,16 +105,21 @@ def test_presented_gives_the_owners_read_and_execute_to_everyone_and_never_write
 
 
 def test_a_caller_gets_the_bits_of_the_first_class_it_is_in() raises:
-    """For a file of uid 10, gid 20, mode 0640: the owner gets 6, a caller of
-    gid 20 or with 20 among its groups gets the group's 4, any other the
-    others' 4 (the shown mode is 0644). Catches: a caller judged by a later
-    class than the first it is in, or groups ignored."""
-    var attr = Attr(ino_of(1, 9), FlatKind.FILE, 1, 0o640, 1, 10, 20)
-    assert_equal(class_bits(attr, _auth(10, 99)), 6)
-    assert_equal(class_bits(attr, _auth(11, 20)), 4)
-    assert_equal(class_bits(attr, _auth_in(11, 99, [5, 20])), 4)
-    assert_equal(class_bits(attr, _auth_in(11, 99, [5])), 4)
-    assert_equal(fattr(attr).mode, 0o644)
+    """For a file of uid 10, gid 20, stored mode 0461, shown 0465 (the
+    owner's read given to the group and to others), whose three classes
+    differ: the owner gets 4 whatever its groups, a caller of gid 20 or with
+    20 among its groups gets the group's 6, any other the others' 5.
+    Catches: a caller judged by a later class than the first it is in (the
+    owner as a member of the group, a member of the group as another), or
+    groups ignored."""
+    var attr = Attr(ino_of(1, 9), FlatKind.FILE, 1, 0o461, 1, 10, 20)
+    assert_equal(fattr(attr).mode, 0o465)
+    assert_equal(class_bits(attr, _auth(10, 99)), 4)
+    assert_equal(class_bits(attr, _auth(10, 20)), 4)
+    assert_equal(class_bits(attr, _auth(11, 20)), 6)
+    assert_equal(class_bits(attr, _auth_in(11, 99, [5, 20])), 6)
+    assert_equal(class_bits(attr, _auth_in(11, 99, [5])), 5)
+    assert_equal(class_bits(attr, _auth(11, 99)), 5)
 
 
 def test_owner_only_files_are_readable_to_every_caller_and_never_writable() raises:
@@ -486,6 +494,107 @@ def test_a_file_kept_is_had_again_and_a_full_shard_gives_back_its_oldest() raise
     assert_equal(none.len(), 0)
 
 
+def _read_said(mut fs: TestNfs, ino: UInt64) -> UInt32:
+    """The status a READ of the first 10 bytes of `ino` is refused with, or
+    0."""
+    var into = List[UInt8]()
+    try:
+        fs.read(FileId(ino), 0, 10, into)
+    except e:
+        return e.status.value
+    return 0
+
+
+def test_a_deferred_read_asks_for_its_fill_and_is_jukebox_until_it_lands() raises:
+    """With the fills deferred (the front's), a READ of `tool` is
+    NFS3ERR_JUKEBOX, names `tool` as the file it waits for (once), asks one
+    fill and asks the cache nothing; a READ again is JUKEBOX, waits for the
+    same fill and asks no second; once the fill ran and landed a READ gives
+    the bytes, waits for nothing and keeps the file open; an empty file
+    opens with no fill. Catches: a READ that fills under the front's lock,
+    a fill asked twice for one file, or a landed fill not kept open."""
+    var fs = nfs_of("nfs-read-deferred")
+    fs.defer_fills()
+    var tool = _ino(fs, "files/bin/tool")
+    assert_equal(_read_said(fs, tool), NfsStatus.JUKEBOX.value)
+    assert_equal(fs.take_waiting().value(), tool)
+    assert_true(not fs.take_waiting(), "the file waited for is taken once")
+    assert_true(fs.filling(tool))
+    assert_equal(fs.core().spans().asks, 0, "the READ asks the cache nothing")
+    assert_equal(_read_said(fs, tool), NfsStatus.JUKEBOX.value)
+    assert_equal(fs.take_waiting().value(), tool, "a READ again waits for the same fill")
+    var ask = fs.next_fill()
+    assert_equal(ask.value().ino, tool)
+    assert_true(not fs.next_fill(), "one fill for two READs")
+    var filled = fill(fs.core().spans(), ask.value().span)
+    fs.landed(ask.value(), filled)
+    assert_true(not fs.filling(tool))
+    assert_equal(fs.core().spans().asks, 1)
+    assert_equal(String(from_utf8=Span(_read(fs, tool, 0, 10))), "tool bytes")
+    assert_true(not fs.take_waiting())
+    assert_equal(fs.open_files(), 1)
+    assert_equal(len(_read(fs, _ino(fs, "files/empty.h"), 0, 10)), 0)
+    assert_true(not fs.next_fill(), "an empty file asks no fill")
+    assert_equal(fs.core().spans().asks, 1)
+
+
+def test_a_deferred_fill_that_failed_is_io_once_and_the_next_read_asks_again() raises:
+    """With the fills deferred, a fill of `cc` the cache fails lands as
+    failed, with the cache's words: the next READ is NFS3ERR_IO, waits for
+    nothing and keeps nothing open; the READ after it asks a fill again,
+    which lands, and the READ after that gives the bytes. Catches: a READ
+    that waits for a fill that failed until the client gives up, or a
+    failure answered to every READ after it."""
+    var fs = nfs_of("nfs-read-deferred-fail")
+    fs.defer_fills()
+    var cc = _ino(fs, "files/bin/cc")
+    fs.core().spans().fail = "upstream 503"
+    assert_equal(_read_said(fs, cc), NfsStatus.JUKEBOX.value)
+    var ask = fs.next_fill()
+    var failed = fill(fs.core().spans(), ask.value().span)
+    assert_true(not failed.held)
+    assert_equal(failed.why, "upstream 503")
+    fs.landed(ask.value(), failed)
+    assert_true(not fs.filling(cc))
+    _ = fs.take_waiting()
+    assert_equal(_read_said(fs, cc), NfsStatus.IO.value)
+    assert_true(not fs.take_waiting())
+    assert_equal(fs.open_files(), 0)
+    fs.core().spans().fail = ""
+    assert_equal(_read_said(fs, cc), NfsStatus.JUKEBOX.value, "the READ after the failure asks again")
+    var again = fs.next_fill()
+    var filled = fill(fs.core().spans(), again.value().span)
+    fs.landed(again.value(), filled)
+    assert_equal(len(_read(fs, cc, 0, 4)), 4)
+    assert_equal(fs.open_files(), 1)
+
+
+def test_a_read_past_the_most_fills_asked_asks_none_and_waits_for_none() raises:
+    """With the fills deferred and `MOST_FILLS` files' fills asked, a READ
+    of one file more is NFS3ERR_JUKEBOX but asks no fill and waits for none
+    (its client asks again); once one fill landed, it asks its own. Catches:
+    fills asked without bound by a client that reads many files."""
+    var core = empty_core("nfs-read-most-fills")
+    var entries = List[NewEntry]()
+    for i in range(MOST_FILLS + 1):
+        entries.append(NewEntry.file(String("f", i), TreeDigest.of(Span(_name(String(i)))), 1, source=BlobSource("pk", 0)))
+    _ = place(core, build_tree(None, entries, TreeLimits()), at_paths("many"))
+    var fs = TestNfs(core^, EPOCH, 64, 64)
+    fs.defer_fills()
+    for i in range(MOST_FILLS):
+        assert_equal(_read_said(fs, _ino(fs, String("many/f", i))), NfsStatus.JUKEBOX.value)
+        assert_true(fs.take_waiting())
+    var last = _ino(fs, String("many/f", MOST_FILLS))
+    assert_equal(_read_said(fs, last), NfsStatus.JUKEBOX.value)
+    assert_true(not fs.take_waiting(), "past the most, nothing is waited for")
+    assert_true(not fs.filling(last))
+    var first = fs.next_fill()
+    var failed = fill(fs.core().spans(), first.value().span)
+    fs.landed(first.value(), failed)
+    assert_equal(_read_said(fs, last), NfsStatus.JUKEBOX.value)
+    assert_equal(fs.take_waiting().value(), last, "a fill landed: the file asks its own")
+
+
 def main() raises:
     test_presented_gives_the_owners_read_and_execute_to_everyone_and_never_write()
     test_a_caller_gets_the_bits_of_the_first_class_it_is_in()
@@ -500,6 +609,9 @@ def main() raises:
     test_readlink_gives_the_target_and_refuses_what_is_not_a_link()
     test_a_read_appends_the_bytes_at_its_offset_and_keeps_the_file_open()
     test_a_read_whose_span_fails_is_io_and_keeps_nothing_open()
+    test_a_deferred_read_asks_for_its_fill_and_is_jukebox_until_it_lands()
+    test_a_deferred_fill_that_failed_is_io_once_and_the_next_read_asks_again()
+    test_a_read_past_the_most_fills_asked_asks_none_and_waits_for_none()
     test_the_open_files_are_kept_within_their_shards()
     test_each_errno_of_the_core_has_its_status()
     test_a_file_kept_is_had_again_and_a_full_shard_gives_back_its_oldest()

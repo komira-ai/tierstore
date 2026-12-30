@@ -40,6 +40,7 @@ from .fs_core import (
     DirItem,
     DirSink,
     Entry,
+    FileSpan,
     FsErrno,
     HeldSpan,
     Looked,

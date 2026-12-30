@@ -144,15 +144,18 @@ def test_the_epoch_is_the_fnv_hash_of_the_boot_identity_and_never_zero() raises:
     """`epoch_of` is FNV-1a over the identity's bytes: `aaaa-bbbb`
     0x5e1044f4, `cccc-dddd` 0x219973ac, `boot-7` 0x6d16908d, `boot-1`
     0x6716871b, `a` 0xe40c292c, the empty identity the offset basis
-    0x811c9dc5, never 0. Catches: an epoch that changes across releases
-    within one boot, which would make every handle of a mount stale at an
-    update."""
+    0x811c9dc5; `3u25abs`, whose hash is 0, is 1, and `3u25abt`, one bit
+    from it, its own hash 0x07000b05. Catches: an epoch that changes across
+    releases within one boot, which would make every handle of a mount stale
+    at an update, or an epoch of 0, the epoch of a table that has none."""
     assert_equal(epoch_of("aaaa-bbbb"), 0x5E1044F4)
     assert_equal(epoch_of("cccc-dddd"), 0x219973AC)
     assert_equal(epoch_of("boot-7"), 0x6D16908D)
     assert_equal(epoch_of("boot-1"), 0x6716871B)
     assert_equal(epoch_of("a"), 0xE40C292C)
     assert_equal(epoch_of(""), 0x811C9DC5)
+    assert_equal(epoch_of("3u25abs"), 1)
+    assert_equal(epoch_of("3u25abt"), 0x07000B05)
 
 
 def test_the_epoch_follows_the_boot_identity_in_the_file() raises:

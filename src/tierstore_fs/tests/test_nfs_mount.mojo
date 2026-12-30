@@ -35,7 +35,7 @@ def _settings(
     limit_ms: Int = 20_000,
 ) -> NfsSettings:
     return NfsSettings(
-        mountpoint, String(mountpoint, ".run"), "127.0.0.1:12049", True, user, wait_ms, retry_ms, 64, 64, dead_ms, limit_ms
+        mountpoint, String(mountpoint, ".run"), "127.0.0.1:12049", True, user, wait_ms, retry_ms, 64, 64, 20_000, dead_ms, limit_ms
     )
 
 
@@ -495,6 +495,7 @@ def test_the_nfs_settings_are_read_from_the_node_file() raises:
     settings.put_number("fs.nfs.mount_retry", 1000)
     settings.put_number("fs.nfs.fd_cache_shards", 8)
     settings.put_number("fs.nfs.fd_cache_per_shard", 9)
+    settings.put_number("fs.nfs.jukebox_after", 750)
     settings.put_number("fs.nfs.dead_timeout", 90_000)
     settings.put_number("fs.nfs.unmount_wait", 5000)
     var got = NfsSettings.of(settings)
@@ -507,6 +508,7 @@ def test_the_nfs_settings_are_read_from_the_node_file() raises:
     assert_equal(got.mount_retry_ms, 1000)
     assert_equal(got.fd_cache_shards, 8)
     assert_equal(got.fd_cache_per_shard, 9)
+    assert_equal(got.jukebox_after_ms, 750)
     assert_equal(got.dead_timeout_ms, 90_000)
     assert_equal(got.unmount_wait_ms, 5000)
     settings.put("fs.nfs.mount_user", "build.user-1")
