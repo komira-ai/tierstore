@@ -331,7 +331,7 @@ from tierstore_fs import Mounter, NfsSettings, SystemRunner
 from tierstore_fs.nfs_testing import FakeRunner
 
 var settings = NfsSettings(
-    "/Volumes/tierstore", "/var/run/tierstore", "127.0.0.1:12049", True, None, 30000, 500, 64, 64, 90000, 20000
+    "/Volumes/tierstore", "/var/run/tierstore", "127.0.0.1:12049", True, None, 30000, 500, 64, 64, 20000, 90000, 20000
 )
 var mounter = Mounter[FakeRunner, LinesSpeaker](FakeRunner(), LinesSpeaker(), settings, 501)
 var command = mounter.mount_command("127.0.0.1", 12049)
@@ -349,11 +349,13 @@ runs no command; `stop` ends the front:
 
 <!-- mojo-hidden from std.testing import assert_equal, assert_true -->
 ```mojo
-from tierstore_trees import LinesSpeaker
+from clock import MonotonicClock
+from tierstore_trees import LinesSpeaker, VirtualTicks
+from tierstore_trees.fs_testing import PackFiles
 from tierstore_fs import Mounter, NfsFront, NfsLanes, NfsSettings, start_nfs
 from tierstore_fs.nfs_testing import FakeRunner, answers_null, nfs_of
 
-var settings = NfsSettings("/none", "/none", "127.0.0.1:0", False, None, 30000, 500, 64, 64, 90000, 20000)
+var settings = NfsSettings("/none", "/none", "127.0.0.1:0", False, None, 30000, 500, 64, 64, 20000, 90000, 20000)
 var runner = FakeRunner()
 var mounter = Mounter[FakeRunner, LinesSpeaker](runner.copy(), LinesSpeaker(), settings, 501)
 var serving = start_nfs(settings, nfs_of("readme-front"), mounter^, NfsLanes(2, 2, 8, 8))
@@ -362,7 +364,9 @@ assert_true(not serving.problem())
 var counts = serving^.stop()
 assert_equal(counts.served, 1)
 assert_equal(len(runner.calls()), 0)
-var front = NfsFront.serve("127.0.0.1:0", nfs_of("readme-front-2"), NfsLanes(1, 1, 4, 4))
+var front = NfsFront[PackFiles, VirtualTicks, LinesSpeaker].serve(
+    "127.0.0.1:0", nfs_of("readme-front-2"), NfsLanes(1, 1, 4, 4), 20000, MonotonicClock(), LinesSpeaker()
+)
 assert_true(answers_null(front.port()))
 _ = front^.stop()
 ```

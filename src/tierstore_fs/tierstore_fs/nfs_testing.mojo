@@ -14,6 +14,8 @@
 # `NfsRig` is a server over the sample tree placed at `files` (testing.mojo)
 # whose handles carry `EPOCH`; `ask` answers one record of the client, as a
 # connection would. `NfsClient` is a TCP client of a front that is served.
+# `RefusingListener` is a loopback listener whose accepts fail with the errno
+# its `Refusals` give while the test says so, and counts every accept.
 #
 # `FakeRunner` is the runner of the mount's tests: it keeps every command and
 # its limit and every pause, answers each program with what the test queued
@@ -29,13 +31,15 @@ from std.testing import assert_equal
 
 from async_rt.ops.waker_sink import NoopSink
 from async_rt.reactor.reactor import BACKEND_EPOLL, BACKEND_KQUEUE, Reactor
-from async_rt.reactor.socket_io import try_io_read
+from async_rt.reactor.socket_io import TRY_IO_ERROR, TryIoResult, try_io_read
 from async_rt.reactor.socket_setup import wait_readable
-from async_rt.runtime.tcp_stream import TcpStream
+from async_rt.runtime.tcp_stream import TcpListener, TcpStream
+from atomic_alias import AtomicI32
 from nfs3_server import FileAttr, FileId, FileType, MOUNT_PROGRAM, NFS_PROGRAM, NfsConfig, NfsServer, NfsTime, RecordReader
 from tierstore_trees import VirtualTicks
 from tierstore_trees.fs_testing import PackFiles
 
+from .nfs_front import NfsListener
 from .nfs_fs import NodeNfs
 from .nfs_mount import Ran, Runner, UMOUNT
 from .testing import sample_core
@@ -48,6 +52,9 @@ comptime ME_GID: UInt32 = 20
 """The gid of the client's calls."""
 comptime ANSWER_WAIT_MS = 30_000
 """The longest `NfsClient` waits for a byte of a reply before it fails."""
+
+comptime EMFILE: Int32 = 24
+"""The errno of a process out of descriptors."""
 
 comptime NULL: UInt32 = 0
 comptime GETATTR: UInt32 = 1
@@ -406,6 +413,64 @@ struct NfsClient(Movable):
         before its end)."""
         var got = List[UInt8]()
         return not self._fill(got, 1)
+
+
+struct _RefusalWords(Movable):
+    var errno: AtomicI32
+    var calls: AtomicI32
+
+    def __init__(out self):
+        self.errno = AtomicI32(Int32(0))
+        self.calls = AtomicI32(Int32(0))
+
+
+struct Refusals(Copyable, Movable):
+    """What a `RefusingListener` does, and the accepts it was asked; its
+    copies share them."""
+
+    var _words: ArcPointer[_RefusalWords]
+
+    def __init__(out self):
+        self._words = ArcPointer(_RefusalWords())
+
+    def __init__(out self, *, copy: Self):
+        self._words = copy._words
+
+    def refuse(self, errno: Int32):
+        """Every accept from now on fails with `errno`."""
+        self._words[].errno.store(errno)
+
+    def allow(self):
+        """Every accept from now on accepts."""
+        self._words[].errno.store(Int32(0))
+
+    def calls(self) -> Int:
+        """The accepts asked of the listener."""
+        return Int(self._words[].calls.load())
+
+
+struct RefusingListener(NfsListener):
+    """A listener on a loopback port the system picks (the module header)."""
+
+    var _listener: TcpListener
+    var _refusals: Refusals
+
+    def __init__(out self, refusals: Refusals) raises:
+        self._listener = TcpListener.bind_loopback(UInt16(0), Int32(16))
+        self._refusals = refusals.copy()
+
+    def fd(self) -> Int32:
+        return self._listener.fd()
+
+    def port(self) raises -> UInt16:
+        return self._listener.local_port()
+
+    def try_accept(mut self) -> TryIoResult:
+        _ = self._refusals._words[].calls.fetch_add(Int32(1))
+        var errno = self._refusals._words[].errno.load()
+        if errno != 0:
+            return TryIoResult(_state=TRY_IO_ERROR, _value=Int64(errno))
+        return self._listener.try_accept()
 
 
 def answers_null(port: UInt16) raises -> Bool:

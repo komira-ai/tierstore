@@ -102,16 +102,21 @@ def test_presented_gives_the_owners_read_and_execute_to_everyone_and_never_write
 
 
 def test_a_caller_gets_the_bits_of_the_first_class_it_is_in() raises:
-    """For a file of uid 10, gid 20, mode 0640: the owner gets 6, a caller of
-    gid 20 or with 20 among its groups gets the group's 4, any other the
-    others' 4 (the shown mode is 0644). Catches: a caller judged by a later
-    class than the first it is in, or groups ignored."""
-    var attr = Attr(ino_of(1, 9), FlatKind.FILE, 1, 0o640, 1, 10, 20)
-    assert_equal(class_bits(attr, _auth(10, 99)), 6)
-    assert_equal(class_bits(attr, _auth(11, 20)), 4)
-    assert_equal(class_bits(attr, _auth_in(11, 99, [5, 20])), 4)
-    assert_equal(class_bits(attr, _auth_in(11, 99, [5])), 4)
-    assert_equal(fattr(attr).mode, 0o644)
+    """For a file of uid 10, gid 20, stored mode 0461, shown 0465 (the
+    owner's read given to the group and to others), whose three classes
+    differ: the owner gets 4 whatever its groups, a caller of gid 20 or with
+    20 among its groups gets the group's 6, any other the others' 5.
+    Catches: a caller judged by a later class than the first it is in (the
+    owner as a member of the group, a member of the group as another), or
+    groups ignored."""
+    var attr = Attr(ino_of(1, 9), FlatKind.FILE, 1, 0o461, 1, 10, 20)
+    assert_equal(fattr(attr).mode, 0o465)
+    assert_equal(class_bits(attr, _auth(10, 99)), 4)
+    assert_equal(class_bits(attr, _auth(10, 20)), 4)
+    assert_equal(class_bits(attr, _auth(11, 20)), 6)
+    assert_equal(class_bits(attr, _auth_in(11, 99, [5, 20])), 6)
+    assert_equal(class_bits(attr, _auth_in(11, 99, [5])), 5)
+    assert_equal(class_bits(attr, _auth(11, 99)), 5)
 
 
 def test_owner_only_files_are_readable_to_every_caller_and_never_writable() raises:

@@ -92,6 +92,7 @@ mojo_library(
         "tests/test_ingest.mojo",
         "tests/test_lookup_attrs.mojo",
         "tests/test_mount_integration.mojo",
+        "tests/test_nfs_fill_wait.mojo",
         "tests/test_nfs_frames.mojo",
         "tests/test_nfs_front.mojo",
         "tests/test_nfs_fs.mojo",

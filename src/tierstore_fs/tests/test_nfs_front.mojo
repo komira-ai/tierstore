@@ -5,28 +5,36 @@
 # fake runner (the Rust release's crates/tierstore/src/server/treefs/nfs/
 # run_tests.rs and wire_tests.rs's `serve`). A reply is waited for at most
 # `ANSWER_WAIT_MS`: a front that never answers fails the test instead of
-# hanging it.
+# hanging it. The accepts that fail are turned by hand (`NfsAcceptor.turn`)
+# on a listener that refuses while the test says so, on a `ManualClock` the
+# test moves.
 # =============================================================================
 
 from std.os import makedirs
 from std.testing import assert_equal, assert_true
 
+from clock import ManualClock, MonotonicClock
 from libc.process_calls import geteuid
 from nfs3_server import MOUNT_PROGRAM, NFS_PROGRAM
-from tierstore_trees import LinesSpeaker
+from tierstore_trees import LinesSpeaker, VirtualTicks
+from tierstore_trees.fs_testing import PackFiles
 from tierstore_trees.testing import scratch, write_file
 
-from tierstore_fs.nfs_front import NfsFront, NfsLanes, start_nfs
+from tierstore_fs.nfs_front import ACCEPT_BACKOFF_MS, NfsAcceptor, NfsFront, NfsLanes, start_nfs
 from tierstore_fs.nfs_mount import Mounter, mounted_from
 from tierstore_fs.nfs_settings import NfsSettings
 from tierstore_fs.nfs_testing import (
+    EMFILE,
     GETATTR,
     LOOKUP,
     ME_GID,
     ME_UID,
+    NULL,
     READ,
     FakeRunner,
     NfsClient,
+    Refusals,
+    RefusingListener,
     TestNfs,
     answers_null,
     be32,
@@ -42,9 +50,20 @@ from tierstore_fs.testing import BIG_LEN, pattern
 
 
 
+comptime TestFront = NfsFront[PackFiles, VirtualTicks, LinesSpeaker]
+"""A front of the sample tree, on the machine's clock."""
+comptime JUKEBOX_MS = 20_000
+"""`fs.nfs.jukebox_after` of the tests: the default."""
+
+
 def _lanes() -> NfsLanes:
     """Two workers, two I/O threads, a queue of 8, 8 connections."""
     return NfsLanes(2, 2, 8, 8)
+
+
+def _serve(name: String, lanes: NfsLanes) raises -> TestFront:
+    """A front of the sample core of `name` on a port the system picks."""
+    return TestFront.serve("127.0.0.1:0", nfs_of(name), lanes, JUKEBOX_MS, MonotonicClock(), LinesSpeaker())
 
 
 def _mount(mut client: NfsClient) raises -> List[UInt8]:
@@ -61,15 +80,25 @@ def _lookup(mut client: NfsClient, dir: List[UInt8], name: String) raises -> Lis
     return reply.body.opaque()
 
 
-def _read_tool(mut client: NfsClient) raises -> String:
-    """The bytes of `files/bin/tool`, read over `client`."""
+def _tool(mut client: NfsClient) raises -> List[UInt8]:
+    """The handle of `files/bin/tool`, looked up over `client`."""
     var at = _mount(client)
     for name in [String("files"), String("bin"), String("tool")]:
         at = _lookup(client, at, name)
-    var args = fh(at)
+    return at^
+
+
+def _read_args(handle: List[UInt8]) -> List[UInt8]:
+    """The arguments of a READ of the first 100 bytes of `handle`."""
+    var args = fh(handle)
     be64(args, 0)
     be32(args, 100)
-    var reply = client.call(client.wire.me(READ, args))
+    return args^
+
+
+def _read_tool(mut client: NfsClient) raises -> String:
+    """The bytes of `files/bin/tool`, read over `client`."""
+    var reply = client.call(client.wire.me(READ, _read_args(_tool(client))))
     assert_equal(reply.status(), 0)
     _ = reply.body.post_op_attr()
     assert_equal(reply.body.u32(), 10)
@@ -82,7 +111,7 @@ def test_the_front_serves_calls_of_several_connections_over_tcp() raises:
     it, their calls answered in turn; a stop while both are open ends both
     and counts them. Catches: a front that serves one connection at a time,
     or loses a call between two."""
-    var front = NfsFront.serve("127.0.0.1:0", nfs_of("nfs-front-two"), _lanes())
+    var front = _serve("nfs-front-two", _lanes())
     assert_true(front.port() != 0)
     var first = NfsClient(front.port())
     var second = NfsClient(front.port())
@@ -102,7 +131,7 @@ def test_a_call_split_across_writes_and_calls_sent_together_are_answered_in_orde
     whole; two calls written in one piece are answered both, in order, each
     naming its own xid. Catches: a record reader that answers part of a
     call, or drops the second of two calls read together."""
-    var front = NfsFront.serve("127.0.0.1:0", nfs_of("nfs-front-pieces"), _lanes())
+    var front = _serve("nfs-front-pieces", _lanes())
     var client = NfsClient(front.port())
     var root = _mount(client)
     var frame = client.wire.me(GETATTR, fh(root))
@@ -132,7 +161,7 @@ def test_a_record_too_large_or_not_a_call_ends_its_connection_and_no_other() rai
     than by their client.
     Catches: a front that buffers whatever a client announces, or that
     stops serving everyone for one bad client."""
-    var front = NfsFront.serve("127.0.0.1:0", nfs_of("nfs-front-bad"), _lanes())
+    var front = _serve("nfs-front-bad", _lanes())
     var large = NfsClient(front.port())
     var mark = List[UInt8]()
     be32(mark, 0x8000_0000 | UInt32(2 << 20))
@@ -161,7 +190,7 @@ def test_a_client_that_reads_its_replies_late_gets_every_one_whole_and_in_order(
     reply, whole and in order: the front waits for the socket instead of
     dropping what it cannot write yet. Catches: a reply cut where the
     socket was full, or a connection ended for a slow reader."""
-    var front = NfsFront.serve("127.0.0.1:0", nfs_of("nfs-front-late"), _lanes())
+    var front = _serve("nfs-front-late", _lanes())
     var client = NfsClient(front.port())
     var at = _mount(client)
     for name in [String("files"), String("big.bin")]:
@@ -189,7 +218,7 @@ def test_a_connection_cut_inside_a_call_ends_and_the_front_serves_on() raises:
     """A client that sends the first ten bytes of a call and closes its
     connection ends it; the front answers the next connection. Catches: a
     connection task that waits for the rest of a call that never comes."""
-    var front = NfsFront.serve("127.0.0.1:0", nfs_of("nfs-front-cut"), _lanes())
+    var front = _serve("nfs-front-cut", _lanes())
     var cut = NfsClient(front.port())
     var root = _mount(cut)
     var frame = cut.wire.me(GETATTR, fh(root))
@@ -207,7 +236,7 @@ def test_a_connection_beyond_the_most_served_at_once_is_closed_and_counted() rai
     """With one connection at most, a second one is closed at once and
     counted as refused, while the first is served. Catches: a front that
     takes more connections than its runtime was made for."""
-    var front = NfsFront.serve("127.0.0.1:0", nfs_of("nfs-front-full"), NfsLanes(1, 1, 2, 1))
+    var front = _serve("nfs-front-full", NfsLanes(1, 1, 2, 1))
     var first = NfsClient(front.port())
     _ = _mount(first)
     var second = NfsClient(front.port())
@@ -237,7 +266,7 @@ def test_a_listen_address_that_is_not_an_ipv4_address_and_a_port_is_refused() ra
     for listen in bad:
         var said = String()
         try:
-            _ = NfsFront.serve(listen, nfs_of("nfs-front-listen"), _lanes())
+            _ = TestFront.serve(listen, nfs_of("nfs-front-listen"), _lanes(), JUKEBOX_MS, MonotonicClock(), LinesSpeaker())
         except e:
             said = String(e)
         assert_equal(said, String("fs.nfs.listen ", listen, ": not an IPv4 address and a port"))
@@ -247,7 +276,7 @@ def test_a_stop_ends_a_connection_its_client_keeps_open() raises:
     """A client that made a call and keeps its connection open does not hold
     the stop: the connection is ended and counted. Catches: a stop that
     waits for every client to leave, which a Mac's mount never does."""
-    var front = NfsFront.serve("127.0.0.1:0", nfs_of("nfs-front-open"), _lanes())
+    var front = _serve("nfs-front-open", _lanes())
     var client = NfsClient(front.port())
     _ = _mount(client)
     var counts = front^.stop()
@@ -260,10 +289,10 @@ def test_an_address_that_cannot_be_bound_is_refused_by_name() raises:
     """A second front on the port of a first is refused, `fs.nfs.listen
     <address>: <why>`. Catches: a start that serves nothing without saying
     so."""
-    var front = NfsFront.serve("127.0.0.1:0", nfs_of("nfs-front-taken"), _lanes())
+    var front = _serve("nfs-front-taken", _lanes())
     var taken = String("127.0.0.1:", front.port())
     try:
-        _ = NfsFront.serve(taken, nfs_of("nfs-front-taken-2"), _lanes())
+        _ = TestFront.serve(taken, nfs_of("nfs-front-taken-2"), _lanes(), JUKEBOX_MS, MonotonicClock(), LinesSpeaker())
         raise Error("a taken address was bound")
     except e:
         assert_true(String(e).startswith(String("fs.nfs.listen ", taken, ": ")), String(e))
@@ -273,7 +302,7 @@ def test_an_address_that_cannot_be_bound_is_refused_by_name() raises:
 def _settings(root: String, mount: Bool, user: Optional[String] = None) raises -> NfsSettings:
     var run = String(root, "/run")
     makedirs(run, exist_ok=True)
-    return NfsSettings(String(root, "/mnt"), run, "127.0.0.1:0", mount, user, 2000, 1000, 64, 64, 90_000, 20_000)
+    return NfsSettings(String(root, "/mnt"), run, "127.0.0.1:0", mount, user, 2000, 1000, 64, 64, 20_000, 90_000, 20_000)
 
 
 def test_a_start_serves_then_mounts_and_a_stop_unmounts_while_still_serving() raises:
@@ -391,7 +420,7 @@ def test_a_mount_point_that_cannot_be_made_is_a_problem_and_a_note_not_written_f
     var root = scratch("nfs-start-made")
     var a_file = String(root, "/a-file")
     write_file(a_file, List[UInt8](), 0o644)
-    var below = NfsSettings(String(a_file, "/mnt"), root, "127.0.0.1:0", True, None, 2000, 1000, 64, 64, 90_000, 20_000)
+    var below = NfsSettings(String(a_file, "/mnt"), root, "127.0.0.1:0", True, None, 2000, 1000, 64, 64, 20_000, 90_000, 20_000)
     var runner = FakeRunner()
     var speaker = LinesSpeaker()
     var mounter = Mounter[FakeRunner, LinesSpeaker](runner.copy(), speaker.copy(), below, geteuid())
@@ -403,7 +432,7 @@ def test_a_mount_point_that_cannot_be_made_is_a_problem_and_a_note_not_written_f
     var programs = runner.programs()
     assert_equal(len(programs), 1)
     assert_equal(programs[0], "/sbin/mount")
-    var unnoted = NfsSettings(String(root, "/mnt"), a_file, "127.0.0.1:0", True, None, 2000, 1000, 64, 64, 90_000, 20_000)
+    var unnoted = NfsSettings(String(root, "/mnt"), a_file, "127.0.0.1:0", True, None, 2000, 1000, 64, 64, 20_000, 90_000, 20_000)
     var noting = FakeRunner()
     var note_mounter = Mounter[FakeRunner, LinesSpeaker](noting.copy(), speaker.copy(), unnoted, geteuid())
     var said = String()
@@ -448,6 +477,81 @@ def test_a_start_with_mount_off_runs_no_command_and_one_of_an_unknown_user_fails
     assert_equal(programs[0], "/usr/bin/id")
 
 
+comptime RefusingAcceptor = NfsAcceptor[PackFiles, VirtualTicks, LinesSpeaker, ManualClock, RefusingListener]
+"""The acceptor of a listener that refuses while the test says so."""
+comptime T0_NS: UInt64 = 1_000_000_000
+"""Where the manual clocks of the tests start."""
+
+
+def _answers_null(mut client: NfsClient) raises -> Bool:
+    var reply = client.call(client.wire.frame(NFS_PROGRAM, NULL, True, ME_UID, ME_GID, List[UInt8]()))
+    return reply.accepted == 0 and reply.body.done()
+
+
+def test_a_failed_accept_is_counted_said_once_and_not_retried_until_a_connection_ends_or_the_backoff_passes() raises:
+    """With a connection waiting and every accept failing EMFILE (the
+    process out of descriptors, which leaves the connection waiting and the
+    listener readable): the first turn asks one accept, counts it and says
+    so on stderr; three more turns ask none; once the backoff passes on the
+    clock one turn asks one more, counted, not said again (the same
+    episode); once accepts succeed, the next accept after the backoff takes
+    the connection and serves it. A second episode is said again, and the
+    end of a connection lets the acceptor ask again with no backoff passed.
+    Catches: an acceptor that asks again at once while the listener stays
+    readable (a thread spinning at full CPU), a failure not counted or said
+    at every ask, or one that waits for the backoff when a connection's end
+    freed a descriptor."""
+    var refusals = Refusals()
+    refusals.refuse(EMFILE)
+    var clock = ManualClock(start_ns=T0_NS)
+    var speaker = LinesSpeaker()
+    var backoff_ns = UInt64(ACCEPT_BACKOFF_MS) * 1_000_000
+    var said = String(
+        "tierstore fs: an NFS accept failed (errno 24): no connection is accepted until one ends or ",
+        ACCEPT_BACKOFF_MS,
+        " ms pass",
+    )
+    var acceptor = RefusingAcceptor(
+        RefusingListener(refusals), nfs_of("nfs-accept-refused"), _lanes(), JUKEBOX_MS, clock.copy(), speaker.copy()
+    )
+    var first = NfsClient(acceptor.port())
+    acceptor.turn()
+    assert_equal(refusals.calls(), 1, "the waiting connection is asked for")
+    assert_equal(acceptor.counts.accept_failed, 1)
+    for _ in range(3):
+        acceptor.turn()
+    assert_equal(refusals.calls(), 1, "no accept is asked while the failure holds")
+    assert_equal(len(speaker.err_lines()), 1)
+    assert_equal(speaker.err_lines()[0], said)
+    clock.advance_ns(backoff_ns)
+    acceptor.turn()
+    assert_equal(refusals.calls(), 2, "the backoff passed: one accept more")
+    assert_equal(acceptor.counts.accept_failed, 2)
+    assert_equal(len(speaker.err_lines()), 1, "an episode is said once")
+    refusals.allow()
+    clock.advance_ns(backoff_ns)
+    acceptor.turn()
+    assert_equal(refusals.calls(), 3)
+    assert_true(_answers_null(first), "the connection accepted at last is served")
+    refusals.refuse(EMFILE)
+    var second = NfsClient(acceptor.port())
+    acceptor.turn()
+    assert_equal(refusals.calls(), 4)
+    assert_equal(len(speaker.err_lines()), 2, "a new episode is said again")
+    assert_equal(speaker.err_lines()[1], said)
+    _ = first^
+    var turns = 0
+    while refusals.calls() == 4 and turns < 1000:
+        acceptor.turn()
+        turns += 1
+    assert_equal(refusals.calls(), 5, "a connection's end lets the acceptor ask again")
+    var counts = acceptor.finish()
+    assert_equal(counts.accept_failed, 4)
+    assert_equal(counts.served, 1)
+    assert_equal(counts.ended_otherwise, 0)
+    assert_equal(len(speaker.err_lines()), 2)
+    _ = second^
+
 def main() raises:
     test_the_front_serves_calls_of_several_connections_over_tcp()
     test_a_call_split_across_writes_and_calls_sent_together_are_answered_in_order()
@@ -458,6 +562,7 @@ def main() raises:
     test_a_listen_address_that_is_not_an_ipv4_address_and_a_port_is_refused()
     test_a_stop_ends_a_connection_its_client_keeps_open()
     test_an_address_that_cannot_be_bound_is_refused_by_name()
+    test_a_failed_accept_is_counted_said_once_and_not_retried_until_a_connection_ends_or_the_backoff_passes()
     test_a_start_serves_then_mounts_and_a_stop_unmounts_while_still_serving()
     test_a_start_whose_mount_fails_serves_and_says_why()
     test_a_mount_found_at_the_point_is_kept_or_replaced_by_its_address()
