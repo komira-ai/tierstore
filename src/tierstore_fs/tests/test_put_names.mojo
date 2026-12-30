@@ -288,6 +288,7 @@ def test_the_values_of_the_store_say_themselves() raises:
     assert_true(Gauge(1, 2, 3) != Gauge(1, 2, 4))
     assert_true(Orphan(1, 2) != Orphan(1, 3))
 
+
 def main() raises:
     test_a_component_is_one_name_of_1_to_255_bytes()
     test_a_directory_is_taken_only_at_or_under_an_allowed_prefix()

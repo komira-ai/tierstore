@@ -38,7 +38,8 @@ Step T14 adds the put directory's store and the put ingest's core:
   `fs_put_journal*.jsonl`), so that `PutStore.open` over the same stage
   stages the files of the process before again. The quotas, the bounds of
   staged files and committed names, and the sweep (stage TTL, committed TTL,
-  files with no entry, journal compaction) are the Rust store's.
+  files with no entry, journal compaction) follow the Rust store's; the
+  header of put_store.mojo lists where they differ.
 - ingest.mojo is the put ingest's `Layout` (which paths under its root are
   put directories), `name_of` (a part, a declaration or a committed file),
   its `Ledger` and its `scan`.

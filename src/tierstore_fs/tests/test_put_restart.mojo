@@ -183,7 +183,7 @@ def test_a_start_skips_the_lines_that_cannot_be_and_applies_the_rest() raises:
 def test_a_staged_file_that_is_a_symlink_is_not_followed() raises:
     """A staged file that is a link is refused at the start, naming its
     path, and its target is untouched. Catches: a start that follows a link
-    planted in the stage and then writes or commits another file."""
+    placed in the stage and then writes or commits another file."""
     var rig = PutRig("put-restart-link")
     if True:
         var store = rig.open()
@@ -265,6 +265,7 @@ def test_a_start_is_refused_for_a_journal_it_cannot_read() raises:
         _ = rig.open_with(FlakyStage(rig.stage), START_MS)
     var other = PutRig("put-restart-opens")
     assert_equal(open_refusal(other.settings.copy(), FlakyStage(other.stage), other.cache), "")
+
 
 def main() raises:
     test_a_restart_stages_the_files_of_the_process_before()

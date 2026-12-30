@@ -352,11 +352,12 @@ def test_the_stage_of_the_system_says_its_free_bytes_and_refuses_what_is_not_its
     assert_equal(String(refused.value()), String("the stage: ", path, ": not a regular file"))
     _ = store.release(handle)
     assert_equal(_errno(rename_refusal(store, DIR, "a.part", "a")), EIO)
-    write_text(String(rig.stage, "/", stage_name(1)), "planted")
+    write_text(String(rig.stage, "/", stage_name(1)), "foreign")
     assert_equal(_errno(create_refusal(store, DIR, "b.part")), EEXIST)
-    assert_equal(read_text(String(rig.stage, "/", stage_name(1))), "planted")
+    assert_equal(read_text(String(rig.stage, "/", stage_name(1))), "foreign")
     assert_false(Bool(store.find(put_dir(DIR), "b.part")))
     assert_equal(store._files.free_bytes() > 0, True)
+
 
 def main() raises:
     test_a_created_file_is_staged_under_a_number_of_20_digits()

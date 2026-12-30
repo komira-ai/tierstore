@@ -368,6 +368,37 @@ def test_a_finish_that_stores_is_no_refusal() raises:
     assert_false(Bool(finish_refusal(store, commit, PutOutcome.ALREADY_STORED)))
     assert_true(Bool(store.find(put_dir(DIR), "a")))
 
+
+def test_committed_names_that_went_leave_the_order_of_the_oldest() raises:
+    """Committed names swept at their TTL leave the order the bound lets go
+    by: after 70 names went, a commit at the bound lets go of the oldest
+    name still shown, not one that went. Catches: a bound that counts names
+    already gone, or lets go of a name younger than one shown."""
+    var rig = PutRig("put-commit-order")
+    rig.settings.committed_budget = 72
+    var store = rig.open()
+    for i in range(70):
+        var name = String("old", i)
+        _ = staged(store, DIR, String(name, ".part"), name)
+        store.finish(store.rename(put_dir(DIR), String(name, ".part"), name).value().copy(), PutOutcome.CREATED, START_MS)
+    var later = START_MS + rig.settings.committed_ttl_ms
+    for i in range(72):
+        var name = String("new", i)
+        _ = staged(store, DIR, String(name, ".part"), name)
+        store.finish(
+            store.rename(put_dir(DIR), String(name, ".part"), name).value().copy(), PutOutcome.CREATED, later + UInt64(i)
+        )
+        if i == 0:
+            assert_equal(store.sweep(later).committed, 70)
+    assert_equal(store.committed_gauge().held, 72)
+    _ = staged(store, DIR, "last.part", "last")
+    store.finish(store.rename(put_dir(DIR), "last.part", "last").value().copy(), PutOutcome.CREATED, later + 100)
+    # 72 held, 57 the low mark: 15 go, the oldest first.
+    assert_equal(store.committed_gauge(), Gauge(58, 72, 15))
+    assert_false(Bool(store.find(put_dir(DIR), "new14")))
+    assert_true(Bool(store.find(put_dir(DIR), "new15")))
+
+
 def main() raises:
     test_a_commit_hands_over_the_object_and_shows_the_committed_name()
     test_a_commit_waits_for_the_last_handle()
@@ -383,3 +414,4 @@ def main() raises:
     test_a_sweep_rewrites_a_journal_of_mostly_dead_lines()
     test_a_failed_rewrite_keeps_the_journal()
     test_a_finish_that_stores_is_no_refusal()
+    test_committed_names_that_went_leave_the_order_of_the_oldest()

@@ -7,8 +7,7 @@
 from std.os import makedirs
 from std.testing import assert_equal, assert_false, assert_true
 
-from libc.at_calls import at_cwd, fchmodat, symlinkat
-from libc.dir_walk import list_dir
+from libc.at_calls import OpenFlags, at_cwd, openat, symlinkat
 from tstr_codec import TreeDigest
 
 from tierstore_fs.ingest import GRACE_MS, Layout, Ledger, Name, Verdict, marker_of, name_of, scan
@@ -206,27 +205,24 @@ def test_a_scan_lists_each_put_directory_with_its_committed_files_and_declaratio
 
 
 def test_a_directory_that_cannot_be_read_is_left_out() raises:
-    """A put directory that cannot be listed is left out, with what is
-    under it, and the others are listed. Catches: one unreadable directory
-    that stops the scan of every job's files."""
+    """A put directory that cannot be listed (here, one holding a name that
+    is not UTF-8, which komira's listing refuses) is left out, with what is
+    under it, and the others are listed; a root that is missing lists none.
+    Catches: one unreadable directory that stops the scan of every job's
+    files."""
     var root = scratch("ingest-scan-unreadable")
-    makedirs(String(root, "/cas/b/1"), exist_ok=True)
+    makedirs(String(root, "/cas/b/1/sub"), exist_ok=True)
     makedirs(String(root, "/cas/b/2"), exist_ok=True)
     write_text(String(root, "/cas/b/2/pack"), "p")
-    fchmodat(at_cwd(), String(root, "/cas/b/1"), 0)
-    # A process that may read every directory lists it, as an empty one.
-    var readable = True
-    try:
-        _ = list_dir(String(root, "/cas/b/1"))
-    except:
-        readable = False
+    var name: List[UInt8] = [0x78, 0xFF]
+    _ = openat(at_cwd(), String(root, "/cas/b/1/", String(unsafe_from_utf8=Span(name))), OpenFlags.WRITE_ONLY | OpenFlags.CREATE)
     var found = scan(root, _layout())
-    fchmodat(at_cwd(), String(root, "/cas/b/1"), 0o755)
     var paths = found.paths()
-    assert_equal(len(paths), 3 if readable else 2)
-    assert_equal(String("cas/b/1") in found.dirs, readable)
+    assert_equal(len(paths), 2)
+    assert_equal(paths[0], "cas/b")
+    assert_equal(paths[1], "cas/b/2")
     assert_equal(found.dirs["cas/b/2"].committed[0], "pack")
-    assert_false(Bool(scan(String(root, "/missing"), _layout()).paths()))
+    assert_equal(len(scan(String(root, "/missing"), _layout()).paths()), 0)
 
 
 def test_verdicts_differ_by_their_digest() raises:
@@ -235,6 +231,7 @@ def test_verdicts_differ_by_their_digest() raises:
     digest."""
     assert_true(Verdict(Verdict.STORE, _hello()) != Verdict(Verdict.STORE, TreeDigest.from_hex(sha_hex("x"))))
     assert_true(Verdict(Verdict.STORE, _hello()) != Verdict(Verdict.WAIT, None))
+
 
 def main() raises:
     test_a_name_is_a_part_a_declaration_or_a_committed_file()

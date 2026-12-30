@@ -29,6 +29,21 @@
 # its requests on it. A commit is a value too: `rename` to a final name gives
 # it, the caller uploads its staged file (`path_of`), and `finish` records it,
 # or `end` gives the file back staged as it was.
+#
+# Where it differs from the Rust store:
+#
+#   - The bounds are the settings' numbers (`staged_budget`,
+#     `committed_budget`); there is no resource manager of the process, which
+#     in the Rust release derives them and also charges each committed name
+#     to its memory. The sweep trims the names above 90% in one pass, with no
+#     hysteresis between sweeps.
+#   - A journal line that cannot be appended at a create or a rename is `EIO`
+#     with the journal's words, not the system's errno (komira's write gives
+#     none), and so is a failed write of a staged file (put_stage.mojo).
+#   - The start lists the stage with komira's `list_dir`, which refuses a name
+#     that is not UTF-8: a stage with such a file does not open. The volumes
+#     of the stage and the cache are their own directories' (`lstat`: a link
+#     to the stage or the cache is not followed).
 # =============================================================================
 
 from std.collections import Dict, Optional
@@ -212,6 +227,30 @@ def _make_dirs(path: String) raises:
             _ = mkdirat(at_cwd(), made, 0o700)
 
 
+def _by_commit_time(entries: Dict[UInt64, Entry]) -> List[UInt64]:
+    """The numbers of the committed names of `entries`, by commit time and
+    then number."""
+    var times = List[UInt64]()
+    var group_of = Dict[UInt64, Int]()
+    var groups = List[List[UInt64]]()
+    for id in ids_in_order(entries):
+        var entry = entries.get(id).value().copy()
+        if not entry.committed:
+            continue
+        var group = group_of.get(entry.ms)
+        if not group:
+            times.append(entry.ms)
+            group = Optional(len(groups))
+            group_of[entry.ms] = group.value()
+            groups.append(List[UInt64]())
+        groups[group.value()].append(id)
+    sort(times)
+    var ids = List[UInt64]()
+    for ms in times:
+        ids.extend(groups[group_of.get(ms).value()].copy())
+    return ids^
+
+
 def _device(path: String) raises -> Int:
     var found = lstat(path)
     if not found:
@@ -239,7 +278,10 @@ struct PutStore[S: StageFiles](Movable):
     var _next_id: UInt64
     var _next_handle: UInt64
     var _journal: Journal
-    var _committed_order: List[UInt64]
+    var _order_ms: List[UInt64]
+    var _order_ids: List[UInt64]
+    var _order_head: Int
+    var _committed_held: UInt64
     var _committed_evicted: UInt64
     var _staged_refused: UInt64
     var _replayed: Replayed
@@ -262,7 +304,10 @@ struct PutStore[S: StageFiles](Movable):
         self._next_id = next_id
         self._next_handle = 1
         self._journal = journal^
-        self._committed_order = List[UInt64]()
+        self._order_ms = List[UInt64]()
+        self._order_ids = List[UInt64]()
+        self._order_head = 0
+        self._committed_held = 0
         self._committed_evicted = 0
         self._staged_refused = 0
         self._replayed = Replayed.none()
@@ -365,6 +410,9 @@ struct PutStore[S: StageFiles](Movable):
             )
         var store = Self(settings^, files^, journal^, next_id)
         for id in ids_in_order(kept):
+            if not kept.get(id).value().committed:
+                store._insert(id, kept.get(id).value().copy())
+        for id in _by_commit_time(kept):
             store._insert(id, kept.get(id).value().copy())
         for id in reopened:
             store._new_slot(id, InlineHash.unknown())
@@ -399,14 +447,39 @@ struct PutStore[S: StageFiles](Movable):
         self._entries[id] = entry^
 
     def _order_committed(mut self, id: UInt64, ms: UInt64):
-        var at = len(self._committed_order)
-        while at > 0:
-            var before = self._committed_order[at - 1]
-            var before_ms = self._entries.get(before).value().ms
-            if before_ms < ms or (before_ms == ms and before < id):
+        """Puts the committed name `id` in the order of the names to let go,
+        by commit time and then number. A commit comes at the end (the clock
+        moves on); a start puts them in that order."""
+        var at = len(self._order_ids)
+        while at > self._order_head:
+            var before_ms = self._order_ms[at - 1]
+            if before_ms < ms or (before_ms == ms and self._order_ids[at - 1] < id):
                 break
             at -= 1
-        self._committed_order.insert(at, id)
+        self._order_ms.insert(at, ms)
+        self._order_ids.insert(at, id)
+        self._committed_held += 1
+
+    def _shown(self, at: Int) -> Bool:
+        """Whether the name at `at` of the order is still shown: a name that
+        went stays in the order until the order is compacted."""
+        var entry = self._entries.get(self._order_ids[at])
+        return Bool(entry) and Bool(entry.value().committed) and entry.value().ms == self._order_ms[at]
+
+    def _compact_order(mut self):
+        """Drops the names that went from the order, once they are more than
+        those shown and 64 (each name is dropped once: no shift per name)."""
+        if len(self._order_ids) - self._order_head <= 2 * Int(self._committed_held) + Int(COMPACT_SLACK):
+            return
+        var ms = List[UInt64]()
+        var ids = List[UInt64]()
+        for at in range(self._order_head, len(self._order_ids)):
+            if self._shown(at):
+                ms.append(self._order_ms[at])
+                ids.append(self._order_ids[at])
+        self._order_ms = ms^
+        self._order_ids = ids^
+        self._order_head = 0
 
     def _take(mut self, id: UInt64) -> Optional[Entry]:
         """Removes the entry `id`, its name, its hash, its upload mark and
@@ -434,10 +507,8 @@ struct PutStore[S: StageFiles](Movable):
         var use = self._dirs.get(entry.dir).value()
         use.files -= 1
         if entry.committed:
-            for i in range(len(self._committed_order)):
-                if self._committed_order[i] == id:
-                    _ = self._committed_order.pop(i)
-                    break
+            self._committed_held -= 1
+            self._compact_order()
         else:
             use.bytes -= entry.size
         if use.files == 0:
@@ -713,9 +784,9 @@ struct PutStore[S: StageFiles](Movable):
         if earlier and earlier.value() != commit.id:
             _ = self._take(earlier.value())
             self._note(Record.remove(earlier.value()))
-        if UInt64(len(self._committed_order)) >= self._settings.committed_budget:
+        if self._committed_held >= self._settings.committed_budget:
             self._let_go_names(True)
-            if UInt64(len(self._committed_order)) >= self._settings.committed_budget:
+            if self._committed_held >= self._settings.committed_budget:
                 _warn("a committed name is kept over the budget, as no older name could go")
         _ = self._take(commit.id)
         self._note(Record.commit(commit.id, commit.name, commit.sha256.hex(), commit.size, now_ms))
@@ -731,7 +802,7 @@ struct PutStore[S: StageFiles](Movable):
         one and a batch more (at least one, at most down to 80%); in the
         sweep, down to 80%."""
         var budget = self._settings.committed_budget
-        var held = UInt64(len(self._committed_order))
+        var held = self._committed_held
         var low = _permille(budget, 800)
         var above_low = held - low if held > low else 0
         var n = above_low
@@ -739,11 +810,17 @@ struct PutStore[S: StageFiles](Movable):
             var over = held + 1 + INLINE_BATCH
             n = max(UInt64(1), min(above_low, over - budget if over > budget else 0))
         n = min(n, held)
-        for _ in range(Int(n)):
-            var id = self._committed_order[0]
+        var gone = UInt64(0)
+        while gone < n:
+            var at = self._order_head
+            self._order_head += 1
+            if not self._shown(at):
+                continue
+            var id = self._order_ids[at]
             _ = self._take(id)
             self._note(Record.remove(id))
             self._committed_evicted += 1
+            gone += 1
         return n
 
     # ---- the sweep ----------------------------------------------------------
@@ -783,7 +860,7 @@ struct PutStore[S: StageFiles](Movable):
         self._orphans = young^
         for id in files:
             _ = self._files.remove(id)
-        var held = UInt64(len(self._committed_order))
+        var held = self._committed_held
         if held > _permille(self._settings.committed_budget, 900):
             report.trimmed = self._let_go_names(False)
         self.compact_journal()
@@ -887,4 +964,4 @@ struct PutStore[S: StageFiles](Movable):
     def committed_gauge(self) -> Gauge:
         """The committed names shown, their bound, and the names let go for
         it."""
-        return Gauge(UInt64(len(self._committed_order)), self._settings.committed_budget, self._committed_evicted)
+        return Gauge(self._committed_held, self._settings.committed_budget, self._committed_evicted)

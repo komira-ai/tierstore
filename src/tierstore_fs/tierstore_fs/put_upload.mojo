@@ -109,23 +109,17 @@ def read_answer(line: String) -> Tried:
     (a refusal of the put, `refused <why>`), is said and is `UPSTREAM`."""
     try:
         var answer = parse_json_value(line)
+        # Both members are read whatever `ok` says, as the Rust release reads
+        # the answer: one of the wrong type makes the line no answer.
         var ok = answer.get("ok")
-        if not ok.is_bool():
-            raise Error("no ok")
-        if ok.as_bool():
-            if answer.has("created"):
-                var created = answer.get("created")
-                if not created.is_bool():
-                    raise Error("created is not a bool")
-                if created.as_bool():
-                    return Tried.done(PutOutcome.CREATED)
-            return Tried.done(PutOutcome.ALREADY_STORED)
+        var created = False
         var word = String()
+        if answer.has("created"):
+            created = answer.get("created").as_bool()
         if answer.has("error"):
-            var error = answer.get("error")
-            if not error.is_string():
-                raise Error("error is not a string")
-            word = error.as_string()
+            word = answer.get("error").as_string()
+        if ok.as_bool():
+            return Tried.done(PutOutcome.CREATED if created else PutOutcome.ALREADY_STORED)
         if word == "exists_different":
             return Tried.done(PutOutcome.EXISTS_DIFFERENT)
         if word == "checksum":

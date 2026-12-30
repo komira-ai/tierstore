@@ -3,7 +3,8 @@
 # frontend answers for it (the Rust release's
 # crates/tierstore/src/server/treefs/put/error.rs).
 #
-# `PutError` writes the Rust release's message, word for word, and gives its
+# `PutError` writes the Rust release's message, word for word but for the
+# system's own words in an `IO` refusal (komira's, not Rust's), and gives its
 # errno (the Linux value) with `errno()`. A refusal of the stage itself (a
 # file that could not be made, written or read) is `IO`, with the errno the
 # system gave where komira's call surfaces one and `EIO` where it does not.

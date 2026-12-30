@@ -134,8 +134,19 @@ def test_an_upload_ends_at_its_deadline() raises:
     assert_equal(late.waits[0], 0)
 
 
+def test_an_answer_with_a_member_of_the_wrong_type_is_no_answer() raises:
+    """A member of the wrong type makes the line no answer, the upstream's
+    failure, whatever `ok` says: a `created` that is not a bool beside an
+    `upstream` error, and an `error` that is not a string beside `ok` true.
+    Catches: a broken answer taken as a try again or as stored, where the
+    Rust release reads it as no answer."""
+    assert_equal(read_answer('{"ok":false,"created":1,"error":"upstream"}'), Tried.done(PutOutcome.UPSTREAM))
+    assert_equal(read_answer('{"ok":true,"error":1}'), Tried.done(PutOutcome.UPSTREAM))
+
+
 def main() raises:
     test_each_answer_of_the_cache_comes_to_its_outcome()
     test_the_pause_doubles_to_a_ceiling_and_is_spread_by_the_digest()
     test_an_upload_asks_again_while_the_upstream_fails_and_its_deadline_leaves_time()
     test_an_upload_ends_at_its_deadline()
+    test_an_answer_with_a_member_of_the_wrong_type_is_no_answer()
