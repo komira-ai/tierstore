@@ -79,8 +79,9 @@ starts (Decision D12):
   (komira-ai/tierstore#728). "Build node" becomes "cache node", and "job" becomes "client". The old words are still
   accepted.
 - **The hot tier, reworked.** The two-tier store comes back in a new form: a put is answered once the object and its
-  marker are in the hot store (S3 Express), and the cold store is S3 Standard. Its design is not written yet. The map
-  places it (section 2.2), and its step waits on that design (step T25).
+  marker are in the hot store (S3 Express), and the cold store is S3 Standard. Its design is
+  [hot-tier-reworked.md](hot-tier-reworked.md) (proposed). The map places it (section 2.2), and its step waits on that
+  design (step T25).
 
 These parts are not in the first release:
 
@@ -211,7 +212,7 @@ tierstore packages (from 2.3).
 | `tierstore-node` | 6 | e | — | A Mojo binary needs no wrapper crate. |
 | `tierstore-testkit` | 1,264 | a | `runtime_paths`, `supervisor` | Scratch directories and reaped children. |
 | `tierstore-harness` | 6,324 | d | tests of `tierstore_cache` and `tierstore_fetch` | `FakeDisk`, `CellUpstream`, progress gates, the `EntryStore` suite. The `seal` and `locate` models are storage tier and are dropped. The `loom` model has no Mojo form; stress tests replace it. |
-| `tierstore-model` | 7,381 | d | tests, with the hot tier (waits on its design) | It models today's marks protocol (open question 9). |
+| `tierstore-model` | 7,381 | d | tests, with the hot tier (waits on its design, [hot-tier-reworked.md](hot-tier-reworked.md)) | It models today's marks protocol (open question 9). |
 | `tierstore-blackbox` | 8,679 | d | stays Rust until the switch ends | The switch gate (section 5.3). Ported to Mojo after the last switch, or kept as Rust test tooling (open question 8). |
 | the reference generator (deleted since) | 2,897 | e | — | A Rust AST tool, deleted from the workspace after this count; komira README examples run as tests. |
 | `tierstore-measure` | 8,951 | e | — | One-time farm measurements. The results stay in `docs/measurements/`. |
@@ -645,7 +646,7 @@ up measures both forms against the same directory bucket.
 | T22 | Write-behind: the outbox's lane files, index and copier, and the ack levels, after the Rust slices merge | K24, T3, T8, T10 | the lane-file fixtures of the Rust slices; a prefix that no node owns is refused for write-behind |
 | T23 | The rest of the verbs (`mount <id> <path>`, `mcp stdio`, `attachments`, `gc`) | K24, T2, T8, T11, T13 | each verb's reference page holds; `mount` of an unknown id is refused |
 | T24 | Delete the Rust crates, after every node has run the Mojo binary for a set time | all | a deletion with no test of its own: the gate of 5.3 passes with no Rust crate left except the black-box driver and `xtask`, and the supersession check (rule B22) |
-| T25 | The reworked hot tier: waits on its design | K24, T3, T8, T22, that design | the tests that design names |
+| T25 | The reworked hot tier: waits on its design, [hot-tier-reworked.md](hot-tier-reworked.md) (proposed) | K24, T3, T8, T22, that design | the tests that design names (its section 6) |
 | T26 | The farm measurement of 3.5: p99 read latency with every core busy, weight only and with reserved cores (a Buck2 target on the farm) | K24, T5, T13 | a measurement, not a test (rule T10): the target reports both latencies, and the owner compares them with the bound of open question 11; its own unit tests check the report format on a fake run |
 
 The OCI front and the `dir` tier come after T24, each one only if it is wanted. T26 runs before step T21 switches the
@@ -689,7 +690,7 @@ first node.
 6. Does `tierstore tree put` ship first in Rust (komira-ai/tierstore#731) or first in Mojo (step T1)?
 7. Does `xtask`'s release packaging move to buildrules before the Rust tree is deleted?
 8. After the last switch, is the black-box driver ported to Mojo or kept as Rust test tooling?
-9. Does the reworked hot tier keep today's marks model (`tierstore-model`), or does its design replace it?
+9. Does the reworked hot tier keep today's marks model (`tierstore-model`), or does its design replace it? [hot-tier-reworked.md](hot-tier-reworked.md) section 2 proposes to replace it.
 10. Does the first Mojo Mac release switch by restart, which drops the NFS mount, or wait for the exec hand-over?
 11. What p99 read latency, with every core busy, is good enough to keep the weight only and reserve no cores (3.5)?
 12. Does the hand-over (step T20) land before the first switch, or do the first switches stay restarts of drained nodes?
