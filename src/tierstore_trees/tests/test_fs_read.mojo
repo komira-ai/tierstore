@@ -4,8 +4,10 @@
 # `an_open_is_refused_for_writing_and_for_what_is_not_a_file`,
 # `an_open_fills_the_blob_and_reads_its_bytes`,
 # `a_read_that_the_system_fails_is_an_io_error`, core/placed_tests.rs and
-# core/read_tests.rs). The bytes of a file are a span of a pack the node's
-# cache holds: here `PackFiles`, files of the test's scratch directory.
+# core/read_tests.rs), and an open in its two halves (`span_of`, then
+# `open_held` or `open_empty`). The bytes of a file are a span of a pack the
+# node's cache holds: here `PackFiles`, files of the test's scratch
+# directory.
 # =============================================================================
 
 from std.os import remove
@@ -190,11 +192,54 @@ def test_a_released_placement_stops_resolving_but_an_open_file_reads() raises:
     assert_true(_read(core, fh, 0, 11) == bytes_of_text("hello world"))
 
 
+def _span_said(mut core: FsCore, ino: UInt64) -> String:
+    """The errno `span_of` refuses `ino` with, `none`, or `span`."""
+    try:
+        return String("span") if core.span_of(ino) else String("none")
+    except e:
+        return String(e)
+
+
+def test_an_open_in_halves_asks_the_cache_nothing_and_reads_what_it_gave() raises:
+    """`span_of` gives the span of `hello.txt` (11 bytes at 5 of `pk`, its
+    digest) and of `gone` (its pack is not in the cache: nothing is asked),
+    none for `zero`, and refuses what an open refuses: a directory and the
+    root `EISDIR`, a link `EINVAL`, an index past the tree `ENOENT`; none
+    of it asks the cache or opens a file. `open_held` of the span the cache
+    gives reads the file's bytes, and `open_empty` reads nothing. Catches: a
+    `span_of` that fills, or halves that read other bytes than `open`."""
+    var core = _core("fs-read-halves")
+    var hello = _ino(core, "hello.txt")
+    var span = core.span_of(hello)
+    assert_true(span)
+    assert_equal(span.value().size, 11)
+    assert_equal(span.value().pack, "pk")
+    assert_equal(span.value().offset, 5)
+    assert_true(span.value().sha256 == _sha(bytes_of_text("hello world")))
+    assert_equal(_span_said(core, _ino(core, "gone")), "span")
+    assert_equal(_span_said(core, _ino(core, "zero")), "none")
+    assert_equal(_span_said(core, _ino(core, "d")), "EISDIR")
+    assert_equal(_span_said(core, ROOT), "EISDIR")
+    assert_equal(_span_said(core, _ino(core, "l")), "EINVAL")
+    assert_equal(_span_said(core, ino_of(1, 99)), "ENOENT")
+    assert_equal(core.spans().asks, 0)
+    assert_equal(core.open_files(), 0)
+    var held = core.spans().span(span.value().sha256, span.value().size, span.value().pack, span.value().offset)
+    var fh = core.open_held(span.value(), held)
+    assert_true(_read(core, fh, 0, 64) == bytes_of_text("hello world"))
+    assert_true(_read(core, fh, 6, 3) == bytes_of_text("wor"))
+    var empty = core.open_empty()
+    assert_true(empty != fh)
+    assert_equal(len(_read(core, empty, 0, 10)), 0)
+    assert_equal(core.open_files(), 2)
+
+
 def main() raises:
     test_an_open_fills_the_span_and_reads_its_bytes()
     test_an_empty_file_opens_with_no_ask_and_reads_nothing()
     test_an_open_is_refused_for_writing_and_for_what_is_not_a_file()
     test_a_file_whose_bytes_cannot_be_had_fails_its_open()
+    test_an_open_in_halves_asks_the_cache_nothing_and_reads_what_it_gave()
     test_a_read_that_the_system_fails_is_an_io_error()
     test_a_release_closes_the_file_and_a_handle_that_is_not_open_is_refused()
     test_a_released_placement_stops_resolving_but_an_open_file_reads()

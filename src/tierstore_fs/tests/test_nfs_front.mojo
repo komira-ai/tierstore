@@ -24,6 +24,7 @@ from tierstore_fs.nfs_front import ACCEPT_BACKOFF_MS, NfsAcceptor, NfsFront, Nfs
 from tierstore_fs.nfs_mount import Mounter, mounted_from
 from tierstore_fs.nfs_settings import NfsSettings
 from tierstore_fs.nfs_testing import (
+    ECONNABORTED,
     EMFILE,
     GETATTR,
     LOOKUP,
@@ -552,6 +553,51 @@ def test_a_failed_accept_is_counted_said_once_and_not_retried_until_a_connection
     assert_equal(len(speaker.err_lines()), 2)
     _ = second^
 
+def test_an_accept_its_client_aborted_is_counted_and_asked_again_at_the_next_turn() raises:
+    """An accept that fails ECONNABORTED (the client gone before it was
+    taken, which takes it off the queue) is counted, not said, and the next
+    turn asks again with no backoff; once accepts succeed the connection is
+    served. Catches: an aborted connection that holds every other one for
+    the backoff."""
+    var refusals = Refusals()
+    refusals.refuse(ECONNABORTED)
+    var speaker = LinesSpeaker()
+    var acceptor = RefusingAcceptor(
+        RefusingListener(refusals), nfs_of("nfs-accept-aborted"), _lanes(), JUKEBOX_MS, ManualClock(T0_NS), speaker.copy()
+    )
+    var client = NfsClient(acceptor.port())
+    acceptor.turn()
+    assert_equal(refusals.calls(), 1)
+    acceptor.turn()
+    assert_equal(refusals.calls(), 2, "asked again at the next turn")
+    assert_equal(acceptor.counts.accept_failed, 2)
+    assert_equal(len(speaker.err_lines()), 0)
+    refusals.allow()
+    acceptor.turn()
+    assert_equal(refusals.calls(), 3)
+    assert_true(_answers_null(client))
+    var counts = acceptor.finish()
+    assert_equal(counts.accept_failed, 2)
+    assert_equal(counts.served, 1)
+    _ = client^
+
+
+def test_lanes_whose_queue_cannot_hold_a_call_of_every_connection_are_refused() raises:
+    """Lanes of 4 connections and a queue of 3 are refused, `NfsLanes: an
+    I/O queue of 3 holds fewer calls than the 4 connections`, and a queue of
+    4 serves. Catches: a lane that can be full when a connection hands it its
+    call, which the connection could only try again and again."""
+    var said = String()
+    try:
+        _ = _serve("nfs-front-lanes", NfsLanes(1, 1, 3, 4))
+    except e:
+        said = String(e)
+    assert_equal(said, "NfsLanes: an I/O queue of 3 holds fewer calls than the 4 connections")
+    var front = _serve("nfs-front-lanes-ok", NfsLanes(1, 1, 4, 4))
+    assert_true(answers_null(front.port()))
+    _ = front^.stop()
+
+
 def main() raises:
     test_the_front_serves_calls_of_several_connections_over_tcp()
     test_a_call_split_across_writes_and_calls_sent_together_are_answered_in_order()
@@ -563,6 +609,8 @@ def main() raises:
     test_a_stop_ends_a_connection_its_client_keeps_open()
     test_an_address_that_cannot_be_bound_is_refused_by_name()
     test_a_failed_accept_is_counted_said_once_and_not_retried_until_a_connection_ends_or_the_backoff_passes()
+    test_an_accept_its_client_aborted_is_counted_and_asked_again_at_the_next_turn()
+    test_lanes_whose_queue_cannot_hold_a_call_of_every_connection_are_refused()
     test_a_start_serves_then_mounts_and_a_stop_unmounts_while_still_serving()
     test_a_start_whose_mount_fails_serves_and_says_why()
     test_a_mount_found_at_the_point_is_kept_or_replaced_by_its_address()

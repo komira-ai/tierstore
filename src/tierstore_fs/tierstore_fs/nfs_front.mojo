@@ -8,24 +8,39 @@
 # address) and serves komira's `nfs3_server` over the file system of
 # nfs_fs.mojo, on a work-stealing runtime of its own:
 #
-#   - A thread of its own accepts (`_Acceptor`): it owns the runtime, waits
-#     for the listener at most `POLL_MS` at a time (so a stop ends the wait
-#     within one), registers each connection with the runtime's reactor and
-#     starts it as a task. A connection the runtime has no room for (its
-#     tasks or its registrations, fixed at the start: `NfsLanes`) is closed
-#     and counted.
+#   - A thread of its own accepts (`NfsAcceptor`, turned by the thread until
+#     the front stops): it owns the runtime, waits for the listener at most
+#     `POLL_MS` at a time (so a stop ends the wait within one), registers
+#     each connection with the runtime's reactor and starts it as a task. A
+#     connection the runtime has no room for (its tasks, fixed at the start:
+#     `NfsLanes`) is closed and counted. An accept that fails is counted
+#     (`NfsCounts.accept_failed`). One that took the connection off the
+#     queue (ECONNABORTED) or was interrupted (EINTR) is asked again at the
+#     next turn. Any other leaves the connection waiting (the process or the
+#     system out of descriptors or buffers: EMFILE, ENFILE, ENOBUFS, ENOMEM):
+#     it is said on stderr once in a row of such failures, and no accept is
+#     asked until a connection ends or `ACCEPT_BACKOFF_MS` pass, so the
+#     readable listener does not spin the thread.
 #   - A connection is one task (`NfsConnection`), on whichever worker takes
 #     it: it reads the socket without blocking, 64 KiB at a time, into a
 #     record reader bounded by the largest call (`NfsConfig.max_call_bytes`);
 #     each whole call goes to the I/O lane (the runtime's blocking pool) as a
 #     job (`NfsJob`), since a READ reads a cache file and may wait for a fill;
-#     the reply is written back without blocking. A full lane is tried again
-#     at the task's next turn. The calls of one connection are answered one
-#     at a time, in order; the connection ends when the client closes it, or
-#     at a record too large, one that is not a call, or a failed read or
-#     write.
-#   - The tree core answers one call at a time: the jobs share the server and
-#     its file system under one lock (`NfsShared`).
+#     the reply is written back without blocking. The calls of one
+#     connection are answered one at a time, in order, so a connection has
+#     at most one call on the lane, and a lane whose queue holds a call of
+#     every connection never refuses one (`serve` refuses lanes whose does
+#     not). The connection ends when the client closes it, or at a record
+#     too large, one that is not a call, or a failed read or write.
+#   - The tree core and komira's server answer one call at a time: a job
+#     answers under one lock (`NfsShared`), and nothing under it waits for a
+#     fill. A READ of a file whose fill goes on (nfs_fs.mojo, "The fills") is
+#     answered NFS3ERR_JUKEBOX; the job then waits, holding no lock, until the
+#     fill lands, and answers the call again, or until `fs.nfs.jukebox_after`
+#     passes on the front's clock since the call came (or the front stops),
+#     and sends the JUKEBOX, as the Rust front does. The fills run one at a
+#     time on a thread of their own (`_Filler`), with no lock held: every
+#     other call, of every connection, is answered meanwhile.
 #
 # Mounting (`NfsServing`, `start_nfs`). A start makes sure the mount user is
 # known before anything is bound, serves, and then, where `fs.nfs.mount` is
@@ -46,11 +61,14 @@
 from std.builtin.swap import swap
 from std.memory import ArcPointer
 from std.os import makedirs
+from std.sys.info import CompilationTarget
+from std.time import sleep
 
 from async_rt.reactor.socket_io import TryIoResult
 from async_rt.reactor.socket_setup import wait_readable
 from async_rt.runtime.named_thread import NamedThread, ThreadBody
 from async_rt.runtime.tcp_stream import TcpListener, TcpStream
+from async_rt.runtime.wake_primitives import wait_on_address, wake_all_by_address
 from async_rt.work_stealing.blocking_pool import (
     BLOCKING_DONE,
     BLOCKING_PENDING,
@@ -68,7 +86,7 @@ from nfs3_server import ConnectionEnd, NfsConfig, NfsServer, RecordReader
 from sync import SpinMutex
 from tierstore_trees import PackSpans, Speaker, Ticks
 
-from .nfs_fs import NodeNfs
+from .nfs_fs import NodeNfs, fill
 from .nfs_mount import Mounter, Runner, mounted_from, one_line, record_mount
 from .nfs_settings import NfsSettings
 
@@ -76,8 +94,15 @@ comptime READ_PIECE = 64 * 1024
 """The most bytes a connection reads from its socket at a time."""
 
 comptime POLL_MS = 50
-"""The longest the accepting thread waits for the listener before it looks
-whether it is stopped."""
+"""The longest the accepting thread waits for the listener, and a job or
+the filler for a fill or an ask, before it looks whether it is stopped or
+its time passed."""
+
+comptime _POLL_NS = Int64(POLL_MS) * 1_000_000
+
+comptime _EINTR: Int64 = 4
+
+comptime _ECONNABORTED: Int64 = 53 if CompilationTarget.is_macos() else 103
 
 comptime ACCEPT_BACKOFF_MS = 1000
 """The longest the acceptor asks no accept after one failed (the process
@@ -103,12 +128,15 @@ struct NfsLanes(Copyable, Movable):
 struct NfsShared[P: PackSpans, T: Ticks, C: Clock](Movable):
     """What the acceptor, the connections and their jobs share: the server,
     under `lock`; the clock a READ's wait for its fill is read on, and the
-    longest it waits; and the word a stop sets."""
+    longest it waits; the words a fill asked and a fill landed move, which
+    the filler and the jobs wait on; and the word a stop sets."""
 
     var lock: SpinMutex
     var server: NfsServer[NodeNfs[Self.P, Self.T]]
     var clock: Self.C
     var jukebox_after_ns: UInt64
+    var asked: AtomicI32
+    var landed: AtomicI32
     var stopping: AtomicI32
 
     def __init__(out self, var server: NfsServer[NodeNfs[Self.P, Self.T]], var clock: Self.C, jukebox_after_ms: Int):
@@ -116,6 +144,8 @@ struct NfsShared[P: PackSpans, T: Ticks, C: Clock](Movable):
         self.server = server^
         self.clock = clock^
         self.jukebox_after_ns = UInt64(jukebox_after_ms) * 1_000_000
+        self.asked = AtomicI32(Int32(0))
+        self.landed = AtomicI32(Int32(0))
         self.stopping = AtomicI32(Int32(0))
 
 
@@ -149,11 +179,41 @@ struct NfsJob[P: PackSpans, T: Ticks, C: Clock](BlockingJob):
         self.record = record^
         self.reply = reply^
 
+    def _landed(mut self, ino: UInt64, deadline_ns: UInt64) -> Bool:
+        """Waits, holding no lock, until the fill of `ino` lands (True: the
+        call is answered again), or until `deadline_ns` passes on the
+        front's clock or the front stops (False)."""
+        while True:
+            var seen = self.shared[].landed.load()
+            self.shared[].lock.lock()
+            var filling = self.shared[].server.fs.filling(ino)
+            self.shared[].lock.unlock()
+            if not filling:
+                return True
+            if self.shared[].stopping.load() != 0 or self.shared[].clock.now_ns() >= deadline_ns:
+                return False
+            _ = wait_on_address(self.shared[].landed, seen, _POLL_NS)
+
     def run(mut self) -> Answered:
-        self.reply.resize(4, 0)
-        self.shared[].lock.lock()
-        var is_call = self.shared[].server.answer(Span(self.record), self.reply)
-        self.shared[].lock.unlock()
+        var now = self.shared[].clock.now_ns()
+        var wait = self.shared[].jukebox_after_ns
+        var deadline = UInt64.MAX if wait > UInt64.MAX - now else now + wait
+        var is_call: Bool
+        while True:
+            self.reply.resize(4, 0)
+            self.shared[].lock.lock()
+            is_call = self.shared[].server.answer(Span(self.record), self.reply)
+            var waiting = self.shared[].server.fs.take_waiting()
+            self.shared[].lock.unlock()
+            if not waiting:
+                break
+            # The answer asked for a fill, or found one going on: the filler
+            # is woken, and the JUKEBOX made stands unless the fill lands in
+            # time.
+            _ = self.shared[].asked.fetch_add(Int32(1))
+            _ = wake_all_by_address(self.shared[].asked)
+            if not self._landed(waiting.value(), deadline):
+                break
         var length = UInt32(len(self.reply) - 4) | 0x8000_0000
         for i in range(4):
             self.reply[i] = UInt8((length >> UInt32(24 - 8 * i)) & 0xFF)
@@ -271,10 +331,11 @@ struct NfsConnection[P: PackSpans, T: Ticks, C: Clock](StealableTask):
                 swap(reply, self._reply)
                 try:
                     self._call = self._pool.spawn_blocking(io, NfsJob[Self.P, Self.T, Self.C](self._shared, record^, reply^))
-                except:
-                    # The lane is full: the call is handed again at the next
-                    # turn (the record waits in the reader).
-                    return TaskStep[ConnectionEnd].yielded()
+                except e:
+                    # Not for a full lane: its queue holds a call of every
+                    # connection (the module header), and the registrations
+                    # one entry for each (`NfsAcceptor`).
+                    return TaskStep[ConnectionEnd].error(String("the I/O lane: ", e))
                 continue
             if self._piece_at < self._piece_len:
                 try:
@@ -294,6 +355,35 @@ struct NfsConnection[P: PackSpans, T: Ticks, C: Clock](StealableTask):
                 return TaskStep[ConnectionEnd].done(ConnectionEnd.PEER_CLOSED)
             self._piece_at = 0
             self._piece_len = attempt.bytes()
+
+
+struct _Filler[P: PackSpans, T: Ticks, C: Clock](ThreadBody):
+    """The thread of the fills (the module header): takes the fill asked
+    first, runs it with no lock held, and hands back what it gave, until the
+    front stops. A fill that runs when the front stops runs to its end."""
+
+    var shared: ArcPointer[NfsShared[Self.P, Self.T, Self.C]]
+
+    def __init__(out self, shared: ArcPointer[NfsShared[Self.P, Self.T, Self.C]]):
+        self.shared = ArcPointer[NfsShared[Self.P, Self.T, Self.C]](copy=shared)
+
+    def run(mut self) raises:
+        while self.shared[].stopping.load() == 0:
+            var seen = self.shared[].asked.load()
+            self.shared[].lock.lock()
+            var ask = self.shared[].server.fs.next_fill()
+            self.shared[].lock.unlock()
+            if not ask:
+                _ = wait_on_address(self.shared[].asked, seen, _POLL_NS)
+                continue
+            # The core's cache is asked by this thread alone (nfs_fs.mojo,
+            # "The fills"), so no lock is held while it fills.
+            var filled = fill(self.shared[].server.fs.core().spans(), ask.value().span)
+            self.shared[].lock.lock()
+            self.shared[].server.fs.landed(ask.value(), filled)
+            self.shared[].lock.unlock()
+            _ = self.shared[].landed.fetch_add(Int32(1))
+            _ = wake_all_by_address(self.shared[].landed)
 
 
 @fieldwise_init
@@ -356,6 +446,11 @@ struct NfsAcceptor[P: PackSpans, T: Ticks, S: Speaker, C: Clock, L: NfsListener]
     var max_call_bytes: Int
     var handles: List[WorkStealingJoinHandle[NfsConnection[Self.P, Self.T, Self.C]]]
     var counts: NfsCounts
+    var failing: Bool
+    """Whether the last accept failed: the failures in a row are said once."""
+    var held_until: Optional[UInt64]
+    """Until when, on the front's clock, no accept is asked, unless a
+    connection ends first."""
 
     def __init__(
         out self,
@@ -367,8 +462,20 @@ struct NfsAcceptor[P: PackSpans, T: Ticks, S: Speaker, C: Clock, L: NfsListener]
         var speaker: Self.S,
     ) raises:
         """Serves `fs` on `listener` with a runtime of `lanes`; a READ waits
-        at most `jukebox_after_ms` on `clock` for its fill. Raises for lanes
-        the runtime refuses."""
+        at most `jukebox_after_ms` on `clock` for its fill. Raises `NfsLanes:
+        an I/O queue of <q> holds fewer calls than the <c> connections` for
+        lanes whose queue cannot hold a call of every connection, and for
+        lanes the runtime refuses."""
+        if lanes.io_queue < lanes.connections:
+            raise Error(
+                String(
+                    "NfsLanes: an I/O queue of ",
+                    lanes.io_queue,
+                    " holds fewer calls than the ",
+                    lanes.connections,
+                    " connections",
+                )
+            )
         var config = NfsConfig(port=listener.port())
         self.max_call_bytes = config.max_call_bytes
         self.shared = ArcPointer(
@@ -378,7 +485,10 @@ struct NfsAcceptor[P: PackSpans, T: Ticks, S: Speaker, C: Clock, L: NfsListener]
             WorkStealingConfig(
                 blocking_queue=lanes.io_queue,
                 blocking_threads=lanes.io_threads,
-                max_registrations=lanes.connections + lanes.io_queue + lanes.io_threads + 1,
+                # Each connection holds the registration of its socket and,
+                # while its one call is on the I/O lane, the completion entry
+                # of that call; the front makes no timer.
+                max_registrations=2 * lanes.connections,
                 max_tasks=lanes.connections,
                 worker_threads=Optional[Int](lanes.workers),
             )
@@ -387,6 +497,8 @@ struct NfsAcceptor[P: PackSpans, T: Ticks, S: Speaker, C: Clock, L: NfsListener]
         self.speaker = speaker^
         self.handles = List[WorkStealingJoinHandle[NfsConnection[Self.P, Self.T, Self.C]]]()
         self.counts = NfsCounts(0, 0, 0, 0)
+        self.failing = False
+        self.held_until = None
 
     def port(self) raises -> UInt16:
         """The port the front serves on."""
@@ -412,9 +524,29 @@ struct NfsAcceptor[P: PackSpans, T: Ticks, S: Speaker, C: Clock, L: NfsListener]
 
     def _accept(mut self):
         """Accepts a connection that waits, and starts it as a task; one the
-        runtime has no room for is closed and counted."""
+        runtime has no room for is closed and counted, and an accept that
+        fails is counted and said (the module header)."""
         var got = self.listener.try_accept()
+        if got.is_error():
+            self.counts.accept_failed += 1
+            var errno = got.value()
+            if errno == _EINTR or errno == _ECONNABORTED:
+                return
+            if not self.failing:
+                self.speaker.print_err(
+                    String(
+                        "tierstore fs: an NFS accept failed (errno ",
+                        errno,
+                        "): no connection is accepted until one ends or ",
+                        ACCEPT_BACKOFF_MS,
+                        " ms pass",
+                    )
+                )
+            self.failing = True
+            self.held_until = self.shared[].clock.now_ns() + UInt64(ACCEPT_BACKOFF_MS) * 1_000_000
+            return
         if got.is_ready():
+            self.failing = False
             var stream = TcpStream(Int32(Int(got.value())))
             try:
                 var reactor = self.runtime.reactor()
@@ -428,8 +560,14 @@ struct NfsAcceptor[P: PackSpans, T: Ticks, S: Speaker, C: Clock, L: NfsListener]
 
     def turn(mut self) raises:
         """One turn: joins the connections that ended, then waits at most
-        `POLL_MS` for a connection and accepts it."""
-        _ = self._reap()
+        `POLL_MS` for a connection and accepts it; after a failed accept,
+        only waits `POLL_MS` until a connection ends or the backoff passes."""
+        var ended = self._reap()
+        if self.held_until:
+            if ended == 0 and self.shared[].clock.now_ns() < self.held_until.value():
+                sleep(Float64(POLL_MS) / 1000.0)
+                return
+            self.held_until = None
         if wait_readable(self.listener.fd(), Int32(-1), POLL_MS):
             self._accept()
 
@@ -499,6 +637,7 @@ struct NfsFront[P: PackSpans, T: Ticks, S: Speaker, C: Clock = MonotonicClock, L
     """The NFS front, served (the module header)."""
 
     var _thread: NamedThread[_AcceptThread[Self.P, Self.T, Self.S, Self.C, Self.L]]
+    var _filler: NamedThread[_Filler[Self.P, Self.T, Self.C]]
     var _shared: ArcPointer[NfsShared[Self.P, Self.T, Self.C]]
     var _host: String
     var _port: UInt16
@@ -506,11 +645,13 @@ struct NfsFront[P: PackSpans, T: Ticks, S: Speaker, C: Clock = MonotonicClock, L
     def __init__(
         out self,
         var thread: NamedThread[_AcceptThread[Self.P, Self.T, Self.S, Self.C, Self.L]],
+        var filler: NamedThread[_Filler[Self.P, Self.T, Self.C]],
         shared: ArcPointer[NfsShared[Self.P, Self.T, Self.C]],
         var host: String,
         port: UInt16,
     ):
         self._thread = thread^
+        self._filler = filler^
         self._shared = ArcPointer[NfsShared[Self.P, Self.T, Self.C]](copy=shared)
         self._host = host^
         self._port = port
@@ -550,16 +691,19 @@ struct NfsFront[P: PackSpans, T: Ticks, S: Speaker, C: Clock = MonotonicClock, L
     ) raises -> NfsFront[Self.P, Self.T, Self.S, Self.C, Self.L]:
         """Serves `fs` on `listener`, the address `host`, with a runtime of
         `lanes`; a READ waits at most `jukebox_after_ms` on `clock` for its
-        fill, and `speaker` says what the front cannot do."""
+        fill, and `speaker` says what the front cannot do. Raises what
+        `NfsAcceptor` raises."""
+        fs.defer_fills()
         var acceptor = NfsAcceptor[Self.P, Self.T, Self.S, Self.C, Self.L](
             listener^, fs^, lanes, jukebox_after_ms, clock^, speaker^
         )
         var port = acceptor.port()
         var shared = ArcPointer[NfsShared[Self.P, Self.T, Self.C]](copy=acceptor.shared)
+        var filler = NamedThread(String("tsfs-nfs-fill"), _Filler[Self.P, Self.T, Self.C](shared))
         var thread = NamedThread(
             String("tsfs-nfs-accept"), _AcceptThread[Self.P, Self.T, Self.S, Self.C, Self.L](acceptor^)
         )
-        return NfsFront[Self.P, Self.T, Self.S, Self.C, Self.L](thread^, shared, host^, port)
+        return NfsFront[Self.P, Self.T, Self.S, Self.C, Self.L](thread^, filler^, shared, host^, port)
 
     def host(self) -> String:
         """The address the front serves on."""
@@ -575,10 +719,14 @@ struct NfsFront[P: PackSpans, T: Ticks, S: Speaker, C: Clock = MonotonicClock, L
 
     def stop(deinit self) raises -> NfsCounts:
         """Stops accepting, ends every connection (a call already on the I/O
-        lane runs to its end; its reply is not sent) and waits for the
-        runtime to end; what the front did."""
+        lane runs to its end, a READ that waits for its fill stops waiting;
+        their replies are not sent), waits for the runtime to end and for the
+        fill that runs; what the front did."""
         self._shared[].stopping.store(Int32(1))
-        return self._thread.join().counts.copy()
+        _ = wake_all_by_address(self._shared[].asked)
+        var counts = self._thread.join().counts.copy()
+        _ = self._filler.join()
+        return counts^
 
 
 struct NfsServing[P: PackSpans, T: Ticks, R: Runner, S: Speaker](Movable):

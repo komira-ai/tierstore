@@ -21,7 +21,9 @@
 # the span (`PackSpans`), which gives the file of the cache that holds the
 # bytes and their offset in it, and a read reads that file at the offset into
 # the caller's buffer (a pooled one, in the adapter). An empty file is read
-# from nothing.
+# from nothing. An open is also had in its two halves, for a caller that asks
+# the cache itself, elsewhere: the span a file is read from (`span_of`), and
+# the open of a span the cache gave (`open_held`, `open_empty`).
 #
 # What this step ports, and what it leaves to later steps (the order of
 # docs/design/mojo-tierstore.md, section 6):
@@ -224,6 +226,17 @@ trait PackSpans(Deinitable, Movable):
         """The file and the offset of the `size` bytes at `offset` of the pack
         `pack`, which hash to `sha256`. Raises with the words of the failure."""
         ...
+
+
+@fieldwise_init
+struct FileSpan(Copyable, Movable):
+    """Where the bytes of a file of a placed tree are: `size` bytes at
+    `offset` of the pack `pack`, which hash to `sha256`."""
+
+    var sha256: TreeDigest
+    var size: UInt64
+    var pack: String
+    var offset: UInt64
 
 
 @fieldwise_init
@@ -684,16 +697,12 @@ struct TreeCore[P: PackSpans, T: Ticks](Movable):
             if not sink.add(ino_of(number, kid), item^):
                 return
 
-    def open(mut self, ino: UInt64, writing: Bool) raises FsErrno -> UInt64:
-        """Opens the file `ino` for reading, and gives its handle: the span of
-        the pack the file is in the cache, which the node fills first if it
-        does not hold it; a file of no bytes reads nothing. `EROFS` for an
-        open for writing, `EISDIR` for a directory (and the namespace),
-        `EINVAL` for a link, `ENOENT` for an inode that is not there, `EIO`
-        for a file of bytes with no pack, or whose span the cache does
-        not give."""
-        if writing:
-            raise FsErrno.ROFS
+    def span_of(mut self, ino: UInt64) raises FsErrno -> Optional[FileSpan]:
+        """The span of a pack the file `ino` is read from, without asking the
+        cache for it; none for a file of no bytes. Refuses what `open`
+        refuses (but an open for writing): `EISDIR` for a directory (and the
+        namespace), `EINVAL` for a link, `ENOENT` for an inode that is not
+        there, `EIO` for a file of bytes with no pack."""
         if is_namespace(ino):
             raise FsErrno.ISDIR
         var at = self._tree(tree_of_ino(ino))
@@ -705,22 +714,47 @@ struct TreeCore[P: PackSpans, T: Ticks](Movable):
             raise FsErrno.ISDIR
         if entry.kind == FlatKind.SYMLINK:
             raise FsErrno.INVAL
-        var handle: _Handle
         if entry.size == 0:
-            handle = _Handle(True, String(), 0, 0)
-        elif not entry.has_source:
+            return None
+        if not entry.has_source:
             raise FsErrno.IO
-        else:
-            var held: HeldSpan
-            try:
-                held = self._spans.span(entry.sha256, entry.size, entry.pack, entry.offset)
-            except:
-                raise FsErrno.IO
-            handle = _Handle(False, held.path.copy(), held.offset, entry.size)
+        return FileSpan(entry.sha256, entry.size, entry.pack.copy(), entry.offset)
+
+    def _opened(mut self, var handle: _Handle) -> UInt64:
         var fh = self._next_handle
         self._next_handle += 1
         self._handles[fh] = handle^
         return fh
+
+    def open_held(mut self, span: FileSpan, held: HeldSpan) -> UInt64:
+        """Opens the file of `span` (`span_of`) from where the cache holds
+        it, `held` (its `PackSpans.span` of `span`), and gives its handle."""
+        return self._opened(_Handle(False, held.path.copy(), held.offset, span.size))
+
+    def open_empty(mut self) -> UInt64:
+        """Opens a file of no bytes (`span_of` gave none), and gives its
+        handle."""
+        return self._opened(_Handle(True, String(), 0, 0))
+
+    def open(mut self, ino: UInt64, writing: Bool) raises FsErrno -> UInt64:
+        """Opens the file `ino` for reading, and gives its handle: the span of
+        the pack the file is in the cache, which the node fills first if it
+        does not hold it; a file of no bytes reads nothing. `EROFS` for an
+        open for writing, `EISDIR` for a directory (and the namespace),
+        `EINVAL` for a link, `ENOENT` for an inode that is not there, `EIO`
+        for a file of bytes with no pack, or whose span the cache does
+        not give."""
+        if writing:
+            raise FsErrno.ROFS
+        var span = self.span_of(ino)
+        if not span:
+            return self.open_empty()
+        var held: HeldSpan
+        try:
+            held = self._spans.span(span.value().sha256, span.value().size, span.value().pack, span.value().offset)
+        except:
+            raise FsErrno.IO
+        return self.open_held(span.value(), held)
 
     def read[o: Origin[mut=True]](mut self, fh: UInt64, offset: UInt64, dst: Span[UInt8, o]) raises FsErrno -> Int:
         """Reads the bytes at `offset` of the open file `fh` into the start of

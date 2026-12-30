@@ -53,6 +53,8 @@ comptime ME_GID: UInt32 = 20
 comptime ANSWER_WAIT_MS = 30_000
 """The longest `NfsClient` waits for a byte of a reply before it fails."""
 
+comptime ECONNABORTED: Int32 = 53 if CompilationTarget.is_macos() else 103
+"""The errno of a connection its client ended before it was accepted."""
 comptime EMFILE: Int32 = 24
 """The errno of a process out of descriptors."""
 
