@@ -18,7 +18,8 @@ and, for the members not listed below, its `:test`. A test target runs as a buil
 tests passed on byte-identical inputs. `//:mojo` (the root `BUCK`) is every Mojo package under `src/`,
 built with komira's Mojo rules (komira is the git external cell `komira`, pinned by commit in `.buckconfig`;
 `docs/design/mojo-tierstore.md`, section 4.2): a package is made only once each of its tests and its
-README's examples passed, each run as a build action, like a test target above. `//:docs` (the root `BUCK`) is
+README's examples passed, each run as a build action, like a test target above, and with them the program of
+`src/tierstore_measure`, which is only compiled. `//:docs` (the root `BUCK`) is
 the documentation site of `crates/tierstore/docs.toml`, through buildrules' `docs_site` (`crates/tierstore/BUCK`): the
 site, `dist`, is made only once every block of its pages that runs passed (the TOML blocks loaded by
 `crates/tierstore-docs`, the `sh` blocks run with the `tierstore` built from this commit), every link resolved and
