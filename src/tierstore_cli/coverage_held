@@ -1,0 +1,4 @@
+# The metrics this package holds at the coverage target (99%), one per line: line, branch (komira's
+# tools/build/coverage/README.md, "The 99% threshold and holds"). Branch coverage is not measured for a package of
+# this repository: komira reads branch records only for the libraries of its own list (tools/build/coverage/policy.bzl).
+line
