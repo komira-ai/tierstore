@@ -232,7 +232,7 @@ def test_a_write_that_finds_the_volume_full_asks_for_room_and_is_made_again() ra
     assert_equal(store.entry(id).value().size, 5)
     assert_equal(store.dir_use(put_dir(DIR)), DirUse(1, 5))
     _ = store.release(handle)
-    var commit = store.rename(put_dir(DIR), "a.part", "a").value()
+    var commit = store.rename(put_dir(DIR), "a.part", "a").value().copy()
     assert_equal(commit.size, 5)
     store.end(commit)
 
@@ -301,7 +301,7 @@ def test_handles_are_released_and_taken_over_for_a_staged_file_alone() raises:
     assert_false(Bool(store.release(handle)))
     assert_equal(store.release(second).value(), 0)
     assert_equal(len(store.handles_of(0)), 0)
-    var commit = store.rename(put_dir(DIR), "a.part", "a").value()
+    var commit = store.rename(put_dir(DIR), "a.part", "a").value().copy()
     store.finish(commit, PutOutcome.CREATED, START_MS)
     var refused = False
     try:

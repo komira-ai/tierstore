@@ -52,7 +52,7 @@ def test_a_restart_stages_the_files_of_the_process_before() raises:
         assert_false(Bool(store.rename(put_dir(DIR), "b.part", named)))
     var store = rig.open()
     assert_equal(store.replayed(), Replayed(2, 0, 0, 0, 0))
-    var a = store.entry(store.find(put_dir(DIR), "a.part").value()).value()
+    var a = store.entry(store.find(put_dir(DIR), "a.part").value()).value().copy()
     assert_equal(a, Entry(DIR, "a.part", START_MS, 5))
     var b = store.find(put_dir(DIR), named)
     assert_true(Bool(b))
@@ -63,12 +63,12 @@ def test_a_restart_stages_the_files_of_the_process_before() raises:
     except e:
         errno = e.errno()
     assert_equal(errno, EBADF)
-    var commit = store.rename(put_dir(DIR), named, "b").value()
+    var commit = store.rename(put_dir(DIR), named, "b").value().copy()
     assert_equal(commit.sha256.hex(), sha_hex("bytes"))
     assert_equal(commit.size, 5)
     assert_equal(read_text(store.path_of(commit)), "bytes")
     store.finish(commit, PutOutcome.ALREADY_STORED, START_MS + 1)
-    var shown = store.entry(store.find(put_dir(DIR), "b").value()).value()
+    var shown = store.entry(store.find(put_dir(DIR), "b").value()).value().copy()
     assert_equal(shown, Entry(DIR, "b", START_MS + 1, 5, TreeDigest.from_hex(sha_hex("bytes"))))
     _ = store.create(put_dir(DIR), "c.part", START_MS + 2)
     assert_equal(store.find(put_dir(DIR), "c.part").value(), 2)
@@ -83,16 +83,16 @@ def test_a_restart_shows_the_committed_names_again() raises:
     if True:
         var store = rig.open()
         _ = staged(store, DIR, "pack.part", "hello")
-        var commit = store.rename(put_dir(DIR), "pack.part", "pack").value()
+        var commit = store.rename(put_dir(DIR), "pack.part", "pack").value().copy()
         store.finish(commit, PutOutcome.CREATED, START_MS + 5)
     # The commit's file left behind, as a removal that failed leaves it.
     write_text(String(rig.stage, "/", stage_name(0)), "hello")
     var store = rig.open()
     assert_equal(store.replayed(), Replayed(0, 1, 0, 1, 0))
-    var shown = store.entry(store.find(put_dir(DIR), "pack").value()).value()
+    var shown = store.entry(store.find(put_dir(DIR), "pack").value()).value().copy()
     assert_equal(shown, Entry(DIR, "pack", START_MS + 5, 5, TreeDigest.from_hex(sha_hex("hello"))))
     assert_equal(len(store.orphans()), 1)
-    assert_equal(store.orphans()[0], Orphan(0, START_MS))
+    assert_true(store.orphans()[0] == Orphan(0, START_MS))
     assert_equal(store.committed_gauge().held, 1)
 
 
@@ -188,7 +188,8 @@ def test_a_staged_file_that_is_a_symlink_is_not_followed() raises:
         var store = rig.open()
         _ = staged(store, DIR, "a.part", "hello")
     var path = String(rig.stage, "/", stage_name(0))
-    _ = FlakyStage(rig.stage).remove(0)
+    var gone = FlakyStage(rig.stage)
+    _ = gone.remove(0)
     write_text(String(rig.root, "/target"), "secret")
     symlinkat(String(rig.root, "/target"), at_cwd(), path)
     assert_equal(

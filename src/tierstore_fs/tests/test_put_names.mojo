@@ -240,7 +240,8 @@ def test_sequential_writes_give_the_digest_of_the_whole() raises:
     assert_false(Bool(hash.digest(4)))
     assert_equal(hash.digest(5).value().hex(), sha_hex("hello"))
     assert_equal(hash.digest(5).value().hex(), sha_hex("hello"))
-    assert_equal(InlineHash().digest(0).value().hex(), sha_hex(""))
+    var empty = InlineHash()
+    assert_equal(empty.digest(0).value().hex(), sha_hex(""))
 
 
 def test_any_other_write_makes_the_digest_unknown_for_good() raises:
