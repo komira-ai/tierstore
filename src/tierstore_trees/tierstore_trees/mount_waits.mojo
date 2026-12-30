@@ -57,10 +57,7 @@ struct SystemWaits(Waits):
 
     def __init__(out self):
         self._stop = False
-        try:
-            install_stop_signal_handler()
-        except:
-            pass
+        pass
 
     def stopped(mut self) -> Bool:
         if not self._stop and take_stop_signal() != 0:
