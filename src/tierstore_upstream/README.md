@@ -81,6 +81,33 @@ assert_equal(second.calls(STORE_OP_PUT), Int64(1))
 assert_equal(up.set_aside()[0], True)
 ```
 
+An upstream over an S3 store, one `objectstore_s3` store for each endpoint; nothing is dialed until a request is
+sent. An endpoint that is not an `http://` URL is refused when the upstream is built:
+
+<!-- mojo-hidden
+from std.testing import assert_equal
+-->
+```mojo
+from aws_core import FixedClock
+from tierstore_upstream import S3Store, UpstreamTuning, s3_upstream
+
+var urls = List[String]()
+urls.append(String("http://store.example"))
+var store = S3Store(urls^, String("build-cas"), String("us-east-1"), String("AKIDEXAMPLE"), String("example-secret"), 30_000)
+var up = s3_upstream(store, UpstreamTuning(seed=1), FixedClock(1790000000))
+assert_equal(len(up.set_aside()), 1)  # one endpoint, in turn
+
+var tls = store.copy()
+tls.endpoints = List[String]()
+tls.endpoints.append(String("https://store.example"))
+var said = String()
+try:
+    _ = s3_upstream(tls, UpstreamTuning(seed=1), FixedClock(1790000000))
+except e:
+    said = String(e)
+assert_equal(said, "UpstreamError: the endpoint https://store.example is not an http:// URL; this release's S3 store dials plain TCP")
+```
+
 ## What is left to later steps
 
 The RAM cache comes with the step that uses it (section 6). An `https://`

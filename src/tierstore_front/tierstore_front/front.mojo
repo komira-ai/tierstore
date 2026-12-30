@@ -164,8 +164,9 @@ struct Front[S: RefinedStore, C: Clock, K: AwsClock & Movable & Deinitable](Mova
         return len(self._threads)
 
     def notes(self) -> List[String]:
-        """What the start wrote to the log: the keys of the node file the
-        front does not serve yet."""
+        """The notes the start kept (`front_notes`): the keys of the node
+        file the front does not serve yet, as `front_notes` words them;
+        nothing in this package writes them out."""
         return self._notes.copy()
 
     def join[T: StealableTask, J: BlockingJob](var self, mut service: Service[T, J]) raises -> FrontCounts:

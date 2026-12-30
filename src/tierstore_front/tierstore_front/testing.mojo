@@ -11,6 +11,9 @@
 # - `Client` sends a request to the front on a connection of its own,
 #   signed with the node file's access key at `NOW`, and gives back the
 #   whole answer; `status_of`, `header_of`, `body_of`, `element_of` read it.
+#   `Client.begin` sends only the first bytes of a request and hands back
+#   the connection (`Pending`), so a test holds the request in the front's
+#   handler until it sends the rest (`Pending.finish`).
 #
 # No helper reads a clock or sleeps: a read of the answer waits on the
 # socket at most `ANSWER_WAIT_MS` for each byte, and raises past it.
@@ -150,11 +153,11 @@ struct Client(Movable):
     def __init__(out self, port: UInt16):
         self.port = port
 
-    def send(
+    def wire(
         self, method: String, target: String, extra: List[Header] = List[Header](), body: String = ""
-    ) raises -> String:
-        """`method target` with the headers `extra` and `body`, signed with the
-        access key at `NOW`: the whole answer."""
+    ) raises -> List[UInt8]:
+        """The bytes of `method target` with the headers `extra` and `body`,
+        signed with the access key at `NOW`."""
         var headers = List[Header]()
         headers.append(Header(String("Host"), String("127.0.0.1:", Int(self.port))))
         for h in extra:
@@ -176,18 +179,65 @@ struct Client(Movable):
         for h in signed.headers_to_add:
             wire += h.name + ": " + h.value + "\r\n"
         wire += "Content-Length: " + String(len(payload)) + "\r\n\r\n" + body
-        return self.exchange(_bytes(wire), method == "HEAD")
+        return _bytes(wire)
+
+    def send(
+        self, method: String, target: String, extra: List[Header] = List[Header](), body: String = ""
+    ) raises -> String:
+        """`method target` with the headers `extra` and `body`, signed with the
+        access key at `NOW`: the whole answer."""
+        return self.exchange(self.wire(method, target, extra, body), method == "HEAD")
+
+    def begin(self, request: List[UInt8], first: Int) raises -> Pending:
+        """Opens a connection and sends the first `first` bytes of `request`;
+        the rest waits for `Pending.finish`, so the request stays in the
+        front's handler until then."""
+        var pending = Pending(self.port)
+        pending.send(Span(request)[0:first])
+        return pending^
 
     def exchange(self, request: List[UInt8], bodyless: Bool) raises -> String:
         """Sends `request` on a new connection and gives back the whole
         answer; raises when none comes within `ANSWER_WAIT_MS` of a byte, or
         the connection ends first."""
+        var pending = Pending(self.port)
+        pending.send(Span(request))
+        return pending^.answer(bodyless)
+
+
+struct Pending(Movable):
+    """A connection of `Client` with part of a request sent."""
+
+    var reactor: Reactor[NoopSink]
+    var stream: TcpStream
+
+    def __init__(out self, port: UInt16) raises:
         var reactor = _reactor()
-        var stream = TcpStream.connect_loopback[NoopSink](reactor, self.port)
-        var fd = stream.fd()
+        var stream = TcpStream.connect_loopback[NoopSink](reactor, port)
+        self.reactor = reactor^
+        self.stream = stream^
+
+    def __del__(deinit self):
+        """The stream before the reactor it is registered with."""
+        _ = self.stream^
+        _ = self.reactor^
+
+    def send(mut self, bytes: Span[UInt8, _]) raises:
+        """Sends `bytes`, all of them."""
         var sent = 0
-        while sent < len(request):
-            sent += Int(stream.write[NoopSink](reactor, Span(request)[sent:]))
+        while sent < len(bytes):
+            sent += Int(self.stream.write[NoopSink](self.reactor, bytes[sent:]))
+
+    def finish(var self, rest: List[UInt8], bodyless: Bool = False) raises -> String:
+        """Sends `rest` and gives back the whole answer (as `Client.exchange`)."""
+        self.send(Span(rest))
+        return self^.answer(bodyless)
+
+    def answer(var self, bodyless: Bool) raises -> String:
+        """The whole answer; raises when none comes within `ANSWER_WAIT_MS`
+        of a byte, or the connection ends first. Each read names
+        `self.stream`, so the connection stays open until the answer is in
+        (a value ends after its last use)."""
         var got = List[UInt8]()
         var buf = List[UInt8](length=_READ_BYTES, fill=UInt8(0))
         while True:
@@ -195,16 +245,15 @@ struct Client(Movable):
             if end >= 0 and len(got) >= end:
                 got.resize(end, UInt8(0))
                 break
-            var r = try_io_read(fd, Span(buf))
+            var r = try_io_read(self.stream.fd(), Span(buf))
             if r.is_would_block():
-                if not wait_readable(fd, Int32(-1), ANSWER_WAIT_MS):
+                if not wait_readable(self.stream.fd(), Int32(-1), ANSWER_WAIT_MS):
                     raise Error(String("Client: no answer within ", ANSWER_WAIT_MS, " ms"))
                 continue
             if r.is_error() or Int(r.value()) <= 0:
                 raise Error(String("Client: the connection ended after ", len(got), " bytes of the answer"))
             got.extend(Span(buf)[0 : Int(r.value())])
-        _ = stream^
-        _ = reactor^
+        _ = self^
         return String(unsafe_from_utf8=Span(got))
 
 

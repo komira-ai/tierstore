@@ -19,6 +19,7 @@ from objectstore import (
     UploadId,
     WritePrecondition,
 )
+from objectstore.types import CoalescePolicy
 from tierstore_front import NONE_DECLARED, FrontStore, declared_length
 from tierstore_front.testing import MemoryEndpoint, MemoryUpstream, memory_endpoint
 from tierstore_upstream import Held, UpstreamTuning, bytes_of
@@ -63,7 +64,11 @@ def test_the_verbs_s3_server_does_not_call_are_refused_by_name() raises:
         var said = _said(store, String(verbs[i]))
         assert_equal(StoreError.kind_of(said), STORE_ERR_NOT_IMPLEMENTED, said)
         assert_true(String(verbs[i], ": the S3 front serves the streamed verbs alone") in said, said)
-    _ = store.coalesce_policy()
+    var policy = store.coalesce_policy()
+    var default = CoalescePolicy.default()
+    assert_equal(policy.max_gap_bytes, default.max_gap_bytes)
+    assert_equal(policy.max_request_bytes, default.max_request_bytes)
+    assert_equal(policy.max_concurrency, default.max_concurrency)
 
 
 def test_a_write_takes_the_declared_length_once_and_is_refused_without_one() raises:

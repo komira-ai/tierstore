@@ -60,6 +60,39 @@ assert_equal(kind, STORE_ERR_PERMISSION_DENIED)
 assert_equal(len(endpoint.call_log()), 1)  # the HEAD of data/a alone
 ```
 
+A front started on a service's sockets, over an in-memory upstream: a PUT and a GET through it, then the service's
+drain, which the front's threads end with, and `join`, which closes the sockets they borrowed:
+
+<!-- mojo-hidden from std.testing import assert_equal, assert_false, assert_true -->
+```mojo
+from aws_core import FixedClock
+from objectstore import SharedInMemoryConditionalStore
+from tierstore_config import RunFlags
+from tierstore_front import FrontCounts, start_front
+from tierstore_front.testing import NOW, WRITES, Client, body_of, memory_endpoint, memory_upstreams, status_of
+from tierstore_service import start_service
+from tierstore_service.testing import HeldJob, RequestTask, connects, node_file, node_host, port_of
+
+comptime MS: UInt64 = 1_000_000
+var file = node_file("readme-front", 'drain_lb_wait = "1s"\n', cache=WRITES)
+var host = node_host(file)
+var service = start_service[RequestTask, HeldJob](file, host, RunFlags.none())
+var port = port_of(service.addresses()[0])
+var mem = SharedInMemoryConditionalStore()
+var front = start_front(service, memory_upstreams(memory_endpoint(mem), 1), FixedClock(NOW), host)
+assert_equal(len(front.notes()), 0)  # every key file of this node is served
+
+var client = Client(port)
+assert_equal(status_of(client.send("PUT", "/build-cas/data/a", body="abc")), "200 OK")
+assert_equal(body_of(client.send("GET", "/build-cas/data/a")), "abc")
+assert_equal(status_of(client.send("GET", "/build-cas/_journal/a")), "403 Forbidden")
+
+service.begin_drain(0)
+assert_true(Bool(service.drain_step(1_000 * MS)))  # the settle; no request is in flight, so the drain ends
+assert_equal(front^.join(service), FrontCounts(3, 0))
+assert_false(connects(port))
+```
+
 ## How the two releases differ here
 
 - A refusal of a reserved key says `Access Denied`, as `s3_server` words every refusal of its store; the Rust

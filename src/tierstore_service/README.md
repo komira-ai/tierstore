@@ -76,6 +76,30 @@ var ended = service.drain_step(1_000 * MS)
 assert_equal(ended.value(), Drained(0))
 ```
 
+A front's borrowed sockets: lent before the drain, they take connections through the settle until the front
+closes them:
+
+<!-- mojo-hidden from std.testing import assert_equal, assert_false, assert_true -->
+```mojo
+from tierstore_config import RunFlags
+from tierstore_service import start_service
+from tierstore_service.testing import HeldJob, RequestTask, connects, node_file, node_host, port_of
+
+comptime MS: UInt64 = 1_000_000
+var file = node_file("readme-lent", 'drain_lb_wait = "1s"\n')
+var service = start_service[RequestTask, HeldJob](file, node_host(file), RunFlags.none())
+assert_equal(service.settings().text("server.bucket"), "build-cas")
+var port = port_of(service.addresses()[0])
+var fds = service.lend_sockets()  # the front's threads serve these
+assert_equal(len(fds), 1)
+service.begin_drain(0)
+_ = service.drain_step(1_000 * MS)  # the settle: the addresses are off, the sockets still open
+assert_equal(len(service.addresses()), 0)
+assert_true(connects(port))
+service.close_listeners()  # once the front's threads have ended
+assert_false(connects(port))
+```
+
 A drain, step by step on times it is given: the request taken before the settle runs to its end, and none is taken
 after it:
 
