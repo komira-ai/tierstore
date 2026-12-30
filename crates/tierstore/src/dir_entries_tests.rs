@@ -507,6 +507,27 @@ async fn the_lock_is_exclusive_between_open_files_and_released_on_drop() {
     drop(entries::take(inside, || {}).await.unwrap());
 }
 
+/// Asserts that the lock is given up when it is dropped though another descriptor of its open file
+/// is still open, as one that a process forked to run a program holds until it execs: a second
+/// open of the lock file takes it at once. Catches a lock given up by the close of its descriptor
+/// alone, which such a process keeps until its exec, and with it every other process's write of
+/// a key of the subdirectory.
+#[tokio::test]
+async fn the_lock_is_given_up_on_drop_while_another_descriptor_of_it_is_open() {
+    let (dir, _backend) = backend();
+    let inside = dir.path().join(DIR);
+    let held = entries::take(inside.clone(), || {}).await.unwrap();
+    let copy = held.copy();
+    let other = File::options()
+        .write(true)
+        .open(inside.join(".lock"))
+        .unwrap();
+    assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
+    drop(held);
+    other.try_lock().unwrap();
+    drop(copy);
+}
+
 /// Reports each wait for the lock on a channel, and syncs directories for real.
 struct Reached(UnboundedSender<()>);
 

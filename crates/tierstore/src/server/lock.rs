@@ -196,7 +196,8 @@ impl Received {
     /// `InvalidData` when the descriptor is not a regular file, or not the file at `path` (its
     /// `fstat` is not the `lstat` of the path); what the system said when neither can be asked.
     pub(super) fn of(fd: OwnedFd, path: &Path) -> io::Result<Self> {
-        // The kernel hands a descriptor over open on exec; a lock taken here is opened without.
+        // The kernel hands a descriptor over open on exec unless the read asks otherwise, which
+        // `handoff/wire.rs` does on Linux only; a lock taken here is opened without.
         rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
         let file = File::from(fd);
         let received = Self(LockFile {
