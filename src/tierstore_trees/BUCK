@@ -6,7 +6,8 @@ load("@komira//tools/build/mojo:defs.bzl", "mojo_library")
 # that over komira's `objectstore_s3` and memory_store.mojo that in memory, for the tests; tree_lock.mojo and
 # tree_put.mojo are the put lock and the put; tree_verb.mojo is the command, which reads the node file with
 # src/tierstore_config; seams.mojo is the clock, the dice and the output the put runs on, and testing.mojo the
-# folders the tests make.
+# folders the tests make. The provider*.mojo files are the mount provider (step T11): its messages, the names
+# of its sources, its calls over src/tierstore_cache's tree store, and its gRPC front on komira's `connect`.
 #
 # `buck2 build //src/tierstore_trees:tierstore_trees` runs every test of `test_srcs` and the examples of
 # README.md, and makes the package only once they all pass.
@@ -17,8 +18,10 @@ mojo_library(
     conda = False,
     # The full closure (rule M11): objectstore_s3's is most of this list (aws_s3, aws_core, http_client,
     # http_core, net, objectstore, fs, async_rt and theirs); tierstore_config adds toml, json, proto_codec and
-    # protobuf; the tree codecs add tstr_codec and tstree_codec.
+    # protobuf; the tree codecs add tstr_codec and tstree_codec; the mount provider adds tierstore_cache (the
+    # tree store) and connect with its http_server and uuid.
     deps = [
+        "//src/tierstore_cache:tierstore_cache",
         "//src/tierstore_config:tierstore_config",
         "komira//src/arrow:arrow",
         "komira//src/arrow_ipc:arrow_ipc",
@@ -32,6 +35,7 @@ mojo_library(
         "komira//src/clock:clock",
         "komira//src/column_kernels:column_kernels",
         "komira//src/compression:compression",
+        "komira//src/connect:connect",
         "komira//src/containers:containers",
         "komira//src/counters:counters",
         "komira//src/crypto:crypto",
@@ -43,6 +47,7 @@ mojo_library(
         "komira//src/host_probe:host_probe",
         "komira//src/http_client:http_client",
         "komira//src/http_core:http_core",
+        "komira//src/http_server:http_server",
         "komira//src/join_assembly:join_assembly",
         "komira//src/json:json",
         "komira//src/libc:libc",
@@ -68,6 +73,7 @@ mojo_library(
         "komira//src/trace:trace",
         "komira//src/tstr_codec:tstr_codec",
         "komira//src/tstree_codec:tstree_codec",
+        "komira//src/uuid:uuid",
         "komira//src/xml:xml",
         "komira//src/zlib:zlib",
         "komira//tools/build/mojo/runtime_paths:runtime_paths",
@@ -89,6 +95,12 @@ mojo_library(
         "tests/test_bad_names.mojo",
         "tests/test_lock.mojo",
         "tests/test_modes_and_links.mojo",
+        "tests/test_provider_attempts.mojo",
+        "tests/test_provider_calls.mojo",
+        "tests/test_provider_front.mojo",
+        "tests/test_provider_lists.mojo",
+        "tests/test_provider_names.mojo",
+        "tests/test_provider_wire.mojo",
         "tests/test_put_answers.mojo",
         "tests/test_s3_store.mojo",
         "tests/test_second_put.mojo",
