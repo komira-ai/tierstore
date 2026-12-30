@@ -1,6 +1,6 @@
 # =============================================================================
-# test_index_records.mojo: the records of the outbox index: tombstones, key
-# order, listings, the `max_records` bound, sequence numbers, copy states,
+# test_outbox_index_records.mojo: the records of the outbox index: tombstones,
+# key order, listings, the `max_records` bound, sequence numbers, copy states,
 # generations and the text of every refusal.
 #
 # It ports these tests of

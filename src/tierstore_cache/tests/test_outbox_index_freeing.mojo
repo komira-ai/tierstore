@@ -1,6 +1,6 @@
 # =============================================================================
-# test_index_freeing.mojo: when a lane file of the outbox is freed and when it
-# is compacted.
+# test_outbox_index_freeing.mojo: when a lane file of the outbox is freed and
+# when it is compacted.
 #
 # It ports these tests of
 # crates/tierstore-outbox-index/tests/index.rs:

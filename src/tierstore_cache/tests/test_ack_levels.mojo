@@ -216,8 +216,9 @@ def test_an_unknown_level_is_400() raises:
 
 
 def test_a_put_with_no_level_is_exactly_todays_put() raises:
-    """Asserts that a put and a delete that ask for no level, under a policy
-    that sets none, name no level: on a node with a cache and on one without.
+    """Asserts that a put and a delete that ask for no level name no level,
+    both under a policy that sets none and on a key no policy holds: on a node
+    with a cache and on one without.
 
     Catches: a level named on a write that asked for none and falls under no
     policy level."""
