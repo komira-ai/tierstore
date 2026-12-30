@@ -2,10 +2,16 @@
 # fs_testing.mojo: what the tests of the tree core run on (the Rust release's
 # crates/tierstore/src/server/treefs/testing.rs, the part of it the placed
 # trees need): pack files in a scratch directory that answer the core's asks
-# for spans as the node's cache does (`PackFiles`), a listing that keeps what
-# a readdir gives (`Listing`), and cores over a tree store (`fixture_core`, `empty_core`).
+# for spans as the node's cache does (`PackFiles`), a fill that does not
+# answer until the test lets it (`FillGate`), a listing that keeps what a
+# readdir gives (`Listing`), and cores over a tree store (`fixture_core`,
+# `empty_core`).
 # =============================================================================
 
+from std.memory import ArcPointer
+from std.time import sleep
+
+from atomic_alias import AtomicI32
 from tierstore_cache import Created, Location, TreeStore as NodeTrees, TreesConfig
 from tierstore_cache.tree_state import make_directory, path_exists, read_file, write_file
 from tierstore_cache.tree_store_testing import AllHeld
@@ -42,19 +48,77 @@ comptime FIXTURES = "crates/tierstore/tests/stored_formats/fixtures/"
 release, by their path in the repository."""
 
 
+comptime GATE_WAIT_MS = 60_000
+"""The longest a `FillGate` holds a fill, or `wait_entered` waits for one,
+before it fails: a test that never opens its gate fails instead of
+hanging."""
+
+
+struct _GateWords(Movable):
+    var entered: AtomicI32
+    var open: AtomicI32
+
+    def __init__(out self):
+        self.entered = AtomicI32(Int32(0))
+        self.open = AtomicI32(Int32(0))
+
+
+struct FillGate(Copyable, Movable):
+    """A fill that does not answer until the test opens it: each ask of the
+    `PackFiles` it is given to counts itself (`entered`), then waits until
+    the gate is open. Its copies share one gate, so the test keeps a copy and
+    opens the one the core holds."""
+
+    var _words: ArcPointer[_GateWords]
+
+    def __init__(out self):
+        self._words = ArcPointer(_GateWords())
+
+    def __init__(out self, *, copy: Self):
+        self._words = copy._words
+
+    def entered(self) -> Int:
+        """How many asks came to the gate."""
+        return Int(self._words[].entered.load())
+
+    def open(self):
+        """Lets every ask that waits, and every later one, through."""
+        self._words[].open.store(Int32(1))
+
+    def wait_entered(self, count: Int) raises:
+        """Waits until `count` asks came to the gate. Raises `the fill gate
+        saw <n> asks, not <count>` after `GATE_WAIT_MS`."""
+        for _ in range(GATE_WAIT_MS):
+            if self.entered() >= count:
+                return
+            sleep(0.001)
+        raise Error(String("the fill gate saw ", self.entered(), " asks, not ", count))
+
+    def pass_through(self) raises:
+        """An ask: counted, then held until the gate is open. Raises `the
+        fill gate was never opened` after `GATE_WAIT_MS`."""
+        _ = self._words[].entered.fetch_add(Int32(1))
+        for _ in range(GATE_WAIT_MS):
+            if self._words[].open.load() != 0:
+                return
+            sleep(0.001)
+        raise Error("the fill gate was never opened")
+
+
 struct PackFiles(PackSpans):
     """The packs of the node's cache, each a file of the scratch directory
     `dir` holding the bytes a test put there. A span is given, as the cache
     gives one, only if its bytes hash to the file's digest; one of a pack the
     cache does not have, or whose bytes do not hash, is refused with the
-    cache's words. Every ask is counted, and a test may make every ask fail
-    (`fail`)."""
+    cache's words. Every ask is counted, a test may make every ask fail
+    (`fail`), and one given a `gate` holds every ask until it opens."""
 
     var dir: String
     var keys: List[String]
     var bodies: List[List[UInt8]]
     var asks: Int
     var fail: String
+    var gate: Optional[FillGate]
 
     def __init__(out self, var dir: String):
         self.dir = dir^
@@ -62,6 +126,7 @@ struct PackFiles(PackSpans):
         self.bodies = List[List[UInt8]]()
         self.asks = 0
         self.fail = String()
+        self.gate = None
 
     def path_of(self, pack: String) -> String:
         """The file the pack `pack` is in, if the cache holds it."""
@@ -91,6 +156,8 @@ struct PackFiles(PackSpans):
 
     def span(mut self, sha256: TreeDigest, size: UInt64, pack: String, offset: UInt64) raises -> HeldSpan:
         self.asks += 1
+        if self.gate:
+            self.gate.value().pass_through()
         if self.fail:
             raise Error(self.fail)
         var path = self.path_of(pack)

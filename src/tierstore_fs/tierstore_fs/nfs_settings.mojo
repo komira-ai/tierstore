@@ -14,6 +14,8 @@
 #   fs.nfs.mount_retry        the wait between two tries
 #   fs.nfs.fd_cache_shards    the shards of the open files kept
 #   fs.nfs.fd_cache_per_shard the open files each shard keeps
+#   fs.nfs.jukebox_after      how long a READ waits for its fill before it is
+#                             answered NFS3ERR_JUKEBOX (the client asks again)
 #   fs.nfs.dead_timeout       when the kernel ends a mount that does not answer
 #   fs.nfs.unmount_wait       the longest any command of the mount runs
 # =============================================================================
@@ -35,6 +37,7 @@ struct NfsSettings(Copyable, Movable):
     var mount_retry_ms: Int
     var fd_cache_shards: Int
     var fd_cache_per_shard: Int
+    var jukebox_after_ms: Int
     var dead_timeout_ms: Int
     var unmount_wait_ms: Int
 
@@ -54,6 +57,7 @@ struct NfsSettings(Copyable, Movable):
             Int(settings.number("fs.nfs.mount_retry")),
             Int(settings.number("fs.nfs.fd_cache_shards")),
             Int(settings.number("fs.nfs.fd_cache_per_shard")),
+            Int(settings.number("fs.nfs.jukebox_after")),
             Int(settings.number("fs.nfs.dead_timeout")),
             Int(settings.number("fs.nfs.unmount_wait")),
         )
