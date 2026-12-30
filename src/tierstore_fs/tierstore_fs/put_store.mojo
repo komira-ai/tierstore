@@ -36,7 +36,7 @@ from std.collections import Dict, Optional
 from containers.slab import Slab
 from libc.at_calls import at_cwd, mkdirat, unlinkat
 from libc.dir_walk import DirEntry, list_dir
-from libc.path_calls import FileKind, FileStat, lstat
+from libc.path_calls import FileKind, lstat
 from tstr_codec import TreeDigest
 import log as log
 from log import ArgStr
@@ -282,12 +282,9 @@ struct PutStore[S: StageFiles](Movable):
         if bad:
             raise OpenError.prefix(bad.value())
         var stage = files.directory()
-        try:
-            _make_dirs(stage)
-        except e:
-            raise OpenError.io(stage, String(e))
         var stage_device: Int
         try:
+            _make_dirs(stage)
             stage_device = _device(stage)
         except e:
             raise OpenError.io(stage, String(e))
@@ -319,7 +316,9 @@ struct PutStore[S: StageFiles](Movable):
         for item in listed:
             var id = stage_id(item.path)
             if id:
-                found[id.value()] = item.stat.size
+                # A file that is not a regular one (a link) is refused if an
+                # entry names it, and never followed.
+                found[id.value()] = item.stat.size if item.stat.kind == FileKind.REGULAR else -1
                 if not top or id.value() > top.value():
                     top = id
         var next_id = UInt64(0) if not top else top.value() + 1
@@ -338,13 +337,8 @@ struct PutStore[S: StageFiles](Movable):
                 replayed.dropped += 1
                 continue
             _ = found.pop(id, 0)
-            var path = String(stage, "/", stage_name(id))
-            var stat: Optional[FileStat]
-            try:
-                stat = lstat(path)
-            except e:
-                raise OpenError.io(path, String(e))
-            if not stat or stat.value().kind != FileKind.REGULAR:
+            if size.value() < 0:
+                var path = String(stage, "/", stage_name(id))
                 raise OpenError.io(path, "not a regular file: a link is not followed")
             entry.size = UInt64(size.value())
             kept[id] = entry^
@@ -464,10 +458,6 @@ struct PutStore[S: StageFiles](Movable):
         if self._next_id == id + 1:
             self._next_id = id
 
-    def _abandon(mut self, id: UInt64):
-        _ = self._files.remove(id)
-        self._give_back(id)
-
     def _note(mut self, record: Record):
         """Appends `record`; a failure is said, and the change stands."""
         try:
@@ -535,7 +525,8 @@ struct PutStore[S: StageFiles](Movable):
         try:
             self._journal.append(Record.create(id, dir.path, name, now_ms))
         except e:
-            self._abandon(id)
+            _ = self._files.remove(id)
+            self._give_back(id)
             raise PutError.io(EIO, String("the put journal: ", e))
         var handle = self._next_handle
         self._next_handle += 1

@@ -229,6 +229,13 @@ def test_a_directory_that_cannot_be_read_is_left_out() raises:
     assert_false(Bool(scan(String(root, "/missing"), _layout()).paths()))
 
 
+def test_verdicts_differ_by_their_digest() raises:
+    """Two store verdicts of different digests differ. Catches: a verdict
+    compared by its kind alone, which would put a file with another
+    digest."""
+    assert_true(Verdict(Verdict.STORE, _hello()) != Verdict(Verdict.STORE, TreeDigest.from_hex(sha_hex("x"))))
+    assert_true(Verdict(Verdict.STORE, _hello()) != Verdict(Verdict.WAIT, None))
+
 def main() raises:
     test_a_name_is_a_part_a_declaration_or_a_committed_file()
     test_the_layout_places_put_directories_under_the_prefixes_alone()
@@ -237,3 +244,4 @@ def main() raises:
     test_the_ledger_keeps_only_the_live_directories_but_the_running_puts()
     test_a_scan_lists_each_put_directory_with_its_committed_files_and_declarations()
     test_a_directory_that_cannot_be_read_is_left_out()
+    test_verdicts_differ_by_their_digest()

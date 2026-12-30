@@ -358,6 +358,16 @@ def test_a_failed_rewrite_keeps_the_journal() raises:
     assert_equal(rig.journal().count("\n"), 81)
 
 
+def test_a_finish_that_stores_is_no_refusal() raises:
+    """A finish with the object stored is recorded, with no refusal. Catches:
+    a stored object answered as an error to the job's rename."""
+    var rig = PutRig("put-commit-no-refusal")
+    var store = rig.open()
+    _ = staged(store, DIR, "a.part", "a")
+    var commit = store.rename(put_dir(DIR), "a.part", "a").value().copy()
+    assert_false(Bool(finish_refusal(store, commit, PutOutcome.ALREADY_STORED)))
+    assert_true(Bool(store.find(put_dir(DIR), "a")))
+
 def main() raises:
     test_a_commit_hands_over_the_object_and_shows_the_committed_name()
     test_a_commit_waits_for_the_last_handle()
@@ -372,3 +382,4 @@ def main() raises:
     test_a_staged_file_is_swept_at_the_stage_ttl_and_a_committed_name_at_its_ttl()
     test_a_sweep_rewrites_a_journal_of_mostly_dead_lines()
     test_a_failed_rewrite_keeps_the_journal()
+    test_a_finish_that_stores_is_no_refusal()

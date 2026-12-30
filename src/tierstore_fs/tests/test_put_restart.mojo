@@ -5,22 +5,23 @@
 # =============================================================================
 
 from std.os import makedirs
-from std.testing import assert_equal, assert_false, assert_true
+from std.testing import assert_equal, assert_false, assert_raises, assert_true
 
 from libc.at_calls import at_cwd, symlinkat
 from libc.path_calls import lstat
 from tstr_codec import TreeDigest
 
-from tierstore_fs.put_error import EBADF
+from tierstore_fs.put_error import EBADF, EDQUOT
 from tierstore_fs.put_replay import Entry, Replayed
 from tierstore_fs.put_stage import stage_name
-from tierstore_fs.put_store import Orphan
+from tierstore_fs.put_store import Gauge, Orphan
 from tierstore_fs.put_testing import (
     START_MS,
     FlakyStage,
     PutRig,
     PutTestStore,
     bytes_of,
+    create_refusal,
     open_refusal,
     put_dir,
     read_text,
@@ -234,6 +235,37 @@ def test_an_open_is_refused_for_a_bad_prefix_or_a_stage_it_cannot_use() raises:
     assert_true(refused.startswith(String("the stage directory ", under, ": ")), refused)
 
 
+def test_a_start_over_the_staged_budget_keeps_every_file() raises:
+    """A start that finds more staged files than its budget opens each again
+    (and says so), and refuses a create until they are fewer. Catches: a
+    job's file dropped at a restart because the budget shrank."""
+    var rig = PutRig("put-restart-over-budget")
+    var first = rig.open()
+    _ = staged(first, DIR, "a.part", "1")
+    _ = staged(first, DIR, "b.part", "2")
+    rig.settings.staged_budget = 1
+    var store = rig.open()
+    assert_equal(store.replayed(), Replayed(2, 0, 0, 0, 0))
+    assert_equal(store.staged_gauge(), Gauge(2, 1, 0))
+    var refused = create_refusal(store, DIR, "c.part")
+    assert_equal(refused.value().errno(), EDQUOT)
+
+
+def test_a_start_is_refused_for_a_journal_it_cannot_read() raises:
+    """A journal that is not a regular file refuses the start, naming the
+    stage. Catches: an unreadable journal taken as an empty one, which
+    drops every staged file it named."""
+    var rig = PutRig("put-restart-journal-dir")
+    makedirs(String(rig.stage, "/journal"), exist_ok=True)
+    var refused = open_refusal(rig.settings.copy(), FlakyStage(rig.stage), rig.cache)
+    assert_equal(
+        refused, String("the stage directory ", rig.stage, ": ", rig.stage, "/journal: the put journal is not a regular file")
+    )
+    with assert_raises():
+        _ = rig.open_with(FlakyStage(rig.stage), START_MS)
+    var other = PutRig("put-restart-opens")
+    assert_equal(open_refusal(other.settings.copy(), FlakyStage(other.stage), other.cache), "")
+
 def main() raises:
     test_a_restart_stages_the_files_of_the_process_before()
     test_a_restart_shows_the_committed_names_again()
@@ -244,3 +276,5 @@ def main() raises:
     test_a_staged_file_that_is_a_symlink_is_not_followed()
     test_the_stage_directory_is_made_for_this_process_alone()
     test_an_open_is_refused_for_a_bad_prefix_or_a_stage_it_cannot_use()
+    test_a_start_over_the_staged_budget_keeps_every_file()
+    test_a_start_is_refused_for_a_journal_it_cannot_read()

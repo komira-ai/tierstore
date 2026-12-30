@@ -6,6 +6,7 @@
 # =============================================================================
 
 from std.collections import Optional
+from std.os import makedirs
 from std.testing import assert_equal, assert_false, assert_true
 
 from libc.path_calls import lstat
@@ -39,6 +40,7 @@ from tierstore_fs.put_testing import (
     staged,
     unlink_refusal,
     write_refusal,
+    write_text,
     written,
 )
 from tierstore_fs.put_upload import PutOutcome
@@ -332,6 +334,30 @@ def test_the_directories_that_hold_names_are_told() raises:
     assert_false(store.holds_under("cas/b/1/n/s"))
 
 
+def test_the_stage_of_the_system_says_its_free_bytes_and_refuses_what_is_not_its_file() raises:
+    """With `min_free_bytes` the free bytes are the volume's; a staged file
+    replaced by a directory is refused at its write and its commit's hash,
+    naming it; a create over a file already at its number is refused with
+    the system's errno and its number is used again. Catches: a write
+    through something put in the place of a staged file, or a create that
+    takes over a file it did not make."""
+    var rig = PutRig("put-store-stage-dir")
+    rig.settings.min_free_bytes = Optional(UInt64(1))
+    var store = rig.open()
+    var handle = store.create(put_dir(DIR), "a.part", START_MS)
+    var path = String(rig.stage, "/", stage_name(0))
+    _ = store._files.remove(0)
+    makedirs(path, exist_ok=True)
+    var refused = write_refusal(store, handle, 0, "x")
+    assert_equal(String(refused.value()), String("the stage: ", path, ": not a regular file"))
+    _ = store.release(handle)
+    assert_equal(_errno(rename_refusal(store, DIR, "a.part", "a")), EIO)
+    write_text(String(rig.stage, "/", stage_name(1)), "planted")
+    assert_equal(_errno(create_refusal(store, DIR, "b.part")), EEXIST)
+    assert_equal(read_text(String(rig.stage, "/", stage_name(1))), "planted")
+    assert_false(Bool(store.find(put_dir(DIR), "b.part")))
+    assert_equal(store._files.free_bytes() > 0, True)
+
 def main() raises:
     test_a_created_file_is_staged_under_a_number_of_20_digits()
     test_a_create_is_refused_for_a_bad_name_a_final_name_or_a_name_held()
@@ -346,3 +372,4 @@ def main() raises:
     test_an_unlink_aborts_a_staged_file_and_ends_its_handles()
     test_handles_are_released_and_taken_over_for_a_staged_file_alone()
     test_the_directories_that_hold_names_are_told()
+    test_the_stage_of_the_system_says_its_free_bytes_and_refuses_what_is_not_its_file()

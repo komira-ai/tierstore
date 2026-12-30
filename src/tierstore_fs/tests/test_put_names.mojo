@@ -27,6 +27,8 @@ from tierstore_fs.put_error import (
     PutError,
 )
 from tierstore_fs.put_hasher import InlineHash
+from tierstore_fs.put_replay import Entry, Replayed
+from tierstore_fs.put_store import DirUse, Gauge, Orphan, SweepReport
 from tierstore_fs.put_names import PutDir, check_component, check_prefixes, expected_digest, is_component, is_part
 from tierstore_fs.put_stage import stage_id, stage_name
 from tierstore_fs.put_testing import bytes_of, sha_hex
@@ -265,6 +267,27 @@ def test_any_other_write_makes_the_digest_unknown_for_good() raises:
     assert_false(Bool(forgotten.digest(0)))
 
 
+def test_the_values_of_the_store_say_themselves() raises:
+    """An entry (staged and committed), what a start found, what a
+    directory holds, what a sweep removed and a bound each write their
+    values; entries differ by directory and by being committed. Catches: a
+    failed assertion of the tests that prints nothing to read."""
+    var digest = TreeDigest.from_hex(HEX)
+    assert_equal(String(Entry("d", "a.part", 1, 2)), "d/a.part ms 1 size 2")
+    assert_equal(String(Entry("d", "a", 1, 2, digest)), String("d/a ms 1 size 2 committed ", HEX))
+    assert_true(Entry("d", "a", 1, 2) != Entry("e", "a", 1, 2))
+    assert_true(Entry("d", "a", 1, 2) != Entry("d", "a", 1, 2, digest))
+    assert_true(Entry("d", "a", 1, 2, digest) == Entry("d", "a", 1, 2, digest))
+    assert_equal(String(Replayed(1, 2, 3, 4, 5)), "Replayed{staged 1, committed 2, dropped 3, orphans 4, skipped 5}")
+    assert_true(Replayed(1, 2, 3, 4, 5) != Replayed.none())
+    assert_equal(String(DirUse(1, 2)), "DirUse{files 1, bytes 2}")
+    assert_true(DirUse(1, 2) != DirUse(1, 3))
+    assert_equal(String(SweepReport(1, 2, 3, 4)), "SweepReport{parts 1, committed 2, orphans 3, trimmed 4}")
+    assert_true(SweepReport(1, 2, 3, 4) != SweepReport(0, 0, 0, 0))
+    assert_equal(String(Gauge(1, 2, 3)), "Gauge{held 1, limit 2, refused 3}")
+    assert_true(Gauge(1, 2, 3) != Gauge(1, 2, 4))
+    assert_true(Orphan(1, 2) != Orphan(1, 3))
+
 def main() raises:
     test_a_component_is_one_name_of_1_to_255_bytes()
     test_a_directory_is_taken_only_at_or_under_an_allowed_prefix()
@@ -275,3 +298,4 @@ def main() raises:
     test_each_refusal_has_its_errno_and_says_its_values()
     test_sequential_writes_give_the_digest_of_the_whole()
     test_any_other_write_makes_the_digest_unknown_for_good()
+    test_the_values_of_the_store_say_themselves()

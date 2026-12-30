@@ -11,7 +11,9 @@
 # =============================================================================
 
 from std.collections import Optional
-from std.os import getenv, makedirs
+from std.os import makedirs
+
+from tierstore_trees.testing import scratch
 
 from libc.dir_walk import list_dir
 from tstr_codec import TreeDigest
@@ -26,17 +28,6 @@ comptime START_MS: UInt64 = 1_800_000_000_000
 """The clock of the tests at the start."""
 comptime PutTestStore = PutStore[FlakyStage]
 """The store of the tests."""
-
-
-def scratch(name: String) raises -> String:
-    """A folder for one test under $TEST_TMPDIR, which the test runner makes
-    private to this run."""
-    var tmp = getenv("TEST_TMPDIR", "")
-    if tmp.byte_length() == 0:
-        raise Error("TEST_TMPDIR is unset; run under the test runner")
-    var dir = String(tmp, "/", name)
-    makedirs(dir, exist_ok=True)
-    return dir^
 
 
 def bytes_of(text: String) -> List[UInt8]:
