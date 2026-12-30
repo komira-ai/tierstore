@@ -1,0 +1,332 @@
+# =============================================================================
+# test_nfs_front.mojo: the NFS front served over TCP on a loopback port the
+# system picks, each connection a task of its runtime and each call a job of
+# its I/O lane, and its start and stop with the mount's commands run by a
+# fake runner (the Rust release's crates/tierstore/src/server/treefs/nfs/
+# run_tests.rs and wire_tests.rs's `serve`). A reply is waited for at most
+# `ANSWER_WAIT_MS`: a front that never answers fails the test instead of
+# hanging it.
+# =============================================================================
+
+from std.os import makedirs
+from std.testing import assert_equal, assert_true
+
+from libc.process_calls import geteuid
+from nfs3_server import MOUNT_PROGRAM, NFS_PROGRAM
+from tierstore_trees import LinesSpeaker
+from tierstore_trees.testing import scratch
+
+from tierstore_fs.nfs_front import NfsFront, NfsLanes, start_nfs
+from tierstore_fs.nfs_mount import Mounter, mounted_from
+from tierstore_fs.nfs_settings import NfsSettings
+from tierstore_fs.nfs_testing import (
+    GETATTR,
+    LOOKUP,
+    ME_GID,
+    ME_UID,
+    READ,
+    FakeRunner,
+    NfsClient,
+    TestNfs,
+    answers_null,
+    be32,
+    be64,
+    fh,
+    joined_calls,
+    named,
+    nfs_of,
+    opaque,
+)
+
+
+
+def _lanes() -> NfsLanes:
+    """Two workers, two I/O threads, a queue of 8, 8 connections."""
+    return NfsLanes(2, 2, 8, 8)
+
+
+def _mount(mut client: NfsClient) raises -> List[UInt8]:
+    var args = List[UInt8]()
+    opaque(args, "/".as_bytes())
+    var reply = client.call(client.wire.frame(MOUNT_PROGRAM, 1, True, 0, 0, args))
+    assert_equal(reply.status(), 0)
+    return reply.body.opaque()
+
+
+def _lookup(mut client: NfsClient, dir: List[UInt8], name: String) raises -> List[UInt8]:
+    var reply = client.call(client.wire.me(LOOKUP, named(dir, name)))
+    assert_equal(reply.status(), 0, String("LOOKUP ", name))
+    return reply.body.opaque()
+
+
+def _read_tool(mut client: NfsClient) raises -> String:
+    """The bytes of `files/bin/tool`, read over `client`."""
+    var at = _mount(client)
+    for name in [String("files"), String("bin"), String("tool")]:
+        at = _lookup(client, at, name)
+    var args = fh(at)
+    be64(args, 0)
+    be32(args, 100)
+    var reply = client.call(client.wire.me(READ, args))
+    assert_equal(reply.status(), 0)
+    _ = reply.body.post_op_attr()
+    assert_equal(reply.body.u32(), 10)
+    assert_equal(reply.body.u32(), 1)
+    return String(from_utf8=Span(reply.body.opaque()))
+
+
+def test_the_front_serves_calls_of_several_connections_over_tcp() raises:
+    """Two connections at once each mount, walk to `files/bin/tool` and read
+    it, their calls answered in turn; a stop while both are open ends both
+    and counts them. Catches: a front that serves one connection at a time,
+    or loses a call between two."""
+    var front = NfsFront.serve("127.0.0.1:0", nfs_of("nfs-front-two"), _lanes())
+    assert_true(front.port() != 0)
+    var first = NfsClient(front.port())
+    var second = NfsClient(front.port())
+    assert_equal(_read_tool(first), "tool bytes")
+    assert_equal(_read_tool(second), "tool bytes")
+    assert_equal(_read_tool(first), "tool bytes")
+    var counts = front^.stop()
+    assert_equal(counts.served, 2)
+    assert_equal(counts.refused, 0)
+    assert_equal(counts.ended_otherwise, 2)
+    assert_true(first.ended())
+    assert_true(second.ended())
+
+
+def test_a_call_split_across_writes_and_calls_sent_together_are_answered_in_order() raises:
+    """A call written a byte, then a few, then the rest is answered once
+    whole; two calls written in one piece are answered both, in order, each
+    naming its own xid. Catches: a record reader that answers part of a
+    call, or drops the second of two calls read together."""
+    var front = NfsFront.serve("127.0.0.1:0", nfs_of("nfs-front-pieces"), _lanes())
+    var client = NfsClient(front.port())
+    var root = _mount(client)
+    var frame = client.wire.me(GETATTR, fh(root))
+    client.send(Span(frame)[0:1])
+    client.send(Span(frame)[1:7])
+    client.send(Span(frame)[7:])
+    var reply = client.call(List[UInt8]())
+    assert_equal(reply.status(), 0)
+    var first = client.wire.me(GETATTR, fh(root))
+    var first_xid = client.wire.xid
+    var both = first.copy()
+    both.extend(Span(client.wire.me(LOOKUP, named(root, "files"))))
+    client.send(Span(both))
+    var one = client.record()
+    var two = client.record()
+    assert_equal((UInt32(one[0]) << 24) | (UInt32(one[1]) << 16) | (UInt32(one[2]) << 8) | UInt32(one[3]), first_xid)
+    assert_equal((UInt32(two[0]) << 24) | (UInt32(two[1]) << 16) | (UInt32(two[2]) << 8) | UInt32(two[3]), first_xid + 1)
+    var counts = front^.stop()
+    assert_equal(counts.served, 1)
+    _ = client^
+
+
+def test_a_record_too_large_or_not_a_call_ends_its_connection_and_no_other() raises:
+    """A record mark of 2 MiB (more than the largest call) and a record that
+    is a reply each end their connection, and the front goes on answering
+    another; a stop counts them, and the one it ends, as ended otherwise
+    than by their client.
+    Catches: a front that buffers whatever a client announces, or that
+    stops serving everyone for one bad client."""
+    var front = NfsFront.serve("127.0.0.1:0", nfs_of("nfs-front-bad"), _lanes())
+    var large = NfsClient(front.port())
+    var mark = List[UInt8]()
+    be32(mark, 0x8000_0000 | UInt32(2 << 20))
+    large.send(Span(mark))
+    assert_true(large.ended(), "the connection of a record too large ends")
+    var reply_record = NfsClient(front.port())
+    var record = List[UInt8]()
+    be32(record, 0x8000_0000 | 8)
+    be32(record, 7)
+    be32(record, 1)
+    reply_record.send(Span(record))
+    assert_true(reply_record.ended(), "the connection of a record that is not a call ends")
+    var good = NfsClient(front.port())
+    assert_equal(_read_tool(good), "tool bytes")
+    var counts = front^.stop()
+    assert_equal(counts.served, 3)
+    assert_equal(counts.ended_otherwise, 3)
+    _ = large^
+    _ = reply_record^
+    _ = good^
+
+
+def test_a_stop_ends_a_connection_its_client_keeps_open() raises:
+    """A client that made a call and keeps its connection open does not hold
+    the stop: the connection is ended and counted. Catches: a stop that
+    waits for every client to leave, which a Mac's mount never does."""
+    var front = NfsFront.serve("127.0.0.1:0", nfs_of("nfs-front-open"), _lanes())
+    var client = NfsClient(front.port())
+    _ = _mount(client)
+    var counts = front^.stop()
+    assert_equal(counts.served, 1)
+    assert_equal(counts.ended_otherwise, 1)
+    assert_true(client.ended(), "the client sees its connection closed")
+
+
+def test_an_address_that_cannot_be_bound_is_refused_by_name() raises:
+    """A second front on the port of a first is refused, `fs.nfs.listen
+    <address>: <why>`. Catches: a start that serves nothing without saying
+    so."""
+    var front = NfsFront.serve("127.0.0.1:0", nfs_of("nfs-front-taken"), _lanes())
+    var taken = String("127.0.0.1:", front.port())
+    try:
+        _ = NfsFront.serve(taken, nfs_of("nfs-front-taken-2"), _lanes())
+        raise Error("a taken address was bound")
+    except e:
+        assert_true(String(e).startswith(String("fs.nfs.listen ", taken, ": ")), String(e))
+    _ = front^.stop()
+
+
+def _settings(root: String, mount: Bool, user: Optional[String] = None) raises -> NfsSettings:
+    var run = String(root, "/run")
+    makedirs(run, exist_ok=True)
+    return NfsSettings(String(root, "/mnt"), run, "127.0.0.1:0", mount, user, 2000, 1000, 64, 64, 90_000, 20_000)
+
+
+def test_a_start_serves_then_mounts_and_a_stop_unmounts_while_still_serving() raises:
+    """A start serves first, then runs the listing and `mount_nfs` with the
+    port it serves on, makes the mount point and notes the address; a stop
+    lists, runs `umount` while the front still answers a NULL call, and
+    only then stops serving. Catches: a mount of a port nothing serves yet
+    (mount_nfs would wait), or a stop that closes the socket under the
+    mount (every reader of it would hang)."""
+    var root = scratch("nfs-start-mount")
+    var settings = _settings(root, True)
+    var runner = FakeRunner()
+    var speaker = LinesSpeaker()
+    var mounter = Mounter[FakeRunner, LinesSpeaker](runner.copy(), speaker.copy(), settings, geteuid())
+    var serving = start_nfs(settings, nfs_of("nfs-start-mount-fs"), mounter^, _lanes())
+    var port = serving.front().port()
+    assert_true(not serving.problem())
+    var calls = joined_calls(runner.calls())
+    assert_equal(len(calls), 2)
+    assert_equal(calls[0], "/sbin/mount")
+    assert_true(calls[1].startswith("/sbin/mount_nfs -o "))
+    assert_true(calls[1].find(String(",port=", port, ",mountport=", port, " 127.0.0.1:/ ", settings.mountpoint)) >= 0)
+    assert_equal(mounted_from(settings.runtime_dir).value(), String("127.0.0.1:", port))
+    assert_true(answers_null(port))
+    runner.answer("/sbin/mount", True, stdout=String("127.0.0.1:/ on ", settings.mountpoint, " (nfs, read-only)\n"))
+    runner.probe_while_unmounting(port)
+    _ = serving^.stop()
+    var programs = runner.programs()
+    assert_equal(len(programs), 4)
+    assert_equal(programs[2], "/sbin/mount")
+    assert_equal(programs[3], "/sbin/umount")
+    var probes = runner.probes()
+    assert_equal(len(probes), 1)
+    assert_true(probes[0], "the front answered while umount ran")
+
+
+def test_a_start_whose_mount_fails_serves_and_says_why() raises:
+    """When `mount_nfs` is refused at every try, the start still serves, its
+    problem is `not mounted: <point> (mounting <point> did not succeed in 2
+    tries: <the refusal on one line>)`, and its stop unmounts nothing.
+    Catches: a node that does not start because its Mac's mount is busy, or
+    a stop that unmounts a mount that is not its own."""
+    var root = scratch("nfs-start-fails")
+    var settings = _settings(root, True)
+    var runner = FakeRunner()
+    var speaker = LinesSpeaker()
+    for _ in range(2):
+        runner.answer("/sbin/mount_nfs", False, stderr="mount_nfs: can't mount\n  busy\n")
+    var mounter = Mounter[FakeRunner, LinesSpeaker](runner.copy(), speaker.copy(), settings, geteuid())
+    var serving = start_nfs(settings, nfs_of("nfs-start-fails-fs"), mounter^, _lanes())
+    assert_equal(
+        serving.problem().value(),
+        String(
+            "not mounted: ",
+            settings.mountpoint,
+            " (mounting ",
+            settings.mountpoint,
+            " did not succeed in 2 tries: mount_nfs: can't mount; busy)",
+        ),
+    )
+    assert_true(answers_null(serving.front().port()))
+    var before = len(runner.calls())
+    _ = serving^.stop()
+    assert_equal(len(runner.calls()), before, "a stop unmounts nothing it did not mount")
+
+
+def test_a_mount_found_at_the_point_is_kept_or_replaced_by_its_address() raises:
+    """A mount listed at the point with no note of its address is kept (no
+    `mount_nfs`) and unmounted at the stop; one noted as made from another
+    address is unmounted and mounted again from this one. Catches: a
+    restart that mounts a second time over its own mount, or one that keeps
+    a mount of a server that is gone."""
+    var root = scratch("nfs-start-found")
+    var settings = _settings(root, True)
+    var runner = FakeRunner()
+    var speaker = LinesSpeaker()
+    var listed = String("127.0.0.1:/ on ", settings.mountpoint, " (nfs, read-only)\n")
+    runner.answer("/sbin/mount", True, stdout=listed)
+    var mounter = Mounter[FakeRunner, LinesSpeaker](runner.copy(), speaker.copy(), settings, geteuid())
+    var kept = start_nfs(settings, nfs_of("nfs-start-found-fs"), mounter^, _lanes())
+    assert_equal(len(runner.programs()), 1)
+    runner.answer("/sbin/mount", True, stdout=listed)
+    _ = kept^.stop()
+    var programs = runner.programs()
+    assert_equal(len(programs), 3)
+    assert_equal(programs[2], "/sbin/umount")
+    var other_root = scratch("nfs-start-other")
+    var other_settings = _settings(other_root, True)
+    makedirs(other_settings.mountpoint, exist_ok=True)
+    var other_runner = FakeRunner()
+    var other_listed = String("127.0.0.1:/ on ", other_settings.mountpoint, " (nfs, read-only)\n")
+    with open(String(other_settings.runtime_dir, "/nfs-mounted"), "w") as file:
+        file.write("127.0.0.1:1")
+    other_runner.answer("/sbin/mount", True, stdout=other_listed)
+    other_runner.answer("/sbin/mount", True, stdout=other_listed)
+    var other_mounter = Mounter[FakeRunner, LinesSpeaker](other_runner.copy(), speaker.copy(), other_settings, geteuid())
+    var replaced = start_nfs(other_settings, nfs_of("nfs-start-other-fs"), other_mounter^, _lanes())
+    var replacing = other_runner.programs()
+    assert_equal(len(replacing), 4)
+    assert_equal(replacing[0], "/sbin/mount")
+    assert_equal(replacing[1], "/sbin/mount")
+    assert_equal(replacing[2], "/sbin/umount")
+    assert_equal(replacing[3], "/sbin/mount_nfs")
+    assert_equal(mounted_from(other_settings.runtime_dir).value(), String("127.0.0.1:", replaced.front().port()))
+    _ = replaced^.stop()
+
+
+def test_a_start_with_mount_off_runs_no_command_and_one_of_an_unknown_user_fails() raises:
+    """With `fs.nfs.mount` off the front serves and neither its start nor
+    its stop runs a command; a start whose mount user the machine lacks
+    fails, saying so, having run only `id`. Catches: a mount made where the
+    node file says not to, or a start that serves before it knows who
+    mounts."""
+    var root = scratch("nfs-start-off")
+    var settings = _settings(root, False)
+    var runner = FakeRunner()
+    var speaker = LinesSpeaker()
+    var mounter = Mounter[FakeRunner, LinesSpeaker](runner.copy(), speaker.copy(), settings, geteuid())
+    var serving = start_nfs(settings, nfs_of("nfs-start-off-fs"), mounter^, _lanes())
+    assert_true(answers_null(serving.front().port()))
+    _ = serving^.stop()
+    assert_equal(len(runner.calls()), 0)
+    var ghost_settings = _settings(scratch("nfs-start-ghost"), True, String("ghost"))
+    var ghost_runner = FakeRunner()
+    ghost_runner.answer("/usr/bin/id", False, stderr="id: ghost: no such user\n")
+    var ghost = Mounter[FakeRunner, LinesSpeaker](ghost_runner.copy(), speaker.copy(), ghost_settings, 0)
+    try:
+        _ = start_nfs(ghost_settings, nfs_of("nfs-start-ghost-fs"), ghost^, _lanes())
+        raise Error("a start with an unknown mount user served")
+    except e:
+        assert_equal(String(e), "fs.nfs.mount_user ghost: id: ghost: no such user")
+    var programs = ghost_runner.programs()
+    assert_equal(len(programs), 1)
+    assert_equal(programs[0], "/usr/bin/id")
+
+
+def main() raises:
+    test_the_front_serves_calls_of_several_connections_over_tcp()
+    test_a_call_split_across_writes_and_calls_sent_together_are_answered_in_order()
+    test_a_record_too_large_or_not_a_call_ends_its_connection_and_no_other()
+    test_a_stop_ends_a_connection_its_client_keeps_open()
+    test_an_address_that_cannot_be_bound_is_refused_by_name()
+    test_a_start_serves_then_mounts_and_a_stop_unmounts_while_still_serving()
+    test_a_start_whose_mount_fails_serves_and_says_why()
+    test_a_mount_found_at_the_point_is_kept_or_replaced_by_its_address()
+    test_a_start_with_mount_off_runs_no_command_and_one_of_an_unknown_user_fails()

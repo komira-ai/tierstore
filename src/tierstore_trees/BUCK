@@ -109,6 +109,7 @@ mojo_library(
         "tests/test_bad_names.mojo",
         "tests/test_fs_lookup.mojo",
         "tests/test_fs_numbers.mojo",
+        "tests/test_fs_parent_after.mojo",
         "tests/test_fs_read.mojo",
         "tests/test_fs_readdir.mojo",
         "tests/test_fs_table.mojo",
