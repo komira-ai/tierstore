@@ -51,7 +51,7 @@ from tierstore_config import RunFlags
 from tierstore_front import front_threads, start_front
 from tierstore_front.testing import ANSWER_WAIT_MS, KEY_ID, NOW, SECRET, Client, body_of, fixture_build, memory_endpoint, memory_upstreams, status_of
 from tierstore_fs.serving import init_config, serve_connection
-from tierstore_fs.testing import BIG_LEN, FakeKernel, Reply, name_body, pattern, reply_of, sample_tree
+from tierstore_fs.testing import BIG_LEN, FakeKernel, KernelEnd, Reply, name_body, pattern, reply_of, sample_tree
 from tierstore_service import start_service
 from tierstore_service.testing import HeldJob, RequestTask, node_host, port_of
 from tierstore_trees import ROOT
@@ -360,7 +360,7 @@ def measure_arm[C: Clock & Copyable](plan: ArmPlan, flags: MeasureFlags, dir: St
     var more = List[ArcPointer[FuseDevice]]()
     for _ in range(flags.tree_readers - 1):
         more.append(wire.another_device())
-    var readers = serve_connection(tree_core(dir), wire.device, more)
+    var readers = serve_connection(tree_core(dir), wire.device, more, KernelEnd.none())
     require(reset_current_thread_affinity_to_all(), "the measuring thread could not be let back onto every CPU")
     var opened = _open_big(wire)
     var signer = Client(port)

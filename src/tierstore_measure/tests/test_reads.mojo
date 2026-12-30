@@ -10,7 +10,7 @@ from std.testing import assert_equal, assert_true
 
 from fuse import EntryOut, FuseDevice, Opcode
 from tierstore_fs.serving import serve_connection
-from tierstore_fs.testing import BIG_LEN, FakeKernel, name_body
+from tierstore_fs.testing import BIG_LEN, FakeKernel, KernelEnd, name_body
 from tierstore_service.testing import scratch
 from tierstore_trees import ROOT
 
@@ -106,7 +106,8 @@ def test_a_request_the_mount_refuses_fails_by_name() raises:
     read a handle that is not there."""
     var wire = FakeKernel()
     _ = wire.send(Opcode.INIT.code(), 0, init_body())
-    var readers = serve_connection(tree_core(scratch("t26-ask")), wire.device, List[ArcPointer[FuseDevice]]())
+    var none = List[ArcPointer[FuseDevice]]()
+    var readers = serve_connection(tree_core(scratch("t26-ask")), wire.device, none, KernelEnd.none())
     var failure = String("taken")
     try:
         _ = ask(wire, Opcode.UNLINK.code(), ROOT, name_body("files"))
