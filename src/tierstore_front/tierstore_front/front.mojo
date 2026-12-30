@@ -23,6 +23,12 @@
 #                                    get to end, from the settle
 #   server.accept_pause              how long a thread waits after a poll
 #                                    that failed
+#
+# Each thread holds its own page of `/metricz` (tierstore_service's
+# `Service.metricz`): the build the front is started with and the digest of
+# the node file, with none of the blocks of families on, since the front
+# counts none of them yet (handler.mojo answers the probe).
+#
 # A node file the front cannot serve as the Rust release would is refused
 # at the start, by name (`start_front`): `local_cache.write_through = false`,
 # given or left out (its default): a read cache, whose refusal of writes
@@ -84,7 +90,7 @@ from objectstore import RefinedStore
 from s3_server import S3AccessKey, S3ServerConfig
 from tierstore_config import Settings
 from tierstore_config.keys import read_access_key
-from tierstore_service import RequestGate, SETTLED, Service, ServiceHost
+from tierstore_service import BuildInfo, MetriczBlocks, RequestGate, SETTLED, Service, ServiceHost
 from tierstore_upstream import Upstream
 
 from .handler import FrontHandler
@@ -356,10 +362,13 @@ def front_threads[T: StealableTask, J: BlockingJob](service: Service[T, J]) -> I
 
 def start_front[
     T: StealableTask, J: BlockingJob, S: RefinedStore, C: Clock, K: AwsClock & Copyable & Movable & Deinitable
-](mut service: Service[T, J], var upstreams: Slab[Upstream[S, C]], clock: K, host: ServiceHost) raises -> Front[S, C, K]:
+](
+    mut service: Service[T, J], var upstreams: Slab[Upstream[S, C]], clock: K, host: ServiceHost, build: BuildInfo
+) raises -> Front[S, C, K]:
     """Serves the sockets of `service` from a thread for each of `upstreams`,
-    signed requests checked against `clock` (module header). Refuses fewer
-    upstreams than sockets, and a node file the front cannot serve."""
+    signed requests checked against `clock`, and `/metricz` with the build
+    `build` (module header). Refuses fewer upstreams than sockets, and a
+    node file the front cannot serve."""
     var settings = service.settings()
     var config = front_config(settings, host)
     var notes = front_notes(settings)
@@ -385,7 +394,8 @@ def start_front[
             var server = HttpServer.from_listening_fd(
                 config=server_config, router=Router(), listen_fd=fds[index % len(fds)]
             )
-            var handler = FrontHandler[S, C, K](config.copy(), FrontStore[S, C](upstream^), clock.copy(), gate)
+            var page = service.metricz(build, MetriczBlocks.none())
+            var handler = FrontHandler[S, C, K](config.copy(), FrontStore[S, C](upstream^), clock.copy(), gate, page^)
             var served = _Served[S, C, K](server^, handler^, body_idle_ms)
             var body = _FrontLoop[S, C, K](served^, gate, stop, pause_ms)
             threads.append(NamedThread[_FrontLoop[S, C, K]](String("s3-front-", index), body^))

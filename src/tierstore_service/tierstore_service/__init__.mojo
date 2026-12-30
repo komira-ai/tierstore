@@ -8,7 +8,10 @@ I/O lane (`IoLane`) and binds the S3 front's `Listeners`. `Service` takes
 requests through a `RequestGate` and drains: it serves through
 `server.drain_lb_wait`, then closes its listeners and takes no new request,
 and ends when the requests it took have ended or at `server.drain_deadline`
-(`Drained`).
+(`Drained`). `Service.metricz` makes the page of `/metricz` (`Metricz`): the
+metric families of crates/tierstore/docs/metrics.md, in blocks
+(`MetriczBlocks`), with the build (`BuildInfo`) and the digest of the node
+file (`config_sha256`).
 """
 
 from .drain import (
@@ -25,6 +28,7 @@ from .drain import (
 )
 from .io_lane import IoLane, IoSubmission
 from .listeners import Listeners, bind_set
+from .metricz import BuildInfo, Metricz, MetriczBlocks, config_sha256
 from .service import Service, ServiceHost, start_service
 from .sizes import (
     IO_QUEUE_PER_THREAD,

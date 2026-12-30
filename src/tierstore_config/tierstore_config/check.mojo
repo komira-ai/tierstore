@@ -123,10 +123,11 @@ def check_config_run(args: List[String], host: HostFacts) -> CheckRun:
 
 def load_checked(path: String, host: HostFacts, flags: RunFlags) raises -> Loaded:
     """The file at `path`, loaded and checked as `--check-config` loads and
-    checks it, for a start. A refusal raises the line `check_config_run`
-    prints after `tierstore: `."""
+    checks it, for a start, with the text it read. A refusal raises the
+    line `check_config_run` prints after `tierstore: `."""
     var loaded = Loaded()
     var text = read_text(path)
+    loaded.text = text.copy()
     try:
         load_text(text, host, flags, loaded)
     except e:

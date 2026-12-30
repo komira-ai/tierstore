@@ -1,9 +1,10 @@
 load("@komira//tools/build/mojo:defs.bzl", "mojo_library")
 
-# The service of the Mojo tierstore (docs/design/mojo-tierstore.md, section 3 and step T4 of 6.2): its start from a
-# node file, the sizes of its lanes and pools (sizes.mojo), its I/O lane on the blocking pool of komira's
-# work-stealing runtime (io_lane.mojo), the listeners of its S3 front (listeners.mojo) and its drain (drain.mojo,
-# service.mojo), with testing.mojo for its tests.
+# The service of the Mojo tierstore (docs/design/mojo-tierstore.md, section 3 and steps T4 and T16 of 6.2): its start
+# from a node file, the sizes of its lanes and pools (sizes.mojo), its I/O lane on the blocking pool of komira's
+# work-stealing runtime (io_lane.mojo), the listeners of its S3 front (listeners.mojo), its drain (drain.mojo,
+# service.mojo) and the page of /metricz with its metric families (metricz.mojo, family_table.mojo, families_*.mojo),
+# with testing.mojo for its tests.
 #
 # `buck2 build //src/tierstore_service:tierstore_service` runs every test of `test_srcs` and the examples of
 # README.md, and makes the package only once they all pass.
@@ -17,7 +18,8 @@ mojo_library(
     # Nothing publishes this package: it is built into the tierstore binary of this repository.
     conda = False,
     # The full closure (rule M11): async_rt's (the work-stealing runtime, its blocking pool and the listeners),
-    # byte_buffer for the read pool, and tierstore_config with toml's closure (encoding, json, proto_codec, protobuf).
+    # byte_buffer for the read pool, tierstore_config with toml's closure (encoding, json, proto_codec, protobuf),
+    # metrics for the families of /metricz, and crypto (with awslc) for the digest of the node file.
     deps = [
         "//src/tierstore_config:tierstore_config",
         "komira//src/arrow:arrow",
@@ -25,12 +27,14 @@ mojo_library(
         "komira//src/async_api:async_api",
         "komira//src/async_rt:async_rt",
         "komira//src/atomic_alias:atomic_alias",
+        "komira//src/awslc:awslc",
         "komira//src/byte_buffer:byte_buffer",
         "komira//src/clock:clock",
         "komira//src/column_kernels:column_kernels",
         "komira//src/compression:compression",
         "komira//src/containers:containers",
         "komira//src/counters:counters",
+        "komira//src/crypto:crypto",
         "komira//src/dynamic_filter:dynamic_filter",
         "komira//src/encoding:encoding",
         "komira//src/hashing:hashing",
@@ -58,10 +62,17 @@ mojo_library(
         "komira//src/zlib:zlib",
         "komira//tools/build/mojo/runtime_paths:runtime_paths",
     ],
+    test_data = {
+        # The metrics page of the Rust release, which names every family of `/metricz`: both releases are held to it.
+        "tests/test_metricz.mojo": {
+            "crates/tierstore/docs/metrics.md": "//crates/tierstore:docs/metrics.md",
+        },
+    },
     test_srcs = [
         "tests/test_drain.mojo",
         "tests/test_io_lane.mojo",
         "tests/test_listeners.mojo",
+        "tests/test_metricz.mojo",
         "tests/test_start.mojo",
     ],
     visibility = ["PUBLIC"],
