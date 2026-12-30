@@ -69,25 +69,146 @@ Modules:
   - tree_store_testing.mojo : scratch directories, fake `SpanCheck`s and
                        small trees for the tree store's tests.
 
+The write-behind outbox (docs/design/ack-levels.md), driven by one owner:
+  - outbox_seq.mojo  : `OutboxSeq`, the sequence number of a record, and
+                       `OrderGroup`, the name of an order group.
+  - outbox_format.mojo, outbox_floor.mojo : the bytes of a lane file's
+                       records and of the floor file (docs/stored-formats.md,
+                       "Outbox lane file" and "Outbox floor file").
+  - lane_files.mojo  : the `LaneFiles` trait and `DirLaneFiles`, the lane
+                       files of a directory; `lane_fake_fs.mojo` holds
+                       `MemLaneFs`, the same files in memory that can crash.
+  - lane_error.mojo, outbox_record.mojo, lane_core.mojo, group_commit.mojo,
+    record_writer.mojo, body_reader.mojo, outbox_lanes.mojo : `Lanes`, the
+                       lanes a writer takes one at a time (`open_lanes`,
+                       `RecordWriter`, `BodyReader`), committed in rounds of
+                       syncs (`GroupCommit`).
+  - outbox_replay.mojo : `replay_lanes`, the records a start finds.
+  - lane_bytes.mojo, lane_testing.mojo : byte helpers and what the lanes'
+                       tests share.
+  - outbox_index.mojo, outbox_index_types.mojo, outbox_index_lanes.mojo,
+    outbox_index_error.mojo : `OutboxIndex`, the records that have not
+                       passed, by sequence number, key and lane, with the
+                       fence and the lanes to free or compact;
+                       `outbox_index_testing.mojo` serves its tests.
+  - copier_*.mojo, outbox_copier.mojo : `Copier`, the sans-IO copier: it
+                       asks its owner for calls (`CopyCall`) and takes their
+                       answers (`CopyAnswer`), with its retries on a clock;
+                       `copier_testing.mojo` and
+                       `copier_testing_upstream.mojo` serve its tests.
+  - ack_levels.mojo  : `AckLevel` and the header `x-tierstore-ack`: the level
+                       a write asks for and the level its answer names.
+  - write_behind_route.mojo : `route_of`, where a `PUT` or `DELETE` goes:
+                       behind under an open prefix, or through (a prefix no
+                       node owns is refused for write-behind).
+
 Every error raised by this package starts with `SidecarError:` (the
 sidecar), `EntryError:` (the entries of `packs-v2/` and their journal),
 `FormatError:` (the bytes of a journal or a snapshot), `BootIdError:`,
 `MemFs:` (the file system of the crash tests), `LockError:` (the evictor
 lock), `EvictError:`, `AdmissionError:`, `ObjIndexError:`,
 `SavedIndexError:`, `HashLaneError:`, `TreeFilesError:`,
-`PlacementFileError:` or `TreeStoreError:`; `LocationError`, `Corrupt` and
-`MountError` carry the Rust release's words. The public API takes
-and returns owned values (`String`, the integers, the structs) and borrowed
-spans of bytes; no raw pointers. Two values are shared on purpose, as
-`ArcPointer`: an open entry of `OpenEntries` (between the set, its readers
-and the evictor) and the account of an `Admission` (between it and its live
-reservations).
+`PlacementFileError:`, `TreeStoreError:`, `LaneError:` (the outbox's
+lanes), `CopierError:` or `AckError:`; `LocationError`, `Corrupt`,
+`MountError`, and the outbox's `OutboxIndexError`, `FloorError`,
+`LaneIoError` (raised by a `LaneFiles`; the lanes raise it on as a
+`LaneError:`), `CopierCommitError`, `CopierDropError` and `CopyError`
+(written `NAME("text")`) carry the Rust release's words. The public API
+takes and returns owned values (`String`, the integers, the structs) and
+borrowed spans of bytes; no raw pointers. These values are shared on
+purpose, as `ArcPointer` held in a private field: an open entry of
+`OpenEntries` (between the set, its readers and the evictor), the account of
+an `Admission` (between it and its live reservations), the state of the
+outbox's `Lanes` (between them, their `RecordWriter`s and `BodyReader`s), and
+in the test doubles the files of a `MemLaneFs` and the objects of a
+`CopierStore` (between copies of the double).
 """
 
+from .ack_levels import (
+    ACK_HEADER,
+    AckCache,
+    AckLevel,
+    AckPolicy,
+    AckRefusal,
+    AckRequest,
+    ack_level_of,
+    ack_set_for,
+    asked_level,
+    is_object_write,
+    stamped_level,
+)
 from .admission import ADMIT_PERMILLE, Admission, CacheDevice, Reservation, Statvfs
+from .body_reader import BodyReader
 from .boot_id import BootId, same_boot
 from .cell_set import CellRun, CellSet, runs_of
 from .cells import CELL_BYTES, CellByte, CellState, DURABLE_BIT, Transition, cell_count
+from .copier_actions import (
+    ANSWER_BODY_FAILED,
+    ANSWER_COMPARED,
+    ANSWER_COMPARE_FAILED,
+    ANSWER_DELETE_FAILED,
+    ANSWER_DELETE_MADE,
+    ANSWER_HEAD_FAILED,
+    ANSWER_HEAD_FOUND,
+    ANSWER_NOTICED,
+    ANSWER_PUT_FAILED,
+    ANSWER_PUT_MADE,
+    CALL_DELETE,
+    CALL_DELETE_IF_MATCH,
+    CALL_HEAD,
+    CALL_NOTICE,
+    CALL_PUT,
+    CALL_READ_COMPARE,
+    COND_ABSENT,
+    COND_NONE,
+    COND_TAG,
+    CopyAnswer,
+    CopyCall,
+    CopyHeadMeta,
+)
+from .copier_check import BodyCheck, CompareCheck
+from .copier_copy import AttemptEnd, COPIER_ROUNDS, CopyAttempt, copier_refused_or_retried
+from .copier_error import (
+    COPY_ERR_ALREADY_EXISTS,
+    COPY_ERR_BAD_DIGEST,
+    COPY_ERR_CONFLICT,
+    COPY_ERR_DENIED,
+    COPY_ERR_FULL,
+    COPY_ERR_INVALID_KEY,
+    COPY_ERR_INVALID_PART,
+    COPY_ERR_INVALID_SEGMENT,
+    COPY_ERR_KINDS,
+    COPY_ERR_NOT_FOUND,
+    COPY_ERR_OTHER,
+    COPY_ERR_PRECONDITION_FAILED,
+    COPY_ERR_RESERVED,
+    COPY_ERR_SLOW_DOWN,
+    COPY_ERR_TOO_LARGE,
+    COPY_ERR_UNAVAILABLE,
+    COPY_ERR_UNSUPPORTED,
+    CopyError,
+)
+from .copier_failure import CopyFailure
+from .copier_index import CopyDue, CopyDueHeap, CopyRun
+from .copier_queue import CopyQueue, copier_retry_delay_ms
+from .copier_values import (
+    BarrierHold,
+    BarrierScope,
+    BarrierWaits,
+    COPY_FAILURES,
+    CopierCommitError,
+    CopierConfig,
+    CopierCounts,
+    CopierDropError,
+    CopyAction,
+    CopyRecord,
+    CopyWriteMode,
+    KeptRecord,
+    KeptWhy,
+    Passed,
+    PassedRecord,
+    PutRecord,
+)
 from .entry_files import EntryFile, EntryFiles
 from .entry_journal import EntryJournal, FOLD_EVERY
 from .entry_store import EntryStore
@@ -95,6 +216,7 @@ from .evictor import EvictConfig, EvictFailure, EvictReport, Evictor, GRACE_MS, 
 from .evictor_lock import EVICTOR_LOCK, EvictorLock
 from .fake_entry import FsEntry
 from .fake_fs import Crash, Keep, MemFs, Op
+from .group_commit import CommitRound, CommitRoundFailure, GroupCommit
 from .journal_format import (
     FLAG_BOOT_KNOWN,
     FORMAT_VERSION,
@@ -113,8 +235,73 @@ from .journal_format import (
     journal_cells,
 )
 from .journal_replay import CellStates, CommitReport, DiscardReason, PunchReport, Recovery, Settle, Trust
+from .lane_core import LaneConfig, LaneSlot, LeftLane
+from .lane_error import BodyFault, LaneError, LaneErrorKind
+from .lane_fake_fs import LaneCrash, LaneFsOp, LaneKeep, MemLaneFs
+from .lane_files import (
+    DirLaneFiles,
+    LANE_NAME_DIGITS,
+    LANE_NAME_SUFFIX,
+    LaneFiles,
+    LaneIoError,
+    LaneIoKind,
+    LaneName,
+)
 from .obj_index import MOST_CACHE_OBJECTS, ObjEntry, ObjIndex, ObjPass, PassNeed
 from .open_entries import EntryInfo, OpenEntries
+from .outbox_copier import Copier
+from .outbox_floor import FloorError, LANE_FLOOR_V1_BYTES, LANE_FLOOR_VERSION, decode_floor, encode_floor
+from .outbox_format import (
+    BehindLevel,
+    HeaderDecoded,
+    LANE_CHUNK_BYTES,
+    LANE_FRAME_BYTES,
+    LANE_HEADER_PREFIX_BYTES,
+    LANE_MAX_HEADER_BYTES,
+    LANE_MAX_NAME_BYTES,
+    LANE_MAX_TRAILER_BYTES,
+    LANE_TRAILER_PREFIX_BYTES,
+    LANE_TRAILER_V1_BYTES,
+    OUTBOX_VERSION,
+    OutboxKind,
+    OutboxWriteMode,
+    RecordHeader,
+    RecordOutcome,
+    RecordTrailer,
+    TrailerRead,
+    chunk_frame,
+    decode_frame,
+    decode_header,
+    decode_trailer,
+    record_magic,
+    trailer_magic,
+)
+from .outbox_index import COMPACT_LIVE_DIVISOR, IndexCompaction, IndexSlot, OutboxIndex
+from .outbox_index_error import OutboxIndexError
+from .outbox_index_lanes import (
+    IndexKeyed,
+    IndexLane,
+    IndexLaned,
+    IndexSeqs,
+    index_keyed_bound,
+    index_laned_bound,
+    index_lower_bound,
+)
+from .outbox_index_types import (
+    IndexKind,
+    IndexListed,
+    IndexLocation,
+    IndexLookup,
+    IndexPlaced,
+    IndexRecord,
+    IndexRecordView,
+    IndexState,
+    LaneId,
+)
+from .outbox_lanes import Lanes, OpenedLanes, open_lanes
+from .outbox_record import RecordAt, StoredRecord
+from .outbox_replay import LaneReplay, ReplayCut, ReplayKept, ReplayedRecord, check_record, replay_lanes
+from .outbox_seq import OrderGroup, OutboxSeq
 from .pack_entry import PackEntry
 from .pack_id import HolderId, PackId, PackRoot
 from .pack_layout import (
@@ -127,6 +314,7 @@ from .pack_layout import (
     entry_file_hash,
     entry_paths,
 )
+from .record_writer import RecordEnded, RecordWriter
 from .saved_index import (
     DirStamp,
     INDEX_FORMAT,
@@ -178,3 +366,23 @@ from .tree_location import Located, Location, LocationError, PlacementId
 from .tree_mount import FlatEntry, FlatKind, FlatTree, MAX_FLAT_ENTRIES, MountError, MountErrorKind, MountPlace, MountTree
 from .tree_state import Dropped, SpanCheck, TreesConfig
 from .tree_store import Created, PlacementInfo, TreeStore, TreeStoreError
+from .write_behind_route import (
+    AckNode,
+    ClaimGate,
+    OpenPrefix,
+    OrderedPolicy,
+    OutboxRouting,
+    RouteGoes,
+    WriteBehind,
+    WriteRoute,
+    barrier_of,
+    behind_of,
+    claimable_prefix,
+    copy_group,
+    group_of,
+    group_under,
+    named_group,
+    open_prefix_for,
+    order_group,
+    route_of,
+)

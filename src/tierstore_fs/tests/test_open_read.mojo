@@ -3,7 +3,8 @@
 # Rust release's crates/tierstore/src/server/treefs/node_fs_tests.rs:
 # `open_keeps_the_cache_only_once_vouched`, `read_answers_the_bytes`,
 # `a_closed_handle_reads_einval`, `open_refusals_leave_no_handle`, and the
-# pages of pages.rs).
+# pages of pages.rs), and a file read across the end of its span in its pack
+# and after its tree was swapped.
 # =============================================================================
 
 from std.memory import ArcPointer
@@ -11,10 +12,12 @@ from std.testing import assert_equal, assert_false, assert_true
 
 from fuse import FOPEN_KEEP_CACHE, FuseDevice, OpenIn, OpenOut, Opcode, ReadIn, ReleaseIn
 from libc.owned_fd import OwnedFd
+from tierstore_trees.fs_testing import at_paths, bytes_of_text, place
 from tierstore_trees.testing import write_file
+from tstr_codec import BlobSource, NewEntry, TreeDigest, TreeLimits, build_tree
 
 from tierstore_fs.pages import inval_attrs
-from tierstore_fs.testing import BIG_LEN, Reply, Rig, pattern, reply_of
+from tierstore_fs.testing import BIG_LEN, CC_LEN, Reply, Rig, pattern, reply_of
 
 
 def _open(mut rig: Rig, ino: UInt64, flags: UInt32 = 0) raises -> List[List[UInt8]]:
@@ -74,6 +77,74 @@ def test_read_answers_exactly_the_bytes_asked_and_fewer_only_at_the_end() raises
     reply = _read(rig, big, fh, UInt64(BIG_LEN), 4096)
     assert_equal(reply.errno, 0)
     assert_equal(len(reply.body), 0)
+
+
+def test_a_read_across_the_end_of_a_file_s_span_answers_only_the_file_s_bytes() raises:
+    """`bin/cc` is the 3000 bytes at 300000 of the pack `pk`, between the
+    bytes of `big.bin` and those of `bin/tool`. A READ of 4096 bytes at 1000
+    crosses the end of its span in the pack: it
+    answers bytes 1000 to 3000 of `bin/cc`, byte for byte, and none of
+    `bin/tool`'s after them; a READ of the whole file starts at the span, not
+    at the pack's first byte. (A file of the tree is one span of one pack:
+    there is no boundary between two packs inside a file.) Catches: a file
+    read from the start of its pack (the bytes of `big.bin`), or on past its
+    span into the next file's bytes."""
+    var rig = Rig("tsfs-read-span")
+    var cc = rig.ino("files/bin/cc")
+    var fh = _opened(_open(rig, cc)[1]).fh
+    var all = pattern(CC_LEN, 241)
+    var reply = _read(rig, cc, fh, 1000, 4096)
+    assert_equal(reply.errno, 0)
+    var expected = List[UInt8]()
+    expected.extend(Span(all)[1000:])
+    assert_equal(len(reply.body), CC_LEN - 1000)
+    assert_true(reply.body == expected)
+    reply = _read(rig, cc, fh, 0, CC_LEN)
+    assert_equal(reply.errno, 0)
+    assert_true(reply.body == all)
+    reply = _read(rig, cc, fh, UInt64(CC_LEN - 1), 2)
+    assert_equal(len(reply.body), 1)
+    assert_equal(reply.body[0], all[CC_LEN - 1])
+
+
+def test_a_file_open_when_its_tree_is_swapped_reads_the_tree_it_was_opened_in() raises:
+    """`bin/tool` is opened; the placement of `files` is then released and
+    another tree placed there, whose `bin/tool` has other bytes of the same
+    length in another pack. A READ of the handle opened before still answers
+    the bytes of the tree it was opened in (a handle holds the pack and span
+    it was opened on, and a READ asks no tree); the name now finds the new
+    tree's file, a new inode, whose open reads the new bytes.
+    The Rust release does the same: its `Core::read`
+    (crates/tierstore/src/server/treefs/core.rs) reads only the bytes its
+    handle holds, and core/placed_tests.rs
+    `a_released_placement_stops_resolving_but_an_open_file_reads` reads an
+    open file after its placement is released. A new placement's file has
+    its own inode there because the tree key holds the placement id
+    (`key_of`, core/placed.rs), which
+    `one_tree_in_two_placements_has_two_roots_with_their_own_parents` tests
+    at two locations; no Rust test places a second tree at the same one.
+    Catches: an open file whose bytes change under a running job when its
+    tree is swapped, or a name that still finds the tree swapped out."""
+    var rig = Rig("tsfs-read-swap")
+    var tool = rig.ino("files/bin/tool")
+    var fh = _opened(_open(rig, tool)[1]).fh
+    var now = rig.fs.core().ticks().now
+    var id = rig.fs.core().trees().locate_fs("files", now).value().placement.copy()
+    rig.fs.core().trees().release(id, now)
+    var newer = bytes_of_text("newer tool")
+    rig.fs.core().spans().put("pk2", 0, newer)
+    var entries = List[NewEntry]()
+    entries.append(NewEntry.file("bin/tool", TreeDigest.of(Span(newer)), 10, source=BlobSource("pk2", 0)))
+    _ = place(rig.fs.core(), build_tree(None, entries, TreeLimits()), at_paths("files"))
+    var swapped = rig.ino("files/bin/tool")
+    assert_true(swapped != tool)
+    var reply = _read(rig, tool, fh, 0, 4096)
+    assert_equal(reply.errno, 0)
+    assert_true(reply.body == bytes_of_text("tool bytes"))
+    var fresh = _opened(_open(rig, swapped)[1]).fh
+    reply = _read(rig, swapped, fresh, 0, 4096)
+    assert_equal(reply.errno, 0)
+    assert_true(reply.body == newer)
 
 
 def test_a_read_of_the_whole_buffer_is_answered_and_one_byte_more_is_eio() raises:
@@ -187,6 +258,8 @@ def test_an_eio_open_or_read_has_the_next_open_drop_the_pages_again() raises:
 def main() raises:
     test_the_first_open_drops_the_attributes_and_the_next_keeps_the_cache()
     test_read_answers_exactly_the_bytes_asked_and_fewer_only_at_the_end()
+    test_a_read_across_the_end_of_a_file_s_span_answers_only_the_file_s_bytes()
+    test_a_file_open_when_its_tree_is_swapped_reads_the_tree_it_was_opened_in()
     test_a_read_of_the_whole_buffer_is_answered_and_one_byte_more_is_eio()
     test_an_empty_file_reads_nothing_and_a_released_handle_reads_einval()
     test_refused_opens_leave_no_handle_and_vouch_for_nothing()

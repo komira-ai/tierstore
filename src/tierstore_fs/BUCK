@@ -3,7 +3,9 @@ load("@komira//tools/build/mojo:defs.bzl", "mojo_library")
 # The FUSE adapter of the Mojo tierstore (docs/design/mojo-tierstore.md, step T13 of section 6): node_fs.mojo
 # answers the kernel's requests of the node's mount from src/tierstore_trees's tree core, on komira's `fuse`;
 # session.mojo is INIT and one reader's loop, serving.mojo the mount's options, readers, start and stop, and
-# testing.mojo the fake kernel (a socket pair in place of /dev/fuse) the tests answer on.
+# testing.mojo the fake kernel (a socket pair in place of /dev/fuse) the tests answer on. Step T14 adds the put
+# directory (put_*.mojo: its names, journal, staged files, store, commit and upload) and the put ingest's names,
+# ledger and scan (ingest.mojo).
 #
 # `buck2 build //src/tierstore_fs:tierstore_fs` runs every test of `test_srcs` and the examples of README.md,
 # and makes the package only once they all pass.
@@ -74,11 +76,25 @@ mojo_library(
         "komira//src/zlib:zlib",
         "komira//tools/build/mojo/runtime_paths:runtime_paths",
     ],
+    test_data = {
+        # The put journal fixtures of the Rust release's stored-format tests (crates/tierstore/tests/stored_formats/
+        # fixtures/fs_put_journal*.jsonl), at their path in the repository: both releases read and write the same bytes.
+        "tests/test_put_journal.mojo": {
+            "crates/tierstore/tests/stored_formats/fixtures": "//crates/tierstore:tests/stored_formats/fixtures",
+        },
+    },
     test_srcs = [
         "tests/test_answers.mojo",
+        "tests/test_ingest.mojo",
         "tests/test_lookup_attrs.mojo",
         "tests/test_mount_integration.mojo",
         "tests/test_open_read.mojo",
+        "tests/test_put_commit.mojo",
+        "tests/test_put_journal.mojo",
+        "tests/test_put_names.mojo",
+        "tests/test_put_restart.mojo",
+        "tests/test_put_store.mojo",
+        "tests/test_put_upload.mojo",
         "tests/test_readdir.mojo",
         "tests/test_refusals.mojo",
         "tests/test_serving.mojo",

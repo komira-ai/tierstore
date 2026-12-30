@@ -2,9 +2,11 @@
 
 The local cache of the Mojo tierstore (`docs/design/mojo-tierstore.md`, section 2.3). It is written step by
 step, in the order of that page's section 6; today it holds the sidecar of an entry of the cache's `obj/`
-directory, read and written with komira's `json` package, and the entry store of the cache's `packs-v2/`
-directory (step T6), on komira's `libc` and `crypto`, the journal of an entry (step T7), and the evictor and
-admission (step T8), on komira's `containers`.
+directory, read and written with komira's `json` package, the entry store of the cache's `packs-v2/` directory
+(step T6), on komira's `libc` and `crypto`, the journal of an entry (step T7), the evictor and admission (step
+T8), on komira's `containers`, the hash lane, on komira's `async_rt`, the tree store, on komira's `tstr_codec`
+and `tstree_codec`, and the write-behind outbox (step T22): its lane files, its index, its copier, and the
+acknowledgement levels and routes of a write, on komira's `libc`, `hashing`, `clock` and `crypto`.
 
 ## The sidecar
 
@@ -265,6 +267,90 @@ var again = TreeStore.open(root, TreesConfig(), True, UInt64(61_000), AllHeld())
 assert_equal(len(again.trees()), 0)  # the lease ended: the placement and its tree are dropped
 ```
 
+## The write-behind outbox
+
+A node whose policy opens a prefix to write-behind (`ack = "page"` or `"disk"` with `writers = "node"`,
+docs/design/ack-levels.md) answers a `PUT` or `DELETE` once it is in the outbox, and copies it upstream later. The
+outbox is driven by one owner: nothing in it starts a thread or waits on a lock. Where the Rust release waits, a
+call here answers instead (`Lanes.begin` gives none while every lane is taken; the copier asks its owner for calls
+and takes their answers).
+
+`route_of` decides where a write goes: behind under an open prefix, at the level asked or set, or through at the
+node's own level. A prefix that no node owns (no policy opens it with `writers = "node"`) is refused for
+write-behind and counted as not open:
+
+<!-- mojo-hidden from std.testing import assert_equal, assert_false, assert_true -->
+```mojo
+from tierstore_cache import AckCache, AckLevel, AckNode, AckPolicy, OpenPrefix, OrderedPolicy, OutboxRouting
+from tierstore_cache import asked_level, route_of
+
+var policies = List[AckPolicy]()
+policies.append(AckPolicy(String("wb/"), Optional[AckLevel](AckLevel.DISK)))
+var open = List[OpenPrefix]()
+open.append(OpenPrefix(String("wb/"), Optional[String](), Optional[UInt32]()))
+var ordered = List[OrderedPolicy]()
+ordered.append(OrderedPolicy(String("wb/"), Optional[String]()))
+var routing = OutboxRouting(True, open^, ordered^, List[String]())
+var node = AckNode(Optional[AckCache](AckCache(AckLevel.HOT, policies^)), Optional[OutboxRouting](routing^))
+var asked = List[String]()
+asked.append("page")
+var behind = route_of(node, "wb/a", asked_level(asked))
+assert_equal(String(behind.behind.value().level.name()), "page")
+var other = route_of(node, "other/a", asked_level(asked))
+assert_false(Bool(other.behind))  # no open prefix holds other/: it goes through
+assert_equal(node.outbox.value().not_open_count, UInt64(1))
+```
+
+The records are written into lane files (`docs/stored-formats.md`, "Outbox lane file" and "Outbox floor file"),
+one record in a lane at a time, numbered in the order they commit, and synced in rounds; `open_lanes` replays the
+files a start finds. `MemLaneFs` holds the files in memory and can crash, for the tests:
+
+<!-- mojo-hidden from std.testing import assert_equal -->
+```mojo
+from tierstore_cache import LaneConfig, LaneCrash, MemLaneFs, open_lanes
+from tierstore_cache.lane_testing import lane_bytes_of, put_header, write_record
+from tierstore_cache import BehindLevel
+
+var fs = MemLaneFs()
+var opened = open_lanes(fs.share(), LaneConfig(2, UInt64(1) << 20))
+var lanes = opened.lanes.share()
+var stored = write_record(lanes, put_header("wb/a", BehindLevel.DISK), lane_bytes_of("bytes"))
+assert_equal(stored.seq, 1)
+var again = open_lanes(fs.crash(LaneCrash.PROCESS), LaneConfig(2, UInt64(1) << 20))
+assert_equal(len(again.replay.records), 1)
+assert_equal(again.replay.next_seq, 2)
+```
+
+`OutboxIndex` holds the records that have not passed, by sequence number, key and lane: a read finds a key's newest
+record there before the cache, and a lane file is freed once none of its records is left:
+
+<!-- mojo-hidden from std.testing import assert_equal, assert_true -->
+```mojo
+from tierstore_cache import IndexKind, IndexLocation, IndexRecord, LaneId, OutboxIndex, OutboxSeq
+
+var index = OutboxIndex(1000)
+var where = IndexLocation(LaneId(UInt64(0)), UInt64(0), UInt64(5))
+index.insert(IndexRecord(String("wb/a"), OutboxSeq(UInt64(1)), IndexKind.PUT, where, UInt64(0)))
+assert_true(index.lookup("wb/a").value().is_live)
+_ = index.pass_record(OutboxSeq(UInt64(1)))
+assert_true(not index.lookup("wb/a"))
+```
+
+`Copier` copies the records upstream in their order groups, the records of a key in order, with its retries on a
+clock it is given. `CopierRig` is the owner its tests run it with, over an upstream in memory:
+
+<!-- mojo-hidden from std.testing import assert_equal -->
+```mojo
+from tierstore_cache import CopyWriteMode
+from tierstore_cache.copier_testing import CopierRig, copier_group, copier_rig_config, copier_seq
+
+var rig = CopierRig.replacing(copier_rig_config())
+rig.put(1, "w/1", "one", CopyWriteMode.create())
+rig.run()
+assert_equal(rig.copier.counts().created, 1)
+assert_equal(rig.copier.watermark(copier_group("g")), copier_seq(1))
+```
+
 ## Build files
 
 `BUCK` builds the package with komira's `mojo_library`; komira is the git external cell `komira` (`.buckconfig`).
@@ -274,5 +360,7 @@ the package only when they all pass. `tests/test_sidecar_fixture.mojo` reads the
 index fixtures, `cache_index*.jsonl`, and `tests/test_stored_formats_row.mojo` reads
 `docs/stored-formats.md`, each staged at its path by `test_data`. A test of the entries reads a cell into a buffer
 of komira's `BufferPool` (`byte_buffer`). `tests/test_tree_store_fixture.mojo` writes and reads the tree store
-fixtures of the Rust release, `crates/tierstore/tests/stored_formats/fixtures/tree_store/`. The journal's
-tests run on `MemFs` and read no clock: a crash is a call that fails, at an operation the test names.
+fixtures of the Rust release, `crates/tierstore/tests/stored_formats/fixtures/tree_store/`.
+`tests/test_outbox_lane_fixtures.mojo` writes and replays the Rust release's outbox lane and floor fixtures,
+`outbox_lane_v1*.bin` and `outbox_floor_v1.bin`. The journal's tests run on `MemFs` and read no clock: a crash is a
+call that fails, at an operation the test names.
