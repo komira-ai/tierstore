@@ -333,6 +333,8 @@ pub(super) fn answer(args: &[OsString]) -> Option<ExitCode> {
 mod credentials_tests;
 #[cfg(test)]
 mod outbox_testing;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod reference_tests;
 #[cfg(test)]
 mod testing;
 #[cfg(test)]

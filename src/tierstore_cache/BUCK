@@ -14,7 +14,9 @@ load("@komira//tools/build/mojo:defs.bzl", "mojo_library")
 # a start (outbox_format.mojo, outbox_floor.mojo, lane_files.mojo, outbox_lanes.mojo, outbox_replay.mojo, with
 # lane_fake_fs.mojo for its crash tests), on komira's `libc` and `hashing`, its index (outbox_index*.mojo), its
 # copier (copier_*.mojo, outbox_copier.mojo), on komira's `clock` and `crypto`, and the acknowledgement levels and
-# routes of a write (ack_levels.mojo, write_behind_route.mojo).
+# routes of a write (ack_levels.mojo, write_behind_route.mojo); and the verb `tierstore gc legacy`
+# (gc_legacy_args.mojo: its arguments and its two help pages, gc_legacy_lock.mojo: the lock file `<cache>/.lock` it
+# takes, gc_legacy.mojo: the node file, the sweep and the verb), on komira's `toml` and `libc`.
 #
 # `buck2 build //src/tierstore_cache:tierstore_cache` runs every test of `test_srcs` and the examples of
 # README.md, and makes the package only once they all pass.
@@ -25,7 +27,8 @@ mojo_library(
     conda = False,
     # The full closure (rule M11): the hash lane runs on async_rt's fixed I/O lane, whose closure is most of
     # this list; the tree store reads records with tstr_codec and images with tstree_codec; crypto needs
-    # awslc and encoding, containers needs atomic_alias.
+    # awslc and encoding, containers needs atomic_alias; toml (the verb `gc legacy` reads the node file's
+    # `local_cache.path` raw) needs encoding, json, proto_codec and protobuf.
     deps = [
         "komira//src/arrow:arrow",
         "komira//src/arrow_ipc:arrow_ipc",
@@ -54,12 +57,15 @@ mojo_library(
         "komira//src/plan_expr:plan_expr",
         "komira//src/plan_ir:plan_ir",
         "komira//src/plan_stats:plan_stats",
+        "komira//src/proto_codec:proto_codec",
+        "komira//src/protobuf:protobuf",
         "komira//src/retry:retry",
         "komira//src/scalar_arithmetic:scalar_arithmetic",
         "komira//src/scan_source:scan_source",
         "komira//src/simd_ops:simd_ops",
         "komira//src/spsc_ring:spsc_ring",
         "komira//src/sync:sync",
+        "komira//src/toml:toml",
         "komira//src/trace:trace",
         "komira//src/tstr_codec:tstr_codec",
         "komira//src/tstree_codec:tstree_codec",
@@ -94,6 +100,10 @@ mojo_library(
         "tests/test_tree_store_mount.mojo": {
             "crates/tierstore/tests/stored_formats/fixtures": "//crates/tierstore:tests/stored_formats/fixtures",
         },
+        # The sections of the command reference that `tierstore gc` and `tierstore gc legacy` print as their help.
+        "tests/test_gc_legacy_reference.mojo": {
+            "crates/tierstore/tests/command_reference.md": "//crates/tierstore:tests/command_reference.md",
+        },
         # The table of the files tierstore keeps, whose "Cache entry" row names the files this package makes.
         "tests/test_stored_formats_row.mojo": {
             "docs/stored-formats.md": "//:docs/stored-formats.md",
@@ -122,6 +132,10 @@ mojo_library(
         "tests/test_evictor_lock.mojo",
         "tests/test_fake_entry.mojo",
         "tests/test_fake_fs.mojo",
+        "tests/test_gc_legacy.mojo",
+        "tests/test_gc_legacy_args.mojo",
+        "tests/test_gc_legacy_lock.mojo",
+        "tests/test_gc_legacy_reference.mojo",
         "tests/test_group_commit.mojo",
         "tests/test_hash_lane.mojo",
         "tests/test_hash_plan.mojo",

@@ -8,6 +8,12 @@ load("@komira//tools/build/mojo:defs.bzl", "mojo_library")
 # src/tierstore_config; seams.mojo is the clock, the dice and the output the put runs on, and testing.mojo the
 # folders the tests make. The provider*.mojo files are the mount provider (step T11): its messages, the names
 # of its sources, its calls over src/tierstore_cache's tree store, and its gRPC front on komira's `connect`.
+# The mount_*.mojo files are `tierstore mount <id> <path>` and `tierstore unmount <path>` (step T23): mount_args.mojo
+# the command lines and their `--help`, mount_node.mojo the node file's facts, the absolute path, the source of a path
+# and the refusals told, mount_service.mojo the seam of the node's mount service and what is said of its faults,
+# mount_grpc.mojo that service as gRPC over the provider's Unix socket on komira's `grpc`, mount_system.mojo the bind
+# mount (komira's `libc` mount calls and `fuse`'s unmount) and the link, mount_waits.mojo the waits and the stop
+# (komira's `supervisor` signal latch), mount_verb.mojo the two verbs, and mount_testing.mojo what their tests run on.
 #
 # `buck2 build //src/tierstore_trees:tierstore_trees` runs every test of `test_srcs` and the examples of
 # README.md, and makes the package only once they all pass.
@@ -19,7 +25,8 @@ mojo_library(
     # The full closure (rule M11): objectstore_s3's is most of this list (aws_s3, aws_core, http_client,
     # http_core, net, objectstore, fs, async_rt and theirs); tierstore_config adds toml, json, proto_codec and
     # protobuf; the tree codecs add tstr_codec and tstree_codec; the mount provider adds tierstore_cache (the
-    # tree store) and connect with its http_server and uuid.
+    # tree store) and connect with its http_server and uuid; the mount verbs add grpc (the client of the mount
+    # service), fuse (its umount2) and supervisor (the stop signals' latch).
     deps = [
         "//src/tierstore_cache:tierstore_cache",
         "//src/tierstore_config:tierstore_config",
@@ -43,6 +50,8 @@ mojo_library(
         "komira//src/encoding:encoding",
         "komira//src/fork_join:fork_join",
         "komira//src/fs:fs",
+        "komira//src/fuse:fuse",
+        "komira//src/grpc:grpc",
         "komira//src/hashing:hashing",
         "komira//src/host_probe:host_probe",
         "komira//src/http_client:http_client",
@@ -68,6 +77,7 @@ mojo_library(
         "komira//src/scan_source:scan_source",
         "komira//src/simd_ops:simd_ops",
         "komira//src/spsc_ring:spsc_ring",
+        "komira//src/supervisor:supervisor",
         "komira//src/sync:sync",
         "komira//src/toml:toml",
         "komira//src/trace:trace",
@@ -96,6 +106,10 @@ mojo_library(
         "tests/test_fs_v1_list.mojo": {
             "crates/tierstore/tests/stored_formats/fixtures": "//crates/tierstore:tests/stored_formats/fixtures",
         },
+        # The command reference of the site: `mount --help` and `unmount --help` are held to their sections.
+        "tests/test_mount_verb.mojo": {
+            "crates/tierstore/tests/command_reference.md": "//crates/tierstore:tests/command_reference.md",
+        },
         # The folder `model` of the Rust docs (crates/tierstore/docs/trees.md), whose id they print: both
         # releases give it the same id.
         "tests/test_second_put.mojo": {
@@ -120,6 +134,12 @@ mojo_library(
         "tests/test_fs_v1_list.mojo",
         "tests/test_lock.mojo",
         "tests/test_modes_and_links.mojo",
+        "tests/test_mount_grpc.mojo",
+        "tests/test_mount_link.mojo",
+        "tests/test_mount_node.mojo",
+        "tests/test_mount_scripted.mojo",
+        "tests/test_mount_system.mojo",
+        "tests/test_mount_verb.mojo",
         "tests/test_provider_attempts.mojo",
         "tests/test_provider_calls.mojo",
         "tests/test_provider_front.mojo",
