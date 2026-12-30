@@ -416,6 +416,13 @@ def test_a_wrong_params_file_is_refused() raises:
     why = _refused('updater.staged_release = "/a"\n')
     assert_equal(why.kind, ParamsError.NOT_SCALAR)
     assert_equal(why.key, "updater")
+    # Of several values that are not scalars, the one named is the least key in
+    # byte order, as the Rust release's `BTreeMap` finds it, whatever the order
+    # of the file (an upper-case letter comes before every lower-case one).
+    why = _refused(_with("zeta = [1]\nalpha = {x = 1}\n"))
+    assert_equal(String(why), 'params key "alpha" is not a scalar (a dotted key must be quoted)')
+    why = _refused(_with("list = [1]\nok = 1\nLater = 2030-01-02\nalso = [2]\n"))
+    assert_equal(String(why), 'params key "Later" is not a scalar (a dotted key must be quoted)')
     why = _refused(VERSION_LINE)
     assert_equal(why.kind, ParamsError.MISSING)
     assert_equal(why.key, STAGED_RELEASE_KEY)

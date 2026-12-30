@@ -66,6 +66,13 @@ Modules:
                        a path under the mount is) and `MountTree` (a
                        placement's tree, an image or a `FlatTree`), with
                        `MountError` and the Rust release's words.
+  - gc_legacy_args.mojo : the arguments of `tierstore gc legacy` as clap
+                       parses them, and the two help pages.
+  - gc_legacy_lock.mojo : `CacheLock` and `try_take`, the lock file
+                       `<cache>/.lock` that `gc legacy --apply` holds.
+  - gc_legacy.mojo   : `gc_main` and `gc_main_with`, the verb `tierstore gc
+                       legacy --config <file> [--apply]`, with its seams
+                       (`GcOut`, `Nicer`).
   - tree_store_testing.mojo : scratch directories, fake `SpanCheck`s and
                        small trees for the tree store's tests.
 
@@ -109,7 +116,8 @@ sidecar), `EntryError:` (the entries of `packs-v2/` and their journal),
 lock), `EvictError:`, `AdmissionError:`, `ObjIndexError:`,
 `SavedIndexError:`, `HashLaneError:`, `TreeFilesError:`,
 `PlacementFileError:`, `TreeStoreError:`, `LaneError:` (the outbox's
-lanes), `CopierError:` or `AckError:`; `LocationError`, `Corrupt`,
+lanes), `CopierError:` or `AckError:`; the verb `gc legacy` prints
+`tierstore gc legacy: <why>`; `LocationError`, `Corrupt`,
 `MountError`, and the outbox's `OutboxIndexError`, `FloorError`,
 `LaneIoError` (raised by a `LaneFiles`; the lanes raise it on as a
 `LaneError:`), `CopierCommitError`, `CopierDropError` and `CopyError`
@@ -216,6 +224,8 @@ from .evictor import EvictConfig, EvictFailure, EvictReport, Evictor, GRACE_MS, 
 from .evictor_lock import EVICTOR_LOCK, EvictorLock
 from .fake_entry import FsEntry
 from .fake_fs import Crash, Keep, MemFs, Op
+from .gc_legacy import GcLines, GcOut, Nicer, gc_main, gc_main_with
+from .gc_legacy_lock import CacheLock, try_take
 from .group_commit import CommitRound, CommitRoundFailure, GroupCommit
 from .journal_format import (
     FLAG_BOOT_KNOWN,

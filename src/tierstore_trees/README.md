@@ -469,3 +469,65 @@ def main() raises:
     assert_equal(tree_main_with(argv, _no_connection, _host, VirtualTicks(0), CountingDice(1), speaker.copy()), 0)
     assert_true(speaker.out_lines()[0].startswith("Usage: tierstore tree put"))
 ```
+
+## The verbs `mount` and `unmount`
+
+`tierstore mount [--config <node file>] <id> <path>` (step T23; the Rust
+release's `crates/tierstore/src/server/verbs/mount.rs` and its
+`mount_service.rs` and `mount_system.rs`) shows a tree of the node's store
+at a path, read-only, and stays in the foreground until Ctrl-C, SIGTERM or
+`tierstore unmount <path>`. It reads the node file (`mount_node.mojo`: the
+socket of the `mount-provider` interface, `trees.ttl_max` and the
+content-addressed folder), asks the node's mount service over that socket
+(`mount_grpc.mojo`: `Prepare`, `Mount`, `Release` of the source of the path,
+the agent `tierstore-mount` and the run `path.` and the first 32 hex digits
+of the SHA-256 of its absolute path), and makes the directory the service
+answers appear at the path (`mount_system.mojo`): with CAP_SYS_ADMIN, a
+read-only bind (komira's `open_tree`, `mount_setattr`, `move_mount`); with
+none, or on macOS, a link. Every third of `trees.ttl_max` it renews the
+lease with another `Mount`; one not answered with the directory unmounts,
+places the tree again and binds it again. `mount_waits.mojo` is the waits
+and the stop (komira's `supervisor` latch of SIGTERM and SIGINT), and
+`mount_verb.mojo` the two verbs. Their `--help` is held to their sections of
+`crates/tierstore/tests/command_reference.md`.
+
+`tierstore unmount [--config <node file>] <path>` removes the mount made at
+the path and releases its tree, and succeeds also when the tree was released
+already.
+
+`mount_testing.mojo` is what the tests run on: `Served`, the real provider
+over a store with one tree and called in process, a fake mounter, and waits
+that never sleep and run what a test registers at their n-th look at the
+path. An unknown id is refused in the person's words, binds nothing and
+leaves the source released:
+
+<!-- mojo-hidden from std.testing import assert_equal, assert_false -->
+```mojo
+from tierstore_trees.mount_testing import Fake, Served, Steps, ProviderCalls, STEP_STOP, mounted_line, mounting, unknown
+
+var served = Served("readme_mount_unknown")
+var fake = Fake()
+var steps = Steps[ProviderCalls, Fake](served.calls.copy(), fake.copy(), served.at)
+var said = mounting(served.node(3_600_000), unknown(), served.at, served.calls, fake, steps)
+assert_equal(said.done.value(), String("no tree ", unknown(), " in this store"))
+assert_equal(len(fake.calls()), 0)
+assert_false(Bool(served.released(served.at)))
+```
+
+A tree of the store is bound at the path and, at the stop, unbound and
+released:
+
+<!-- mojo-hidden from std.testing import assert_equal, assert_false -->
+```mojo
+from tierstore_trees.mount_testing import Fake, Served, Steps, ProviderCalls, STEP_STOP, dir_of, mounted_line, mounting
+
+var served = Served("readme_mount")
+var fake = Fake()
+var steps = Steps[ProviderCalls, Fake](served.calls.copy(), fake.copy(), served.at)
+steps.at(1, STEP_STOP)
+var said = mounting(served.node(3_600_000), served.id, served.at, served.calls, fake, steps)
+assert_false(Bool(said.done))
+assert_equal(fake.calls()[0], String("Bind ", dir_of(served.at), " ", served.at))
+assert_equal(said.err[0], mounted_line(served.id, served.at))
+assert_equal(fake.calls()[1], String("Unmount ", served.at))
+```
