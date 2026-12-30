@@ -5,7 +5,8 @@ load("@komira//tools/build/mojo:defs.bzl", "mojo_library")
 # params.mojo; the last line and the exit status, report.mojo; the run of a verb, verb.mojo), the record of both
 # hooks (record.mojo, held to the Rust release's fixtures), the ports of the systemd arm (ports.mojo) and the
 # looks at the service (look.mojo), what `prepare` reads of the node's file (shape.mojo, old_layout.mojo), and the
-# systemd arm's `prepare` and `rollback` (systemd*.mojo), with testing.mojo, the fake machine of its tests.
+# systemd arm's `prepare` and `rollback` (systemd*.mojo), the command line of `update-hook install-binary`
+# (install_binary.mojo, step T19), with testing.mojo, the fake machine of its tests.
 #
 # `buck2 build //src/tierstore_hook:tierstore_hook` runs every test of `test_srcs` and the examples of README.md,
 # and makes the package only once they all pass.
@@ -39,7 +40,9 @@ mojo_library(
     test_srcs = [
         "tests/test_after_force.mojo",
         "tests/test_args.mojo",
+        "tests/test_binary_arm.mojo",
         "tests/test_fake.mojo",
+        "tests/test_install_binary.mojo",
         "tests/test_look.mojo",
         "tests/test_params.mojo",
         "tests/test_prepare.mojo",

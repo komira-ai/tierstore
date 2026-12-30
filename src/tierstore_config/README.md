@@ -97,6 +97,30 @@ assert_equal(
 )
 ```
 
+`parse_run_args` reads the command line of a run, as `check_config_run` and
+the `tierstore` program read it: the file, `--check-config`, and the drain
+flags in either spelling. An argument no run takes is refused with the line
+the program prints after `tierstore: `:
+
+<!-- mojo-hidden from std.testing import assert_equal -->
+```mojo
+from tierstore_config import parse_run_args
+
+var args: List[String] = ["--config", "node.toml", "--check-config", "--drain-lb-wait=15m", "--drain-deadline", "30s"]
+var run = parse_run_args(args)
+assert_equal(run.config.value(), "node.toml")
+assert_equal(run.check, True)
+assert_equal(run.flags.drain_lb_wait_ms.value(), UInt64(900000))
+assert_equal(run.flags.drain_deadline_ms.value(), UInt64(30000))
+var said = String()
+var bad: List[String] = ["--serve"]
+try:
+    _ = parse_run_args(bad)
+except e:
+    said = String(e)
+assert_equal(said, 'unexpected argument "--serve"')
+```
+
 `tree put` signs its requests with `read_access_key`: an access key in
 either form, else a scoped key. A file that is neither is refused in an
 access key's words, and one that cannot be read with the read's words:

@@ -10,7 +10,7 @@ from std.ffi import external_call
 from std.os import getenv, makedirs, stat
 from std.testing import assert_equal, assert_false, assert_true
 
-from tierstore_config import CheckRun, HostFacts, RunFlags, Settings, check_config_run, load_config
+from tierstore_config import CheckRun, HostFacts, RunArgs, RunFlags, Settings, check_config_run, load_config, parse_run_args
 
 comptime GIB: UInt64 = 1 << 30
 
@@ -243,7 +243,58 @@ def test_a_file_that_cannot_be_read_or_parsed() raises:
     _refused_run(_run_args("--config", bad, "--check-config"), String("config file ", bad, ": server: missing field `server`"))
 
 
+def _words(*words: String) -> List[String]:
+    var args = List[String]()
+    for w in words:
+        args.append(w)
+    return args^
+
+
+def _parsed(*words: String) raises -> RunArgs:
+    var args = List[String]()
+    for w in words:
+        args.append(w)
+    return parse_run_args(args^)
+
+
+def _parse_refusal(args: List[String]) -> String:
+    try:
+        _ = parse_run_args(args)
+    except e:
+        return String(e)
+    return "accepted"
+
+
+def test_the_run_args_are_read_as_the_check_reads_them() raises:
+    """`parse_run_args` reads the file, whether the run is a check, and the
+    drain flags, in both spellings and in any order, and refuses what
+    `check_config_run` refuses with the same words; it needs no file to read
+    the arguments, so a run that would serve is told from a check. Catches: a
+    binary that reads a unit's command line otherwise than the check does,
+    so that the unit's check and its start disagree on the file."""
+    var check = _parsed("--config", "/etc/tierstore/config.toml", "--check-config", "--drain-lb-wait=7s")
+    assert_equal(check.config.value(), "/etc/tierstore/config.toml")
+    assert_true(check.check)
+    assert_equal(check.flags.drain_lb_wait_ms.value(), UInt64(7000))
+    assert_false(check.flags.drain_deadline_ms)
+    var serve = _parsed("--drain-deadline", "3m", "--config=/n.toml")
+    assert_equal(serve.config.value(), "/n.toml")
+    assert_false(serve.check)
+    assert_equal(serve.flags.drain_deadline_ms.value(), UInt64(180000))
+    var nothing = _parsed()
+    assert_false(nothing.config)
+    assert_false(nothing.check)
+    assert_equal(_parse_refusal(_words("--serve")), 'unexpected argument "--serve"')
+    assert_equal(_parse_refusal(_words("--check-config=yes")), 'unexpected argument "--check-config=yes"')
+    assert_equal(_parse_refusal(_words("--config")), "--config needs a value")
+    assert_equal(
+        _parse_refusal(_words("--drain-lb-wait", "five")),
+        '--drain-lb-wait: "five" is not a duration; use a number and ms, s, m or h, as in 15m',
+    )
+
+
 def main() raises:
+    test_the_run_args_are_read_as_the_check_reads_them()
     test_the_arguments_of_a_run()
     test_a_drain_flag_is_a_duration()
     test_a_drain_wait_is_given_once()

@@ -79,12 +79,16 @@ export_file(
 
 # The Mojo packages of src/ (docs/design/mojo-tierstore.md, section 2.3), which the farm lane builds beside
 # `:ci` (.github/workflows/farm.yml). Building a package runs its tests and its README's examples first,
-# and the package exists only when they all pass. One line per package, sorted, and the program of
-# tierstore_measure, which is only compiled.
+# and the package exists only when they all pass. One line per package, sorted, the program of
+# tierstore_measure, which is only compiled, and the program `tierstore` with the test that runs its `--version`.
 filegroup(
     name = "mojo",
     srcs = [
         "//src/tierstore_cache:tierstore_cache",
+        # The program `tierstore`, and its `--version` run once (src/tierstore_cli/BUCK).
+        "//src/tierstore_cli:tierstore",
+        "//src/tierstore_cli:tierstore_cli",
+        "//src/tierstore_cli:tierstore_is_named_tierstore",
         "//src/tierstore_config:tierstore_config",
         "//src/tierstore_fetch:tierstore_fetch",
         "//src/tierstore_front:tierstore_front",

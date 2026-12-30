@@ -2,9 +2,8 @@
 # test_args.mojo: the command line of the hook (the Rust release's
 # crates/tierstore/src/server/update_hook/args_tests.rs).
 #
-# Not ported: the four tests of `install-binary` (its command line, its
-# `--release` and `--run-as` flags), because this release of the Mojo
-# tierstore has no `install-binary`.
+# The tests of `install-binary`'s command line are in
+# test_install_binary.mojo.
 # =============================================================================
 
 from std.testing import assert_equal, assert_false, assert_true
