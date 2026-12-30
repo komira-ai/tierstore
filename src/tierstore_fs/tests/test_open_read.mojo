@@ -148,6 +148,9 @@ def test_an_open_whose_answer_the_kernel_did_not_take_is_undone() raises:
     var messages = _open(rig, tool)
     assert_equal(len(messages), 2)
     assert_equal(_opened(messages[1]).open_flags, 0)
+    # A refusal the kernel does not take leaves nothing to undo.
+    rig.deliver_on(Opcode.READ.code(), tool, ReadIn(fh=999, size=16).encode(), dead)
+    assert_true(rig.fs.pages().keeps(tool))
     # Taken by the kernel once vouched, a later lost answer keeps the vouch.
     rig.deliver_on(Opcode.OPEN.code(), tool, OpenIn().encode(), dead)
     assert_true(rig.fs.pages().keeps(tool))

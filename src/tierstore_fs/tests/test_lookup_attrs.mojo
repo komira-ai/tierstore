@@ -63,15 +63,17 @@ def test_an_absent_name_is_a_negative_entry_valid_for_the_core_s_time() raises:
 
 def test_the_trees_namespace_is_a_directory_of_mode_0711() raises:
     """LOOKUP of `trees` in the mount's root answers the namespace's inode, a
-    directory of mode 0711 owned by the node file's owner. Catches: a
+    directory of mode 0711 with the owner the core gives it. Catches: a
     namespace that others could list, or that is not a directory."""
     var rig = Rig("tsfs-lookup-trees")
+    var core_says = rig.fs.core().getattr(TREES)
     var reply = rig.ask(Opcode.LOOKUP.code(), ROOT, name_body("trees"))
     assert_equal(reply.errno, 0)
     var entry = EntryOut.decode(reply.body)
     assert_equal(entry.nodeid, TREES)
     assert_equal(entry.attr.mode, UInt32(0o040000) | UInt32(NAMESPACE_MODE))
-    assert_equal(entry.attr.uid, OWNER_UID)
+    assert_equal(entry.attr.uid, core_says.attr.uid)
+    assert_equal(entry.attr.gid, core_says.attr.gid)
 
 
 def test_a_name_that_is_not_utf8_is_not_there() raises:

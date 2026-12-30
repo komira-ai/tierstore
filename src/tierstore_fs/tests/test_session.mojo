@@ -131,6 +131,28 @@ def test_a_first_request_that_is_not_a_readable_init_is_eio() raises:
     assert_equal(len(wire.messages()), 0)
 
 
+def test_an_init_whose_answer_is_not_taken_is_not_served() raises:
+    """An INIT read, whose answer the kernel's end no longer takes, fails
+    the start. Catches: a connection served with terms the kernel never
+    received."""
+    var wire = FakeKernel()
+    _ = wire.send(Opcode.INIT.code(), 0, _init(7, 45, _offer()))
+    wire.close_kernel()
+    with assert_raises(contains="not taken"):
+        _ = answer_init(wire.device, init_config())
+
+
+def test_the_session_s_answers_not_taken_change_nothing() raises:
+    """INIT once serving and DESTROY, answered on a descriptor that takes no
+    write, are let be: DESTROY still ends the reader. Catches: a reader that
+    fails, or serves on, when the kernel has gone."""
+    var shared = _shared("tsfs-route-dead")
+    var wire = FakeKernel()
+    var dead = ArcPointer(FuseDevice.from_fd(OwnedFd(Int32(-1))))
+    assert_false(route(shared, Span(wire.frame(Opcode.INIT.code(), 0, _init(7, 45, _offer()))), dead))
+    assert_true(route(shared, Span(wire.frame(Opcode.DESTROY.code(), 0, List[UInt8]())), dead))
+
+
 def test_a_connection_that_ends_before_init_is_not_served() raises:
     """A device that reads 0 before any INIT fails the start, as does one
     whose read fails. Catches: a start that waits for ever on an unmounted
@@ -249,6 +271,8 @@ def main() raises:
     test_a_newer_kernel_is_told_this_version_and_asked_again()
     test_a_kernel_older_than_7_23_is_eproto()
     test_a_first_request_that_is_not_a_readable_init_is_eio()
+    test_an_init_whose_answer_is_not_taken_is_not_served()
+    test_the_session_s_answers_not_taken_change_nothing()
     test_a_connection_that_ends_before_init_is_not_served()
     test_the_session_answers_its_own_opcodes()
     test_a_reader_serves_until_destroy_or_the_end_and_raises_a_failed_read()

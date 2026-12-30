@@ -9,7 +9,7 @@ from std.memory import ArcPointer
 from std.os.path import isdir
 from std.testing import assert_equal, assert_false, assert_raises, assert_true
 
-from fuse import FuseDevice, GetattrIn, InitFlags, InitIn, Mount, MountMethod, Mounter, Opcode
+from fuse import FuseDevice, GetattrIn, InitFlags, InitIn, Mount, MountMethod, Mounted, Mounter, Opcode
 from libc.owned_fd import OwnedFd
 from tierstore_config import Settings
 from tierstore_trees.testing import scratch, write_file
@@ -25,7 +25,7 @@ from tierstore_fs.serving import (
     serve_connection,
 )
 from tierstore_fs.session import ReaderEnd
-from tierstore_fs.testing import FakeKernel, FsServed, reply_of, sample_core
+from tierstore_fs.testing import FakeKernel, FsServed, own, reply_of, sample_core
 
 
 def _settings(owner: String, threads: UInt64) -> Settings:
@@ -108,23 +108,33 @@ def test_one_reader_needs_no_clone_and_a_clone_of_what_is_not_a_device_raises() 
 
 
 def test_a_connection_is_served_from_init_to_destroy() raises:
-    """`serve_connection` answers INIT, then its readers answer the requests
-    that follow and stop at DESTROY. Catches: requests read before INIT is
-    answered, or a reader buffer smaller than the terms' largest request."""
+    """`serve_connection` answers INIT, then its two readers (the device and
+    one more descriptor of it) answer the requests that follow and stop at a
+    DESTROY each. Catches: requests read before INIT is answered, or a
+    reader buffer smaller than the terms' largest request."""
     var wire = FakeKernel()
     _ = wire.send(Opcode.INIT.code(), 0, _init_frame_body())
     var asked = wire.send(Opcode.GETATTR.code(), 1, GetattrIn().encode())
     _ = wire.send(Opcode.DESTROY.code(), 0, List[UInt8]())
-    var readers = serve_connection(sample_core("tsfs-serve"), wire.device, List[ArcPointer[FuseDevice]]())
-    assert_equal(readers.count(), 1)
+    _ = wire.send(Opcode.DESTROY.code(), 0, List[UInt8]())
+    var more = List[ArcPointer[FuseDevice]]()
+    more.append(wire.another_device())
+    var readers = serve_connection(sample_core("tsfs-serve"), wire.device, more)
+    assert_equal(readers.count(), 2)
     var ends = readers.join()
-    assert_equal(len(ends), 1)
+    assert_equal(len(ends), 2)
     assert_true(ends[0] == ReaderEnd.DESTROYED)
+    assert_true(ends[1] == ReaderEnd.DESTROYED)
     var messages = wire.messages()
-    assert_equal(len(messages), 3)
+    assert_equal(len(messages), 4)
     assert_equal(reply_of(messages[0]).errno, 0)
-    assert_equal(reply_of(messages[1]).unique, asked)
-    assert_equal(reply_of(messages[1]).errno, 0)
+    var answered = 0
+    for i in range(1, len(messages)):
+        var reply = reply_of(messages[i])
+        assert_equal(reply.errno, 0)
+        if reply.unique == asked:
+            answered += 1
+    assert_equal(answered, 1)
 
 
 def _init_frame_body() -> List[UInt8]:
@@ -140,6 +150,12 @@ def _unmountable(root: String) -> Mount:
     return Mount(String(root, "/mnt"), MountMethod.FUSERMOUNT, nothing)
 
 
+def _mounted(wire: FakeKernel, root: String) raises -> Mounted:
+    """A mount just made whose connection is the fake kernel's (a copy of
+    its device's descriptor), and that cannot be unmounted."""
+    return Mounted(FuseDevice.from_fd(own(wire.device[].raw())), _unmountable(root))
+
+
 def test_a_mount_just_made_is_served_and_its_stop_raises_an_unmount_that_fails() raises:
     """`FsMount.serve` answers INIT on the new connection and starts its
     reader, which answers until DESTROY; a stop whose unmount fails raises
@@ -149,7 +165,7 @@ def test_a_mount_just_made_is_served_and_its_stop_raises_an_unmount_that_fails()
     _ = wire.send(Opcode.INIT.code(), 0, _init_frame_body())
     _ = wire.send(Opcode.DESTROY.code(), 0, List[UInt8]())
     var root = scratch("tsfs-serve-mount")
-    var served = FsServed.serve(_unmountable(root), wire.device, 1, String(root, "/no-fuse"), sample_core("tsfs-serve-mount-core"))
+    var served = FsServed.serve(_mounted(wire, root), 1, String(root, "/no-fuse"), sample_core("tsfs-serve-mount-core"))
     assert_equal(served.readers().count(), 1)
     with assert_raises():
         _ = served^.stop()
@@ -167,7 +183,7 @@ def test_a_mount_whose_readers_cannot_start_is_not_served() raises:
     _ = wire.send(Opcode.INIT.code(), 0, _init_frame_body())
     var root = scratch("tsfs-serve-fail")
     with assert_raises():
-        _ = FsServed.serve(_unmountable(root), wire.device, 2, String(root, "/no-fuse"), sample_core("tsfs-serve-fail-core"))
+        _ = FsServed.serve(_mounted(wire, root), 2, String(root, "/no-fuse"), sample_core("tsfs-serve-fail-core"))
     var buffer = List[UInt8](length=8192, fill=0)
     assert_true(wire.device[].read_frame(Span(buffer)) > 0)
 
