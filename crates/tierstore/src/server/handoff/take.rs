@@ -683,7 +683,8 @@ fn check_mount(
     (want.device)(fuse_fd.as_fd()).map_err(kinds)?;
     check_control(control_fd.as_fd())
         .map_err(HandoffError::io("checking the offered descriptors"))?;
-    // The kernel hands a descriptor over open on exec; these are closed on it, as the listening
+    // The kernel hands a descriptor over open on exec unless the read asks otherwise, which the
+    // read of `wire.rs` does on Linux only; these are closed on it everywhere, as the listening
     // sockets are.
     for fd in [&fuse_fd, &control_fd] {
         let marked = fcntl_setfd(fd, FdFlags::CLOEXEC).map_err(std::io::Error::from);
@@ -793,8 +794,8 @@ pub(super) fn adopt(
 }
 
 /// The listener of a descriptor that came on the control socket for `front`, which must be a
-/// listening socket. The kernel hands it over open on exec on macOS, and on Linux unless asked, so
-/// close-on-exec is set here, as `listen::bind` does.
+/// listening socket. The kernel hands it over open on exec on macOS, and on Linux unless asked
+/// (the read of `wire.rs` asks), so close-on-exec is set here too, as `listen::bind` does.
 fn listener_of(fd: OwnedFd, front: Front) -> std::io::Result<TcpListener> {
     check_listening(fd.as_fd(), &format!("the {} socket", front.name()))?;
     fcntl_setfd(&fd, FdFlags::CLOEXEC)?;

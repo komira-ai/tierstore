@@ -292,9 +292,19 @@ async fn abandoning_a_start_with_no_mount_does_nothing() {
 /// finds the lock held by another process does not take the mount over: the start fails saying
 /// so, the instance's control socket file stays, and the instance is not told `ready`, so it
 /// serves on. Catches a taker that serves a mount whose lock another process holds, which that
-/// process's discard may abort under it.
+/// process's discard may abort under it. Run alone in a child process
+/// ([`take_over_with_no_lock_offered`]): it finds the lock free once the taker is dropped, which
+/// only closes the lock's descriptor, and a process that another test of this binary starts holds
+/// a copy of every descriptor of the process between its fork and its exec.
+#[test]
+fn a_take_over_from_an_instance_with_no_lock_takes_the_lock_before_ready() {
+    crate::server::allocations_testing::alone(module_path!(), "take_over_with_no_lock_offered");
+}
+
+/// The body of [`a_take_over_from_an_instance_with_no_lock_takes_the_lock_before_ready`].
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_take_over_from_an_instance_with_no_lock_takes_the_lock_before_ready() {
+#[ignore = "it asserts the lock free once its descriptor is closed, so it runs alone in a process of its own, started by a_take_over_from_an_instance_with_no_lock_takes_the_lock_before_ready"]
+async fn take_over_with_no_lock_offered() {
     lockless_take_over("tsfs-one-no-lock-held", true).await;
     lockless_take_over("tsfs-one-no-lock-free", false).await;
 }
