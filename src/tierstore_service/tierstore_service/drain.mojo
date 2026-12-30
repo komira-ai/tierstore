@@ -21,10 +21,11 @@
 # its `_CLOSED` bit), so a request is either counted before the settle or
 # refused without touching the count: the drain never counts a refused one.
 #
-# The settle closes the listening sockets: a connection the kernel had
-# queued and nothing had accepted is reset. The Rust release's door first
-# accepts and serves those; that comes with the accept loop of the S3 front
-# (step T5), which this step does not have. `DrainRun` moves the phases on the times it is given, so a test
+# The settle closes the listening sockets (or, when the S3 front borrowed
+# them, leaves them for the front to close once its threads have ended:
+# listeners.mojo): a connection the kernel had queued and nothing had
+# accepted is reset. The Rust release's door first accepts and serves those;
+# it is not ported. `DrainRun` moves the phases on the times it is given, so a test
 # drives it with a manual clock and reads no time of its own.
 # =============================================================================
 

@@ -245,8 +245,8 @@ refuses them apart.
 
 ## Time limits
 
-Every step of `farm.yml`, `mac-check.yml` and `macos-farm.yml`, the three workflows that reach the
-build farm, has a `timeout-minutes` of its own, under its job's, so no step can hang the job to its
+Every step of `beta-front.yml`, `farm.yml`, `mac-check.yml` and `macos-farm.yml`, the workflows that
+reach the build farm, has a `timeout-minutes` of its own, under its job's, so no step can hang the job to its
 limit. The
 workflow lint holds it (`crates/xtask/tests/workflows/farm_steps.rs`): in any workflow with a step
 that uses farm-connect or buck2-farm or runs `cargo xtask mac-farm`, every job with steps has a
@@ -262,10 +262,17 @@ so its steps' bounds come from the same steps elsewhere: checkout and `rustup to
 0.2 minutes at most, `Compile xtask` (cold, no cache) 1.0 in `artifacts.yml`'s `version` job, and
 the farm step keeps its bound. `mac-check.yml` (the black-box tests of a release on the farm, the macOS build's and the
 examples' on a clean install, called by `release.yml`) has never run either: its steps reuse `farm.yml`'s bounds, and the test step's 90
-minutes is a bound chosen under the job's 120, not a measurement.
+minutes is a bound chosen under the job's 120, not a measurement. `beta-front.yml` (the beta check of
+the Mojo S3 front, on each push to main) is new: its steps reuse `farm.yml`'s bounds, and its test
+step's 90 minutes is a bound chosen under the job's 120, not a measurement.
 
 | workflow | step | longest green run | bound (minutes) |
 |---|---|---|---|
+| `beta-front.yml` (job 120) | checkout, `rustup toolchain install`, cache restore, Install Zig, komira's sources, Build assert_remote, `cargo xtask farm-check` | new | 10 |
+| | Install buck2 (builds xtask on a cache miss) | new | 20 |
+| | Connect to the farm | new | 30 |
+| | `buck2 test //src/tierstore_front:rust_conformance` through buck2-farm | new | 90 |
+| | Stop buck2 | new | 5 |
 | `farm.yml` (job 150) | checkout, `rustup toolchain install`, cache restore and save | 0.2 | 10 |
 | | Install buck2 (builds xtask on a cache miss) | 0.3 | 20 |
 | | Install Zig, komira's sources, Build assert_remote | new | 10 |

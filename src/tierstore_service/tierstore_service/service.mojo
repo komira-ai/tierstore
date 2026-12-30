@@ -22,7 +22,9 @@
 #
 # The drain (drain.mojo) is begun with `begin_drain` and moved on with
 # `drain_step`, or run to its end by `drain` on a clock: at the settle it
-# closes the listeners, and at its end it shuts the runtime down. The
+# closes the listeners (a front that borrowed their sockets with
+# `lend_sockets` closes them itself, with `close_listeners`, once its threads
+# have ended: listeners.mojo), and at its end it shuts the runtime down. The
 # shutdown waits for the job each I/O lane thread is running (a read or a
 # write in the kernel is not cut), so a drain cut at its deadline answers
 # once those jobs have returned; the Rust release, which ends its process
@@ -45,7 +47,7 @@ from async_rt.work_stealing.task_cell import StealableTask
 from byte_buffer.buffer_pool import BufferPool, PooledRegion
 from byte_buffer.shared_aligned_buffer import SharedAlignedBuffer
 from clock import Clock
-from tierstore_config import HostFacts, RunFlags, load_checked
+from tierstore_config import HostFacts, RunFlags, Settings, load_checked
 
 from .drain import DRAIN_ENDED, DRAIN_SETTLE, Admitted, Drained, DrainRun, RequestGate
 from .io_lane import IoLane
@@ -72,6 +74,7 @@ struct Service[T: StealableTask, J: BlockingJob](Movable):
     listeners and its drain."""
 
     var _runtime: WorkStealingRuntime[Self.T, Self.J]
+    var _settings: Settings
     var _sizes: LaneSizes
     var _notes: List[String]
     var _read_pool: BufferPool
@@ -87,6 +90,7 @@ struct Service[T: StealableTask, J: BlockingJob](Movable):
     def __init__(
         out self,
         var runtime: WorkStealingRuntime[Self.T, Self.J],
+        var settings: Settings,
         sizes: LaneSizes,
         var notes: List[String],
         var read_pool: BufferPool,
@@ -95,6 +99,7 @@ struct Service[T: StealableTask, J: BlockingJob](Movable):
         deadline_ms: UInt64,
     ):
         self._runtime = runtime^
+        self._settings = settings^
         self._sizes = sizes.copy()
         self._notes = notes^
         self._read_pool = read_pool^
@@ -104,6 +109,10 @@ struct Service[T: StealableTask, J: BlockingJob](Movable):
         self._deadline_ms = deadline_ms
         self._drain = None
         self._shut_down = False
+
+    def settings(self) -> Settings:
+        """The settings of the node file the service was started from."""
+        return self._settings.copy()
 
     def sizes(self) -> LaneSizes:
         """The sizes of the lanes and pools, set at start."""
@@ -117,6 +126,17 @@ struct Service[T: StealableTask, J: BlockingJob](Movable):
         """The addresses the S3 front listens on, none once the drain has
         settled."""
         return self._listeners.addresses()
+
+    def lend_sockets(mut self) -> List[Int32]:
+        """The descriptors of the S3 front's sockets, in the order of
+        `addresses`, for the front's threads to accept on. They stay open
+        through the settle of a drain until `close_listeners`."""
+        return self._listeners.lend()
+
+    def close_listeners(mut self):
+        """Closes the sockets of the S3 front: for a front that borrowed
+        them, once its threads have ended. A second call does nothing."""
+        self._listeners.close()
 
     def metrics(self) -> WorkStealingMetrics:
         """The runtime's counters: its tasks, and the I/O lane's threads and
@@ -163,7 +183,7 @@ struct Service[T: StealableTask, J: BlockingJob](Movable):
             raise Error("tierstore: no drain has begun")
         var moved = self._drain.value().step(now_ns)
         if moved == DRAIN_SETTLE:
-            self._listeners.close()
+            self._listeners.settle()
             moved = self._drain.value().step(now_ns)
         if moved != DRAIN_ENDED:
             return None
@@ -213,6 +233,7 @@ def start_service[
     )
     return Service[T, J](
         runtime^,
+        settings^,
         sizes,
         loaded.notes.copy(),
         read_pool^,

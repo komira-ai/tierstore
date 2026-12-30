@@ -1,3 +1,13 @@
 load("//:buildrules.bzl", "cargo_package")
+load("//:program.bzl", "program")
 
 cargo_package(path = ".")
+
+# The runner, one binary with RunInfo (program.bzl), for the beta check of the Mojo S3 front that runs it against
+# the front (//src/tierstore_front:rust_conformance).
+program(
+    name = "runner",
+    bins = ":bin",
+    main = "objstore-conformance",
+    visibility = ["PUBLIC"],
+)

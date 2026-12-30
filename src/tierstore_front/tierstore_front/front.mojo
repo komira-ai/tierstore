@@ -1,0 +1,292 @@
+# =============================================================================
+# front.mojo: the S3 front's threads, from the start to the end of a drain.
+#
+# `start_front` serves the sockets of a started service (tierstore_service's
+# `Service.lend_sockets`) from threads of its own, one for each upstream it
+# is given. A thread serves one socket (thread i serves socket i modulo the
+# sockets), with an http_server `HttpServer` and an epoll reactor of its own
+# over the socket it shares: the kernel hands each new connection to one of
+# the threads that wait on it. Each thread holds its own `FrontHandler` and
+# upstream, so the health of the endpoints is kept per thread and no lock
+# is taken on the way of a request. A thread serves the requests of its
+# connections one at a time, in turn.
+#
+# What the front reads of the node file:
+#   server.bucket, server.region     the bucket served and the signing region
+#   server.access_key_file           the key a request is signed with
+#   server.domains                   the virtual-host domains
+#   server.body_idle_timeout         the longest wait for a byte of a body
+#   server.header_timeout            the longest wait for a request's head
+#   server.max_connections           the connections open at once, in all:
+#                                    each thread takes its share, rounded up
+#   server.drain_deadline            how long a thread's open connections
+#                                    get to end, from the settle
+# A node file the front cannot serve as the Rust release would is refused
+# at the start, by name (`start_front`): `local_cache.write_through = false`,
+# given or left out (its default): a read cache, whose refusal of writes
+# (the Rust release's 501) comes with the cache. The keys the
+# front does not serve yet (server.read_only_key_files,
+# server.scoped_key_files, server.presign_key_files, server.gc_key_files)
+# are named in its `notes`.
+#
+# The drain: a thread polls its reactor at most `POLL_US` at a time, and
+# once the service has settled (its `RequestGate`) it stops accepting and
+# closes its idle connections (`begin_drain`); it ends when its connections
+# have (a busy one closes after its answer, and one still open at
+# server.drain_deadline is cut). `Front.join` waits for every thread, then
+# closes the sockets the front borrowed. `Front.stop` ends the threads at
+# their next poll, for a front whose service is not drained.
+# =============================================================================
+
+from std.memory import ArcPointer
+
+from async_rt.ops.waker_sink import NoopSink
+from async_rt.runtime.blocking_runtime import BlockingRuntime
+from async_rt.runtime.named_thread import NamedThread, ThreadBody
+from async_rt.work_stealing.blocking_pool import BlockingJob
+from async_rt.work_stealing.task_cell import StealableTask
+from atomic_alias import AtomicI64
+from aws_core import AwsClock
+from clock import Clock
+from containers.slab import Slab
+from http_core.transport.grpc_emit import NoopGrpcDispatch
+from http_server.conn_limits import ConnectionLimits
+from http_server.dispatch_streamed import serve_one_iteration_streamed
+from http_server.routing import Router
+from http_server.server import HttpServer
+from http_server.server_config import HttpServerConfig
+from objectstore import RefinedStore
+from s3_server import S3AccessKey, S3ServerConfig
+from tierstore_config import Settings
+from tierstore_config.keys import read_access_key
+from tierstore_service import RequestGate, SETTLED, Service, ServiceHost
+from tierstore_upstream import Upstream
+
+from .handler import FrontHandler
+from .store import FrontStore
+
+comptime POLL_US: Int32 = 20_000
+"""The longest a thread waits in one poll of its reactor, so it sees a
+settle or a stop within it."""
+comptime _NS_PER_MS: UInt64 = 1_000_000
+
+comptime _NOT_SERVED = "server.read_only_key_files server.scoped_key_files server.presign_key_files server.gc_key_files"
+
+
+@fieldwise_init
+struct FrontCounts(Copyable, Equatable, ImplicitlyCopyable, Movable, Writable):
+    """What the threads of a front did, in all: the requests s3_server
+    answered, and the polls whose reactor failed (each thread went on with
+    its next poll)."""
+
+    var answered: Int
+    var failed_polls: Int
+
+    def __eq__(self, other: Self) -> Bool:
+        return self.answered == other.answered and self.failed_polls == other.failed_polls
+
+    def __ne__(self, other: Self) -> Bool:
+        return not self == other
+
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write("answered ", self.answered, ", failed polls ", self.failed_polls)
+
+
+struct _Stop(Movable):
+    var word: AtomicI64
+
+    def __init__(out self):
+        self.word = AtomicI64(Int64(0))
+
+
+struct _FrontLoop[S: RefinedStore, C: Clock, K: AwsClock & Movable & Deinitable](ThreadBody):
+    """A thread of the front (module header)."""
+
+    var server: HttpServer[NoopGrpcDispatch]
+    var handler: FrontHandler[Self.S, Self.C, Self.K]
+    var gate: RequestGate
+    var stop: ArcPointer[_Stop]
+    var body_idle_ms: Int
+    var failed_polls: Int
+
+    def __init__(
+        out self,
+        var server: HttpServer[NoopGrpcDispatch],
+        var handler: FrontHandler[Self.S, Self.C, Self.K],
+        gate: RequestGate,
+        stop: ArcPointer[_Stop],
+        body_idle_ms: Int,
+    ):
+        self.server = server^
+        self.handler = handler^
+        self.gate = gate.copy()
+        self.stop = stop.copy()
+        self.body_idle_ms = body_idle_ms
+        self.failed_polls = 0
+
+    def run(mut self) raises:
+        var draining = False
+        while self.stop[].word.load() == Int64(0):
+            if not draining and self.gate.phase() == SETTLED:
+                self.server.begin_drain()
+                draining = True
+            if draining and self.server.is_drained():
+                return
+            try:
+                _ = serve_one_iteration_streamed[FrontHandler[Self.S, Self.C, Self.K], BlockingRuntime[NoopSink]](
+                    self.server, self.handler, POLL_US, self.body_idle_ms
+                )
+            except:
+                # http_server serves the rest of the poll's events on the next call.
+                self.failed_polls += 1
+            _ = self.handler.s3.store.run_pending()
+
+
+struct Front[S: RefinedStore, C: Clock, K: AwsClock & Movable & Deinitable](Movable):
+    """The running threads of an S3 front (module header)."""
+
+    var _threads: Slab[NamedThread[_FrontLoop[Self.S, Self.C, Self.K]]]
+    var _stop: ArcPointer[_Stop]
+    var _notes: List[String]
+
+    def __init__(
+        out self,
+        var threads: Slab[NamedThread[_FrontLoop[Self.S, Self.C, Self.K]]],
+        stop: ArcPointer[_Stop],
+        var notes: List[String],
+    ):
+        self._threads = threads^
+        self._stop = stop.copy()
+        self._notes = notes^
+
+    def threads(self) -> Int:
+        """The threads serving."""
+        return len(self._threads)
+
+    def notes(self) -> List[String]:
+        """The notes the start kept (`front_notes`): the keys of the node
+        file the front does not serve yet, as `front_notes` words them;
+        nothing in this package writes them out."""
+        return self._notes.copy()
+
+    def join[T: StealableTask, J: BlockingJob](var self, mut service: Service[T, J]) raises -> FrontCounts:
+        """Waits for every thread to end (after the service's settle, once
+        its connections have: module header), then closes the sockets the
+        front borrowed from `service`. A thread whose run raised is joined
+        with the others; the first such error is raised once the sockets
+        are closed."""
+        var counts = FrontCounts(0, 0)
+        var failure = Optional[String]()
+        while len(self._threads) > 0:
+            var thread = self._threads.take_at(len(self._threads) - 1)
+            try:
+                var loop = thread.join()
+                counts.answered += loop.handler.s3.requests
+                counts.failed_polls += loop.failed_polls
+            except e:
+                # Every thread is still joined and the sockets closed; the
+                # first failure is raised after.
+                if not failure:
+                    failure = Optional[String](String(e))
+        service.close_listeners()
+        if failure:
+            raise Error(failure.value())
+        return counts
+
+    def stop[T: StealableTask, J: BlockingJob](var self, mut service: Service[T, J]) raises -> FrontCounts:
+        """Ends every thread at its next poll, whatever the service's phase,
+        and joins them as `join` does."""
+        _ = self._stop[].word.fetch_add(Int64(1))
+        return self^.join(service)
+
+
+def _limits(settings: Settings, threads: Int) raises -> ConnectionLimits:
+    var limits = ConnectionLimits.none()
+    var most = Int(settings.number("server.max_connections"))
+    limits.max_connections = (most + threads - 1) // threads
+    limits.header_timeout_ns = settings.number("server.header_timeout") * _NS_PER_MS
+    limits.drain_timeout_ns = settings.number("server.drain_deadline") * _NS_PER_MS
+    return limits
+
+
+def front_config(settings: Settings, host: ServiceHost) raises -> S3ServerConfig:
+    """The s3_server configuration the front serves: the bucket, the region,
+    the access key and the virtual-host domains of the node file. Refuses a
+    node file the front cannot serve (module header)."""
+    if not settings.flag("local_cache.write_through"):
+        raise Error(
+            "local_cache.write_through = false: this release's S3 front passes every write through,"
+            " and a read cache's refusal of writes comes with the cache"
+        )
+    var key = read_access_key(
+        String("server.access_key_file"), settings.text("server.access_key_file"), host.facts
+    )
+    var keys = List[S3AccessKey]()
+    keys.append(S3AccessKey(key.id, key.secret))
+    return S3ServerConfig(
+        settings.text("server.region"),
+        settings.text("server.bucket"),
+        keys^,
+        virtual_host_domains=settings.list("server.domains"),
+    )
+
+
+def front_notes(settings: Settings) raises -> List[String]:
+    """A line for each key file of the node file the front does not serve."""
+    var notes = List[String]()
+    for name in String(_NOT_SERVED).split(" "):
+        var key = String(name)
+        if len(settings.list(key)) > 0:
+            notes.append(String("tierstore: ", key, " is not served by this release's S3 front; its keys are refused"))
+    return notes^
+
+
+def front_threads[T: StealableTask, J: BlockingJob](service: Service[T, J]) -> Int:
+    """The threads a front of `service` runs: one for each worker CPU, and
+    at least one for each socket."""
+    return max(service.sizes().workers, len(service.addresses()))
+
+
+def start_front[
+    T: StealableTask, J: BlockingJob, S: RefinedStore, C: Clock, K: AwsClock & Copyable & Movable & Deinitable
+](mut service: Service[T, J], var upstreams: Slab[Upstream[S, C]], clock: K, host: ServiceHost) raises -> Front[S, C, K]:
+    """Serves the sockets of `service` from a thread for each of `upstreams`,
+    signed requests checked against `clock` (module header). Refuses fewer
+    upstreams than sockets, and a node file the front cannot serve."""
+    var settings = service.settings()
+    var config = front_config(settings, host)
+    var notes = front_notes(settings)
+    var count = len(upstreams)
+    var sockets = len(service.addresses())
+    if sockets == 0 or count < sockets:
+        raise Error(String("start_front: ", count, " upstreams for ", sockets, " sockets; one thread serves each socket"))
+    var fds = service.lend_sockets()
+    var server_config = HttpServerConfig.default_ephemeral()
+    server_config.limits = _limits(settings, count)
+    var body_idle_ms = Int(settings.number("server.body_idle_timeout"))
+    var gate = service.gate()
+    var stop = ArcPointer[_Stop](_Stop())
+    var threads = Slab[NamedThread[_FrontLoop[S, C, K]]](capacity=count)
+    var index = 0
+    try:
+        while len(upstreams) > 0:
+            var upstream = upstreams.take_at(len(upstreams) - 1)
+            var server = HttpServer.from_listening_fd(
+                config=server_config, router=Router(), listen_fd=fds[index % len(fds)]
+            )
+            var handler = FrontHandler[S, C, K](config.copy(), FrontStore[S, C](upstream^), clock.copy(), gate)
+            var body = _FrontLoop[S, C, K](server^, handler^, gate, stop, body_idle_ms)
+            threads.append(NamedThread[_FrontLoop[S, C, K]](String("s3-front-", index), body^))
+            index += 1
+    except e:
+        # The threads started end at their next poll, and are joined before
+        # the start's error is raised, so none polls a socket after it.
+        _ = stop[].word.fetch_add(Int64(1))
+        while len(threads) > 0:
+            var thread = threads.take_at(len(threads) - 1)
+            try:
+                _ = thread.join()
+            except:
+                pass  # the start's own error is the one raised
+        raise e^
+    return Front[S, C, K](threads^, stop, notes^)
