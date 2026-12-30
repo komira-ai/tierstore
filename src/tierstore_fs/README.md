@@ -126,6 +126,45 @@ assert_equal(String(ends[0]), "destroyed")
 assert_equal(len(wire.messages()), 3)
 ```
 
+`ConnectionEnd` is how a connection is ended when one of its readers cannot
+be started: `end` makes every read of its descriptors return, so the readers
+started can be joined before the failure is raised. `MountEnd` ends a mount
+(the one `FsMount.serve` just made) by unmounting it, or else by aborting
+its connection; it raises both failures when neither works, as here, where
+there is no unmount helper and no connection. Passed to `serve_connection`, it
+is used only if a reader fails to start: here the one reader starts, and the
+mount is left as it is:
+
+<!-- mojo-hidden
+from std.testing import assert_raises, assert_true
+from tierstore_trees.testing import scratch
+-->
+```mojo
+from std.memory import ArcPointer
+from fuse import FuseDevice, InitFlags, InitIn, Mount, MountMethod, Mounter, Opcode
+from tierstore_trees import VirtualTicks
+from tierstore_trees.fs_testing import PackFiles
+from tierstore_fs import MountEnd, ReaderEnd, Readers, init_config, serve_connection
+from tierstore_fs.testing import FakeKernel, sample_core
+
+var root = scratch("readme-mount-end")
+var tools = Mounter(
+    device=String(root, "/no-fuse"), fusermount=String(root, "/no-helper"), connections=String(root, "/none")
+)
+var mount = Mount(String(root, "/mnt"), MountMethod.FUSERMOUNT, tools)
+var wire = FakeKernel()
+var offer = init_config().kind.required().union(InitFlags.INIT_EXT)
+_ = wire.send(Opcode.INIT.code(), 0, InitIn(major=7, minor=45, flags=offer.low(), flags2=offer.high()).encode())
+_ = wire.send(Opcode.DESTROY.code(), 0, List[UInt8]())
+var readers: Readers[PackFiles, VirtualTicks] = serve_connection(
+    sample_core("readme-mount-end-core"), wire.device, List[ArcPointer[FuseDevice]](), MountEnd(mount.copy())
+)
+assert_true(readers.join()[0] == ReaderEnd.DESTROYED)
+var end = MountEnd(mount.copy())
+with assert_raises(contains="tierstore fs: the connection was not ended: the unmount: "):
+    end.end()
+```
+
 `FsSettings` reads the fs interface of a node file. `mount_options` asks for
 `allow_other` only when `lets_others_in` says the jobs run as another user.
 `FsMount.start` makes the mount point, mounts and serves the mount, and
