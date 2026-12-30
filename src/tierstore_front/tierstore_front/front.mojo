@@ -21,6 +21,8 @@
 #                                    each thread takes its share, rounded up
 #   server.drain_deadline            how long a thread's open connections
 #                                    get to end, from the settle
+#   server.accept_pause              how long a thread waits after a poll
+#                                    that failed
 # A node file the front cannot serve as the Rust release would is refused
 # at the start, by name (`start_front`): `local_cache.write_through = false`,
 # given or left out (its default): a read cache, whose refusal of writes
@@ -28,6 +30,25 @@
 # front does not serve yet (server.read_only_key_files,
 # server.scoped_key_files, server.presign_key_files, server.gc_key_files)
 # are named in its `notes`.
+#
+# A poll that fails (http_server's reactor: the poll itself, or the
+# registration of an accepted connection) is logged as a warning and
+# counted (`FrontCounts.failed_polls`), and the thread waits
+# server.accept_pause before its next poll, as the Rust release's accept
+# loop waits after an accept that failed (`pause_after` in
+# crates/tierstore/src/server/mod.rs): a reactor that fails on every poll
+# costs a poll and a log line per pause, not a core. The wait is taken in
+# slices of at most `POLL_US`, so a settle or a stop ends it within one
+# (`_serve_polls`).
+#
+# The sockets: the service owns them (tierstore_service's `Listeners`) and
+# lends their descriptors (`Service.lend_sockets`); each thread's
+# `HttpServer.from_listening_fd` wraps a descriptor in a listener that does
+# not own it (`owns_fd=False`): dropping the server, or a construction that
+# raised, deregisters it from that thread's reactor and never closes it.
+# The service's `close_listeners` closes each socket, once, after every
+# thread has ended (`Front.join`), or after a start that failed
+# (`start_front` raises once its threads are joined).
 #
 # The drain: a thread polls its reactor at most `POLL_US` at a time, and
 # once the service has settled (its `RequestGate`) it stops accepting and
@@ -39,6 +60,10 @@
 # =============================================================================
 
 from std.memory import ArcPointer
+from std.time import sleep
+
+import log as log
+from log import ArgStr
 
 from async_rt.ops.waker_sink import NoopSink
 from async_rt.runtime.blocking_runtime import BlockingRuntime
@@ -69,6 +94,9 @@ comptime POLL_US: Int32 = 20_000
 """The longest a thread waits in one poll of its reactor, so it sees a
 settle or a stop within it."""
 comptime _NS_PER_MS: UInt64 = 1_000_000
+comptime _POLL_MS = Int(POLL_US) // 1_000
+"""`POLL_US` in milliseconds: the longest slice of a pause after a failed
+poll."""
 
 comptime _NOT_SERVED = "server.read_only_key_files server.scoped_key_files server.presign_key_files server.gc_key_files"
 
@@ -76,8 +104,8 @@ comptime _NOT_SERVED = "server.read_only_key_files server.scoped_key_files serve
 @fieldwise_init
 struct FrontCounts(Copyable, Equatable, ImplicitlyCopyable, Movable, Writable):
     """What the threads of a front did, in all: the requests s3_server
-    answered, and the polls whose reactor failed (each thread went on with
-    its next poll)."""
+    answered, and the polls whose reactor failed (each logged, and followed
+    by a pause of server.accept_pause before the thread's next poll)."""
 
     var answered: Int
     var failed_polls: Int
@@ -99,47 +127,126 @@ struct _Stop(Movable):
         self.word = AtomicI64(Int64(0))
 
 
-struct _FrontLoop[S: RefinedStore, C: Clock, K: AwsClock & Movable & Deinitable](ThreadBody):
-    """A thread of the front (module header)."""
+trait _Polls(Movable):
+    """What a thread of the front drives, a poll at a time (`_serve_polls`):
+    its HTTP server and handler (`_Served`) in the front, a fake in a test."""
+
+    def poll(mut self) raises:
+        """One poll of the reactor, with the events it reported served;
+        raises when the reactor fails."""
+        ...
+
+    def begin_drain(mut self):
+        """Stops taking connections and closes the idle ones."""
+        ...
+
+    def is_drained(self) -> Bool:
+        """Whether every connection has ended, after `begin_drain`."""
+        ...
+
+    def pause(mut self, ms: Int):
+        """Waits `ms` milliseconds, a slice of the pause after a failed
+        poll."""
+        ...
+
+
+def _serve_polls[P: _Polls](mut polls: P, gate: RequestGate, stop: ArcPointer[_Stop], pause_ms: Int) -> Int:
+    """Polls `polls` until `stop` is set, or, once `gate` has settled and
+    `polls` has begun its drain, until it is drained (module header). After
+    a poll that failed, logs it and waits `pause_ms` before the next, in
+    slices of at most `_POLL_MS`, and gives up the rest of the wait at a
+    settle or a stop. Returns the polls that failed."""
+    var draining = False
+    var failed = 0
+    var owed_ms = 0
+    while stop[].word.load() == Int64(0):
+        if not draining and gate.phase() == SETTLED:
+            polls.begin_drain()
+            draining = True
+            owed_ms = 0
+        if draining and polls.is_drained():
+            return failed
+        if owed_ms > 0:
+            var slice = min(owed_ms, _POLL_MS)
+            polls.pause(slice)
+            owed_ms -= slice
+            continue
+        try:
+            polls.poll()
+        except e:
+            # http_server serves the rest of the poll's events on the next
+            # call; the pause keeps a reactor that fails on every call from
+            # taking the core.
+            failed += 1
+            log.warn["tierstore: s3 front: poll: {}", "tierstore_front"](ArgStr(String(e)))
+            owed_ms = pause_ms
+    return failed
+
+
+struct _Served[S: RefinedStore, C: Clock, K: AwsClock & Movable & Deinitable](_Polls):
+    """The HTTP server and the handler of a thread of the front."""
 
     var server: HttpServer[NoopGrpcDispatch]
     var handler: FrontHandler[Self.S, Self.C, Self.K]
-    var gate: RequestGate
-    var stop: ArcPointer[_Stop]
     var body_idle_ms: Int
-    var failed_polls: Int
 
     def __init__(
         out self,
         var server: HttpServer[NoopGrpcDispatch],
         var handler: FrontHandler[Self.S, Self.C, Self.K],
-        gate: RequestGate,
-        stop: ArcPointer[_Stop],
         body_idle_ms: Int,
     ):
         self.server = server^
         self.handler = handler^
+        self.body_idle_ms = body_idle_ms
+
+    def poll(mut self) raises:
+        var failure = Optional[String]()
+        try:
+            _ = serve_one_iteration_streamed[FrontHandler[Self.S, Self.C, Self.K], BlockingRuntime[NoopSink]](
+                self.server, self.handler, POLL_US, self.body_idle_ms
+            )
+        except e:
+            failure = Optional[String](String(e))
+        # The store's pending work runs after every poll, one that failed too.
+        _ = self.handler.s3.store.run_pending()
+        if failure:
+            raise Error(failure.value())
+
+    def begin_drain(mut self):
+        self.server.begin_drain()
+
+    def is_drained(self) -> Bool:
+        return self.server.is_drained()
+
+    def pause(mut self, ms: Int):
+        sleep(Float64(ms) / 1000.0)
+
+
+struct _FrontLoop[S: RefinedStore, C: Clock, K: AwsClock & Movable & Deinitable](ThreadBody):
+    """A thread of the front (module header)."""
+
+    var served: _Served[Self.S, Self.C, Self.K]
+    var gate: RequestGate
+    var stop: ArcPointer[_Stop]
+    var pause_ms: Int
+    var failed_polls: Int
+
+    def __init__(
+        out self,
+        var served: _Served[Self.S, Self.C, Self.K],
+        gate: RequestGate,
+        stop: ArcPointer[_Stop],
+        pause_ms: Int,
+    ):
+        self.served = served^
         self.gate = gate.copy()
         self.stop = stop.copy()
-        self.body_idle_ms = body_idle_ms
+        self.pause_ms = pause_ms
         self.failed_polls = 0
 
     def run(mut self) raises:
-        var draining = False
-        while self.stop[].word.load() == Int64(0):
-            if not draining and self.gate.phase() == SETTLED:
-                self.server.begin_drain()
-                draining = True
-            if draining and self.server.is_drained():
-                return
-            try:
-                _ = serve_one_iteration_streamed[FrontHandler[Self.S, Self.C, Self.K], BlockingRuntime[NoopSink]](
-                    self.server, self.handler, POLL_US, self.body_idle_ms
-                )
-            except:
-                # http_server serves the rest of the poll's events on the next call.
-                self.failed_polls += 1
-            _ = self.handler.s3.store.run_pending()
+        self.failed_polls = _serve_polls(self.served, self.gate, self.stop, self.pause_ms)
 
 
 struct Front[S: RefinedStore, C: Clock, K: AwsClock & Movable & Deinitable](Movable):
@@ -181,7 +288,7 @@ struct Front[S: RefinedStore, C: Clock, K: AwsClock & Movable & Deinitable](Mova
             var thread = self._threads.take_at(len(self._threads) - 1)
             try:
                 var loop = thread.join()
-                counts.answered += loop.handler.s3.requests
+                counts.answered += loop.served.handler.s3.requests
                 counts.failed_polls += loop.failed_polls
             except e:
                 # Every thread is still joined and the sockets closed; the
@@ -264,6 +371,7 @@ def start_front[
     var server_config = HttpServerConfig.default_ephemeral()
     server_config.limits = _limits(settings, count)
     var body_idle_ms = Int(settings.number("server.body_idle_timeout"))
+    var pause_ms = Int(settings.number("server.accept_pause"))
     var gate = service.gate()
     var stop = ArcPointer[_Stop](_Stop())
     var threads = Slab[NamedThread[_FrontLoop[S, C, K]]](capacity=count)
@@ -271,11 +379,15 @@ def start_front[
     try:
         while len(upstreams) > 0:
             var upstream = upstreams.take_at(len(upstreams) - 1)
+            # The descriptor stays the service's: the server's listener does
+            # not own it, and closes it neither when the server drops nor when
+            # this raises (module header); `close_listeners` closes it once.
             var server = HttpServer.from_listening_fd(
                 config=server_config, router=Router(), listen_fd=fds[index % len(fds)]
             )
             var handler = FrontHandler[S, C, K](config.copy(), FrontStore[S, C](upstream^), clock.copy(), gate)
-            var body = _FrontLoop[S, C, K](server^, handler^, gate, stop, body_idle_ms)
+            var served = _Served[S, C, K](server^, handler^, body_idle_ms)
+            var body = _FrontLoop[S, C, K](served^, gate, stop, pause_ms)
             threads.append(NamedThread[_FrontLoop[S, C, K]](String("s3-front-", index), body^))
             index += 1
     except e:

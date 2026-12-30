@@ -19,10 +19,14 @@ started service (`tierstore_service`). Every request passes through to the upstr
   (`front_threads`: one for each worker CPU, at least one for each socket); each thread has its own HTTP server,
   reactor and upstream. It reads the node file's `server.bucket`, `server.region`, `server.access_key_file`,
   `server.domains`, `server.body_idle_timeout`, `server.header_timeout`, `server.max_connections` (shared among
-  the threads) and `server.drain_deadline`. It refuses a node with `local_cache.write_through = false`, given or
+  the threads), `server.drain_deadline` and `server.accept_pause`. It refuses a node with `local_cache.write_through = false`, given or
   left out (its default): a read cache, whose refusal of writes comes with the cache; and names in its `notes` the key files it does not serve yet
   (`server.read_only_key_files`, `server.scoped_key_files`, `server.presign_key_files`, `server.gc_key_files`),
   whose keys are refused.
+- A poll of a thread's reactor that fails is logged as a warning and counted (`FrontCounts.failed_polls`), and the
+  thread waits `server.accept_pause` before its next poll, as the Rust release's accept loop waits after an accept
+  that failed; a settle or a stop ends the wait. The threads borrow the service's sockets and never close them: the
+  service closes each once, at `close_listeners`, after the threads have ended or after a start that failed.
 - Once the service settles, each thread stops taking connections, closes its idle ones and ends when its
   connections have (a busy one closes after its answer; one open at `server.drain_deadline` is cut).
   `Front.join(service)` waits for every thread, then closes the sockets; until then they stay open. A request that
