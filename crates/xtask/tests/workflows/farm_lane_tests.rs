@@ -2,16 +2,18 @@
 //! `id-token: write` on a pull request, and only under its exact `if:`; farm-connect pinned by
 //! commit in that file alone, with exactly the variables it is given; the triggers, the runner,
 //! the rights, and the build through komira's buck2-farm action after farm-connect and the farm
-//! check, with the tool built from komira's sources at the actions' one commit; and the four steps
-//! after it that offer the regenerated buildrules tables of a failed build. Each rule is shown
+//! check, with the tool built from komira's sources at the actions' one commit; the four steps
+//! after it that offer the regenerated buildrules tables of a failed build; and the test of the
+//! Mojo mount targets after a build that passed. Each rule is shown
 //! to refuse its defect by putting it into the committed workflow and reading the exact problems
 //! the lint reports.
 
 use super::farm_lane::{
-    BUCK2_FARM, BUILD_INPUTS, CHECK_RUN, CONNECT_INPUTS, FARM_CONNECT, FILE, JOB_IF, OFFER_IF,
-    OFFER_INPUTS, OFFER_ORDER_PROBLEM, ON_PROBLEM, RUNNER, SUMMARY_IF, SUMMARY_RUN,
-    SUMMARY_TOOL_ID, SUMMARY_TOOL_IF, SUMMARY_TOOL_INPUTS, SYNC_ID, SYNC_IF, SYNC_INPUTS, TOOL_RUN,
-    UPLOAD, unversioned_pin_allowed,
+    BUCK2_FARM, BUILD_INPUTS, CHECK_RUN, CONNECT_INPUTS, FARM_CONNECT, FILE, JOB_IF,
+    MOUNT_TESTS_ID, MOUNT_TESTS_INPUTS, MOUNT_TESTS_ORDER_PROBLEM, OFFER_IF, OFFER_INPUTS,
+    OFFER_ORDER_PROBLEM, ON_PROBLEM, RUNNER, SUMMARY_IF, SUMMARY_RUN, SUMMARY_TOOL_ID,
+    SUMMARY_TOOL_IF, SUMMARY_TOOL_INPUTS, SYNC_ID, SYNC_IF, SYNC_INPUTS, TOOL_RUN, UPLOAD,
+    unversioned_pin_allowed,
 };
 use super::lint::lint;
 use super::text_of;
@@ -144,8 +146,8 @@ fn the_token_in_another_job_or_another_workflow_is_refused() {
     let line = line_of(FARM_CONNECT);
     assert_eq!(
         lines_of(BUCK2_FARM).len(),
-        3,
-        "the build and the two steps of the sync patch"
+        4,
+        "the build, the two steps of the sync patch and the test of the mount targets"
     );
     assert_eq!(
         lint("ci.yml", &committed()),
@@ -480,7 +482,7 @@ fn offer_steps() -> [String; 6] {
         at("      - name: Offer the patch"),
         at("      - name: Build buildrules' sync_patch tool"),
         at("      - name: Say what the patch is"),
-        at("      # The daemon outlives the build"),
+        at(MOUNT_TESTS_STEP),
     ];
     assert!(
         cuts.windows(2).all(|p| p[0] < p[1]),
@@ -638,5 +640,77 @@ fn the_steps_of_the_patch_follow_the_build_in_their_order() {
     assert_eq!(
         lint(FILE, &format!("{early}{after}")),
         [OFFER_ORDER_PROBLEM]
+    );
+}
+
+/// The first line of the comment of the step that tests the mount targets, where it starts.
+const MOUNT_TESTS_STEP: &str = "      # After a build that passed, the two Mojo test targets";
+
+/// The problem of a job with no step that tests the mount targets as it must.
+fn no_mount_tests() -> String {
+    format!(
+        "job build: no step `id: {MOUNT_TESTS_ID}` uses buck2-farm with no `if:` and the `with:` {MOUNT_TESTS_INPUTS:?}"
+    )
+}
+
+/// The committed farm.yml cut at its step that tests the mount targets: what comes before it,
+/// the step (with its comment), and what comes after it.
+fn mount_tests_step() -> [String; 3] {
+    let text = committed();
+    let start = text
+        .find(MOUNT_TESTS_STEP)
+        .expect("the step is in farm.yml");
+    let end = text
+        .find("      # The daemon outlives the build")
+        .expect("the stop of buck2 is in farm.yml");
+    assert!(start < end, "the step before the stop of buck2");
+    [
+        text[..start].to_owned(),
+        text[start..end].to_owned(),
+        text[end..].to_owned(),
+    ]
+}
+
+#[test]
+fn the_mount_targets_are_tested_on_the_farm_after_a_build_that_passed() {
+    // Catches: one of the two targets dropped, the step run under an `if:` (after a failed build,
+    // or never), an input missing, the step's id changed (it would count as a second build) or
+    // the step dropped, each of which leaves a regression of the mount's stop or bind red nowhere.
+    let args = "          args: test //src/tierstore_trees:mount_waits_integration //src/tierstore_trees:mount_bind_integration\n";
+    let remote = "          assert-remote: ${{ runner.temp }}/bin/assert_remote\n";
+    for (from, to) in [
+        (
+            args.to_owned(),
+            "          args: test //src/tierstore_trees:mount_waits_integration\n".to_owned(),
+        ),
+        (
+            format!("        id: {MOUNT_TESTS_ID}\n"),
+            format!("        id: {MOUNT_TESTS_ID}\n        if: always()\n"),
+        ),
+        (format!("{args}{remote}"), args.to_owned()),
+    ] {
+        assert_eq!(problems_with(&from, &to), [no_mount_tests()], "{to}");
+    }
+    assert_eq!(
+        problems_with(
+            &format!("        id: {MOUNT_TESTS_ID}\n"),
+            "        id: mount_tests\n"
+        ),
+        [second_build(), no_mount_tests()]
+    );
+    let [before, _, after] = mount_tests_step();
+    assert_eq!(lint(FILE, &format!("{before}{after}")), [no_mount_tests()]);
+}
+
+#[test]
+fn the_test_of_the_mount_targets_follows_the_build() {
+    // Catches: the step moved before the build, where a build that failed would not stop it and
+    // a red test would hide the build's own result.
+    let [before, step, after] = mount_tests_step();
+    assert_eq!(before.matches(BUILD_STEP).count(), 1, "the build step once");
+    let early = before.replace(BUILD_STEP, &format!("{step}{BUILD_STEP}"));
+    assert_eq!(
+        lint(FILE, &format!("{early}{after}")),
+        [MOUNT_TESTS_ORDER_PROBLEM]
     );
 }

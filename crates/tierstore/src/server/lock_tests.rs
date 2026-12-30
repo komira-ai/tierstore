@@ -120,9 +120,19 @@ fn a_lock_path_is_an_absolute_path_that_names_a_file() {
 /// Asserts that a copy of a held lock's descriptor holds the same lock: with the holder dropped
 /// disarmed (it closes, it does not unlock) a third try still finds the lock held while the copy
 /// is open, and takes it once the copy is closed too. It would catch a hand-over in which the
-/// process that gave the lock unlocks it on its way out, under its successor.
+/// process that gave the lock unlocks it on its way out, under its successor. Run alone in a
+/// child process ([`shared_lock_outlives_its_holder`]): a process that another test of this
+/// binary starts holds a copy of every descriptor of the process between its fork and its exec,
+/// and with it a lock that is only closed.
 #[test]
 fn a_shared_lock_outlives_its_disarmed_holder_and_ends_with_the_last_descriptor() {
+    crate::server::allocations_testing::alone(module_path!(), "shared_lock_outlives_its_holder");
+}
+
+/// The body of [`a_shared_lock_outlives_its_disarmed_holder_and_ends_with_the_last_descriptor`].
+#[test]
+#[ignore = "it asserts the lock free once its last descriptor is closed, so it runs alone in a process of its own, started by a_shared_lock_outlives_its_disarmed_holder_and_ends_with_the_last_descriptor"]
+fn shared_lock_outlives_its_holder() {
     let dir = TestDir::under(std::env::temp_dir(), "tierstore-lock-shared");
     let path = dir.path().join("instance.lock");
     let mut first = try_take(&path).unwrap().unwrap();

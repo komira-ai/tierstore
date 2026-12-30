@@ -5,7 +5,8 @@ load("//:skill_in_dist.bzl", "skill_in_dist")
 
 # What this package reads beyond src/, tests/ and build.rs, which a Buck2 action sees only when
 # declared (a unit sees its own src/, tests/ or build.rs alone). The library's tests include the
-# stored-format fixtures of tests/ and read the crate's docs, the sidebar of docs.toml, site/ (which they
+# stored-format fixtures of tests/ and the sections of the command reference in
+# tests/command_reference.md, and read the crate's docs, the sidebar of docs.toml, site/ (which they
 # hold to having no TypeScript file), the example files the docs link to, the
 # repository's README, the handover design, the packaging and the mount provider's `.proto` they are held to, and the skill's text
 # and the example files it links (skills/, config-examples/), and include the farm's
@@ -20,6 +21,7 @@ cargo_package(
         "examples",
         "site",
         "skills",
+        "tests/command_reference.md",
         "tests/live_configs",
         "tests/stored_formats/fixtures",
         "//:README.md",
@@ -33,6 +35,14 @@ cargo_package(
 export_file(
     name = "docs/cookbook",
     src = "docs/cookbook",
+    mode = "reference",
+    visibility = ["PUBLIC"],
+)
+
+# Read by a test of a Mojo package of src/ (src/tierstore_service's test_metricz.mojo, its BUCK file's `test_data`).
+export_file(
+    name = "docs/metrics.md",
+    src = "docs/metrics.md",
     mode = "reference",
     visibility = ["PUBLIC"],
 )
@@ -61,6 +71,15 @@ export_file(
 export_file(
     name = "src/server/provider/check",
     src = "src/server/provider/check",
+    mode = "reference",
+    visibility = ["PUBLIC"],
+)
+
+# Read by the tests of the verbs of the Mojo packages of src/ (their BUCK files' `test_data`), which hold the help each
+# verb prints to its section, as the library's test `reference_tests.rs` holds the Rust verbs' help.
+export_file(
+    name = "tests/command_reference.md",
+    src = "tests/command_reference.md",
     mode = "reference",
     visibility = ["PUBLIC"],
 )

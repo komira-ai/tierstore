@@ -38,6 +38,7 @@ mod holes_tests;
 mod idle_tests;
 mod kept_tests;
 mod let_go_tests;
+mod opening_tests;
 mod overlap_tests;
 mod pooled_tests;
 mod read_tests;

@@ -1,0 +1,131 @@
+# =============================================================================
+# handler.mojo: one request of the S3 front.
+#
+# `FrontHandler[S, C, K]` is the http_server dispatcher of a thread of the
+# front. Each request is:
+#
+# 1. counted through the service's `RequestGate` (tierstore_service) until
+#    its answer is made, so a drain waits for it. A request that comes after
+#    the settle, before its thread has seen the settle and stopped taking
+#    connections (front.mojo), is served all the same and not counted, as
+#    the Rust release's door serves the connections queued at the settle;
+# 2. answered with the page of `/metricz` (tierstore_service's `Metricz`,
+#    which the thread holds) when it is a GET or a HEAD of the path
+#    `/metricz` on a host that is not a bucket's, as the Rust release
+#    answers that probe (crates/tierstore/src/server/mod.rs, `probe`): not
+#    signed, 200, `text/plain`, and for a HEAD the length of the page and no
+#    body. On a bucket's virtual host (`server.domains`) the path is a key,
+#    and any other method or path goes on as an S3 request;
+# 3. given its length: the length of its body's data, as its head states it
+#    (`x-amz-decoded-content-length` for an aws-chunked body, else
+#    `Content-Length`), is declared to the front's store, which a write
+#    takes (store.mojo); s3_server checks the body against those headers;
+# 4. answered by komira's `S3Handler` over the front's store.
+# =============================================================================
+
+from async_rt.reactor.reactor import Reactor
+from async_rt.runtime.runtime_trait import Runtime
+from aws_core import AwsClock
+from clock import Clock
+from http_core.codec.types import HTTP_METHOD_GET, HTTP_METHOD_HEAD, HttpRequest, HttpResponse
+from http_server.dispatch_streamed import StreamedRequestDispatcher
+from http_server.request_body import RequestBodyReader
+from objectstore import RefinedStore
+from s3_server import S3Handler, S3ServerConfig
+from s3_server.body import drain
+from s3_server.request import TARGET_ROOT, resolve_target
+from tierstore_service import Metricz, RequestGate
+
+from .store import FrontStore, NONE_DECLARED
+
+comptime METRICZ_PATH = "/metricz"
+"""The path of the page of the metric families."""
+comptime _DRAIN_BYTES = 1 << 20
+"""The most bytes of a probe's body read and dropped before its answer, as
+s3_server drains the body of a request it refuses unread."""
+
+
+def declared_length(req: HttpRequest) -> Int64:
+    """The length of the data of `req`'s body as its head states it, or
+    `NONE_DECLARED` when it states none or one that is not a length."""
+    var decoded = Optional[String]()
+    var plain = Optional[String]()
+    for kv in req.headers.items():
+        var name = kv.key.lower()
+        if name == "x-amz-decoded-content-length":
+            decoded = Optional[String](kv.value)
+        elif name == "content-length":
+            plain = Optional[String](kv.value)
+    var text = decoded.value() if decoded else (plain.value() if plain else String(""))
+    if text.byte_length() == 0 or text.byte_length() > 18:
+        return NONE_DECLARED
+    var n: Int64 = 0
+    for b in text.as_bytes():
+        if b < UInt8(ord("0")) or b > UInt8(ord("9")):
+            return NONE_DECLARED
+        n = n * 10 + Int64(b - UInt8(ord("0")))
+    return n
+
+
+def is_metricz(req: HttpRequest, domains: List[String]) raises -> Bool:
+    """Whether `req` is the probe of `/metricz` (module header): a GET or a
+    HEAD of that path, its query aside, on a host that is not a bucket's
+    virtual host under one of `domains`."""
+    var method = req.method.code
+    if method != HTTP_METHOD_GET and method != HTTP_METHOD_HEAD:
+        return False
+    if req.path != METRICZ_PATH:
+        return False
+    var host = String()
+    for kv in req.headers.items():
+        if kv.key.lower() == "host":
+            host = kv.value.copy()
+    return resolve_target(String("/"), host, domains).kind == TARGET_ROOT
+
+
+def metricz_answer(var page: String, head: Bool) -> HttpResponse:
+    """The answer to the probe: 200, `text/plain`, the page as its body, or
+    for a HEAD its length and no body (http_server sends whatever body it is
+    given, even to a HEAD)."""
+    var answer = HttpResponse.ok(page^)
+    if head:
+        answer.body = List[UInt8]()
+    return answer^
+
+
+struct FrontHandler[S: RefinedStore, C: Clock, K: AwsClock & Movable & Deinitable](StreamedRequestDispatcher):
+    """A request of the front: counted by the gate, its length declared, and
+    answered by s3_server over the front's store (module header)."""
+
+    var s3: S3Handler[FrontStore[Self.S, Self.C], Self.K]
+    var gate: RequestGate
+    var page: Metricz
+    var domains: List[String]
+
+    def __init__(
+        out self,
+        var config: S3ServerConfig,
+        var store: FrontStore[Self.S, Self.C],
+        var clock: Self.K,
+        gate: RequestGate,
+        var page: Metricz,
+    ):
+        self.domains = config.virtual_host_domains.copy()
+        self.s3 = S3Handler[FrontStore[Self.S, Self.C], Self.K](config^, store^, clock^)
+        self.gate = gate.copy()
+        self.page = page^
+
+    def dispatch_streamed[
+        RT: Runtime
+    ](mut self, mut reactor: Reactor[RT.Sink], var req: HttpRequest, mut body: RequestBodyReader) raises -> HttpResponse:
+        var admitted = self.gate.admit()
+        if is_metricz(req, self.domains):
+            drain(body, _DRAIN_BYTES)
+            var probe = metricz_answer(self.page.render(), req.method.code == HTTP_METHOD_HEAD)
+            _ = admitted^
+            return probe^
+        self.s3.store.declare(declared_length(req))
+        var answer = self.s3.dispatch_streamed[RT](reactor, req^, body)
+        self.s3.store.declare(NONE_DECLARED)
+        _ = admitted^
+        return answer^

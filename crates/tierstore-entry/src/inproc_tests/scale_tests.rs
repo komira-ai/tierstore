@@ -118,11 +118,12 @@ fn at_20k_entries_each_step_takes_the_map_lock_a_bounded_number_of_times_with_no
             drop(s.open(&spec(&name(i), MIB)).unwrap());
         }
     });
-    // Each open of a cleanly closed entry: one hold of the lock, its journal's open (one sync of
-    // its directory), no fold.
+    // Each open of a cleanly closed entry: two holds of the lock (one to mark the pack opening,
+    // one to put the entry in the map; its file work between them, with the lock free), its
+    // journal's open (one sync of its directory), no fold.
     assert_eq!(
         (cost.map_locks, cost.syncs, cost.folds),
-        (N, N, 0),
+        (2 * N, N, 0),
         "{cost:?}"
     );
     assert_eq!(held(&m, Descriptors), N * FDS_PER_ENTRY);
@@ -131,7 +132,7 @@ fn at_20k_entries_each_step_takes_the_map_lock_a_bounded_number_of_times_with_no
     a_1000_pack_mount_takes_the_map_lock_2000_times_and_its_drop_once(&s, &m);
     a_sweep_from_91_percent_lets_go_of_2400_entries_examining_at_most_scan_cap_with_at_most_4839_map_locks_no_fold_no_sync(&s, &m);
     relief_frees_a_descriptor_with_zero_folds_and_zero_fsyncs(&s, &m);
-    an_open_at_a_full_budget_takes_the_map_lock_at_most_38_times_and_syncs_only_its_own_3(&s, &m);
+    an_open_at_a_full_budget_takes_the_map_lock_at_most_39_times_and_syncs_only_its_own_3(&s, &m);
     touch_takes_no_map_lock(&s);
     drop_unused_takes_no_stat_under_the_map_lock(&s);
 }
@@ -213,9 +214,10 @@ fn relief_frees_a_descriptor_with_zero_folds_and_zero_fsyncs(s: &InProcStore, m:
 }
 
 /// An open of a new pack with the budget full: one hold of the lock to find the pack not open,
-/// the room made as above, one hold to open it; nothing folded, and nothing synced but the new
-/// entry's own three (its directory twice, its journal's open).
-fn an_open_at_a_full_budget_takes_the_map_lock_at_most_38_times_and_syncs_only_its_own_3(
+/// the room made as above, one hold to mark it opening and one to put its entry in the map;
+/// nothing folded, and nothing synced but the new entry's own three (its directory twice, its
+/// journal's open).
+fn an_open_at_a_full_budget_takes_the_map_lock_at_most_39_times_and_syncs_only_its_own_3(
     s: &InProcStore,
     m: &Manager,
 ) {
@@ -223,8 +225,8 @@ fn an_open_at_a_full_budget_takes_the_map_lock_at_most_38_times_and_syncs_only_i
     let (cost, opened) = counted(|| s.open(&spec("new", MIB)));
     drop(opened.unwrap());
     let freed = 1 + INLINE_BATCH as u64;
-    assert_eq!(2 * freed + 2 + 2, 38);
-    assert!(cost.map_locks <= 38, "{cost:?}");
+    assert_eq!(2 * freed + 2 + 3, 39);
+    assert!(cost.map_locks <= 39, "{cost:?}");
     assert_eq!((cost.folds, cost.syncs), (0, 3), "{cost:?}");
 }
 

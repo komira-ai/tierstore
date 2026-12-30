@@ -9,7 +9,14 @@ load("@komira//tools/build/mojo:defs.bzl", "mojo_library")
 # evictor_lock.mojo, evictor.mojo), admission (admission.mojo), and the `obj/` index with its saved index
 # (obj_index.mojo, saved_index.mojo), on komira's `containers`; the hash lane (hash_plan.mojo, hash_lane.mojo), on
 # komira's `async_rt`, and the tree store (tree_location.mojo, tree_files.mojo, tree_state.mojo, tree_start.mojo,
-# tree_store.mojo, with tree_store_testing.mojo for its tests), on komira's `tstr_codec` and `tstree_codec`.
+# tree_store.mojo, with tree_store_testing.mojo for its tests), on komira's `tstr_codec` and `tstree_codec`; and
+# the write-behind outbox (docs/design/ack-levels.md): its lane files, written in rounds of syncs and replayed at
+# a start (outbox_format.mojo, outbox_floor.mojo, lane_files.mojo, outbox_lanes.mojo, outbox_replay.mojo, with
+# lane_fake_fs.mojo for its crash tests), on komira's `libc` and `hashing`, its index (outbox_index*.mojo), its
+# copier (copier_*.mojo, outbox_copier.mojo), on komira's `clock` and `crypto`, and the acknowledgement levels and
+# routes of a write (ack_levels.mojo, write_behind_route.mojo); and the verb `tierstore gc legacy`
+# (gc_legacy_args.mojo: its arguments and its two help pages, gc_legacy_lock.mojo: the lock file `<cache>/.lock` it
+# takes, gc_legacy.mojo: the node file, the sweep and the verb), on komira's `toml` and `libc`.
 #
 # `buck2 build //src/tierstore_cache:tierstore_cache` runs every test of `test_srcs` and the examples of
 # README.md, and makes the package only once they all pass.
@@ -20,7 +27,8 @@ mojo_library(
     conda = False,
     # The full closure (rule M11): the hash lane runs on async_rt's fixed I/O lane, whose closure is most of
     # this list; the tree store reads records with tstr_codec and images with tstree_codec; crypto needs
-    # awslc and encoding, containers needs atomic_alias.
+    # awslc and encoding, containers needs atomic_alias; toml (the verb `gc legacy` reads the node file's
+    # `local_cache.path` raw) needs encoding, json, proto_codec and protobuf.
     deps = [
         "komira//src/arrow:arrow",
         "komira//src/arrow_ipc:arrow_ipc",
@@ -49,12 +57,15 @@ mojo_library(
         "komira//src/plan_expr:plan_expr",
         "komira//src/plan_ir:plan_ir",
         "komira//src/plan_stats:plan_stats",
+        "komira//src/proto_codec:proto_codec",
+        "komira//src/protobuf:protobuf",
         "komira//src/retry:retry",
         "komira//src/scalar_arithmetic:scalar_arithmetic",
         "komira//src/scan_source:scan_source",
         "komira//src/simd_ops:simd_ops",
         "komira//src/spsc_ring:spsc_ring",
         "komira//src/sync:sync",
+        "komira//src/toml:toml",
         "komira//src/trace:trace",
         "komira//src/tstr_codec:tstr_codec",
         "komira//src/tstree_codec:tstree_codec",
@@ -65,6 +76,13 @@ mojo_library(
         # The fixtures of the Rust release's stored-format tests (crates/tierstore/tests/stored_formats/
         # local_cache_sidecar.rs), at their path in the repository: both releases are held to the same bytes.
         "tests/test_sidecar_fixture.mojo": {
+            "crates/tierstore/tests/stored_formats/fixtures": "//crates/tierstore:tests/stored_formats/fixtures",
+        },
+        # The lane and floor files of the Rust release's outbox tests (crates/tierstore/src/server/outbox/
+        # replay_tests.rs and floor_tests.rs, crates/compat/tests/outbox_lane.rs: outbox_lane_v1.bin,
+        # outbox_lane_v1_generation.bin, outbox_floor_v1.bin), at their path in the repository: both releases
+        # write and replay the same bytes.
+        "tests/test_outbox_lane_fixtures.mojo": {
             "crates/tierstore/tests/stored_formats/fixtures": "//crates/tierstore:tests/stored_formats/fixtures",
         },
         # The saved index of the Rust release's stored-format tests (crates/tierstore/tests/stored_formats/
@@ -78,32 +96,71 @@ mojo_library(
         "tests/test_tree_store_fixture.mojo": {
             "crates/tierstore/tests/stored_formats/fixtures": "//crates/tierstore:tests/stored_formats/fixtures",
         },
+        # The same tree store, flattened for the mount as the Rust release flattens it.
+        "tests/test_tree_store_mount.mojo": {
+            "crates/tierstore/tests/stored_formats/fixtures": "//crates/tierstore:tests/stored_formats/fixtures",
+        },
+        # The sections of the command reference that `tierstore gc` and `tierstore gc legacy` print as their help.
+        "tests/test_gc_legacy_reference.mojo": {
+            "crates/tierstore/tests/command_reference.md": "//crates/tierstore:tests/command_reference.md",
+        },
         # The table of the files tierstore keeps, whose "Cache entry" row names the files this package makes.
         "tests/test_stored_formats_row.mojo": {
             "docs/stored-formats.md": "//:docs/stored-formats.md",
         },
     },
     test_srcs = [
+        "tests/test_ack_levels.mojo",
         "tests/test_admission.mojo",
         "tests/test_batched_punch.mojo",
         "tests/test_boot_id.mojo",
         "tests/test_boot_recheck.mojo",
         "tests/test_cell_sets.mojo",
+        "tests/test_copier.mojo",
+        "tests/test_copier_check.mojo",
+        "tests/test_copier_copy.mojo",
+        "tests/test_copier_failure.mojo",
+        "tests/test_copier_fence.mojo",
+        "tests/test_copier_index.mojo",
+        "tests/test_copier_queue.mojo",
+        "tests/test_copier_queue_backlog.mojo",
+        "tests/test_copier_values.mojo",
+        "tests/test_dir_lane_files.mojo",
         "tests/test_entry_cells.mojo",
         "tests/test_entry_store.mojo",
         "tests/test_evictor.mojo",
         "tests/test_evictor_lock.mojo",
         "tests/test_fake_entry.mojo",
         "tests/test_fake_fs.mojo",
+        "tests/test_gc_legacy.mojo",
+        "tests/test_gc_legacy_args.mojo",
+        "tests/test_gc_legacy_lock.mojo",
+        "tests/test_gc_legacy_reference.mojo",
+        "tests/test_group_commit.mojo",
         "tests/test_hash_lane.mojo",
         "tests/test_hash_plan.mojo",
         "tests/test_journal_crash.mojo",
         "tests/test_journal_failures.mojo",
         "tests/test_journal_format.mojo",
         "tests/test_journal_life.mojo",
+        "tests/test_lane_bytes.mojo",
+        "tests/test_lane_crash.mojo",
+        "tests/test_lane_fake_fs.mojo",
+        "tests/test_lane_testing.mojo",
         "tests/test_obj_index.mojo",
         "tests/test_open_entries.mojo",
+        "tests/test_outbox_floor.mojo",
+        "tests/test_outbox_format.mojo",
+        "tests/test_outbox_index_fence.mojo",
+        "tests/test_outbox_index_freeing.mojo",
+        "tests/test_outbox_index_records.mojo",
+        "tests/test_outbox_index_values.mojo",
+        "tests/test_outbox_lane_fixtures.mojo",
+        "tests/test_outbox_lanes.mojo",
+        "tests/test_outbox_replay.mojo",
+        "tests/test_outbox_seq.mojo",
         "tests/test_pack_paths.mojo",
+        "tests/test_route_groups.mojo",
         "tests/test_saved_index_fixture.mojo",
         "tests/test_saved_index_refusals.mojo",
         "tests/test_short_pack.mojo",
@@ -115,7 +172,10 @@ mojo_library(
         "tests/test_tree_location.mojo",
         "tests/test_tree_store_create.mojo",
         "tests/test_tree_store_fixture.mojo",
+        "tests/test_tree_store_mount.mojo",
+        "tests/test_tree_store_release.mojo",
         "tests/test_tree_store_start.mojo",
+        "tests/test_write_behind_route.mojo",
     ],
     visibility = ["PUBLIC"],
 )

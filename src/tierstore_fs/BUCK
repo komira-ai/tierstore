@@ -1,0 +1,125 @@
+load("@komira//tools/build/mojo:defs.bzl", "mojo_library")
+
+# The FUSE adapter of the Mojo tierstore (docs/design/mojo-tierstore.md, step T13 of section 6): node_fs.mojo
+# answers the kernel's requests of the node's mount from src/tierstore_trees's tree core, on komira's `fuse`;
+# session.mojo is INIT and one reader's loop, serving.mojo the mount's options, readers, start and stop, and
+# testing.mojo the fake kernel (a socket pair in place of /dev/fuse) the tests answer on. Step T14 adds the put
+# directory (put_*.mojo: its names, journal, staged files, store, commit and upload) and the put ingest's names,
+# ledger and scan (ingest.mojo). The NFS front of step T15 (the nfs_*.mojo files) serves the same core on macOS
+# over komira's `nfs3_server`, and mounts it with commands run by komira's `supervisor`.
+# attachments_verb.mojo is the command `tierstore attachments --config <file>` (step T23 of section 6): it asks the
+# node's control socket for the attachments of the mount, on komira's libc sockets and json;
+# attachments_verb_testing.mojo is the control socket (a thread answering from a script) its tests and README
+# example ask.
+#
+# `buck2 build //src/tierstore_fs:tierstore_fs` runs every test of `test_srcs` and the examples of README.md,
+# and makes the package only once they all pass.
+mojo_library(
+    name = "tierstore_fs",
+    srcs = glob(["tierstore_fs/*.mojo"]),
+    # Nothing publishes this package: it is built into the tierstore binary of this repository.
+    conda = False,
+    # The full closure (rule M11): tierstore_trees's, which holds komira's `fuse` closure (atomic_alias,
+    # containers, libc) already, with tierstore_trees and fuse; nfs3_server and supervisor add nothing more
+    # (async_rt and clock are in it).
+    deps = [
+        "//src/tierstore_cache:tierstore_cache",
+        "//src/tierstore_config:tierstore_config",
+        "//src/tierstore_trees:tierstore_trees",
+        "komira//src/arrow:arrow",
+        "komira//src/arrow_ipc:arrow_ipc",
+        "komira//src/async_api:async_api",
+        "komira//src/async_rt:async_rt",
+        "komira//src/atomic_alias:atomic_alias",
+        "komira//src/aws_core:aws_core",
+        "komira//src/aws_s3:aws_s3",
+        "komira//src/awslc:awslc",
+        "komira//src/byte_buffer:byte_buffer",
+        "komira//src/clock:clock",
+        "komira//src/column_kernels:column_kernels",
+        "komira//src/compression:compression",
+        "komira//src/connect:connect",
+        "komira//src/containers:containers",
+        "komira//src/counters:counters",
+        "komira//src/crypto:crypto",
+        "komira//src/dynamic_filter:dynamic_filter",
+        "komira//src/encoding:encoding",
+        "komira//src/fork_join:fork_join",
+        "komira//src/fs:fs",
+        "komira//src/fuse:fuse",
+        "komira//src/grpc:grpc",
+        "komira//src/hashing:hashing",
+        "komira//src/host_probe:host_probe",
+        "komira//src/http_client:http_client",
+        "komira//src/http_core:http_core",
+        "komira//src/http_server:http_server",
+        "komira//src/join_assembly:join_assembly",
+        "komira//src/json:json",
+        "komira//src/libc:libc",
+        "komira//src/log:log",
+        "komira//src/lz4:lz4",
+        "komira//src/metrics:metrics",
+        "komira//src/name_registry:name_registry",
+        "komira//src/net:net",
+        "komira//src/nfs3_server:nfs3_server",
+        "komira//src/objectstore:objectstore",
+        "komira//src/objectstore_s3:objectstore_s3",
+        "komira//src/plan_expr:plan_expr",
+        "komira//src/plan_ir:plan_ir",
+        "komira//src/plan_stats:plan_stats",
+        "komira//src/proto_codec:proto_codec",
+        "komira//src/protobuf:protobuf",
+        "komira//src/retry:retry",
+        "komira//src/scalar_arithmetic:scalar_arithmetic",
+        "komira//src/scan_source:scan_source",
+        "komira//src/simd_ops:simd_ops",
+        "komira//src/spsc_ring:spsc_ring",
+        "komira//src/supervisor:supervisor",
+        "komira//src/sync:sync",
+        "komira//src/toml:toml",
+        "komira//src/trace:trace",
+        "komira//src/tstr_codec:tstr_codec",
+        "komira//src/tstree_codec:tstree_codec",
+        "komira//src/uuid:uuid",
+        "komira//src/xml:xml",
+        "komira//src/zlib:zlib",
+        "komira//tools/build/mojo/runtime_paths:runtime_paths",
+    ],
+    test_data = {
+        # The command reference the verb's --help is held to (crates/tierstore/tests/command_reference.md).
+        "tests/test_attachments_verb.mojo": {
+            "crates/tierstore/tests/command_reference.md": "//crates/tierstore:tests/command_reference.md",
+        },
+        # The put journal fixtures of the Rust release's stored-format tests (crates/tierstore/tests/stored_formats/
+        # fixtures/fs_put_journal*.jsonl), at their path in the repository: both releases read and write the same bytes.
+        "tests/test_put_journal.mojo": {
+            "crates/tierstore/tests/stored_formats/fixtures": "//crates/tierstore:tests/stored_formats/fixtures",
+        },
+    },
+    test_srcs = [
+        "tests/test_answers.mojo",
+        "tests/test_attachments_verb.mojo",
+        "tests/test_ingest.mojo",
+        "tests/test_lookup_attrs.mojo",
+        "tests/test_mount_integration.mojo",
+        "tests/test_nfs_fill_wait.mojo",
+        "tests/test_nfs_frames.mojo",
+        "tests/test_nfs_front.mojo",
+        "tests/test_nfs_fs.mojo",
+        "tests/test_nfs_handle.mojo",
+        "tests/test_nfs_mount.mojo",
+        "tests/test_nfs_runner_integration.mojo",
+        "tests/test_open_read.mojo",
+        "tests/test_put_commit.mojo",
+        "tests/test_put_journal.mojo",
+        "tests/test_put_names.mojo",
+        "tests/test_put_restart.mojo",
+        "tests/test_put_store.mojo",
+        "tests/test_put_upload.mojo",
+        "tests/test_readdir.mojo",
+        "tests/test_refusals.mojo",
+        "tests/test_serving.mojo",
+        "tests/test_session.mojo",
+    ],
+    visibility = ["PUBLIC"],
+)

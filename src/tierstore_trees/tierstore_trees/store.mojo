@@ -1,14 +1,19 @@
 # =============================================================================
 # store.mojo: what a put asks of the store (`TreeStore`), the body it sends
 # (`Body`), and how it reads the store's refusals
-# (crates/tierstore/src/server/verbs/tree_put.rs, `TreeStore`, `again`).
+# (crates/tierstore/src/server/verbs/tree_put.rs, `TreeStore`, `again`); and
+# what the mount provider reads of it (`ObjectReader`): a tree list or its
+# sidecar whole, within a bound.
 #
 # A store raises a refusal as komira's object stores do: one line that holds
 # `StoreError[<KIND>]` and, when the store answered, ` status=<HTTP status>`.
 # What a put makes of it:
 #
 #   - tried again (`tried_again`): an answer of 409 or of 500 and above, and a
-#     request that got no answer (a TRANSPORT error with no status);
+#     request that got no answer, the three kinds komira names one by how far
+#     it got (NOT_SENT, STALLED, TRANSPORT) with no status: the Rust release's
+#     `again`, which tries again an answer of 409 or of 500 and above and
+#     every transport error, and nothing else;
 #   - written by another (`already_there`): an ALREADY_EXISTS refusal of a
 #     create, S3's 412 to `If-None-Match: *`;
 #   - said (`answer_text`): `store answered <status>` when the store answered,
@@ -20,10 +25,12 @@
 # =============================================================================
 
 from std.collections import Optional
+from std.builtin.swap import swap
 from std.io import FileDescriptor
 
 from crypto import Sha256
 from objectstore.refined_store import ChunkSource
+from objectstore.types import STORE_ERR_NOT_SENT, STORE_ERR_STALLED, STORE_ERR_TRANSPORT, StoreError
 from tstr_codec import TreeDigest
 
 from .folder_tree import PlannedFile, PlannedObject, _digest_of, join_path
@@ -61,6 +68,41 @@ trait TreeStore(Deinitable, Movable):
         ...
 
 
+@fieldwise_init
+struct Fetched(Movable):
+    """What a bounded read of an object found: nothing (`found` false), an
+    object over the bound (`over`, and no bytes), or its bytes."""
+
+    var found: Bool
+    var over: Bool
+    var bytes: List[UInt8]
+
+    @staticmethod
+    def missing() -> Fetched:
+        return Fetched(False, False, List[UInt8]())
+
+    @staticmethod
+    def too_large() -> Fetched:
+        return Fetched(True, True, List[UInt8]())
+
+    def take_bytes(mut self) -> List[UInt8]:
+        """The bytes read, which the value then no longer holds."""
+        var out = List[UInt8]()
+        swap(out, self.bytes)
+        return out^
+
+
+trait ObjectReader(Deinitable, Movable):
+    """The read of the mount provider (provider_prepare.mojo): an object
+    whole, if it is at most `most` bytes."""
+
+    def read(mut self, key: String, most: UInt64) raises -> Fetched:
+        """The object at `key`: missing when there is none, too large when it
+        is over `most` bytes (its bytes are not read), else its bytes. Raises
+        the store's refusal of the request."""
+        ...
+
+
 def store_status(said: String) -> Int:
     """The HTTP status a refusal names (` status=<n>`), 0 when it names
     none."""
@@ -89,10 +131,12 @@ def _kind(said: String) -> String:
 
 def tried_again(said: String) -> Bool:
     """Whether a put tries a request again after the refusal `said`: an
-    answer of 409 or of 500 and above, or no answer at all."""
+    answer of 409 or of 500 and above, or no answer at all (NOT_SENT,
+    STALLED or TRANSPORT, with no status)."""
     var status = store_status(said)
     if status == 0:
-        return _kind(said) == "TRANSPORT"
+        var kind = StoreError.kind_of(said)
+        return kind == STORE_ERR_NOT_SENT or kind == STORE_ERR_STALLED or kind == STORE_ERR_TRANSPORT
     return status == 409 or status >= 500
 
 

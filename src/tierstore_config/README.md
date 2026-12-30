@@ -19,6 +19,9 @@ the line and column the Rust release's TOML reader adds.
   the checks the Rust release makes before it starts: the key files of
   `[server]` (owned by the user the server runs as, mode 0600, of the right
   form), distinct key ids, the shortest secret, the bucket's name.
+- `load_checked(path, host, flags)` is the same load and the same checks for a
+  start (tierstore_service): it raises the line a refusal prints after
+  `tierstore: `, and keeps the notes of a file it loads.
 - `HostFacts` is what the checks read of the host: the user the process runs
   as, the memory, `STATE_DIRECTORY`, and the user and group names.
   `HostFacts.read` reads the user from this process and the names from the
@@ -26,6 +29,14 @@ the line and column the Rust release's TOML reader adds.
   its caller; a test builds its own.
 - `RunFlags` holds the drain flags of the release before
   (`--drain-lb-wait`, `--drain-deadline`).
+
+The keys of `[server]` are those of the Rust release, with its defaults and
+bounds (`server.mojo`: the plain numbers in the order that release reads
+them, then the paths, names and lists). A key of `[server]` that neither
+release knows is warned and ignored, as the Rust release does,
+so a file written for a later release still loads; the warning is one line
+on standard error, `tierstore: config key server.<name> is not known to this
+release and is ignored` (`unknown_key_line`).
 
 What this release serves, and so what it accepts, is a cache node:
 `[local_cache]` over an s3 `[cold_store]`, with s3, mount-provider and fs
@@ -37,6 +48,21 @@ on the Rust release.
 Beside the Rust release's checks, the memory the file asks for is added up
 (section 3.4: the pools of reads, cache buffers, connections and the fs
 interface) and refused above `server.memory_limit` or the host's memory.
+`load_checked` is that load and those checks for a start: it answers the
+settings and the notes of a file that passes, and raises the line
+`--check-config` prints (after `tierstore: `) for one that does not:
+
+<!-- mojo-hidden from std.testing import assert_equal -->
+```mojo
+from tierstore_config import HostFacts, RunFlags, load_checked
+
+var said = String()
+try:
+    _ = load_checked("no-such-node.toml", HostFacts(euid=0, memory_bytes=0), RunFlags.none())
+except e:
+    said = String(e)
+assert_equal(said, "reading the config file no-such-node.toml: No such file or directory (os error 2)")
+```
 
 A file that cannot be read is refused with its path, and so is a run
 without `--check-config`, since this release serves no node yet:
@@ -69,6 +95,30 @@ assert_equal(
     run.stderr,
     "tierstore: this release checks a node file and serves none yet: give --check-config with --config\n",
 )
+```
+
+`parse_run_args` reads the command line of a run, as `check_config_run` and
+the `tierstore` program read it: the file, `--check-config`, and the drain
+flags in either spelling. An argument no run takes is refused with the line
+the program prints after `tierstore: `:
+
+<!-- mojo-hidden from std.testing import assert_equal -->
+```mojo
+from tierstore_config import parse_run_args
+
+var args: List[String] = ["--config", "node.toml", "--check-config", "--drain-lb-wait=15m", "--drain-deadline", "30s"]
+var run = parse_run_args(args)
+assert_equal(run.config.value(), "node.toml")
+assert_equal(run.check, True)
+assert_equal(run.flags.drain_lb_wait_ms.value(), UInt64(900000))
+assert_equal(run.flags.drain_deadline_ms.value(), UInt64(30000))
+var said = String()
+var bad: List[String] = ["--serve"]
+try:
+    _ = parse_run_args(bad)
+except e:
+    said = String(e)
+assert_equal(said, 'unexpected argument "--serve"')
 ```
 
 `tree put` signs its requests with `read_access_key`: an access key in

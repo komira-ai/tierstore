@@ -48,22 +48,28 @@ impl InProcStore {
             map.closed.left(stem.clone(), written, bytes);
             seen.insert(stem);
         }
+        // An entry being opened keeps its record: its open forgets it once it has made the entry,
+        // and a failed open leaves it counted.
         for stem in before.difference(&seen) {
-            map.closed.forget(stem);
+            if !map.opening.has_stem(stem) {
+                map.closed.forget(stem);
+            }
         }
         counted
     }
 
-    /// The stems of the entries the store has open or closed itself.
+    /// The stems of the entries the store has open, is opening, or closed itself.
     fn own(&self) -> BTreeSet<PathBuf> {
         Self::own_in(&self.map.lock())
     }
 
-    /// The stems of the entries `map` has open, is closing or counts closed by this store.
+    /// The stems of the entries `map` has open, is opening or closing, or counts closed by this
+    /// store.
     fn own_in(map: &Entries) -> BTreeSet<PathBuf> {
         map.open
             .values()
             .map(|e| closed::stem_of(&e.path(FileKind::Data)))
+            .chain(map.opening.stems().cloned())
             .chain(map.closing.values().cloned())
             .chain(map.closed.closed_stems().cloned())
             .collect()

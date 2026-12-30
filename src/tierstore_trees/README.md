@@ -140,7 +140,8 @@ assert_equal(
 ```
 
 What a put does with an answer of the store: 409, 5xx and no answer at all
-are tried again, and the rest are not; a refusal is said by its status. A
+(NOT_SENT, STALLED or TRANSPORT, with no status) are tried again, and the
+rest are not; a refusal is said by its status. A
 root is named `never` or by twenty digits of milliseconds:
 
 <!-- mojo-hidden from std.testing import assert_equal, assert_false, assert_true -->
@@ -154,6 +155,8 @@ assert_true(tried_again(busy))
 assert_equal(answer_text(busy), "store answered 503")
 assert_true(already_there("StoreError[ALREADY_EXISTS] PutObject s3://b/k status=412"))
 assert_false(tried_again("StoreError[PERMISSION_DENIED] PutObject s3://b/k status=403"))
+assert_true(tried_again("StoreError[NOT_SENT] HEAD s3://b/k: HttpError[CONNECT_FAILED] refused"))
+assert_true(tried_again("StoreError[STALLED] PutObject s3://b/k: HttpError[TIMEOUT] no answer"))
 assert_equal(root_expiry("never").value(), UInt64.MAX)
 assert_equal(root_expiry("00000000000604800000").value(), UInt64(604_800_000))
 assert_false(root_expiry("0000000000060480000x"))
@@ -252,6 +255,155 @@ argv.append("--help")
 assert_equal(tree_main(argv), 0)
 ```
 
+## The mount provider
+
+The mount provider (step T11 of docs/design/mojo-tierstore.md; the Rust
+release's `crates/tierstore/src/server/provider`) answers the calls a job
+agent makes of a node for the trees of its runs, under `tierstore.mount.v1`
+and the name before it, `jobscheduler.provider.v1`:
+
+- `Prepare(source, ref, mode)` holds the source with the tree whose list is
+  at `ref` (`<folder>l/` and its id) and answers at once; only a read-only
+  tree is made. The same source and ref again is a success; another ref is
+  refused.
+- `Mount(source)` reads the tree's L2 sidecar (or, with none, its list),
+  places the tree at `mount-provider/<agent>/<run>[/a<attempt>]/<index>` in
+  the tree store (src/tierstore_cache), with the node's longest lease, and
+  answers that directory under the mount. A source not held, after a
+  restart, is found by its path.
+- `Release(source)` takes the source and its placement away; `Sweep(agent,
+  keep, keep_attempts)` releases every source of the agent but the runs it
+  keeps.
+
+A refusal is INVALID_ARGUMENT (the request is wrong), FAILED_PRECONDITION
+(the tree cannot be used) or UNAVAILABLE (ask again), with the Rust
+release's reason. `provider_testing.Rig` is a provider over a store in
+memory that holds the tree of a small folder:
+
+<!-- mojo-hidden from std.testing import assert_equal -->
+```mojo
+from tierstore_trees.provider_testing import Rig, source
+
+var rig = Rig("readme_provider")
+rig.provider.prepare(source("js.1", 0), rig.key, 1)
+assert_equal(rig.provider.mount(source("js.1", 0)), "/run/tierstore/fs/mount-provider/6167656e742d31/6a732e31/0")
+assert_equal(rig.prepare_said(source("js.1", 0), "cas/l/other"), "3 the ref is not the key of a tree list: cas/l/ and 64 lowercase hex digits")
+assert_equal(rig.release_said(source("js.1", 0)), "ok")
+assert_equal(rig.mount_said(source("js.1", 0)), "14 the source is not prepared here")
+```
+
+`ProviderFront` is the provider as a komira `GrpcDispatch`, the shape
+komira's `HttpServer` takes; a call of either package name reaches it, and
+any other path is UNIMPLEMENTED:
+
+```mojo module
+from std.collections import Optional
+from std.testing import assert_equal
+
+from connect import grpc_decode_unary, grpc_encode_unary
+from tierstore_cache import TreeStore as NodeTrees, TreesConfig
+from tierstore_cache.tree_store_testing import AllHeld
+from tierstore_trees import (
+    MemoryStore,
+    MountProvider,
+    MountResponse,
+    PrepareRequest,
+    ProviderFront,
+    ProviderSettings,
+    Source,
+    SourceRequest,
+    VirtualTicks,
+    tree_from_folder,
+)
+from tierstore_trees.provider_testing import make_folder
+from tierstore_trees.testing import scratch
+
+
+def main() raises:
+    var root = scratch("readme_front")
+    make_folder(String(root, "/folder"))
+    var tree = tree_from_folder(String(root, "/folder"), "cas/")
+    var key = String("cas/l/", tree.id.hex())
+    var store = MemoryStore()
+    store.plant(key, tree.list.copy())
+    store.plant(String("cas/l2/", tree.id.hex()), tree.manifest.copy())
+    var trees = NodeTrees.open(String(root, "/cache"), TreesConfig(), True, 1000, AllHeld())
+    var provider = MountProvider[MemoryStore, VirtualTicks](
+        store^, trees^, VirtualTicks(1000), ProviderSettings.defaults()
+    )
+    var front = ProviderFront[MemoryStore, VirtualTicks](provider^)
+    var src = Optional[Source](Source("agent-1", "js.1", 0, 0))
+    var prepare = PrepareRequest(src.copy(), key, 1, "host-1").encode()
+    var prepared = front.dispatch_grpc(
+        "/jobscheduler.provider.v1.MountProvider/Prepare", "application/grpc", grpc_encode_unary(Span(prepare))
+    )
+    assert_equal(prepared.grpc_status, 0)
+    var mount = SourceRequest(src.copy()).encode()
+    var mounted = front.dispatch_grpc(
+        "/tierstore.mount.v1.MountProvider/Mount", "application/grpc", grpc_encode_unary(Span(mount))
+    )
+    var answer = MountResponse.decode(grpc_decode_unary(Span(mounted.body)))
+    assert_equal(answer.path, "/run/tierstore/fs/mount-provider/6167656e742d31/6a732e31/0")
+    var other = front.dispatch_grpc(
+        "/tierstore.mount.v1.MountProvider/Unmount", "application/grpc", grpc_encode_unary(Span(mount))
+    )
+    assert_equal(other.grpc_status, 12)
+```
+
+## The tree core
+
+The tree core of `tierstore fs` (step T12 of docs/design/mojo-tierstore.md;
+the Rust release's `crates/tierstore/src/server/treefs`) answers the
+operations of a file system on inode numbers, with no protocol in it; the
+FUSE adapter of a later step decodes the kernel's requests into them:
+
+- The mount's root and `trees/` are directories 0711 nobody lists. A name in
+  the root is asked of the node's tree store (src/tierstore_cache's
+  `mount_place`): the fs location of a placement is the root of its tree,
+  and a directory above a location is another directory 0711. Each of them
+  is answered with a time to keep of 0, so a placement that ends stops
+  resolving at the next lookup.
+- A placement's tree (an image, or a tree of records the store flattens) is
+  numbered under the key of its placement and location in the table of tree
+  numbers, `<runtime dir>/trees`; an inode is the tree's number over the
+  entry's index (`ino_of`). Below a root every answer is kept by the kernel
+  for `TREE_TTL_S`, and every entry has its stored mode.
+- `open` asks the node's cache (`PackSpans`) for the span of the file's
+  pack, and `read` reads it into the caller's buffer; a write is `EROFS`.
+- A name in `trees/` is `ENOENT`: the trees of folder records it shows are
+  read through the read path of a later step, as in the Rust release on a
+  node without one.
+- For the NFS front (step T15): `parent` is the directory that holds an
+  inode (NFS's `..`), and `readdir_after` lists a directory's children above
+  an inode, with no `.` or `..` (a READDIRPLUS resumed at its cookie, the
+  last inode the client saw).
+
+`fs_testing` gives a core over an empty tree store; here a small tree is
+placed at `jobs/1/root`:
+
+<!-- mojo-hidden from std.testing import assert_equal -->
+```mojo
+from tierstore_cache.tree_store_testing import small_tree
+from tierstore_trees import NAMESPACE_MODE, ROOT
+from tierstore_trees.fs_testing import Listing, at_paths, empty_core, lookup_said, place, walk
+
+var core = empty_core("readme_core")
+_ = place(core, small_tree(), at_paths("jobs/1/root"))
+assert_equal(walk(core, "jobs/1").attr.perm, NAMESPACE_MODE)
+var root = walk(core, "jobs/1/root")
+var listing = Listing()
+core.readdir(root.attr.ino, 2, listing)
+assert_equal(len(listing.items), 5)
+assert_equal(listing.items[0].name, "bin")
+assert_equal(walk(core, "jobs/1/root/bin/tool").attr.perm, 0o4755)
+assert_equal(lookup_said(core, ROOT, "nothing"), "ENOENT")
+var above = Listing()
+core.readdir_after(root.attr.ino, 0, above)
+assert_equal(above.items[0].name, "bin")
+assert_equal(above.nexts[0], walk(core, "jobs/1/root/bin").attr.ino)
+assert_equal(core.parent(root.attr.ino), walk(core, "jobs/1").attr.ino)
+```
+
 Two examples need a module of their own. A file is read in pieces and
 handed to a `Taker`; a file that is not the size its walk read has changed:
 
@@ -316,4 +468,66 @@ def main() raises:
     var speaker = LinesSpeaker()
     assert_equal(tree_main_with(argv, _no_connection, _host, VirtualTicks(0), CountingDice(1), speaker.copy()), 0)
     assert_true(speaker.out_lines()[0].startswith("Usage: tierstore tree put"))
+```
+
+## The verbs `mount` and `unmount`
+
+`tierstore mount [--config <node file>] <id> <path>` (step T23; the Rust
+release's `crates/tierstore/src/server/verbs/mount.rs` and its
+`mount_service.rs` and `mount_system.rs`) shows a tree of the node's store
+at a path, read-only, and stays in the foreground until Ctrl-C, SIGTERM or
+`tierstore unmount <path>`. It reads the node file (`mount_node.mojo`: the
+socket of the `mount-provider` interface, `trees.ttl_max` and the
+content-addressed folder), asks the node's mount service over that socket
+(`mount_grpc.mojo`: `Prepare`, `Mount`, `Release` of the source of the path,
+the agent `tierstore-mount` and the run `path.` and the first 32 hex digits
+of the SHA-256 of its absolute path), and makes the directory the service
+answers appear at the path (`mount_system.mojo`): with CAP_SYS_ADMIN, a
+read-only bind (komira's `open_tree`, `mount_setattr`, `move_mount`); with
+none, or on macOS, a link. Every third of `trees.ttl_max` it renews the
+lease with another `Mount`; one not answered with the directory unmounts,
+places the tree again and binds it again. `mount_waits.mojo` is the waits
+and the stop (komira's `supervisor` latch of SIGTERM and SIGINT), and
+`mount_verb.mojo` the two verbs. Their `--help` is held to their sections of
+`crates/tierstore/tests/command_reference.md`.
+
+`tierstore unmount [--config <node file>] <path>` removes the mount made at
+the path and releases its tree, and succeeds also when the tree was released
+already.
+
+`mount_testing.mojo` is what the tests run on: `Served`, the real provider
+over a store with one tree and called in process, a fake mounter, and waits
+that never sleep and run what a test registers at their n-th look at the
+path. An unknown id is refused in the person's words, binds nothing and
+leaves the source released:
+
+<!-- mojo-hidden from std.testing import assert_equal, assert_false -->
+```mojo
+from tierstore_trees.mount_testing import Fake, Served, Steps, ProviderCalls, STEP_STOP, mounted_line, mounting, unknown
+
+var served = Served("readme_mount_unknown")
+var fake = Fake()
+var steps = Steps[ProviderCalls, Fake](served.calls.copy(), fake.copy(), served.at)
+var said = mounting(served.node(3_600_000), unknown(), served.at, served.calls, fake, steps)
+assert_equal(said.done.value(), String("no tree ", unknown(), " in this store"))
+assert_equal(len(fake.calls()), 0)
+assert_false(Bool(served.released(served.at)))
+```
+
+A tree of the store is bound at the path and, at the stop, unbound and
+released:
+
+<!-- mojo-hidden from std.testing import assert_equal, assert_false -->
+```mojo
+from tierstore_trees.mount_testing import Fake, Served, Steps, ProviderCalls, STEP_STOP, dir_of, mounted_line, mounting
+
+var served = Served("readme_mount")
+var fake = Fake()
+var steps = Steps[ProviderCalls, Fake](served.calls.copy(), fake.copy(), served.at)
+steps.at(1, STEP_STOP)
+var said = mounting(served.node(3_600_000), served.id, served.at, served.calls, fake, steps)
+assert_false(Bool(said.done))
+assert_equal(fake.calls()[0], String("Bind ", dir_of(served.at), " ", served.at))
+assert_equal(said.err[0], mounted_line(served.id, served.at))
+assert_equal(fake.calls()[1], String("Unmount ", served.at))
 ```

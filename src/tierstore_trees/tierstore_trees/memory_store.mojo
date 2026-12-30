@@ -3,7 +3,7 @@
 # (crates/tierstore/src/server/verbs/tree_testing.rs, `Store`).
 #
 # It holds objects by key, logs every request as `<VERB> <key> <status>`
-# (HEAD, CREATE, DELETE, LIST, the key of a listing its prefix), and answers
+# (HEAD, CREATE, DELETE, LIST, GET, the key of a listing its prefix), and answers
 # from a script: `answer_once` answers the next request of a verb on a key
 # with a status, `refuse` answers every request of a verb (any verb for "")
 # on a key under a prefix (any key for "") with a status. A refusal is raised
@@ -17,7 +17,7 @@ from std.collections import Dict, Optional
 from tstr_codec import TreeDigest
 
 from .folder_tree import _bytes_before, _stable_order
-from .store import Body, KeyPage, TreeStore
+from .store import Body, Fetched, KeyPage, ObjectReader, TreeStore
 
 
 @fieldwise_init
@@ -39,7 +39,7 @@ def _kind_of(status: Int) -> String:
     return String("MALFORMED")
 
 
-struct MemoryStore(Movable, TreeStore):
+struct MemoryStore(Movable, ObjectReader, TreeStore):
     """Objects in memory, a log of the requests, and scripted answers."""
 
     var _objects: Dict[String, List[UInt8]]
@@ -145,6 +145,21 @@ struct MemoryStore(Movable, TreeStore):
             return None
         self.log.append(String("HEAD ", key, " 200"))
         return UInt64(len(found.value()))
+
+    def read(mut self, key: String, most: UInt64) raises -> Fetched:
+        var status = self._scripted("GET", key)
+        if status != 0:
+            raise self._answer("GET", key, status)
+        var found = self._objects.get(key)
+        if not found:
+            self.log.append(String("GET ", key, " 404"))
+            return Fetched.missing()
+        if UInt64(len(found.value())) > most:
+            # As the S3 store: a HEAD that finds it too large, and no GET.
+            self.log.append(String("HEAD ", key, " 200"))
+            return Fetched.too_large()
+        self.log.append(String("GET ", key, " 200"))
+        return Fetched(True, False, found.value().copy())
 
     def create(mut self, key: String, size: UInt64, mut body: Body, sha256: TreeDigest) raises:
         var status = self._scripted("CREATE", key)

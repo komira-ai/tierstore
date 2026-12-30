@@ -1,9 +1,15 @@
 //! The lock of the mount: one holder at a time, held throughout a hand-over of its descriptor, and
 //! free once the last descriptor of it is closed.
+//!
+//! A holder of the lock only closes its descriptor, so the tests that find the lock free once the
+//! last descriptor is closed run alone in a child process of the test binary ([`alone`]): a process
+//! that another test of the binary starts holds a copy of every descriptor of the process between
+//! its fork and its exec, and with it the lock.
 
 use tierstore_testkit::dir::TestDir;
 
 use super::{Held, MountLock, path_in};
+use crate::server::allocations_testing::alone;
 use crate::server::treefs::testing::{Rig, sample};
 
 /// The settings of a mount whose runtime directory is not made yet.
@@ -17,8 +23,16 @@ fn settings(dir: &TestDir) -> crate::server::treefs::config::FsSettings {
 /// Asserts that the lock of the mount is taken once: a second take while it is held finds it
 /// held, and it is free again once its holder drops it; the runtime directory is made for it.
 /// Catches a lock two starts both take, which lets the second abort the mount the first serves.
+/// Run alone in a child process ([`one_holder_at_a_time`]).
 #[test]
 fn the_lock_of_the_mount_has_one_holder_at_a_time() {
+    alone(module_path!(), "one_holder_at_a_time");
+}
+
+/// The body of [`the_lock_of_the_mount_has_one_holder_at_a_time`].
+#[test]
+#[ignore = "it asserts the lock free once its descriptor is closed, so it runs alone in a process of its own, started by the_lock_of_the_mount_has_one_holder_at_a_time"]
+fn one_holder_at_a_time() {
     let dir = TestDir::under(std::env::temp_dir(), "tfs-lock-once");
     let settings = settings(&dir);
     let first = MountLock::try_take(&settings).unwrap().expect("free");
@@ -33,9 +47,17 @@ fn the_lock_of_the_mount_has_one_holder_at_a_time() {
 /// drops its own descriptor (the give-up of the one hand-over), the lock is still held, by the
 /// descriptor the taker received, and free only once that one is dropped too. Catches a hand-over
 /// that frees the lock between the give-up and the taker's serving, in which a fresh start could
-/// abort the mount being handed over.
+/// abort the mount being handed over. Run alone in a child process
+/// ([`held_throughout_a_hand_over`]).
 #[test]
 fn the_lock_is_held_throughout_a_hand_over_of_its_descriptor() {
+    alone(module_path!(), "held_throughout_a_hand_over");
+}
+
+/// The body of [`the_lock_is_held_throughout_a_hand_over_of_its_descriptor`].
+#[test]
+#[ignore = "it asserts the lock free once its last descriptor is closed, so it runs alone in a process of its own, started by the_lock_is_held_throughout_a_hand_over_of_its_descriptor"]
+fn held_throughout_a_hand_over() {
     let dir = TestDir::under(std::env::temp_dir(), "tfs-lock-handed");
     let settings = settings(&dir);
     let held = Held::of(MountLock::try_take(&settings).unwrap());

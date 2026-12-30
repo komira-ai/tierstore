@@ -18,7 +18,8 @@ and, for the members not listed below, its `:test`. A test target runs as a buil
 tests passed on byte-identical inputs. `//:mojo` (the root `BUCK`) is every Mojo package under `src/`,
 built with komira's Mojo rules (komira is the git external cell `komira`, pinned by commit in `.buckconfig`;
 `docs/design/mojo-tierstore.md`, section 4.2): a package is made only once each of its tests and its
-README's examples passed, each run as a build action, like a test target above. `//:docs` (the root `BUCK`) is
+README's examples passed, each run as a build action, like a test target above, and with them the program of
+`src/tierstore_measure`, which is only compiled. `//:docs` (the root `BUCK`) is
 the documentation site of `crates/tierstore/docs.toml`, through buildrules' `docs_site` (`crates/tierstore/BUCK`): the
 site, `dist`, is made only once every block of its pages that runs passed (the TOML blocks loaded by
 `crates/tierstore-docs`, the `sh` blocks run with the `tierstore` built from this commit), every link resolved and
@@ -35,7 +36,15 @@ by buildrules' cli_reference from the `--help` of that `tierstore` (docs.toml's 
 `Commands: N (cached: N, remote: N, local: 0)`: no action ran on the runner. `farm.yml` first runs
 `cargo xtask farm-check` (`crates/xtask/src/farm.rs`), which refuses to go on without the farm's
 worker property set, then the build through komira's buck2-farm action (below), which fails a
-build that does not say `local: 0`, and last stops buck2's daemon however the build ended.
+build that does not say `local: 0`; then, only after a build that passed, `buck2 test
+//src/tierstore_trees:mount_waits_integration //src/tierstore_trees:mount_bind_integration` through the same
+action, and last stops buck2's daemon however the build ended. Those two are the Mojo test targets of `tierstore
+mount` that no package's `test_srcs` can hold, since their programs depend on the package (`src/tierstore_trees/BUCK`):
+the stop of SystemWaits on SIGTERM and SIGINT in a process of its own, and the read-only bind of BindMounter in a
+private mount namespace of its own, each of whose cases prints `SKIP <test>: <reason>` and passes where the process
+lacks CAP_SYS_ADMIN. The farm's test actions lack it, so there the bind target is built, linked and run, and its three
+cases skip; the waits target runs in full. The workflow lint holds the step: its `id: mount_integration`, its two targets, no `if:`, and its
+place after the build (`crates/xtask/tests/workflows/farm_lane.rs`).
 
 The files of the build, all generated or written once by `buildrules`:
 
@@ -245,8 +254,8 @@ refuses them apart.
 
 ## Time limits
 
-Every step of `farm.yml`, `mac-check.yml` and `macos-farm.yml`, the three workflows that reach the
-build farm, has a `timeout-minutes` of its own, under its job's, so no step can hang the job to its
+Every step of `beta-front.yml`, `farm.yml`, `mac-check.yml` and `macos-farm.yml`, the workflows that
+reach the build farm, has a `timeout-minutes` of its own, under its job's, so no step can hang the job to its
 limit. The
 workflow lint holds it (`crates/xtask/tests/workflows/farm_steps.rs`): in any workflow with a step
 that uses farm-connect or buck2-farm or runs `cargo xtask mac-farm`, every job with steps has a
@@ -262,16 +271,24 @@ so its steps' bounds come from the same steps elsewhere: checkout and `rustup to
 0.2 minutes at most, `Compile xtask` (cold, no cache) 1.0 in `artifacts.yml`'s `version` job, and
 the farm step keeps its bound. `mac-check.yml` (the black-box tests of a release on the farm, the macOS build's and the
 examples' on a clean install, called by `release.yml`) has never run either: its steps reuse `farm.yml`'s bounds, and the test step's 90
-minutes is a bound chosen under the job's 120, not a measurement.
+minutes is a bound chosen under the job's 120, not a measurement. `beta-front.yml` (the beta check of
+the Mojo S3 front, on each push to main) is new: its steps reuse `farm.yml`'s bounds, and its test
+step's 90 minutes is a bound chosen under the job's 120, not a measurement.
 
 | workflow | step | longest green run | bound (minutes) |
 |---|---|---|---|
+| `beta-front.yml` (job 120) | checkout, `rustup toolchain install`, cache restore, Install Zig, komira's sources, Build assert_remote, `cargo xtask farm-check` | new | 10 |
+| | Install buck2 (builds xtask on a cache miss) | new | 20 |
+| | Connect to the farm | new | 30 |
+| | `buck2 test //src/tierstore_front:rust_conformance` through buck2-farm | new | 90 |
+| | Stop buck2 | new | 5 |
 | `farm.yml` (job 150) | checkout, `rustup toolchain install`, cache restore and save | 0.2 | 10 |
 | | Install buck2 (builds xtask on a cache miss) | 0.3 | 20 |
 | | Install Zig, komira's sources, Build assert_remote | new | 10 |
 | | Connect to the farm (its own wait for the farm is at most 20) | 1.6 | 30 |
 | | `cargo xtask farm-check` | new | 10 |
 | | `buck2 build //:ci //:mojo` through buck2-farm (the longest green run was of `//:ci` alone, before `//:mojo`) | 45.2 | 120 |
+| | `buck2 test` of the two Mojo mount targets through buck2-farm | new | 30 |
 | | Stop buck2 | new | 5 |
 | `mac-check.yml` (job 120) | checkout, `rustup toolchain install`, komira's sources, Build assert_remote, the download of `release-assets`, the arguments of the test | never run | 10 |
 | | Compile xtask, Install buck2 | 0.3 | 20 |

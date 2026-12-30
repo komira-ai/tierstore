@@ -54,12 +54,13 @@ impl InProcStore {
     /// journal and snapshot. An entry another process has open now (the instance an update hands
     /// the node to, or the one it took it from) is kept, and stays counted: its files take the
     /// volume still. So is one whose data file cannot be opened or whose files cannot all be
-    /// unlinked; one whose data file is gone already is removed. And so is the entry of a pack a
-    /// hold names (module docs), by the pack its snapshot holds, read out of the map's lock once
-    /// for as long as the entry is counted (one whose snapshot cannot be read is removed: an open
-    /// of it starts it empty), and every entry while the holds are not known
-    /// ([`Self::await_holds`]). The holds are looked at under the map, which every hold is taken
-    /// under, as the entry is removed; the pack is read only while a hold names a pack not open.
+    /// unlinked, and one an open of this store is making (`store_open.rs`); one whose data file is
+    /// gone already is removed. And so is the entry of a pack a hold names (module docs), by the
+    /// pack its snapshot holds, read out of the map's lock once for as long as the entry is counted
+    /// (one whose snapshot cannot be read is removed: an open of it starts it empty), and every
+    /// entry while the holds are not known ([`Self::await_holds`]). The holds are looked at under
+    /// the map, which every hold is taken under, as the entry is removed; the pack is read only
+    /// while a hold names a pack not open.
     pub fn remove_closed(&self, excess: u64) -> ClosedEntries {
         let mut removed = ClosedEntries::default();
         let mut cursor = None;
@@ -91,7 +92,8 @@ impl InProcStore {
                     break;
                 }
             }
-            if !pack.is_some_and(|pack| map.held.keeps(&pack)) {
+            // The files of an entry being opened are its open's (`store_open.rs`).
+            if !map.opening.has_stem(&place.1) && !pack.is_some_and(|pack| map.held.keeps(&pack)) {
                 // Its files may have grown since it was counted (another process opened it
                 // meanwhile).
                 let freed = bytes.max(self.map.files_bytes(&place.1));

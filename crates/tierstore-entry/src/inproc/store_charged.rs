@@ -34,12 +34,12 @@
 //! the holds (a hand-over's count). The evictor's own let-go reads the last measure ([`InProcStore::held_missing`]) and
 //! makes none, so what the account holds moves within a sweep only by what is let go of.
 //!
-//! A change measures the packs it touches alone, each a look at the held groups of its entry or
-//! at its holds by name: a fill opens its pack's entry under the map's lock, and a store just
-//! handed over to opens the packs the mounts placed before it hold by name, one fill at a time,
-//! so a measure of every pack at each open would be a walk of every open entry and every hold by
-//! name per fill, with every other open, hold and put waiting on the lock. Only the evictor's
-//! measure, once a pass, looks at them all.
+//! A change measures the packs it touches alone, each a look at the held groups of its entry or at
+//! its holds by name: a fill's open puts its pack's entry in the map under the map's lock, and a
+//! store just handed over to opens the packs the mounts placed before it hold by name, one fill at
+//! a time, so a measure of every pack at each open would be a walk of every open entry and every
+//! hold by name per fill, with every other open, hold and put waiting on the lock. Only the
+//! evictor's measure, once a pass, looks at them all.
 //!
 //! [`Manager::set_held_present`]: tierstore_limits::Manager::set_held_present
 
@@ -452,6 +452,8 @@ fn check(map: &Entries, spec: &EntrySpec, groups: &[u32]) -> Result<(), EntryErr
         }),
         Some(_) => check_groups(&spec.pack, spec.size, groups),
         None => {
+            // A pack being opened is held by name, at the size it is opened at.
+            map.opening.check(&spec.pack, spec.size)?;
             map.held.named.check(&spec.pack, spec.size)?;
             check_groups(&spec.pack, spec.size, groups)
         }

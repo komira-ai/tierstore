@@ -7,9 +7,13 @@
 //! The counters are the process's: a count is exact only for a test that is alone in its process.
 //! So a test that counts is a body marked `#[ignore]`, run by a test of its own with [`alone`] in a
 //! child process of the test binary that runs nothing else, whatever runs the tests (nextest, one
-//! process per test, or `cargo test`, every test of the binary as threads of one process). A read
-//! that allocates [`LARGE`] bytes or more is one that took a buffer of its own, not one of a pool:
-//! the reads the tests count are 1 MiB, and everything else a read allocates is far smaller.
+//! process per test, or `cargo test`, every test of the binary as threads of one process). The
+//! tests that find a lock free once its last descriptor is closed run alone through [`alone`] too:
+//! a process that another test of the binary starts holds a copy of every descriptor of the
+//! process between its fork and its exec, and with it the lock, and in the child no other test
+//! runs. A read that allocates [`LARGE`] bytes or more is one that took a buffer of its own, not
+//! one of a pool: the reads the tests count are 1 MiB, and everything else a read allocates is far
+//! smaller.
 
 use std::process::Command;
 

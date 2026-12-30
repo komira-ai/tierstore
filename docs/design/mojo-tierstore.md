@@ -1,6 +1,6 @@
 # tierstore in Mojo: the package map, the threads, the build and the switch
 
-Status: **steps T0, T2, T6, T7, T8 and T9 of section 6.2 are in this repository; nothing else on this page is built.** T0 is the
+Status: **steps T0, T2, T4, T6, T7, T8 and T9 of section 6.2 are in this repository; nothing else on this page is built.** T0 is the
 komira cell and one package, `src/tierstore_cache`, which reads and writes the cache sidecar with komira's `json`. T2
 is `src/tierstore_config`, which loads a node file with komira's `toml` and checks it as `--check-config` does. T6
 adds the entry store of `packs-v2/` to `src/tierstore_cache`, on komira's `libc` and `crypto`. T7 adds the journal
@@ -11,7 +11,11 @@ used first; the cell groups of held entries wait for holds of a group), its lock
 komira's `containers` (`LruIndex`) and the reader of its saved index. T9 adds the hash lane (a fixed number of
 hash threads on komira's `async_rt` I/O lane, sized by the Rust rule) and the tree store: the files `trees/<T>/` and
 `placements/<id>`, written and read as the Rust release does (shared fixtures), on komira's `tstr_codec` and
-`tstree_codec`; its pins, leases held by attachments and reads, and the tree core wait for later steps. All six build from a commit of komira main (section 4.2). No other komira package work and
+`tstree_codec`; its pins, leases held by attachments and reads, and the tree core wait for later steps. T4 is
+`src/tierstore_service`: the start from a node file, the lane and pool sizes of section 3 (the workers and the I/O
+lane, which is the blocking pool of komira's work-stealing runtime, sized by the Rust release's `server.max_blocking_threads`;
+the read pool), the listeners of the S3 front and the drain; the FUSE readers, the hash lane's place in the start
+and the cell pool wait for the steps that serve them. All seven build from a commit of komira main (section 4.2). No other komira package work and
 no port work starts before the owner approves this page. The Rust tierstore keeps running every node until that node
 switches. Until then the Rust tree gets bug fixes, the build-agnostic clean-up, write-behind and the other changes of
 section 1.1, and nothing else.
@@ -130,7 +134,6 @@ Each row has one of five letters:
 | `grpc` | the gRPC client of the update hook's mount check |
 | `http_core` | server TLS (s2n) for the S3 front |
 | `http_client` | upstream connections, through `aws_core` |
-| `mcp_server` | `tierstore mcp stdio` |
 | `awslc` | through `crypto` |
 | `komira_error` | the error type komira packages raise |
 | `host_probe` | the CPUs the process may use (`CpuTopology`: the cpuset and the `cpu.max` quota) and the memory (`proc_probe`), to size the thread lanes and to check the pools (section 3.5) |
@@ -232,7 +235,7 @@ tierstore packages (from 2.3).
 | `tierstore`: `server/put_ingest` | 1,521 | d | `tierstore_fs` | |
 | `tierstore`: `server/handoff` | 2,635 | d | `tierstore_service`; `libc`, `async_rt` | The `take 1` conversation. |
 | `tierstore`: `server/update_hook` | 11,581 | d | `tierstore_service`; `supervisor`, `toml`, `fs` | hostkeeper's hook contract: `update-hook` and `config-hook` (the hook of config packages). No komira package installs host services, and no second user exists. |
-| `tierstore`: `server/verbs` | 2,939 | d | `tierstore` binary; `mcp_server` | `format-epoch` and `entries` go with the hot tier. |
+| `tierstore`: `server/verbs` | 2,939 | d | `tierstore` binary | `format-epoch` and `entries` go with the hot tier. |
 | `tierstore`: `server/oci` | 5,001 | d | `tierstore_front` (deferred) | No farm node uses it. |
 | `tierstore`: `server/build_info.rs`, `server/build_info/` | 288 | d | `tierstore_service` | The capability words (section 5.4) and the start line. |
 | `tierstore`: tree formats (`tree_record*`, `tree_list*`, `tree_image*`, `tree_manifest*`, `input_tree.rs`) | 4,484 | c | `tstree_codec`, `tstr_codec` | The fs core still reads version 1 manifests when it attaches a tree (`server/treefs/core/attach.rs`), so the manifest reader goes to `tstree_codec`. `input_tree.rs` goes to `tierstore_trees`. |
@@ -301,8 +304,9 @@ The Mojo rules of komira apply to all of this code and to every komira package a
 
 ### 3.1 Today
 
-The Rust server builds one tokio runtime with the default settings (`server/cli.rs`, `Builder::new_multi_thread()`).
-No code sets `max_blocking_threads`, so the blocking pool can grow to 512 threads. About 45 call sites use
+The Rust server builds one tokio runtime (`server/runtime.rs`, `Builder::new_multi_thread()`).
+`server.max_blocking_threads` (64 unless the file gives a count, from 16 to 4096; `blocking.rs`) caps tokio's blocking pool,
+where tokio's default is 512, and a call past the slots of its lane waits for one, holding no thread. About 45 call sites use
 `spawn_blocking`: cache reads, fills, eviction, NFS reads, the fetch engine and the mount server. The bounds that exist
 are counts of requests, not of threads (`server/bounds.rs`: 8,192 connections, 512 reads). Each read allocates its
 buffer (`local_cache/stream.rs`: `vec![0; len]`; `treefs/core/read.rs`: `vec![0u8; size]`). The memory finding showed
@@ -317,7 +321,7 @@ Every thread belongs to one lane. Each lane has a fixed size, set at start from 
 | Lane | Size | Runs | Never does |
 |---|---|---|---|
 | Workers (`async_rt`, the work-stealing runtime of step K24) | the CPUs the process may use, from `host_probe`; never pinned; an idle worker parks (section 3.5) | the S3 front, the mount provider, the NFS connections, upstream HTTP, the fetch engine, timers | a blocking system call on a file |
-| I/O lane | the work-stealing runtime's fixed blocking pool, if its design provides one; else tierstore's fixed lane as now (`async_rt`, extended). Fixed either way; a new optional key, default 16 (open question 13) | `pread`, `pwrite`, `fdatasync`, `fallocate`, `open`, `link`, `rename`, `unlink`, `statvfs`, directory scans, `resolve_host` | wait on the network |
+| I/O lane | the work-stealing runtime's fixed blocking pool (komira's design provides one; open question 13), with a queue of 64 places per thread. Fixed; `server.max_blocking_threads` threads, the Rust release's key with its default (64) and bounds (16 to 4096), so a node's file means the same in both. A full queue answers busy where the Rust release has the call wait (step T4) | `pread`, `pwrite`, `fdatasync`, `fallocate`, `open`, `link`, `rename`, `unlink`, `statvfs`, directory scans, `resolve_host` | wait on the network |
 | FUSE readers (`fuse`) | `fs.threads` (default 16, at most 252), as today | a blocking `read` of one cloned `/dev/fuse` descriptor; an answer from memory or from a present cell | wait on a fill, the network or a hash |
 | Hash lane | the Rust rule: `ceil(1.2 × target rate / core rate)`, from 1 to `min(cpus, 32)` | SHA-256 of 1 MiB cells | anything else |
 | Background | 2 | the journal committer, the evictor | |
@@ -628,17 +632,18 @@ up measures both forms against the same directory bucket.
 | T10 | `tierstore_fetch` | K3, K7, K17, K24, T3, T9 | the engine's tests on the manual clock: single flight, hedges, the dirty-byte gate, the lost path |
 | T11 | The mount provider | K6, K17, K19, K24, T1, T4, T10 | the provider's Prepare, Mount and Release, under `tierstore.mount.v1` and under `jobscheduler.provider.v1` |
 | T12 | `tierstore_trees`: the tree core | K24, T2, T4, T11 | lookup, readdir and read on a fixture tree; a version 1 manifest attaches |
-| T13 | `tierstore_fs`: the FUSE adapter | K21a, K21b, K21c, K24, T12 | the adapter's replies on a fake channel; beta: black-box `start-without-fs`, `t1-cycles`, `t2-placements`, `t3-stall`, `restart` against the Mojo binary |
+| T13 | `tierstore_fs`: the FUSE adapter | K21a, K21b, K21c, K24, T12 | the adapter's replies on a fake channel; its black-box cases run at T19a |
 | T14 | The put directory and the put ingest | K24, T13 | the put journal fixtures; a put survives a restart |
 | T15 | The NFS front (macOS) | K22, K23, K24, T13 | the front's replies to the captured frames; beta: `tierstore-mac-check` against the Mojo binary |
 | T16 | The metric families and `/metricz` | K10, K24, T4, T5 | the families of `/metricz` equal those of `docs/metrics.md` |
 | T17 | The black-box driver: `--tierstore-from` and `--tierstore-to` (Rust) | — | the `switch` case with both flags on the Rust binary passes; a missing binary is refused by name |
 | T18 | `update-hook` and `config-hook` in Mojo | K23, K24, T2, T5, T14 | the hook-record fixtures; `prepare` on an `fs` node with no hand-over words refuses with `mode_unsupported` |
-| T19 | Packaging and the capability words (restart mode) | K24, T13, T16, T18 | the units' command line parses; `--capabilities` lists no hand-over word; beta: the switch case Rust to Mojo and back by restart |
-| T20 | The hand-over: offer and take, and adoption from the descriptor store | K5, K24, T19 | the `take 1` fixtures; beta: the switch case in hand-over mode, both ways |
-| T21 | The first switch of a drained node: an operator step, not a pull request | T19, T26, komira-ai/tierstore#493 | the gate of 5.3 on that release |
+| T19 | Packaging and the capability words (restart mode) | K24, T13, T16, T18 | the units' command line parses; `--capabilities` lists no hand-over word; the switch case by restart runs at T19a |
+| T19a | Compose the serving node from the node file: the cache path into the S3 front, the mount with a real fill (T9/T10 behind the tree core), the mount provider on its socket, SIGTERM to the drain, sd_notify READY, the real host probe for CPUs and memory, and the update hook's real host ports | T4, T5, T10, T11, T13, T16, T18, T19 | beta: the switch case Rust to Mojo and back by restart; black-box `start-without-fs`, `t1-cycles`, `t2-placements`, `t3-stall`, `restart` against the Mojo binary |
+| T20 | The hand-over: offer and take, and adoption from the descriptor store | K5, K24, T19a | the `take 1` fixtures; beta: the switch case in hand-over mode, both ways |
+| T21 | The first switch of a drained node: an operator step, not a pull request | T19a, T26, komira-ai/tierstore#493 | the gate of 5.3 on that release |
 | T22 | Write-behind: the outbox's lane files, index and copier, and the ack levels, after the Rust slices merge | K24, T3, T8, T10 | the lane-file fixtures of the Rust slices; a prefix that no node owns is refused for write-behind |
-| T23 | The rest of the verbs (`mount <id> <path>`, `mcp stdio`, `attachments`, `gc`) | K24, T2, T8, T11, T13 | each verb's reference page holds; `mount` of an unknown id is refused |
+| T23 | The rest of the verbs: `gc legacy`, `attachments`, `mount <id> <path>` and `unmount <path>` (komira-ai/tierstore#1024). `mcp stdio` is not ported: Rust main removed the verb (komira-ai/tierstore#711), and the Mojo version ports main (Decision D12) | K24, T2, T8, T11, T13 | each verb's reference page holds; `mount` of an unknown id is refused |
 | T24 | Delete the Rust crates, after every node has run the Mojo binary for a set time | all | a deletion with no test of its own: the gate of 5.3 passes with no Rust crate left except the black-box driver and `xtask`, and the supersession check (rule B22) |
 | T25 | The reworked hot tier: waits on its design | K24, T3, T8, T22, that design | the tests that design names |
 | T26 | The farm measurement of 3.5: p99 read latency with every core busy, weight only and with reserved cores (a Buck2 target on the farm) | K24, T5, T13 | a measurement, not a test (rule T10): the target reports both latencies, and the owner compares them with the bound of open question 11; its own unit tests check the report format on a fake run |
