@@ -90,7 +90,6 @@ struct FakeWorld(Movable):
     var now: UInt64
     var log: List[String]
     var calls: Int
-    var halt_from: Optional[Int]
     var fail_prefix: Optional[String]
     var late_prefix: Optional[String]
     var drain_looks: UInt32
@@ -129,7 +128,6 @@ struct FakeWorld(Movable):
         self.now = 0
         self.log = List[String]()
         self.calls = 0
-        self.halt_from = Optional[Int]()
         self.fail_prefix = Optional[String]()
         self.late_prefix = Optional[String]()
         self.drain_looks = 0
@@ -164,10 +162,7 @@ struct FakeWorld(Movable):
         """Counts and logs one call, and says whether it is to fail after its
         effect. A call that is to fail without effect raises."""
         self.calls += 1
-        var n = self.calls
         var refused = matches(self.fail_prefix, what)
-        if self.halt_from and n >= self.halt_from.value():
-            refused = True
         var late = matches(self.late_prefix, what)
         self.log.append(what)
         if refused:

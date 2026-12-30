@@ -76,3 +76,44 @@ assert_ok(fake.run_as_hostkeeper(Step.ROLLBACK, p))
 assert_true(fake.record() == Record.idle(Instance.A))
 assert_equal(len(fake.running()), 1)
 ```
+
+`run_update_hook` takes the command line (the program name and the verb first)
+and a `StepRunner`, and gives back the exit status, the last line and the words
+for standard error. A command line that is refused runs no step and reads no
+file: the failure is `bad_args`, and the runner is not touched:
+
+<!-- mojo-hidden from std.testing import assert_equal -->
+```mojo
+from tierstore_hook.testing import FakeSystemd
+from tierstore_hook.verb import SystemdArm, run_update_hook
+
+var arm = SystemdArm(FakeSystemd.empty())
+var args: List[String] = ["tierstore", "update-hook"]
+var got = run_update_hook(args, arm)
+assert_equal(got.code, 1)
+assert_equal(
+    got.out,
+    '{"class":"environment","detail":"no step given","promotion_pending":false,"reason":"bad_args","reversible":true}\n',
+)
+assert_equal(got.err, "tierstore update-hook: no step given\n")
+assert_equal(arm.ports.calls(), 0)
+```
+
+`run_config_hook` is the same verb for the config package, with its own name in
+the words for standard error; a `prepare` without the staged release directory
+is refused before the params file is read:
+
+<!-- mojo-hidden from std.testing import assert_equal -->
+```mojo
+from tierstore_hook.verb import ConfigArm, run_config_hook
+
+var arm = ConfigArm()
+var args: List[String] = ["tierstore", "config-hook", "prepare", "--params", "params.toml"]
+var got = run_config_hook(args, arm)
+assert_equal(got.code, 1)
+assert_equal(
+    got.out,
+    '{"class":"environment","detail":"prepare needs the staged release directory","promotion_pending":false,"reason":"bad_args","reversible":true}\n',
+)
+assert_equal(got.err, "tierstore config-hook: prepare needs the staged release directory\n")
+```

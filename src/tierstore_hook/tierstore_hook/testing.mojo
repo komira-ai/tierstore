@@ -27,14 +27,11 @@
 # and then inactive (exit 0, not restarted); with no hand-over the new
 # instance cannot bind and fails. `set_takeover_looks(n)` makes a hand-over
 # slow: the new instance runs without serving, the old one answering, for `n`
-# looks at `/readyz`. `reboot` starts both instances, one after the other, so
-# the later one serves in the end; `restart` ends one instance and starts it
-# again. The instances answer `/readyz` and `/metricz` of port 9300 from the
-# serving one. The clock is a number that `pause_ms` moves on.
+# looks at `/readyz`. The instances answer `/readyz` and `/metricz` of port
+# 9300 from the serving one. The clock is a number that `pause_ms` moves on.
 #
 # Every call of a port except the clock, `marker_present`, `fs_marker_present`
-# and the lookups of `program` and `exists` is counted and logged. `halt_at(n)`
-# makes that call and every later one fail without effect (a crash);
+# and the lookups of `program` and `exists` is counted and logged.
 # `fail_on(prefix)` makes the calls whose log line starts with `prefix` fail
 # without effect, and `late_on(prefix)` makes them fail after their effect.
 #
@@ -71,8 +68,6 @@ comptime NEW = "/var/lib/hostkeeper/packages/tierstore/0.4.0"
 """The release the first update installs."""
 comptime NEWER = "/var/lib/hostkeeper/packages/tierstore/0.5.0"
 """The release a second update installs."""
-comptime NEWEST = "/var/lib/hostkeeper/packages/tierstore/0.6.0"
-"""The release a third update installs."""
 comptime CONFIG = "/etc/tierstore/config.toml"
 """The node's configuration file."""
 comptime WITH_SOCKET = "[server]\nhandoff_socket = \"/var/lib/tierstore/handoff.sock\"\n"
@@ -166,29 +161,6 @@ def assert_deferred(done: Done, reason: Reason, retry: UInt64) raises:
         raise Error(String("expected a retry after ", retry, " seconds, got: ", done))
 
 
-struct Snapshot(Copyable, Equatable, Movable, Writable):
-    """What the world looks like, without the counters: the record's bytes,
-    each instance's unit (state, release), the markers, the units and markers
-    of `tierstore-fs`, and the release whose binary is installed. Two
-    snapshots are equal when nothing the steps change differs."""
-
-    var text: String
-    """The world as one text."""
-
-    def __init__(out self, var text: String):
-        self.text = text^
-
-    def __eq__(self, other: Snapshot) -> Bool:
-        return self.text == other.text
-
-    def __ne__(self, other: Snapshot) -> Bool:
-        return self.text != other.text
-
-    def write_to[W: Writer](self, mut writer: W):
-        """The text of the snapshot."""
-        writer.write(self.text)
-
-
 def _gauge(version: String, commit: String) -> String:
     """The build gauge the server renders, as `/metricz` shows it."""
     return String(
@@ -210,11 +182,11 @@ struct FakeSystemd(Movable, SystemdPorts):
 
     def __init__(out self):
         """A host with nothing installed: no instance, no marker, no binary, no
-        record, the releases `OLD`, `NEW`, `NEWER` and `NEWEST` able to hand
+        record, the releases `OLD`, `NEW` and `NEWER` able to hand
         over, and `WITH_SOCKET` as the node's file."""
         self.w = FakeWorld()
         self.w.config = Optional[String](String(WITH_SOCKET))
-        var releases: List[String] = [String(OLD), String(NEW), String(NEWER), String(NEWEST)]
+        var releases: List[String] = [String(OLD), String(NEW), String(NEWER)]
         for release in releases:
             var capable = List[String]()
             capable.append(String(HANDOFF_CAPABILITY))
@@ -284,12 +256,6 @@ struct FakeSystemd(Movable, SystemdPorts):
         of the hook: what hostkeeper's force does."""
         self.w.current = release.copy()
 
-    def restart(mut self, instance: Instance):
-        """systemd ends the unit of `instance` and starts it again by itself
-        (a crash, or `systemctl restart`), with no step of the hook."""
-        self.w.units[ix(instance)] = Unit.off()
-        self.w.start_unit(instance)
-
     def serving(self) -> Optional[Instance]:
         """The instance that answers on the public port, if one does."""
         for instance in Instance.all():
@@ -357,21 +323,6 @@ struct FakeSystemd(Movable, SystemdPorts):
         with `line`; every release accepts it unless this says otherwise."""
         self.w.refusals[release] = line
 
-    def config_checks(self) -> List[Tuple[String, String]]:
-        """The `(release, configuration)` pairs the step asked to check, in
-        order (a list of pairs)."""
-        var out = List[Tuple[String, String]]()
-        var prefix = "host.check_config "
-        for line in self.w.log:
-            if not line.startswith(prefix):
-                continue
-            var rest = String(line[byte = prefix.byte_length() :])
-            var at = rest.find(" ")
-            if at < 0:
-                continue
-            out.append((String(rest[byte=0:at]), String(rest[byte = at + 1 :])))
-        return out^
-
     def set_record_bytes(mut self, bytes: Optional[List[UInt8]]):
         """The record on disk, as bytes; none is no record."""
         self.w.record = bytes.copy()
@@ -428,15 +379,6 @@ struct FakeSystemd(Movable, SystemdPorts):
         run did."""
         self.w.markers[ix(instance)] = present
 
-    def reboot(mut self):
-        """The host boots: no instance runs, and systemd starts both
-        instances, `a` first. The later one takes the sockets of the earlier
-        one, which then drains."""
-        for instance in Instance.all():
-            self.w.units[ix(instance)] = Unit.off()
-        for instance in Instance.all():
-            self.w.start_unit(instance)
-
     def peek(self, instance: Instance) -> UnitState:
         """The state of `instance`, without a look that counts."""
         return self.w.units[ix(instance)].state
@@ -456,27 +398,6 @@ struct FakeSystemd(Movable, SystemdPorts):
             if self.w.markers[ix(instance)]:
                 out.append(instance)
         return out^
-
-    def snapshot(self) -> Snapshot:
-        """The world without the counters."""
-        var text = String("record=")
-        if self.w.record:
-            for byte in self.w.record.value():
-                text += String(byte, ",")
-        else:
-            text += "none"
-        for instance in Instance.all():
-            ref unit = self.w.units[ix(instance)]
-            text += String(" unit.", instance.letter(), "=", unit.state, "/")
-            if unit.release:
-                text += unit.release.value()
-            text += String(" marker.", instance.letter(), "=", self.w.markers[ix(instance)])
-            text += String(" fs_unit.", instance.letter(), "=", self.w.fs_units[ix(instance)])
-            text += String(" fs_marker.", instance.letter(), "=", self.w.fs_markers[ix(instance)])
-        text += " installed="
-        if self.w.installed:
-            text += self.w.installed.value()
-        return Snapshot(text^)
 
     def set_installed(mut self, release: Optional[String]):
         """The release whose binary is at `SERVICE_BINARY`, as a person or an
@@ -525,14 +446,6 @@ struct FakeSystemd(Movable, SystemdPorts):
     def calls(self) -> Int:
         """How many calls so far."""
         return self.w.calls
-
-    def halt_at(mut self, n: Optional[Int]):
-        """The n-th call from now fails, and so does every later one, without
-        effect; none lets every call through."""
-        if n:
-            self.w.halt_from = Optional[Int](self.w.calls + n.value())
-        else:
-            self.w.halt_from = Optional[Int]()
 
     def fail_on(mut self, prefix: Optional[String]):
         """The calls whose log line starts with `prefix` fail without effect."""

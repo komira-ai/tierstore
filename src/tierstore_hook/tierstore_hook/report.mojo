@@ -81,25 +81,32 @@ struct Reason(Copyable, Equatable, ImplicitlyCopyable, Movable, Writable):
     comptime BAD_ARGS = Reason(id=UInt8(0))
     """The command line was refused."""
     comptime BAD_PARAMS = Reason(id=UInt8(1))
-    """The `--params` file was unreadable or wrong."""
+    """The `--params` file was unreadable or wrong, or the params do not fit
+    the step: `prepare` without `config_file`, params that name another update
+    than the one on record, or a `rollback` that needs a previous release and
+    has none."""
     comptime LOCKED = Reason(id=UInt8(2))
     """Another step holds the lock of the state directory."""
     comptime STATE_INVALID = Reason(id=UInt8(3))
     """The record is not as the hook requires."""
     comptime OUT_OF_ORDER = Reason(id=UInt8(4))
-    """The step does not follow from the record: `cutover` before `prepare`, and so on."""
+    """The step does not follow from the record: in this release, a `prepare`
+    while an update is past its cutover; `cutover` before `prepare`, and so
+    on, are steps of the Rust release."""
     comptime NOT_VERIFIED = Reason(id=UInt8(5))
     """`cleanup` before a `verify` succeeded."""
     comptime COMMITTED = Reason(id=UInt8(6))
-    """`rollback` or `prepare` after `cleanup` began: nothing can be undone."""
+    """`rollback` after `cleanup` began: nothing can be undone. A `prepare`
+    after `cleanup` began finishes the committed update first, as the Rust
+    release's `cleanup` does, and goes on."""
     comptime NOT_CONFIRMED = Reason(id=UInt8(7))
     """`cleanup` could not confirm, freshly, that the new release serves: nothing was committed."""
     comptime HOST_NOT_READY = Reason(id=UInt8(8))
-    """The host cannot take the update now (exit 75): both instances run."""
+    """The host cannot take the update now (exit 75): both instances run, or a
+    first install waits for a program of a unit that is not installed yet."""
     comptime DRAINING = Reason(id=UInt8(9))
-    """An instance that gave its sockets away is still draining, or the new one
-    is still read-only after the wait for it to take the cache lock (exit
-    75): try again soon."""
+    """An instance that gave its sockets away is still draining (exit 75): a
+    `rollback` waits for it, and hostkeeper asks again soon."""
     comptime NOT_READY = Reason(id=UInt8(10))
     """No instance answered `/readyz` with 200 on the public port."""
     comptime PROBE_FAILED = Reason(id=UInt8(11))
@@ -108,8 +115,11 @@ struct Reason(Copyable, Equatable, ImplicitlyCopyable, Movable, Writable):
     comptime WRONG_BUILD = Reason(id=UInt8(12))
     """`verify`: the build gauge on the public port is not the target version."""
     comptime HANDOFF_NOT_CONFIGURED = Reason(id=UInt8(13))
-    """`prepare`: the node's configuration has no `server.handoff_socket`, so
-    the new instance could not take the old one's sockets."""
+    """`prepare`: the node's configuration file is not TOML, or its
+    `server.handoff_socket` is an empty string or not a string (when the hot
+    tier is not a directory), so it names no socket for the new instance to
+    take the old one's by. A `server.handoff_socket` that is left out is not
+    this: the release's default socket is used."""
     comptime CONFIG_MISSING = Reason(id=UInt8(14))
     """`prepare`: there is no configuration file at the path `config_file`
     names."""
