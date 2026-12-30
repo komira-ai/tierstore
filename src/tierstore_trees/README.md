@@ -373,6 +373,10 @@ FUSE adapter of a later step decodes the kernel's requests into them:
 - A name in `trees/` is `ENOENT`: the trees of folder records it shows are
   read through the read path of a later step, as in the Rust release on a
   node without one.
+- For the NFS front (step T15): `parent` is the directory that holds an
+  inode (NFS's `..`), and `readdir_after` lists a directory's children above
+  an inode, with no `.` or `..` (a READDIRPLUS resumed at its cookie, the
+  last inode the client saw).
 
 `fs_testing` gives a core over an empty tree store; here a small tree is
 placed at `jobs/1/root`:
@@ -393,6 +397,11 @@ assert_equal(len(listing.items), 5)
 assert_equal(listing.items[0].name, "bin")
 assert_equal(walk(core, "jobs/1/root/bin/tool").attr.perm, 0o4755)
 assert_equal(lookup_said(core, ROOT, "nothing"), "ENOENT")
+var above = Listing()
+core.readdir_after(root.attr.ino, 0, above)
+assert_equal(above.items[0].name, "bin")
+assert_equal(above.nexts[0], walk(core, "jobs/1/root/bin").attr.ino)
+assert_equal(core.parent(root.attr.ino), walk(core, "jobs/1").attr.ino)
 ```
 
 Two examples need a module of their own. A file is read in pieces and

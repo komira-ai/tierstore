@@ -8,12 +8,13 @@
 from std.testing import assert_equal, assert_true
 
 from nfs3_server import ACCESS3_DELETE, ACCESS3_EXECUTE, ACCESS3_EXTEND, ACCESS3_LOOKUP, ACCESS3_MODIFY, ACCESS3_READ
-from nfs3_server import AuthSys, DirPage, FileId, NfsStatus
+from nfs3_server import AuthSys, DirPage, FileId, NfsError, NfsStatus
 from tierstore_cache import FlatKind
 from tierstore_trees import Attr, FsErrno
 from tierstore_trees.fs_ino import ROOT, TREES, ino_of, tree_of_ino
 from tierstore_trees.fs_placed import dir_ino
 from tierstore_trees.fs_testing import OWNER_GID, OWNER_UID, walk
+from tierstore_trees.testing import write_file
 
 from tierstore_fs.nfs_files import OpenFiles
 from tierstore_fs.nfs_fs import class_bits, fattr, granted, handled, presented, status_of
@@ -68,7 +69,7 @@ def _read(mut fs: TestNfs, ino: UInt64, offset: UInt64, count: Int) raises -> Li
     return into^
 
 
-def _page(mut fs: TestNfs, dir: UInt64, after: UInt64, most: Int) raises -> DirPage:
+def _page(mut fs: TestNfs, dir: UInt64, after: UInt64, most: Int) raises NfsError -> DirPage:
     var page = DirPage()
     fs.readdir(FileId(dir), FileId(after), most, page)
     return page^
@@ -250,7 +251,8 @@ def test_lookup_answers_dots_and_misses_by_where_they_are() raises:
     """`.` is the directory and `..` its parent; a name missing in a tree is
     NFS3ERR_NOENT, as is one missing in the root, in `trees/` and in a
     directory above a location; a name that is not UTF-8 is NOENT; a name
-    in a file is NOTDIR; `.` of an inode the core does not have is STALE.
+    in a file is NOTDIR; `.` and `..` of an inode the core does not have
+    are STALE.
     Catches: a stale handle reported as a missing name (the client would
     keep it), or the reverse."""
     var fs = nfs_of("nfs-lookup")
@@ -267,6 +269,7 @@ def test_lookup_answers_dots_and_misses_by_where_they_are() raises:
     assert_equal(_lookup_said(fs, files, [UInt8(0xFF), UInt8(0xFE)]), NfsStatus.NOENT.value)
     assert_equal(_lookup_said(fs, _ino(fs, "files/big.bin"), _name("x")), NfsStatus.NOTDIR.value)
     assert_equal(_lookup_said(fs, ino_of(9, 0), _name(".")), NfsStatus.STALE.value)
+    assert_equal(_lookup_said(fs, ino_of(9, 0), _name("..")), NfsStatus.STALE.value)
     assert_equal(_lookup_said(fs, ino_of(9, 0), _name("x")), NfsStatus.STALE.value)
 
 
@@ -380,8 +383,11 @@ def test_a_read_appends_the_bytes_at_its_offset_and_keeps_the_file_open() raises
 def test_a_read_whose_span_fails_is_io_and_keeps_nothing_open() raises:
     """A read of `cc` whose span the cache does not give is NFS3ERR_IO, the
     reply keeps no byte of it, and no file is kept open; once the cache
-    gives it, the read gives its bytes and keeps it open. Catches: a failed
-    open kept and answered from at the next READ, or half a reply sent."""
+    gives it, the read gives its bytes and keeps it open; a read of that
+    open file whose pack file is cut short is NFS3ERR_IO too, keeps no byte
+    and closes it. Catches: a failed open kept and answered from at the
+    next READ, a file kept open after its read failed, or half a reply
+    sent."""
     var fs = nfs_of("nfs-read-fail")
     var cc = _ino(fs, "files/bin/cc")
     fs.core().spans().fail = "upstream 503"
@@ -397,6 +403,16 @@ def test_a_read_whose_span_fails_is_io_and_keeps_nothing_open() raises:
     fs.core().spans().fail = ""
     assert_equal(len(_read(fs, cc, 0, 4)), 4)
     assert_equal(fs.open_files(), 1)
+    # The pack file cut to its first 10 bytes: a read of the open file fails.
+    write_file(fs.core().spans().path_of("pk"), pattern(10, 251), 0o644)
+    said = 0
+    try:
+        fs.read(FileId(cc), 100, 10, into)
+    except e:
+        said = e.status.value
+    assert_equal(said, NfsStatus.IO.value)
+    assert_equal(len(into), 1)
+    assert_equal(fs.open_files(), 0)
 
 
 def test_the_open_files_are_kept_within_their_shards() raises:

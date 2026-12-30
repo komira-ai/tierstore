@@ -14,7 +14,7 @@ from libc.path_calls import lstat
 from libc.process_calls import geteuid
 from tierstore_config import Settings
 from tierstore_trees import LinesSpeaker
-from tierstore_trees.testing import scratch
+from tierstore_trees.testing import scratch, write_file
 
 from tierstore_fs.nfs_mount import Mounter, mounted_from, one_line, record_mount
 from tierstore_fs.nfs_settings import NfsSettings
@@ -97,7 +97,7 @@ def test_the_mount_command_is_exactly_the_documented_options() raises:
     var options = command[2].split(",")
     assert_equal(len(options), 12)
     for option in options:
-        assert_true(option != "soft")
+        assert_true(String(option) != "soft")
     var slow = _mounter(runner, speaker, _settings(point, dead_ms=125_000), geteuid())
     var slow_command = slow.mount_command("127.0.0.1", 1)
     assert_true(slow_command[2].find("deadtimeout=125,") >= 0)
@@ -152,7 +152,7 @@ def test_a_mount_as_another_user_goes_through_sudo_only_for_root() raises:
 def test_a_mount_user_the_machine_lacks_is_refused() raises:
     """`id -u ghost` that fails is `fs.nfs.mount_user ghost: <its stderr>`;
     a number with a failure is refused with its stderr; an answer that is no
-    number is refused; an `id` that cannot be run is `running /usr/bin/id
+    number is refused, saying what it printed; an `id` that cannot be run is `running /usr/bin/id
     -u ghost: ...`; one killed at its limit says so. Catches: a mount made
     as the wrong user, or a start that goes on without knowing the user."""
     var point = _point("nfs-mount-ghost")
@@ -161,7 +161,7 @@ def test_a_mount_user_the_machine_lacks_is_refused() raises:
     var cases = [
         (False, String(""), String("id: ghost: no such user\n"), False, String("fs.nfs.mount_user ghost: id: ghost: no such user")),
         (False, String("501\n"), String("boom\n"), False, String("fs.nfs.mount_user ghost: boom")),
-        (True, String("ghost\n"), String(""), False, String("fs.nfs.mount_user ghost: ")),
+        (True, String("ghost\n"), String(""), False, String('fs.nfs.mount_user ghost: id printed "ghost", not a user id')),
         (False, String(""), String(""), True, String("fs.nfs.mount_user ghost: did not end in 20000ms and was killed")),
     ]
     for i in range(len(cases)):
@@ -209,7 +209,7 @@ def test_a_refused_mount_is_tried_again_until_it_succeeds_then_stops() raises:
     third time after two pauses of 1 s and succeeds; refused three times it
     is `mounting <point> did not succeed in 3 tries: <what the last said>`;
     killed at its limit three times it says that; a wait shorter than the
-    retry still tries once. Catches: a start that gives up while the
+    retry still tries once, and a refusal said on stdout alone is said. Catches: a start that gives up while the
     server is still coming up, or one that never stops trying."""
     var point = _point("nfs-mount-retry")
     var runner = FakeRunner()
@@ -237,8 +237,8 @@ def test_a_refused_mount_is_tried_again_until_it_succeeds_then_stops() raises:
     )
     var once_runner = FakeRunner()
     var once = _mounter(once_runner, speaker, _settings(point, wait_ms=1000, retry_ms=60_000), geteuid())
-    once_runner.answer("/sbin/mount_nfs", False, stderr="refused")
-    assert_equal(_refusal(once), String("mounting ", point, " did not succeed in 1 tries: refused"))
+    once_runner.answer("/sbin/mount_nfs", False, stdout="refused on stdout\n")
+    assert_equal(_refusal(once), String("mounting ", point, " did not succeed in 1 tries: refused on stdout"))
     assert_equal(len(once_runner.calls()), 1)
 
 
@@ -457,17 +457,20 @@ def test_every_command_runs_within_the_unmount_wait() raises:
 def test_the_address_of_a_mount_is_noted_and_read() raises:
     """`record_mount` writes the address in `nfs-mounted` of the runtime
     folder and `mounted_from` reads it back; a folder with none gives none;
-    one that cannot be written says `writing the address of the mount: `.
+    one whose folder is a file says `writing the address of the mount: `.
     Catches: a restart that cannot tell its own mount from another's."""
     var dir = scratch("nfs-record")
     record_mount(dir, "127.0.0.1:12049")
     assert_equal(mounted_from(dir).value(), "127.0.0.1:12049")
     assert_true(not mounted_from(String(dir, "/none")))
+    var not_a_folder = String(dir, "/a-file")
+    write_file(not_a_folder, List[UInt8](), 0o644)
+    var refused = String()
     try:
-        record_mount(String(dir, "/none"), "127.0.0.1:1")
-        raise Error("a note was written in a folder that is not there")
+        record_mount(not_a_folder, "127.0.0.1:1")
     except e:
-        assert_true(String(e).startswith("writing the address of the mount: "), String(e))
+        refused = String(e)
+    assert_true(refused.startswith("writing the address of the mount: "), refused)
 
 
 def test_one_line_joins_the_lines_that_say_something() raises:

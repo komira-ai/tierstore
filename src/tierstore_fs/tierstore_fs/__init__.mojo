@@ -13,10 +13,27 @@
 #                  and its stop
 #   testing.mojo   the fake kernel and the sample tree of the tests
 #
+# The NFS front of the node's mount on macOS (step T15):
+#
+#   nfs_fs.mojo        the file system it serves: komira's `nfs3_server`
+#                      `NfsFileSystem` over the tree core
+#   nfs_handle.mojo    its handles, and the epoch of the boot they carry
+#   nfs_files.mojo     the files it keeps open between READs
+#   nfs_front.mojo     its serving (a task per connection, a job per call)
+#                      and its start and stop with the mount
+#   nfs_mount.mojo     `mount_nfs`, the unmount, and the runner of commands
+#   nfs_settings.mojo  the `fs.nfs` keys of the node file
+#   nfs_testing.mojo   the Rust wire client and the fake runner of the tests
+#
 # The package root names the adapter and the mount (each in the README's
 # examples); the pieces they are made of are imported from their modules.
 # =============================================================================
 
+from .nfs_front import NfsFront, NfsLanes, NfsServing, start_nfs
+from .nfs_fs import NodeNfs
+from .nfs_handle import BootSource, epoch_of, handle_of
+from .nfs_mount import Mounter, SystemRunner
+from .nfs_settings import NfsSettings
 from .node_fs import NodeFs
 from .pages import Pages
 from .serving import FsMount, FsSettings, Readers, init_config, lets_others_in, mount_options, serve_connection

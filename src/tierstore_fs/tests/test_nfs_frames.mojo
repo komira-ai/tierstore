@@ -527,8 +527,9 @@ def test_a_handle_of_another_boot_is_stale_and_one_of_the_release_before_is_serv
     """GETATTR of the root's handle of another epoch is NFS3ERR_STALE with
     no attributes; of its first twelve bytes alone it is served; of
     thirteen bytes it is NFS3ERR_BADHANDLE; a handle of a tree number the
-    table does not know is NFS3ERR_STALE. Catches: a handle of a boot that
-    is gone that names a file of this one."""
+    table does not know is NFS3ERR_STALE; a READ of another epoch's handle
+    is NFS3ERR_STALE with no attributes. Catches: a handle of a boot that is
+    gone that names a file of this one."""
     var rig = NfsRig("nfs-stale")
     var stale = rig.nfs(GETATTR, fh(handle_of(ROOT, EPOCH ^ 1)))
     assert_equal(stale.status(), 70)
@@ -540,9 +541,17 @@ def test_a_handle_of_another_boot_is_stale_and_one_of_the_release_before_is_serv
     assert_equal(served.body.attr().fileid.value, ROOT)
     var thirteen = handle_of(ROOT, EPOCH)
     thirteen.resize(13, 0)
-    assert_equal(rig.nfs(GETATTR, fh(thirteen)).status(), 10001)
+    var refused = rig.nfs(GETATTR, fh(thirteen))
+    assert_equal(refused.status(), 10001)
     var gone = rig.nfs(GETATTR, fh(handle_of(UInt64(9) << 24, EPOCH)))
     assert_equal(gone.status(), 70)
+    var args = fh(handle_of(ROOT, EPOCH ^ 1))
+    be64(args, 0)
+    be32(args, 10)
+    var stale_read = rig.nfs(READ, args)
+    assert_equal(stale_read.status(), 70)
+    assert_true(not stale_read.body.post_op_attr(), "a READ refused STALE has no attributes")
+    assert_true(stale_read.body.done())
 
 
 def main() raises:

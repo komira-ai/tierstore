@@ -22,6 +22,7 @@
 # answers a NULL call.
 # =============================================================================
 
+from std.builtin.swap import swap
 from std.memory import ArcPointer
 from std.sys.info import CompilationTarget
 from std.testing import assert_equal
@@ -185,9 +186,14 @@ struct Dec(Movable):
         self.data = data^
         self.at = at
 
+    def _need(self, count: Int) raises:
+        """Raises when the reply holds fewer than `count` bytes past the
+        cursor."""
+        if self.at + count > len(self.data):
+            raise Error(String("the reply ends at ", len(self.data), ", before ", count, " bytes at ", self.at))
+
     def u32(mut self) raises -> UInt32:
-        if self.at + 4 > len(self.data):
-            raise Error(String("the reply ends at ", len(self.data), ", before a word at ", self.at))
+        self._need(4)
         var value = UInt32(0)
         for i in range(4):
             value = (value << 8) | UInt32(self.data[self.at + i])
@@ -200,8 +206,7 @@ struct Dec(Movable):
 
     def opaque(mut self) raises -> List[UInt8]:
         var length = Int(self.u32())
-        if self.at + length > len(self.data):
-            raise Error("the reply ends inside opaque data")
+        self._need(length)
         var out = List[UInt8](capacity=length)
         out.extend(Span(self.data)[self.at : self.at + length])
         self.at += (length + 3) // 4 * 4
@@ -338,13 +343,16 @@ struct NfsClient(Movable):
     var reactor: Reactor[NoopSink]
     var stream: TcpStream
     var wire: WireClient
+    var pending: List[UInt8]
+    """Bytes read past the last reply taken."""
 
     def __init__(out self, port: UInt16) raises:
         self.reactor = _reactor()
         self.stream = TcpStream.connect_loopback[NoopSink](self.reactor, port)
         self.wire = WireClient()
+        self.pending = List[UInt8]()
 
-    def __del__(deinit self):
+    def __deinit__(deinit self):
         """The stream before the reactor it is registered with."""
         _ = self.stream^
         _ = self.reactor^
@@ -372,18 +380,19 @@ struct NfsClient(Movable):
 
     def record(mut self) raises -> List[UInt8]:
         """The next reply record, its mark removed; raises if the connection
-        ends first."""
+        ends first. Bytes read past it are kept for the next."""
         var got = List[UInt8]()
-        if not self._fill(got, 4):
-            raise Error("NfsClient: the connection ended before a reply")
-        var mark = (UInt32(got[0]) << 24) | (UInt32(got[1]) << 16) | (UInt32(got[2]) << 8) | UInt32(got[3])
-        assert_equal(mark >> 31, 1, "one last fragment")
-        var length = Int(mark & 0x7FFF_FFFF)
-        if not self._fill(got, 4 + length):
-            raise Error("NfsClient: the connection ended inside a reply")
-        assert_equal(len(got), 4 + length, "one reply at a time")
+        swap(got, self.pending)
+        var length = 0
+        if self._fill(got, 4):
+            var mark = (UInt32(got[0]) << 24) | (UInt32(got[1]) << 16) | (UInt32(got[2]) << 8) | UInt32(got[3])
+            assert_equal(mark >> 31, 1, "one last fragment")
+            length = Int(mark & 0x7FFF_FFFF)
+        if not self._fill(got, 4 + length) or len(got) < 4:
+            raise Error("NfsClient: the connection ended before a whole reply")
         var out = List[UInt8](capacity=length)
-        out.extend(Span(got)[4:])
+        out.extend(Span(got)[4 : 4 + length])
+        self.pending.extend(Span(got)[4 + length :])
         return out^
 
     def call(mut self, frame: List[UInt8]) raises -> Reply:

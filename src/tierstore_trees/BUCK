@@ -84,6 +84,9 @@ mojo_library(
         "tests/test_fs_lookup.mojo": {
             "crates/tierstore/tests/stored_formats/fixtures": "//crates/tierstore:tests/stored_formats/fixtures",
         },
+        "tests/test_fs_parent_after.mojo": {
+            "crates/tierstore/tests/stored_formats/fixtures": "//crates/tierstore:tests/stored_formats/fixtures",
+        },
         "tests/test_fs_readdir.mojo": {
             "crates/tierstore/tests/stored_formats/fixtures": "//crates/tierstore:tests/stored_formats/fixtures",
         },

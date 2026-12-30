@@ -14,7 +14,7 @@ from std.testing import assert_equal, assert_true
 from libc.process_calls import geteuid
 from nfs3_server import MOUNT_PROGRAM, NFS_PROGRAM
 from tierstore_trees import LinesSpeaker
-from tierstore_trees.testing import scratch
+from tierstore_trees.testing import scratch, write_file
 
 from tierstore_fs.nfs_front import NfsFront, NfsLanes, start_nfs
 from tierstore_fs.nfs_mount import Mounter, mounted_from
@@ -36,7 +36,9 @@ from tierstore_fs.nfs_testing import (
     named,
     nfs_of,
     opaque,
+    reply_of,
 )
+from tierstore_fs.testing import BIG_LEN, pattern
 
 
 
@@ -151,6 +153,94 @@ def test_a_record_too_large_or_not_a_call_ends_its_connection_and_no_other() rai
     _ = large^
     _ = reply_record^
     _ = good^
+
+
+def test_a_client_that_reads_its_replies_late_gets_every_one_whole_and_in_order() raises:
+    """A client that sends a hundred READs of all of `big.bin` (300000 bytes
+    each, more than the sockets hold) before it reads a reply gets every
+    reply, whole and in order: the front waits for the socket instead of
+    dropping what it cannot write yet. Catches: a reply cut where the
+    socket was full, or a connection ended for a slow reader."""
+    var front = NfsFront.serve("127.0.0.1:0", nfs_of("nfs-front-late"), _lanes())
+    var client = NfsClient(front.port())
+    var at = _mount(client)
+    for name in [String("files"), String("big.bin")]:
+        at = _lookup(client, at, name)
+    var first_xid = client.wire.xid + 1
+    for _ in range(100):
+        var args = fh(at)
+        be64(args, 0)
+        be32(args, UInt32(BIG_LEN))
+        client.send(Span(client.wire.me(READ, args)))
+    var want = pattern(BIG_LEN, 251)
+    for i in range(100):
+        var reply = reply_of(client.record(), first_xid + UInt32(i))
+        assert_equal(reply.status(), 0)
+        _ = reply.body.post_op_attr()
+        assert_equal(Int(reply.body.u32()), BIG_LEN)
+        assert_equal(reply.body.u32(), 1)
+        assert_true(reply.body.opaque() == want, String("reply ", i))
+    var counts = front^.stop()
+    assert_equal(counts.served, 1)
+    _ = client^
+
+
+def test_a_connection_cut_inside_a_call_ends_and_the_front_serves_on() raises:
+    """A client that sends the first ten bytes of a call and closes its
+    connection ends it; the front answers the next connection. Catches: a
+    connection task that waits for the rest of a call that never comes."""
+    var front = NfsFront.serve("127.0.0.1:0", nfs_of("nfs-front-cut"), _lanes())
+    var cut = NfsClient(front.port())
+    var root = _mount(cut)
+    var frame = cut.wire.me(GETATTR, fh(root))
+    cut.send(Span(frame)[0:10])
+    _ = cut^
+    var next = NfsClient(front.port())
+    assert_equal(_read_tool(next), "tool bytes")
+    var counts = front^.stop()
+    assert_equal(counts.served, 2)
+    assert_equal(counts.ended_otherwise, 2)
+    _ = next^
+
+
+def test_a_connection_beyond_the_most_served_at_once_is_closed_and_counted() raises:
+    """With one connection at most, a second one is closed at once and
+    counted as refused, while the first is served. Catches: a front that
+    takes more connections than its runtime was made for."""
+    var front = NfsFront.serve("127.0.0.1:0", nfs_of("nfs-front-full"), NfsLanes(1, 1, 2, 1))
+    var first = NfsClient(front.port())
+    _ = _mount(first)
+    var second = NfsClient(front.port())
+    assert_true(second.ended(), "the connection beyond the most is closed")
+    assert_equal(_read_tool(first), "tool bytes")
+    var counts = front^.stop()
+    assert_equal(counts.refused, 1)
+    assert_equal(counts.served, 1)
+    _ = first^
+
+
+def test_a_listen_address_that_is_not_an_ipv4_address_and_a_port_is_refused() raises:
+    """An address with no port, three octets, an octet above 255 or not a
+    number, a port above 65535, empty or not a number is refused,
+    `fs.nfs.listen <address>: not an IPv4 address and a port`, before
+    anything is bound. Catches: an address read as another (an octet that
+    spills into the next) or a port that wraps."""
+    var bad = [
+        String("127.0.0.1"),
+        String("127.0.0:1"),
+        String("256.0.0.1:1"),
+        String("a.0.0.1:1"),
+        String("127.0.0.1:70000"),
+        String("127.0.0.1:"),
+        String("127.0.0.1:x"),
+    ]
+    for listen in bad:
+        var said = String()
+        try:
+            _ = NfsFront.serve(listen, nfs_of("nfs-front-listen"), _lanes())
+        except e:
+            said = String(e)
+        assert_equal(said, String("fs.nfs.listen ", listen, ": not an IPv4 address and a port"))
 
 
 def test_a_stop_ends_a_connection_its_client_keeps_open() raises:
@@ -291,6 +381,44 @@ def test_a_mount_found_at_the_point_is_kept_or_replaced_by_its_address() raises:
     _ = replaced^.stop()
 
 
+def test_a_mount_point_that_cannot_be_made_is_a_problem_and_a_note_not_written_fails() raises:
+    """A mount point below a file cannot be made: the start serves, its
+    problem names the mount point, and no `mount_nfs` runs. A mount whose
+    address cannot be noted (the runtime folder is a file) is unmounted and
+    the start fails, saying so. Catches: a mount made that the next start
+    cannot tell for its own, or a start that fails for a mount point it
+    could serve without."""
+    var root = scratch("nfs-start-made")
+    var a_file = String(root, "/a-file")
+    write_file(a_file, List[UInt8](), 0o644)
+    var below = NfsSettings(String(a_file, "/mnt"), root, "127.0.0.1:0", True, None, 2000, 1000, 64, 64, 90_000, 20_000)
+    var runner = FakeRunner()
+    var speaker = LinesSpeaker()
+    var mounter = Mounter[FakeRunner, LinesSpeaker](runner.copy(), speaker.copy(), below, geteuid())
+    var serving = start_nfs(below, nfs_of("nfs-start-made-fs"), mounter^, _lanes())
+    var problem = serving.problem().value().copy()
+    assert_true(problem.startswith(String("not mounted: ", below.mountpoint, " (fs.mountpoint ", below.mountpoint, ": ")), problem)
+    assert_true(answers_null(serving.front().port()))
+    _ = serving^.stop()
+    var programs = runner.programs()
+    assert_equal(len(programs), 1)
+    assert_equal(programs[0], "/sbin/mount")
+    var unnoted = NfsSettings(String(root, "/mnt"), a_file, "127.0.0.1:0", True, None, 2000, 1000, 64, 64, 90_000, 20_000)
+    var noting = FakeRunner()
+    var note_mounter = Mounter[FakeRunner, LinesSpeaker](noting.copy(), speaker.copy(), unnoted, geteuid())
+    var said = String()
+    try:
+        _ = start_nfs(unnoted, nfs_of("nfs-start-unnoted-fs"), note_mounter^, _lanes())
+    except e:
+        said = String(e)
+    assert_true(said.startswith("writing the address of the mount: "), said)
+    var ran = noting.programs()
+    assert_equal(len(ran), 3)
+    assert_equal(ran[0], "/sbin/mount")
+    assert_equal(ran[1], "/sbin/mount_nfs")
+    assert_equal(ran[2], "/sbin/mount")
+
+
 def test_a_start_with_mount_off_runs_no_command_and_one_of_an_unknown_user_fails() raises:
     """With `fs.nfs.mount` off the front serves and neither its start nor
     its stop runs a command; a start whose mount user the machine lacks
@@ -324,9 +452,14 @@ def main() raises:
     test_the_front_serves_calls_of_several_connections_over_tcp()
     test_a_call_split_across_writes_and_calls_sent_together_are_answered_in_order()
     test_a_record_too_large_or_not_a_call_ends_its_connection_and_no_other()
+    test_a_client_that_reads_its_replies_late_gets_every_one_whole_and_in_order()
+    test_a_connection_cut_inside_a_call_ends_and_the_front_serves_on()
+    test_a_connection_beyond_the_most_served_at_once_is_closed_and_counted()
+    test_a_listen_address_that_is_not_an_ipv4_address_and_a_port_is_refused()
     test_a_stop_ends_a_connection_its_client_keeps_open()
     test_an_address_that_cannot_be_bound_is_refused_by_name()
     test_a_start_serves_then_mounts_and_a_stop_unmounts_while_still_serving()
     test_a_start_whose_mount_fails_serves_and_says_why()
     test_a_mount_found_at_the_point_is_kept_or_replaced_by_its_address()
+    test_a_mount_point_that_cannot_be_made_is_a_problem_and_a_note_not_written_fails()
     test_a_start_with_mount_off_runs_no_command_and_one_of_an_unknown_user_fails()
