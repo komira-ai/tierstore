@@ -1,10 +1,10 @@
 # =============================================================================
-# test_queue_backlog.mojo: the copier's queue with many records, which the
-# Rust queue (crates/tierstore/src/outbox_copier/queue.rs) holds in BTreeMaps
-# and BTreeSets: a backlog drains in sequence order whatever the order its
-# records pass in, a place freed by a key, a group or a record is reused, and a
-# record taken out from the middle of a key's records, of the records waiting
-# for a retry or of the records kept leaves the rest as they were.
+# test_copier_queue_backlog.mojo: the copier's queue with many records, which
+# the Rust queue (crates/tierstore/src/outbox_copier/queue.rs) holds in
+# BTreeMaps and BTreeSets: a backlog drains in sequence order whatever the order
+# its records pass in, a place freed by a key, a group or a record is reused,
+# and a record taken out from the middle of a key's records, of the records
+# waiting for a retry or of the records kept leaves the rest as they were.
 # =============================================================================
 
 from std.testing import assert_equal, assert_false, assert_true

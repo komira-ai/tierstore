@@ -2,9 +2,11 @@
 
 The local cache of the Mojo tierstore (`docs/design/mojo-tierstore.md`, section 2.3). It is written step by
 step, in the order of that page's section 6; today it holds the sidecar of an entry of the cache's `obj/`
-directory, read and written with komira's `json` package, and the entry store of the cache's `packs-v2/`
-directory (step T6), on komira's `libc` and `crypto`, the journal of an entry (step T7), and the evictor and
-admission (step T8), on komira's `containers`.
+directory, read and written with komira's `json` package, the entry store of the cache's `packs-v2/` directory
+(step T6), on komira's `libc` and `crypto`, the journal of an entry (step T7), the evictor and admission (step
+T8), on komira's `containers`, the hash lane, on komira's `async_rt`, the tree store, on komira's `tstr_codec`
+and `tstree_codec`, and the write-behind outbox (step T22): its lane files, its index, its copier, and the
+acknowledgement levels and routes of a write, on komira's `libc`, `hashing`, `clock` and `crypto`.
 
 ## The sidecar
 

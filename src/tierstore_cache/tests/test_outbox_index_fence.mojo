@@ -1,5 +1,5 @@
 # =============================================================================
-# test_index_fence.mojo: the fence of a record whose key a HEAD showed an
+# test_outbox_index_fence.mojo: the fence of a record whose key a HEAD showed an
 # object of a higher generation for: what it changes in lookups, listings,
 # passes, counts and compaction.
 #

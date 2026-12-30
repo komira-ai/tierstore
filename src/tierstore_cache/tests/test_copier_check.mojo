@@ -1,5 +1,5 @@
 # =============================================================================
-# test_check.mojo: the bounds of the body and read-back checks of
+# test_copier_check.mojo: the bounds of the body and read-back checks of
 # crates/tierstore/src/put_sha256.rs (`checked`, `read_and_compare`), as
 # crates/tierstore/src/put_sha256_tests.rs asserts them: the empty object, the
 # check made in place of the chunk that completes the length, the chunk that

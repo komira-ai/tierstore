@@ -21,7 +21,6 @@ from tierstore_cache.lane_testing import (
     body_bytes,
     begin_writer,
     body_of,
-    lane_bytes_of,
     config,
     keys,
     put_header,

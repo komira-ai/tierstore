@@ -1,8 +1,8 @@
 # =============================================================================
-# test_values.mojo: the copier's values and checks on their own: the body and
-# read-back checks of crates/tierstore/src/put_sha256.rs (`checked`,
-# `read_and_compare`), the errors and the answers, how each value is written
-# and compared, and what the copier does with an answer it did not ask for.
+# test_copier_values.mojo: the copier's values and checks on their own: the body
+# and read-back checks of crates/tierstore/src/put_sha256.rs (`checked`,
+# `read_and_compare`), the errors and the answers, how each value is written and
+# compared, and what the copier does with an answer it did not ask for.
 # =============================================================================
 
 from std.testing import assert_equal, assert_false, assert_not_equal, assert_true

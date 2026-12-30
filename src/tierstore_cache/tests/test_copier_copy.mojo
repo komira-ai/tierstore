@@ -1,6 +1,6 @@
 # =============================================================================
-# test_copy.mojo: one attempt of a copy against a bucket that fails the calls a
-# test names: which answers are retried and which keep the record
+# test_copier_copy.mojo: one attempt of a copy against a bucket that fails the
+# calls a test names: which answers are retried and which keep the record
 # (docs/design/ack-levels.md 7.2), the failures of the read-back of 7.4, and the
 # attempt of a record with a generation (docs/design/write-behind-ownership.md
 # 5.1 and 5.2): what it sends, in which order, and what it does with each

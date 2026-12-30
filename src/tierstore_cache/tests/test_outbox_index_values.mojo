@@ -1,7 +1,7 @@
 # =============================================================================
-# test_index_values.mojo: the values of the outbox index: how lanes, locations,
-# kinds, states and lookups compare and write, how each refusal compares, and
-# how a key is quoted in the text of a refusal.
+# test_outbox_index_values.mojo: the values of the outbox index: how lanes,
+# locations, kinds, states and lookups compare and write, how each refusal
+# compares, and how a key is quoted in the text of a refusal.
 #
 # The Rust release derives `PartialEq`, `Ord` and `Debug` for these values and
 # writes the refusals with `thiserror`; its own tests reach them through
