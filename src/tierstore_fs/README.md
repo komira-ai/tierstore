@@ -2,7 +2,8 @@
 
 The FUSE adapter of the node's mount in the Mojo tierstore
 (docs/design/mojo-tierstore.md, step T13 of section 6), with the put
-directory and the put ingest (step T14). It answers the
+directory and the put ingest (step T14), and its NFS front on macOS (step
+T15, at the end of this file). It answers the
 kernel's requests for the mount from the tree core of src/tierstore_trees, on
 komira's `fuse`, as the Rust release's
 `crates/tierstore/src/server/treefs/node_fs.rs` does.
@@ -271,6 +272,100 @@ assert_true(ledger.verdict("cas/b/1/n/late", GRACE_MS) == Verdict(Verdict.REFUSE
 
 tests/test_mount_integration.mojo runs `start`'s second half (`serve`) and
 `stop` with `true` standing in for `fusermount3`.
+
+## The NFS front (macOS)
+
+On macOS the node's mount is an NFS export of the tree core instead
+(docs/design/mojo-tierstore.md, step T15; the Rust release's
+`crates/tierstore/src/server/treefs/nfs`), served on `fs.nfs.listen` by
+komira's `nfs3_server`:
+
+- `NodeNfs` is the file system it serves: the core's answers on NFS's terms.
+  A handle is the inode, the epoch of the boot and a spread of the sum of its
+  bytes (`handle_of`); the epoch is the FNV-1a hash of the boot's identity
+  (`epoch_of`, read through `BootSource`). A call that names no user is
+  refused; any uid is served, and no call changes a tree. A tree's modes are
+  shown with the owner's read and execute given to everyone. A READ opens
+  the file at its first READ and keeps it open, within `fs.nfs.fd_cache_*`.
+- `NfsFront` serves it: each connection is a task of a work-stealing runtime
+  of `NfsLanes`, and each call is answered on its I/O lane.
+- `Mounter` mounts the export with `mount_nfs` (a hard, read-only mount that
+  the kernel ends after `fs.nfs.dead_timeout`), as `fs.nfs.mount_user`, and
+  unmounts it with `umount`, then `diskutil unmount force`. Its commands run
+  through a `Runner`: `SystemRunner` (komira's `supervisor`) or a test's.
+- `start_nfs` serves, then mounts (or keeps a mount of this address that is
+  there already) and notes the address in `fs.runtime_dir`. A mount that
+  fails leaves the front serving, and `NfsServing.problem` says why. `stop`
+  unmounts while the front still answers, then stops it.
+
+The watch that mounts the export again, `/readyz` and the hand-over to the
+next image come with the process (steps T19 and T20).
+
+`NodeNfs` behind komira's server answers MNT and GETATTR of the sample tree.
+`tierstore_fs.nfs_testing` writes the Rust client's calls:
+
+<!-- mojo-hidden from std.testing import assert_equal, assert_true -->
+```mojo
+from tierstore_trees import ROOT
+from tierstore_fs import BootSource, NodeNfs, epoch_of, handle_of
+from tierstore_fs.nfs_testing import EPOCH, GETATTR, NfsRig, fh
+from tierstore_fs.testing import sample_core
+
+var rig = NfsRig(NodeNfs(sample_core("readme-nfs"), EPOCH, 64, 64))
+var root = rig.mount("/")
+assert_true(root == handle_of(ROOT, EPOCH))
+assert_equal(len(root), 64)
+var reply = rig.nfs(GETATTR, fh(root))
+assert_equal(reply.status(), 0)
+assert_equal(reply.body.attr().mode, 0o711)
+assert_equal(epoch_of("boot-7"), 0x6D16908D)
+assert_equal(BootSource.system().program[2], "kern.bootsessionuuid")
+```
+
+`Mounter` makes the command of the mount, and runs it as the mount user:
+
+<!-- mojo-hidden from std.testing import assert_equal -->
+```mojo
+from tierstore_trees import LinesSpeaker, SystemSpeaker
+from tierstore_fs import Mounter, NfsSettings, SystemRunner
+from tierstore_fs.nfs_testing import FakeRunner
+
+var settings = NfsSettings(
+    "/Volumes/tierstore", "/var/run/tierstore", "127.0.0.1:12049", True, None, 30000, 500, 64, 64, 90000, 20000
+)
+var mounter = Mounter[FakeRunner, LinesSpeaker](FakeRunner(), LinesSpeaker(), settings, 501)
+var command = mounter.mount_command("127.0.0.1", 12049)
+assert_equal(
+    command[2],
+    "vers=3,tcp,ro,rdirplus,locallocks,actimeo=3600,hard,intr,mutejukebox,deadtimeout=90,port=12049,mountport=12049",
+)
+assert_equal(command[3], "127.0.0.1:/")
+var system = Mounter[SystemRunner, SystemSpeaker](SystemRunner(), SystemSpeaker(), settings, 501)
+assert_equal(system.tries, 60)
+```
+
+`start_nfs` with `fs.nfs.mount` off serves on a port the system picks and
+runs no command; `stop` ends the front:
+
+<!-- mojo-hidden from std.testing import assert_equal, assert_true -->
+```mojo
+from tierstore_trees import LinesSpeaker
+from tierstore_fs import Mounter, NfsFront, NfsLanes, NfsSettings, start_nfs
+from tierstore_fs.nfs_testing import FakeRunner, answers_null, nfs_of
+
+var settings = NfsSettings("/none", "/none", "127.0.0.1:0", False, None, 30000, 500, 64, 64, 90000, 20000)
+var runner = FakeRunner()
+var mounter = Mounter[FakeRunner, LinesSpeaker](runner.copy(), LinesSpeaker(), settings, 501)
+var serving = start_nfs(settings, nfs_of("readme-front"), mounter^, NfsLanes(2, 2, 8, 8))
+assert_true(answers_null(serving.front().port()))
+assert_true(not serving.problem())
+var counts = serving^.stop()
+assert_equal(counts.served, 1)
+assert_equal(len(runner.calls()), 0)
+var front = NfsFront.serve("127.0.0.1:0", nfs_of("readme-front-2"), NfsLanes(1, 1, 4, 4))
+assert_true(answers_null(front.port()))
+_ = front^.stop()
+```
 
 `buck2 build //src/tierstore_fs:tierstore_fs` runs every test of
 `test_srcs` and the examples above, and makes the package only once they all
