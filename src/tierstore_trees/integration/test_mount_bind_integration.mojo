@@ -24,11 +24,14 @@
 #
 # Without the capability, or when the namespace cannot be made private, a case
 # prints `SKIP <test>: <reason>` and does nothing else: the bind is never made
-# in a namespace that shares mounts with the host.
+# in a namespace that shares mounts with the host. On a system that is not
+# Linux (macOS has no mount API, mount namespace or /proc) every case prints
+# its `SKIP` line too, so the target needs no platform restriction.
 # =============================================================================
 
 from std.os import listdir, makedirs
 from std.pathlib import Path
+from std.sys.info import CompilationTarget
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
 from libc.at_calls import OpenFlags, at_cwd, openat
@@ -178,14 +181,18 @@ def test_the_namespace_made_for_the_bind_is_its_own_and_private() raises:
 def main() raises:
     # Everything that may raise is read before the suite exists: a suite must
     # end in `run()`.
-    var admin = _has_cap_sys_admin()
+    var admin = False
+    var why = "needs CAP_SYS_ADMIN for a private mount namespace, which the process lacks"
+    comptime if CompilationTarget.is_linux():
+        admin = _has_cap_sys_admin()
+    else:
+        why = "the mount API, mount namespaces and /proc are Linux's; this system has none of them"
     var suite = TestSuite()
     if admin:
         suite.test[test_the_namespace_made_for_the_bind_is_its_own_and_private]()
         suite.test[test_a_bind_of_a_missing_source_attaches_nothing]()
         suite.test[test_a_bind_shows_the_tree_read_only_and_the_unmount_restores_the_empty_target]()
     else:
-        var why = "needs CAP_SYS_ADMIN for a private mount namespace, which the process lacks"
         _skip_line("test_the_namespace_made_for_the_bind_is_its_own_and_private", why)
         suite.test[test_the_namespace_made_for_the_bind_is_its_own_and_private]()
         suite.skip[test_the_namespace_made_for_the_bind_is_its_own_and_private]()

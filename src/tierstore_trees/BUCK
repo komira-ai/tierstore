@@ -184,12 +184,11 @@ mojo_test(
 # The bind of `tierstore mount` made for real (integration/test_mount_bind_integration.mojo): with CAP_SYS_ADMIN the
 # process gives itself a mount namespace, makes every mount of it private, then binds a scratch directory read-only at
 # another, checks its files and the refusal of a new file (EROFS), unmounts and checks the empty original; the host's
-# mount table is never changed. Without the capability each case prints `SKIP <test>: <reason>`. Not in `test_srcs`, so
-# no pull request runs it: `buck2 test //src/tierstore_trees:mount_bind_integration` runs it.
+# mount table is never changed. Without the capability, or off Linux (so the target needs no platform restriction),
+# each case prints `SKIP <test>: <reason>`. Not in `test_srcs`, so no pull request runs it:
+# `buck2 test //src/tierstore_trees:mount_bind_integration` runs it.
 mojo_test(
     name = "mount_bind_integration",
     srcs = ["integration/test_mount_bind_integration.mojo"],
-    # The mount API is Linux's; macOS answers ENOSYS.
-    target_compatible_with = ["prelude//os/constraints:linux"],
     deps = [":tierstore_trees"] + _DEPS,
 )
