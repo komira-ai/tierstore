@@ -115,6 +115,7 @@ mojo_library(
         "tests/test_tree_location.mojo",
         "tests/test_tree_store_create.mojo",
         "tests/test_tree_store_fixture.mojo",
+        "tests/test_tree_store_release.mojo",
         "tests/test_tree_store_start.mojo",
     ],
     visibility = ["PUBLIC"],

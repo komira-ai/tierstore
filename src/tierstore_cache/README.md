@@ -238,7 +238,10 @@ for a version 2 tree list), `ready` once its ranges were held, and one JSON file
 tree at a set of locations (a bucket prefix of the S3 front, or a path under the mount). `create` writes a new tree
 under `trees/.new-<n>` and renames it whole; the same tree at the same locations again only moves the lease. `open`
 reads the directory back and drops, with the Rust reasons (`dropped()`), what does not read or hash to its name, a
-placement whose lease ended, and the trees no placement reaches. Time is an argument; nothing reads a clock:
+placement whose lease ended, and the trees no placement reaches. `release` ends a placement at once (its tree goes
+with the last placement that reaches it), `renew` moves the end of its lease (at most `ttl_max_ms` from now, never
+earlier), and `fs_paths` lists the paths under the mount that placements are at: what the mount provider asks of the
+store. Time is an argument; nothing reads a clock:
 
 <!-- mojo-hidden from std.testing import assert_equal, assert_true -->
 ```mojo

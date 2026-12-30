@@ -12,7 +12,7 @@
 # What an answer means: a HEAD of 404 is none and of 200 the length; a create
 # answered 412 is ALREADY_EXISTS and one answered 500 keeps its status (the
 # put tries it again); a listing gives its keys and the token of the next
-# page.
+# page; a bounded read is a HEAD, then a GET of an object within the bound.
 #
 # A put whose first dial is refused: komira names that request NOT_SENT, and
 # the put tries it again. The connections answer as a bucket that holds
@@ -335,6 +335,52 @@ def _mk_refuses_first() raises -> _RefusesFirstConnector:
     return _RefusesFirstConnector()
 
 
+def _http(status: Int, reason: String, body: String, headers: String = "") -> ScriptedStream:
+    """A connection that answers `status` with `body`, then closes."""
+    return ScriptedStream.from_read_script(
+        _bytes(
+            String("HTTP/1.1 ", status, " ", reason, "\r\nContent-Length: ", body.byte_length(), "\r\n")
+            + "Connection: close\r\n"
+            + headers
+            + "\r\n"
+            + body
+        )
+    )
+
+
+def _head_then(var head: ScriptedStream, var get: ScriptedStream) -> ScriptedConnector:
+    """A HEAD answered by `head`, then a GET, on its own dial, by `get`."""
+    var c = ScriptedConnector.with_stream(head^)
+    c.arm_next(get^)
+    return c^
+
+
+def _mk_body() raises -> ScriptedConnector:
+    """A HEAD of an object of 3 bytes, then a GET of it."""
+    return _head_then(_http(200, "OK", "abc", 'ETag: "e1"\r\n'), _http(200, "OK", "abc", 'ETag: "e1"\r\n'))
+
+
+def _mk_head_only() raises -> ScriptedConnector:
+    """A HEAD of an object of 3 bytes, and no other dial."""
+    return _answer(200, "OK", "abc", 'ETag: "e1"\r\n')
+
+
+def _mk_then_404() raises -> ScriptedConnector:
+    """A HEAD of an object of 3 bytes, then a GET that finds none."""
+    return _head_then(_http(200, "OK", "abc", 'ETag: "e1"\r\n'), _http(404, "Not Found", ""))
+
+
+def _mk_then_500() raises -> ScriptedConnector:
+    """A HEAD of an object of 3 bytes, then a GET answered 500."""
+    return _head_then(_http(200, "OK", "abc", 'ETag: "e1"\r\n'), _http(500, "Internal Server Error", ""))
+
+
+def _mk_then_longer() raises -> ScriptedConnector:
+    """A HEAD of an object of 1 byte, then a GET of 6: the object was
+    written again between the two."""
+    return _head_then(_http(200, "OK", "a", 'ETag: "e1"\r\n'), _http(200, "OK", "abcdef", 'ETag: "e2"\r\n'))
+
+
 def _pattern(n: Int, seed: Int) -> List[UInt8]:
     var out = List[UInt8](capacity=n)
     for i in range(n):
@@ -357,6 +403,38 @@ def test_a_head_gives_none_for_no_object_and_the_length_of_one() raises:
         said = _said(e)
     assert_equal(store_status(said), 500, said)
     assert_true(tried_again(said), said)
+
+
+def test_a_bounded_read_is_a_head_then_a_get_within_the_bound() raises:
+    """A read of no object is missing (a HEAD of 404); of an object of 3
+    bytes within a bound of 3, its bytes; within a bound of 2, too large and
+    no GET; an object gone between the HEAD and the GET is missing; one
+    written longer between them is too large; a GET answered 500 is raised
+    with its status. Catches a list read past its bound, or a store's
+    failure taken for no list."""
+    var absent = _store(_mk_404)
+    assert_false(absent.read("cas/l/x", 10).found)
+    var present = _store(_mk_body)
+    var read = present.read("cas/l/x", 3)
+    assert_true(read.found)
+    assert_false(read.over)
+    assert_equal(String(unsafe_from_utf8=Span(read.bytes)), "abc")
+    var head_only = _store(_mk_head_only)
+    var bounded = head_only.read("cas/l/x", 2)
+    assert_true(bounded.found)
+    assert_true(bounded.over)
+    assert_equal(len(bounded.bytes), 0)
+    var gone = _store(_mk_then_404)
+    assert_false(gone.read("cas/l/x", 3).found)
+    var longer = _store(_mk_then_longer)
+    assert_true(longer.read("cas/l/x", 3).over)
+    var failing = _store(_mk_then_500)
+    var said = String("read")
+    try:
+        _ = failing.read("cas/l/x", 3)
+    except e:
+        said = _said(e)
+    assert_equal(store_status(said), 500, said)
 
 
 def test_a_create_refused_keeps_its_answer() raises:
@@ -451,6 +529,7 @@ def test_a_put_whose_first_dial_is_refused_tries_it_again_and_sends_the_tree() r
 
 def main() raises:
     test_a_head_gives_none_for_no_object_and_the_length_of_one()
+    test_a_bounded_read_is_a_head_then_a_get_within_the_bound()
     test_a_create_refused_keeps_its_answer()
     test_a_create_sends_its_key_its_bytes_and_their_sha256_only_if_none_is_there()
     test_a_remove_sends_one_delete_of_its_key()
