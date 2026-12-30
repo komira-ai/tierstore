@@ -37,6 +37,14 @@ export_file(
     visibility = ["PUBLIC"],
 )
 
+# Read by a test of a Mojo package of src/ (src/tierstore_service's test_metricz.mojo, its BUCK file's `test_data`).
+export_file(
+    name = "docs/metrics.md",
+    src = "docs/metrics.md",
+    mode = "reference",
+    visibility = ["PUBLIC"],
+)
+
 export_file(
     name = "docs/trees.md",
     src = "docs/trees.md",

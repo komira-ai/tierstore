@@ -84,6 +84,7 @@ mojo_library(
     test_srcs = [
         "tests/test_front_conformance.mojo",
         "tests/test_front_start.mojo",
+        "tests/test_metricz_route.mojo",
         "tests/test_pins_keys.mojo",
         "tests/test_reserved.mojo",
         "tests/test_store.mojo",

@@ -58,10 +58,17 @@ mojo_library(
         "komira//src/zlib:zlib",
         "komira//tools/build/mojo/runtime_paths:runtime_paths",
     ],
+    test_data = {
+        # The metrics page of the Rust release, which names every family of `/metricz`: both releases are held to it.
+        "tests/test_metricz.mojo": {
+            "crates/tierstore/docs/metrics.md": "//crates/tierstore:docs/metrics.md",
+        },
+    },
     test_srcs = [
         "tests/test_drain.mojo",
         "tests/test_io_lane.mojo",
         "tests/test_listeners.mojo",
+        "tests/test_metricz.mojo",
         "tests/test_start.mojo",
     ],
     visibility = ["PUBLIC"],
