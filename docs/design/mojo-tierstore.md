@@ -134,7 +134,6 @@ Each row has one of five letters:
 | `grpc` | the gRPC client of the update hook's mount check |
 | `http_core` | server TLS (s2n) for the S3 front |
 | `http_client` | upstream connections, through `aws_core` |
-| `mcp_server` | `tierstore mcp stdio` |
 | `awslc` | through `crypto` |
 | `komira_error` | the error type komira packages raise |
 | `host_probe` | the CPUs the process may use (`CpuTopology`: the cpuset and the `cpu.max` quota) and the memory (`proc_probe`), to size the thread lanes and to check the pools (section 3.5) |
@@ -236,7 +235,7 @@ tierstore packages (from 2.3).
 | `tierstore`: `server/put_ingest` | 1,521 | d | `tierstore_fs` | |
 | `tierstore`: `server/handoff` | 2,635 | d | `tierstore_service`; `libc`, `async_rt` | The `take 1` conversation. |
 | `tierstore`: `server/update_hook` | 11,581 | d | `tierstore_service`; `supervisor`, `toml`, `fs` | hostkeeper's hook contract: `update-hook` and `config-hook` (the hook of config packages). No komira package installs host services, and no second user exists. |
-| `tierstore`: `server/verbs` | 2,939 | d | `tierstore` binary; `mcp_server` | `format-epoch` and `entries` go with the hot tier. |
+| `tierstore`: `server/verbs` | 2,939 | d | `tierstore` binary | `format-epoch` and `entries` go with the hot tier. |
 | `tierstore`: `server/oci` | 5,001 | d | `tierstore_front` (deferred) | No farm node uses it. |
 | `tierstore`: `server/build_info.rs`, `server/build_info/` | 288 | d | `tierstore_service` | The capability words (section 5.4) and the start line. |
 | `tierstore`: tree formats (`tree_record*`, `tree_list*`, `tree_image*`, `tree_manifest*`, `input_tree.rs`) | 4,484 | c | `tstree_codec`, `tstr_codec` | The fs core still reads version 1 manifests when it attaches a tree (`server/treefs/core/attach.rs`), so the manifest reader goes to `tstree_codec`. `input_tree.rs` goes to `tierstore_trees`. |
@@ -643,7 +642,7 @@ up measures both forms against the same directory bucket.
 | T20 | The hand-over: offer and take, and adoption from the descriptor store | K5, K24, T19 | the `take 1` fixtures; beta: the switch case in hand-over mode, both ways |
 | T21 | The first switch of a drained node: an operator step, not a pull request | T19, T26, komira-ai/tierstore#493 | the gate of 5.3 on that release |
 | T22 | Write-behind: the outbox's lane files, index and copier, and the ack levels, after the Rust slices merge | K24, T3, T8, T10 | the lane-file fixtures of the Rust slices; a prefix that no node owns is refused for write-behind |
-| T23 | The rest of the verbs (`mount <id> <path>`, `mcp stdio`, `attachments`, `gc`) | K24, T2, T8, T11, T13 | each verb's reference page holds; `mount` of an unknown id is refused |
+| T23 | The rest of the verbs: `gc legacy`, `attachments`, `mount <id> <path>` and `unmount <path>` (komira-ai/tierstore#1024). `mcp stdio` is not ported: Rust main removed the verb (komira-ai/tierstore#711), and the Mojo version ports main (Decision D12) | K24, T2, T8, T11, T13 | each verb's reference page holds; `mount` of an unknown id is refused |
 | T24 | Delete the Rust crates, after every node has run the Mojo binary for a set time | all | a deletion with no test of its own: the gate of 5.3 passes with no Rust crate left except the black-box driver and `xtask`, and the supersession check (rule B22) |
 | T25 | The reworked hot tier: waits on its design | K24, T3, T8, T22, that design | the tests that design names |
 | T26 | The farm measurement of 3.5: p99 read latency with every core busy, weight only and with reserved cores (a Buck2 target on the farm) | K24, T5, T13 | a measurement, not a test (rule T10): the target reports both latencies, and the owner compares them with the bound of open question 11; its own unit tests check the report format on a fake run |

@@ -365,7 +365,8 @@ takes `<cache>/.lock` first, without waiting (`gc_legacy_lock.mojo`: never throu
 system, exclusive, and held only on the file the name still leads to), and exits 1 with nothing removed when a
 tierstore holds it. It lowers its CPU priority to nice 19 once the file is read, and a priority that cannot be
 lowered is a warning on stderr. Exit status: 0 done, 1 lock held or a file that cannot be read or removed, 2 a usage
-error or a file that names no cache directory. `gc_legacy_args.mojo` parses the arguments as clap does and holds the
+error or a file that names no cache directory (no `local_cache.path`, or one that is not a string, is empty or is only
+ASCII whitespace). `gc_legacy_args.mojo` parses the arguments as clap does and holds the
 two help pages, which `tests/test_gc_legacy_reference.mojo` reads from `crates/tierstore/tests/command_reference.md`
 and holds to byte for byte. The output and the priority are seams (`GcOut`, `Nicer`), so a test collects the lines
 and makes the lowering fail; a system error is komira's words (`EACCES (errno 13)`), not the operating system's:

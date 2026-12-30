@@ -8,7 +8,8 @@
 # The unit tests (tests/test_mount_system.mojo) cannot run it: attaching a mount
 # needs CAP_SYS_ADMIN and must not touch the host. So this is a named target,
 # `//src/tierstore_trees:mount_bind_integration`, not one of the package's
-# `test_srcs`; `buck2 test //src/tierstore_trees:mount_bind_integration` runs it.
+# `test_srcs`; `buck2 test //src/tierstore_trees:mount_bind_integration` runs it,
+# as the farm lane (.github/workflows/farm.yml) does after its build.
 #
 # With CAP_SYS_ADMIN (read from `CapEff` of /proc/self/status, as komira's
 # //src/libc:libc_kernel_integration does) each case first gives the main thread
