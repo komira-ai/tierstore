@@ -411,13 +411,18 @@ async fn warm_cache_node(node: &Node, upstream: &Arc<dyn Backend>, keys: &[&str]
 /// publishes its object through `.stage/` after its reader has the bytes, and a stop does not
 /// wait for it): `.stage/` changed since the file was written, so the next start takes the file
 /// for one a crash left, serves read-only on it, and reads the directory at its first tick, which
-/// runs at once. This makes that change itself (a file made and removed in `.stage/`, as every
-/// fill does), and holds the tick: the sidecar of one object is a FIFO, at which the tick's read
-/// of the directory waits (an open on such a file reads no object's files) until
-/// [`release`](Self::release), or the drop of this, gives it its bytes and puts the file back.
+/// runs at once. This makes that change itself: `.stage/` is replaced by a directory of its own
+/// with the same entries, whose inode differs (the stamp of a file made and removed in it, as by
+/// a fill, could keep its time on a file system whose times are coarse). It holds the tick too:
+/// the sidecar of one object is a FIFO, at which the tick's read of the directory waits (an open
+/// on such a file reads no object's files) until [`release`](Self::release), or the drop of
+/// this, gives it its bytes and puts the file back.
 struct FirstTick {
     sidecar: PathBuf,
     bytes: Vec<u8>,
+    /// Where the file is written before it is renamed over the FIFO: beside the cache directory,
+    /// whose read by the tick could take a name of its own there for a stray one.
+    back: PathBuf,
     released: bool,
 }
 
@@ -425,48 +430,56 @@ impl FirstTick {
     /// Leaves `root` behind its saved index, with the first tick of the next start held at the
     /// sidecar of `key`.
     fn hold(root: &Path, key: &str) -> Self {
-        let late = root.join(".stage").join("late-fill");
-        std::fs::write(&late, b"").unwrap();
-        std::fs::remove_file(&late).unwrap();
+        let stage = root.join(".stage");
+        let fresh = root.join(".stage-replaced");
+        std::fs::create_dir(&fresh).unwrap();
+        for entry in std::fs::read_dir(&stage).unwrap() {
+            let name = entry.unwrap().file_name();
+            std::fs::rename(stage.join(&name), fresh.join(&name)).unwrap();
+        }
+        // The new directory got its inode while the old one was still there: they differ.
+        std::fs::remove_dir(&stage).unwrap();
+        std::fs::rename(&fresh, &stage).unwrap();
         assert!(index_behind(root), "a fill ran since the saved index");
         let sidecar = sidecar_file(root, key);
         let bytes = std::fs::read(&sidecar).unwrap();
         std::fs::remove_file(&sidecar).unwrap();
         let mode = FileMode::RUSR | FileMode::WUSR;
         rustix::fs::mknodat(CWD, &sidecar, FileType::Fifo, mode, 0).unwrap();
+        let back = root.parent().unwrap().join("sidecar-back");
         Self {
             sidecar,
             bytes,
+            back,
             released: false,
         }
     }
 
-    /// Gives the held tick the sidecar's bytes and puts the file back as it was: a reader that
-    /// takes nothing lets the write go whether or not the tick waits already, and keeps the
-    /// bytes in the pipe for the tick until the file is back.
-    fn release(&mut self) {
+    /// Gives the held tick the sidecar's bytes and puts the file back as it was. A reader that
+    /// takes nothing lets the writer open whether or not the tick waits at the FIFO already; the
+    /// file is renamed over the FIFO while both are open, so a tick that opened the FIFO reads
+    /// the bytes from it to its end, and one that opens the path later reads the file.
+    fn release(&mut self) -> std::io::Result<()> {
         if std::mem::replace(&mut self.released, true) {
-            return;
+            return Ok(());
         }
         let flags = OFlags::RDONLY | OFlags::NONBLOCK;
-        let keeping = rustix::fs::open(&self.sidecar, flags, FileMode::empty()).unwrap();
-        let mut fifo = std::fs::File::options()
-            .write(true)
-            .open(&self.sidecar)
-            .unwrap();
-        fifo.write_all(&self.bytes).unwrap();
+        let keeping = rustix::fs::open(&self.sidecar, flags, FileMode::empty())?;
+        let mut fifo = std::fs::File::options().write(true).open(&self.sidecar)?;
+        fifo.write_all(&self.bytes)?;
+        std::fs::write(&self.back, &self.bytes)?;
+        std::fs::rename(&self.back, &self.sidecar)?;
         drop(fifo);
-        std::fs::remove_file(&self.sidecar).unwrap();
-        std::fs::write(&self.sidecar, &self.bytes).unwrap();
         drop(keeping);
+        Ok(())
     }
 }
 
 impl Drop for FirstTick {
     /// A test that ends before its release lets the tick go too, so that no thread of the
-    /// blocking lanes waits at the FIFO after it.
+    /// blocking lanes waits at the FIFO after it; what goes wrong then is not a second panic.
     fn drop(&mut self) {
-        self.release();
+        let _ = self.release();
     }
 }
 
@@ -491,26 +504,28 @@ async fn free_lock(lock: &Path) {
 }
 
 /// Asserts (T12), for a cache node over a warm cache directory, what the successor does to the
-/// directory while the old instance holds its lock and has a fill in flight, and when it takes
-/// the lock. The old instance (slot 9411) has a fill of `cas/late` held mid-body upstream, and a
-/// request of its own held half sent, which keeps it draining, and so holding the lock, until the
-/// test lets it go: a successor takes the lock at its first tick after the old one has exited,
-/// and only then sees what the old one published. The successor (slot 9412) takes the sockets
-/// and says `ready read-only`. Driven through the successor alone: a hit of an object its open
-/// found, a miss, and a refused PUT, with the listing of the whole directory (names, sizes,
-/// modes, inodes and times, after the tree was stamped with an old time) the same after them,
-/// the old one's staged fill still there, and the upstream asked once for the miss and not for
-/// the hit and not at all to write. After the old one's fill is released and published, the
-/// listing is again the same across more reads through the successor, which is still
-/// read-only, and the object the old one published after the successor's open is a miss for it
-/// (upstream asked once more, no hit counted). When the held request is let go, the old instance
-/// ends, its saved index holds the object it published, `/readyz` says `ready read-write`,
-/// `.stage` is empty, the object the old one published is a hit and the upstream is not asked,
-/// the counters are the successor's own, and every sidecar has its data file and back. Catches:
-/// a successor that clears `.stage`, scans with deletes or stamps hits while the old one fills,
-/// one that serves from the directory what the old one published while the old one still holds
-/// the lock, one that never takes the lock, and one that keeps an index that cannot see what the
-/// old one published.
+/// directory while the old instance holds its lock and has a fill in flight, and when it takes the
+/// lock. The old instance (slot 9411) starts over the directory as a late fill of the warm node
+/// left it ([`FirstTick`]): it says `ready read-only` while its first tick is held, and `ready
+/// read-write` once the tick has read the directory. It has a fill of `cas/late` held mid-body
+/// upstream, and a request of its own held half sent, which keeps it draining, and so holding the
+/// lock, until the test lets it go: a successor takes the lock at its first tick after the old one
+/// has exited, and only then sees what the old one published. The successor (slot 9412) takes the
+/// sockets and says `ready read-only`. Driven through the successor alone: a hit of an object its
+/// open found, a miss, and a refused PUT, with the listing of the whole directory (names, sizes,
+/// modes, inodes and times, after the tree was stamped with an old time) the same after them, the
+/// old one's staged fill still there, and the upstream asked once for the miss and not for the hit
+/// and not at all to write. After the old one's fill is released and published, the listing is
+/// again the same across more reads through the successor, which is still read-only, and the object
+/// the old one published after the successor's open is a miss for it (upstream asked once more, no
+/// hit counted). When the held request is let go, the old instance ends, its saved index holds the
+/// object it published, `/readyz` says `ready read-write`, `.stage` is empty, the object the old
+/// one published is a hit and the upstream is not asked, the counters are the successor's own, and
+/// every sidecar has its data file and back. Catches: a successor that clears `.stage`, scans with
+/// deletes or stamps hits while the old one fills, one that serves from the directory what the old
+/// one published while the old one still holds the lock, one that never takes the lock, one that
+/// keeps an index that cannot see what the old one published, and an old instance that is
+/// read-write on a saved index behind `.stage/` before it has read the directory.
 #[tokio::test]
 async fn a_cache_node_successor_over_a_warm_directory_writes_nothing_until_the_old_one_exits() {
     let node = Node::new("tslock-build");
@@ -539,10 +554,16 @@ async fn a_cache_node_successor_over_a_warm_directory_writes_nothing_until_the_o
             body.clone(),
         );
         async move {
-            let _tick = tick;
+            let mut tick = tick;
             let shared = pair.old.s3;
+            // A start over this directory is read-only until its first tick of the lock, which
+            // runs at once and reads the directory (see `FirstTick`): its first answer may come
+            // before that tick, so it is read-only while the tick is held, and the test waits,
+            // in a bounded number of tries, for the tick to make it read-write.
             let (status, text) = probe(shared, "/readyz").await;
-            assert_eq!((status, text.as_str()), (200, "ready read-write"));
+            assert_eq!((status, text.as_str()), (200, "ready read-only"));
+            tick.release().unwrap();
+            becomes_read_write(shared).await;
 
             // The old instance starts a fill, and the upstream holds it after the first half of
             // the body; the copy's writer makes its stage file meanwhile.
@@ -725,24 +746,27 @@ async fn warm_storage_node(node: &CombinedNode, socket: &Path, keys: &[&str]) {
     free_lock(&node.cache_dir().join(".lock")).await;
 }
 
-/// Asserts (T12), for a storage node with a local cache over a warm cache directory and dir
-/// tiers, what the successor does to the directory while the old instance holds its lock. The
-/// old instance (slot 9421) has a fill of the kind its drain leaves in `.stage/`, and a request
-/// of its own held half sent, which keeps it draining, and so holding the lock, until the test
-/// lets it go: a successor takes the lock at its first tick after the old one has exited, and
-/// only then sees what the old one published. The successor (slot 9422) takes the sockets and
-/// says `ready read-only`. Driven through the successor alone: a hit, a miss and a PUT, with the
-/// listing of the whole directory the same after them and the staged file still there, and the
-/// PUT in the hot tier. After the old instance has filled and published an object (read through
-/// it on a connection of its own, and its own staged name gone, which is the last thing a fill
-/// does to the directory), the listing is the same across more reads through the successor,
-/// which is still read-only, and that object is a miss for it (no hit counted). When the held
-/// request is let go, the old instance ends, its saved index holds the object it published,
-/// `/readyz` says `ready read-write`, `.stage` is empty, the object the old one published is a
-/// hit, and every sidecar has its data file and back. Catches: a successor that clears `.stage`,
-/// scans with deletes or stamps hits while the old one fills, one that serves from the directory
-/// what the old one published while the old one still holds the lock, a write-through that
-/// reaches the old one's directory, and one that never takes the lock.
+/// Asserts (T12), for a storage node with a local cache over a warm cache directory and dir tiers,
+/// what the successor does to the directory while the old instance holds its lock. The old instance
+/// (slot 9421) starts over the directory as a late fill of the warm node left it ([`FirstTick`]):
+/// it says `ready read-only` while its first tick is held, and `ready read-write` once the tick has
+/// read the directory. It has a fill of the kind its drain leaves in `.stage/`, and a request of
+/// its own held half sent, which keeps it draining, and so holding the lock, until the test lets it
+/// go: a successor takes the lock at its first tick after the old one has exited, and only then
+/// sees what the old one published. The successor (slot 9422) takes the sockets and says `ready
+/// read-only`. Driven through the successor alone: a hit, a miss and a PUT, with the listing of the
+/// whole directory the same after them and the staged file still there, and the PUT in the hot
+/// tier. After the old instance has filled and published an object (read through it on a connection
+/// of its own, and its own staged name gone, which is the last thing a fill does to the directory),
+/// the listing is the same across more reads through the successor, which is still read-only, and
+/// that object is a miss for it (no hit counted). When the held request is let go, the old instance
+/// ends, its saved index holds the object it published, `/readyz` says `ready read-write`, `.stage`
+/// is empty, the object the old one published is a hit, and every sidecar has its data file and
+/// back. Catches: a successor that clears `.stage`, scans with deletes or stamps hits while the old
+/// one fills, one that serves from the directory what the old one published while the old one still
+/// holds the lock, a write-through that reaches the old one's directory, one that never takes the
+/// lock, and an old instance that is read-write on a saved index behind `.stage/` before it has
+/// read the directory.
 #[tokio::test]
 async fn a_storage_node_successor_over_a_warm_directory_writes_nothing_until_the_old_one_exits() {
     let node = CombinedNode::new("tslock-combined");
@@ -763,10 +787,16 @@ async fn a_storage_node_successor_over_a_warm_directory_writes_nothing_until_the
     let work = |mut pair: Pair| {
         let (root, body, hot) = (root.clone(), body.clone(), node.hot());
         async move {
-            let _tick = tick;
+            let mut tick = tick;
             let shared = pair.old.s3;
+            // A start over this directory is read-only until its first tick of the lock, which
+            // runs at once and reads the directory (see `FirstTick`): its first answer may come
+            // before that tick, so it is read-only while the tick is held, and the test waits,
+            // in a bounded number of tries, for the tick to make it read-write.
             let (status, text) = probe(shared, "/readyz").await;
-            assert_eq!((status, text.as_str()), (200, "ready read-write"));
+            assert_eq!((status, text.as_str()), (200, "ready read-only"));
+            tick.release().unwrap();
+            becomes_read_write(shared).await;
             // A read of the old instance, half written, keeps its drain going and is finished
             // after the successor's scan: it fills an object the scan did not see.
             let hold = Hold::new();
