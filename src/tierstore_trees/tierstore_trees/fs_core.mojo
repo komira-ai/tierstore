@@ -28,7 +28,9 @@
 #
 #   - Ported: lookup, getattr, readlink, opendir, readdir, open, read and
 #     release on the namespace and on the trees of placements, with the Rust
-#     answers and errnos.
+#     answers and errnos; and, for the NFS front (step T15), `parent` (NFS's
+#     `..`) and `readdir_after` (a listing resumed after the last inode the
+#     client saw).
 #   - Later: the trees of folder records of `trees/<digest>`, read lazily
 #     through the read path, and the attachments of runs, which read them (a
 #     name in `trees/` is `ENOENT` here, as it is in the Rust release on a
@@ -630,6 +632,56 @@ struct TreeCore[P: PackSpans, T: Ticks](Movable):
             var entry = self._loaded[at].tree.entry(kid)
             var item = DirItem(entry.name.copy(), Entry(self._attr_of(number, self._loaded[at].tree, kid), TREE_TTL_S))
             if not sink.add(UInt64(k + 3), item^):
+                return
+
+    def parent(mut self, ino: UInt64) raises FsErrno -> UInt64:
+        """The directory that holds `ino` (NFS's `..`): the directory above a
+        tree's root or above a directory above the locations (`_root_parent`
+        of its path), the parent of an entry of a tree, and the mount's root
+        for the root and `trees/`. `ENOENT` for another number of the
+        namespace, a directory above no location, or an inode no tree has."""
+        if is_placed_dir(ino):
+            return self._root_parent(self._dir_path(ino))
+        var number = tree_of_ino(ino)
+        if number == 0:
+            if ino == ROOT or ino == TREES:
+                return ROOT
+            raise FsErrno.NOENT
+        var at = self._tree(number)
+        var index = index_of_ino(ino)
+        if not self._loaded[at].tree.has(index):
+            raise FsErrno.NOENT
+        var parent = self._loaded[at].tree.entry(index).parent
+        if parent:
+            return ino_of(number, parent.value())
+        return self._root_parent(self._loaded[at].tree.location())
+
+    def readdir_after[S: DirSink](mut self, ino: UInt64, after: UInt64, mut sink: S) raises FsErrno:
+        """Gives the children of the directory `ino` whose inode is above
+        `after` (0 for all), in ascending order of inode, each with its inode
+        as the position after it, to `sink` until it takes no more; no `.`
+        and no `..` (NFS's READDIRPLUS, whose cookie is the last inode the
+        client saw). The children of a directory are numbered in their
+        order, so that inode is the client's place in the listing. Refused
+        as `opendir` is."""
+        self.opendir(ino)
+        var number = tree_of_ino(ino)
+        var index = index_of_ino(ino)
+        var at = self._tree(number)
+        var count = self._loaded[at].tree.child_count(index)
+        var lo = 0
+        var hi = count
+        while lo < hi:
+            var mid = (lo + hi) // 2
+            if ino_of(number, self._loaded[at].tree.kid(index, mid)) <= after:
+                lo = mid + 1
+            else:
+                hi = mid
+        for k in range(lo, count):
+            var kid = self._loaded[at].tree.kid(index, k)
+            var entry = self._loaded[at].tree.entry(kid)
+            var item = DirItem(entry.name.copy(), Entry(self._attr_of(number, self._loaded[at].tree, kid), TREE_TTL_S))
+            if not sink.add(ino_of(number, kid), item^):
                 return
 
     def open(mut self, ino: UInt64, writing: Bool) raises FsErrno -> UInt64:

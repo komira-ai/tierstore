@@ -15,7 +15,8 @@ and the node's tree store (src/tierstore_cache); `ProviderFront` is it as
 the gRPC calls of `tierstore.mount.v1` and `jobscheduler.provider.v1`.
 
 The tree core of `tierstore fs` (step T12): `TreeCore` answers lookup,
-getattr, readlink, opendir, readdir, open, read and release on inode numbers,
+getattr, readlink, opendir, readdir, open, read and release on inode numbers
+(and, for the NFS front of step T15, `parent` and `readdir_after`),
 over the node's tree store, the trees of its placements numbered in the
 table of tree numbers (`TreeTable`) and read through `PackSpans`, with the
 Rust release's answers and errnos (`FsErrno`).
