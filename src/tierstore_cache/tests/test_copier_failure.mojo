@@ -1,6 +1,6 @@
 # =============================================================================
-# test_failure.mojo: the reasons an attempt to copy a record failed, and the
-# words that name them.
+# test_copier_failure.mojo: the reasons an attempt to copy a record failed, and
+# the words that name them.
 #
 # Ports crates/tierstore/src/outbox_copier/failure_tests.rs, one test for one
 # with the same names (prefixed test_), and adds the text of an error.

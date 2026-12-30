@@ -1,5 +1,5 @@
 # =============================================================================
-# test_index.mojo: the two indexes of the copier's queue, `CopyRun` and
+# test_copier_index.mojo: the two indexes of the copier's queue, `CopyRun` and
 # `CopyDueHeap` (copier_index.mojo), by what they answer after
 # numbers are taken out from the front, the middle and the end.
 # =============================================================================

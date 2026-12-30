@@ -1,5 +1,5 @@
 # =============================================================================
-# test_queue.mojo: the copier's queue on its own: what it refuses, what a
+# test_copier_queue.mojo: the copier's queue on its own: what it refuses, what a
 # delete cancels, and when a retry may start, with the time given by the test.
 #
 # Ports crates/tierstore/src/outbox_copier/queue_tests.rs, one test for one

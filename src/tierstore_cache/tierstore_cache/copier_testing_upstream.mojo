@@ -453,7 +453,9 @@ struct CopierUpstream(Movable):
     def _take_failure(mut self, op: UInt8, key: String) -> Optional[CopyError]:
         """The failure planned for this call, if any: the first planned for
         its kind, else the first rule of its kind and key; each is used up
-        by the call."""
+        by the call, so a matching rule is used up even when a planned
+        failure is the one returned, as in Rust's `FaultyBackend::arrive`
+        (crates/tierstore/src/faulty.rs)."""
         var injected = Optional[CopyError]()
         for i in range(len(self._planned)):
             if self._planned[i].op == op:
