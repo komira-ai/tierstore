@@ -63,11 +63,6 @@ name no other place."""
 comptime DEFAULT_MAX_SOURCES = 16384
 """The most sources held at once: `trees.max_sources`' default."""
 
-comptime RELEASED = "the source was released"
-"""What a Mount of a source released while it was asked is refused with (in
-Rust, a Mount waiting on the source when a release comes)."""
-
-
 @fieldwise_init
 struct ProviderSettings(Copyable, Movable):
     """The settings of a provider, fixed at start."""
@@ -129,15 +124,15 @@ struct MountProvider[R: ObjectReader, T: Ticks](Movable):
 
     # ---- what a test looks at --------------------------------------------------
 
-    def reader(mut self) -> ref [self._reader] Self.R:
+    def reader(ref self) -> ref [self._reader] Self.R:
         """The store the lists are read from."""
         return self._reader
 
-    def trees(mut self) -> ref [self._trees] NodeTrees:
+    def trees(ref self) -> ref [self._trees] NodeTrees:
         """The tree store the trees are placed in."""
         return self._trees
 
-    def ticks(mut self) -> ref [self._ticks] Self.T:
+    def ticks(ref self) -> ref [self._ticks] Self.T:
         """The clock."""
         return self._ticks
 
@@ -230,7 +225,7 @@ struct MountProvider[R: ObjectReader, T: Ticks](Movable):
         check_name("agent", agent)
         var floors = Dict[String, UInt64]()
         for i in range(len(keep_attempts)):
-            var run = keep_attempts[i].run
+            var run = keep_attempts[i].run.copy()
             var floor = keep_attempts[i].attempt
             var had = floors.get(run)
             if not had or floor < had.value():
@@ -295,7 +290,7 @@ struct MountProvider[R: ObjectReader, T: Ticks](Movable):
             now,
         )
         self._held[at].stage = outcome.stage
-        self._held[at].why = outcome.why^
+        self._held[at].why = outcome.why.copy()
 
     def _placement_at(mut self, id: SourceId) -> Optional[PlacementId]:
         """The placement at exactly the path of `id`, if one is alive."""
@@ -315,7 +310,7 @@ struct MountProvider[R: ObjectReader, T: Ticks](Movable):
 
     def _answer(self, id: SourceId) -> String:
         """The directory of the source `id` under the mount."""
-        var mountpoint = self._settings.mountpoint
+        var mountpoint = self._settings.mountpoint.copy()
         if mountpoint.endswith("/"):
             return String(mountpoint, id.path())
         return String(mountpoint, "/", id.path())

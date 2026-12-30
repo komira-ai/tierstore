@@ -73,13 +73,15 @@ def _said(answer: GrpcResponse) raises -> String:
     if answer.grpc_status != 0:
         assert_equal(len(answer.body), 0)
         return String(answer.grpc_status, " ", answer.grpc_message)
-    var message = List[UInt8](grpc_decode_unary(Span(answer.body)))
+    var message = List[UInt8]()
+    message.extend(grpc_decode_unary(Span(answer.body)))
     return String("0 ", len(message))
 
 
 def _mount_path(answer: GrpcResponse) raises -> String:
     assert_equal(answer.grpc_status, UInt8(0))
-    var message = List[UInt8](grpc_decode_unary(Span(answer.body)))
+    var message = List[UInt8]()
+    message.extend(grpc_decode_unary(Span(answer.body)))
     var read = MountResponse.decode(Span(message))
     assert_equal(read.prepare_ms, UInt64(0))
     assert_equal(len(read.prepare_steps), 0)
@@ -87,11 +89,11 @@ def _mount_path(answer: GrpcResponse) raises -> String:
 
 
 def _prepare(src: Optional[Source], key: String, mode: Int32 = 1) -> List[UInt8]:
-    return PrepareRequest(src, key, mode, "host-1").encode()
+    return PrepareRequest(src.copy(), key, mode, "host-1").encode()
 
 
 def _source(src: Optional[Source]) -> List[UInt8]:
-    return SourceRequest(src).encode()
+    return SourceRequest(src.copy()).encode()
 
 
 def _sweep(agent: String, keep: String) -> List[UInt8]:
@@ -243,7 +245,8 @@ def test_a_sweep_answers_its_count() raises:
     _ = _call(front, String(CURRENT, "Mount"), _source(source("js.2", 0)))
     var answer = _call(front, String(LEGACY, "Sweep"), _sweep(AGENT, ""))
     assert_equal(answer.grpc_status, UInt8(0))
-    var message = List[UInt8](grpc_decode_unary(Span(answer.body)))
+    var message = List[UInt8]()
+    message.extend(grpc_decode_unary(Span(answer.body)))
     assert_equal(sweep_released(Span(message)), UInt32(2))
     assert_equal(_said(_call(front, String(CURRENT, "Sweep"), _sweep("", ""))), "3 the agent is 1 to 120 bytes")
     assert_equal(_said(_call(front, String(CURRENT, "Release"), _source(None))), "3 no source")

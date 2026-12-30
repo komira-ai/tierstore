@@ -335,37 +335,50 @@ def _mk_refuses_first() raises -> _RefusesFirstConnector:
     return _RefusesFirstConnector()
 
 
+def _http(status: Int, reason: String, body: String, headers: String = "") -> ScriptedStream:
+    """A connection that answers `status` with `body`, then closes."""
+    return ScriptedStream.from_read_script(
+        _bytes(
+            String("HTTP/1.1 ", status, " ", reason, "\r\nContent-Length: ", body.byte_length(), "\r\n")
+            + "Connection: close\r\n"
+            + headers
+            + "\r\n"
+            + body
+        )
+    )
+
+
+def _head_then(var head: ScriptedStream, var get: ScriptedStream) -> ScriptedConnector:
+    """A HEAD answered by `head`, then a GET, on its own dial, by `get`."""
+    var c = ScriptedConnector.with_stream(head^)
+    c.arm_next(get^)
+    return c^
+
+
 def _mk_body() raises -> ScriptedConnector:
+    """A HEAD of an object of 3 bytes, then a GET of it."""
+    return _head_then(_http(200, "OK", "abc", 'ETag: "e1"\r\n'), _http(200, "OK", "abc", 'ETag: "e1"\r\n'))
+
+
+def _mk_head_only() raises -> ScriptedConnector:
+    """A HEAD of an object of 3 bytes, and no other dial."""
     return _answer(200, "OK", "abc", 'ETag: "e1"\r\n')
-
-
-def _second() raises -> Bool:
-    """Counts a connection of the process; whether it is not the first."""
-    var dials = _dials()
-    dials[] += 1
-    return dials[] > 1
 
 
 def _mk_then_404() raises -> ScriptedConnector:
     """A HEAD of an object of 3 bytes, then a GET that finds none."""
-    if _second():
-        return _mk_404()
-    return _mk_body()
+    return _head_then(_http(200, "OK", "abc", 'ETag: "e1"\r\n'), _http(404, "Not Found", ""))
 
 
 def _mk_then_500() raises -> ScriptedConnector:
     """A HEAD of an object of 3 bytes, then a GET answered 500."""
-    if _second():
-        return _mk_500()
-    return _mk_body()
+    return _head_then(_http(200, "OK", "abc", 'ETag: "e1"\r\n'), _http(500, "Internal Server Error", ""))
 
 
 def _mk_then_longer() raises -> ScriptedConnector:
     """A HEAD of an object of 1 byte, then a GET of 6: the object was
     written again between the two."""
-    if _second():
-        return _answer(200, "OK", "abcdef", 'ETag: "e2"\r\n')
-    return _answer(200, "OK", "a", 'ETag: "e1"\r\n')
+    return _head_then(_http(200, "OK", "a", 'ETag: "e1"\r\n'), _http(200, "OK", "abcdef", 'ETag: "e2"\r\n'))
 
 
 def _pattern(n: Int, seed: Int) -> List[UInt8]:
@@ -406,17 +419,15 @@ def test_a_bounded_read_is_a_head_then_a_get_within_the_bound() raises:
     assert_true(read.found)
     assert_false(read.over)
     assert_equal(String(unsafe_from_utf8=Span(read.bytes)), "abc")
-    var bounded = present.read("cas/l/x", 2)
+    var head_only = _store(_mk_head_only)
+    var bounded = head_only.read("cas/l/x", 2)
     assert_true(bounded.found)
     assert_true(bounded.over)
     assert_equal(len(bounded.bytes), 0)
-    _dials()[] = 0
     var gone = _store(_mk_then_404)
     assert_false(gone.read("cas/l/x", 3).found)
-    _dials()[] = 0
     var longer = _store(_mk_then_longer)
     assert_true(longer.read("cas/l/x", 3).over)
-    _dials()[] = 0
     var failing = _store(_mk_then_500)
     var said = String("read")
     try:

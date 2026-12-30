@@ -96,9 +96,9 @@ struct ProviderFront[R: ObjectReader, T: Ticks](GrpcDispatch, GrpcStreamDispatch
             return _status(GRPC_STATUS_UNIMPLEMENTED, String())
         if codec_id_for_content_type(content_type) != CODEC_ID_GRPC:
             return _status(GRPC_STATUS_UNIMPLEMENTED, String("unsupported content-type"))
-        var message: List[UInt8]
+        var message = List[UInt8]()
         try:
-            message = List[UInt8](grpc_decode_unary(Span(request_body)))
+            message.extend(grpc_decode_unary(Span(request_body)))
         except e:
             var said = String(e)
             if said.startswith("[grpc:12]"):

@@ -333,12 +333,12 @@ def main() raises:
     )
     var front = ProviderFront[MemoryStore, VirtualTicks](provider^)
     var src = Optional[Source](Source("agent-1", "js.1", 0, 0))
-    var prepare = PrepareRequest(src, key, 1, "host-1").encode()
+    var prepare = PrepareRequest(src.copy(), key, 1, "host-1").encode()
     var prepared = front.dispatch_grpc(
         "/jobscheduler.provider.v1.MountProvider/Prepare", "application/grpc", grpc_encode_unary(Span(prepare))
     )
     assert_equal(prepared.grpc_status, 0)
-    var mount = SourceRequest(src).encode()
+    var mount = SourceRequest(src.copy()).encode()
     var mounted = front.dispatch_grpc(
         "/tierstore.mount.v1.MountProvider/Mount", "application/grpc", grpc_encode_unary(Span(mount))
     )

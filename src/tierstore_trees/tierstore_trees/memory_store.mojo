@@ -154,9 +154,11 @@ struct MemoryStore(Movable, ObjectReader, TreeStore):
         if not found:
             self.log.append(String("GET ", key, " 404"))
             return Fetched.missing()
-        self.log.append(String("GET ", key, " 200"))
         if UInt64(len(found.value())) > most:
+            # As the S3 store: a HEAD that finds it too large, and no GET.
+            self.log.append(String("HEAD ", key, " 200"))
             return Fetched.too_large()
+        self.log.append(String("GET ", key, " 200"))
         return Fetched(True, False, found.value().copy())
 
     def create(mut self, key: String, size: UInt64, mut body: Body, sha256: TreeDigest) raises:

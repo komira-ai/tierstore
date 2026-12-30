@@ -162,7 +162,7 @@ def source_at(path: String) -> Optional[SourceId]:
 def _hex_of(text: String) -> String:
     """The lowercase hex of the bytes of `text`."""
     var digits = _HEX.as_bytes()
-    var out = String(capacity=2 * text.byte_length())
+    var out = String(capacity_bytes=2 * text.byte_length())
     for b in text.as_bytes():
         out += chr(Int(digits[Int(b >> 4)]))
         out += chr(Int(digits[Int(b & 0x0F)]))

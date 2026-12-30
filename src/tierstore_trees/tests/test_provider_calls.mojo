@@ -33,7 +33,7 @@ from tierstore_trees.provider_wire import KeptAttempt, Source
 from tierstore_trees.folder_tree import tree_from_folder
 from tierstore_trees.provider_testing import make_folder
 from tierstore_trees.testing import scratch, write_file
-from tstr_codec import TreeDigest
+from tstr_codec import BlobSource, TreeDigest
 from tstree_codec import ListEntry, TreeList
 
 comptime REF_WHY = "3 the ref is not the key of a tree list: cas/l/ and 64 lowercase hex digits"
@@ -151,9 +151,9 @@ def test_a_ref_the_provider_cannot_use_is_refused_with_its_reason() raises:
     var key = _put(rig, malformed)
     assert_true(_refusal(rig, "js.malformed", key).startswith("9 tree list line 2: malformed: "))
     var unhashed = List[ListEntry]()
-    unhashed.append(ListEntry.file("a", 0o644, 5, None, None))
+    unhashed.append(ListEntry.file("a", 0o644, 5, BlobSource("k", 0), None))
     key = _put(rig, TreeList(unhashed^).encode())
-    assert_equal(_refusal(rig, "js.unhashed", key), '9 file "a" has no sha256')
+    assert_equal(_refusal(rig, "js.unhashed", key), "9 tree list line 2: file without sha256")
     var below = List[String]()
     below.append("a")
     below.append("a/b")
@@ -173,7 +173,7 @@ def test_a_ref_the_provider_cannot_use_is_refused_with_its_reason() raises:
         String("9 the L2 sidecar cas/l2/", forty.id.hex(), " is over ", bound, " bytes"),
     )
     assert_equal(
-        _refusal(rig, "js.large", rig.key), "9 the tree is refused: tree too large: 6000 bytes of files, at most 5000"
+        _refusal(rig, "js.large", rig.key.copy()), "9 the tree is refused: tree too large: 6000 bytes of files, at most 5000"
     )
     assert_equal(len(rig.paths()), 0)
 
@@ -274,7 +274,7 @@ def test_a_tree_the_node_cannot_make_now_is_unavailable() raises:
         "14 the tree was not made: too many placements: placements: budget 0, held 0 (0 in use), needed 1: every",
         " item that holds it is in use",
     )
-    assert_equal(_refusal(rig, "js.1", rig.key), why)
+    assert_equal(_refusal(rig, "js.1", rig.key.copy()), why)
     assert_equal(rig.mount_said(source("js.1", 0)), why)
     assert_equal(rig.gets(rig.sidecar), 2)
 
@@ -287,7 +287,7 @@ def test_a_source_past_the_cap_of_placements_mounts_once_a_held_source_is_releas
     assert_equal(rig.mounted("js.1", 0), path_of("js.1", 0))
     assert_equal(rig.mounted("js.1", 1), path_of("js.1", 1))
     assert_equal(
-        _refusal(rig, "js.2", rig.key),
+        _refusal(rig, "js.2", rig.key.copy()),
         String(
             "14 the tree was not made: too many placements: placements: budget 2, held 2 (2 in use), needed 1:",
             " every item that holds it is in use",
@@ -344,7 +344,7 @@ def test_prepare_is_idempotent_by_source_and_ref() raises:
     that prepares again, or that silently takes another tree."""
     var rig = Rig("provider-idempotent")
     assert_equal(rig.mounted("js.1", 0), path_of("js.1", 0))
-    assert_equal(rig.prepare_said(source("js.1", 0), rig.key), "ok")
+    assert_equal(rig.prepare_said(source("js.1", 0), rig.key.copy()), "ok")
     assert_equal(rig.provider.waiting(), 0)
     assert_equal(rig.gets(rig.sidecar), 1)
     var other = String("cas/l/", TreeDigest().hex())
@@ -469,7 +469,7 @@ def test_after_a_restart_the_placements_are_found_by_their_paths() raises:
     assert_equal(rig.provider.trees().placement(at, now).value().expires_ms, now + 24 * HOUR_MS)
     assert_equal(rig.mount_said(source("js.9", 0)), String("14 ", NOT_PREPARED_HERE))
     assert_equal(rig.release_said(source("js.1", 0)), "ok")
-    assert_equal(rig.prepare_said(source("js.3", 0), rig.key), "ok")
+    assert_equal(rig.prepare_said(source("js.3", 0), rig.key.copy()), "ok")
     assert_equal(rig.provider.mount(source("js.3", 0)), path_of("js.3", 0))
     assert_equal(rig.provider.sweep(AGENT, _one("js.3"), _no_attempts()), UInt32(1))
     assert_equal(len(rig.paths()), 1)
@@ -575,18 +575,18 @@ def test_a_new_source_past_the_bound_of_the_table_is_unavailable_until_one_is_re
     is held. Catches a table that grows past its bound, or a second Prepare
     charged twice."""
     var rig = Rig("provider-sources", TreesConfig(), ProviderSettings(String(MOUNT), 2, UInt64(1 << 20)))
-    assert_equal(rig.prepare_said(source("js.1", 0), rig.key), "ok")
-    assert_equal(rig.prepare_said(source("js.2", 0), rig.key), "ok")
-    assert_equal(rig.prepare_said(source("js.1", 0), rig.key), "ok")
+    assert_equal(rig.prepare_said(source("js.1", 0), rig.key.copy()), "ok")
+    assert_equal(rig.prepare_said(source("js.2", 0), rig.key.copy()), "ok")
+    assert_equal(rig.prepare_said(source("js.1", 0), rig.key.copy()), "ok")
     assert_equal(
-        rig.prepare_said(source("js.3", 0), rig.key),
+        rig.prepare_said(source("js.3", 0), rig.key.copy()),
         String(
             "14 too many sources: sources: budget 2, held 2 (2 in use), needed 1: every item that holds it is in",
             " use (trees.max_sources): release one, or retry",
         ),
     )
     assert_equal(rig.release_said(source("js.1", 0)), "ok")
-    assert_equal(rig.prepare_said(source("js.3", 0), rig.key), "ok")
+    assert_equal(rig.prepare_said(source("js.3", 0), rig.key.copy()), "ok")
     assert_equal(rig.provider.held(), 2)
 
 
@@ -601,7 +601,7 @@ def test_with_the_folder_objs_a_tree_under_objs_l_mounts() raises:
     rig.provider.reader().plant(String("objs/l/", id), rig.tree.list.copy())
     rig.provider.reader().plant(String("objs/l2/", id), rig.tree.manifest.copy())
     assert_equal(
-        rig.prepare_said(source("js.1", 0), rig.key),
+        rig.prepare_said(source("js.1", 0), rig.key.copy()),
         "3 the ref is not the key of a tree list: objs/l/ and 64 lowercase hex digits",
     )
     assert_equal(_refusal(rig, "js.1", String("objs/l/", id)), path_of("js.1", 0))

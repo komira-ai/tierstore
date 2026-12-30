@@ -25,6 +25,7 @@
 # =============================================================================
 
 from std.collections import Optional
+from std.builtin.swap import swap
 from std.io import FileDescriptor
 
 from crypto import Sha256
@@ -83,6 +84,12 @@ struct Fetched(Movable):
     @staticmethod
     def too_large() -> Fetched:
         return Fetched(True, True, List[UInt8]())
+
+    def take_bytes(mut self) -> List[UInt8]:
+        """The bytes read, which the value then no longer holds."""
+        var out = List[UInt8]()
+        swap(out, self.bytes)
+        return out^
 
 
 trait ObjectReader(Deinitable, Movable):

@@ -231,6 +231,21 @@ def test_the_mounted_paths_are_the_sorted_fs_locations_of_live_placements() rais
     assert_equal(left[0], "b/2")
 
 
+def test_the_mounted_paths_are_in_the_order_of_the_tables_keys() raises:
+    """Placements at `a` and at `a-b`: `a-b` comes first, as the table's keys
+    `a-b/` and `a/` order them (and as the Rust store lists them), though
+    `a` sorts before `a-b` as bare text. Catches a list in the order of the
+    bare paths."""
+    var root = scratch("tree-fs-paths-order")
+    var store = open_store(root)
+    _ = put(store, small_tree(), at_one(fs_at("a")))
+    _ = put(store, dir_tree("bin"), at_one(fs_at("a-b")))
+    var paths = store.fs_paths(0)
+    assert_equal(len(paths), 2)
+    assert_equal(paths[0], "a-b")
+    assert_equal(paths[1], "a")
+
+
 def test_an_image_placement_is_released_as_a_tree_of_records_is() raises:
     """A version 2 list placed as an image at `jobs/1`, then released: its
     path is gone and the image's tree with it. Catches a release that keeps
@@ -255,4 +270,5 @@ def main() raises:
     test_a_renewal_takes_at_most_ttl_max_and_never_shortens_a_lease()
     test_a_renewal_of_a_placement_that_is_not_alive_is_refused()
     test_the_mounted_paths_are_the_sorted_fs_locations_of_live_placements()
+    test_the_mounted_paths_are_in_the_order_of_the_tables_keys()
     test_an_image_placement_is_released_as_a_tree_of_records_is()

@@ -16,7 +16,7 @@ from tierstore_trees.testing import scratch, write_file
 
 
 def _mount(mut rig: Rig, run: String) -> String:
-    var prepared = rig.prepare_said(source(run, 0), rig.key)
+    var prepared = rig.prepare_said(source(run, 0), rig.key.copy())
     if prepared != "ok":
         return prepared
     return rig.mount_said(source(run, 0))

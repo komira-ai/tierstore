@@ -119,7 +119,7 @@ def test_an_attempt_finds_the_same_source_placed_without_one() raises:
     assert_equal(rig.mount_said(source("js.9", 0, 3)), String("14 ", NOT_PREPARED_HERE))
     assert_equal(rig.release_said(source("js.1", 0, 3)), "ok")
     assert_true(_gone(rig, place_of("js.1", 0)))
-    assert_equal(rig.prepare_said(source("js.2", 0, 1), rig.key), "ok")
+    assert_equal(rig.prepare_said(source("js.2", 0, 1), rig.key.copy()), "ok")
     assert_equal(rig.provider.mount(source("js.2", 0, 1)), path_of("js.2", 0, 1))
     assert_true(_readable(rig, place_of("js.2", 0)))
     assert_true(_readable(rig, _place("js.2", 1)))
@@ -131,7 +131,7 @@ def test_each_attempt_is_prepared_with_its_own_ref() raises:
     attempts of one source taken for one source."""
     var rig = Rig("attempt-refs")
     var other = String("cas/l/", TreeDigest().hex())
-    assert_equal(rig.prepare_said(source("js.1", 0, 1), rig.key), "ok")
+    assert_equal(rig.prepare_said(source("js.1", 0, 1), rig.key.copy()), "ok")
     assert_equal(rig.prepare_said(source("js.1", 0, 2), other), "ok")
     assert_equal(
         rig.prepare_said(source("js.1", 0, 1), other), String("9 the source was prepared with another ref, ", rig.key)

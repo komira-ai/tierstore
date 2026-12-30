@@ -127,7 +127,7 @@ struct Rig(Movable):
         """Moves the clock on by `ms`."""
         self.provider.ticks().now += ms
 
-    def gets(mut self, key: String) -> Int:
+    def gets(self, key: String) -> Int:
         """How many reads of `key` the store was asked."""
         var count = 0
         var wanted = String("GET ", key, " ")

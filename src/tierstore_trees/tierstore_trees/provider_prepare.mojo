@@ -111,7 +111,7 @@ def prepare_source[
         return Outcome.refused(String("the path ", id.path(), " is not a location of the mount"))
     var ttl = trees.config().ttl_max_ms
     if read.found:
-        return _from_sidecar(trees, read.bytes^, digest, sidecar, at, ttl, now_ms)
+        return _from_sidecar(trees, read.take_bytes(), digest, sidecar, at, ttl, now_ms)
     var listed: Fetched
     try:
         listed = reader.read(key, max_list_bytes)
@@ -127,7 +127,7 @@ def prepare_source[
             return Outcome.refused(
                 String("tree list digest mismatch: expected ", digest.hex(), ", the bytes hash to ", actual.hex())
             )
-        return _image(trees, listed.bytes^, digest, at, ttl, now_ms)
+        return _image(trees, listed.take_bytes(), digest, at, ttl, now_ms)
     return _from_v1(trees, listed.bytes, digest, at, ttl, now_ms)
 
 
@@ -143,11 +143,12 @@ def _from_sidecar(
     """The tree of the version 2 list an L2 sidecar holds."""
     var projection: List[UInt8]
     try:
-        var list = open_sidecar(Optional(Span(bytes)), digest)
+        var list = open_sidecar(Optional(Span(bytes).as_imm()), digest)
         projection = list.projection()
     except e:
         if e.unsupported():
-            return Outcome.refused(String("tree list not supported: ", e.message))
+            # komira's text is the Rust one: `tree list not supported: <reason>`.
+            return Outcome.refused(e.message.copy())
         return Outcome.refused(String("the L2 sidecar ", sidecar, " is refused: ", e.message))
     return _image(trees, projection^, digest, at, ttl, now_ms)
 

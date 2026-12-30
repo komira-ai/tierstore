@@ -709,15 +709,19 @@ struct TreeStore(Movable):
 
     def fs_paths(self, now_ms: UInt64) -> List[String]:
         """The paths under the mount that the placements alive at `now_ms`
-        are at, ascending bytewise (the Rust `mount_paths`)."""
-        var out = List[String]()
+        are at, in the order of the table's keys, each path with a `/` after
+        it ascending bytewise (the Rust `mount_paths`: `a-b` before `a`)."""
+        var keyed = List[String]()
         for i in range(len(self._state.placements)):
             if self._state.placements[i].expires_ms <= now_ms:
                 continue
             for j in range(len(self._state.placements[i].locations)):
                 if not self._state.placements[i].locations[j].is_s3():
-                    out.append(self._state.placements[i].locations[j].path())
-        sort_strings(out)
+                    keyed.append(String(self._state.placements[i].locations[j].path(), "/"))
+        sort_strings(keyed)
+        var out = List[String](capacity=len(keyed))
+        for i in range(len(keyed)):
+            out.append(String(keyed[i][byte = 0 : keyed[i].byte_length() - 1]))
         return out^
 
     def _alive(self, id: PlacementId, now_ms: UInt64) -> Int:
