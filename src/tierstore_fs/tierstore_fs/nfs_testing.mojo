@@ -15,7 +15,8 @@
 # whose handles carry `EPOCH`; `ask` answers one record of the client, as a
 # connection would. `NfsClient` is a TCP client of a front that is served.
 # `RefusingListener` is a loopback listener whose accepts fail with the errno
-# its `Refusals` give while the test says so, and counts every accept.
+# its `Refusals` give while the test says so, and counts every accept; the
+# test may take the connections that wait off its queue (`drop_waiting`).
 #
 # `FakeRunner` is the runner of the mount's tests: it keeps every command and
 # its limit and every pause, answers each program with what the test queued
@@ -466,6 +467,18 @@ struct RefusingListener(NfsListener):
 
     def port(self) raises -> UInt16:
         return self._listener.local_port()
+
+    def drop_waiting(mut self) -> Int:
+        """Takes the connections that wait off the queue and closes them,
+        asking no accept the acceptor counts (as clients that went away);
+        how many."""
+        var dropped = 0
+        while True:
+            var got = self._listener.try_accept()
+            if not got.is_ready():
+                return dropped
+            _ = TcpStream(Int32(Int(got.value())))
+            dropped += 1
 
     def try_accept(mut self) -> TryIoResult:
         _ = self._refusals._words[].calls.fetch_add(Int32(1))

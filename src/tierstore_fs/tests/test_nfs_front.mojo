@@ -598,6 +598,40 @@ def test_lanes_whose_queue_cannot_hold_a_call_of_every_connection_are_refused() 
     _ = front^.stop()
 
 
+def test_a_failure_after_the_backoff_passed_with_no_connection_waiting_is_said_again() raises:
+    """A failed accept (EMFILE) is said; its connection then goes away
+    before any accept takes it, and once the backoff passes a turn finds no
+    connection waiting, which ends the row of failures; a failure of the
+    next connection is said again, with no accept having succeeded between.
+    Catches: a row of failures that lasts through a quiet listener, so a
+    failure days later is never said."""
+    var refusals = Refusals()
+    refusals.refuse(EMFILE)
+    var clock = ManualClock(start_ns=T0_NS)
+    var speaker = LinesSpeaker()
+    var acceptor = RefusingAcceptor(
+        RefusingListener(refusals), nfs_of("nfs-accept-quiet"), _lanes(), JUKEBOX_MS, clock.copy(), speaker.copy()
+    )
+    var first = NfsClient(acceptor.port())
+    acceptor.turn()
+    assert_equal(refusals.calls(), 1)
+    assert_equal(len(speaker.err_lines()), 1)
+    assert_equal(acceptor.listener.drop_waiting(), 1, "the waiting connection goes away")
+    clock.advance_ns(UInt64(ACCEPT_BACKOFF_MS) * 1_000_000)
+    acceptor.turn()
+    assert_equal(refusals.calls(), 1, "a quiet listener asks no accept")
+    var second = NfsClient(acceptor.port())
+    acceptor.turn()
+    assert_equal(refusals.calls(), 2)
+    assert_equal(acceptor.counts.accept_failed, 2)
+    assert_equal(len(speaker.err_lines()), 2, "the failure after the quiet turn is said again")
+    assert_equal(speaker.err_lines()[1], speaker.err_lines()[0])
+    var counts = acceptor.finish()
+    assert_equal(counts.served, 0)
+    _ = first^
+    _ = second^
+
+
 def main() raises:
     test_the_front_serves_calls_of_several_connections_over_tcp()
     test_a_call_split_across_writes_and_calls_sent_together_are_answered_in_order()
@@ -609,6 +643,7 @@ def main() raises:
     test_a_stop_ends_a_connection_its_client_keeps_open()
     test_an_address_that_cannot_be_bound_is_refused_by_name()
     test_a_failed_accept_is_counted_said_once_and_not_retried_until_a_connection_ends_or_the_backoff_passes()
+    test_a_failure_after_the_backoff_passed_with_no_connection_waiting_is_said_again()
     test_an_accept_its_client_aborted_is_counted_and_asked_again_at_the_next_turn()
     test_lanes_whose_queue_cannot_hold_a_call_of_every_connection_are_refused()
     test_a_start_serves_then_mounts_and_a_stop_unmounts_while_still_serving()
