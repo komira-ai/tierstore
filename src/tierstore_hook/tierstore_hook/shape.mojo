@@ -58,13 +58,15 @@ struct FsShape(Copyable, Equatable, Movable, Writable):
 
     def moved(self, other: FsShape) -> List[String]:
         """The names of the paths that differ between `self` and `other`, in
-        the order of the params."""
+        the order of the params. Paths are compared by component, as the Rust
+        release's `PathBuf`s compare: `/run/x/`, `//run/x` and `/run/./x` are
+        `/run/x`."""
         var moved = List[String]()
-        if self.mountpoint != other.mountpoint:
+        if _path_key(self.mountpoint) != _path_key(other.mountpoint):
             moved.append("mountpoint")
-        if self.control_socket != other.control_socket:
+        if _path_key(self.control_socket) != _path_key(other.control_socket):
             moved.append("control_socket")
-        if self.runtime_dir != other.runtime_dir:
+        if _path_key(self.runtime_dir) != _path_key(other.runtime_dir):
             moved.append("runtime_dir")
         return moved^
 
@@ -274,6 +276,18 @@ def _components(path: String) -> String:
     if out.byte_length() == 0:
         return String("/")
     return out
+
+
+def _path_key(path: String) -> String:
+    """`path` in a form two paths share when Rust's `Path` equality takes them
+    for one: its components (`_components`), after `:` for a relative path and
+    `.:` for one that starts with a `.` component, so that `/a`, `a` and `./a`
+    stay three paths."""
+    if path.startswith("/"):
+        return _components(path)
+    if path == "." or path.startswith("./"):
+        return String(".:", _components(path))
+    return String(":", _components(path))
 
 
 def _plain(path: String) -> Optional[String]:

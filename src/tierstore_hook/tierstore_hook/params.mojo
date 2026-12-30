@@ -416,7 +416,9 @@ def _read_text(path: String) raises ParamsError -> String:
 
 def _scalars_of(text: String) raises ParamsError -> Dict[String, TomlValue]:
     """The table of `text`, its scalars by key; refuses text that is not
-    TOML, and a value that is not a scalar (a date included)."""
+    TOML, and a value that is not a scalar (a date included), naming of
+    several such keys the least in byte order, as the Rust release's
+    `BTreeMap` finds it."""
     var why = Optional[String](None)
     var scalars = Dict[String, TomlValue]()
     var bad = Optional[String](None)
@@ -426,7 +428,7 @@ def _scalars_of(text: String) raises ParamsError -> Dict[String, TomlValue]:
             var kind = table.get(key).kind()
             if kind == TomlKind.STRING or kind == TomlKind.INTEGER or kind == TomlKind.FLOAT or kind == TomlKind.BOOLEAN:
                 scalars[key] = table.get(key).copy()
-            elif not bad:
+            elif not bad or key < bad.value():
                 bad = Optional[String](key)
     except e:
         why = Optional[String](String(e))
