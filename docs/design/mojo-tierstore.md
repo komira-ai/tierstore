@@ -633,15 +633,16 @@ up measures both forms against the same directory bucket.
 | T10 | `tierstore_fetch` | K3, K7, K17, K24, T3, T9 | the engine's tests on the manual clock: single flight, hedges, the dirty-byte gate, the lost path |
 | T11 | The mount provider | K6, K17, K19, K24, T1, T4, T10 | the provider's Prepare, Mount and Release, under `tierstore.mount.v1` and under `jobscheduler.provider.v1` |
 | T12 | `tierstore_trees`: the tree core | K24, T2, T4, T11 | lookup, readdir and read on a fixture tree; a version 1 manifest attaches |
-| T13 | `tierstore_fs`: the FUSE adapter | K21a, K21b, K21c, K24, T12 | the adapter's replies on a fake channel; beta: black-box `start-without-fs`, `t1-cycles`, `t2-placements`, `t3-stall`, `restart` against the Mojo binary |
+| T13 | `tierstore_fs`: the FUSE adapter | K21a, K21b, K21c, K24, T12 | the adapter's replies on a fake channel; its black-box cases run at T19a |
 | T14 | The put directory and the put ingest | K24, T13 | the put journal fixtures; a put survives a restart |
 | T15 | The NFS front (macOS) | K22, K23, K24, T13 | the front's replies to the captured frames; beta: `tierstore-mac-check` against the Mojo binary |
 | T16 | The metric families and `/metricz` | K10, K24, T4, T5 | the families of `/metricz` equal those of `docs/metrics.md` |
 | T17 | The black-box driver: `--tierstore-from` and `--tierstore-to` (Rust) | — | the `switch` case with both flags on the Rust binary passes; a missing binary is refused by name |
 | T18 | `update-hook` and `config-hook` in Mojo | K23, K24, T2, T5, T14 | the hook-record fixtures; `prepare` on an `fs` node with no hand-over words refuses with `mode_unsupported` |
-| T19 | Packaging and the capability words (restart mode) | K24, T13, T16, T18 | the units' command line parses; `--capabilities` lists no hand-over word; beta: the switch case Rust to Mojo and back by restart |
-| T20 | The hand-over: offer and take, and adoption from the descriptor store | K5, K24, T19 | the `take 1` fixtures; beta: the switch case in hand-over mode, both ways |
-| T21 | The first switch of a drained node: an operator step, not a pull request | T19, T26, komira-ai/tierstore#493 | the gate of 5.3 on that release |
+| T19 | Packaging and the capability words (restart mode) | K24, T13, T16, T18 | the units' command line parses; `--capabilities` lists no hand-over word; the switch case by restart runs at T19a |
+| T19a | Compose the serving node from the node file: the cache path into the S3 front, the mount with a real fill (T9/T10 behind the tree core), the mount provider on its socket, SIGTERM to the drain, sd_notify READY, the real host probe for CPUs and memory, and the update hook's real host ports | T4, T5, T10, T11, T13, T16, T18, T19 | beta: the switch case Rust to Mojo and back by restart; black-box `start-without-fs`, `t1-cycles`, `t2-placements`, `t3-stall`, `restart` against the Mojo binary |
+| T20 | The hand-over: offer and take, and adoption from the descriptor store | K5, K24, T19a | the `take 1` fixtures; beta: the switch case in hand-over mode, both ways |
+| T21 | The first switch of a drained node: an operator step, not a pull request | T19a, T26, komira-ai/tierstore#493 | the gate of 5.3 on that release |
 | T22 | Write-behind: the outbox's lane files, index and copier, and the ack levels, after the Rust slices merge | K24, T3, T8, T10 | the lane-file fixtures of the Rust slices; a prefix that no node owns is refused for write-behind |
 | T23 | The rest of the verbs (`mount <id> <path>`, `mcp stdio`, `attachments`, `gc`) | K24, T2, T8, T11, T13 | each verb's reference page holds; `mount` of an unknown id is refused |
 | T24 | Delete the Rust crates, after every node has run the Mojo binary for a set time | all | a deletion with no test of its own: the gate of 5.3 passes with no Rust crate left except the black-box driver and `xtask`, and the supersession check (rule B22) |
