@@ -7,9 +7,9 @@
 # An integration target: it runs `true`, found on PATH as `fusermount3` is,
 # and a helper the test writes, which `/bin/sh` runs.
 # Where `true` is not on PATH the tests fail (the unmount cannot be spawned):
-# none is skipped. The connection is a stream socket pair in place of `/dev/fuse`. Closing the
-# kernel's end makes the reader's next read answer 0, as the kernel ends every
-# read once the mount is gone.
+# none is skipped. The connection is a stream socket pair in place of
+# `/dev/fuse`. Closing the kernel's end makes the reader's next read answer 0,
+# as the kernel ends every read once the mount is gone.
 # =============================================================================
 
 from std.builtin.swap import swap
