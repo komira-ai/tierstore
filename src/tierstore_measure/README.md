@@ -22,6 +22,32 @@ docs/measurements/2026-12-shared-host-plan.md.
 `shared-host.json` and `shared-host.md` in `<dir>`. A nonce not used before makes the farm run it again rather than
 answer from its cache. `held/shared_host.sh` is that build, held: a dry run unless it is given `--run`.
 
+## The program
+
+`shared_host_main` is the program (`bin/shared_host.mojo` hands it its arguments): `main_with` on the CPUs this process
+may use and the monotonic clock. `main_with` takes the CPUs and the clock from its caller, which is how the tests run it
+small on the manual clock. Its status is 0 for a report written, 2 for flags refused (before anything runs) and 1 for a
+run that failed. `parse_flags` reads the flags of flags.mojo's header and refuses a bad one by name.
+
+```mojo
+from std.testing import assert_equal
+from clock import ManualClock
+from tierstore_measure import main_with, parse_flags, shared_host_main
+
+var args: List[String] = ["--out", "report", "--scratch", "work", "--reads", "500"]
+var flags = parse_flags(args)
+assert_equal(flags.reads, 500)
+assert_equal(flags.nice, 10)  # the default
+var bad: List[String] = ["--out", "report", "--scratch", "work", "--clients", "9"]
+try:
+    _ = parse_flags(bad)
+except e:
+    assert_equal(String(e), "shared-host: `--clients` is 9; it must be 1 to 8")
+var cpus: List[Int] = [0, 1]
+assert_equal(main_with(bad, cpus, ManualClock()), 2)  # refused before anything runs
+assert_equal(shared_host_main(bad), 2)
+```
+
 ## The arms
 
 The farm's build actions are not root, so the measurement cannot set a cgroup's `CPUWeight` or `AllowedCPUs`. It uses
@@ -46,6 +72,19 @@ assert_equal(weight.spinners, 8)  # every CPU busy, tierstore on all of them
 var reserved = reserved_plan(cpus, 2, 1, 10)
 assert_equal(len(reserved.tierstore_cpus), 2)  # CPUs 6 and 7, tierstore's alone
 assert_equal(reserved.spinners, 6)  # the jobs spin on the other six
+```
+
+`Load` is the jobs of an arm: it starts the plan's spinners, returns once each is spinning, and `stop` joins them.
+
+```mojo
+from std.testing import assert_equal
+from host_probe.cpu_topology import CpuTopology
+from tierstore_measure import ArmPlan, Load
+
+var cpus = CpuTopology.detect().allowed_cpus()
+var load = Load.start(ArmPlan("weight", cpus.copy(), cpus.copy(), 2, 19))
+assert_equal(load.count(), 2)
+assert_equal(load^.stop(), 2)
 ```
 
 ## The reads
@@ -90,7 +129,24 @@ assert_true("| tree | 3.000 | 3.000 | +0.000 |" in report.markdown)
 ```
 
 Percentiles are nearest-rank (the q-quantile of n sorted samples is the one of rank ceil(q * n)), as those of
-crates/tierstore-measure; latencies are integers of nanoseconds, written in microseconds with three decimals.
+crates/tierstore-measure; latencies are integers of nanoseconds, written in microseconds with three decimals, and CPU
+sets as the kernel lists them.
+
+```mojo
+from std.testing import assert_equal
+from tierstore_measure import Latency, cpu_ranges, latency_of, micros, micros_change, nearest_rank
+
+var sorted = List[UInt64]()
+for i in range(1, 101):
+    sorted.append(UInt64(i))
+assert_equal(nearest_rank(sorted, 99), 99)  # rank ceil(0.99 * 100)
+var samples: List[UInt64] = [30, 10, 20]
+assert_equal(latency_of(samples), Latency(3, 20, 30, 30))  # n, p50, p99, max
+assert_equal(micros(1500), "1.500")
+assert_equal(micros_change(2500, 1000), "-1.500")
+var cpus: List[Int] = [9, 3, 0, 1, 2, 8]
+assert_equal(cpu_ranges(cpus), "0-3,8-9")
+```
 
 ## What it does not measure
 
