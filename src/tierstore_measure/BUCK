@@ -1,0 +1,118 @@
+load("@komira//tools/build/mojo:defs.bzl", "mojo_binary", "mojo_library")
+load(":measure.bzl", "shared_host_run")
+
+# The full closure (rule M11): the packages of src/ this one runs (tierstore_service and tierstore_front for the node and
+# its S3 front, tierstore_fs and tierstore_trees for the mount's adapter and tree core) with every package of src/ and
+# of komira they depend on.
+_DEPS = [
+    "//src/tierstore_cache:tierstore_cache",
+    "//src/tierstore_config:tierstore_config",
+    "//src/tierstore_front:tierstore_front",
+    "//src/tierstore_fs:tierstore_fs",
+    "//src/tierstore_service:tierstore_service",
+    "//src/tierstore_trees:tierstore_trees",
+    "//src/tierstore_upstream:tierstore_upstream",
+    "komira//src/arrow:arrow",
+    "komira//src/arrow_ipc:arrow_ipc",
+    "komira//src/async_api:async_api",
+    "komira//src/async_rt:async_rt",
+    "komira//src/atomic_alias:atomic_alias",
+    "komira//src/aws_core:aws_core",
+    "komira//src/aws_s3:aws_s3",
+    "komira//src/awslc:awslc",
+    "komira//src/byte_buffer:byte_buffer",
+    "komira//src/clock:clock",
+    "komira//src/column_kernels:column_kernels",
+    "komira//src/compression:compression",
+    "komira//src/connect:connect",
+    "komira//src/containers:containers",
+    "komira//src/counters:counters",
+    "komira//src/crypto:crypto",
+    "komira//src/datetime:datetime",
+    "komira//src/dynamic_filter:dynamic_filter",
+    "komira//src/encoding:encoding",
+    "komira//src/fork_join:fork_join",
+    "komira//src/fs:fs",
+    "komira//src/fuse:fuse",
+    "komira//src/hashing:hashing",
+    "komira//src/host_probe:host_probe",
+    "komira//src/http_client:http_client",
+    "komira//src/http_core:http_core",
+    "komira//src/http_server:http_server",
+    "komira//src/join_assembly:join_assembly",
+    "komira//src/json:json",
+    "komira//src/libc:libc",
+    "komira//src/log:log",
+    "komira//src/lz4:lz4",
+    "komira//src/metrics:metrics",
+    "komira//src/name_registry:name_registry",
+    "komira//src/net:net",
+    "komira//src/objectstore:objectstore",
+    "komira//src/objectstore_s3:objectstore_s3",
+    "komira//src/plan_expr:plan_expr",
+    "komira//src/plan_ir:plan_ir",
+    "komira//src/plan_stats:plan_stats",
+    "komira//src/proto_codec:proto_codec",
+    "komira//src/protobuf:protobuf",
+    "komira//src/retry:retry",
+    "komira//src/s3_server:s3_server",
+    "komira//src/scalar_arithmetic:scalar_arithmetic",
+    "komira//src/scan_source:scan_source",
+    "komira//src/simd_ops:simd_ops",
+    "komira//src/spsc_ring:spsc_ring",
+    "komira//src/sync:sync",
+    "komira//src/toml:toml",
+    "komira//src/trace:trace",
+    "komira//src/tstr_codec:tstr_codec",
+    "komira//src/tstree_codec:tstree_codec",
+    "komira//src/uuid:uuid",
+    "komira//src/xml:xml",
+    "komira//src/zlib:zlib",
+    "komira//tools/build/mojo/runtime_paths:runtime_paths",
+]
+
+# The farm measurement of the Mojo tierstore on a shared host (docs/design/mojo-tierstore.md, section 3.5 and step T26
+# of 6.2): its flags (flags.mojo), where each arm runs (plan.mojo), the spinners that keep the jobs' cores busy
+# (load.mojo), an arm's reads through the mount and the S3 front (reads.mojo), a run of both arms (run.mojo) and its
+# report (report.mojo).
+#
+# `buck2 build //src/tierstore_measure:tierstore_measure` runs every test of `test_srcs` and the examples of README.md,
+# and makes the package only once they all pass. The tests run a run small and on the manual clock; they never time
+# anything (rule T10).
+mojo_library(
+    name = "tierstore_measure",
+    srcs = glob(["tierstore_measure/*.mojo"]),
+    # Nothing publishes this package: it is the measurement's program, below.
+    conda = False,
+    deps = _DEPS,
+    test_srcs = [
+        "tests/test_flags.mojo",
+        "tests/test_load.mojo",
+        "tests/test_plan.mojo",
+        "tests/test_reads.mojo",
+        "tests/test_report.mojo",
+        "tests/test_run.mojo",
+    ],
+    visibility = ["PUBLIC"],
+)
+
+# The program of the measurement (bin/shared_host.mojo hands its arguments to `shared_host_main`). //:mojo builds it, so
+# a pull request compiles it; building it runs nothing.
+mojo_binary(
+    name = "shared_host_bin",
+    srcs = ["bin/shared_host.mojo"],
+    main = "bin/shared_host.mojo",
+    deps = [":tierstore_measure"] + _DEPS,
+    visibility = ["PUBLIC"],
+)
+
+# The measurement itself, run as a build action on the farm (measure.bzl): both arms with the program's default flags,
+# and the report in `shared-host.json` and `shared-host.md`. It is in no aggregate: no pull request and no lane builds
+# it, and a build of it measures. It is run by the held script held/shared_host.sh, which builds it with a nonce
+# not used before so the farm does not answer from its cache (docs/measurements/2026-12-shared-host-plan.md):
+#   buck2 build -c ts_measure.nonce=<n> //src/tierstore_measure:shared_host --out <dir>
+shared_host_run(
+    name = "shared_host",
+    nonce = read_config("ts_measure", "nonce", ""),
+    program = ":shared_host_bin",
+)
