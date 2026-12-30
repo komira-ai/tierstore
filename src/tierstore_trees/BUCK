@@ -79,6 +79,20 @@ mojo_library(
         "komira//tools/build/mojo/runtime_paths:runtime_paths",
     ],
     test_data = {
+        # The stored-format fixtures of the Rust release (crates/tierstore/tests/stored_formats/fixtures), at their
+        # path in the repository: the tree core reads the same tree store, table and version 1 list.
+        "tests/test_fs_lookup.mojo": {
+            "crates/tierstore/tests/stored_formats/fixtures": "//crates/tierstore:tests/stored_formats/fixtures",
+        },
+        "tests/test_fs_readdir.mojo": {
+            "crates/tierstore/tests/stored_formats/fixtures": "//crates/tierstore:tests/stored_formats/fixtures",
+        },
+        "tests/test_fs_table.mojo": {
+            "crates/tierstore/tests/stored_formats/fixtures": "//crates/tierstore:tests/stored_formats/fixtures",
+        },
+        "tests/test_fs_v1_list.mojo": {
+            "crates/tierstore/tests/stored_formats/fixtures": "//crates/tierstore:tests/stored_formats/fixtures",
+        },
         # The folder `model` of the Rust docs (crates/tierstore/docs/trees.md), whose id they print: both
         # releases give it the same id.
         "tests/test_second_put.mojo": {
@@ -93,6 +107,13 @@ mojo_library(
     },
     test_srcs = [
         "tests/test_bad_names.mojo",
+        "tests/test_fs_lookup.mojo",
+        "tests/test_fs_numbers.mojo",
+        "tests/test_fs_read.mojo",
+        "tests/test_fs_readdir.mojo",
+        "tests/test_fs_table.mojo",
+        "tests/test_fs_tree.mojo",
+        "tests/test_fs_v1_list.mojo",
         "tests/test_lock.mojo",
         "tests/test_modes_and_links.mojo",
         "tests/test_provider_attempts.mojo",

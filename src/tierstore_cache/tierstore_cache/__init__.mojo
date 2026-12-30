@@ -62,6 +62,10 @@ Modules:
   - tree_start.mojo  : reading the tree store's directory back at a start.
   - tree_store.mojo  : `TreeStore`: create a tree and its placement, read
                        them back, locate a key or a path.
+  - tree_mount.mojo  : what the store answers the mount: `MountPlace` (where
+                       a path under the mount is) and `MountTree` (a
+                       placement's tree, an image or a `FlatTree`), with
+                       `MountError` and the Rust release's words.
   - tree_store_testing.mojo : scratch directories, fake `SpanCheck`s and
                        small trees for the tree store's tests.
 
@@ -71,8 +75,8 @@ sidecar), `EntryError:` (the entries of `packs-v2/` and their journal),
 `MemFs:` (the file system of the crash tests), `LockError:` (the evictor
 lock), `EvictError:`, `AdmissionError:`, `ObjIndexError:`,
 `SavedIndexError:`, `HashLaneError:`, `TreeFilesError:`,
-`PlacementFileError:` or `TreeStoreError:`; `LocationError` and `Corrupt`
-carry the Rust release's words. The public API takes
+`PlacementFileError:` or `TreeStoreError:`; `LocationError`, `Corrupt` and
+`MountError` carry the Rust release's words. The public API takes
 and returns owned values (`String`, the integers, the structs) and borrowed
 spans of bytes; no raw pointers. Two values are shared on purpose, as
 `ArcPointer`: an open entry of `OpenEntries` (between the set, its readers
@@ -161,6 +165,7 @@ from .hash_plan import (
 )
 from .tree_files import (
     Corrupt,
+    image_path,
     PlacementFile,
     Sources,
     decode_placement,
@@ -170,5 +175,6 @@ from .tree_files import (
     sources_of,
 )
 from .tree_location import Located, Location, LocationError, PlacementId
+from .tree_mount import FlatEntry, FlatKind, FlatTree, MAX_FLAT_ENTRIES, MountError, MountErrorKind, MountPlace, MountTree
 from .tree_state import Dropped, SpanCheck, TreesConfig
 from .tree_store import Created, PlacementInfo, TreeStore, TreeStoreError

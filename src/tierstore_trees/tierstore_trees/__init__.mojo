@@ -13,9 +13,32 @@ The mount provider (step T11): `MountProvider` answers Prepare, Mount,
 Release and Sweep over a store it reads tree lists from (`ObjectReader`)
 and the node's tree store (src/tierstore_cache); `ProviderFront` is it as
 the gRPC calls of `tierstore.mount.v1` and `jobscheduler.provider.v1`.
+
+The tree core of `tierstore fs` (step T12): `TreeCore` answers lookup,
+getattr, readlink, opendir, readdir, open, read and release on inode numbers,
+over the node's tree store, the trees of its placements numbered in the
+table of tree numbers (`TreeTable`) and read through `PackSpans`, with the
+Rust release's answers and errnos (`FsErrno`).
 """
 
 from .folder_tree import FolderTree, ObjectKind, PlannedFile, PlannedObject, tree_from_folder, tree_within
+from .fs_core import (
+    Attr,
+    CoreSettings,
+    DirItem,
+    DirSink,
+    Entry,
+    FsErrno,
+    HeldSpan,
+    Looked,
+    NAMESPACE_MODE,
+    PackSpans,
+    TREE_TTL_S,
+    TreeCore,
+)
+from .fs_ino import ROOT, TREES
+from .fs_table import TableError, TableErrorKind, TreeTable
+from .fs_tree import FsEntry, FsTree
 from .memory_store import MemoryStore
 from .provider import MountProvider, ProviderSettings
 from .provider_error import ProviderError

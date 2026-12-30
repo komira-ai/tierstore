@@ -350,6 +350,51 @@ def main() raises:
     assert_equal(other.grpc_status, 12)
 ```
 
+## The tree core
+
+The tree core of `tierstore fs` (step T12 of docs/design/mojo-tierstore.md;
+the Rust release's `crates/tierstore/src/server/treefs`) answers the
+operations of a file system on inode numbers, with no protocol in it; the
+FUSE adapter of a later step decodes the kernel's requests into them:
+
+- The mount's root and `trees/` are directories 0711 nobody lists. A name in
+  the root is asked of the node's tree store (src/tierstore_cache's
+  `mount_place`): the fs location of a placement is the root of its tree,
+  and a directory above a location is another directory 0711. Each of them
+  is answered with a time to keep of 0, so a placement that ends stops
+  resolving at the next lookup.
+- A placement's tree (an image, or a tree of records the store flattens) is
+  numbered under the key of its placement and location in the table of tree
+  numbers, `<runtime dir>/trees`; an inode is the tree's number over the
+  entry's index (`ino_of`). Below a root every answer is kept by the kernel
+  for `TREE_TTL_S`, and every entry has its stored mode.
+- `open` asks the node's cache (`PackSpans`) for the span of the file's
+  pack, and `read` reads it into the caller's buffer; a write is `EROFS`.
+- A name in `trees/` is `ENOENT`: the trees of folder records it shows are
+  read through the read path of a later step, as in the Rust release on a
+  node without one.
+
+`fs_testing` gives a core over an empty tree store; here a small tree is
+placed at `jobs/1/root`:
+
+<!-- mojo-hidden from std.testing import assert_equal -->
+```mojo
+from tierstore_cache.tree_store_testing import small_tree
+from tierstore_trees import NAMESPACE_MODE, ROOT
+from tierstore_trees.fs_testing import Listing, at_paths, empty_core, lookup_said, place, walk
+
+var core = empty_core("readme_core")
+_ = place(core, small_tree(), at_paths("jobs/1/root"))
+assert_equal(walk(core, "jobs/1").attr.perm, NAMESPACE_MODE)
+var root = walk(core, "jobs/1/root")
+var listing = Listing()
+core.readdir(root.attr.ino, 2, listing)
+assert_equal(len(listing.items), 5)
+assert_equal(listing.items[0].name, "bin")
+assert_equal(walk(core, "jobs/1/root/bin/tool").attr.perm, 0o4755)
+assert_equal(lookup_said(core, ROOT, "nothing"), "ENOENT")
+```
+
 Two examples need a module of their own. A file is read in pieces and
 handed to a `Taker`; a file that is not the size its walk read has changed:
 
