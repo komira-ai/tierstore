@@ -172,3 +172,111 @@ async fn a_frame_longer_than_one_write_arrives_whole_with_its_descriptors() {
         .collect();
     assert_eq!(addrs, vec![addr]);
 }
+
+/// Asserts that a descriptor that arrives with a frame is close-on-exec from the read that takes
+/// it, though the kernel hands descriptors over open on exec. Catches a read that leaves the flag
+/// as it came, so that every program this process starts before the taker marks the descriptor
+/// holds it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_descriptor_that_arrives_is_close_on_exec() {
+    use rustix::io::{FdFlags, fcntl_getfd};
+
+    let (near, far) = UnixStream::pair().unwrap();
+    let (listener, _) = listening();
+    send(&near, &["offer".to_owned()], &[listener.as_fd()])
+        .await
+        .unwrap();
+    let frame = recv(&far).await.unwrap();
+    assert_eq!(frame.fds.len(), 1);
+    let flags = fcntl_getfd(&frame.fds[0]).unwrap();
+    assert!(flags.contains(FdFlags::CLOEXEC), "{flags:?}");
+}
+
+/// The marker [`a_program_started_after_a_frame_does_not_hold_the_lock_it_carried`] sets for the
+/// program it starts.
+#[cfg(target_os = "linux")]
+const PROGRAM_MARKER: &str = "TIERSTORE_TEST_WIRE_PROGRAM";
+
+/// Asserts that a program this process starts after a frame brought a descriptor of a lock (as the
+/// `mount-lock` line of the hand-over of a mount does) does not hold the lock: once this process
+/// has closed every descriptor of it, a fresh take finds it free while the program still runs.
+/// Catches a read that leaves the descriptors open on exec, in which a program the taker starts
+/// before it marks the lock (the NFS helper of the mount, say) keeps the lock of the mount for as
+/// long as it runs, after the instance that held it has ended. Run alone in a child process
+/// ([`the_lock_a_frame_carried_after_a_program_starts`]): a process that another test of this
+/// binary starts holds a copy of every descriptor of the process between its fork and its exec.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_started_after_a_frame_does_not_hold_the_lock_it_carried() {
+    crate::server::allocations_testing::alone(
+        module_path!(),
+        "the_lock_a_frame_carried_after_a_program_starts",
+    );
+}
+
+/// The body of [`a_program_started_after_a_frame_does_not_hold_the_lock_it_carried`].
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "it asserts a lock free once its descriptors are closed, so it runs alone in a process of its own, started by a_program_started_after_a_frame_does_not_hold_the_lock_it_carried"]
+fn the_lock_a_frame_carried_after_a_program_starts() {
+    use std::process::{Command, Stdio};
+
+    use tierstore_testkit::dir::TestDir;
+
+    use crate::server::lock::try_take;
+
+    let dir = TestDir::under(std::env::temp_dir(), "tierstore-wire-lock");
+    let path = dir.path().join("mount.lock");
+    let mut held = try_take(&path).unwrap().expect("free");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let frame = runtime.block_on(async {
+        let (near, far) = UnixStream::pair().unwrap();
+        let copy = held.share().unwrap();
+        send(&near, &["mount-lock".to_owned()], &[copy.as_fd()])
+            .await
+            .unwrap();
+        recv(&far).await.unwrap()
+    });
+    // From here the frame's descriptor alone holds the lock.
+    held.disarm();
+    drop(held);
+    let here = module_path!().split_once("::").unwrap().1;
+    let mut program = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("{here}::waits_for_its_input_to_end"),
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env(PROGRAM_MARKER, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    drop(frame);
+    let free = try_take(&path).unwrap().is_some();
+    drop(program.stdin.take());
+    assert!(program.wait().unwrap().success());
+    assert!(free, "the program started after the frame holds the lock");
+}
+
+/// The program that [`the_lock_a_frame_carried_after_a_program_starts`] starts: it runs until its
+/// input ends. It runs only as that program, which the marker says; it refuses to run otherwise.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "the program the_lock_a_frame_carried_after_a_program_starts starts, which ends when its input does"]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the marker the parent test sets for the program it starts: a test's own plumbing, not configuration"
+)]
+fn waits_for_its_input_to_end() {
+    assert!(
+        std::env::var_os(PROGRAM_MARKER).is_some(),
+        "this test runs only as the program of the_lock_a_frame_carried_after_a_program_starts"
+    );
+    std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).unwrap();
+}

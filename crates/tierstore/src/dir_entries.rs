@@ -25,7 +25,9 @@
 //! its check to its change, so that another process over the same directory cannot come between
 //! the two: a replacement never makes a key that a delete just removed, and a create-only put
 //! never lands between the check and the move of a replacement. `flock` is a promise between the
-//! processes of one host and file system only, as the lock file of the server says.
+//! processes of one host and file system only, as the lock file of the server says. The lock is
+//! unlocked when it is dropped, before its file is closed, so that a process forked meanwhile to
+//! run a program, which holds the open file until it execs, does not keep it.
 
 use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
@@ -59,7 +61,26 @@ pub(super) fn legacy(root: &Path, key: &str) -> Option<PathBuf> {
 
 /// The lock of the subdirectory, held until this is dropped.
 pub(super) struct EntryLock {
-    _file: File,
+    file: File,
+}
+
+impl EntryLock {
+    /// Another descriptor of the open file that holds the lock, as a process forked to run a
+    /// program holds one until it execs.
+    #[cfg(test)]
+    pub(super) fn copy(&self) -> File {
+        self.file.try_clone().unwrap()
+    }
+}
+
+impl Drop for EntryLock {
+    fn drop(&mut self) {
+        // A `flock` belongs to the open file, not to the descriptor: a process forked meanwhile
+        // to run a program holds the open file until it execs, so the close alone could leave the
+        // lock held after the change. The unlock gives it up for every holder; when it fails, the
+        // close that follows is what is left, as without it.
+        let _unlocked = self.file.unlock();
+    }
 }
 
 /// Waits for the lock of the subdirectory `dir` and takes it, making `dir` first if it is not
@@ -93,5 +114,5 @@ pub(super) fn lock(dir: &Path, reached: impl FnOnce()) -> Result<EntryLock, Erro
     let file = options.open(&path).map_err(io_error(&path))?;
     reached();
     file.lock().map_err(io_error(&path))?;
-    Ok(EntryLock { _file: file })
+    Ok(EntryLock { file })
 }

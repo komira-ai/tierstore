@@ -6,8 +6,12 @@
 //! offer (listening sockets, or the `/dev/fuse` descriptor and a control socket) travel in the
 //! same `sendmsg` as the frame's first bytes, as an `SCM_RIGHTS` message, so a frame that names
 //! `n` descriptors arrives with `n` of them. A read takes one frame and leaves the next in the
-//! socket: a side may send two frames before the other answers (`bye`, then `written`). Nothing
-//! here is `unsafe`: `rustix` wraps the system calls.
+//! socket: a side may send two frames before the other answers (`bye`, then `written`). On Linux
+//! a descriptor that arrives is close-on-exec from the read that takes it (`MSG_CMSG_CLOEXEC`):
+//! the kernel would hand it over open on exec, and a program this process started before its
+//! taker marked it (the NFS helper of the mount, say) would hold it, and the lock of the mount it
+//! may be, for as long as that program runs. macOS has no such flag; there each taker marks what
+//! it takes. Nothing here is `unsafe`: `rustix` wraps the system calls.
 
 use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
@@ -28,6 +32,14 @@ pub(crate) const MAX_FDS: usize = 253;
 /// at the length of the longest `<front> <address>` line (an IPv6 address with a scope and a
 /// port), and the lines of the request.
 const MAX_FRAME: usize = MAX_FDS * 128 + 128;
+
+/// The flags of the read that takes descriptors: close-on-exec from that read.
+#[cfg(target_os = "linux")]
+const RECV_FLAGS: RecvFlags = RecvFlags::CMSG_CLOEXEC;
+
+/// macOS has no flag that makes a descriptor close-on-exec as it arrives.
+#[cfg(not(target_os = "linux"))]
+const RECV_FLAGS: RecvFlags = RecvFlags::empty();
 
 /// A frame read: its lines, and the descriptors that came with it.
 #[derive(Debug)]
@@ -82,8 +94,8 @@ fn of_frame(read: &[u8], peeked: &[u8]) -> usize {
     end.map_or(peeked.len(), |at| at + 2 - (read.len() - from))
 }
 
-/// Reads one frame from `stream`, with the descriptors that came with it, and nothing of the
-/// frame that follows it.
+/// Reads one frame from `stream`, with the descriptors that came with it (close-on-exec on
+/// Linux), and nothing of the frame that follows it.
 ///
 /// # Errors
 /// The stream ended inside the frame, the frame is longer than [`MAX_FRAME`] or is not text, or
@@ -105,7 +117,7 @@ pub(crate) async fn recv(stream: &UnixStream) -> io::Result<Frame> {
                         [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS))];
                     let mut control = RecvAncillaryBuffer::new(&mut space);
                     let mut iov = [IoSliceMut::new(&mut buffer[..take])];
-                    let got = recvmsg(stream, &mut iov, &mut control, RecvFlags::empty())?;
+                    let got = recvmsg(stream, &mut iov, &mut control, RECV_FLAGS)?;
                     let mut received = Vec::new();
                     for message in control.drain() {
                         if let RecvAncillaryMessage::ScmRights(rights) = message {

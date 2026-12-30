@@ -51,9 +51,19 @@ fn open_dir(dir: &Path) -> OwnedFd {
 /// written yet, so the install cannot finish) another holder of the copy's directory cannot take
 /// its lock, and that once the install is done the lock is free and the copy holds the bytes it
 /// read. It would catch two installs that write one temporary file at once: the second would
-/// remove the first's file under it, or write into it.
+/// remove the first's file under it, or write into it. Run alone in a child process
+/// ([`install_holds_the_lock`]): an install's lock is given up by the close of its descriptor, and
+/// a process that another test of this binary starts holds a copy of every descriptor of the
+/// process between its fork and its exec.
 #[test]
 fn an_install_holds_the_lock_of_the_directory_until_it_is_done() {
+    crate::server::allocations_testing::alone(module_path!(), "install_holds_the_lock");
+}
+
+/// The body of [`an_install_holds_the_lock_of_the_directory_until_it_is_done`].
+#[test]
+#[ignore = "it asserts the lock free once the install's descriptor is closed, so it runs alone in a process of its own, started by an_install_holds_the_lock_of_the_directory_until_it_is_done"]
+fn install_holds_the_lock() {
     let (_guard, root) = scratch("binary-lock");
     let dir = copy_dir(&root);
     let (reader, writer) = pipe().unwrap();
