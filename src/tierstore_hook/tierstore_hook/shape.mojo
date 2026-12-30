@@ -265,8 +265,9 @@ def node_shape(path: String, text: String) raises Done -> NodeShape:
 
 
 def _components(path: String) -> String:
-    """`path` as its components say it: no empty name and no `.`, joined by
-    one `/` (the form Rust's `Path` equality compares)."""
+    """The names of `path`: no empty name and no `.`, each after one `/`, and
+    `/` when there is none. It does not say whether `path` is rooted;
+    `_path_key` adds that."""
     var out = String()
     for part in path.split("/"):
         var name = String(part)
