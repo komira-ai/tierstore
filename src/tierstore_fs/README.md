@@ -288,7 +288,13 @@ komira's `nfs3_server`:
   shown with the owner's read and execute given to everyone. A READ opens
   the file at its first READ and keeps it open, within `fs.nfs.fd_cache_*`.
 - `NfsFront` serves it: each connection is a task of a work-stealing runtime
-  of `NfsLanes`, and each call is answered on its I/O lane.
+  of `NfsLanes`, and each call is answered on its I/O lane. A READ of a file
+  that is not open asks for its fill, which a thread of its own runs while
+  every other call is answered; the READ waits for it up to
+  `fs.nfs.jukebox_after`, then is answered `NFS3ERR_JUKEBOX` and its client
+  asks again. An accept that fails is counted; one that leaves the
+  connection waiting (no descriptors left) is said once and no accept is
+  asked until a connection ends or a second passes.
 - `Mounter` mounts the export with `mount_nfs` (a hard, read-only mount that
   the kernel ends after `fs.nfs.dead_timeout`), as `fs.nfs.mount_user`, and
   unmounts it with `umount`, then `diskutil unmount force`. Its commands run

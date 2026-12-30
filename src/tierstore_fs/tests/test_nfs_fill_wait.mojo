@@ -1,7 +1,8 @@
 # =============================================================================
 # test_nfs_fill_wait.mojo: a READ of the NFS front that waits for its fill
 # while the front answers every other call, and is answered NFS3ERR_JUKEBOX
-# once `fs.nfs.jukebox_after` passes (the Rust release's crates/tierstore/
+# once `fs.nfs.jukebox_after` passes, or at once where every thread of the
+# I/O lane but one waits already (the Rust release's crates/tierstore/
 # src/server/treefs/nfs/engine_read_tests.rs, `a_served_read_that_outwaits_
 # the_patience_is_jukebox_and_the_next_answers`). The front is served over
 # TCP on a loopback port the system picks, its wait read on a `ManualClock`
@@ -11,11 +12,12 @@
 # =============================================================================
 
 from std.testing import assert_equal
+from std.time import sleep
 
 from clock import ManualClock
 from nfs3_server import MOUNT_PROGRAM, NfsStatus
 from tierstore_trees import LinesSpeaker, VirtualTicks
-from tierstore_trees.fs_testing import FillGate, PackFiles
+from tierstore_trees.fs_testing import GATE_WAIT_MS, FillGate, PackFiles
 
 from tierstore_fs.nfs_front import NfsFront, NfsLanes
 from tierstore_fs.nfs_testing import GETATTR, LOOKUP, READ, NfsClient, be32, be64, fh, named, nfs_of, opaque, reply_of
@@ -98,5 +100,64 @@ def test_a_read_waiting_for_its_fill_holds_up_no_other_call_and_is_answered_juke
     _ = other^
 
 
+def _a_h(mut client: NfsClient) raises -> List[UInt8]:
+    """The handle of `files/include/a.h`, looked up over `client`."""
+    var at = _mount(client)
+    for name in [String("files"), String("include"), String("a.h")]:
+        var reply = client.call(client.wire.me(LOOKUP, named(at, name)))
+        assert_equal(reply.status(), 0, String("LOOKUP ", name))
+        at = reply.body.opaque()
+    return at^
+
+
+def test_with_every_lane_thread_but_one_waiting_a_read_is_answered_jukebox_at_once() raises:
+    """With two I/O threads and the fill of `tool` holding one READ waiting,
+    a READ of `include/a.h` on another connection is answered NFS3ERR_JUKEBOX
+    at once, with no time passed on the clock, and a GETATTR on a third is
+    still answered; once the fills land each file reads its bytes. Catches:
+    READs that wait for their fills on every thread of the I/O lane, which
+    holds every other call behind them."""
+    var gate = FillGate()
+    var nfs = nfs_of("nfs-front-waiters")
+    nfs.core().spans().gate = gate.copy()
+    var clock = ManualClock(start_ns=T0_NS)
+    var front = ManualFront.serve(
+        "127.0.0.1:0", nfs^, NfsLanes(2, 2, 8, 8), JUKEBOX_MS, clock.copy(), LinesSpeaker()
+    )
+    var first = NfsClient(front.port())
+    var tool = _tool(first)
+    var second = NfsClient(front.port())
+    var header = _a_h(second)
+    var third = NfsClient(front.port())
+    var root = _mount(third)
+    first.send(Span(first.wire.me(READ, _read_args(tool))))
+    var first_xid = first.wire.xid
+    gate.wait_entered(1)
+    for _ in range(GATE_WAIT_MS):
+        if front.waiting_reads() == 1:
+            break
+        sleep(0.001)
+    assert_equal(front.waiting_reads(), 1, "the first READ waits for its fill")
+    var at_once = second.call(second.wire.me(READ, _read_args(header)))
+    assert_equal(at_once.status(), NfsStatus.JUKEBOX.value, "no lane thread left to wait on")
+    var attr = third.call(third.wire.me(GETATTR, fh(root)))
+    assert_equal(attr.status(), 0, "a GETATTR while the one waits")
+    gate.open()
+    var waited = reply_of(first.record(), first_xid)
+    assert_equal(waited.status(), 0, "the fill landed within the wait")
+    var again = second.call(second.wire.me(READ, _read_args(header)))
+    assert_equal(again.status(), 0)
+    _ = again.body.post_op_attr()
+    assert_equal(again.body.u32(), 6)
+    assert_equal(again.body.u32(), 1)
+    assert_equal(String(from_utf8=Span(again.body.opaque())), "int a;")
+    assert_equal(front.waiting_reads(), 0)
+    _ = front^.stop()
+    _ = first^
+    _ = second^
+    _ = third^
+
+
 def main() raises:
     test_a_read_waiting_for_its_fill_holds_up_no_other_call_and_is_answered_jukebox_after_the_wait()
+    test_with_every_lane_thread_but_one_waiting_a_read_is_answered_jukebox_at_once()

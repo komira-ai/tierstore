@@ -237,7 +237,7 @@ def test_a_connection_beyond_the_most_served_at_once_is_closed_and_counted() rai
     """With one connection at most, a second one is closed at once and
     counted as refused, while the first is served. Catches: a front that
     takes more connections than its runtime was made for."""
-    var front = _serve("nfs-front-full", NfsLanes(1, 1, 2, 1))
+    var front = _serve("nfs-front-full", NfsLanes(1, 2, 2, 1))
     var first = NfsClient(front.port())
     _ = _mount(first)
     var second = NfsClient(front.port())
@@ -542,7 +542,7 @@ def test_a_failed_accept_is_counted_said_once_and_not_retried_until_a_connection
     assert_equal(speaker.err_lines()[1], said)
     _ = first^
     var turns = 0
-    while refusals.calls() == 4 and turns < 1000:
+    while refusals.calls() == 4 and turns < 200:
         acceptor.turn()
         turns += 1
     assert_equal(refusals.calls(), 5, "a connection's end lets the acceptor ask again")
