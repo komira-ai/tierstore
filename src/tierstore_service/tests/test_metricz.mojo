@@ -33,12 +33,15 @@ comptime NOT_SERVED = (
     "tierstore_bytes_read_total tierstore_bytes_served_total tierstore_hits_total tierstore_misses_total"
     " tierstore_promoted_bytes_total tierstore_promotions_skipped_total tierstore_promotions_total"
     " tierstore_read_errors_total tierstore_reads_total tierstore_store_request_seconds"
+    " tierstore_store_request_seconds_bucket tierstore_store_request_seconds_count tierstore_store_request_seconds_sum"
     # The OCI front.
     " tierstore_oci_bytes_served_total tierstore_oci_digest_mismatches_total tierstore_oci_drain_late_requests_total"
     " tierstore_oci_front_info tierstore_oci_requests_total tierstore_oci_tag_recheck_failures_total"
     " tierstore_oci_upload_chunks_most tierstore_oci_upload_chunks_refused_total"
 )
-"""The families of the page from the parts this release does not serve."""
+"""The families of the page from the parts this release does not serve, with
+the `_bucket`, `_count` and `_sum` names the page gives of its histogram
+(which no rendered histogram folds)."""
 
 comptime SHA_OF_SERVER_LINE = "0280a291e08088521c5132793496c4ebaffabd2237bd0b7eb1cd689525e30d16"
 """The SHA-256 of the bytes `[server]` and a newline (`sha256sum`)."""
@@ -81,7 +84,7 @@ def _metrics_in(text: String) -> List[String]:
         while end < len(b) and _is_name_byte(b[end]):
             end += 1
         var word = String(text[byte=start:end])
-        if word.byte_length() > len("tierstore_") and not word.endswith("_"):
+        if word.byte_length() > String("tierstore_").byte_length() and not word.endswith("_"):
             out.append(word)
         at = max(end, start + 1)
     return out^
@@ -308,7 +311,7 @@ def test_the_series_with_fixed_labels_are_shown_at_zero() raises:
     assert_true("\ntierstore_request_to_start_seconds_count 0\n" in text)
     var at = text.find("# TYPE tierstore_fs_cache_descriptors gauge\n")
     assert_true(at > 0)
-    assert_true(text[byte = at + len("# TYPE tierstore_fs_cache_descriptors gauge\n") :].startswith("# HELP "))
+    assert_true(text[byte = at + String("# TYPE tierstore_fs_cache_descriptors gauge\n").byte_length() :].startswith("# HELP "))
 
 
 def test_a_count_shows_on_the_next_render() raises:

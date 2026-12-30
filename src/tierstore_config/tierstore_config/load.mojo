@@ -51,14 +51,19 @@ comptime NO_COLD = "the file needs [cold_store]: with [hot_store] (the storage-n
 
 struct Loaded(Copyable, Movable):
     """A node file that loaded: its settings, and the lines to print on
-    standard error (notes, then a warning for each key no release knows)."""
+    standard error (notes, then a warning for each key no release knows);
+    for a start (`load_checked`), the text of the file it read."""
 
     var settings: Settings
     var notes: List[String]
+    var text: String
+    """The text `load_checked` read, whose digest `/metricz` carries;
+    empty from `load_config`."""
 
     def __init__(out self):
         self.settings = Settings()
         self.notes = List[String]()
+        self.text = String()
 
 
 def read_text(path: String) raises -> String:

@@ -13,7 +13,7 @@ from std.testing import assert_equal, assert_false, assert_true
 
 from objectstore import SharedInMemoryConditionalStore
 from tierstore_service import MetriczBlocks
-from tierstore_front.testing import BUILD, Client, body_of, header_of, memory_endpoint, served, status_of
+from tierstore_front.testing import Client, body_of, fixture_build, header_of, memory_endpoint, served, status_of
 
 
 def _unsigned(method: String, path: String, host: String) -> List[UInt8]:
@@ -36,7 +36,7 @@ def test_an_unsigned_get_of_metricz_is_answered_with_the_page() raises:
     var answer = client.exchange(_unsigned("GET", "/metricz", String("127.0.0.1:", Int(front.port))), False)
     assert_equal(status_of(answer), "200 OK")
     assert_equal(header_of(answer, "content-type"), "text/plain")
-    var expected = front.service.metricz(BUILD, MetriczBlocks.none()).render()
+    var expected = front.service.metricz(fixture_build(), MetriczBlocks.none()).render()
     assert_equal(body_of(answer), expected)
     assert_true('tierstore_build_info{version="1.2.3",commit="0123456789ab"} 1\n' in expected)
     front.stop()

@@ -51,7 +51,7 @@ from objectstore.types import CoalescePolicy, ListResult
 from supervisor import ChildSpec, run_with_timeout
 from tierstore_config import RunFlags
 from tierstore_front import start_front
-from tierstore_front.testing import BUCKET, KEY_ID, SECRET, WRITES
+from tierstore_front.testing import BUCKET, KEY_ID, SECRET, WRITES, fixture_build
 from tierstore_upstream import Upstream, UpstreamTuning
 from tierstore_service import start_service
 from tierstore_service.testing import HeldJob, RequestTask, node_file, node_host, port_of, scratch
@@ -216,7 +216,7 @@ def test_the_rust_runner_passes_every_case_against_the_front() raises:
     var service = start_service[RequestTask, HeldJob](file, host, RunFlags.none())
     var port = port_of(service.addresses()[0])
     var mem = SharedInMemoryConditionalStore()
-    var front = start_front(service, _upstreams(mem, 2), SystemAwsClock(), host)
+    var front = start_front(service, _upstreams(mem, 2), SystemAwsClock(), host, fixture_build())
     var spec = ChildSpec(runner)
     spec.with_arg(String("--endpoint=http://127.0.0.1:", Int(port)))
     spec.with_arg(String("--bucket=", BUCKET))

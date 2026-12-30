@@ -15,7 +15,12 @@ started service (`tierstore_service`). Every request passes through to the upstr
 - `FrontHandler` is one request: it is counted by the service's `RequestGate` until its answer is made, so a drain
   waits for it, and the length of its body's data (`x-amz-decoded-content-length`, else `Content-Length`) is
   declared to the store, which a write needs before its first byte goes upstream.
-- `start_front(service, upstreams, clock, host)` serves the service's sockets from a thread for each upstream
+- `GET /metricz` (and a HEAD of it) on a host that is not a bucket's is answered before `s3_server`, as the Rust
+  release answers it: not signed, 200, `text/plain`, with the page of the thread (handler.mojo).
+  Each thread holds a page of its own (tierstore_service's `Service.metricz`): the build gauge of the `build` the
+  front is started with and the config gauge of the node file, with none of the blocks of families on, since the
+  front counts none of them yet. On a bucket's virtual host the path is a key; any other method is an S3 request.
+- `start_front(service, upstreams, clock, host, build)` serves the service's sockets from a thread for each upstream
   (`front_threads`: one for each worker CPU, at least one for each socket); each thread has its own HTTP server,
   reactor and upstream. It reads the node file's `server.bucket`, `server.region`, `server.access_key_file`,
   `server.domains`, `server.body_idle_timeout`, `server.header_timeout`, `server.max_connections` (shared among
@@ -69,7 +74,7 @@ from aws_core import FixedClock
 from objectstore import SharedInMemoryConditionalStore
 from tierstore_config import RunFlags
 from tierstore_front import FrontCounts, start_front
-from tierstore_front.testing import NOW, WRITES, Client, body_of, memory_endpoint, memory_upstreams, status_of
+from tierstore_front.testing import NOW, WRITES, Client, body_of, fixture_build, memory_endpoint, memory_upstreams, status_of
 from tierstore_service import start_service
 from tierstore_service.testing import HeldJob, RequestTask, connects, node_file, node_host, port_of
 
@@ -79,13 +84,15 @@ var host = node_host(file)
 var service = start_service[RequestTask, HeldJob](file, host, RunFlags.none())
 var port = port_of(service.addresses()[0])
 var mem = SharedInMemoryConditionalStore()
-var front = start_front(service, memory_upstreams(memory_endpoint(mem), 1), FixedClock(NOW), host)
+var front = start_front(service, memory_upstreams(memory_endpoint(mem), 1), FixedClock(NOW), host, fixture_build())
 assert_equal(len(front.notes()), 0)  # every key file of this node is served
 
 var client = Client(port)
 assert_equal(status_of(client.send("PUT", "/build-cas/data/a", body="abc")), "200 OK")
 assert_equal(body_of(client.send("GET", "/build-cas/data/a")), "abc")
 assert_equal(status_of(client.send("GET", "/build-cas/_journal/a")), "403 Forbidden")
+var metricz = body_of(client.send("GET", "/metricz"))  # not signed: the probe of the metric families
+assert_true('tierstore_build_info{version="1.2.3",commit="0123456789ab"} 1\n' in metricz)
 
 service.begin_drain(0)
 assert_true(Bool(service.drain_step(1_000 * MS)))  # the settle; no request is in flight, so the drain ends
@@ -105,3 +112,8 @@ assert_false(connects(port))
   ListParts, HeadBucket, GetBucketLocation and UploadPartCopy are 501.
 - A thread serves the requests of its connections one at a time: komira's `http_server` runs its blocking loop on
   each thread, not on the work-stealing runtime.
+- `/metricz` shows only the build and config gauges, after the Rust release's line for a server with no source of
+  counters: the Rust release's front also shows `tierstore_drain_late_requests_total` (its door counts the late
+  requests of a drain, which this front does not), the bounds of its bodies, its resources, its blocking calls and
+  the process's figures. Every family has a `# HELP` line and a `# TYPE` line, as komira's `metrics` writes them;
+  the Rust release writes no `# HELP` line, and no `# TYPE` line for the cache's families.

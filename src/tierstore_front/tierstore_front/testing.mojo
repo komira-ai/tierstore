@@ -31,7 +31,7 @@ from crypto import hex_lower_array_32, sha256
 from objectstore import FaultStore, SharedInMemoryConditionalStore
 from std.sys.info import CompilationTarget
 from tierstore_config import RunFlags
-from tierstore_service import Service, start_service
+from tierstore_service import BuildInfo, Service, start_service
 from tierstore_service.testing import HeldJob, RequestTask, node_file, node_host, port_of
 from tierstore_upstream import CutStore, Upstream, UpstreamTuning
 
@@ -61,6 +61,11 @@ comptime _READ_BYTES = 4096
 # The `[local_cache]` line of every node a test starts a front for: a
 # node that takes writes (the front refuses a read cache at its start).
 comptime WRITES = "write_through = true\n"
+
+
+def fixture_build() -> BuildInfo:
+    """The build the tests start a front with."""
+    return BuildInfo(String("1.2.3"), String("0123456789ab"))
 
 
 def memory_endpoint(mem: SharedInMemoryConditionalStore) -> MemoryEndpoint:
@@ -105,7 +110,7 @@ def served(name: String, endpoint: MemoryEndpoint, server: String = "", threads:
     var host = node_host(file)
     var service = start_service[RequestTask, HeldJob](file, host, RunFlags.none())
     var port = port_of(service.addresses()[0])
-    var front = start_front(service, memory_upstreams(endpoint, threads), FixedClock(NOW), host)
+    var front = start_front(service, memory_upstreams(endpoint, threads), FixedClock(NOW), host, fixture_build())
     return Served(service^, front^, port)
 
 
