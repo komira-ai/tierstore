@@ -1,4 +1,71 @@
-load("@komira//tools/build/mojo:defs.bzl", "mojo_library")
+load("@komira//tools/build/mojo:defs.bzl", "mojo_binary", "mojo_library", "mojo_test")
+
+# The full closure (rule M11) of the library, which its test programs below take too: objectstore_s3's is most
+# of this list (aws_s3, aws_core, http_client, http_core, net, objectstore, fs, async_rt and theirs);
+# tierstore_config adds toml, json, proto_codec and protobuf; the tree codecs add tstr_codec and tstree_codec; the
+# mount provider adds tierstore_cache (the tree store) and connect with its http_server and uuid; the mount verbs
+# add grpc (the client of the mount service), fuse (its umount2) and supervisor (the stop signals' latch).
+_DEPS = [
+    "//src/tierstore_cache:tierstore_cache",
+    "//src/tierstore_config:tierstore_config",
+    "komira//src/arrow:arrow",
+    "komira//src/arrow_ipc:arrow_ipc",
+    "komira//src/async_api:async_api",
+    "komira//src/async_rt:async_rt",
+    "komira//src/atomic_alias:atomic_alias",
+    "komira//src/aws_core:aws_core",
+    "komira//src/aws_s3:aws_s3",
+    "komira//src/awslc:awslc",
+    "komira//src/byte_buffer:byte_buffer",
+    "komira//src/clock:clock",
+    "komira//src/column_kernels:column_kernels",
+    "komira//src/compression:compression",
+    "komira//src/connect:connect",
+    "komira//src/containers:containers",
+    "komira//src/counters:counters",
+    "komira//src/crypto:crypto",
+    "komira//src/dynamic_filter:dynamic_filter",
+    "komira//src/encoding:encoding",
+    "komira//src/fork_join:fork_join",
+    "komira//src/fs:fs",
+    "komira//src/fuse:fuse",
+    "komira//src/grpc:grpc",
+    "komira//src/hashing:hashing",
+    "komira//src/host_probe:host_probe",
+    "komira//src/http_client:http_client",
+    "komira//src/http_core:http_core",
+    "komira//src/http_server:http_server",
+    "komira//src/join_assembly:join_assembly",
+    "komira//src/json:json",
+    "komira//src/libc:libc",
+    "komira//src/log:log",
+    "komira//src/lz4:lz4",
+    "komira//src/metrics:metrics",
+    "komira//src/name_registry:name_registry",
+    "komira//src/net:net",
+    "komira//src/objectstore:objectstore",
+    "komira//src/objectstore_s3:objectstore_s3",
+    "komira//src/plan_expr:plan_expr",
+    "komira//src/plan_ir:plan_ir",
+    "komira//src/plan_stats:plan_stats",
+    "komira//src/proto_codec:proto_codec",
+    "komira//src/protobuf:protobuf",
+    "komira//src/retry:retry",
+    "komira//src/scalar_arithmetic:scalar_arithmetic",
+    "komira//src/scan_source:scan_source",
+    "komira//src/simd_ops:simd_ops",
+    "komira//src/spsc_ring:spsc_ring",
+    "komira//src/supervisor:supervisor",
+    "komira//src/sync:sync",
+    "komira//src/toml:toml",
+    "komira//src/trace:trace",
+    "komira//src/tstr_codec:tstr_codec",
+    "komira//src/tstree_codec:tstree_codec",
+    "komira//src/uuid:uuid",
+    "komira//src/xml:xml",
+    "komira//src/zlib:zlib",
+    "komira//tools/build/mojo/runtime_paths:runtime_paths",
+]
 
 # The trees of the Mojo tierstore (docs/design/mojo-tierstore.md, section 2.3): `tierstore tree put <dir>`
 # (step T1). folder_tree.mojo makes the tree of a folder, its list, id, manifest and objects, on komira's
@@ -22,72 +89,7 @@ mojo_library(
     srcs = glob(["tierstore_trees/*.mojo"]),
     # Nothing publishes this package: it is built into the tierstore binary of this repository.
     conda = False,
-    # The full closure (rule M11): objectstore_s3's is most of this list (aws_s3, aws_core, http_client,
-    # http_core, net, objectstore, fs, async_rt and theirs); tierstore_config adds toml, json, proto_codec and
-    # protobuf; the tree codecs add tstr_codec and tstree_codec; the mount provider adds tierstore_cache (the
-    # tree store) and connect with its http_server and uuid; the mount verbs add grpc (the client of the mount
-    # service), fuse (its umount2) and supervisor (the stop signals' latch).
-    deps = [
-        "//src/tierstore_cache:tierstore_cache",
-        "//src/tierstore_config:tierstore_config",
-        "komira//src/arrow:arrow",
-        "komira//src/arrow_ipc:arrow_ipc",
-        "komira//src/async_api:async_api",
-        "komira//src/async_rt:async_rt",
-        "komira//src/atomic_alias:atomic_alias",
-        "komira//src/aws_core:aws_core",
-        "komira//src/aws_s3:aws_s3",
-        "komira//src/awslc:awslc",
-        "komira//src/byte_buffer:byte_buffer",
-        "komira//src/clock:clock",
-        "komira//src/column_kernels:column_kernels",
-        "komira//src/compression:compression",
-        "komira//src/connect:connect",
-        "komira//src/containers:containers",
-        "komira//src/counters:counters",
-        "komira//src/crypto:crypto",
-        "komira//src/dynamic_filter:dynamic_filter",
-        "komira//src/encoding:encoding",
-        "komira//src/fork_join:fork_join",
-        "komira//src/fs:fs",
-        "komira//src/fuse:fuse",
-        "komira//src/grpc:grpc",
-        "komira//src/hashing:hashing",
-        "komira//src/host_probe:host_probe",
-        "komira//src/http_client:http_client",
-        "komira//src/http_core:http_core",
-        "komira//src/http_server:http_server",
-        "komira//src/join_assembly:join_assembly",
-        "komira//src/json:json",
-        "komira//src/libc:libc",
-        "komira//src/log:log",
-        "komira//src/lz4:lz4",
-        "komira//src/metrics:metrics",
-        "komira//src/name_registry:name_registry",
-        "komira//src/net:net",
-        "komira//src/objectstore:objectstore",
-        "komira//src/objectstore_s3:objectstore_s3",
-        "komira//src/plan_expr:plan_expr",
-        "komira//src/plan_ir:plan_ir",
-        "komira//src/plan_stats:plan_stats",
-        "komira//src/proto_codec:proto_codec",
-        "komira//src/protobuf:protobuf",
-        "komira//src/retry:retry",
-        "komira//src/scalar_arithmetic:scalar_arithmetic",
-        "komira//src/scan_source:scan_source",
-        "komira//src/simd_ops:simd_ops",
-        "komira//src/spsc_ring:spsc_ring",
-        "komira//src/supervisor:supervisor",
-        "komira//src/sync:sync",
-        "komira//src/toml:toml",
-        "komira//src/trace:trace",
-        "komira//src/tstr_codec:tstr_codec",
-        "komira//src/tstree_codec:tstree_codec",
-        "komira//src/uuid:uuid",
-        "komira//src/xml:xml",
-        "komira//src/zlib:zlib",
-        "komira//tools/build/mojo/runtime_paths:runtime_paths",
-    ],
+    deps = _DEPS,
     test_data = {
         # The stored-format fixtures of the Rust release (crates/tierstore/tests/stored_formats/fixtures), at their
         # path in the repository: the tree core reads the same tree store, table and version 1 list.
@@ -153,4 +155,41 @@ mojo_library(
         "tests/test_tree_verb.mojo",
     ],
     visibility = ["PUBLIC"],
+)
+
+# The program of mount_waits_integration: SystemWaits (the stop of SIGTERM and SIGINT of `tierstore mount`) in a
+# process of its own, which says `ready`, waits for a stop, says `stopped` and exits 0. Building it runs nothing;
+# `buck2 build //src/tierstore_trees:mount_waits_probe` makes it. Not in `test_srcs`: it depends on this library.
+mojo_binary(
+    name = "mount_waits_probe",
+    srcs = ["integration/mount_waits_probe.mojo"],
+    main = "integration/mount_waits_probe.mojo",
+    deps = [":tierstore_trees"] + _DEPS,
+)
+
+# A SIGTERM and a SIGINT sent to that program after it said `ready`: each is seen as a stop and the program exits 0
+# (integration/test_mount_waits_integration.mojo). Hermetic: no file, socket or mount. Not in `test_srcs` (the program
+# depends on this library, so a welded test that ran it would wait for itself): run it with
+# `buck2 test //src/tierstore_trees:mount_waits_integration`.
+mojo_test(
+    name = "mount_waits_integration",
+    srcs = ["integration/test_mount_waits_integration.mojo"],
+    data = {"probe/bin": ":mount_waits_probe[runnable]"},
+    deps = [
+        ":tierstore_trees",
+        "komira//src/runtime_paths:runtime_paths",
+    ] + _DEPS,
+)
+
+# The bind of `tierstore mount` made for real (integration/test_mount_bind_integration.mojo): with CAP_SYS_ADMIN the
+# process gives itself a mount namespace, makes every mount of it private, then binds a scratch directory read-only at
+# another, checks its files and the refusal of a new file (EROFS), unmounts and checks the empty original; the host's
+# mount table is never changed. Without the capability each case prints `SKIP <test>: <reason>`. Not in `test_srcs`, so
+# no pull request runs it: `buck2 test //src/tierstore_trees:mount_bind_integration` runs it.
+mojo_test(
+    name = "mount_bind_integration",
+    srcs = ["integration/test_mount_bind_integration.mojo"],
+    # The mount API is Linux's; macOS answers ENOSYS.
+    target_compatible_with = ["prelude//os/constraints:linux"],
+    deps = [":tierstore_trees"] + _DEPS,
 )

@@ -395,6 +395,81 @@ assert_equal(lines.out_lines()[0], String("would remove ", root, "/cache/obj: 1 
 assert_equal(lines.out_lines()[3], String("left as it is: ", root, "/cache/packs-v2"))
 ```
 
+`GcOut` and `Nicer` are traits, so a caller can put its own output and priority behind the verb. Here an output keeps
+only stderr, and a priority that cannot be lowered is a warning while the run goes on (exit 0). `gc_main` is the verb
+on this system, with `SystemOut` and `SystemNicer`: its help prints the page and exits 0 before anything is read or
+lowered:
+
+<!-- mojo-hidden from std.testing import assert_equal -->
+```mojo module
+from std.memory import ArcPointer
+from std.os import makedirs
+from std.tempfile import mkdtemp
+from tierstore_cache.gc_legacy import GcOut, Nicer, gc_main, gc_main_with
+
+
+struct ErrOnly(GcOut):
+    var err: ArcPointer[List[String]]
+
+    def __init__(out self):
+        self.err = ArcPointer(List[String]())
+
+    def __init__(out self, *, copy: Self):
+        self.err = copy.err
+
+    def out_line(mut self, line: String) raises:
+        pass
+
+    def err_line(mut self, line: String):
+        self.err[].append(line)
+
+
+struct Unlowered(Nicer):
+    def __init__(out self):
+        pass
+
+    def lower(mut self) raises:
+        raise Error("EPERM (errno 1)")
+
+
+def main() raises:
+    var root = mkdtemp()
+    makedirs(String(root, "/cache"), exist_ok=True)
+    with open(String(root, "/node.toml"), "w") as file:
+        file.write(String("[local_cache]\npath = \"", root, "/cache\"\n"))
+    var argv = List[String]()
+    argv.append("tierstore")
+    argv.append("gc")
+    argv.append("legacy")
+    argv.append(String("--config=", root, "/node.toml"))
+    var out = ErrOnly()
+    assert_equal(gc_main_with(argv, out.copy(), Unlowered()), 0)
+    assert_equal(out.err[][0], "tierstore gc legacy: warning: the CPU priority was not lowered: EPERM (errno 1)")
+
+    var help = List[String]()
+    help.append("tierstore")
+    help.append("gc")
+    help.append("--help")
+    assert_equal(gc_main(help), 0)
+```
+
+`try_take` (`gc_legacy_lock.mojo`) is the lock `--apply` holds: a `CacheLock` while another open file does not hold
+it, none while one does, and free again once the `CacheLock` is dropped:
+
+<!-- mojo-hidden from std.testing import assert_false, assert_true -->
+```mojo
+from std.tempfile import mkdtemp
+from tierstore_cache.gc_legacy_lock import try_take
+
+var lock_path = String(mkdtemp(), "/.lock")
+var held = try_take(lock_path)
+assert_true(Bool(held))
+assert_true(held.value().is_current())
+assert_false(Bool(try_take(lock_path)))
+_ = held^  # the lock is dropped here, and with it freed
+assert_true(Bool(try_take(lock_path)))
+```
+
 ## Build files
 
 `BUCK` builds the package with komira's `mojo_library`; komira is the git external cell `komira` (`.buckconfig`).
