@@ -115,7 +115,7 @@ def init_config() -> InitConfig:
 # ---- the readers -------------------------------------------------------------
 
 
-trait ConnectionEnd(Movable):
+trait ConnectionEnd(Movable, Deinitable):
     """How the connection of a set of readers is ended when not all of them
     could be started."""
 
@@ -138,16 +138,16 @@ struct MountEnd(ConnectionEnd):
     def end(mut self) raises:
         """Unmounts the mount, or else aborts its connection; raises both
         failures when neither can be done."""
-        var unmount = String()
         try:
             self._mount.unmount(False)
-            return
         except e:
-            unmount = String(e)
-        try:
-            self._mount.abort()
-        except e:
-            raise Error(String("tierstore fs: the connection was not ended: the unmount: ", unmount, "; the abort: ", e))
+            var unmount = String(e)
+            try:
+                self._mount.abort()
+            except aborting:
+                raise Error(
+                    String("tierstore fs: the connection was not ended: the unmount: ", unmount, "; the abort: ", aborting)
+                )
 
 
 struct _Reader[P: PackSpans, T: Ticks](ThreadBody):
