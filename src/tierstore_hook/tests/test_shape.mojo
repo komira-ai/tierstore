@@ -138,6 +138,27 @@ def test_moved_names_every_path_that_differs() raises:
     assert_equal(_names(a.moved(_shape("/n", "/d", "/s"))), "mountpoint,control_socket,runtime_dir")
 
 
+def test_moved_compares_the_paths_by_component() raises:
+    """`moved` compares paths as the Rust release's `PathBuf`s compare: by
+    component, so a trailing `/`, a doubled `/` or a `.` between names moves
+    nothing, while a changed name, a path made relative and a leading `./`
+    still do.
+
+    Catches: a hand-over refused as a moved mount because one file writes
+    `/run/x/` and the other `/run/x`."""
+    var a = _shape("/run/m", "/run/r/c.sock", "/run/r")
+    assert_equal(_names(a.moved(_shape("/run/m/", "/run/r/c.sock", "/run/r/"))), "")
+    assert_equal(_names(a.moved(_shape("//run//m", "/run//r/c.sock", "/run/r//"))), "")
+    assert_equal(_names(a.moved(_shape("/run/./m", "/run/r/./c.sock", "/run/r/."))), "")
+    assert_equal(_names(a.moved(_shape("/run/m/", "/run/r/d.sock", "/run/r/"))), "control_socket")
+    assert_equal(_names(a.moved(_shape("/run/m/n", "/run/r/c.sock", "/run"))), "mountpoint,runtime_dir")
+    var relative = _shape("run/m", "./run/r/c.sock", "")
+    assert_equal(_names(a.moved(relative)), "mountpoint,control_socket,runtime_dir")
+    assert_equal(_names(relative.moved(_shape("run/m/", "./run//r/c.sock", ""))), "")
+    assert_equal(_names(relative.moved(_shape("./run/m", "run/r/c.sock", "."))), "mountpoint,control_socket,runtime_dir")
+    assert_equal(_names(_shape("/", "/", "/").moved(_shape("//", "/.", "///"))), "")
+
+
 def _refused(path: String, text: String) raises -> Done:
     """The `Done` `node_shape` raises; fails the test when it returns."""
     try:
@@ -315,6 +336,7 @@ def main() raises:
     test_a_file_without_an_fs_interface_has_none()
     test_a_mount_provider_is_found_among_the_interfaces()
     test_moved_names_every_path_that_differs()
+    test_moved_compares_the_paths_by_component()
     test_the_shape_of_a_node_is_read_from_its_file()
     test_an_empty_or_non_string_handoff_socket_is_refused()
     test_a_file_that_is_not_toml_is_refused_naming_it()
