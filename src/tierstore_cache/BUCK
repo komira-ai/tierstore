@@ -78,6 +78,10 @@ mojo_library(
         "tests/test_tree_store_fixture.mojo": {
             "crates/tierstore/tests/stored_formats/fixtures": "//crates/tierstore:tests/stored_formats/fixtures",
         },
+        # The same tree store, flattened for the mount as the Rust release flattens it.
+        "tests/test_tree_store_mount.mojo": {
+            "crates/tierstore/tests/stored_formats/fixtures": "//crates/tierstore:tests/stored_formats/fixtures",
+        },
         # The table of the files tierstore keeps, whose "Cache entry" row names the files this package makes.
         "tests/test_stored_formats_row.mojo": {
             "docs/stored-formats.md": "//:docs/stored-formats.md",
@@ -115,6 +119,7 @@ mojo_library(
         "tests/test_tree_location.mojo",
         "tests/test_tree_store_create.mojo",
         "tests/test_tree_store_fixture.mojo",
+        "tests/test_tree_store_mount.mojo",
         "tests/test_tree_store_release.mojo",
         "tests/test_tree_store_start.mojo",
     ],
