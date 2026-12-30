@@ -512,6 +512,14 @@ keeper lets go of the least recently used objects until the sum is below `low_wa
    stub carries the object's content type and user metadata. A stub whose metadata would pass the store's 2 KiB limit
    on user metadata is not written: the object stays, and the keeper logs it.
 
+**By count, when memory runs short.** Each entry of the index is charged to the memory budget of
+[mojo-tierstore.md](mojo-tierstore.md) 3.5. That budget is a real limit: `--check-config` adds the index's charge to
+the pools, the connection state and the tree-list budget at deploy. A charge it refuses makes the keeper let go by
+count as well as by bytes. It takes the least recently used objects, by last use, through the same three steps, until
+the new entry's charge is taken. Only an object whose cold copy holds its token can go, as above. While none can go,
+the new entry is not added and is counted, and the next full listing finds that object, as for a lost use report
+(P10).
+
 The index is seeded at takeover, and again every `usage_scan_interval`, by one listing of the hot bucket. Its order
 then is each object's time of last write, the only time a listing gives. The use reports order it from there. A report
 lost with its node leaves the order a little older than the truth until the next listing. The listing also HEADs each
@@ -552,7 +560,7 @@ No path falls back from the hot store to the cold store on an error. The emergen
 | P9 | the keeper | a lease that lapses after `lease_ttl` | the next keeper lists the hot bucket and the marks bucket |
 | P10 | a node with its unsent use report | uses missing from the order | the next full listing |
 | P11 | **the loss of the zone** | the writes and deletes not yet copied are lost; a deleted key whose cold copy was not yet deleted is back. This is the `hot` level's stated loss ([ack-levels.md](ack-levels.md) 1.1: "lost with its zone"). `copy_lag` bounds it in bytes. | the operator: a new hot bucket, `stub-backfill --apply` over the cold bucket, then the nodes start |
-| P12 | not a crash: a copier's cold delete of the tombstone row, sent within T of its reads, lands after a later put of the same bytes was copied, over the one MD5 ETag (3.1) | cold without the later put's copy, while its marker stands (a marker ends only on the cold token, H7) | the next attempt copies it again. A `cold` answer given in that window held for at most L. A cold bucket whose ETags differ for every write (SSE-KMS) has no such window (open question 6). |
+| P12 | not a crash: a copier's cold delete of the tombstone row, sent within T of its reads, lands after a later put of the same bytes was copied, over the one MD5 ETag (3.1) | cold without the later put's copy, while its marker stands (a marker ends only on the cold token, H7) | the next attempt copies it again. A `cold` answer given in that window held for at most L. A cold bucket whose ETags differ for every write (SSE-KMS) has no such window (open question 4). |
 
 A residual remains, the same one today's protocol states (PWL 7.3, R3'). A store may apply a write after the writer's
 request was cut and after its lifetime has passed. If it lands after a copier has ended its marker, it is an unmarked
@@ -573,12 +581,14 @@ the older cold value.
 | stub metadata | 2 KiB of user metadata | S3's limit on user metadata |
 | keeper lease | `lease_ttl` (30 s) | today's key |
 | use reports, usage | `usage_interval` (10 s), `usage_refresh` (1 s), `proxy_usage_stale_after` (30 s), `usage_scan_interval` (24 h) | today's keys |
+| the keeper's index | the memory budget of [mojo-tierstore.md](mojo-tierstore.md) 3.5; past it, eviction by count (3.8) | the memory `--check-config` adds up at deploy against the configured limit and the memory `host_probe` reports |
 | one use report | a sixteenth of the memory budget | the memory budget: half the lower of RAM and the cgroup's limit, read at start (`crates/tierstore/docs/limits.md`); the share is the one the put directory's tables take |
 
 No body is held whole (rule B16): the copier streams the hot GET into the cold PUT, as today's copier does
 (`crates/tierstore/src/entry_reconciler/copier.rs`). The tier sets no size cap of its own. The keeper's index takes one
 entry per hot object, about 100 bytes plus the key (**estimate**, as [ack-levels.md](ack-levels.md) 6.3 estimates the
-outbox index). Its size follows from `budget` and the objects' sizes, and nothing caps it (open question 4).
+outbox index). It is charged to the memory budget of [mojo-tierstore.md](mojo-tierstore.md) 3.5, a real limit, and the
+keeper lets go by count when a charge is refused (3.8).
 
 ## 4. What is not kept, and why
 
@@ -587,7 +597,7 @@ outbox index). Its size follows from `budget` and the objects' sizes, and nothin
 | the entry protocol (`_entries/`, `HELD`/`PENDING`/`SEALED`), `entry_rounds`, `held_ttl`, `delete_wait`, `delete_poll_min`, `delete_poll_max`, `step_attempts`, `step_retry_min`, `step_retry_max` | `entry.rs`, `tiered/entry_*.rs`, `entry_reconciler/work.rs` | five waves and three durable writes per put, for a hot store with no conditional DELETE ([ack-levels.md](ack-levels.md) 2.1) |
 | the lock and its keeping (`LOCK`, `lock_lease`, `lock_refresh`, `lock_wait`, `queued_call_margin`) | `marks.rs`, `tiered/lock_hold.rs` | every destructive call is `If-Match` (H6), so no call needs another to wait |
 | `CLEARING`, `gone`, `tombstone_hold`, `read_window`, `read_retries` | `marker.rs`, `tiered/marks_delete.rs`, `tiered/mark_reads.rs` | a tombstone in the hot store does `gone`'s work, and a read never pairs a marker read with a cold read |
-| `WANT` and the copy-back (`want_recent_limit`, `want_retry`, `copy_back_max`, `copy_back_max_bytes`, `copy_back_ttl`) | `marks_copy_back.rs` | the reading node's local cache holds what it read. A copy back costs an Express PUT for each cold read, and helps only other nodes' next read of that key (open question 5). |
+| `WANT` and the copy-back (`want_recent_limit`, `want_retry`, `copy_back_max`, `copy_back_max_bytes`, `copy_back_ttl`) | `marks_copy_back.rs` | the reading node's local cache holds what it read. A copy back costs an Express PUT for each cold read, and helps only other nodes' next read of that key. It is not in the approved plan (below). |
 | registrations, heartbeats, `heartbeat`, `departure`, `deadline_margin`, peers | `registration*.rs`, `tiered/heartbeat.rs`, `tiered/peers.rs` | they let the reaper tell a dead lock owner. With no lock there is no reap, and a write's lifetime replaces a writer's liveness. |
 | the lease as a fence (`lease_margin`, `require`, `while_held`) | `lease.rs`, `marks_leader.rs` | the keeper's writes are conditional; the lease object stays only to choose one keeper |
 | the format phases and the planned pause (`drain`, `drained`, `writes_in_flight`, `format-epoch`, `entries`), `format_refresh` | `format.rs`, `tiered/pause.rs`, `server/verbs/` | there is one protocol. A later change of it is additive (B8), or it is a new bucket. `_tiering/format` stays, read at start only, to refuse a store of another protocol (5.1). |
@@ -597,6 +607,12 @@ outbox index). Its size follows from `budget` and the objects' sizes, and nothin
 | `create_head_min_bytes` (a HEAD before a large create-only put) | `tiered/marked_put.rs` | its 64 MiB is an estimate. Whether Express refuses before the body is HTS open question 3, measured in T25 (open question 3). |
 | `stable_etags` | `tiered/if_match_put.rs` | the token is always the ETag (3.1) |
 | `listing_heads`, `list_marker_pages`, `listing_page_size`, `upload_listing_calls`, `scan_pages`, `idle_min`, `idle_max`, `stop_wait`, `lock_retry`, `first_beat_poll`, `lock_file`, `copy_concurrency`, `orphan_after`, `critical`, `lease_renew`, `lease_margin` | `server/config_entry.rs` | the passes, listings and waits they tune are gone: uploads live in the hot store alone, and a listing page is S3's. `orphan_after` becomes settling (3.1), a bound taken from the request limits. The lease renews every third of `lease_ttl`. |
+
+**Not done: a read-back copy into the hot store.** No step copies a cold object back into the hot store when a node
+reads it. It is not in the approved plan ([mojo-tierstore.md](mojo-tierstore.md) section 6). Before a later page
+could propose it, it would need a measurement: of the reads that go to the cold store behind a stub, how many are of
+a key another node read from the cold store since the key was let go. The hot store's request counts would give the
+cost beside it, at one Express PUT for each copy back.
 
 **Kept:**
 
@@ -667,6 +683,7 @@ clock for every bound (rules T10, T12).
 | `an_object_is_let_go_only_when_cold_holds_its_token` | no stub while cold holds another token; the unmarked one is copied first | the only copy of an object let go |
 | `eviction_follows_last_use_not_last_write` | of two objects written in order, the one read since is kept | eviction by age |
 | `a_use_report_moves_a_key_in_the_keepers_order` | a report of a read makes its key the most recent | uses lost between nodes and keeper |
+| `the_keepers_index_lets_go_by_count_when_its_memory_charge_is_refused` | with a memory budget that holds three entries: a fourth object lets go of the least recently used copied one, by last use, while bytes are below `high_water`; with none copied, the entry is not added, is counted, and the next full listing adds it | an index that grows past the memory budget; eviction by count that ignores last use or lets go of an uncopied object |
 | `a_stub_too_large_for_the_metadata_limit_keeps_the_object` | the object stays and is logged | an eviction that drops the object's metadata |
 | `a_dead_nodes_marker_is_adopted_once_its_key_has_settled_and_not_before` | with the manual clock one tick short of L(len), nothing is sent; at L(len), the copy | an early adoption that races a slow write; or no adoption at all |
 | `adopted_markers_are_copied_in_their_writers_order` | by `owner`, boot and `seq` | a torn table in cold after a writer's death |
@@ -710,7 +727,7 @@ check of every step of every scenario, so it lands with the first engines and ru
 | T25b | the explorer and the tracker in Mojo test code | the toy-system tests of `crates/tierstore-model/tests/explore.rs` and `lin.rs`, ported; no test of section 6 |
 | T25c | the put, delete and read engines, sans-IO, over the in-memory stores | `a_put_sends_its_marker_then_its_object_and_nothing_else`, `a_put_whose_marker_exists_keeps_the_markers_put`, `a_put_past_its_marker_deadline_sends_no_object`, `a_409_on_a_conditional_put_is_answered_as_s3_answers_it`, (M) `racing_create_only_puts_have_one_winner`, `a_create_only_put_over_a_stub_is_412_and_over_a_tombstone_is_200`, `an_if_match_put_compares_the_token_not_the_store_etag`, `a_read_of_a_stub_reads_cold_by_its_etag_and_rechecks_hot_on_404`, `a_hot_error_is_not_answered_from_cold`, `a_head_of_a_stub_makes_no_cold_request`, (M) `no_destructive_call_is_unconditional`. The stubs and tombstones these tests need are placed in the in-memory hot store by the test. |
 | T25d | the copier attempt and the marker's end, on T22's queue; the `cold` level and its barrier | (M) `a_written_back_marker_is_not_ended_before_it_settles`, (M) `a_slow_cold_create_after_a_delete_does_not_bring_the_key_back`, (M) `two_puts_of_one_key_and_a_copier_converge`, (M) `a_delete_hides_the_cold_copy_until_it_is_gone`, `the_copier_writes_cold_only_on_the_etag_it_read`, `a_tombstone_is_removed_after_the_cold_delete_and_by_its_etag`, `a_cold_put_waits_for_earlier_writes_of_its_group_and_its_own_copy`, `a_cold_put_past_barrier_wait_is_503_and_its_copy_goes_on`, `a_retried_cold_delete_writes_nothing_and_passes_once_the_key_settles`, `with_cold_down_hot_puts_are_answered_and_cold_puts_are_503`, `the_put_body_is_streamed_once_and_the_copy_streams` |
-| T25e | the keeper: lease, adoption, use reports, the LRU and stubs, usage | (M) `a_stale_cold_delete_of_the_same_bytes_loses_no_object` (H5 needs the keeper's stubs), (M) `two_keepers_at_once_make_no_wrong_write`, (M) `a_keeper_adoption_voids_the_writers_own_end`, (M) `a_crash_at_each_point_is_finished` (a dead node's writes are finished by adoption), `the_full_listing_finds_an_unmarked_tombstone`, `an_object_is_let_go_only_when_cold_holds_its_token`, `eviction_follows_last_use_not_last_write`, `a_use_report_moves_a_key_in_the_keepers_order`, `a_stub_too_large_for_the_metadata_limit_keeps_the_object`, `a_dead_nodes_marker_is_adopted_once_its_key_has_settled_and_not_before`, `adopted_markers_are_copied_in_their_writers_order`, `a_put_at_the_budget_is_503_and_a_stale_usage_is_not_full` |
+| T25e | the keeper: lease, adoption, use reports, the LRU and stubs, usage | (M) `a_stale_cold_delete_of_the_same_bytes_loses_no_object` (H5 needs the keeper's stubs), (M) `two_keepers_at_once_make_no_wrong_write`, (M) `a_keeper_adoption_voids_the_writers_own_end`, (M) `a_crash_at_each_point_is_finished` (a dead node's writes are finished by adoption), `the_full_listing_finds_an_unmarked_tombstone`, `an_object_is_let_go_only_when_cold_holds_its_token`, `eviction_follows_last_use_not_last_write`, `a_use_report_moves_a_key_in_the_keepers_order`, `the_keepers_index_lets_go_by_count_when_its_memory_charge_is_refused`, `a_stub_too_large_for_the_metadata_limit_keeps_the_object`, `a_dead_nodes_marker_is_adopted_once_its_key_has_settled_and_not_before`, `adopted_markers_are_copied_in_their_writers_order`, `a_put_at_the_budget_is_503_and_a_stale_usage_is_not_full` |
 | T25f | the list | (M) `a_list_reads_markers_before_the_cold_page`, `a_list_of_a_directory_bucket_is_read_whole_and_sorted` |
 | T25g | configuration and start: the served and refused keys, the probes, the format object, the empty-cold check, `stub-backfill`, the capability word and the hook's refusal; the S3 front wiring; the operations and configuration docs; the metric families | `a_hot_store_without_conditional_delete_is_refused_at_start`, `a_directory_hot_bucket_needs_a_marks_bucket`, `each_key_this_tier_does_not_serve_is_refused_by_name`, `a_start_over_another_protocols_format_is_refused`, `a_new_hot_bucket_over_a_cold_bucket_with_keys_is_refused_until_backfill`, `stub_backfill_writes_full_stubs_and_the_format_last`, `a_release_without_the_tier_refuses_a_hot_store_file`, `the_rust_release_writes_nothing_under_the_new_phase` |
 
@@ -733,7 +750,9 @@ as well: the S3 binding of `tierstore_upstream` dials plain TCP today (`src/tier
   tell that an older write may still land (HTS 4.4, counterexample 1).
 - **Writers copy their own writes; the keeper copies only the dead's**: the `cold` level then needs no wake-up across
   nodes, and copies keep each writer's order.
-- **No copy-back**: see section 4 and open question 5.
+- **No copy-back**: not in the approved plan; section 4 says what measurement it would need.
+- **The keeper's index is charged to the memory budget, and lets go by count when the charge is refused** (3.8): the
+  index grows with the number of hot objects, which `budget` does not bound.
 - **A `cold` put that timed out is `503`, not a weaker `200`**: a level is a floor ([ack-levels.md](ack-levels.md) 1.2).
 - **No fallback to cold on a hot error, and no landing in cold when hot is down**: either could serve or create a version
   older than one acknowledged.
@@ -741,7 +760,7 @@ as well: the S3 binding of `tierstore_upstream` dials plain TCP today (`src/tier
 - **Settling is taken from the request limits, not a new key**: `orphan_after` was a margin set by hand; the two
   limits already bound when a request can land.
 - **The P12 window is stated, not closed by a new store requirement**: closing it means SSE-KMS on the cold bucket,
-  which costs money (open question 6).
+  which costs money (open question 4).
 
 ## 9. Open questions
 
@@ -758,11 +777,6 @@ as well: the S3 binding of `tierstore_upstream` dials plain TCP today (`src/tier
    without Express sessions, and what the marker's round trip before the object costs a put. Also whether Express refuses a create-only PUT of an existing key before its body (HTS open
    question 3), and whether CopyObject from a directory bucket to a general purpose bucket is faster than streaming
    through the node. It costs money and runs outside the pull request checks.
-4. The keeper's index takes about 100 bytes plus the key per hot object (**estimate**). For a large `budget` of small
-   objects that is many GiB. Should the index take a count budget from the memory check of
-   [mojo-tierstore.md](mojo-tierstore.md) 3.5, and let go by count as well as by bytes?
-5. Should a later step copy a cold object back into the hot store when it is read, for other nodes' next reads? It
-   would need a measurement of how often a second node reads a key that has left the hot store.
-6. **(the owner's: money)** Should the cold bucket be required to give a new ETag for every write (SSE-KMS, at a
+4. **(the owner's: money)** Should the cold bucket be required to give a new ETag for every write (SSE-KMS, at a
    KMS request per cold write and read), which closes the window of crash point P12, checked once at start?
 
