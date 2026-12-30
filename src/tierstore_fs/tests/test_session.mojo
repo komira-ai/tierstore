@@ -265,6 +265,17 @@ def test_join_raises_a_reader_s_failure_after_waiting_for_all() raises:
     assert_equal(len(wire.messages()), 1)
 
 
+def test_a_reader_s_end_writes_its_name() raises:
+    """Each way a reader stops writes its name: `unmounted`, `aborted`,
+    `destroyed`. Catches: a stop logged as another (an abort read as a clean
+    unmount)."""
+    assert_equal(String(ReaderEnd.UNMOUNTED), "unmounted")
+    assert_equal(String(ReaderEnd.ABORTED), "aborted")
+    assert_equal(String(ReaderEnd.DESTROYED), "destroyed")
+    assert_true(ReaderEnd.ABORTED != ReaderEnd.UNMOUNTED)
+    assert_false(ReaderEnd.ABORTED != ReaderEnd.ABORTED)
+
+
 def main() raises:
     test_init_agrees_the_put_terms_and_asks_for_no_passthrough()
     test_without_max_pages_a_read_is_at_most_32_pages()
@@ -278,3 +289,4 @@ def main() raises:
     test_a_reader_serves_until_destroy_or_the_end_and_raises_a_failed_read()
     test_readers_each_answer_on_their_own_descriptor_and_end_at_destroy()
     test_join_raises_a_reader_s_failure_after_waiting_for_all()
+    test_a_reader_s_end_writes_its_name()

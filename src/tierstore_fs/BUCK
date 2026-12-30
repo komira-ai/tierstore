@@ -77,6 +77,7 @@ mojo_library(
     test_srcs = [
         "tests/test_answers.mojo",
         "tests/test_lookup_attrs.mojo",
+        "tests/test_mount_integration.mojo",
         "tests/test_open_read.mojo",
         "tests/test_readdir.mojo",
         "tests/test_refusals.mojo",

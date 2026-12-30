@@ -28,24 +28,142 @@ The mount lock and the hand-over of a live mount (step T20), the put
 directory (T14), the opens that wait on a fill, and the counts and metrics
 come with the steps that port them.
 
-A LOOKUP of `cc` in `bin` of the tests' sample tree, sent on a fake channel
-(a socket pair in place of `/dev/fuse`), is answered with the entry the core
-gives:
+The examples run on the tests' fake kernel (`tierstore_fs.testing`: a socket
+pair in place of `/dev/fuse`) and their sample tree, placed at `files`.
+
+`NodeFs` answers a LOOKUP of `cc` in `bin` with the entry the core gives, on
+the descriptor that read it:
 
 <!-- mojo-hidden from std.testing import assert_equal -->
 ```mojo
-from fuse import EntryOut, Opcode
-from tierstore_fs.testing import Rig, name_body
+from fuse import EntryOut, Opcode, parse_request
+from tierstore_trees.fs_testing import walk
+from tierstore_fs import NodeFs
+from tierstore_fs.testing import FakeKernel, name_body, sample_core
 
-var rig = Rig("readme-lookup")
-var reply = rig.ask(Opcode.LOOKUP.code(), rig.ino("files/bin"), name_body("cc"))
+var fs = NodeFs(sample_core("readme-node-fs"), 1 << 20)
+var bin = walk(fs.core(), "files/bin").attr.ino
+var wire = FakeKernel()
+_ = wire.send(Opcode.LOOKUP.code(), bin, name_body("cc"))
+var buffer = List[UInt8](length=8192, fill=0)
+var count = wire.device[].read_frame(Span(buffer))
+fs.handle(parse_request(Span(buffer)[0:count]), wire.device)
+var reply = wire.reply()
 assert_equal(reply.errno, 0)
 var entry = EntryOut.decode(reply.body)
-assert_equal(entry.nodeid, rig.ino("files/bin/cc"))
+assert_equal(entry.nodeid, walk(fs.core(), "files/bin/cc").attr.ino)
 assert_equal(entry.attr.mode, 0o100755)
 assert_equal(entry.attr.size, 3000)
 ```
 
+`Pages` marks the files whose pages the kernel may keep. A file is vouched
+for once its attributes are dropped. A doubt (an `EIO` from its open or read)
+takes the vouch back, and only the first doubt since the vouch answers true:
+
+<!-- mojo-hidden from std.testing import assert_false, assert_true -->
+```mojo
+from tierstore_fs import Pages
+
+var pages = Pages()
+assert_false(pages.keeps(7))
+pages.vouch(7)
+assert_true(pages.keeps(7))
+assert_true(pages.doubt(7))
+assert_false(pages.keeps(7))
+assert_false(pages.doubt(7))
+```
+
+`answer_init` agrees komira's put terms with the kernel (`init_config`).
+`read_buffer_len` and `max_read` are the sizes of a reader's buffer and of the
+largest READ under those terms:
+
+<!-- mojo-hidden from std.testing import assert_equal -->
+```mojo
+from fuse import InitFlags, InitIn, Opcode
+from tierstore_fs import answer_init, init_config, max_read, read_buffer_len
+from tierstore_fs.testing import FakeKernel
+
+var wire = FakeKernel()
+var offer = init_config().kind.required().union(InitFlags.INIT_EXT)
+_ = wire.send(Opcode.INIT.code(), 0, InitIn(major=7, minor=45, flags=offer.low(), flags2=offer.high()).encode())
+var terms = answer_init(wire.device, init_config())
+assert_equal(wire.reply().errno, 0)
+assert_equal(terms.minor, 45)
+assert_equal(read_buffer_len(terms), (1 << 20) + 80)
+assert_equal(max_read(terms), 256 * 4096)
+```
+
+`serve_connection` answers INIT and starts `Readers`, one thread for each
+descriptor of the connection. `join` waits for each to stop (here at the
+kernel's DESTROY) and says why each stopped (`ReaderEnd`):
+
+<!-- mojo-hidden from std.testing import assert_equal, assert_true -->
+```mojo
+from std.memory import ArcPointer
+from fuse import FuseDevice, GetattrIn, InitFlags, InitIn, Opcode
+from tierstore_trees import VirtualTicks
+from tierstore_trees.fs_testing import PackFiles
+from tierstore_fs import ReaderEnd, Readers, init_config, serve_connection
+from tierstore_fs.testing import FakeKernel, sample_core
+
+var wire = FakeKernel()
+var offer = init_config().kind.required().union(InitFlags.INIT_EXT)
+_ = wire.send(Opcode.INIT.code(), 0, InitIn(major=7, minor=45, flags=offer.low(), flags2=offer.high()).encode())
+_ = wire.send(Opcode.GETATTR.code(), 1, GetattrIn().encode())
+_ = wire.send(Opcode.DESTROY.code(), 0, List[UInt8]())
+var readers: Readers[PackFiles, VirtualTicks] = serve_connection(
+    sample_core("readme-serve"), wire.device, List[ArcPointer[FuseDevice]]()
+)
+assert_equal(readers.count(), 1)
+var ends = readers.join()
+assert_true(ends[0] == ReaderEnd.DESTROYED)
+assert_equal(String(ends[0]), "destroyed")
+assert_equal(len(wire.messages()), 3)
+```
+
+`FsSettings` reads the fs interface of a node file. `mount_options` asks for
+`allow_other` only when `lets_others_in` says the jobs run as another user.
+`FsMount.start` makes the mount point, mounts and serves the mount, and
+`stop` unmounts and joins the readers. `start` cannot run without
+`/dev/fuse`, but it refuses a mount point that is a file before it opens
+any device:
+
+<!-- mojo-hidden
+from std.testing import assert_equal, assert_raises
+from tierstore_trees.testing import scratch, write_file
+-->
+```mojo
+from fuse import Mounter
+from tierstore_config import Settings
+from tierstore_trees import VirtualTicks
+from tierstore_trees.fs_testing import PackFiles
+from tierstore_fs import FsMount, FsSettings, lets_others_in, mount_options
+from tierstore_fs.testing import sample_core
+
+assert_equal(
+    mount_options(lets_others_in(1000, 0)).fusermount_options(),
+    "nosuid,nodev,default_permissions,allow_other,fsname=tierstore-fs,subtype=tierstore-fs",
+)
+var root = scratch("readme-mount")
+write_file(String(root, "/a-file"), List[UInt8](), 0o644)
+var settings = Settings()
+settings.put("fs.mountpoint", String(root, "/a-file"))
+settings.put("fs.runtime_dir", String(root, "/run"))
+settings.put_number("fs.threads", 4)
+settings.put("fs.owner", "1000:1001")
+var fs = FsSettings.of(settings)
+assert_equal(fs.uid, 1000)
+assert_equal(fs.threads, 4)
+var tools = Mounter(
+    device=String(root, "/no-fuse"), fusermount=String(root, "/no-helper"), connections=String(root, "/none")
+)
+with assert_raises():
+    _ = FsMount[PackFiles, VirtualTicks].start(fs, sample_core("readme-mount-core"), tools)
+```
+
+tests/test_mount_integration.mojo runs `start`'s second half (`serve`) and
+`stop` with `true` standing in for `fusermount3`.
+
 `buck2 build //src/tierstore_fs:tierstore_fs` runs every test of
-`test_srcs` and the example above, and makes the package only once they all
+`test_srcs` and the examples above, and makes the package only once they all
 pass.

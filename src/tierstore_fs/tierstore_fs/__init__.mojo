@@ -12,21 +12,12 @@
 #   serving.mojo   the mount's settings and options, its readers, its start
 #                  and its stop
 #   testing.mojo   the fake kernel and the sample tree of the tests
+#
+# The package root names the adapter and the mount (each in the README's
+# examples); the pieces they are made of are imported from their modules.
 # =============================================================================
 
-from .answers import FIXED_MTIME, absent_out, entry_kind, entry_out, kernel_attr, kernel_errno
 from .node_fs import NodeFs
-from .pages import Pages, inval_attrs, inval_inode
-from .serving import (
-    FS_NAME,
-    MOST_THREADS,
-    FsMount,
-    FsSettings,
-    Readers,
-    clones,
-    init_config,
-    lets_others_in,
-    mount_options,
-    serve_connection,
-)
-from .session import ReaderEnd, Shared, answer_init, max_read, read_buffer_len, route, serve_reader
+from .pages import Pages
+from .serving import FsMount, FsSettings, Readers, init_config, lets_others_in, mount_options, serve_connection
+from .session import ReaderEnd, answer_init, max_read, read_buffer_len

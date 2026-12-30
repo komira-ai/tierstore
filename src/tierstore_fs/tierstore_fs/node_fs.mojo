@@ -18,9 +18,10 @@
 #     (pages.mojo): the first open of a file in a process, and the first after
 #     a read or an open of it was answered `EIO`, has the kernel drop the
 #     file's attributes first and is answered without the flag. An open whose
-#     answer the kernel does not take is released again, and leaves the file
-#     not vouched for. OPEN and OPENDIR are never answered `ENOSYS`, so the
-#     `NO_OPEN` flags INIT grants change nothing.
+#     answer the kernel does not take is released again, and the vouch that
+#     open made, if it made one, is taken back (a vouch made by an earlier
+#     open the kernel took stays). OPEN and OPENDIR are never answered
+#     `ENOSYS`, so the `NO_OPEN` flags INIT grants change nothing.
 #   - READ: the core's bytes, read into a buffer fixed at start, every byte
 #     the READ asks for inside the file or `EIO`, never fewer: the kernel
 #     would take a short answer as the end of the file and keep it
@@ -207,8 +208,8 @@ struct NodeFs[P: PackSpans, T: Ticks](Movable):
         else:
             taken = _send(replier^, Span(answer.payload))
         if not taken and answer.opened:
-            # Made all the same: given back, and the pages it would have had
-            # the kernel drop are not vouched for.
+            # Made all the same: given back, and a vouch this open made is
+            # taken back, since the kernel may not have dropped the pages.
             self._core.release(answer.opened.value())
             if answer.vouched:
                 self._pages.unvouch(node)
