@@ -181,7 +181,7 @@ def add_resources_families(mut t: FamilyTable) raises MetricsTextError:
     t.gauge(
         "tierstore_resource_carved",
         "What is taken out of the descriptors budget for each user bounded by a constant",
-        "resource=descriptors;user=s3,front,oci_front,handoff,staged_files,fs_core",
+        "resource=descriptors;user=",
     )
     t.gauge(
         "tierstore_resource_held",

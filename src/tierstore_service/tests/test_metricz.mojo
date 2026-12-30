@@ -206,6 +206,164 @@ def test_each_family_the_release_does_not_serve_is_named_by_the_page_and_not_sho
         assert_false(name in shown, String(name, " is not on /metricz"))
 
 
+def _rows(page: String) -> List[List[String]]:
+    """The cells of each row of the page's tables that names a series:
+    `| `name` | kind | labels | ... |`, each cell stripped."""
+    var out = List[List[String]]()
+    for line in page.split("\n"):
+        var text = String(line)
+        if not text.startswith("| `tierstore_"):
+            continue
+        var cells = List[String]()
+        for cell in text.split("|"):
+            cells.append(String(String(cell).strip()))
+        out.append(cells^)
+    return out^
+
+
+def _kind_of(metricz: String, name: String) -> String:
+    """The kind the `# TYPE` line of `name` gives, or `<none>`."""
+    var head = String("\n# TYPE ", name, " ")
+    var at = metricz.find(head)
+    if at < 0:
+        return "<none>"
+    var rest = String(metricz[byte = at + head.byte_length() :])
+    return String(rest[byte = 0 : rest.find("\n")])
+
+
+def _samples(metricz: String, name: String) -> List[String]:
+    """The label text of each sample line of the counter or gauge `name`
+    (`{reason="a"}`, or empty for no labels), sorted."""
+    var out = List[String]()
+    for line in metricz.split("\n"):
+        var text = String(line)
+        if text.startswith(name + "{"):
+            out.append(String(text[byte = name.byte_length() : text.find("} ") + 1]))
+        elif text.startswith(name + " "):
+            out.append(String(""))
+    return _sorted_once(out)
+
+
+def _one_fixed_label(cell: String) -> List[String]:
+    """For a labels cell of the form `` `label`: `a`, `b` `` (one label, every
+    value given and nothing else), the sample label texts it names, sorted;
+    else nothing."""
+    var pieces = cell.split("`")
+    var n = len(pieces)
+    if n < 5 or n % 2 == 0 or String(pieces[0]) != "" or String(pieces[n - 1]) != "" or String(pieces[2]) != ": ":
+        return List[String]()
+    var out = List[String]()
+    for i in range(3, n, 2):
+        if i > 3 and String(pieces[i - 1]) != ", ":
+            return List[String]()
+        out.append(String("{", pieces[1], '="', pieces[i], '"}'))
+    return _sorted_once(out)
+
+
+def _bounds_in(cell: String) -> String:
+    """The bounds a labels cell gives after its `le`, up to `+Inf`, as
+    `0.001,0.002,...`; empty when it gives none."""
+    var at = cell.find("`le`")
+    var end = cell.find("+Inf")
+    if at < 0 or end < 0:
+        return ""
+    var out = List[String]()
+    for token in String(cell[byte=at:end]).replace("`", " ").replace(",", " ").split(" "):
+        var word = String(token)
+        if word.byte_length() > 0 and (word.as_bytes()[0] >= UInt8(ord("0")) and word.as_bytes()[0] <= UInt8(ord("9"))):
+            out.append(word^)
+    return String(",").join(out)
+
+
+def _rendered_bounds(metricz: String, name: String) -> String:
+    """The `le` of the first series of the histogram `name`, `+Inf` left out,
+    as `0.001,0.002,...`."""
+    var out = List[String]()
+    var head = String(name, "_bucket{")
+    var first = String()
+    for line in metricz.split("\n"):
+        var text = String(line)
+        if not text.startswith(head):
+            continue
+        var le_at = text.find('le="')
+        var series = String(text[byte=0:le_at])
+        if first.byte_length() == 0:
+            first = series.copy()
+        if series != first:
+            break
+        var value = String(text[byte = le_at + 4 : text.find('"', le_at + 4)])
+        if value != "+Inf":
+            out.append(value^)
+    return String(",").join(out)
+
+
+comptime FS_BOUNDS = "0.001,0.002,0.005,0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10,30,60,300"
+"""`BOUNDS_MS` of the Rust release's server/local_cache/attaches.rs, in
+seconds: the bounds of every `tierstore_fs_*_seconds` histogram."""
+comptime COPY_BOUNDS = "0.005,0.01,0.025,0.05,0.1,0.2,0.5,1,2.5,5,10,30,60,120,300,900"
+"""`COPY_BOUNDS_MS` of the Rust release's server/outbox/node/counted.rs, in
+seconds."""
+
+
+def test_each_family_has_the_kind_labels_and_bounds_of_the_page() raises:
+    """Against the tables of the metrics page: every family of `/metricz`
+    has the kind its row gives; a counter or gauge whose row gives one label
+    and all its values shows exactly a series for each value, at zero, and
+    one whose row says `none` shows one series with no labels; a histogram
+    whose row lists its bounds has those bounds, those the page gives `as
+    above` or `as below` have their sibling's, and the mount's and the
+    outbox's have the Rust release's `BOUNDS_MS` and `COPY_BOUNDS_MS`.
+    Catches: a counter declared a gauge, a label value missing, added or
+    misspelt, a label on an unlabelled family, and a bound dropped or
+    moved."""
+    var page = _read(PAGE)
+    var every = _page(MetriczBlocks.every())
+    every.observe("tierstore_upstream_connection_held_seconds", ["get"], 0.5)
+    every.observe("tierstore_upstream_class_connection_wait_seconds", ["metadata"], 0.5)
+    every.observe("tierstore_upstream_request_seconds", ["get", "2xx"], 0.5)
+    every.observe("tierstore_prepare_step_seconds", ["turn"], 0.5)
+    every.observe("tierstore_fs_tree_attach_seconds", ["ok"], 0.5)
+    every.observe("tierstore_fs_request_seconds", ["read"], 0.5)
+    every.observe("tierstore_fs_run_attach_seconds", ["ok"], 0.5)
+    var text = every.render()
+    var shown = _families(text)
+    var kinds = 0
+    var labelled = 0
+    var bounded = 0
+    for row in _rows(page):
+        var name = String(row[1][byte = 1 : row[1].byte_length() - 1])
+        if name not in shown or _kind_of(text, name) == "<none>":
+            continue
+        assert_equal(_kind_of(text, name), row[2], name)
+        kinds += 1
+        if row[2] == "histogram":
+            var given = _bounds_in(row[3])
+            if given.byte_length() > 0:
+                assert_equal(_rendered_bounds(text, name), given, name)
+                bounded += 1
+            continue
+        if row[3] == "none":
+            assert_equal(String(",").join(_samples(text, name)), "", name)
+            labelled += 1
+            continue
+        var fixed = _one_fixed_label(row[3])
+        if len(fixed) > 0:
+            assert_equal(String(",").join(_samples(text, name)), String(",").join(fixed), name)
+            labelled += 1
+    assert_true(kinds > 150, String("kinds checked: ", kinds))
+    assert_true(labelled > 80, String("label sets checked: ", labelled))
+    assert_equal(bounded, 4)
+    var wait = _rendered_bounds(text, "tierstore_upstream_connection_wait_seconds")
+    assert_equal(_rendered_bounds(text, "tierstore_upstream_class_connection_wait_seconds"), wait)
+    assert_equal(_rendered_bounds(text, "tierstore_upstream_request_seconds"), wait)
+    assert_equal(
+        _rendered_bounds(text, "tierstore_prepare_step_seconds"), _rendered_bounds(text, "tierstore_prepare_seconds")
+    )
+    for name in ["tierstore_fs_tree_attach_seconds", "tierstore_fs_request_seconds", "tierstore_fs_run_attach_seconds"]:
+        assert_equal(_rendered_bounds(text, String(name)), FS_BOUNDS, String(name))
+    assert_equal(_rendered_bounds(text, "tierstore_outbox_copy_seconds"), COPY_BOUNDS)
+
+
 def _blocks_alone() -> List[MetriczBlocks]:
     """Each block on its own, in the order of `MetriczBlocks`' fields."""
     var out = List[MetriczBlocks]()
@@ -376,6 +534,7 @@ def test_a_family_not_on_the_page_or_a_call_of_the_wrong_kind_is_refused_by_name
 def main() raises:
     test_the_families_of_metricz_equal_those_of_the_metrics_page()
     test_each_family_the_release_does_not_serve_is_named_by_the_page_and_not_shown()
+    test_each_family_has_the_kind_labels_and_bounds_of_the_page()
     test_each_block_shows_its_own_families_and_together_they_are_every_family()
     test_a_page_with_no_block_is_the_build_and_config_gauges()
     test_the_config_digest_is_the_sha256_of_the_bytes_the_start_read()

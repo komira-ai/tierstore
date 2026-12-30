@@ -43,15 +43,20 @@ def test_an_unsigned_get_of_metricz_is_answered_with_the_page() raises:
 
 
 def test_a_head_of_metricz_is_answered_without_a_body() raises:
-    """An unsigned HEAD of `/metricz` is 200 with no body. Catches: a HEAD
-    sent to s3_server, and the page sent after the head of a HEAD's answer,
-    which a client would read as the start of its next answer."""
+    """An unsigned HEAD of `/metricz` is 200, `text/plain`, with the length
+    of the page and no body, as the Rust release answers it. Catches: a HEAD
+    sent to s3_server, a length of zero, and the page sent after the head of
+    a HEAD's answer, which a client would read as the start of its next
+    answer."""
     var mem = SharedInMemoryConditionalStore()
     var front = served("metricz-head", memory_endpoint(mem))
     var client = Client(front.port)
     var answer = client.exchange(_unsigned("HEAD", "/metricz", String("127.0.0.1:", Int(front.port))), True)
     assert_equal(status_of(answer), "200 OK")
     assert_equal(body_of(answer), "")
+    var page = front.service.metricz(fixture_build(), MetriczBlocks.none()).render()
+    assert_equal(header_of(answer, "content-length"), String(page.byte_length()))
+    assert_equal(header_of(answer, "content-type"), "text/plain")
     front.stop()
 
 
@@ -59,7 +64,8 @@ def test_metricz_on_a_buckets_host_or_with_another_method_is_an_s3_request() rai
     """On the virtual host of the bucket (`server.domains`) `/metricz` is the
     key `metricz`, and a PUT of `/metricz` is an S3 request: s3_server
     answers both, refusing them unsigned with an error document, and
-    neither carries the page. A GET of `/metricz/x` is not the probe either.
+    neither carries the page. A GET of `/metricz/x` is not the probe either;
+    one of `/metricz?x=1` is, as the Rust release matches the path alone.
     Catches: the probe answered on a bucket's host (where a key may be
     called `metricz`), for a method that writes, or for a longer path."""
     var mem = SharedInMemoryConditionalStore()
@@ -77,6 +83,9 @@ def test_metricz_on_a_buckets_host_or_with_another_method_is_an_s3_request() rai
         assert_false("tierstore_build_info" in answer, answer)
     var answer = client.exchange(_unsigned("GET", "/metricz", own), False)
     assert_equal(status_of(answer), "200 OK")
+    var queried = client.exchange(_unsigned("GET", "/metricz?x=1", own), False)
+    assert_equal(status_of(queried), "200 OK")  # the path is the probe's whatever the query
+    assert_true("tierstore_build_info" in body_of(queried))
     front.stop()
 
 
