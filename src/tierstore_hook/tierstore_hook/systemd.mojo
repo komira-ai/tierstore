@@ -17,7 +17,7 @@
 # host to the params' previous release is one whose updater is gone: a
 # `prepare` that finds it past its cutover, and a `rollback`, roll it back first
 # with the params it was written under, then do their own step
-# (`Record.stale`). A `prepare`, `rollback` or `restore` whose params say
+# (`Record.stale`). A `prepare` or `rollback` whose params say
 # `updater.after_force` and that finds another update in flight, not committed,
 # not a first install and not one that moved the fs process, sets that record
 # at rest on the instance that serves now, with no rollback, and then does its

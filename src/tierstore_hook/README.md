@@ -6,7 +6,7 @@ The update hook and the config hook of the Mojo tierstore
 `crates/tierstore/docs/update-hook.md` describes them.
 
 - `run_update_hook` and `run_config_hook` (verb.mojo) read the command line
-  (`<step> --artifact <dir> --params <file>`, args.mojo) and the params file
+  (`<step> [<artifact>] --params <file>`, args.mojo) and the params file
   (params.mojo; the config hook fills in the defaults of its system), run the
   step on a `StepRunner` and give back the exit status (0, 1 or 75), the last
   line of standard output (one JSON object, report.mojo) and the words for
