@@ -1,7 +1,8 @@
 """The upstream of the Mojo tierstore (docs/design/mojo-tierstore.md, section
-2.3, step T3): the store tierstore reads from and writes to, over the
+2.3, steps T3 and T5): the store tierstore reads from and writes to, over the
 endpoints of one logical store, with the Rust release's failover, cut-put
-repair and abort clean-up (README.md)."""
+repair and abort clean-up, the verbs the S3 front passes through, and the S3
+binding (README.md)."""
 
 from .cleanup import (
     ABORT_TRIES,
@@ -45,6 +46,7 @@ from .health import (
     Verdict,
     mix,
 )
+from .s3_binding import S3Store, s3_upstream
 from .testing import Collected, CutStore, Failing, Held, bytes_of
 from .upstream import (
     CHUNK_BYTES,

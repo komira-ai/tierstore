@@ -15,6 +15,10 @@
 # (or `--config=<file>`), `--check-config`, and the drain flags of the
 # release before, `--drain-lb-wait` and `--drain-deadline`. This release
 # serves no node yet, so a run without `--check-config` is refused.
+#
+# `load_checked` is the same load and the same checks for a start
+# (tierstore_service): it raises the line a refusal prints after
+# `tierstore: `, and keeps the notes of a file it loads.
 # =============================================================================
 
 from std.collections import Optional
@@ -115,3 +119,18 @@ def check_config_run(args: List[String], host: HostFacts) -> CheckRun:
     for note in loaded.notes:
         text += note + "\n"
     return CheckRun(0, String(), text^)
+
+
+def load_checked(path: String, host: HostFacts, flags: RunFlags) raises -> Loaded:
+    """The file at `path`, loaded and checked as `--check-config` loads and
+    checks it, for a start. A refusal raises the line `check_config_run`
+    prints after `tierstore: `."""
+    var loaded = Loaded()
+    var text = read_text(path)
+    try:
+        load_text(text, host, flags, loaded)
+    except e:
+        raise Error(String("config file ", path, ": ", e))
+    var notes = check_server(loaded.settings, host)
+    loaded.notes.extend(notes^)
+    return loaded^

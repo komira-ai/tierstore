@@ -26,6 +26,8 @@ mod allowed_actions;
 mod allowed_actions_tests;
 mod apt;
 mod apt_tests;
+mod beta_front;
+mod beta_front_tests;
 mod channels;
 mod channels_tests;
 mod checkout;

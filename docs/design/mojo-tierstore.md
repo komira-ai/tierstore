@@ -1,6 +1,6 @@
 # tierstore in Mojo: the package map, the threads, the build and the switch
 
-Status: **steps T0, T2, T6, T7, T8 and T9 of section 6.2 are in this repository; nothing else on this page is built.** T0 is the
+Status: **steps T0, T2, T4, T6, T7, T8 and T9 of section 6.2 are in this repository; nothing else on this page is built.** T0 is the
 komira cell and one package, `src/tierstore_cache`, which reads and writes the cache sidecar with komira's `json`. T2
 is `src/tierstore_config`, which loads a node file with komira's `toml` and checks it as `--check-config` does. T6
 adds the entry store of `packs-v2/` to `src/tierstore_cache`, on komira's `libc` and `crypto`. T7 adds the journal
@@ -11,7 +11,11 @@ used first; the cell groups of held entries wait for holds of a group), its lock
 komira's `containers` (`LruIndex`) and the reader of its saved index. T9 adds the hash lane (a fixed number of
 hash threads on komira's `async_rt` I/O lane, sized by the Rust rule) and the tree store: the files `trees/<T>/` and
 `placements/<id>`, written and read as the Rust release does (shared fixtures), on komira's `tstr_codec` and
-`tstree_codec`; its pins, leases held by attachments and reads, and the tree core wait for later steps. All six build from a commit of komira main (section 4.2). No other komira package work and
+`tstree_codec`; its pins, leases held by attachments and reads, and the tree core wait for later steps. T4 is
+`src/tierstore_service`: the start from a node file, the lane and pool sizes of section 3 (the workers and the I/O
+lane, which is the blocking pool of komira's work-stealing runtime, sized by the Rust release's `server.max_blocking_threads`;
+the read pool), the listeners of the S3 front and the drain; the FUSE readers, the hash lane's place in the start
+and the cell pool wait for the steps that serve them. All seven build from a commit of komira main (section 4.2). No other komira package work and
 no port work starts before the owner approves this page. The Rust tierstore keeps running every node until that node
 switches. Until then the Rust tree gets bug fixes, the build-agnostic clean-up, write-behind and the other changes of
 section 1.1, and nothing else.
@@ -301,8 +305,9 @@ The Mojo rules of komira apply to all of this code and to every komira package a
 
 ### 3.1 Today
 
-The Rust server builds one tokio runtime with the default settings (`server/cli.rs`, `Builder::new_multi_thread()`).
-No code sets `max_blocking_threads`, so the blocking pool can grow to 512 threads. About 45 call sites use
+The Rust server builds one tokio runtime (`server/runtime.rs`, `Builder::new_multi_thread()`).
+`server.max_blocking_threads` (64 unless the file gives a count, from 16 to 4096; `blocking.rs`) caps tokio's blocking pool,
+where tokio's default is 512, and a call past the slots of its lane waits for one, holding no thread. About 45 call sites use
 `spawn_blocking`: cache reads, fills, eviction, NFS reads, the fetch engine and the mount server. The bounds that exist
 are counts of requests, not of threads (`server/bounds.rs`: 8,192 connections, 512 reads). Each read allocates its
 buffer (`local_cache/stream.rs`: `vec![0; len]`; `treefs/core/read.rs`: `vec![0u8; size]`). The memory finding showed
@@ -317,7 +322,7 @@ Every thread belongs to one lane. Each lane has a fixed size, set at start from 
 | Lane | Size | Runs | Never does |
 |---|---|---|---|
 | Workers (`async_rt`, the work-stealing runtime of step K24) | the CPUs the process may use, from `host_probe`; never pinned; an idle worker parks (section 3.5) | the S3 front, the mount provider, the NFS connections, upstream HTTP, the fetch engine, timers | a blocking system call on a file |
-| I/O lane | the work-stealing runtime's fixed blocking pool, if its design provides one; else tierstore's fixed lane as now (`async_rt`, extended). Fixed either way; a new optional key, default 16 (open question 13) | `pread`, `pwrite`, `fdatasync`, `fallocate`, `open`, `link`, `rename`, `unlink`, `statvfs`, directory scans, `resolve_host` | wait on the network |
+| I/O lane | the work-stealing runtime's fixed blocking pool (komira's design provides one; open question 13), with a queue of 64 places per thread. Fixed; `server.max_blocking_threads` threads, the Rust release's key with its default (64) and bounds (16 to 4096), so a node's file means the same in both. A full queue answers busy where the Rust release has the call wait (step T4) | `pread`, `pwrite`, `fdatasync`, `fallocate`, `open`, `link`, `rename`, `unlink`, `statvfs`, directory scans, `resolve_host` | wait on the network |
 | FUSE readers (`fuse`) | `fs.threads` (default 16, at most 252), as today | a blocking `read` of one cloned `/dev/fuse` descriptor; an answer from memory or from a present cell | wait on a fill, the network or a hash |
 | Hash lane | the Rust rule: `ceil(1.2 × target rate / core rate)`, from 1 to `min(cpus, 32)` | SHA-256 of 1 MiB cells | anything else |
 | Background | 2 | the journal committer, the evictor | |

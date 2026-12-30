@@ -1,7 +1,9 @@
 # =============================================================================
 # store.mojo: what a put asks of the store (`TreeStore`), the body it sends
 # (`Body`), and how it reads the store's refusals
-# (crates/tierstore/src/server/verbs/tree_put.rs, `TreeStore`, `again`).
+# (crates/tierstore/src/server/verbs/tree_put.rs, `TreeStore`, `again`); and
+# what the mount provider reads of it (`ObjectReader`): a tree list or its
+# sidecar whole, within a bound.
 #
 # A store raises a refusal as komira's object stores do: one line that holds
 # `StoreError[<KIND>]` and, when the store answered, ` status=<HTTP status>`.
@@ -23,6 +25,7 @@
 # =============================================================================
 
 from std.collections import Optional
+from std.builtin.swap import swap
 from std.io import FileDescriptor
 
 from crypto import Sha256
@@ -62,6 +65,41 @@ trait TreeStore(Deinitable, Movable):
 
     def page(mut self, prefix: String, after: Optional[String]) raises -> KeyPage:
         """Keys under `prefix`, in order, from after `after`."""
+        ...
+
+
+@fieldwise_init
+struct Fetched(Movable):
+    """What a bounded read of an object found: nothing (`found` false), an
+    object over the bound (`over`, and no bytes), or its bytes."""
+
+    var found: Bool
+    var over: Bool
+    var bytes: List[UInt8]
+
+    @staticmethod
+    def missing() -> Fetched:
+        return Fetched(False, False, List[UInt8]())
+
+    @staticmethod
+    def too_large() -> Fetched:
+        return Fetched(True, True, List[UInt8]())
+
+    def take_bytes(mut self) -> List[UInt8]:
+        """The bytes read, which the value then no longer holds."""
+        var out = List[UInt8]()
+        swap(out, self.bytes)
+        return out^
+
+
+trait ObjectReader(Deinitable, Movable):
+    """The read of the mount provider (provider_prepare.mojo): an object
+    whole, if it is at most `most` bytes."""
+
+    def read(mut self, key: String, most: UInt64) raises -> Fetched:
+        """The object at `key`: missing when there is none, too large when it
+        is over `most` bytes (its bytes are not read), else its bytes. Raises
+        the store's refusal of the request."""
         ...
 
 

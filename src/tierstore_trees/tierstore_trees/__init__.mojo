@@ -8,10 +8,28 @@ bytes, the same bytes as the Rust release makes. `Put` sends a tree to a
 komira's `objectstore_s3`, and `MemoryStore` a store in memory for tests.
 `tree_main` is the whole command on this system, `tree_main_with` the same
 on the seams a test gives.
+
+The mount provider (step T11): `MountProvider` answers Prepare, Mount,
+Release and Sweep over a store it reads tree lists from (`ObjectReader`)
+and the node's tree store (src/tierstore_cache); `ProviderFront` is it as
+the gRPC calls of `tierstore.mount.v1` and `jobscheduler.provider.v1`.
 """
 
 from .folder_tree import FolderTree, ObjectKind, PlannedFile, PlannedObject, tree_from_folder, tree_within
 from .memory_store import MemoryStore
+from .provider import MountProvider, ProviderSettings
+from .provider_error import ProviderError
+from .provider_front import ProviderFront
+from .provider_names import SourceId
+from .provider_wire import (
+    KeptAttempt,
+    MountResponse,
+    PrepareRequest,
+    PrepareStep,
+    Source,
+    SourceRequest,
+    SweepRequest,
+)
 from .s3_store import S3TreeStore
 from .seams import (
     CountingDice,
@@ -24,7 +42,7 @@ from .seams import (
     Ticks,
     VirtualTicks,
 )
-from .store import Body, KeyPage, TreeStore
+from .store import Body, Fetched, KeyPage, ObjectReader, TreeStore
 from .tree_lock import LockKind
 from .tree_put import Done, Expiry, Put
 from .tree_verb import Limits, Node, finish_put, parse_ttl, read_node, tree_main, tree_main_with

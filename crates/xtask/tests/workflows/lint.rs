@@ -7,7 +7,7 @@
 //!   secrets on code from a fork), or any key or value names `self-hosted`;
 //! - a step's (or a job's) `uses:` is not an action pinned to a full 40-character commit SHA
 //!   followed on the same line by a version comment (`# v1.2.3`), or names a local path. In
-//!   [`farm_lane::FILE`] and mac-check.yml alone, farm-connect and buck2-farm are pinned by commit
+//!   [`farm_lane::FILE`], mac-check.yml and [`super::beta_front::FILE`] alone, farm-connect and buck2-farm are pinned by commit
 //!   with no version comment: komira tags no release of them; in `artifacts.yml` alone, the job
 //!   [`macos_farm::CALLER`] calls [`macos_farm::CALL`], the workflow of the same commit, by its
 //!   path, and in `release.yml` alone the jobs of [`super::mac_check::CALLERS`] call mac-check.yml ([`macos_farm::local_call_allowed`]);
@@ -25,7 +25,8 @@
 //!   release's `deploy`, `deploy-linux-build` and `deploy-mac` jobs (the token the hostkeeper
 //!   coordinator admits, as for `set-desired`), by the `build` job of the farm lane's `farm.yml`,
 //!   the one job a pull request starts that holds a write scope (the token the farm's network
-//!   trusts, for farm-connect's join), and for the same join by artifacts.yml's
+//!   trusts, for farm-connect's join), for the same join by the `conformance` job of
+//!   `beta-front.yml` on a run of `main` alone, and for the same join by artifacts.yml's
 //!   [`macos_farm::CALLER`] and the job it calls ([`macos_farm::FILE`]), and by release.yml's
 //!   [`super::mac_check::CALLERS`] and the job they call ([`super::mac_check::WRITE_ALLOWED`]); a
 //!   token issued in a called workflow names that file, so it cannot sign as artifacts.yml;
@@ -33,7 +34,8 @@
 //!   the `red` job of `release.yml` and of `beta.yml` (the issue `RELEASE-RED: tierstore <stage>`).
 //!
 //! - it is [`farm_lane::FILE`] and breaks a rule of its own ([`farm_lane::problems`]: its triggers,
-//!   job, rights, farm-connect's inputs, the buck2-farm build after it); or a step runs buck2's build
+//!   job, rights, farm-connect's inputs, the buck2-farm build after it), or it is
+//!   [`super::beta_front::FILE`] and breaks one of its own ([`super::beta_front::problems`]); or a step runs buck2's build
 //!   itself, or a workflow that reaches the farm has a step with no bound under its job's ([`super::farm_steps`]).
 //!
 //! Keys are matched exactly. What this does not evaluate it refuses: a YAML tag, a second
@@ -258,6 +260,12 @@ pub const WRITE_ALLOWED: &[Allowed] = &[
         condition: MAIN_ONLY,
     },
     Allowed {
+        file: super::beta_front::FILE,
+        job: super::beta_front::JOB,
+        scope: "id-token",
+        condition: super::beta_front::JOB_IF,
+    },
+    Allowed {
         file: farm_lane::FILE,
         job: farm_lane::JOB,
         scope: "id-token",
@@ -365,7 +373,10 @@ fn pin_problem(file: &str, text: &str, line: usize, value: &str) -> Option<Strin
         c.strip_prefix('v')
             .is_some_and(|v| v.starts_with(|ch: char| ch.is_ascii_digit()))
     });
-    if versioned || farm_lane::unversioned_pin_allowed(file, value) {
+    if versioned
+        || farm_lane::unversioned_pin_allowed(file, value)
+        || super::beta_front::unversioned_pin_allowed(file, value)
+    {
         None
     } else {
         Some(format!(
@@ -412,6 +423,7 @@ pub fn lint(file: &str, text: &str) -> Vec<String> {
         problems.extend(permission_problems(file, name, job));
     }
     problems.extend(farm_lane::problems(file, &doc));
+    problems.extend(super::beta_front::problems(file, &doc));
     problems.extend(super::farm_steps::problems(&doc));
     problems
 }
