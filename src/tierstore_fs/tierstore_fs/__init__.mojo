@@ -36,5 +36,15 @@ from .nfs_mount import Mounter, SystemRunner
 from .nfs_settings import NfsSettings
 from .node_fs import NodeFs
 from .pages import Pages
-from .serving import FsMount, FsSettings, Readers, init_config, lets_others_in, mount_options, serve_connection
+from .serving import (
+    ConnectionEnd,
+    FsMount,
+    FsSettings,
+    MountEnd,
+    Readers,
+    init_config,
+    lets_others_in,
+    mount_options,
+    serve_connection,
+)
 from .session import ReaderEnd, answer_init, max_read, read_buffer_len

@@ -5,12 +5,14 @@
 # `mount_options_and_init_terms`, and serving.rs's start).
 # =============================================================================
 
+from std.builtin.swap import swap
 from std.memory import ArcPointer
 from std.os.path import isdir
 from std.testing import assert_equal, assert_false, assert_raises, assert_true
 
 from fuse import FuseDevice, GetattrIn, InitFlags, InitIn, Mount, MountMethod, Mounted, Mounter, Opcode
 from libc.owned_fd import OwnedFd
+from libc.unix_socket import SocketKind, unix_socketpair
 from tierstore_config import Settings
 from tierstore_trees.testing import scratch, write_file
 
@@ -18,6 +20,7 @@ from tierstore_fs.serving import (
     FS_NAME,
     FsSettings,
     MOST_THREADS,
+    MountEnd,
     clones,
     init_config,
     lets_others_in,
@@ -25,7 +28,17 @@ from tierstore_fs.serving import (
     serve_connection,
 )
 from tierstore_fs.session import ReaderEnd
-from tierstore_fs.testing import FakeKernel, FsServed, own, reply_of, sample_core
+from tierstore_fs.testing import (
+    RIG_MAX_READ,
+    FakeKernel,
+    FsAdapter,
+    FsReaders,
+    FsServed,
+    KernelEnd,
+    own,
+    reply_of,
+    sample_core,
+)
 
 
 def _settings(root: String, owner: String, threads: UInt64) -> Settings:
@@ -97,8 +110,8 @@ def test_the_fs_settings_are_read_from_the_node_file() raises:
 def test_one_reader_needs_no_clone_and_a_clone_with_no_fuse_device_raises() raises:
     """One reader (or none asked) reads the mount's own descriptor alone;
     a second reader clones it, which fails here (no FUSE device at the path
-    given). Catches: more
-    descriptors than readers, or a failed clone taken for a reader."""
+    given). Catches: more descriptors than readers, or a failed clone
+    taken for a reader."""
     var wire = FakeKernel()
     var nothing = String(scratch("tsfs-clones"), "/no-fuse")
     assert_equal(len(clones(wire.device, 1, nothing)), 0)
@@ -120,7 +133,7 @@ def test_a_connection_is_served_from_init_to_destroy() raises:
     _ = wire.send(Opcode.DESTROY.code(), 0, List[UInt8]())
     var more = List[ArcPointer[FuseDevice]]()
     more.append(wire.another_device())
-    var readers = serve_connection(sample_core("tsfs-serve"), wire.device, more)
+    var readers = serve_connection(sample_core("tsfs-serve"), wire.device, more, KernelEnd.none())
     assert_equal(readers.count(), 2)
     var ends = readers.join()
     assert_equal(len(ends), 2)
@@ -155,6 +168,113 @@ def _mounted(wire: FakeKernel, root: String) raises -> Mounted:
     """A mount just made whose connection is the fake kernel's (a copy of
     its device's descriptor), and that cannot be unmounted."""
     return Mounted(FuseDevice.from_fd(own(wire.device[].raw())), _unmountable(root))
+
+
+struct _Stream(Movable):
+    """A connection whose kernel's end is a stream socket (`KernelEnd`), and
+    three descriptors of its device's end, for three readers."""
+
+    var devices: List[ArcPointer[FuseDevice]]
+    var kernel: OwnedFd
+
+    def __init__(out self) raises:
+        var pair = unix_socketpair(SocketKind.STREAM)
+        var mine = OwnedFd(Int32(-1))
+        var theirs = OwnedFd(Int32(-1))
+        swap(mine, pair.first)
+        swap(theirs, pair.second)
+        self.devices = List[ArcPointer[FuseDevice]]()
+        self.devices.append(ArcPointer(FuseDevice.from_fd(mine^)))
+        self.devices.append(ArcPointer(FuseDevice.from_fd(own(self.devices[0][].raw()))))
+        self.devices.append(ArcPointer(FuseDevice.from_fd(own(self.devices[0][].raw()))))
+        self.kernel = theirs^
+
+    def take_kernel(mut self) -> OwnedFd:
+        """The kernel's end, which this no longer holds."""
+        var out = OwnedFd(Int32(-1))
+        swap(out, self.kernel)
+        return out^
+
+
+comptime _REFUSED = "tierstore fs: reader 2 could not be started: refused: at most 2 readers start"
+"""The failure of the third of three readers when two may start."""
+
+
+def test_a_reader_that_cannot_start_ends_the_connection_and_joins_those_started() raises:
+    """Of three readers, the third cannot be started: `Readers` ends the
+    connection (the kernel's end closed, so the first reader's blocked read
+    answers 0), waits for the two started, the second of which failed on
+    its own (a descriptor of none), and raises the third's failure, not the
+    second's, with no reader left holding a descriptor. The test ends by
+    itself: were the readers not ended, the wait would never return.
+    Catches: readers left blocked in their reads after the start failed,
+    which hold the caller before its unmount or serve a mount reported as
+    not served."""
+    var stream = _Stream()
+    var devices = List[ArcPointer[FuseDevice]]()
+    devices.append(stream.devices[0])
+    devices.append(ArcPointer(FuseDevice.from_fd(OwnedFd(Int32(-1)))))
+    devices.append(stream.devices[2])
+    var said = String()
+    try:
+        _ = FsReaders(
+            FsAdapter(sample_core("tsfs-start-fail"), RIG_MAX_READ),
+            devices,
+            8192,
+            KernelEnd(stream.take_kernel()),
+            _start_at_most=2,
+        )
+    except e:
+        said = String(e)
+    assert_equal(said, _REFUSED)
+    _ = stream^
+    for i in range(len(devices)):
+        assert_equal(devices[i].count(), 1)
+
+
+def test_readers_whose_connection_cannot_be_ended_are_let_go_and_both_failures_raised() raises:
+    """Of three readers, the third cannot be started and the connection
+    cannot be ended: `Readers` raises the start's failure and the end's at
+    once, without waiting for the two started, which still read (each still
+    holds its descriptor) until the kernel's end closes. Catches: a start
+    failure that waits forever on readers nothing can end, or an end's
+    failure dropped."""
+    var stream = _Stream()
+    var devices = stream.devices.copy()
+    with assert_raises(
+        contains=String(_REFUSED, "; the readers started read on: the fake connection has no kernel's end to close")
+    ):
+        _ = FsReaders(
+            FsAdapter(sample_core("tsfs-start-fail-stays"), RIG_MAX_READ),
+            devices,
+            8192,
+            KernelEnd.none(),
+            _start_at_most=2,
+        )
+    # Each list holds a copy of every descriptor; a reader still reading
+    # holds one more.
+    assert_equal(devices[2].count(), 2)
+    assert_true(devices[0].count() > 2)
+    assert_true(devices[1].count() > 2)
+    # Last: closing the kernel's end lets the detached readers end, on their
+    # own; nothing waits for them, and nothing after this reads them.
+    _ = stream^
+
+
+def test_a_mount_end_that_can_neither_unmount_nor_abort_raises_both() raises:
+    """`MountEnd` of a mount whose unmount helper is not there tries the
+    abort next, which fails too (no connection to name), and raises both
+    failures. Catches: a connection reported ended while its readers still
+    block, or the abort never tried after a failed unmount."""
+    var end = MountEnd(_unmountable(scratch("tsfs-mount-end")))
+    var said = String()
+    try:
+        end.end()
+    except e:
+        said = String(e)
+    assert_true(said.startswith("tierstore fs: the connection was not ended: the unmount: "), said)
+    assert_true("no-fusermount" in said, said)
+    assert_true("; the abort: " in said, said)
 
 
 def test_a_mount_just_made_is_served_and_its_stop_raises_an_unmount_that_fails() raises:
@@ -218,6 +338,9 @@ def main() raises:
     test_the_fs_settings_are_read_from_the_node_file()
     test_one_reader_needs_no_clone_and_a_clone_with_no_fuse_device_raises()
     test_a_connection_is_served_from_init_to_destroy()
+    test_a_reader_that_cannot_start_ends_the_connection_and_joins_those_started()
+    test_readers_whose_connection_cannot_be_ended_are_let_go_and_both_failures_raised()
+    test_a_mount_end_that_can_neither_unmount_nor_abort_raises_both()
     test_a_mount_just_made_is_served_and_its_stop_raises_an_unmount_that_fails()
     test_a_mount_whose_readers_cannot_start_is_not_served()
     test_a_start_whose_mount_fails_raises_and_makes_the_mount_point()
