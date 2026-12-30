@@ -1,5 +1,5 @@
 # =============================================================================
-# test_fence.mojo: the copier's fence at work (docs/design/
+# test_copier_fence.mojo: the copier's fence at work (docs/design/
 # write-behind-ownership.md 5.2, 12.1): two nodes, each a copier over its own
 # counter and gate in front of one bucket, copy records of two generations of
 # one key. Time is not involved: a call is held on an explicit step.
