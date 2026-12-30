@@ -15,7 +15,7 @@ from libc.unix_socket import SocketKind, unix_socketpair
 
 from tierstore_fs.serving import init_config
 from tierstore_fs.session import ReaderEnd, answer_init, max_read, read_buffer_len, route, serve_reader
-from tierstore_fs.testing import FakeKernel, FsAdapter, FsReaders, FsShared, reply_of, sample_core, zeros
+from tierstore_fs.testing import FakeKernel, FsAdapter, FsReaders, FsShared, KernelEnd, reply_of, sample_core, zeros
 
 
 def _offer() -> InitFlags:
@@ -234,7 +234,7 @@ def test_readers_each_answer_on_their_own_descriptor_and_end_at_destroy() raises
         sent.append(wire.send(Opcode.GETATTR.code(), 1, GetattrIn().encode()))
     for _ in range(3):
         sent.append(wire.send(Opcode.DESTROY.code(), 0, List[UInt8]()))
-    var readers = FsReaders(FsAdapter(sample_core("tsfs-readers"), 1 << 20), devices, 8192)
+    var readers = FsReaders(FsAdapter(sample_core("tsfs-readers"), 1 << 20), devices, 8192, KernelEnd.none())
     assert_equal(readers.count(), 3)
     var ends = readers.join()
     assert_equal(len(ends), 3)
@@ -259,7 +259,7 @@ def test_join_raises_a_reader_s_failure_after_waiting_for_all() raises:
     devices.append(wire.device)
     devices.append(ArcPointer(FuseDevice.from_fd(OwnedFd(Int32(-1)))))
     _ = wire.send(Opcode.DESTROY.code(), 0, List[UInt8]())
-    var readers = FsReaders(FsAdapter(sample_core("tsfs-readers-fail"), 1 << 20), devices, 8192)
+    var readers = FsReaders(FsAdapter(sample_core("tsfs-readers-fail"), 1 << 20), devices, 8192, KernelEnd.none())
     with assert_raises(contains="tierstore fs"):
         _ = readers.join()
     assert_equal(len(wire.messages()), 1)

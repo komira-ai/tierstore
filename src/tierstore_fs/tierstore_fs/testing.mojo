@@ -11,6 +11,11 @@
 # up to a marker it writes on the device itself, so a test sees an answer
 # that should not be there without waiting for anything.
 #
+# `KernelEnd` is how a test ends a connection whose readers did not all
+# start: it closes the kernel's end of a stream socket pair, after which every
+# read of the device's end answers 0, as every read of `/dev/fuse` ends once
+# the mount is gone. (A datagram pair's reads would not end.)
+#
 # `Rig` is an adapter over a tree core with the sample tree placed at
 # `files`, and its fake kernel. `sample_tree` is the Rust tests' sample:
 #
@@ -35,7 +40,7 @@ from tierstore_trees.fs_testing import FsCore, PackFiles, at_paths, bytes_of_tex
 from tstr_codec import BlobSource, BuiltTree, NewEntry, TreeDigest, TreeLimits, build_tree
 
 from .node_fs import NodeFs
-from .serving import FsMount, Readers
+from .serving import ConnectionEnd, FsMount, Readers
 from .session import Shared
 
 comptime MARKER: UInt8 = 0xEE
@@ -71,6 +76,31 @@ def own(fd: Int32) raises -> OwnedFd:
     var got = recv_frame(carrier.second.raw(), Span(buf))
     _ = carrier^  # open until the descriptor has come through
     return got.descriptor.take()
+
+
+struct KernelEnd(ConnectionEnd):
+    """The kernel's end of a stream socket pair, closed when the connection
+    is ended. One of no descriptor (`none`) cannot end its connection: `end`
+    raises."""
+
+    var kernel: OwnedFd
+
+    def __init__(out self, var kernel: OwnedFd):
+        self.kernel = kernel^
+
+    @staticmethod
+    def none() -> KernelEnd:
+        """An end of no descriptor: for readers that all start, or a
+        connection that cannot be ended."""
+        return KernelEnd(OwnedFd(Int32(-1)))
+
+    def end(mut self) raises:
+        """Closes the kernel's end; raises when there is none."""
+        if self.kernel.raw() < 0:
+            raise Error("the fake connection has no kernel's end to close")
+        var gone = OwnedFd(Int32(-1))
+        swap(gone, self.kernel)
+        _ = gone^
 
 
 @fieldwise_init
