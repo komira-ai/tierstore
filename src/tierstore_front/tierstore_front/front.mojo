@@ -171,14 +171,25 @@ struct Front[S: RefinedStore, C: Clock, K: AwsClock & Movable & Deinitable](Mova
     def join[T: StealableTask, J: BlockingJob](var self, mut service: Service[T, J]) raises -> FrontCounts:
         """Waits for every thread to end (after the service's settle, once
         its connections have: module header), then closes the sockets the
-        front borrowed from `service`."""
+        front borrowed from `service`. A thread whose run raised is joined
+        with the others; the first such error is raised once the sockets
+        are closed."""
         var counts = FrontCounts(0, 0)
+        var failure = Optional[String]()
         while len(self._threads) > 0:
             var thread = self._threads.take_at(len(self._threads) - 1)
-            var loop = thread.join()
-            counts.answered += loop.handler.s3.requests
-            counts.failed_polls += loop.failed_polls
+            try:
+                var loop = thread.join()
+                counts.answered += loop.handler.s3.requests
+                counts.failed_polls += loop.failed_polls
+            except e:
+                # Every thread is still joined and the sockets closed; the
+                # first failure is raised after.
+                if not failure:
+                    failure = Optional[String](String(e))
         service.close_listeners()
+        if failure:
+            raise Error(failure.value())
         return counts
 
     def stop[T: StealableTask, J: BlockingJob](var self, mut service: Service[T, J]) raises -> FrontCounts:
@@ -267,7 +278,14 @@ def start_front[
             threads.append(NamedThread[_FrontLoop[S, C, K]](String("s3-front-", index), body^))
             index += 1
     except e:
-        # The threads started end at their next poll.
+        # The threads started end at their next poll, and are joined before
+        # the start's error is raised, so none polls a socket after it.
         _ = stop[].word.fetch_add(Int64(1))
+        while len(threads) > 0:
+            var thread = threads.take_at(len(threads) - 1)
+            try:
+                _ = thread.join()
+            except:
+                pass  # the start's own error is the one raised
         raise e^
     return Front[S, C, K](threads^, stop, notes^)
