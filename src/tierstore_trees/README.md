@@ -255,6 +255,101 @@ argv.append("--help")
 assert_equal(tree_main(argv), 0)
 ```
 
+## The mount provider
+
+The mount provider (step T11 of docs/design/mojo-tierstore.md; the Rust
+release's `crates/tierstore/src/server/provider`) answers the calls a job
+agent makes of a node for the trees of its runs, under `tierstore.mount.v1`
+and the name before it, `jobscheduler.provider.v1`:
+
+- `Prepare(source, ref, mode)` holds the source with the tree whose list is
+  at `ref` (`<folder>l/` and its id) and answers at once; only a read-only
+  tree is made. The same source and ref again is a success; another ref is
+  refused.
+- `Mount(source)` reads the tree's L2 sidecar (or, with none, its list),
+  places the tree at `mount-provider/<agent>/<run>[/a<attempt>]/<index>` in
+  the tree store (src/tierstore_cache), with the node's longest lease, and
+  answers that directory under the mount. A source not held, after a
+  restart, is found by its path.
+- `Release(source)` takes the source and its placement away; `Sweep(agent,
+  keep, keep_attempts)` releases every source of the agent but the runs it
+  keeps.
+
+A refusal is INVALID_ARGUMENT (the request is wrong), FAILED_PRECONDITION
+(the tree cannot be used) or UNAVAILABLE (ask again), with the Rust
+release's reason. `provider_testing.Rig` is a provider over a store in
+memory that holds the tree of a small folder:
+
+<!-- mojo-hidden from std.testing import assert_equal -->
+```mojo
+from tierstore_trees.provider_testing import Rig, source
+
+var rig = Rig("readme_provider")
+rig.provider.prepare(source("js.1", 0), rig.key, 1)
+assert_equal(rig.provider.mount(source("js.1", 0)), "/run/tierstore/fs/mount-provider/6167656e742d31/6a732e31/0")
+assert_equal(rig.prepare_said(source("js.1", 0), "cas/l/other"), "3 the ref is not the key of a tree list: cas/l/ and 64 lowercase hex digits")
+assert_equal(rig.release_said(source("js.1", 0)), "ok")
+assert_equal(rig.mount_said(source("js.1", 0)), "14 the source is not prepared here")
+```
+
+`ProviderFront` is the provider as a komira `GrpcDispatch`, the shape
+komira's `HttpServer` takes; a call of either package name reaches it, and
+any other path is UNIMPLEMENTED:
+
+```mojo module
+from std.collections import Optional
+from std.testing import assert_equal
+
+from connect import grpc_decode_unary, grpc_encode_unary
+from tierstore_cache import TreeStore as NodeTrees, TreesConfig
+from tierstore_cache.tree_store_testing import AllHeld
+from tierstore_trees import (
+    MemoryStore,
+    MountProvider,
+    MountResponse,
+    PrepareRequest,
+    ProviderFront,
+    ProviderSettings,
+    Source,
+    SourceRequest,
+    VirtualTicks,
+    tree_from_folder,
+)
+from tierstore_trees.provider_testing import make_folder
+from tierstore_trees.testing import scratch
+
+
+def main() raises:
+    var root = scratch("readme_front")
+    make_folder(String(root, "/folder"))
+    var tree = tree_from_folder(String(root, "/folder"), "cas/")
+    var key = String("cas/l/", tree.id.hex())
+    var store = MemoryStore()
+    store.plant(key, tree.list.copy())
+    store.plant(String("cas/l2/", tree.id.hex()), tree.manifest.copy())
+    var trees = NodeTrees.open(String(root, "/cache"), TreesConfig(), True, 1000, AllHeld())
+    var provider = MountProvider[MemoryStore, VirtualTicks](
+        store^, trees^, VirtualTicks(1000), ProviderSettings.defaults()
+    )
+    var front = ProviderFront[MemoryStore, VirtualTicks](provider^)
+    var src = Optional[Source](Source("agent-1", "js.1", 0, 0))
+    var prepare = PrepareRequest(src, key, 1, "host-1").encode()
+    var prepared = front.dispatch_grpc(
+        "/jobscheduler.provider.v1.MountProvider/Prepare", "application/grpc", grpc_encode_unary(Span(prepare))
+    )
+    assert_equal(prepared.grpc_status, 0)
+    var mount = SourceRequest(src).encode()
+    var mounted = front.dispatch_grpc(
+        "/tierstore.mount.v1.MountProvider/Mount", "application/grpc", grpc_encode_unary(Span(mount))
+    )
+    var answer = MountResponse.decode(grpc_decode_unary(Span(mounted.body)))
+    assert_equal(answer.path, "/run/tierstore/fs/mount-provider/6167656e742d31/6a732e31/0")
+    var other = front.dispatch_grpc(
+        "/tierstore.mount.v1.MountProvider/Unmount", "application/grpc", grpc_encode_unary(Span(mount))
+    )
+    assert_equal(other.grpc_status, 12)
+```
+
 Two examples need a module of their own. A file is read in pieces and
 handed to a `Taker`; a file that is not the size its walk read has changed:
 

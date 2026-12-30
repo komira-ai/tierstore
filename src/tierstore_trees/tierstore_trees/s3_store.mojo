@@ -8,7 +8,9 @@
 # create is `put_stream_sha256` under `If-None-Match: *` with the body read
 # in pieces of 1 MiB and its SHA-256 named in `x-amz-checksum-sha256` (a body
 # over 8 MiB goes up in parts, each with its own), DELETE is `delete`, and a
-# listing is `list_page`. komira's client tries nothing again
+# listing is `list_page`. A bounded read (the mount provider's) is a HEAD,
+# then a GET of an object within the bound; an object gone between the two is
+# missing. komira's client tries nothing again
 # (`max_attempts = 1`): the put tries each request again itself, by its own
 # rule, as the Rust release does.
 # =============================================================================
@@ -26,13 +28,13 @@ from retry import Backoff, Jitter, RetryPolicy
 from tstr_codec import TreeDigest
 
 from .folder_tree import READ_BYTES
-from .store import Body, KeyPage, TreeStore
+from .store import Body, Fetched, KeyPage, ObjectReader, TreeStore
 
 comptime PAGE_KEYS = 1000
 """The most keys of a page of a listing."""
 
 
-struct S3TreeStore[C: Connector](Movable, TreeStore):
+struct S3TreeStore[C: Connector](Movable, ObjectReader, TreeStore):
     """The bucket of the node's S3 front, through connections that
     `mk_connector` makes."""
 
@@ -77,6 +79,25 @@ struct S3TreeStore[C: Connector](Movable, TreeStore):
             if StoreError.kind_of(said) == STORE_ERR_NOT_FOUND:
                 return None
             raise Error(said)
+
+    def read(mut self, key: String, most: UInt64) raises -> Fetched:
+        var size = self.length(key)
+        if not size:
+            return Fetched.missing()
+        if size.value() > most:
+            return Fetched.too_large()
+        var bytes: List[UInt8]
+        try:
+            bytes = self._store.get(Path.parse(key))
+        except e:
+            var said = String(e)
+            if StoreError.kind_of(said) == STORE_ERR_NOT_FOUND:
+                return Fetched.missing()
+            raise Error(said)
+        # An object written again between the HEAD and the GET.
+        if UInt64(len(bytes)) > most:
+            return Fetched.too_large()
+        return Fetched(True, False, bytes^)
 
     def create(mut self, key: String, size: UInt64, mut body: Body, sha256: TreeDigest) raises:
         var named = Array[UInt8, 32](fill=UInt8(0))

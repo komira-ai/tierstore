@@ -16,12 +16,16 @@
 #   - Ported: the settings that make a tree (`TreesConfig`), the read of the
 #     directory, `create` and `create_image` with every refusal and its text,
 #     the refresh of a placement that is there, the purge of the placements
-#     whose lease ended, and the lookup of a key or a path.
+#     whose lease ended, the lookup of a key or a path, and, for the mount
+#     provider (step T11), the release of a placement (`release`, the Rust
+#     `release_now`), the renewal of its lease (`renew`) and the paths under
+#     the mount that placements hold (`fs_paths`, the Rust `mount_paths`).
 #   - Later: pins, the budget of the records held in memory, the images staged
-#     ahead of a create, attachments and read holds, release, renew and
-#     sweep, the account of the placements in a resource manager, resolve, stat,
-#     list and fetch (the tree core, step T12), and the cache's lock (the caller
-#     says whether it holds it: `owned`).
+#     ahead of a create, attachments and read holds (so a release ends a
+#     placement at once: nothing holds one yet), sweep, the account of the
+#     placements in a resource manager, resolve, stat, list and fetch (the tree
+#     core, step T12), and the cache's lock (the caller says whether it holds
+#     it: `owned`).
 #
 # The store holds no clock: `now_ms` is an argument of `open`, of each create
 # and of each lookup. A placement is alive while its lease has not ended
@@ -101,6 +105,9 @@ struct ErrorKind(Equatable, ImplicitlyCopyable, Movable, Writable):
     """A file could not be written."""
     comptime BAD_IMAGE = ErrorKind(9)
     """The bytes of an image are not a version 2 tree list."""
+    comptime UNKNOWN_PLACEMENT = ErrorKind(10)
+    """A release or a renewal named a placement the store does not hold, or
+    one whose lease ended."""
 
     def __eq__(self, other: ErrorKind) -> Bool:
         return self._value == other._value
@@ -127,13 +134,16 @@ struct ErrorKind(Equatable, ImplicitlyCopyable, Movable, Writable):
             writer.write("TOO_MANY")
         elif self._value == 8:
             writer.write("IO")
-        else:
+        elif self._value == 9:
             writer.write("BAD_IMAGE")
+        else:
+            writer.write("UNKNOWN_PLACEMENT")
 
 
 struct TreeStoreError(Copyable, Movable, Writable):
-    """Why a tree was not created: the `kind` of the refusal and its text,
-    the Rust release's (`CreateError`'s Display). It writes the text."""
+    """Why a tree was not created, or a placement not released or renewed:
+    the `kind` of the refusal and its text, the Rust release's
+    (`CreateError`'s or `LifeError`'s Display). It writes the text."""
 
     var kind: ErrorKind
     var message: String
@@ -650,6 +660,87 @@ struct TreeStore(Movable):
         except:
             pass
 
+    # ---- ending and keeping a placement ---------------------------------------
+
+    def release(mut self, id: PlacementId, now_ms: UInt64) raises TreeStoreError:
+        """Releases the placement `id` at once (the Rust `release_now`): its
+        locations leave the table, its file is removed, and the trees no
+        placement reaches then go; another placement of the same tree keeps
+        the tree. Refused `READ_ONLY` by a store that does not hold the lock
+        of its directory, and `UNKNOWN_PLACEMENT` for a placement the store
+        does not hold or whose lease ended at `now_ms` (the purge of a later
+        create takes that one away)."""
+        if not self._state.owned:
+            raise TreeStoreError(ErrorKind.READ_ONLY, "this node does not hold the lock of its cache directory")
+        var at = self._alive(id, now_ms)
+        if at < 0:
+            raise TreeStoreError(ErrorKind.UNKNOWN_PLACEMENT, "no such placement")
+        self._forget(at)
+        drop_unreached(self._state, self._root)
+
+    def renew(mut self, id: PlacementId, ttl_ms: UInt64, now_ms: UInt64) raises TreeStoreError -> UInt64:
+        """Renews the lease of the placement `id`: it ends `ttl_ms` after
+        `now_ms` (at most `ttl_max_ms`), or later if it ended later already.
+        The placement's file says so, so that a start keeps it; a file that
+        cannot be written leaves the renewal in memory, as the Rust release
+        does (which logs it). Answers when the lease ends. Refused as
+        `release` is."""
+        if not self._state.owned:
+            raise TreeStoreError(ErrorKind.READ_ONLY, "this node does not hold the lock of its cache directory")
+        var at = self._alive(id, now_ms)
+        if at < 0:
+            raise TreeStoreError(ErrorKind.UNKNOWN_PLACEMENT, "no such placement")
+        var ttl = ttl_ms if ttl_ms < self._config.ttl_max_ms else self._config.ttl_max_ms
+        var end = _saturating_add(now_ms, ttl)
+        if end > self._state.placements[at].expires_ms:
+            self._state.placements[at].expires_ms = end
+        var expires_ms = self._state.placements[at].expires_ms
+        try:
+            self._write_placement(
+                id,
+                self._state.placements[at].tree,
+                self._state.placements[at].locations,
+                self._state.placements[at].created_ms,
+                expires_ms,
+            )
+        except:
+            pass
+        return expires_ms
+
+    def fs_paths(self, now_ms: UInt64) -> List[String]:
+        """The paths under the mount that the placements alive at `now_ms`
+        are at, ascending bytewise (the Rust `mount_paths`)."""
+        var out = List[String]()
+        for i in range(len(self._state.placements)):
+            if self._state.placements[i].expires_ms <= now_ms:
+                continue
+            for j in range(len(self._state.placements[i].locations)):
+                if not self._state.placements[i].locations[j].is_s3():
+                    out.append(self._state.placements[i].locations[j].path())
+        sort_strings(out)
+        return out^
+
+    def _alive(self, id: PlacementId, now_ms: UInt64) -> Int:
+        """The position of the placement `id` if its lease has not ended at
+        `now_ms`, or -1."""
+        var at = self._state.placement_at(id)
+        if at < 0 or self._state.placements[at].expires_ms <= now_ms:
+            return -1
+        return at
+
+    def _forget(mut self, at: Int):
+        """Takes the placement at position `at` away: its locations leave the
+        table and its file is removed."""
+        var id = self._state.placements[at].id.copy()
+        var locations = self._state.placements[at].locations.copy()
+        for j in range(len(locations)):
+            try:
+                _ = self._state.table.remove(locations[j].key())
+            except:
+                pass
+        _ = remove_path(placement_file(self._root, id))
+        _ = self._state.placements.pop(at)
+
     def _purge(mut self, now_ms: UInt64):
         """Takes away the placements whose lease ended (`expires_ms <=
         now_ms`): their locations leave the table and their files are
@@ -659,13 +750,5 @@ struct TreeStore(Movable):
             if self._state.placements[i].expires_ms <= now_ms:
                 ended.append(self._state.placements[i].id.copy())
         for i in range(len(ended)):
-            var at = self._state.placement_at(ended[i])
-            var locations = self._state.placements[at].locations.copy()
-            for j in range(len(locations)):
-                try:
-                    _ = self._state.table.remove(locations[j].key())
-                except:
-                    pass
-            _ = remove_path(placement_file(self._root, ended[i]))
-            _ = self._state.placements.pop(at)
+            self._forget(self._state.placement_at(ended[i]))
         drop_unreached(self._state, self._root)
