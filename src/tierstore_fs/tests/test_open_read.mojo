@@ -111,9 +111,18 @@ def test_a_file_open_when_its_tree_is_swapped_reads_the_tree_it_was_opened_in() 
     """`bin/tool` is opened; the placement of `files` is then released and
     another tree placed there, whose `bin/tool` has other bytes of the same
     length in another pack. A READ of the handle opened before still answers
-    the bytes of the tree it was opened in, as the Rust mount does (a handle
-    holds the span it was opened on, and a READ asks no tree); the name now
-    finds the new tree's file, whose open reads the new bytes.
+    the bytes of the tree it was opened in (a handle holds the pack and span
+    it was opened on, and a READ asks no tree); the name now finds the new
+    tree's file, a new inode, whose open reads the new bytes.
+    The Rust release does the same: its `Core::read`
+    (crates/tierstore/src/server/treefs/core.rs) reads only the bytes its
+    handle holds, and core/placed_tests.rs
+    `a_released_placement_stops_resolving_but_an_open_file_reads` reads an
+    open file after its placement is released. A new placement's file has
+    its own inode there because the tree key holds the placement id
+    (`key_of`, core/placed.rs), which
+    `one_tree_in_two_placements_has_two_roots_with_their_own_parents` tests
+    at two locations; no Rust test places a second tree at the same one.
     Catches: an open file whose bytes change under a running job when its
     tree is swapped, or a name that still finds the tree swapped out."""
     var rig = Rig("tsfs-read-swap")
