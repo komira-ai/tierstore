@@ -7,13 +7,16 @@
 //! tierstore gc legacy --config <file> --apply   remove it
 //! ```
 //!
-//! The cache directory is `local_cache.path` of the file. The legacy layout is three directories
-//! under it: `obj/` (the objects and their `.meta` sidecars), `.stage/` (fills in progress) and
-//! `extents-v1/` (the entries by extents). Nothing else is touched: not `packs-v2/`, which is the
-//! new cache's on a cache node without `[cache]` or whose `[cache] root` is the same directory,
-//! not the lock file `.lock`, and no other
-//! file. Each directory is walked depth first; every file is removed on its own, then each
-//! directory once it is empty. A symbolic link is removed itself and never followed.
+//! The cache directory is `local_cache.path` of the file. A file without it, or whose
+//! `local_cache.path` is not a string, is empty or is only ASCII whitespace, names no cache
+//! directory and is refused with status 2 before anything is read or locked (an empty path joined
+//! to the names below would name the working directory's own). The legacy layout is three
+//! directories under the cache directory: `obj/` (the objects and their `.meta` sidecars),
+//! `.stage/` (fills in progress) and `extents-v1/` (the entries by extents). Nothing else is
+//! touched: not `packs-v2/`, which is the new cache's on a cache node without `[cache]` or whose
+//! `[cache] root` is the same directory, not the lock file `.lock`, and no other file. Each
+//! directory is walked depth first; every file is removed on its own, then each directory once it
+//! is empty. A symbolic link is removed itself and never followed.
 //!
 //! Without `--apply` the verb reads the directories, says what they hold and writes nothing.
 //! With it, the verb first takes the lock of the cache directory, `.lock`, without waiting, and
@@ -80,7 +83,8 @@ struct Tally {
     bytes: u64,
 }
 
-/// The cache directory the file at `config` names: `local_cache.path`.
+/// The cache directory the file at `config` names: `local_cache.path`, unless it is empty or only
+/// ASCII whitespace, which names no directory.
 fn cache_path(config: &Path) -> Result<PathBuf, String> {
     let text =
         std::fs::read_to_string(config).map_err(|why| format!("{}: {why}", config.display()))?;
@@ -90,7 +94,8 @@ fn cache_path(config: &Path) -> Result<PathBuf, String> {
     let path = table
         .get("local_cache")
         .and_then(|cache| cache.get("path"))
-        .and_then(toml::Value::as_str);
+        .and_then(toml::Value::as_str)
+        .filter(|path| !path.bytes().all(|byte| byte.is_ascii_whitespace()));
     path.map(PathBuf::from).ok_or_else(|| {
         "local_cache.path: the file names no cache directory, whose legacy layout the verb removes"
             .to_owned()

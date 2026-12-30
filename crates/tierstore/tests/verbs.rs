@@ -1,5 +1,6 @@
 //! The verbs of the `tierstore` binary as a process: what its help names, what its command-line
-//! table holds, and what it does with a verb it does not have.
+//! table holds, what it does with a verb it does not have, and what `gc legacy` leaves of its
+//! working directory when the node file names no cache directory.
 
 #![allow(
     clippy::unwrap_used,
@@ -7,7 +8,10 @@
     reason = "an integration test: a failed unwrap or expect is the failure it reports"
 )]
 
+use std::path::Path;
 use std::process::{Command, Stdio};
+
+use tierstore_testkit::dir::TestDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_tierstore");
 
@@ -86,4 +90,53 @@ fn the_command_helper_answers_each_request_and_ends_with_its_input() {
         stdout,
         "ran {\"ran\":{\"success\":true,\"stdout\":\"hello\\n\",\"stderr\":\"\",\"timed_out\":false}}\n"
     );
+}
+
+/// Asserts `gc legacy` as a process run in a scratch working directory, on a node file (outside
+/// that directory) whose `local_cache.path` is empty or only spaces: each run, a dry run and then
+/// `--apply`, is status 2 with the message of a file that names no cache directory and nothing on
+/// stdout, and the working directory is still empty afterwards (no `.lock` taken there, no `obj`,
+/// `.stage` or `extents-v1` read or made). Catches a path that names nothing taken as the working
+/// directory.
+#[test]
+fn gc_legacy_refuses_an_empty_cache_path_and_leaves_the_working_directory_empty() {
+    let dir = TestDir::under(env!("CARGO_TARGET_TMPDIR"), "gc-legacy-empty-path");
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let config = dir.path().join("node.toml");
+    let no_path = "tierstore gc legacy: local_cache.path: the file names no cache directory, whose \
+                   legacy layout the verb removes\n";
+    for path in ["", "   "] {
+        std::fs::write(&config, format!("[local_cache]\npath = {path:?}\n")).unwrap();
+        for apply in [false, true] {
+            let (code, out, err) = run_in(&work, &config, apply);
+            assert_eq!(
+                (code, out.as_str(), err.as_str()),
+                (Some(2), "", no_path),
+                "{path:?} apply {apply}"
+            );
+            let left: Vec<_> = std::fs::read_dir(&work).unwrap().collect();
+            assert!(left.is_empty(), "{path:?} apply {apply}: {left:?}");
+        }
+    }
+}
+
+/// Runs `tierstore gc legacy --config <config>` (and `--apply` with `apply`) in the working
+/// directory `work`, with no standard input: its exit status, stdout and stderr.
+fn run_in(work: &Path, config: &Path, apply: bool) -> (Option<i32>, String, String) {
+    let mut command = Command::new(BIN);
+    command.args(["gc", "legacy", "--config"]).arg(config);
+    if apply {
+        command.arg("--apply");
+    }
+    let out = command
+        .current_dir(work)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    (
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
 }

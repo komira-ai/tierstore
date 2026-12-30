@@ -268,6 +268,33 @@ fn a_file_that_names_no_cache_directory_is_refused() {
     assert!(err.starts_with(&prefix), "{err}");
 }
 
+/// Asserts that a `local_cache.path` that is there but empty, only spaces, or only spaces and a
+/// tab (the TOML reading keeps each as it is) is refused as a missing one is: status 2, the same
+/// message, nothing on stdout, in a dry run and with `--apply`, and the node's directory holds
+/// only its file afterwards. Each dry run comes before its `--apply`, so on a verb that took the
+/// path the dry run fails first. Catches an empty path joined to `obj`, `.stage`, `extents-v1`
+/// and `.lock` under the working directory.
+#[test]
+fn a_cache_path_that_is_empty_or_only_spaces_is_refused() {
+    let node = Node::new("gc-legacy-empty-path");
+    let no_path = "tierstore gc legacy: local_cache.path: the file names no cache directory, whose \
+                   legacy layout the verb removes\n";
+    for path in ["", "   ", " \t "] {
+        let text = format!("[local_cache]\npath = {path:?}\nbudget = \"1MiB\"\n");
+        std::fs::write(&node.config, &text).unwrap();
+        for extra in [&[][..], &["--apply"][..]] {
+            let (code, out, err) = node.legacy(extra);
+            assert_eq!(
+                (code, out.as_str(), err.as_str()),
+                (status(2), "", no_path),
+                "{path:?} {extra:?}"
+            );
+        }
+        let left = BTreeMap::from([(node.config.clone(), text.into_bytes())]);
+        assert_eq!(files(node.dir.path()), left, "{path:?}");
+    }
+}
+
 /// Asserts that help is a success and names the subcommand and its flags, that a missing
 /// subcommand or `--config` is status 2, and that the verb is answered by name before the flags
 /// of a start.
