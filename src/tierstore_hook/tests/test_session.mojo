@@ -147,6 +147,32 @@ def test_a_save_that_fails_after_it_reached_the_disk_is_still_a_failure() raises
     assert_ok(fake.run(Step.PREPARE, p))
 
 
+def test_a_step_this_release_does_not_have_is_refused_before_the_lock() raises:
+    """`cutover`, `verify`, `cleanup`, `uninstall` and `restore` of the systemd
+    arm fail with `bad_args`, the detail naming the step and that only
+    `prepare` and `rollback` are in this release, by exact equality; the lock
+    is not taken, the record is not read and nothing is started or stopped.
+    Catches: a step this release has no code for that is answered as a success,
+    or that takes the lock and changes the host before it is refused."""
+    for step in Step.all():
+        if step == Step.PREPARE or step == Step.ROLLBACK:
+            continue
+        var fake = FakeSystemd.installed()
+        var record = fake.record()
+        var done = fake.run(step, params(NEW, OLD))
+        assert_failed(done, Reason.BAD_ARGS)
+        assert_equal(
+            detail(done),
+            String(
+                "update-hook ",
+                step.name(),
+                " of the systemd arm is not in this release of the Mojo tierstore: only prepare and rollback are",
+            ),
+        )
+        assert_equal(len(fake.log()), 0)
+        assert_true(fake.record() == record)
+
+
 def main() raises:
     test_every_step_fails_with_locked_when_another_step_holds_the_lock()
     test_a_corrupt_record_fails_every_step_with_state_invalid()
@@ -154,3 +180,4 @@ def main() raises:
     test_a_rollback_of_an_update_that_names_no_instance_to_start_is_state_invalid()
     test_a_rollback_with_no_record_has_nothing_to_roll_back()
     test_a_save_that_fails_after_it_reached_the_disk_is_still_a_failure()
+    test_a_step_this_release_does_not_have_is_refused_before_the_lock()
