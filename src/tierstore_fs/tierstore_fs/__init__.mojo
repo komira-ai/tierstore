@@ -23,6 +23,10 @@
 #   put_upload.mojo   the upload of a commit through the cache
 #   put_testing.mojo  the rig and the faulty stage of the put tests
 #   ingest.mojo       the put ingest's names, ledger and scan
+#   attachments_verb.mojo  the command `tierstore attachments --config <file>`:
+#                     the node's control socket asked for its attachments
+#   attachments_verb_testing.mojo  a control socket answering from a script,
+#                     for the tests
 #
 # The NFS front of the node's mount on macOS (step T15):
 #
@@ -41,6 +45,7 @@
 # modules.
 # =============================================================================
 
+from .attachments_verb import attachments_main, attachments_main_with
 from .nfs_front import NfsFront, NfsLanes, NfsServing, start_nfs
 from .nfs_fs import NodeNfs
 from .nfs_handle import BootSource, epoch_of, handle_of

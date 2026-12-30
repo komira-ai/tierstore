@@ -48,6 +48,35 @@ Step T14 adds the put directory's store and the put ingest's core:
   put directories), `name_of` (a part, a declaration or a committed file),
   its `Ledger` and its `scan`.
 
+`tierstore attachments --config <file>` (`attachments_verb.mojo`, step T23)
+loads the node file whole, takes the control socket of its fs interface
+(`fs.control_socket`; a file with none is refused, exit 2), sends it
+`attachments` and a line feed, reads one line of JSON (at most 64 KiB) and
+prints `<tree> <run>` on stdout for each element of `attachments`. A socket
+that cannot be asked, or that answers `"ok": false`, exits 1 with
+`tierstore attachments: the control socket <path>: <why>`. `--help` prints
+the page of the command reference. The example asks a control socket of the
+test's making (`attachments_verb_testing.mojo`: a thread that answers one
+request from a script), through the verb's own client:
+
+<!-- mojo-hidden
+from std.testing import assert_equal
+from tierstore_trees.testing import scratch
+-->
+```mojo
+from tierstore_fs.attachments_verb import attachments
+from tierstore_fs.attachments_verb_testing import answers, serve
+from tierstore_trees.seams import LinesSpeaker
+
+var socket = String(scratch("readme-attachments"), "/control.sock")
+var server = serve(socket, answers('{"ok":true,"attachments":[{"tree":"ab12","run":"run-a"}]}\n'))
+var speaker = LinesSpeaker()
+attachments(socket, speaker)
+_ = server.join()
+assert_equal(len(speaker.out_lines()), 1)
+assert_equal(speaker.out_lines()[0], "ab12 run-a")
+```
+
 The FUSE frontend of `put/` and the ingest's watcher and serving loop come
 with the steps that serve them; the mount lock and the hand-over of a live
 mount (step T20), the opens that wait on a fill, and the counts and metrics
