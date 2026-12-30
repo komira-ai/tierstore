@@ -28,10 +28,10 @@ from tierstore_fs.session import ReaderEnd
 from tierstore_fs.testing import FakeKernel, FsServed, own, reply_of, sample_core
 
 
-def _settings(owner: String, threads: UInt64) -> Settings:
+def _settings(root: String, owner: String, threads: UInt64) -> Settings:
     var settings = Settings()
-    settings.put("fs.mountpoint", "/srv/tierstore/fs")
-    settings.put("fs.runtime_dir", "/run/tierstore-fs")
+    settings.put("fs.mountpoint", String(root, "/fs"))
+    settings.put("fs.runtime_dir", String(root, "/run"))
     settings.put_number("fs.threads", threads)
     settings.put("fs.owner", owner)
     return settings^
@@ -81,19 +81,20 @@ def test_the_fs_settings_are_read_from_the_node_file() raises:
     readers and the owner `uid:gid`; an owner without its colon is refused.
     Catches: the uid and gid swapped (every file shown as another user's),
     or an owner of one number taken for both."""
-    var got = FsSettings.of(_settings("1000:1001", 4))
-    assert_equal(got.mountpoint, "/srv/tierstore/fs")
-    assert_equal(got.runtime_dir, "/run/tierstore-fs")
+    var root = scratch("tsfs-settings")
+    var got = FsSettings.of(_settings(root, "1000:1001", 4))
+    assert_equal(got.mountpoint, String(root, "/fs"))
+    assert_equal(got.runtime_dir, String(root, "/run"))
     assert_equal(got.threads, 4)
     assert_equal(got.uid, 1000)
     assert_equal(got.gid, 1001)
     with assert_raises(contains="not uid:gid"):
-        _ = FsSettings.of(_settings("1000", 4))
+        _ = FsSettings.of(_settings(root, "1000", 4))
     with assert_raises(contains="not uid:gid"):
-        _ = FsSettings.of(_settings("1:2:3", 4))
+        _ = FsSettings.of(_settings(root, "1:2:3", 4))
 
 
-def test_one_reader_needs_no_clone_and_a_clone_of_what_is_not_a_device_raises() raises:
+def test_one_reader_needs_no_clone_and_a_clone_with_no_fuse_device_raises() raises:
     """One reader (or none asked) reads the mount's own descriptor alone;
     a second reader clones it, which fails here (no FUSE device at the path
     given). Catches: more
@@ -215,7 +216,7 @@ def main() raises:
     test_the_mount_is_tierstore_fs_read_write_nosuid_nodev_and_checked_by_the_kernel()
     test_init_asks_for_the_put_terms()
     test_the_fs_settings_are_read_from_the_node_file()
-    test_one_reader_needs_no_clone_and_a_clone_of_what_is_not_a_device_raises()
+    test_one_reader_needs_no_clone_and_a_clone_with_no_fuse_device_raises()
     test_a_connection_is_served_from_init_to_destroy()
     test_a_mount_just_made_is_served_and_its_stop_raises_an_unmount_that_fails()
     test_a_mount_whose_readers_cannot_start_is_not_served()

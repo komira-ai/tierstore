@@ -242,6 +242,10 @@ def route[P: PackSpans, T: Ticks, o: Origin[mut=False]](
     if code == Opcode.INIT.code():
         _ = _answer_errno(device, request.header.unique, Errno.EIO)
         return False
+    # The core answers one request at a time. A reader that waits here
+    # sleeps after a few tries (komira's `SpinMutex`), so the others do not
+    # spin while one reads a cache file; `handle` raises nothing, so the
+    # lock is always given back.
     shared[].lock.lock()
     shared[].fs.handle(request, device)
     shared[].lock.unlock()
