@@ -82,7 +82,7 @@ def test_read_answers_exactly_the_bytes_asked_and_fewer_only_at_the_end() raises
 def test_a_read_across_the_end_of_a_file_s_span_answers_only_the_file_s_bytes() raises:
     """`bin/cc` is the 3000 bytes at 300000 of the pack `pk`, between the
     bytes of `big.bin` and those of `bin/tool`. A READ of 4096 bytes at 1000
-    crosses the end of its span in the pack (and a page of the file): it
+    crosses the end of its span in the pack: it
     answers bytes 1000 to 3000 of `bin/cc`, byte for byte, and none of
     `bin/tool`'s after them; a READ of the whole file starts at the span, not
     at the pack's first byte. (A file of the tree is one span of one pack:
@@ -111,8 +111,9 @@ def test_a_file_open_when_its_tree_is_swapped_reads_the_tree_it_was_opened_in() 
     """`bin/tool` is opened; the placement of `files` is then released and
     another tree placed there, whose `bin/tool` has other bytes of the same
     length in another pack. A READ of the handle opened before still answers
-    the bytes of the tree it was opened in, as the Rust mount does; the
-    name now finds the new tree's file, whose open reads the new bytes.
+    the bytes of the tree it was opened in, as the Rust mount does (a handle
+    holds the span it was opened on, and a READ asks no tree); the name now
+    finds the new tree's file, whose open reads the new bytes.
     Catches: an open file whose bytes change under a running job when its
     tree is swapped, or a name that still finds the tree swapped out."""
     var rig = Rig("tsfs-read-swap")

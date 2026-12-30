@@ -17,11 +17,18 @@
 # mount's, and clones of it (`FUSE_DEV_IOC_CLONE`), each with its own queue of
 # requests being processed, so each reader answers on the descriptor it read
 # from (docs/design/mojo-tierstore.md, section 3.2). The threads are made at
-# start and never more; each has its buffer, made at start too.
+# start and never more; each has its buffer, made at start too. A thread
+# that cannot be started has the connection ended (`ConnectionEnd`: for a
+# mount, `MountEnd` unmounts it, or aborts it where it is busy), which ends
+# every read of the readers started before it; they are joined, and then the
+# failure raised. Where the connection cannot be ended, the readers started
+# read on (their threads detached, so the caller is not held) and the
+# failure says so.
 #
 # Stopping (`FsMount.stop`): the mount is unmounted, which ends every read,
 # and the readers are joined. A mount whose INIT or readers fail is
-# unmounted lazily, so no dead mount is left behind.
+# unmounted lazily, so no dead mount is left behind; where a reader could not
+# be started, that comes after `MountEnd` has ended the connection (above).
 #
 # Not here yet: the mount lock and the hand-over of a live connection (step
 # T20), the put directory (T14), the descriptor kept by the service manager,
@@ -88,7 +95,15 @@ def lets_others_in(owner_uid: UInt32, own_uid: UInt32) -> Bool:
 
 def mount_options(allow_other: Bool) -> MountOptions:
     """The options of the node's mount (the module header)."""
-    return MountOptions(False, True, True, True, allow_other, String(FS_NAME), Optional(String(FS_NAME)))
+    return MountOptions(
+        read_only=False,
+        nosuid=True,
+        nodev=True,
+        default_permissions=True,
+        allow_other=allow_other,
+        fsname=String(FS_NAME),
+        subtype=Optional(String(FS_NAME)),
+    )
 
 
 def init_config() -> InitConfig:
@@ -98,6 +113,41 @@ def init_config() -> InitConfig:
 
 
 # ---- the readers -------------------------------------------------------------
+
+
+trait ConnectionEnd(Movable):
+    """How the connection of a set of readers is ended when not all of them
+    could be started."""
+
+    def end(mut self) raises:
+        """Ends the connection: every read of its descriptors, those blocked
+        now included, returns. Raises when it cannot."""
+        ...
+
+
+struct MountEnd(ConnectionEnd):
+    """The connection of a mount, ended by unmounting the mount, or, where
+    the mount is busy (or the unmount fails otherwise), by aborting the
+    connection."""
+
+    var _mount: Mount
+
+    def __init__(out self, var mount: Mount):
+        self._mount = mount^
+
+    def end(mut self) raises:
+        """Unmounts the mount, or else aborts its connection; raises both
+        failures when neither can be done."""
+        var unmount = String()
+        try:
+            self._mount.unmount(False)
+            return
+        except e:
+            unmount = String(e)
+        try:
+            self._mount.abort()
+        except e:
+            raise Error(String("tierstore fs: the connection was not ended: the unmount: ", unmount, "; the abort: ", e))
 
 
 struct _Reader[P: PackSpans, T: Ticks](ThreadBody):
@@ -130,16 +180,41 @@ struct Readers[P: PackSpans, T: Ticks](Movable):
     var _shared: ArcPointer[Shared[Self.P, Self.T]]
     var _threads: Slab[NamedThread[_Reader[Self.P, Self.T]]]
 
-    def __init__(out self, var fs: NodeFs[Self.P, Self.T], devices: List[ArcPointer[FuseDevice]], buffer: Int) raises:
+    def __init__[
+        E: ConnectionEnd
+    ](
+        out self,
+        var fs: NodeFs[Self.P, Self.T],
+        devices: List[ArcPointer[FuseDevice]],
+        buffer: Int,
+        var end: E,
+        _start_at_most: Int = Int.MAX,
+    ) raises:
         """Starts one reader for each of `devices`, each with a buffer of
-        `buffer` bytes, all answering through `fs`. Raises when a thread
-        cannot be started; those started read on until their connection
-        ends."""
-        self._shared = ArcPointer(Shared[Self.P, Self.T](fs^))
-        self._threads = Slab[NamedThread[_Reader[Self.P, Self.T]]].with_capacity(len(devices))
+        `buffer` bytes, all answering through `fs`. When a thread cannot be
+        started, `end` ends the connection, the readers started before it
+        are joined, and the failure is raised; if `end` raises, those
+        readers read on, not waited for, and both failures are raised.
+        `_start_at_most` refuses every reader past that many as a thread
+        that cannot be started: how the tests make a start fail at a
+        chosen reader, as no hermetic test can make the system refuse a
+        thread."""
+        var shared = ArcPointer(Shared[Self.P, Self.T](fs^))
+        var threads = Slab[NamedThread[_Reader[Self.P, Self.T]]].with_capacity(len(devices))
+        var failure = String()
         for i in range(len(devices)):
-            var body = _Reader[Self.P, Self.T](self._shared, devices[i], buffer)
-            self._threads.append(NamedThread[_Reader[Self.P, Self.T]](String("tsfs-reader-", i), body^))
+            try:
+                if i >= _start_at_most:
+                    raise Error(String("refused: at most ", _start_at_most, " readers start"))
+                var body = _Reader[Self.P, Self.T](shared, devices[i], buffer)
+                threads.append(NamedThread[_Reader[Self.P, Self.T]](String("tsfs-reader-", i), body^))
+            except e:
+                failure = String("tierstore fs: reader ", i, " could not be started: ", e)
+                break
+        if failure.byte_length() > 0:
+            _end_started(threads, end, failure)
+        self._shared = shared^
+        self._threads = threads^
 
     def count(self) -> Int:
         """How many readers were started."""
@@ -165,6 +240,29 @@ struct Readers[P: PackSpans, T: Ticks](Movable):
         return ends^
 
 
+def _end_started[
+    P: PackSpans, T: Ticks, E: ConnectionEnd
+](mut threads: Slab[NamedThread[_Reader[P, T]]], mut end: E, failure: String) raises:
+    """Ends the connection of `threads`, the readers started before one
+    failed to, waits for each, and raises `failure`. Where the connection
+    cannot be ended, raises at once: the readers, blocked in their reads,
+    are let go (detached) when `threads` is dropped."""
+    try:
+        end.end()
+    except e:
+        raise Error(String(failure, "; the readers started read on: ", e))
+    while True:
+        var next = threads.pop()
+        if not next:
+            break
+        var thread = next.take()
+        try:
+            _ = thread.join()
+        except:
+            pass  # the failure that matters is the start's
+    raise Error(failure)
+
+
 def clones(device: ArcPointer[FuseDevice], threads: Int, path: String) raises -> List[ArcPointer[FuseDevice]]:
     """The clones of `device` that, with it, make `threads` descriptors of
     its connection (at least one, at most `MOST_THREADS`), each a new open
@@ -177,18 +275,19 @@ def clones(device: ArcPointer[FuseDevice], threads: Int, path: String) raises ->
     return devices^
 
 
-def serve_connection[P: PackSpans, T: Ticks](
-    var core: TreeCore[P, T], device: ArcPointer[FuseDevice], more: List[ArcPointer[FuseDevice]]
+def serve_connection[P: PackSpans, T: Ticks, E: ConnectionEnd](
+    var core: TreeCore[P, T], device: ArcPointer[FuseDevice], more: List[ArcPointer[FuseDevice]], var end: E
 ) raises -> Readers[P, T]:
     """Answers the kernel's INIT on `device` and starts a reader on it and on
     each of `more`, descriptors of the same connection, all answering through
-    the adapter of `core`."""
+    the adapter of `core`; `end` ends the connection if a reader cannot be
+    started (`Readers`)."""
     var negotiated = answer_init(device, init_config())
     var devices = List[ArcPointer[FuseDevice]]()
     devices.append(ArcPointer[FuseDevice](copy=device))
     for i in range(len(more)):
         devices.append(ArcPointer[FuseDevice](copy=more[i]))
-    return Readers[P, T](NodeFs[P, T](core^, max_read(negotiated)), devices, read_buffer_len(negotiated))
+    return Readers[P, T](NodeFs[P, T](core^, max_read(negotiated)), devices, read_buffer_len(negotiated), end^)
 
 
 struct FsMount[P: PackSpans, T: Ticks](Movable):
@@ -220,7 +319,9 @@ struct FsMount[P: PackSpans, T: Ticks](Movable):
         """Answers INIT on the connection of `mounted`, a mount just made, and
         starts `threads` readers over `core`, the others than the first on
         clones of its descriptor opened from `device_path`. A mount whose
-        INIT or readers fail is unmounted lazily, and the failure raised."""
+        INIT or readers fail is unmounted lazily, and the failure raised;
+        when a reader cannot be started, the mount is first unmounted (or
+        its connection aborted) and the readers started joined (`Readers`)."""
         # `Mounted` hands neither field out: its device is swapped for one of
         # no descriptor, and its mount (a path and how it was made) copied.
         var taken = FuseDevice.from_fd(OwnedFd(Int32(-1)))
@@ -230,7 +331,7 @@ struct FsMount[P: PackSpans, T: Ticks](Movable):
         var readers = Optional[Readers[Self.P, Self.T]](None)
         var failure = String()
         try:
-            readers = serve_connection(core^, device, clones(device, threads, device_path))
+            readers = serve_connection(core^, device, clones(device, threads, device_path), MountEnd(mount.copy()))
         except e:
             failure = String(e)
         if not readers:

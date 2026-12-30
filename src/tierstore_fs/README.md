@@ -19,6 +19,9 @@ komira's `fuse`, as the Rust release's
   asks for). `serve_reader` reads and answers one descriptor until the
   kernel sends DESTROY or the mount ends. `Readers` runs `fs.threads` of them,
   one thread each, on the mount's descriptor and clones of it.
+  A thread that cannot be started has the connection ended (`MountEnd`
+  unmounts the mount, or aborts its connection) and the readers started
+  joined before the failure is raised.
 - `FsMount.start` mounts `tierstore-fs` at `fs.mountpoint` with `nosuid`,
   `nodev` and `default_permissions`, and with `allow_other` only for jobs of
   another user. It answers INIT and starts the readers. `stop` unmounts and
@@ -94,8 +97,10 @@ assert_equal(max_read(terms), 256 * 4096)
 ```
 
 `serve_connection` answers INIT and starts `Readers`, one thread for each
-descriptor of the connection. `join` waits for each to stop (here at the
-kernel's DESTROY) and says why each stopped (`ReaderEnd`):
+descriptor of the connection, given how to end the connection should a thread
+fail to start (`ConnectionEnd`: for a mount, `MountEnd`; here, where every
+reader starts, `KernelEnd.none()` of the tests). `join` waits for each to stop
+(here at the kernel's DESTROY) and says why each stopped (`ReaderEnd`):
 
 <!-- mojo-hidden from std.testing import assert_equal, assert_true -->
 ```mojo
@@ -104,7 +109,7 @@ from fuse import FuseDevice, GetattrIn, InitFlags, InitIn, Opcode
 from tierstore_trees import VirtualTicks
 from tierstore_trees.fs_testing import PackFiles
 from tierstore_fs import ReaderEnd, Readers, init_config, serve_connection
-from tierstore_fs.testing import FakeKernel, sample_core
+from tierstore_fs.testing import FakeKernel, KernelEnd, sample_core
 
 var wire = FakeKernel()
 var offer = init_config().kind.required().union(InitFlags.INIT_EXT)
@@ -112,7 +117,7 @@ _ = wire.send(Opcode.INIT.code(), 0, InitIn(major=7, minor=45, flags=offer.low()
 _ = wire.send(Opcode.GETATTR.code(), 1, GetattrIn().encode())
 _ = wire.send(Opcode.DESTROY.code(), 0, List[UInt8]())
 var readers: Readers[PackFiles, VirtualTicks] = serve_connection(
-    sample_core("readme-serve"), wire.device, List[ArcPointer[FuseDevice]]()
+    sample_core("readme-serve"), wire.device, List[ArcPointer[FuseDevice]](), KernelEnd.none()
 )
 assert_equal(readers.count(), 1)
 var ends = readers.join()

@@ -215,14 +215,18 @@ def test_a_reader_that_cannot_start_ends_the_connection_and_joins_those_started(
     devices.append(stream.devices[0])
     devices.append(ArcPointer(FuseDevice.from_fd(OwnedFd(Int32(-1)))))
     devices.append(stream.devices[2])
-    with assert_raises(contains=_REFUSED):
+    var said = String()
+    try:
         _ = FsReaders(
             FsAdapter(sample_core("tsfs-start-fail"), RIG_MAX_READ),
             devices,
             8192,
             KernelEnd(stream.take_kernel()),
-            start_at_most=2,
+            _start_at_most=2,
         )
+    except e:
+        said = String(e)
+    assert_equal(said, _REFUSED)
     _ = stream^
     for i in range(len(devices)):
         assert_equal(devices[i].count(), 1)
@@ -245,14 +249,16 @@ def test_readers_whose_connection_cannot_be_ended_are_let_go_and_both_failures_r
             devices,
             8192,
             KernelEnd.none(),
-            start_at_most=2,
+            _start_at_most=2,
         )
     # Each list holds a copy of every descriptor; a reader still reading
     # holds one more.
     assert_equal(devices[2].count(), 2)
     assert_true(devices[0].count() > 2)
     assert_true(devices[1].count() > 2)
-    _ = stream^  # the kernel's end closed: the readers let go end
+    # Last: closing the kernel's end lets the detached readers end, on their
+    # own; nothing waits for them, and nothing after this reads them.
+    _ = stream^
 
 
 def test_a_mount_end_that_can_neither_unmount_nor_abort_raises_both() raises:

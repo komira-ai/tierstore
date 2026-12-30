@@ -64,12 +64,12 @@ def test_a_stop_unmounts_and_returns_how_each_reader_ended() raises:
     assert_true(ends[0] == ReaderEnd.UNMOUNTED)
 
 
-def test_a_mount_end_unmounts_and_tries_no_abort() raises:
+def test_a_mount_end_that_unmounts_raises_nothing() raises:
     """`MountEnd` ends a mount's connection by unmounting it: the helper
-    exits 0, and no abort is tried (one would fail here: there is no
-    connection to name). Catches: an end that raises although the unmount
-    succeeded, so a reader that cannot start leaves the started ones
-    reading."""
+    exits 0 and the end raises nothing, although an abort would fail here
+    (there is no connection to name). Catches: an end that raises although
+    the unmount succeeded, so a reader that cannot start leaves the started
+    ones reading."""
     var root = scratch("tsfs-mount-end-true")
     var end = MountEnd(Mount(String(root, "/mnt"), MountMethod.FUSERMOUNT, _true_tools(root)))
     end.end()
@@ -77,4 +77,4 @@ def test_a_mount_end_unmounts_and_tries_no_abort() raises:
 
 def main() raises:
     test_a_stop_unmounts_and_returns_how_each_reader_ended()
-    test_a_mount_end_unmounts_and_tries_no_abort()
+    test_a_mount_end_that_unmounts_raises_nothing()
