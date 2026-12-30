@@ -19,8 +19,9 @@ from std.testing import assert_equal, assert_false, assert_true
 from tierstore_hook.args import Step
 from tierstore_hook.params import Params
 from tierstore_hook.ports import Instance, UnitState
-from tierstore_hook.record import Record
+from tierstore_hook.record import Marker, Record
 from tierstore_hook.report import Reason
+from tierstore_hook.systemd import run_step
 from tierstore_hook.testing import (
     CONFIG,
     FakeSystemd,
@@ -350,6 +351,121 @@ def test_rollback_of_another_update_leaves_the_record_left_in_flight_alone() rai
     assert_equal(fake.record(), left)
 
 
+def test_a_restart_rollback_after_prepare_alone_leaves_the_running_old_instance_running() raises:
+    """In restart mode a rollback after `prepare` alone stops the new instance
+    (not running), lays down the marker of the old one and starts it, which
+    changes nothing for an instance that already runs: the old release keeps
+    serving and the record is idle on it.
+
+    Catches: a restart rollback that starts a second copy of a running
+    instance, or leaves it stopped.
+    """
+    var fake = FakeSystemd.installed()
+    var p = _restart_params()
+    fake.drive(p, [Step.PREPARE])
+    assert_ok(fake.run_as_hostkeeper(Step.ROLLBACK, p))
+    assert_equal(_letters(fake.running()), "a")
+    assert_equal(_letters(fake.markers()), "a")
+    assert_equal(fake.record(), Record.idle(Optional[Instance](Instance.A)))
+    assert_equal(String(fake.serving_version().value()), version_of(String(OLD)))
+
+
+def test_a_hand_over_rollback_waits_for_the_old_release_to_take_the_sockets() raises:
+    """When the old release opens its cache slowly, the hand-over rollback
+    starts it while the new release still answers, looks until the old release
+    answers on the public port, and finishes with it serving on its letter and
+    the new instance gone.
+
+    Catches: a rollback that takes the answer of the new release for the old
+    one, or gives up before the old release took the sockets.
+    """
+    var fake = FakeSystemd.installed()
+    var p = params(String(NEW), Optional[String](String(OLD)))
+    fake.drive(p, [Step.PREPARE, Step.CUTOVER])
+    fake.set_takeover_looks(UInt32(2))
+    assert_ok(fake.run_as_hostkeeper(Step.ROLLBACK, p))
+    assert_equal(_letter_of(fake.serving()), "a")
+    assert_equal(String(fake.serving_version().value()), version_of(String(OLD)))
+    assert_equal(_letters(fake.running()), "a")
+    assert_equal(fake.record(), Record.idle(Optional[Instance](Instance.A)))
+
+
+def _hand_over_to_roll_back() raises -> FakeSystemd:
+    """A host after `prepare` and `cutover` of a hand-over from `OLD` to `NEW`:
+    `b` serves `NEW`, `a` has ended."""
+    var fake = FakeSystemd.installed()
+    fake.drive(params(String(NEW), Optional[String](String(OLD))), [Step.PREPARE, Step.CUTOVER])
+    return fake^
+
+
+def _log_has(fake: FakeSystemd, line: String) -> Bool:
+    """Whether the fake logged exactly `line`."""
+    for item in fake.log():
+        if item == line:
+            return True
+    return False
+
+
+def test_a_rollback_whose_old_instance_cannot_start_fails_with_probe_failed() raises:
+    """A rollback whose old instance fails to start leaves the update on
+    record, the instance failed, and fails with `probe_failed`, whatever the
+    reason it did not start: the release it runs refuses the node's file, the
+    link `current` names no release, the link names a release that cannot hand
+    the sockets over, or the node has no file to hand over by.
+
+    Catches: a rollback that clears the record although the old instance never
+    started.
+    """
+    var p = params(String(NEW), Optional[String](String(OLD)))
+
+    var refusing = _hand_over_to_roll_back()
+    refusing.set_refusal(String(OLD), "bad key")
+    assert_failed(refusing.run(Step.ROLLBACK, p), Reason.PROBE_FAILED)
+    assert_true(refusing.peek(Instance.A) == UnitState.FAILED)
+    assert_true(_log_has(refusing, String("failed a: ", OLD, " refuses the file: bad key")))
+    assert_true(refusing.record().updating)
+
+    var unlinked = _hand_over_to_roll_back()
+    unlinked.set_current(Optional[String]())
+    assert_failed(run_step(Step.ROLLBACK, p, unlinked), Reason.PROBE_FAILED)
+    assert_true(unlinked.peek(Instance.A) == UnitState.FAILED)
+    assert_true(_log_has(unlinked, "failed a: current names no release"))
+    assert_true(unlinked.record().updating)
+
+    var unknown = _hand_over_to_roll_back()
+    unknown.set_current(Optional[String]("/var/lib/hostkeeper/packages/tierstore/0.9.0"))
+    assert_failed(run_step(Step.ROLLBACK, p, unknown), Reason.PROBE_FAILED)
+    assert_true(unknown.peek(Instance.A) == UnitState.FAILED)
+    assert_true(_log_has(unknown, "failed a: cannot bind: the other instance serves"))
+    assert_true(unknown.record().updating)
+
+    var fileless = _hand_over_to_roll_back()
+    fileless.set_config(Optional[String]())
+    assert_failed(fileless.run(Step.ROLLBACK, p), Reason.PROBE_FAILED)
+    assert_true(fileless.peek(Instance.A) == UnitState.FAILED)
+    assert_true(_log_has(fileless, "failed a: cannot bind: the other instance serves"))
+    assert_true(fileless.record().updating)
+
+
+def test_a_rollback_of_a_committed_update_is_refused_as_committed() raises:
+    """A `rollback` of the update whose record took the `stopping` mark fails
+    with `committed`, says cleanup has begun, is no longer reversible, and
+    touches no unit or marker.
+
+    Catches: a rollback that undoes an update `cleanup` has begun to commit.
+    """
+    var fake = _hand_over_to_roll_back()
+    fake.drive(params(String(NEW), Optional[String](String(OLD))), [Step.VERIFY])
+    fake.set_record(fake.record().with_marker(Marker.STOPPING))
+    var before = len(fake.actions())
+    var done = fake.run(Step.ROLLBACK, params(String(NEW), Optional[String](String(OLD))))
+    assert_failed(done, Reason.COMMITTED)
+    assert_equal(detail(done), "cleanup has begun: nothing can be rolled back")
+    assert_false(done.report.reversible)
+    assert_equal(len(fake.actions()), before)
+    assert_true(fake.record().committed())
+
+
 def main() raises:
     test_a_restart_rollback_stops_the_new_instance_and_starts_the_old()
     test_a_rollback_after_prepare_starts_nothing()
@@ -363,3 +479,7 @@ def main() raises:
     test_the_rollback_of_a_first_install_whose_unit_is_gone_declines_without_stopping_it()
     test_a_rollback_of_an_update_that_began_with_no_live_instance_starts_the_other_letter()
     test_rollback_of_another_update_leaves_the_record_left_in_flight_alone()
+    test_a_restart_rollback_after_prepare_alone_leaves_the_running_old_instance_running()
+    test_a_hand_over_rollback_waits_for_the_old_release_to_take_the_sockets()
+    test_a_rollback_whose_old_instance_cannot_start_fails_with_probe_failed()
+    test_a_rollback_of_a_committed_update_is_refused_as_committed()

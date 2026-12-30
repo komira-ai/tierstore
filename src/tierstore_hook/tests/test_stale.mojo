@@ -301,6 +301,31 @@ def test_a_committed_stale_update_is_finished_and_never_rolled_back() raises:
     assert_equal(_letters(second.markers()), "b")
 
 
+def test_a_committed_update_whose_old_instance_still_runs_is_finished_with_a_note_of_the_drain() raises:
+    """A `prepare` that finishes a committed update whose old instance still
+    runs (it drains) says which unit still drains and ends by itself, takes
+    the old instance's marker away and records the new one as live.
+
+    Catches: a finish that stops the old instance, or says nothing of the one
+    that still runs.
+    """
+    var fake = _committed()
+    fake.set_draining(Instance.A, OLD, UInt32(1))
+    var done = fake.run(Step.PREPARE, params(NEWER, Optional[String](NEW)))
+    assert_ok(done)
+    assert_true(
+        detail(done).startswith(
+            "finished the committed update to "
+            + version_of(NEW)
+            + "; tierstore@a still drains and ends by itself; "
+        ),
+        String(done),
+    )
+    assert_equal(fake.record().live.value().letter(), "b")
+    assert_equal(_letters(fake.markers()), "b")
+    assert_false(_has_line(fake.actions(), "units.stop a"))
+
+
 def test_an_order_that_races_an_update_in_its_cutover_is_refused() raises:
     """An order that races an update still in its cutover is refused:
     hostkeeper moved `current` to `NEW` before that cutover, so the second
@@ -447,6 +472,7 @@ def main() raises:
     test_a_stale_update_whose_instance_still_serves_is_handed_back_before_the_next_prepare()
     test_a_stale_update_whose_staged_release_is_gone_is_rolled_back_without_it()
     test_a_committed_stale_update_is_finished_and_never_rolled_back()
+    test_a_committed_update_whose_old_instance_still_runs_is_finished_with_a_note_of_the_drain()
     test_an_order_that_races_an_update_in_its_cutover_is_refused()
     test_a_stale_first_install_is_kept()
     test_a_stale_update_is_kept_by_params_with_no_previous_release()

@@ -948,6 +948,13 @@ def test_two_records_are_equal_only_when_every_key_is() raises:
     assert_true(only_mode != other_mode)
 
 
+def test_two_records_with_the_same_number_of_different_markers_are_not_equal() raises:
+    """Records with one marker each differ when the marker does.
+    Catches: an equality that compares only how many markers there are."""
+    assert_equal(_marked(_updating(), Marker.SWAPPED), _marked(_updating(), Marker.SWAPPED))
+    assert_true(_marked(_updating(), Marker.SWAPPED) != _marked(_updating(), Marker.VERIFIED))
+
+
 def main() raises:
     test_a_record_is_written_as_json_and_reads_back()
     test_an_absent_optional_key_is_left_out()
@@ -977,3 +984,4 @@ def main() raises:
     test_a_stale_update_the_params_do_not_roll_back_is_kept_with_the_reason()
     test_a_record_a_force_ended_is_set_aside_by_prepare_rollback_and_the_boot_step_alone()
     test_two_records_are_equal_only_when_every_key_is()
+    test_two_records_with_the_same_number_of_different_markers_are_not_equal()

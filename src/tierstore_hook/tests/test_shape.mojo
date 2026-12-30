@@ -65,6 +65,18 @@ def test_the_fs_interface_is_read_with_the_loaders_defaults() raises:
     assert_equal(_read_fs('[[interface]]\ntype = "fs"\nparams = 3\n').mountpoint, "/run/tierstore/fs")
 
 
+def test_a_float_or_a_table_of_two_keys_as_a_path_is_kept_as_it_reads() raises:
+    """A path of the `fs` interface that is a float, or a table of two keys,
+    is kept as TOML writes it, so that a change of it is seen. Catches: a
+    node whose mount moved to a value that is no string, which the hook then
+    takes for the same path."""
+    assert_equal(_read_fs(String(FS, "[interface.params]\nmountpoint = 1.5\n")).mountpoint, "1.5")
+    assert_equal(
+        _read_fs(String(FS, '[interface.params]\nmountpoint = { a = 1, b = "x" }\n')).mountpoint,
+        '{ a = 1, b = "x" }',
+    )
+
+
 def test_a_file_without_an_fs_interface_has_none() raises:
     """A file with no `fs` interface, with interfaces of other types, with an
     `interface` that is no array, with an entry that is no table or has no
@@ -299,6 +311,7 @@ def test_an_unknown_key_of_the_volume_is_ignored() raises:
 
 def main() raises:
     test_the_fs_interface_is_read_with_the_loaders_defaults()
+    test_a_float_or_a_table_of_two_keys_as_a_path_is_kept_as_it_reads()
     test_a_file_without_an_fs_interface_has_none()
     test_a_mount_provider_is_found_among_the_interfaces()
     test_moved_names_every_path_that_differs()

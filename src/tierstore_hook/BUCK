@@ -39,6 +39,7 @@ mojo_library(
     test_srcs = [
         "tests/test_after_force.mojo",
         "tests/test_args.mojo",
+        "tests/test_fake.mojo",
         "tests/test_look.mojo",
         "tests/test_params.mojo",
         "tests/test_prepare.mojo",
@@ -50,6 +51,7 @@ mojo_library(
         "tests/test_record_rules.mojo",
         "tests/test_report.mojo",
         "tests/test_rollback.mojo",
+        "tests/test_session.mojo",
         "tests/test_shape.mojo",
         "tests/test_stale.mojo",
         "tests/test_verb.mojo",

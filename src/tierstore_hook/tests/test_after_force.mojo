@@ -283,6 +283,24 @@ def test_a_set_aside_while_both_instances_run_names_the_one_the_boot_step_starts
     assert_equal(len(_acts_since(fake, before)), 0)
 
 
+def test_a_set_aside_with_both_instances_running_before_the_swap_names_the_live_one_on_record() raises:
+    """When the update on record never swapped and both instances run, the
+    set-aside names the instance the record has as live (`a`), not the one the
+    update was to start, and stops nothing.
+    Catches: a set-aside that names `b`, which serves nothing yet."""
+    var fake = FakeSystemd.installed()
+    fake.drive(params(NEW, Optional[String](OLD)), [Step.PREPARE])
+    fake.set_unit(Instance.B, UnitState.ACTIVE, Optional[String](FORCED))
+    fake.set_unit(Instance.A, UnitState.ACTIVE, Optional[String](FORCED))
+    var before = len(fake.log())
+    var done = fake.run(Step.ROLLBACK, _next_order(True))
+    assert_ok(done)
+    assert_true(detail(done).startswith(_set_aside("tierstore@a")), String(done))
+    assert_equal(fake.record(), Record.idle(Instance.A))
+    assert_equal(_letters(fake.running()), "a,b")
+    assert_equal(len(_acts_since(fake, before)), 0)
+
+
 def test_a_step_with_the_key_keeps_a_first_install_a_commit_and_its_own_update() raises:
     """With the key, a first install of another update (its rollback stops
     the only instance, which only its own params may do) is refused by
@@ -385,6 +403,7 @@ def main() raises:
     test_prepare_and_rollback_without_the_key_still_refuse_another_updates_record()
     test_an_update_that_never_swapped_is_set_aside_on_the_instance_that_served()
     test_a_set_aside_while_both_instances_run_names_the_one_the_boot_step_starts()
+    test_a_set_aside_with_both_instances_running_before_the_swap_names_the_live_one_on_record()
     test_a_step_with_the_key_keeps_a_first_install_a_commit_and_its_own_update()
     test_a_set_aside_whose_save_fails_keeps_the_record()
     test_a_prepare_that_fails_after_the_set_aside_leaves_the_record_at_rest()
