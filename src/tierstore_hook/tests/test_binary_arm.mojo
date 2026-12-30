@@ -45,7 +45,7 @@ def _line_of(done: Done) -> String:
 
 
 def test_the_binary_arm_refuses_every_step_naming_it() raises:
-    """Each of the seven steps, the boot step included, is refused with
+    """Each step, the boot step included, is refused with
     `bad_args` naming the step and why, exit 1, with the line on standard
     error a step that did not succeed writes. Catches: a binary that answers
     success for a step it never ran, after which hostkeeper records an update

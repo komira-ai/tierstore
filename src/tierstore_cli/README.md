@@ -17,7 +17,7 @@ the Rust release's `crates/tierstore/src/server/cli.rs` dispatches it.
   itself. This release lists no capability: none of the hand-over words, so
   an update hook switches to it or from it only by a restart.
 - `host_from` (host.mojo) reads the host a check is made on from the files it
-  is given; `system_host` is this host.
+  is given; the program reads this host's files (`HostFiles.system`).
 
 What this release does not do yet: it serves no node (a start is refused, exit
 2), its update hook has no ports of a real machine (every step and

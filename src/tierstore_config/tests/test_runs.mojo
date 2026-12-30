@@ -254,7 +254,7 @@ def _parsed(*words: String) raises -> RunArgs:
     var args = List[String]()
     for w in words:
         args.append(w)
-    return parse_run_args(args)
+    return parse_run_args(args^)
 
 
 def _parse_refusal(args: List[String]) -> String:

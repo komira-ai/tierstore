@@ -94,8 +94,8 @@ mojo_library(
     visibility = ["PUBLIC"],
 )
 
-# The program, `tierstore` (bin/tierstore.mojo hands its arguments, and the version and commit of the build, to
-# `tierstore_main`). The version and the commit are the build's settings `tierstore.version` and `tierstore.commit`
+# The program, `tierstore` (bin/tierstore.mojo hands its arguments, the version and commit of the build, and the
+# reader of this host to `tierstore_main`). The version and the commit are the build's settings `tierstore.version` and `tierstore.commit`
 # (`buck2 build -c tierstore.version=<x.y.z> -c tierstore.commit=<12 hex digits>`); a build that sets neither says
 # `tierstore 0.0.0+unknown`, which no release check takes for a release.
 mojo_binary(

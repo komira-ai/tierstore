@@ -12,6 +12,9 @@
 # `SystemdArm` is the update hook's steps over the ports of a machine, and
 # `ConfigArm` the config hook's.
 #
+# `BinaryArm` is the update hook's steps in the program of this release,
+# which has no ports of a real machine: it refuses each step by name.
+#
 # A command line, a params file or an artifact that is refused runs no step:
 # the words go to standard error and the last line is a `bad_args` or
 # `bad_params` failure of the class `environment`. A step that did not succeed
@@ -224,4 +227,29 @@ struct ConfigArm(Movable, StepRunner):
         return Done.fail(
             Reason.BAD_ARGS,
             String("config-hook ", invocation.step.name(), " is not in this release of the Mojo tierstore"),
+        )
+
+
+struct BinaryArm(Movable, StepRunner):
+    """The update hook's steps in the tierstore program of this release, which
+    has no ports of a real machine (no units, markers or state directory):
+    a service manager that is neither systemd nor launchd is refused first,
+    as the Rust release does for every step, and every step is then refused
+    by name."""
+
+    def __init__(out self):
+        pass
+
+    def run(mut self, invocation: Invocation, params: Params) -> Done:
+        """Refuses the step, with the words that say why."""
+        if params.service_manager.kind == ServiceManager.UNKNOWN_KIND:
+            return _unknown_manager(params.service_manager)
+        return Done.fail(
+            Reason.BAD_ARGS,
+            String(
+                UPDATE_HOOK_VERB,
+                " ",
+                invocation.step.name(),
+                " is not in this release of the Mojo tierstore: it has no ports of a real machine yet",
+            ),
         )

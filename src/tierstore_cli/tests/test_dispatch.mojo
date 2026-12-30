@@ -31,10 +31,19 @@ def _run(argv: List[String]) -> Run:
     return run_with(argv, Release("1.2.3", "0123456789ab"), _no_host)
 
 
-def _assert_run(run: Run, code: Int, out: String, err: String) raises:
-    assert_equal(run.err, err)
-    assert_equal(run.out, out)
+def _assert_run(run: Run, code: Int, stdout: String, stderr: String) raises:
+    assert_equal(run.err, stderr)
+    assert_equal(run.out, stdout)
     assert_equal(run.code, code)
+
+
+def _refusal(argv: List[String]) -> String:
+    """What the program writes to standard error for `argv`, or `accepted`."""
+    try:
+        _ = Command.parse(argv)
+    except e:
+        return String(e)
+    return "accepted"
 
 
 def _kind(argv: List[String]) raises -> Int:
@@ -161,21 +170,17 @@ def test_a_command_line_the_program_refuses_is_named_by_the_parse() raises:
     """`Command.parse` raises the whole of what the program writes to standard
     error for a line it refuses, and the run writes exactly that. Catches: a
     parse and a run that disagree on the words of a refusal."""
-    try:
-        _ = Command.parse(_argv("--capabilities", "--version"))
-        raise Error("accepted")
-    except e:
-        assert_equal(String(e), "tierstore: --capabilities takes no other flag, got --version\n")
+    assert_equal(_refusal(_argv("--capabilities", "--version")), "tierstore: --capabilities takes no other flag, got --version\n")
 
 
 def test_the_program_writes_the_run_and_returns_its_status() raises:
     """`tierstore_main` runs the command line on this process and returns the
     status: 0 for `--capabilities`, 2 for no argument, 2 for a `tree put`
     with no folder. Catches: a program whose exit status is not the run's."""
-    assert_equal(tierstore_main(_argv("--capabilities"), "1.2.3", "0123456789ab"), 0)
-    assert_equal(tierstore_main(_argv("--version"), "1.2.3", "0123456789ab"), 0)
-    assert_equal(tierstore_main(_argv(), "1.2.3", "0123456789ab"), 2)
-    assert_equal(tierstore_main(_argv("tree", "put"), "1.2.3", "0123456789ab"), 2)
+    assert_equal(tierstore_main(_argv("--capabilities"), Release("1.2.3", "0123456789ab"), _no_host), 0)
+    assert_equal(tierstore_main(_argv("--version"), Release("1.2.3", "0123456789ab"), _no_host), 0)
+    assert_equal(tierstore_main(_argv(), Release("1.2.3", "0123456789ab"), _no_host), 2)
+    assert_equal(tierstore_main(_argv("tree", "put"), Release("1.2.3", "0123456789ab"), _no_host), 2)
 
 
 def main() raises:

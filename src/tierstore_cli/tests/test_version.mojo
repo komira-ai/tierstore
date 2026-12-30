@@ -50,16 +50,23 @@ def test_version_beside_the_run_flags_is_answered() raises:
     assert_equal(before.code, 0)
 
 
-def test_version_beside_an_argument_the_run_refuses_is_refused() raises:
-    """`--version` with an argument no run takes exits 2 naming the argument,
-    and prints no version. Catches: a typo hidden behind a version answer."""
-    var run = _run("--version", "--bogus")
+def test_version_is_answered_in_the_order_the_rust_release_reads() raises:
+    """An argument no run takes before `--version` exits 2 naming it, with no
+    version printed; after `--version` it is not read, and the version is
+    answered, as the Rust release's parser answers them. Catches: a release
+    check that runs `--version` with an extra word and gets another answer
+    from each release."""
+    var run = _run("--bogus", "--version")
     assert_equal(run.out, "")
     assert_equal(run.err, 'tierstore: unexpected argument "--bogus"\n')
     assert_equal(run.code, 2)
+    var after = _run("--version", "--bogus")
+    assert_equal(after.out, "tierstore 1.2.3+0123456789ab\n")
+    assert_equal(after.err, "")
+    assert_equal(after.code, 0)
 
 
 def main() raises:
     test_version_names_the_version_and_the_commit()
     test_version_beside_the_run_flags_is_answered()
-    test_version_beside_an_argument_the_run_refuses_is_refused()
+    test_version_is_answered_in_the_order_the_rust_release_reads()

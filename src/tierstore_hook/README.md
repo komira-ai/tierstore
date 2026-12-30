@@ -19,10 +19,16 @@ The update hook and the config hook of the Mojo tierstore
   host, instances, clock and state of the machine. `prepare` picks the mode
   from the node's file (shape.mojo, old_layout.mojo) and the releases'
   capabilities; `rollback` waits for the drains it looks at (look.mojo).
+- `InstallBinary` (args.mojo) is the command line of the form a unit runs
+  before it starts the service, `update-hook install-binary [--release <dir>]
+  [--run-as <account> -- <program> <args>...]`; `run_install_binary`
+  (install_binary.mojo) answers it. `BinaryArm` (verb.mojo) is the arm the
+  tierstore program runs the steps on.
 
 The other steps of the systemd arm, the launchd arm, the steps of the config
-hook, `install-binary` and the adapters of a real machine come with the steps
-that port them; a step this release has no code for is refused by name.
+hook, what `install-binary` does and the adapters of a real machine come with
+the steps that port them; a step this release has no code for is refused by
+name, and so is every `install-binary` and every step of `BinaryArm`.
 
 The examples run on the tests' fake machine (`tierstore_hook.testing`).
 
@@ -116,4 +122,38 @@ assert_equal(
     '{"class":"environment","detail":"prepare needs the staged release directory","promotion_pending":false,"reason":"bad_args","reversible":true}\n',
 )
 assert_equal(got.err, "tierstore config-hook: prepare needs the staged release directory\n")
+```
+
+The install form reads the command line of the plist of a Mac, and answers,
+in this release, that it puts no binary in place; a line it refuses exits 2
+with the usage:
+
+<!-- mojo-hidden from std.testing import assert_equal -->
+```mojo
+from tierstore_hook.args import InstallBinary
+from tierstore_hook.install_binary import INSTALL_BINARY_USAGE, run_install_binary, selects_install_binary
+
+var words: List[String] = ["--release", "/cur", "--run-as", "_tierstore", "--", "/usr/local/libexec/tierstore/tierstore"]
+var form = InstallBinary.parse(words)
+assert_equal(form.release.value(), "/cur")
+assert_equal(form.run_as.value().program, "/usr/local/libexec/tierstore/tierstore")
+var line: List[String] = ["tierstore", "update-hook", "install-binary", "--bogus"]
+assert_equal(selects_install_binary(line), True)
+var got = run_install_binary(line)
+assert_equal(got.code, 2)
+assert_equal(got.err, String('tierstore update-hook install-binary: unexpected argument "--bogus"\n', INSTALL_BINARY_USAGE, "\n"))
+```
+
+`BinaryArm` refuses every step by name once the command line and the params
+were read:
+
+<!-- mojo-hidden from std.testing import assert_equal -->
+```mojo
+from tierstore_hook.verb import BinaryArm, run_update_hook
+
+var arm = BinaryArm()
+var args: List[String] = ["tierstore", "update-hook", "verify"]
+var got = run_update_hook(args, arm)
+assert_equal(got.code, 1)
+assert_equal(got.err, "tierstore update-hook: --params <file> is required\n")
 ```

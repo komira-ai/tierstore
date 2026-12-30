@@ -1,13 +1,15 @@
 # =============================================================================
 # args.mojo: the command line of the hook, `tierstore update-hook <step>
-# [<artifact>] --params <file>` (the Rust release's
-# crates/tierstore/src/server/update_hook/args.rs, without `install-binary`,
-# which this release does not have).
+# [<artifact>] --params <file>`, and of its install form, `tierstore
+# update-hook install-binary [--release <dir>] [--run-as <account> --
+# <program> <args>...]` (the Rust release's
+# crates/tierstore/src/server/update_hook/args.rs).
 #
 # hostkeeper runs `<command> <step> --params <file>`. This module parses what
 # follows the verb: the step, the staged release directory (`prepare` only)
-# and the params file, which every step takes. Flags only: no value comes from
-# the environment.
+# and the params file, which every step takes. A unit runs the install form
+# before it starts the service (`InstallBinary`). Flags only: no value comes
+# from the environment.
 # =============================================================================
 
 from tierstore_config.units import quoted
@@ -108,6 +110,16 @@ struct ArgsError(Copyable, Movable, Writable):
     """`--params` twice."""
     comptime MISSING_PARAMS = 6
     """No `--params`."""
+    comptime MISSING_RELEASE_DIR = 7
+    """`--release` is the last word."""
+    comptime DUPLICATE_RELEASE = 8
+    """`--release` twice."""
+    comptime MISSING_ACCOUNT = 9
+    """`--run-as` is the last word."""
+    comptime DUPLICATE_RUN_AS = 10
+    """`--run-as` twice."""
+    comptime MISSING_PROGRAM = 11
+    """`--run-as <account>` not followed by `--` and a program."""
 
     def __init__(out self, kind: Int, var word: String = String()):
         self.kind = kind
@@ -137,8 +149,18 @@ struct ArgsError(Copyable, Movable, Writable):
             writer.write("--params needs a file")
         elif self.kind == ArgsError.DUPLICATE_PARAMS:
             writer.write("--params given twice")
-        else:
+        elif self.kind == ArgsError.MISSING_PARAMS:
             writer.write("--params <file> is required")
+        elif self.kind == ArgsError.MISSING_RELEASE_DIR:
+            writer.write("--release needs a directory")
+        elif self.kind == ArgsError.DUPLICATE_RELEASE:
+            writer.write("--release given twice")
+        elif self.kind == ArgsError.MISSING_ACCOUNT:
+            writer.write("--run-as needs an account")
+        elif self.kind == ArgsError.DUPLICATE_RUN_AS:
+            writer.write("--run-as given twice")
+        else:
+            writer.write("--run-as <account> needs `-- <program> [<args>...]` after it")
 
 
 struct Invocation(Copyable, Movable):
@@ -189,3 +211,85 @@ struct Invocation(Copyable, Movable):
         if not params:
             raise ArgsError(ArgsError.MISSING_PARAMS)
         return Invocation(step, artifact, params.value())
+
+
+struct RunAs(Copyable, Movable):
+    """The program `install-binary` runs once the binary is in place, and the
+    account it runs it as."""
+
+    var account: String
+    """The account the program runs as."""
+    var program: String
+    """The program: the first word after `--`."""
+    var args: List[String]
+    """Every word after the program, flags of the program included."""
+
+    def __init__(out self, var account: String, var program: String, var args: List[String]):
+        self.account = account^
+        self.program = program^
+        self.args = args^
+
+
+struct InstallBinary(Copyable, Movable):
+    """What `install-binary` was asked: the release whose binary to put in
+    place, and the program to run after, if any."""
+
+    var release: Optional[String]
+    """The release directory: the link `current` or a version directory.
+    Without it, the release of the binary that runs the verb."""
+    var run_as: Optional[RunAs]
+    """The program to run when the binary is in place, if any."""
+
+    def __init__(out self, var release: Optional[String], var run_as: Optional[RunAs]):
+        self.release = release^
+        self.run_as = run_as^
+
+    @staticmethod
+    def parse(args: List[String]) raises ArgsError -> InstallBinary:
+        """Parses the arguments that follow `install-binary`: optionally
+        `--release <dir>`, and optionally `--run-as <account> -- <program>
+        <args>...`. Everything after the `--` belongs to the program.
+
+        Raises `ArgsError` for a missing, repeated or incomplete flag, a
+        `--run-as` with no program after it, and any other argument.
+        """
+        var release = Optional[String]()
+        var account = Optional[String]()
+        var program = Optional[List[String]]()
+        var i = 0
+        while i < len(args):
+            var arg = args[i]
+            i += 1
+            if arg == "--release":
+                if i >= len(args):
+                    raise ArgsError(ArgsError.MISSING_RELEASE_DIR)
+                var dir = args[i]
+                i += 1
+                if release:
+                    raise ArgsError(ArgsError.DUPLICATE_RELEASE)
+                release = Optional(dir)
+            elif arg == "--run-as":
+                if i >= len(args):
+                    raise ArgsError(ArgsError.MISSING_ACCOUNT)
+                var name = args[i]
+                i += 1
+                if account:
+                    raise ArgsError(ArgsError.DUPLICATE_RUN_AS)
+                account = Optional(name)
+            elif arg == "--" and account:
+                var words = List[String]()
+                while i < len(args):
+                    words.append(args[i])
+                    i += 1
+                program = Optional(words^)
+            else:
+                raise ArgsError.unexpected(arg)
+        if not account:
+            return InstallBinary(release^, None)
+        if not program or len(program.value()) == 0:
+            raise ArgsError(ArgsError.MISSING_PROGRAM)
+        var words = program.value().copy()
+        var rest = List[String]()
+        for j in range(1, len(words)):
+            rest.append(words[j])
+        return InstallBinary(release^, Optional(RunAs(account.value(), words[0], rest^)))

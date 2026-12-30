@@ -36,14 +36,14 @@ def _run(*words: String) -> Run:
     return run_with(argv, Release("1.2.3", "0123456789ab"), _no_host)
 
 
-def _assert_run(run: Run, code: Int, out: String, err: String) raises:
-    assert_equal(run.err, err)
-    assert_equal(run.out, out)
+def _assert_run(run: Run, code: Int, stdout: String, stderr: String) raises:
+    assert_equal(run.err, stderr)
+    assert_equal(run.out, stdout)
     assert_equal(run.code, code)
 
 
 def test_capabilities_lists_no_hand_over_word() raises:
-    """`--capabilities` exits 0 and prints nothing: none of the five words an
+    """`--capabilities` exits 0 and prints nothing: none of the words an
     update hook reads to hand a node over (`handoff-socket-v1`,
     `handoff-cache-v1`, `handoff-state-dir-v1`, `handoff-service-v1`,
     `handoff-exec-v1`), and not `handover-v1`, whose behaviours this release

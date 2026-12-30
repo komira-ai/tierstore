@@ -46,9 +46,10 @@ def test_the_memory_is_the_mem_total_of_the_meminfo_text() raises:
 def test_the_host_is_read_from_the_files_it_is_given() raises:
     """The host has the memory of its meminfo file, the accounts of its passwd
     and group files, and the first directory of the state directory the
-    service manager names (systemd separates several with `:`). Catches: a
-    check that resolves `fs.owner` against no accounts, or that takes a
-    state directory list for one path."""
+    service manager names (systemd separates several with `:`), and none
+    when that first one is empty or relative. Catches: a check that resolves
+    `fs.owner` against no accounts, that takes a state directory list for one
+    path, or that puts the hand-over socket under a relative directory."""
     var dir = _dir("read")
     var files = HostFiles(String(dir, "/meminfo"), String(dir, "/passwd"), String(dir, "/group"))
     _write(files.meminfo, "MemTotal: 8 kB\n")
@@ -60,6 +61,8 @@ def test_the_host_is_read_from_the_files_it_is_given() raises:
     assert_equal(host.users.id_of("tierstore").value(), UInt32(991))
     assert_equal(host.groups.id_of("tierstore").value(), UInt32(992))
     assert_false(host.users.id_of("root"))
+    assert_equal(host_from(files, "relative/dir:/var/lib/tierstore").state_dir, "")
+    assert_equal(host_from(files, ":/var/lib/tierstore").state_dir, "")
 
 
 def test_a_host_whose_files_cannot_be_read_knows_nothing() raises:
@@ -72,7 +75,10 @@ def test_a_host_whose_files_cannot_be_read_knows_nothing() raises:
     assert_equal(host.memory_bytes, UInt64(0))
     assert_equal(host.state_dir, "")
     assert_false(host.users.id_of("tierstore"))
-    assert_true(HostFiles.system().meminfo.startswith("/"))
+    var system = HostFiles.system()
+    assert_equal(system.meminfo, "/proc/meminfo")
+    assert_equal(system.passwd, "/etc/passwd")
+    assert_equal(system.group, "/etc/group")
 
 
 def main() raises:
