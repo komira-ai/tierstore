@@ -17,6 +17,10 @@
 #    binds them after it has opened everything else: a client that connects
 #    finds the service whole.
 #
+# It keeps the SHA-256 of the bytes of the node file it read, which the page
+# of `/metricz` it makes (`metricz`, metricz.mojo) carries in
+# `tierstore_config_info`, with `server.slot` in `tierstore_build_info`.
+#
 # A step that fails stops the start, and what the steps before it made is
 # dropped with it (the runtime's threads end, the mapping is unmapped).
 #
@@ -52,6 +56,7 @@ from tierstore_config import HostFacts, RunFlags, Settings, load_checked
 from .drain import DRAIN_ENDED, DRAIN_SETTLE, Admitted, Drained, DrainRun, RequestGate
 from .io_lane import IoLane
 from .listeners import Listeners
+from .metricz import BuildInfo, Metricz, MetriczBlocks, config_sha256
 from .sizes import READ_BUFFER_BYTES, LaneSizes, lane_sizes
 
 comptime DRAIN_WAIT_SLICE_NS: Int64 = 10_000_000
@@ -82,6 +87,7 @@ struct Service[T: StealableTask, J: BlockingJob](Movable):
     var _gate: RequestGate
     var _lb_wait_ms: UInt64
     var _deadline_ms: UInt64
+    var _config_sha256: String
     var _drain: Optional[DrainRun]
     var _shut_down: Bool
     """Whether the end of the drain has shut the runtime down: it does so
@@ -97,6 +103,7 @@ struct Service[T: StealableTask, J: BlockingJob](Movable):
         var listeners: Listeners,
         lb_wait_ms: UInt64,
         deadline_ms: UInt64,
+        var config_digest: String,
     ):
         self._runtime = runtime^
         self._settings = settings^
@@ -107,12 +114,27 @@ struct Service[T: StealableTask, J: BlockingJob](Movable):
         self._gate = RequestGate()
         self._lb_wait_ms = lb_wait_ms
         self._deadline_ms = deadline_ms
+        self._config_sha256 = config_digest^
         self._drain = None
         self._shut_down = False
 
     def settings(self) -> Settings:
         """The settings of the node file the service was started from."""
         return self._settings.copy()
+
+    def config_sha256(self) -> String:
+        """The SHA-256 of the bytes of the node file the start read, as 64
+        lower-case hex digits."""
+        return self._config_sha256.copy()
+
+    def metricz(self, build: BuildInfo, blocks: MetriczBlocks) raises -> Metricz:
+        """A page of `/metricz` of this service: the blocks `blocks`, the
+        build gauge of `build` with `server.slot` when the file gives it, and
+        the digest of the node file."""
+        var slot = Optional[UInt64]()
+        if self._settings.has("server.slot"):
+            slot = Optional[UInt64](self._settings.number("server.slot"))
+        return Metricz(blocks, build, slot, self._config_sha256)
 
     def sizes(self) -> LaneSizes:
         """The sizes of the lanes and pools, set at start."""
@@ -240,4 +262,5 @@ def start_service[
         listeners^,
         settings.number("server.drain_lb_wait"),
         settings.number("server.drain_deadline"),
+        config_sha256(loaded.text),
     )

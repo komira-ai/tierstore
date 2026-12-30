@@ -1,7 +1,8 @@
 # tierstore_service
 
-The service of the Mojo tierstore (`docs/design/mojo-tierstore.md`, section 3 and step T4 of section 6.2): its start
-from a node file, the sizes of its lanes and pools, its I/O lane, the listeners of its S3 front, and its drain. It
+The service of the Mojo tierstore (`docs/design/mojo-tierstore.md`, section 3 and steps T4 and T16 of section 6.2): its
+start from a node file, the sizes of its lanes and pools, its I/O lane, the listeners of its S3 front, its drain, and
+the page of `/metricz`. It
 serves no request of its own: the S3 front (tierstore_front, step T5) serves its sockets and counts its requests
 through its `RequestGate`. `Service.settings()` gives the settings of the node file it was started from.
 
@@ -35,6 +36,20 @@ through its `RequestGate`. `Service.settings()` gives the settings of the node f
   closes them with `Service.close_listeners` once its threads have ended. The front takes no connection after the
   settle, so a connection queued then is still reset when it closes them: the Rust release's door, which accepts
   and serves those first, is not ported.
+
+- `/metricz`: `Service.metricz(build, blocks)` makes the page of the metric families (`Metricz`), the families of
+  crates/tierstore/docs/metrics.md that this release serves, held to that page by `tests/test_metricz.mojo` as the
+  Rust release's `server/metrics_page_tests.rs` holds its own. The families come in blocks (`MetriczBlocks`), one
+  for each part of the service: the cache, its upstream connections, the mount provider, the mount, the outbox, the
+  late requests of a drain, the bounds of the front's bodies, the resources, the hand-off, the blocking calls and
+  the heap. A page holds only the blocks it is made with, as the Rust release renders the block of a source only
+  when the process has it; the step that ports a part turns its block on and counts into its families
+  (`Metricz.inc`, `set`, `observe`; a family the page does not have is refused by name). Every page ends with
+  `tierstore_build_info` (the `BuildInfo` given, and `server.slot` when the file gives it) and
+  `tierstore_config_info` (`config_sha256` of the bytes of the node file the start read), with the labels the Rust
+  release writes and its update hook reads back. The families of the parts this release does not serve (the hot
+  and cold tiers of a storage node with the requests of their stores, and the OCI front) are in no block. A page is
+  a value its holder counts into and renders from one thread.
 
 A service started from a node file (the helpers of `tierstore_service.testing` write one with its key files under
 `$TEST_TMPDIR`): a job on its I/O lane, a buffer of its read pool, and its drain while a request runs:
@@ -132,4 +147,22 @@ var configured = List[String]()
 configured.append("192.0.2.10:9000")
 configured.append("[0:0:0:0:0:0:0:1]:9001")
 assert_equal(", ".join(bind_set(configured)), "192.0.2.10:9000, [0:0:0:0:0:0:0:1]:9001, 127.0.0.1:9000, 127.0.0.1:9001")
+```
+
+The page of `/metricz` with the cache's block on, a count into it, and the build and config gauges every page ends
+with:
+
+<!-- mojo-hidden from std.testing import assert_true -->
+```mojo
+from tierstore_service import BuildInfo, Metricz, MetriczBlocks, config_sha256
+
+var blocks = MetriczBlocks.none()
+blocks.cache = True
+var page = Metricz(blocks, BuildInfo("1.2.3", "0123456789ab"), None, config_sha256("[server]\n"))
+page.inc("tierstore_cache_hits_total", List[String](), 2)
+var text = page.render()
+assert_true("# TYPE tierstore_cache_hits_total counter\ntierstore_cache_hits_total 2\n" in text)
+assert_true('tierstore_cache_fill_failures_total{reason="aborted"} 0\n' in text)  # a fixed label: every series
+assert_true('tierstore_build_info{version="1.2.3",commit="0123456789ab"} 1\n' in text)
+assert_true("tierstore_config_info{sha256=\"0280a291e08088521c5132793496c4ebaffabd2237bd0b7eb1cd689525e30d16\"} 1\n" in text)
 ```

@@ -2,14 +2,14 @@
 # test_load_checked.mojo: `load_checked`, the load and the checks of
 # `--check-config` for a start: the file it reads, the line it raises for
 # each kind of refusal (the line `check_config_run` prints after
-# `tierstore: `), and the notes of a file it keeps.
+# `tierstore: `), and the notes and the text of a file it keeps.
 # =============================================================================
 
 from std.os import getenv, makedirs, stat
 from std.testing import assert_equal, assert_true
 
 from libc.at_calls import at_cwd, fchmodat
-from tierstore_config import HostFacts, RunFlags, load_checked
+from tierstore_config import HostFacts, Loaded, RunFlags, load_checked
 
 comptime GIB: UInt64 = 1 << 30
 
@@ -88,6 +88,20 @@ def test_a_file_that_loads_and_passes_the_checks_keeps_its_notes() raises:
     )
 
 
+def test_a_start_keeps_the_text_of_the_file_it_read() raises:
+    """`load_checked` keeps the text it read, byte for byte, for the digest
+    `/metricz` carries; `load_config` keeps none. Catches the text of another
+    read, or none kept."""
+    var file = _node("lc-text", "max_blocking_threads = 20\n")
+    var text = String()
+    with open(file, "r") as f:
+        text = f.read()
+    var loaded = load_checked(file, _host(file), RunFlags.none())
+    assert_equal(loaded.text, text)
+    assert_true("max_blocking_threads = 20\n" in loaded.text)
+    assert_equal(Loaded().text, "")
+
+
 def test_a_file_that_cannot_be_read_is_refused_with_its_path() raises:
     """Catches a missing file taken as an empty one."""
     var tmp = getenv("TEST_TMPDIR", "")
@@ -123,6 +137,7 @@ def test_a_file_the_checks_after_the_load_refuse_is_refused() raises:
 
 def main() raises:
     test_a_file_that_loads_and_passes_the_checks_keeps_its_notes()
+    test_a_start_keeps_the_text_of_the_file_it_read()
     test_a_file_that_cannot_be_read_is_refused_with_its_path()
     test_a_file_the_load_refuses_is_refused_with_its_path_and_key()
     test_a_file_the_checks_after_the_load_refuse_is_refused()

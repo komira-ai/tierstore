@@ -24,6 +24,7 @@ from tierstore_front.testing import (
     Client,
     MemoryUpstream,
     element_of,
+    fixture_build,
     memory_endpoint,
     memory_upstreams,
     status_of,
@@ -44,7 +45,11 @@ def _start_refusal(name: String, server: String, cache: String, upstreams: Int) 
     var said = String("started")
     try:
         var front = start_front(
-            service, memory_upstreams(memory_endpoint(SharedInMemoryConditionalStore()), upstreams), FixedClock(NOW), host
+            service,
+            memory_upstreams(memory_endpoint(SharedInMemoryConditionalStore()), upstreams),
+            FixedClock(NOW),
+            host,
+            fixture_build(),
         )
         _ = front^.stop(service)
     except e:
@@ -94,7 +99,7 @@ def test_the_keys_the_front_does_not_serve_are_named_in_its_notes() raises:
     var port = port_of(service.addresses()[0])
     var mem = SharedInMemoryConditionalStore()
     _ = mem.put(Path.parse("data/kept"), bytes_of(3))
-    var front = start_front(service, memory_upstreams(memory_endpoint(mem), 1), FixedClock(NOW), host)
+    var front = start_front(service, memory_upstreams(memory_endpoint(mem), 1), FixedClock(NOW), host, fixture_build())
     var notes = front.notes()
     assert_equal(len(notes), 1)
     assert_equal(
@@ -179,7 +184,9 @@ def test_the_front_runs_a_thread_for_each_worker_and_each_answers() raises:
     var service = start_service[RequestTask, HeldJob](file, host, RunFlags.none())
     var port = port_of(service.addresses()[0])
     assert_equal(front_threads(service), 2)
-    var front = start_front(service, memory_upstreams(memory_endpoint(mem), front_threads(service)), FixedClock(NOW), host)
+    var front = start_front(
+        service, memory_upstreams(memory_endpoint(mem), front_threads(service)), FixedClock(NOW), host, fixture_build()
+    )
     assert_equal(front.threads(), 2)
     var client = Client(port)
     for i in range(8):
@@ -200,7 +207,9 @@ def test_the_front_ends_with_the_drain_and_closes_its_sockets() raises:
     var host = node_host(file)
     var service = start_service[RequestTask, HeldJob](file, host, RunFlags.none())
     var port = port_of(service.addresses()[0])
-    var front = start_front(service, memory_upstreams(memory_endpoint(mem), 1), FixedClock(NOW), host)
+    var front = start_front(
+        service, memory_upstreams(memory_endpoint(mem), 1), FixedClock(NOW), host, fixture_build()
+    )
     var client = Client(port)
     assert_equal(status_of(client.send("PUT", "/build-cas/data/a", body="a")), "200 OK")
     service.begin_drain(0)
@@ -245,7 +254,9 @@ def test_a_request_in_the_handler_holds_the_drain_until_it_is_answered() raises:
     var service = start_service[RequestTask, HeldJob](file, host, RunFlags.none())
     var port = port_of(service.addresses()[0])
     var gate = service.gate()
-    var front = start_front(service, memory_upstreams(memory_endpoint(mem), 1), FixedClock(NOW), host)
+    var front = start_front(
+        service, memory_upstreams(memory_endpoint(mem), 1), FixedClock(NOW), host, fixture_build()
+    )
     var client = Client(port)
     var request = client.wire("PUT", "/build-cas/data/held", body="abc")
     var held = client.begin(request, len(request) - 2)  # the head and the first byte of the body
