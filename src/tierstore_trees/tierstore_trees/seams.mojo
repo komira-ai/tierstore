@@ -15,7 +15,7 @@
 #     hands the other to the put.
 # =============================================================================
 
-from std.io import FileDescriptor
+from std.io import RawFileDescriptor
 from std.memory import ArcPointer
 from std.time import sleep
 
@@ -130,22 +130,22 @@ struct SystemSpeaker(Speaker):
     """Prints each line as it comes, to the process's stdout and stderr, or
     to the two descriptors it is given."""
 
-    var stdout: FileDescriptor
-    var stderr: FileDescriptor
+    var stdout: RawFileDescriptor
+    var stderr: RawFileDescriptor
 
     def __init__(out self):
-        self.stdout = FileDescriptor(1)
-        self.stderr = FileDescriptor(2)
+        self.stdout = RawFileDescriptor(1)
+        self.stderr = RawFileDescriptor(2)
 
-    def __init__(out self, stdout: FileDescriptor, stderr: FileDescriptor):
+    def __init__(out self, stdout: RawFileDescriptor, stderr: RawFileDescriptor):
         self.stdout = stdout
         self.stderr = stderr
 
     def print_out(mut self, line: String):
-        print(line, file=self.stdout, flush=True)
+        self.stdout.write_string(String(line, "\n"))
 
     def print_err(mut self, line: String):
-        print(line, file=self.stderr, flush=True)
+        self.stderr.write_string(String(line, "\n"))
 
 
 struct _Lines(Movable):

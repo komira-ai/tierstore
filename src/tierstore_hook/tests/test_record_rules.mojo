@@ -100,8 +100,8 @@ def _text(record: Record) -> String:
 
 
 def _without_reload(text: String) raises -> String:
-    var start = text.find('  "reload": {\n')
-    var close = text.find("\n  },\n", start)
+    var start = text.find('  "reload": {\n').or_else(-1)
+    var close = text.find("\n  },\n", start).or_else(-1)
     assert_true(start >= 0 and close > start, "the text has a reload block")
     return String(text[byte=0:start], text[byte = close + 6 :])
 
@@ -141,13 +141,13 @@ def test_an_absent_optional_key_is_left_out() raises:
     assert_equal(text, '{\n  "kind": "single",\n  "markers": [],\n  "schema": 1,\n  "updating": false\n}\n')
     assert_equal(_decoded(text), idle)
     var live = _text(Record.idle(Optional(Instance.B)))
-    assert_true(live.find('"live": "b"') >= 0)
-    assert_equal(live.find("next"), -1)
-    assert_equal(live.find("mode"), -1)
+    assert_true(live.find('"live": "b"').or_else(-1) >= 0)
+    assert_equal(live.find("next").or_else(-1), -1)
+    assert_equal(live.find("mode").or_else(-1), -1)
     var restart = _updating()
     restart.mode = Mode.RESTART
     var restart_text = _text(restart)
-    assert_true(restart_text.find('"mode": "restart"') >= 0)
+    assert_true(restart_text.find('"mode": "restart"').or_else(-1) >= 0)
     assert_equal(_decoded(restart_text), restart)
 
 
@@ -306,7 +306,7 @@ def test_a_key_given_twice_or_of_the_wrong_type_inside_reload_is_refused() raise
     for reload in bad:
         assert_equal(_refusal(_bytes_of(String(head, reload, "}"))).kind, RecordError.CORRUPT, reload)
     var good = _decoded(String(head, '{"guard":true,"tree_list_ram_bytes":', cap, "}}"))
-    assert_true(good.reload.value().guard)
+    assert_true(good.reload.value().`guard`)
     var read = good.reload.value().tree_list_ram_bytes.value().copy()
     assert_equal(read.from_bytes, 1)
     assert_equal(read.to_bytes, 2)
@@ -323,7 +323,7 @@ def test_a_string_is_escaped_as_the_rust_release_escapes_it() raises:
     var record = _updating()
     record.to = String('/r/a"b\\c\ndé')
     var text = _text(record)
-    assert_true(text.find('"to": "/r/a\\"b\\\\c\\ndé"') >= 0, text)
+    assert_true(text.find('"to": "/r/a\\"b\\\\c\\ndé"').or_else(-1) >= 0, text)
     assert_equal(_decoded(text), record)
 
 
@@ -441,15 +441,15 @@ def test_the_fs_keys_are_additive_and_read_back() raises:
     read across."""
     var record = _updating_with_fs()
     var text = _text(record)
-    assert_true(text.find('"fs_live": "a"') >= 0, text)
-    assert_true(text.find('"fs_next": "b"') >= 0, text)
-    assert_true(text.find('"schema": 1') >= 0, text)
+    assert_true(text.find('"fs_live": "a"').or_else(-1) >= 0, text)
+    assert_true(text.find('"fs_next": "b"').or_else(-1) >= 0, text)
+    assert_true(text.find('"schema": 1').or_else(-1) >= 0, text)
     assert_equal(_decoded(text), record)
     var without = _text(_updating())
-    assert_equal(without.find("fs_"), -1)
+    assert_equal(without.find("fs_").or_else(-1), -1)
     var old = _decoded(without)
     assert_false(Bool(old.fs_live) or Bool(old.fs_next))
-    assert_equal(_text(_rest()).find("fs_"), -1)
+    assert_equal(_text(_rest()).find("fs_").or_else(-1), -1)
 
 
 def test_the_fs_keys_hold_to_their_rules() raises:
@@ -490,10 +490,10 @@ def test_fs_switch_is_written_only_when_set_and_reads_back() raises:
     switched. Catches: a new key that changes the bytes of every record, which
     the previous release's hook would then read."""
     var text = _text(_updating())
-    assert_equal(text.find("fs_switch"), -1)
+    assert_equal(text.find("fs_switch").or_else(-1), -1)
     assert_false(_decoded(text).fs_switch)
     var switched = _text(_switched())
-    assert_true(switched.find('"fs_switch": true') >= 0, switched)
+    assert_true(switched.find('"fs_switch": true').or_else(-1) >= 0, switched)
     assert_equal(_decoded(switched), _switched())
 
 
@@ -553,7 +553,7 @@ def test_reload_is_written_and_reads_back() raises:
     records.append(no_mount^)
     for record in records:
         var text = _text(record)
-        assert_equal(text.find("mount"), -1, text)
+        assert_equal(text.find("mount").or_else(-1), -1, text)
         assert_equal(_decoded(text), record)
     var empty = _decoded('{"schema":1,"kind":"single","updating":false,"markers":[],"reload":{}}')
     assert_true(empty.reload.value() == Reload())
@@ -565,7 +565,7 @@ def test_reload_is_additive_both_ways() raises:
     is the same record without it. Catches: a reload key written when it is not
     set, which would change the bytes of every record."""
     var text = _text(_updating())
-    assert_equal(text.find("reload"), -1)
+    assert_equal(text.find("reload").or_else(-1), -1)
     assert_false(Bool(_decoded(text).reload))
     var expected = _reloading()
     expected.reload = None
@@ -741,7 +741,7 @@ def test_nothing_to_roll_back_says_so_for_an_update_never_recorded() raises:
     assert_false(Bool(in_flight.nothing_to_roll_back(params)))
     assert_false(Bool(in_flight.nothing_to_roll_back_over(params, False)))
     var told = in_flight.nothing_to_roll_back_over(params, True).value()
-    assert_true(told.find("the record is committed, and still in flight, on the last update (") >= 0, told)
+    assert_true(told.find("the record is committed, and still in flight, on the last update (").or_else(-1) >= 0, told)
     var unversioned = finished.copy()
     unversioned.version = None
     assert_true(unversioned.nothing_to_roll_back(params).value().endswith(String(_release("0.5.0"), " of no version)")))
@@ -805,7 +805,7 @@ def test_a_stale_update_the_params_do_not_roll_back_is_kept_with_the_reason() ra
     )
     var none = _updating().stale(_params("0.6.0", None, False))
     assert_equal(none.kind, Stale.KEPT)
-    assert_true(none.why.find("and the params name no release as the release the host runs") >= 0, none.why)
+    assert_true(none.why.find("and the params name no release as the release the host runs").or_else(-1) >= 0, none.why)
 
 
 def test_a_record_a_force_ended_is_set_aside_by_prepare_rollback_and_the_boot_step_alone() raises:

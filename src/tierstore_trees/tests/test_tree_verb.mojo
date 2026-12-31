@@ -12,7 +12,7 @@
 # =============================================================================
 
 from std.collections import Optional
-from std.io import FileDescriptor
+from std.io import RawFileDescriptor
 from std.pathlib import Path
 from std.testing import assert_equal, assert_false, assert_true
 
@@ -335,7 +335,7 @@ def test_the_systems_clock_dice_and_output_answer() raises:
     var err_path = String(dir, "/stderr.txt")
     with open(out_path, "w") as out_file:
         with open(err_path, "w") as err_file:
-            var speaker = SystemSpeaker(FileDescriptor(out_file), FileDescriptor(err_file))
+            var speaker = SystemSpeaker(RawFileDescriptor(out_file), RawFileDescriptor(err_file))
             speaker.print_out("an id")
             speaker.print_err("a report")
             speaker.print_out("another id")

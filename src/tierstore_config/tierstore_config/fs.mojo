@@ -329,7 +329,7 @@ def _volume(key: String, path: String) raises -> UInt64:
     """The device of `path`, or of its nearest ancestor that is there."""
     var at = path
     while not exists(at) and at != "/":
-        var cut = at.rfind("/")
+        var cut = at.rfind("/").or_else(-1)
         at = String(at[byte=0:cut]) if cut > 0 else String("/")
     try:
         return UInt64(stat(at).st_dev)

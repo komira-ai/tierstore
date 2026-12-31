@@ -84,7 +84,7 @@ def _private_namespace() raises -> String:
     except e:
         return "the mounts of the new namespace could not be made private: " + String(e)
     var table = _read("/proc/self/mountinfo")
-    if table.find(" shared:") >= 0 or table.find(" master:") >= 0:
+    if table.find(" shared:").or_else(-1) >= 0 or table.find(" master:").or_else(-1) >= 0:
         return "a mount of the new namespace is still shared or a slave"
     return ""
 
@@ -175,8 +175,8 @@ def test_the_namespace_made_for_the_bind_is_its_own_and_private() raises:
     assert_false(after == before, "a new mount namespace")
     assert_equal(readlink("/proc/self/ns/mnt"), after, "the main thread, whose table /proc/self reads")
     var table = _read("/proc/self/mountinfo")
-    assert_equal(table.find(" shared:"), -1)
-    assert_equal(table.find(" master:"), -1)
+    assert_equal(table.find(" shared:").or_else(-1), -1)
+    assert_equal(table.find(" master:").or_else(-1), -1)
 
 
 def main() raises:

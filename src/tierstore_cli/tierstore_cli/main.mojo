@@ -22,7 +22,7 @@
 # version and commit of the build, and the reader of this host.
 # =============================================================================
 
-from std.io import FileDescriptor
+from std.sys import stderr, stdout
 
 from tierstore_config import HostFacts, check_config_run
 from tierstore_hook.install_binary import run_install_binary
@@ -93,7 +93,7 @@ def tierstore_main(argv: List[String], release: Release, host_of: def () thin ->
     answers the exit status."""
     var run = run_with(argv, release, host_of)
     if run.out.byte_length() > 0:
-        print(run.out, end="", file=FileDescriptor(1), flush=True)
+        print(run.out, end="", file=stdout, flush=True)
     if run.err.byte_length() > 0:
-        print(run.err, end="", file=FileDescriptor(2), flush=True)
+        print(run.err, end="", file=stderr, flush=True)
     return run.code

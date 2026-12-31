@@ -48,7 +48,7 @@
 # =============================================================================
 
 from std.collections import Dict
-from std.io import FileDescriptor
+from std.io import RawFileDescriptor
 
 from tierstore_cache import (
     FlatKind,
@@ -774,7 +774,7 @@ struct TreeCore[P: PackSpans, T: Ticks](Movable):
         try:
             with open(handle.path, "r") as file:
                 _ = file.seek(Int(handle.base + offset), 0)
-                var reader = FileDescriptor(file)
+                var reader = RawFileDescriptor(file)
                 while got < want:
                     var n = Int(reader.read_bytes(dst[got:want]))
                     if n == 0:

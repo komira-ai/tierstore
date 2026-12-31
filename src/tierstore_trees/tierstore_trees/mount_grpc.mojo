@@ -87,7 +87,7 @@ def _call[
 
 def _after(text: String, marker: String) -> String:
     """What follows the first `marker` in `text`, or nothing."""
-    var at = text.find(marker)
+    var at = text.find(marker).or_else(-1)
     if at < 0:
         return String()
     return String(text[byte = at + marker.byte_length() :])
@@ -97,7 +97,7 @@ def fault_of(method: String, error: String, bound_ms: UInt64) -> Fault:
     """The fault a failed call of `method` (bound `bound_ms`) with the
     komira error text `error` is."""
     if "[grpc:" in error:
-        var anchor = String(error[byte = error.find("[grpc:") :])
+        var anchor = String(error[byte = error.find("[grpc:").or_else(-1) :])
         return Fault.answered(parse_grpc_status_code(error), _after(anchor, "] "))
     if "unix_connect('" in error:
         var cause = _after(error, "'): ")

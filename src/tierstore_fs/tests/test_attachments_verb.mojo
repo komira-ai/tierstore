@@ -357,10 +357,10 @@ def test_attachments_of_arguments_or_a_file_that_is_wrong_is_status_two() raises
 def _section(text: String, title: String) raises -> String:
     """The text block of the section `## <title>` of the command reference."""
     var heading = String("\n## ", title, "\n\n```text\n")
-    var at = text.find(heading)
+    var at = text.find(heading).or_else(-1)
     assert_true(at >= 0, String("the command reference has no section ", title))
     var start = at + heading.byte_length()
-    var end = text.find("```\n", start)
+    var end = text.find("```\n", start).or_else(-1)
     assert_true(end > start, String("the section ", title, " is not closed"))
     return String(text[byte=start:end])
 

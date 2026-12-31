@@ -153,16 +153,16 @@ def _keys(answer: String) -> String:
     var out = String()
     var at = 0
     while True:
-        var k = b.find("<Key>", at)
-        var p = b.find("<CommonPrefixes><Prefix>", at)
+        var k = b.find("<Key>", at).or_else(-1)
+        var p = b.find("<CommonPrefixes><Prefix>", at).or_else(-1)
         if k < 0 and p < 0:
             return out^
         if k >= 0 and (p < 0 or k < p):
-            var end = b.find("</Key>", k)
+            var end = b.find("</Key>", k).or_else(-1)
             out += String(b[byte = k + 5 : end]) + "\n"
             at = end
         else:
-            var end = b.find("</Prefix>", p)
+            var end = b.find("</Prefix>", p).or_else(-1)
             out += "prefix " + String(b[byte = p + 24 : end]) + "\n"
             at = end
 

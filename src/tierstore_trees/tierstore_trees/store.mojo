@@ -26,7 +26,7 @@
 
 from std.collections import Optional
 from std.builtin.swap import swap
-from std.io import FileDescriptor
+from std.io import RawFileDescriptor
 
 from crypto import Sha256
 from objectstore.refined_store import ChunkSource
@@ -106,7 +106,7 @@ trait ObjectReader(Deinitable, Movable):
 def store_status(said: String) -> Int:
     """The HTTP status a refusal names (` status=<n>`), 0 when it names
     none."""
-    var at = said.find(" status=")
+    var at = said.find(" status=").or_else(-1)
     if at < 0:
         return 0
     var status = 0
@@ -120,10 +120,10 @@ def store_status(said: String) -> Int:
 
 def _kind(said: String) -> String:
     """The kind inside the first `StoreError[...]`, empty for none."""
-    var at = said.find("StoreError[")
+    var at = said.find("StoreError[").or_else(-1)
     if at < 0:
         return String()
-    var end = said.find("]", at)
+    var end = said.find("]", at).or_else(-1)
     if end < 0:
         return String()
     return String(said[byte = at + 11 : end])
@@ -153,7 +153,7 @@ def answer_text(said: String) -> String:
     var kind = _kind(said)
     if kind.byte_length() == 0:
         return said
-    var rest = String(said[byte = said.find("]") + 1 :])
+    var rest = String(said[byte = said.find("]").or_else(-1) + 1 :])
     return String(rest.lstrip())
 
 
@@ -246,7 +246,7 @@ struct Body(ChunkSource, Movable):
                 self._file = Sha256()
                 self._left = self._files[self._next].size
             var disk = self._disk(self._next)
-            var reader = FileDescriptor(self._open.value())
+            var reader = RawFileDescriptor(self._open.value())
             # Once the file's bytes are read, one more byte is asked for: a
             # file that has more has grown since the walk.
             var want = Int(min(UInt64(len(dst)), self._left)) if self._left > 0 else 1

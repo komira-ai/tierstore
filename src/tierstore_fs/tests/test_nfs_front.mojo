@@ -325,7 +325,7 @@ def test_a_start_serves_then_mounts_and_a_stop_unmounts_while_still_serving() ra
     assert_equal(len(calls), 2)
     assert_equal(calls[0], "/sbin/mount")
     assert_true(calls[1].startswith("/sbin/mount_nfs -o "))
-    assert_true(calls[1].find(String(",port=", port, ",mountport=", port, " 127.0.0.1:/ ", settings.mountpoint)) >= 0)
+    assert_true(calls[1].find(String(",port=", port, ",mountport=", port, " 127.0.0.1:/ ", settings.mountpoint)).or_else(-1) >= 0)
     assert_equal(mounted_from(settings.runtime_dir).value(), String("127.0.0.1:", port))
     assert_true(answers_null(port))
     runner.answer("/sbin/mount", True, stdout=String("127.0.0.1:/ on ", settings.mountpoint, " (nfs, read-only)\n"))

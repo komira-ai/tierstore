@@ -41,8 +41,9 @@
 # =============================================================================
 
 from std.collections import Optional
-from std.io import FileDescriptor
+from std.io import BorrowedFileDescriptor
 from std.memory import ArcPointer
+from std.sys import stderr, stdout
 
 from libc.at_calls import at_cwd, unlinkat
 from libc.dir_walk import DirEntry, list_dir
@@ -114,12 +115,12 @@ trait Nicer(Deinitable, Movable):
 struct SystemOut(GcOut):
     """Prints each line as it comes, to the process's stdout and stderr."""
 
-    var stdout: FileDescriptor
-    var stderr: FileDescriptor
+    var stdout: BorrowedFileDescriptor[ImmStaticOrigin]
+    var stderr: BorrowedFileDescriptor[ImmStaticOrigin]
 
     def __init__(out self):
-        self.stdout = FileDescriptor(1)
-        self.stderr = FileDescriptor(2)
+        self.stdout = stdout
+        self.stderr = stderr
 
     def out_line(mut self, line: String) raises:
         print(line, file=self.stdout, flush=True)
@@ -278,7 +279,7 @@ struct Tally(Copyable, Movable):
 def _why(text: String) -> String:
     """What komira's text of a failed call says of the failure, without the
     call: `EACCES (errno 13)` of `lstat('x'): EACCES (errno 13)`."""
-    var at = text.rfind(": ")
+    var at = text.rfind(": ").or_else(-1)
     if at < 0:
         return text
     return String(text[byte = at + 2 :])

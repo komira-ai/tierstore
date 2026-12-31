@@ -19,7 +19,7 @@ def _chmod_600(path: String) raises:
     var p = path
     # SAFETY: `p` owns the NUL-terminated path and lives past this
     # synchronous call; chmod(2) keeps no pointer to it.
-    var rc = external_call["chmod", Int32](p.as_c_string_slice().unsafe_ptr(), UInt32(0o600))
+    var rc = external_call["chmod", Int32](p.as_c_string_span().ptr(), UInt32(0o600))
     assert_equal(Int(rc), 0, String("chmod 0600 of ", path))
 
 
@@ -380,8 +380,8 @@ def test_the_shape_of_the_file() raises:
     var text = String()
     with open(file, "r") as f:
         text = f.read()
-    var cut = text.find("[local_cache]")
-    var at = text.find("[server]")
+    var cut = text.find("[local_cache]").or_else(-1)
+    var at = text.find("[server]").or_else(-1)
     _write(file, String(text[byte=0:at], text[byte=cut:]))
     var run = _check(file, _host(dir))
     assert_equal(run.stderr, String("tierstore: config file ", file, ": server: missing field `server`\n"))
@@ -389,7 +389,7 @@ def test_the_shape_of_the_file() raises:
     file = _node(cold, "", "")
     with open(file, "r") as f:
         text = f.read()
-    _write(file, String(text[byte=0:text.find("[cold_store]")], text[byte=text.find("[[policy]]"):]))
+    _write(file, String(text[byte=0:text.find("[cold_store]").or_else(-1)], text[byte=text.find("[[policy]]").or_else(-1):]))
     run = _check(file, _host(cold))
     assert_equal(
         run.stderr,
@@ -399,7 +399,7 @@ def test_the_shape_of_the_file() raises:
     file = _node(alone, "", "")
     with open(file, "r") as f:
         text = f.read()
-    _write(file, String(text[byte=0:text.find("[local_cache]")], text[byte=text.find("[cold_store]"):]))
+    _write(file, String(text[byte=0:text.find("[local_cache]").or_else(-1)], text[byte=text.find("[cold_store]").or_else(-1):]))
     run = _check(file, _host(alone))
     assert_equal(
         run.stderr,

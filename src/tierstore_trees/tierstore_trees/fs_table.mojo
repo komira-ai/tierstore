@@ -26,7 +26,7 @@
 # =============================================================================
 
 from std.collections import Dict
-from std.io import FileDescriptor
+from std.io import RawFileDescriptor
 
 from libc.posix_io import RawWriteFd
 from tstr_codec import TreeDigest
@@ -175,7 +175,7 @@ struct TreeTable(Movable):
         try:
             with open(self._path, "r") as file:
                 _ = file.seek(HEADER + Int(number - 1) * RECORD, 0)
-                var reader = FileDescriptor(file)
+                var reader = RawFileDescriptor(file)
                 while got < RECORD:
                     var n = Int(reader.read_bytes(Span(record)[got:RECORD]))
                     if n == 0:

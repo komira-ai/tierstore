@@ -128,7 +128,7 @@ def test_a_file_the_checks_after_the_load_refuse_is_refused() raises:
     var file = _node("lc-check", "")
     var other = _host(file)
     other.euid = other.euid + 1
-    var dir = String(file[byte = 0 : file.rfind("/")])
+    var dir = String(file[byte = 0 : file.rfind("/").or_else(-1)])
     assert_equal(
         _refusal(file, other),
         String("server.access_key_file ", dir, "/access.key: is not owned by the user the server runs as"),

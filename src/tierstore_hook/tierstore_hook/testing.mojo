@@ -501,7 +501,7 @@ struct FakeSystemd(Movable, SystemdPorts):
             return Reply(200, String(CacheMode.READ_WRITE))
         # Every release's version is its directory's name, `+` and the commit.
         var full = version_of(release)
-        var plus = full.find("+")
+        var plus = full.find("+").or_else(-1)
         return Reply(200, _gauge(String(full[byte=0:plus]), String(full[byte = plus + 1 :])))
 
     def pause_ms(mut self, ms: UInt64):

@@ -108,7 +108,7 @@ def test_komiras_words_for_a_name_or_a_target_not_utf8_name_it_not_utf8() raises
     except e:
         missing = String(e)
     assert_true(missing.startswith(String("list_dir('", root, "/none'): ")), missing)
-    assert_true(missing.find("not UTF-8") < 0, missing)
+    assert_true(missing.find("not UTF-8").or_else(-1) < 0, missing)
 
 
 def test_a_name_a_path_or_a_target_over_its_bound_is_refused() raises:

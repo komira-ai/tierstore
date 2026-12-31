@@ -77,7 +77,7 @@ def _metrics_in(text: String) -> List[String]:
     var b = text.as_bytes()
     var at = 0
     while True:
-        var start = text.find("tierstore_", at)
+        var start = text.find("tierstore_", at).or_else(-1)
         if start < 0:
             break
         var end = start
@@ -104,9 +104,9 @@ def _families(metricz: String) -> List[String]:
             if String(parts[3]) == "histogram":
                 histograms.append(String(parts[2]))
         elif text.byte_length() > 0 and not text.startswith("#"):
-            var end = text.find("{")
+            var end = text.find("{").or_else(-1)
             if end < 0:
-                end = text.find(" ")
+                end = text.find(" ").or_else(-1)
             found.append(String(text[byte=0:end]))
     var folded = List[String]()
     for name in found:
@@ -224,11 +224,11 @@ def _rows(page: String) -> List[List[String]]:
 def _kind_of(metricz: String, name: String) -> String:
     """The kind the `# TYPE` line of `name` gives, or `<none>`."""
     var head = String("\n# TYPE ", name, " ")
-    var at = metricz.find(head)
+    var at = metricz.find(head).or_else(-1)
     if at < 0:
         return "<none>"
     var rest = String(metricz[byte = at + head.byte_length() :])
-    return String(rest[byte = 0 : rest.find("\n")])
+    return String(rest[byte = 0 : rest.find("\n").or_else(-1)])
 
 
 def _samples(metricz: String, name: String) -> List[String]:
@@ -238,7 +238,7 @@ def _samples(metricz: String, name: String) -> List[String]:
     for line in metricz.split("\n"):
         var text = String(line)
         if text.startswith(name + "{"):
-            out.append(String(text[byte = name.byte_length() : text.find("} ") + 1]))
+            out.append(String(text[byte = name.byte_length() : text.find("} ").or_else(-1) + 1]))
         elif text.startswith(name + " "):
             out.append(String(""))
     return _sorted_once(out)
@@ -263,8 +263,8 @@ def _one_fixed_label(cell: String) -> List[String]:
 def _bounds_in(cell: String) -> String:
     """The bounds a labels cell gives after its `le`, up to `+Inf`, as
     `0.001,0.002,...`; empty when it gives none."""
-    var at = cell.find("`le`")
-    var end = cell.find("+Inf")
+    var at = cell.find("`le`").or_else(-1)
+    var end = cell.find("+Inf").or_else(-1)
     if at < 0 or end < 0:
         return ""
     var out = List[String]()
@@ -285,13 +285,13 @@ def _rendered_bounds(metricz: String, name: String) -> String:
         var text = String(line)
         if not text.startswith(head):
             continue
-        var le_at = text.find('le="')
+        var le_at = text.find('le="').or_else(-1)
         var series = String(text[byte=0:le_at])
         if first.byte_length() == 0:
             first = series.copy()
         if series != first:
             break
-        var value = String(text[byte = le_at + 4 : text.find('"', le_at + 4)])
+        var value = String(text[byte = le_at + 4 : text.find('"', le_at + 4).or_else(-1)])
         if value != "+Inf":
             out.append(value^)
     return String(",").join(out)
@@ -467,7 +467,7 @@ def test_the_series_with_fixed_labels_are_shown_at_zero() raises:
         assert_true(String('\ntierstore_cache_fill_failures_total{reason="', reason, '"} 0\n') in text, reason)
     assert_true('\ntierstore_request_to_start_seconds_bucket{le="+Inf"} 0\n' in text)
     assert_true("\ntierstore_request_to_start_seconds_count 0\n" in text)
-    var at = text.find("# TYPE tierstore_fs_cache_descriptors gauge\n")
+    var at = text.find("# TYPE tierstore_fs_cache_descriptors gauge\n").or_else(-1)
     assert_true(at > 0)
     assert_true(text[byte = at + String("# TYPE tierstore_fs_cache_descriptors gauge\n").byte_length() :].startswith("# HELP "))
 

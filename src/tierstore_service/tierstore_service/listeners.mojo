@@ -39,11 +39,11 @@ comptime _WILDCARD = "0.0.0.0"
 
 
 def _port_text(address: String) -> String:
-    return String(address[byte = address.rfind(":") + 1 :])
+    return String(address[byte = address.rfind(":").or_else(-1) + 1 :])
 
 
 def _host_text(address: String) -> String:
-    return String(address[byte = 0 : address.rfind(":")])
+    return String(address[byte = 0 : address.rfind(":").or_else(-1)])
 
 
 def bind_set(configured: List[String]) -> List[String]:
@@ -113,7 +113,7 @@ def _ipv6(text: String) -> Optional[SIMD[DType.uint8, 16]]:
 
 def _bind_one(address: String, backlog: Int32) raises -> TcpListener:
     var port = _number(_port_text(address), 0, 65535, 10)
-    if address.find(":") < 0 or not port:
+    if address.find(":").or_else(-1) < 0 or not port:
         raise Error("not a socket address")
     var host = _host_text(address)
     var v4 = _ipv4(host)

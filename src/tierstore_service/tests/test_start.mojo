@@ -210,7 +210,7 @@ def test_a_file_the_checks_refuse_is_refused_at_start() raises:
         _ = start_service[RequestTask, HeldJob](file, host, RunFlags.none())
     except e:
         message = String(e)
-    var dir = String(file[byte = 0 : file.rfind("/")])
+    var dir = String(file[byte = 0 : file.rfind("/").or_else(-1)])
     assert_equal(message, String("server.access_key_file ", dir, "/access.key: is not owned by the user the server runs as"))
 
 

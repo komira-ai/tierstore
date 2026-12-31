@@ -39,7 +39,7 @@
 
 from std.collections import Dict, Optional
 from std.builtin.swap import swap
-from std.io import FileDescriptor
+from std.io import RawFileDescriptor
 from std.os import lstat, stat
 
 from crypto import Sha256, sha256
@@ -341,7 +341,7 @@ def _bytes_before(a: String, b: String) -> Bool:
 
 
 def _not_utf8(said: String) -> Bool:
-    return said.find("not UTF-8") >= 0
+    return said.find("not UTF-8").or_else(-1) >= 0
 
 
 def _unread(disk: String, not_utf8: String, said: String) -> Error:
@@ -494,7 +494,7 @@ def read_file[T: Taker](disk: String, size: UInt64, mut buffer: List[UInt8], mut
     var read = UInt64(0)
     try:
         with open(disk, "r") as file:
-            var reader = FileDescriptor(file)
+            var reader = RawFileDescriptor(file)
             while True:
                 var got = Int(reader.read_bytes(Span(buffer)))
                 if got == 0:
