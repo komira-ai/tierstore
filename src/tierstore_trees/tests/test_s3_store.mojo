@@ -219,7 +219,7 @@ def _sent(name: String) raises -> List[UInt8]:
 def _head_of(sent: List[UInt8]) -> String:
     """The request line and headers of the first request in `sent`."""
     var text = String(unsafe_from_utf8=Span(sent))
-    return String(text[byte = 0 : text.find("\r\n\r\n")])
+    return String(text[byte = 0 : text.find("\r\n\r\n").or_else(-1)])
 
 
 def _header(head: String, name: String) -> String:
@@ -228,7 +228,7 @@ def _header(head: String, name: String) -> String:
     var lines = head.split("\r\n")
     for i in range(1, len(lines)):
         var line = String(lines[i])
-        var colon = line.find(":")
+        var colon = line.find(":").or_else(-1)
         if colon > 0 and String(line[byte=0:colon]).lower() == name:
             return String(String(line[byte = colon + 1 :]).strip())
     return String("")

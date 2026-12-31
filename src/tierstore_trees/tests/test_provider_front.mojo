@@ -14,6 +14,7 @@ from std.testing import assert_equal, assert_false, assert_true
 
 from connect import grpc_decode_unary, grpc_encode_unary
 from http_core.transport.grpc_emit import GRPC_KIND_UNARY, GrpcResponse
+from http_core.transport.grpc_metadata import GrpcMetadata
 from tierstore_cache import TreeStore as NodeTrees, TreesConfig
 from tierstore_cache.tree_store_testing import AllHeld
 from tierstore_trees.folder_tree import tree_from_folder
@@ -61,7 +62,7 @@ def _front(name: String, mut key: String, folder_name: String = "cas/") raises -
 
 
 def _call(mut front: Front, path: String, message: List[UInt8], content_type: String = GRPC) -> GrpcResponse:
-    return front.dispatch_grpc(path, content_type, grpc_encode_unary(Span(message)))
+    return front.dispatch_grpc(path, content_type, GrpcMetadata(), grpc_encode_unary(Span(message)))
 
 
 def _said(answer: GrpcResponse) raises -> String:
@@ -268,11 +269,11 @@ def test_a_request_that_is_not_one_grpc_message_of_the_contract_is_refused() rai
         "12 unsupported content-type",
     )
     assert_equal(_said(_call(front, String(CURRENT, "Prepare"), prepare, "application/grpc+proto")), "0 0")
-    var empty = front.dispatch_grpc(String(CURRENT, "Mount"), GRPC, List[UInt8]())
+    var empty = front.dispatch_grpc(String(CURRENT, "Mount"), GRPC, GrpcMetadata(), List[UInt8]())
     assert_equal(empty.grpc_status, UInt8(13))
     var compressed = grpc_encode_unary(Span(_source(source("js.1", 0))))
     compressed[0] = 1
-    var squeezed = front.dispatch_grpc(String(CURRENT, "Mount"), GRPC, compressed^)
+    var squeezed = front.dispatch_grpc(String(CURRENT, "Mount"), GRPC, GrpcMetadata(), compressed^)
     assert_equal(squeezed.grpc_status, UInt8(12))
     var bad = List[UInt8]()
     bad.append(0x10)
@@ -323,7 +324,9 @@ def test_the_front_has_no_streams() raises:
     var key = String()
     var front = _front("front-streams", key)
     assert_equal(front.grpc_stream_kind(String(CURRENT, "Mount")), GRPC_KIND_UNARY)
-    var stream = front.dispatch_grpc_stream(String(CURRENT, "Mount"), GRPC, GRPC_KIND_UNARY, List[UInt8]())
+    var stream = front.dispatch_grpc_stream(
+        String(CURRENT, "Mount"), GRPC, GRPC_KIND_UNARY, GrpcMetadata(), List[UInt8]()
+    )
     assert_equal(stream.grpc_status, UInt8(12))
 
 

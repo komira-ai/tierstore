@@ -301,6 +301,7 @@ from std.collections import Optional
 from std.testing import assert_equal
 
 from connect import grpc_decode_unary, grpc_encode_unary
+from http_core.transport.grpc_metadata import GrpcMetadata
 from tierstore_cache import TreeStore as NodeTrees, TreesConfig
 from tierstore_cache.tree_store_testing import AllHeld
 from tierstore_trees import (
@@ -335,17 +336,17 @@ def main() raises:
     var src = Optional[Source](Source("agent-1", "js.1", 0, 0))
     var prepare = PrepareRequest(src.copy(), key, 1, "host-1").encode()
     var prepared = front.dispatch_grpc(
-        "/jobscheduler.provider.v1.MountProvider/Prepare", "application/grpc", grpc_encode_unary(Span(prepare))
+        "/jobscheduler.provider.v1.MountProvider/Prepare", "application/grpc", GrpcMetadata(), grpc_encode_unary(Span(prepare))
     )
     assert_equal(prepared.grpc_status, 0)
     var mount = SourceRequest(src.copy()).encode()
     var mounted = front.dispatch_grpc(
-        "/tierstore.mount.v1.MountProvider/Mount", "application/grpc", grpc_encode_unary(Span(mount))
+        "/tierstore.mount.v1.MountProvider/Mount", "application/grpc", GrpcMetadata(), grpc_encode_unary(Span(mount))
     )
     var answer = MountResponse.decode(grpc_decode_unary(Span(mounted.body)))
     assert_equal(answer.path, "/run/tierstore/fs/mount-provider/6167656e742d31/6a732e31/0")
     var other = front.dispatch_grpc(
-        "/tierstore.mount.v1.MountProvider/Unmount", "application/grpc", grpc_encode_unary(Span(mount))
+        "/tierstore.mount.v1.MountProvider/Unmount", "application/grpc", GrpcMetadata(), grpc_encode_unary(Span(mount))
     )
     assert_equal(other.grpc_status, 12)
 ```

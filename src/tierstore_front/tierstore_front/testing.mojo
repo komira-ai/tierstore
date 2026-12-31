@@ -143,10 +143,10 @@ def _answer_end(got: List[UInt8], bodyless: Bool) raises -> Int:
     if end < 0:
         return -1
     var head = String(unsafe_from_utf8=Span(got)[0 : end + 2]).lower()
-    var at = head.find("\r\ncontent-length:")
+    var at = head.find("\r\ncontent-length:").or_else(-1)
     if at < 0:
         raise Error("Client: an answer without Content-Length")
-    var line_end = head.find("\r\n", at + 2)
+    var line_end = head.find("\r\n", at + 2).or_else(-1)
     var length = 0 if bodyless else Int(String(String(head[byte = at + 17 : line_end]).strip()))
     return end + 4 + length
 
@@ -278,22 +278,22 @@ def header(name: String, value: String) -> List[Header]:
 
 def status_of(answer: String) -> String:
     """The status of `answer`, as `200 OK`."""
-    return String(answer[byte = 9 : answer.find("\r\n")])
+    return String(answer[byte = 9 : answer.find("\r\n").or_else(-1)])
 
 
 def body_of(answer: String) -> String:
     """The body of `answer`."""
-    return String(answer[byte = answer.find("\r\n\r\n") + 4 :])
+    return String(answer[byte = answer.find("\r\n\r\n").or_else(-1) + 4 :])
 
 
 def header_of(answer: String, name: String) -> String:
     """The value of the header `name` (lower case) of `answer`, or `<none>`."""
-    var head = String(answer[byte = 0 : answer.find("\r\n\r\n")]).lower()
-    var at = head.find("\r\n" + name + ": ")
+    var head = String(answer[byte = 0 : answer.find("\r\n\r\n").or_else(-1)]).lower()
+    var at = head.find("\r\n" + name + ": ").or_else(-1)
     if at < 0:
         return String("<none>")
     var start = at + 4 + name.byte_length()
-    var end = head.find("\r\n", start)
+    var end = head.find("\r\n", start).or_else(-1)
     if end < 0:
         end = head.byte_length()
     return String(answer[byte=start:end])
@@ -302,8 +302,8 @@ def header_of(answer: String, name: String) -> String:
 def element_of(answer: String, name: String) -> String:
     """The text of the first element `name` of `answer`'s body, or `<none>`."""
     var b = body_of(answer)
-    var at = b.find("<" + name + ">")
+    var at = b.find("<" + name + ">").or_else(-1)
     if at < 0:
         return String("<none>")
     var start = at + name.byte_length() + 2
-    return String(b[byte = start : b.find("</" + name + ">", start)])
+    return String(b[byte = start : b.find("</" + name + ">", start).or_else(-1)])

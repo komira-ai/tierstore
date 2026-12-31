@@ -21,7 +21,7 @@ def _chmod_600(path: String) raises:
     var p = path
     # SAFETY: `p` owns the NUL-terminated path and lives past this
     # synchronous call; chmod(2) keeps no pointer to it.
-    var rc = external_call["chmod", Int32](p.as_c_string_slice().unsafe_ptr(), UInt32(0o600))
+    var rc = external_call["chmod", Int32](p.as_c_string_span().ptr(), UInt32(0o600))
     assert_equal(Int(rc), 0, String("chmod 0600 of ", path))
 
 
@@ -194,7 +194,7 @@ def test_a_key_file_must_be_the_owners_alone() raises:
     assert_equal(run.stderr, String("tierstore: server.access_key_file ", dir, "/access.key: is not owned by the user the server runs as\n"))
     var p = String(dir, "/access.key")
     # SAFETY: `p` owns the NUL-terminated path past this synchronous call.
-    var rc = external_call["chmod", Int32](p.as_c_string_slice().unsafe_ptr(), UInt32(0o640))
+    var rc = external_call["chmod", Int32](p.as_c_string_span().ptr(), UInt32(0o640))
     assert_equal(Int(rc), 0)
     run = _check(file, _host(dir))
     assert_equal(run.stderr, String("tierstore: server.access_key_file ", dir, "/access.key: others can read it; make it mode 0600\n"))

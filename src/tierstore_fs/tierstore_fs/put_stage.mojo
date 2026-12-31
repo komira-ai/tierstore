@@ -27,7 +27,7 @@
 # =============================================================================
 
 from std.collections import Optional
-from std.io import FileDescriptor
+from std.io import RawFileDescriptor
 
 from crypto import Sha256
 from libc.at_calls import OpenFlags, at_cwd, openat, unlinkat
@@ -173,7 +173,7 @@ struct StageDir(StageFiles):
         var size = UInt64(0)
         try:
             with open(path, "r") as file:
-                var reader = FileDescriptor(file)
+                var reader = RawFileDescriptor(file)
                 while True:
                     var n = Int(reader.read_bytes(Span(self._buffer)))
                     if n == 0:

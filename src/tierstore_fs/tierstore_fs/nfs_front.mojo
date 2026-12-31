@@ -647,7 +647,7 @@ def _listen_address(listen: String) raises -> Tuple[UInt32, UInt16]:
     `a.b.c.d:port`. Raises `fs.nfs.listen <listen>: not an IPv4 address and
     a port` for anything else."""
     var refused = Error(String("fs.nfs.listen ", listen, ": not an IPv4 address and a port"))
-    var colon = listen.rfind(":")
+    var colon = listen.rfind(":").or_else(-1)
     var parts = String(listen[byte = 0 : max(colon, 0)]).split(".")
     var port = _number(String(listen[byte = colon + 1 :]), 65535)
     if colon < 0 or len(parts) != 4 or not port:
@@ -704,7 +704,7 @@ struct NfsFront[P: PackSpans, T: Ticks, S: Speaker, C: Clock = MonotonicClock, L
             listener = TcpListener.bind(address[0], address[1], BACKLOG)
         except e:
             raise Error(String("fs.nfs.listen ", listen, ": ", e))
-        var host = String(listen[byte=0 : listen.rfind(":")])
+        var host = String(listen[byte=0 : listen.rfind(":").or_else(-1)])
         return NfsFront[Self.P, Self.T, Self.S, Self.C, TcpNfsListener].serve_on(
             TcpNfsListener(listener^), host^, fs^, lanes, jukebox_after_ms, clock^, speaker^
         )

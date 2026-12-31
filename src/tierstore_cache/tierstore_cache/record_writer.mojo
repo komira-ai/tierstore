@@ -287,6 +287,7 @@ struct RecordWriter[F: LaneFiles](Movable):
             self._failed = True
             raise LaneError.on_file("write", lane.file, e)
         self._flushed += UInt64(upto)
-        self._pending = List[UInt8](Span(self._pending)[upto:])
+        var rest = List[UInt8](Span(self._pending)[upto:])
+        self._pending = rest^
         self._chunk_at -= min(upto, self._chunk_at)
 

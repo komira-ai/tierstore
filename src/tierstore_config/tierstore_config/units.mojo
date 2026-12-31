@@ -189,7 +189,7 @@ def file_name_of(path: String) -> String:
     while trimmed.endswith("/") and trimmed.byte_length() > 1:
         var next_trimmed = String(trimmed[byte = 0 : trimmed.byte_length() - 1])
         trimmed = next_trimmed^
-    var at = trimmed.rfind("/")
+    var at = trimmed.rfind("/").or_else(-1)
     var name = String(trimmed[byte = at + 1 :])
     if name == ".." or name == "/":
         return String()

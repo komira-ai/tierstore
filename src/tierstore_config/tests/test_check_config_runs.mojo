@@ -27,7 +27,7 @@ def _chmod_600(path: String) raises:
     var p = path
     # SAFETY: `p` owns the NUL-terminated path and lives past this
     # synchronous call; chmod(2) keeps no pointer to it.
-    var rc = external_call["chmod", Int32](p.as_c_string_slice().unsafe_ptr(), UInt32(0o600))
+    var rc = external_call["chmod", Int32](p.as_c_string_span().ptr(), UInt32(0o600))
     assert_equal(Int(rc), 0, String("chmod 0600 of ", path))
 
 
@@ -52,10 +52,10 @@ def _scratch(name: String) raises -> String:
 
 def _count(text: String, part: String) -> Int:
     var n = 0
-    var at = text.find(part)
+    var at = text.find(part).or_else(-1)
     while at >= 0:
         n += 1
-        at = text.find(part, at + part.byte_length())
+        at = text.find(part, at + part.byte_length()).or_else(-1)
     return n
 
 
@@ -109,13 +109,13 @@ def _write_scoped_key(dir: String, name: String) raises -> String:
 def _assert_rebased(text: String, dir: String) raises:
     """Every quoted absolute path of `text` is below `dir`."""
     var inside = String('"', dir, "/")
-    var at = text.find('"/')
+    var at = text.find('"/').or_else(-1)
     while at >= 0:
         assert_true(
-            text.find(inside, at) == at,
+            text.find(inside, at).or_else(-1) == at,
             String("a path outside the scratch directory: ", text[byte=at:]),
         )
-        at = text.find('"/', at + 2)
+        at = text.find('"/', at + 2).or_else(-1)
 
 
 def _linux_on(dir: String) raises -> String:

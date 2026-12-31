@@ -182,7 +182,7 @@ def expected_digest(name: String) -> Optional[TreeDigest]:
     if not is_part(name):
         return None
     var stem = String(name[byte = 0 : name.byte_length() - 5])
-    var at = stem.rfind(DIGEST_MARK)
+    var at = stem.rfind(DIGEST_MARK).or_else(-1)
     if at < 0:
         return None
     return digest_of_hex(String(stem[byte = at + 8 :]))

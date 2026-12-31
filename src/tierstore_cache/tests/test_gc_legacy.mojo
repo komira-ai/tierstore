@@ -119,7 +119,7 @@ def tallies(a: List[UInt64], b: List[UInt64], c: List[UInt64]) -> List[List[UInt
 
 def put(path: String, text: String) raises:
     """Writes `text` to `path`, making its directories."""
-    var at = path.rfind("/")
+    var at = path.rfind("/").or_else(-1)
     makedirs(String(path[byte=0:at]), exist_ok=True)
     with open(path, "w") as file:
         file.write(text)

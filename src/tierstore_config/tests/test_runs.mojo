@@ -19,7 +19,7 @@ def _chmod_600(path: String) raises:
     var p = path
     # SAFETY: `p` owns the NUL-terminated path and lives past this
     # synchronous call; chmod(2) keeps no pointer to it.
-    var rc = external_call["chmod", Int32](p.as_c_string_slice().unsafe_ptr(), UInt32(0o600))
+    var rc = external_call["chmod", Int32](p.as_c_string_span().ptr(), UInt32(0o600))
     assert_equal(Int(rc), 0, String("chmod 0600 of ", path))
 
 

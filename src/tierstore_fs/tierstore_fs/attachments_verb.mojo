@@ -92,7 +92,7 @@ def parse_attachments_args(argv: List[String]) raises -> AttachmentsArgs:
             raise Error(String("error: unexpected argument '", arg, "' found"))
         var name = arg
         var value = Optional[String](None)
-        var eq = arg.find("=")
+        var eq = arg.find("=").or_else(-1)
         if arg.startswith("--") and eq > 0:
             name = String(arg[byte=0:eq])
             value = String(arg[byte = eq + 1 :])

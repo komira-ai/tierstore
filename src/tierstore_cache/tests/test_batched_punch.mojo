@@ -342,7 +342,7 @@ def test_a_failed_journal_append_or_sync_fails_the_punch_and_the_journal_and_pun
         assert_equal(_punches(fs), UInt64(0), String(op, ": punches"))
         assert_true(entry.journal.failed(), String(op, ": the journal is failed"))
         var err = _punch_error(entry, _one_run(1, 1))
-        assert_true(err.find("reopen the entry") >= 0, String(op, ": ", err))
+        assert_true(err.find("reopen the entry").or_else(-1) >= 0, String(op, ": ", err))
 
 
 def test_a_cell_punched_and_published_again_is_restored_only_after_its_new_commit() raises:

@@ -158,7 +158,7 @@ def os_words(error: String) -> String:
     as it is."""
     var parts = error.split(": ")
     var last = String(parts[len(parts) - 1])
-    var marker = last.find(" (errno ")
+    var marker = last.find(" (errno ").or_else(-1)
     if marker <= 0 or not last.endswith(")"):
         return error
     var name = String(last[byte=0:marker])
@@ -240,7 +240,7 @@ def absolute(path: String) raises -> String:
     var name = names.pop()
     var parent = String("/") if path.startswith("/") else String(cwd())
     if len(names) > 0:
-        parent = String(parent, "/", _joined(names))
+        parent = String(parent.copy(), "/", _joined(names))
     var resolved: String
     try:
         resolved = _resolve(parent)

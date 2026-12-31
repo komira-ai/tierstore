@@ -117,8 +117,8 @@ def _same_bytes(got: List[UInt8], fixture: String) raises:
 
 
 def _without_reload(text: String) raises -> String:
-    var start = text.find('  "reload": {\n')
-    var close = text.find("\n  },\n", start)
+    var start = text.find('  "reload": {\n').or_else(-1)
+    var close = text.find("\n  },\n", start).or_else(-1)
     assert_true(start >= 0 and close > start, "the fixture has a reload block")
     return String(text[byte=0:start], text[byte = close + 6 :])
 
