@@ -116,7 +116,7 @@ mimalloc = { version = "0.1.52", default-features = false, features = ["extended
 nfsserve = { git = "https://github.com/komira-ai/nfsserve", rev = "f2665dd518e1b32f85cd457fef75fffe6d8a61b3", default-features = false }
 # The `unmount(2)` with `MNT_FORCE` of `tierstore fs` on macOS (MIT), its last step of an unmount,
 # which runs no program; a safe wrapper of the call, which no other crate of the workspace offers
-# for macOS (rustix has it for Linux only). Only its `mount` feature.
+# for macOS (rustix has it for Linux only). Only its `mount` feature; `tierstore`'s tests add `fs`.
 nix = { version = "0.31.4", default-features = false, features = ["mount"] }
 # The `object_store` crate's S3 client, which LanceDB, delta-rs and SlateDB reach S3 through:
 # tests/s3_front/object_store_client.rs drives the front with it (tierstore's tests only).
