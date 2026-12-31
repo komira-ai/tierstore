@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use objstore_s3::{ByteRange, ObjectKey, ObjectStore};
 use nix::sys::stat::Mode as FifoMode;
+use objstore_s3::{ByteRange, ObjectKey, ObjectStore};
 use rustix::fs::{Mode as FileMode, OFlags};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
