@@ -15,8 +15,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use nix::sys::stat::Mode as FifoMode;
 use objstore_s3::{ByteRange, ObjectKey, ObjectStore};
-use rustix::fs::{CWD, FileType, Mode as FileMode, OFlags};
+use rustix::fs::{Mode as FileMode, OFlags};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, oneshot};
@@ -444,8 +445,8 @@ impl FirstTick {
         let sidecar = sidecar_file(root, key);
         let bytes = std::fs::read(&sidecar).unwrap();
         std::fs::remove_file(&sidecar).unwrap();
-        let mode = FileMode::RUSR | FileMode::WUSR;
-        rustix::fs::mknodat(CWD, &sidecar, FileType::Fifo, mode, 0).unwrap();
+        // `mkfifo` of nix and not `mknodat` of rustix, which has no form of it for macOS.
+        nix::unistd::mkfifo(&sidecar, FifoMode::S_IRUSR | FifoMode::S_IWUSR).unwrap();
         let back = root.parent().unwrap().join("sidecar-back");
         Self {
             sidecar,

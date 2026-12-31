@@ -249,6 +249,9 @@ object_store.workspace = true
 # The `ObjectStore` conformance suite, which tests/s3_front/conformance.rs runs against the S3
 # front: the tierstore target of the suite.
 objstore-conformance.workspace = true
+# The FIFO the hand-off tests hold a sidecar file with (`server::cache_handoff_lock_tests`):
+# `mkfifo`, safe, on Linux and on macOS, where rustix makes no FIFO. Only its `fs` feature.
+nix = { workspace = true, features = ["fs"] }
 # Encodes the messages the tests of the mount provider send.
 prost.workspace = true
 # Scratch directories and key files of the tests of the binary.
