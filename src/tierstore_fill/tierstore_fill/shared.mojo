@@ -25,7 +25,8 @@
 # =============================================================================
 
 from std.builtin.swap import swap
-from std.memory import ArcPointer, OwnedPointer, UnsafePointer, alloc
+from std.memory import ArcPointer, OwnedPointer
+from std.memory.alloc import unsafe_alloc
 
 from atomic_alias import AtomicI32
 from std.ffi import external_call
@@ -51,7 +52,7 @@ def _fence[T: AnyType](mut t: T):
     descriptor that is not open, does nothing else."""
     # SAFETY: the pointer is to `t`, live for the call; `komira_write_bytes` (komira's `write(2)`) to the
     # descriptor -1 fails with EBADF and reads no byte (the length is 0).
-    _ = external_call["komira_write_bytes", Int](Int32(-1), UnsafePointer(to=t), UInt64(0))
+    _ = external_call["komira_write_bytes", Int](Int32(-1), Pointer(to=t), UInt64(0))
 
 
 struct _Block(Movable):
@@ -85,25 +86,25 @@ struct _Lock(Movable, Deinitable):
         # the block); `pthread_mutex_init` of a block of zeros with the
         # default attributes is what POSIX documents, and libc keeps no
         # pointer after it returns beyond the block itself.
-        _ = external_call["pthread_mutex_init", Int32](UnsafePointer(to=self._p[]), Int(0))
+        _ = external_call["pthread_mutex_init", Int32](Pointer(to=self._p[]), Int(0))
 
     def __del__(deinit self):
         # SAFETY: as in `__init__`; no thread holds or waits for a lock that
         # is destroyed (its users reach it through the handle that keeps it
         # alive).
-        _ = external_call["pthread_mutex_destroy", Int32](UnsafePointer(to=self._p[]))
+        _ = external_call["pthread_mutex_destroy", Int32](Pointer(to=self._p[]))
 
     @no_inline
     def lock(mut self):
         """Blocks until the lock is taken by this call."""
         # SAFETY: as in `__init__`.
-        _ = external_call["pthread_mutex_lock", Int32](UnsafePointer(to=self._p[]))
+        _ = external_call["pthread_mutex_lock", Int32](Pointer(to=self._p[]))
 
     @no_inline
     def unlock(mut self):
         """Gives the lock back (the caller holds it)."""
         # SAFETY: as in `__init__`.
-        _ = external_call["pthread_mutex_unlock", Int32](UnsafePointer(to=self._p[]))
+        _ = external_call["pthread_mutex_unlock", Int32](Pointer(to=self._p[]))
 
 
 struct _Bit(Movable):
@@ -115,10 +116,10 @@ struct _Bit(Movable):
     var _word: OwnedPointer[AtomicI32]
 
     def __init__(out self):
-        # SAFETY: `alloc` returns storage for one `AtomicI32`; it is
+        # SAFETY: `unsafe_alloc` returns storage for one `AtomicI32`; it is
         # initialised before the `OwnedPointer` takes ownership, and the
         # `OwnedPointer` frees it once, when this struct is destroyed.
-        var raw = alloc[AtomicI32](1)
+        var raw = unsafe_alloc[AtomicI32](1)
         raw[] = AtomicI32(Int32(0))
         self._word = OwnedPointer[AtomicI32](unsafe_from_raw_pointer=raw)
 
