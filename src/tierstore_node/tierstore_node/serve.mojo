@@ -19,13 +19,13 @@
 #   - the node then serves until `waits` says a stop has come (the system's
 #     waits: SIGTERM or SIGINT), copying the live gauges between its waits of
 #     `SLICE_MS`; then it drains and stops (`Node.stop`): exit 0, or exit 1
-#     with the words of a part that did not stop.
+#     with the words of each part that did not stop.
 #
 # The streams are written as the run goes (a node runs for days), not given
 # back at its end.
 # =============================================================================
 
-from std.io import FileDescriptor
+from std.sys import stderr, stdout
 
 from async_rt.reactor.graceful_shutdown import ignore_sigpipe
 from tierstore_config import RunFlags, load_checked, parse_run_args
@@ -42,7 +42,11 @@ waits to be seen."""
 
 
 def _say(fd: Int, text: String):
-    print(text, end="", file=FileDescriptor(fd), flush=True)
+    """Writes `text` to standard output (`fd` 1) or standard error."""
+    if fd == 1:
+        print(text, end="", file=stdout, flush=True)
+    else:
+        print(text, end="", file=stderr, flush=True)
 
 
 def serve_node[

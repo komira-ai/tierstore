@@ -138,14 +138,14 @@ def test_ready_is_one_datagram_to_the_managers_socket() raises:
     manager. Catches: a start that never tells systemd it is ready, or one
     that stops when it cannot."""
     var file = node_file("tsnode-notify")
-    var socket = String(file[byte = 0 : file.rfind("/")], "/notify.sock")
+    var socket = String(file[byte = 0 : file.rfind("/").or_else(-1)], "/notify.sock")
     var fd = unix_datagram_bind(UnixAddress.path(socket))
     assert_false(Bool(notify_ready(socket)))
     var buffer = List[UInt8](length=64, fill=0)
     var count = recv_frame(fd.raw(), Span(buffer)).byte_count
     assert_equal(String(from_utf8=Span(buffer)[0:count]), READY)
     _ = fd^
-    var missing = String(file[byte = 0 : file.rfind("/")], "/none.sock")
+    var missing = String(file[byte = 0 : file.rfind("/").or_else(-1)], "/none.sock")
     var warned = notify_ready(missing)
     assert_true(Bool(warned))
     assert_true(warned.value().startswith("tierstore: cannot tell the service manager it is ready: "), warned.value())

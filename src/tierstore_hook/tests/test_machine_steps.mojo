@@ -167,7 +167,7 @@ def test_a_step_that_finds_the_lock_taken_is_refused_and_touches_nothing() raise
     var arm = SystemdArm(machine^)
     var got = run_update_hook(_cmd(String("prepare ", NEW), String(root, "/params.toml")), arm)
     assert_equal(got.code, 1)
-    assert_true(got.err.find("locked") >= 0, got.err)
+    assert_true(got.err.find("locked").or_else(-1) >= 0, got.err)
     assert_equal(len(arm.ports.runner.calls), 0)
     holder.unlock()
 
@@ -196,8 +196,8 @@ def test_the_rollback_of_a_first_install_stops_the_instance_and_takes_its_files_
     arm.ports.runner.ends(String(_CTL, " stop"), 0)
     var got = run_update_hook(_cmd("rollback", String(root, "/params.toml")), arm)
     assert_equal(got.code, 1)
-    assert_true(got.err.find("no_previous_release") >= 0, got.err)
-    assert_true(got.err.find("nothing to go back to: stopped tierstore@a") >= 0, got.err)
+    assert_true(got.err.find("no_previous_release").or_else(-1) >= 0, got.err)
+    assert_true(got.err.find("nothing to go back to: stopped tierstore@a").or_else(-1) >= 0, got.err)
     var lines = arm.ports.runner.lines()
     assert_equal(lines[len(lines) - 1], String(_CTL, " stop -- tierstore@a.service"))
     assert_false(arm.ports.marker_present(Instance.A))
@@ -218,7 +218,7 @@ def test_the_steps_this_release_does_not_have_and_the_launchd_arm_are_refused_by
     assert_true(
         got.err.find(
             "update-hook verify of the systemd arm is not in this release of the Mojo tierstore: only prepare and rollback are"
-        )
+        ).or_else(-1)
         >= 0,
         got.err,
     )
@@ -230,7 +230,7 @@ def test_the_steps_this_release_does_not_have_and_the_launchd_arm_are_refused_by
     )
     var mac = run_update_hook(_cmd(String("prepare ", NEW), String(root, "/launchd.toml")), arm)
     assert_equal(mac.code, 1)
-    assert_true(mac.err.find("launchd arm is not in this release of the Mojo tierstore") >= 0, mac.err)
+    assert_true(mac.err.find("launchd arm is not in this release of the Mojo tierstore").or_else(-1) >= 0, mac.err)
 
 
 def main() raises:

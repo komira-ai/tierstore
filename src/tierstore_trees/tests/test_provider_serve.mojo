@@ -29,6 +29,7 @@ from http_client import UnixConnector
 from http_client.client import HttpClient, HttpClientConfig
 from http_client.url import Url
 from http_core.transport.grpc_emit import GRPC_KIND_UNARY
+from http_core.transport.grpc_metadata import GrpcMetadata
 from libc.at_calls import at_cwd, symlinkat
 from libc.path_calls import lstat
 from libc.unix_socket import unix_listen
@@ -388,7 +389,9 @@ def test_the_dispatcher_serves_no_stream_and_names_every_path_unary() raises:
     )
     var path = String("/", SERVICE, "/Mount")
     assert_equal(dispatch.grpc_stream_kind(path), GRPC_KIND_UNARY)
-    var stream = dispatch.dispatch_grpc_stream(path, String("application/grpc"), GRPC_KIND_UNARY, List[UInt8]())
+    var stream = dispatch.dispatch_grpc_stream(
+        path, String("application/grpc"), GRPC_KIND_UNARY, GrpcMetadata(), List[UInt8]()
+    )
     assert_equal(stream.grpc_status, UInt8(12))
 
 

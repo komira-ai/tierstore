@@ -255,10 +255,10 @@ def test_the_threads_are_all_joined_and_the_first_failure_is_raised() raises:
     var broken = List[String]()
     broken.append(String())
     broken.append(String("worker broke"))
-    assert_true(_joined(String(), broken).find("worker broke") >= 0)
+    assert_true(_joined(String(), broken).find("worker broke").or_else(-1) >= 0)
     var said = _joined(String("engine broke"), broken)
-    assert_true(said.find("engine broke") >= 0)
-    assert_true(said.find("worker broke") < 0)
+    assert_true(said.find("engine broke").or_else(-1) >= 0)
+    assert_true(said.find("worker broke").or_else(-1) < 0)
 
 
 def test_a_file_cut_short_after_its_fill_is_not_served() raises:

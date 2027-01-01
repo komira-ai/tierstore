@@ -53,6 +53,7 @@ from async_rt.runtime.unix_stream import UnixListener
 from atomic_alias import AtomicI64
 from clock import MonotonicClock
 from http_core.tls.s2n_shim import TlsConfig
+from http_core.transport.grpc_metadata import GrpcMetadata
 from http_core.transport.grpc_emit import GrpcDispatch, GrpcResponse, GrpcStreamDispatch, GrpcStreamResponse
 from http_server.routing import Router
 from http_server.server import HttpServer, HttpServerConfig
@@ -141,13 +142,15 @@ struct _Dispatch[R: ObjectReader, T: Ticks](GrpcDispatch, GrpcStreamDispatch):
     def __init__(out self, cell: ArcPointer[_Cell[Self.R, Self.T]]):
         self.cell = cell.copy()
 
-    def dispatch_grpc(mut self, path: String, content_type: String, request_body: List[UInt8]) -> GrpcResponse:
-        return self.cell[].front.dispatch_grpc(path, content_type, request_body)
+    def dispatch_grpc(
+        mut self, path: String, content_type: String, metadata: GrpcMetadata, request_body: List[UInt8]
+    ) -> GrpcResponse:
+        return self.cell[].front.dispatch_grpc(path, content_type, metadata, request_body)
 
     def dispatch_grpc_stream(
-        mut self, path: String, content_type: String, kind: UInt8, request_body: List[UInt8]
+        mut self, path: String, content_type: String, kind: UInt8, metadata: GrpcMetadata, request_body: List[UInt8]
     ) -> GrpcStreamResponse:
-        return self.cell[].front.dispatch_grpc_stream(path, content_type, kind, request_body)
+        return self.cell[].front.dispatch_grpc_stream(path, content_type, kind, metadata, request_body)
 
     def grpc_stream_kind(self, path: String) -> UInt8:
         return self.cell[].front.grpc_stream_kind(path)

@@ -30,7 +30,7 @@
 # cells already wanted, and a later call finds them.
 # =============================================================================
 
-from std.io import FileDescriptor
+from std.io import RawFileDescriptor
 from std.memory import ArcPointer
 
 from clock import Clock, MonotonicClock
@@ -78,7 +78,7 @@ def _hash_of(path: String, offset: UInt64, size: UInt64) raises -> TreeDigest:
     var left = Int(size)
     with open(path, "r") as file:
         _ = file.seek(Int(offset), 0)
-        var reader = FileDescriptor(file)
+        var reader = RawFileDescriptor(file)
         while left > 0:
             var want = min(left, _READ_BYTES)
             var window = Span(buffer)

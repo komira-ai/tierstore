@@ -165,7 +165,7 @@ def _put[R: Runner, X: Execer](
     except e:
         raise Error(String("host: ", e))
     var program = run_as.program
-    if program.find("/") < 0:
+    if program.find("/").or_else(-1) < 0:
         var found = program_path(machine.settings.root, program)
         if found:
             program = found.value()

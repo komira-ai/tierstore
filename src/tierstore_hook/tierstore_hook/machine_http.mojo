@@ -66,7 +66,7 @@ def parse_reply(raw: Span[UInt8, _]) raises -> Reply:
     Rust release, for an answer with no end of headers, a status line that is
     none, a chunked answer, and one cut short of its `Content-Length`."""
     var text = String(unsafe_from_utf8=raw)
-    var end = text.find(_HEAD_END)
+    var end = text.find(_HEAD_END).or_else(-1)
     if end < 0:
         raise Error("the answer has no end of headers")
     var head = String(text[byte=0:end])
@@ -90,7 +90,7 @@ def parse_reply(raw: Span[UInt8, _]) raises -> Reply:
     var length = Optional[Int]()
     for i in range(1, len(lines)):
         var line = String(lines[i].strip())
-        var colon = line.find(":")
+        var colon = line.find(":").or_else(-1)
         if colon < 0:
             continue
         var name = String(line[byte=0:colon]).lower()

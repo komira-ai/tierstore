@@ -100,7 +100,7 @@ def test_a_failed_head_fails_the_call_with_the_stores_words() raises:
     var ended = asker.join()
     assert_equal(ended.kind, FILL_FAILED)
     assert_true(ended.message.startswith("FillError: `obj/h`: "))
-    assert_true(ended.message.find("slow down") >= 0)
+    assert_true(ended.message.find("slow down").or_else(-1) >= 0)
     rig.stop()
 
 
@@ -237,7 +237,7 @@ def test_an_entry_that_cannot_be_opened_fails_the_call_naming_why() raises:
     var ended = asker.join()
     assert_equal(ended.kind, FILL_FAILED)
     assert_true(ended.message.startswith("FillError: `obj/o`: the fill failed at cell "))
-    assert_true(ended.message.find("open data file") >= 0)
+    assert_true(ended.message.find("open data file").or_else(-1) >= 0)
     rig.stop()
 
 
