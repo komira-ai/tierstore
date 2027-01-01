@@ -4,7 +4,8 @@
 #
 # `run_with` gives back the exit status and both streams:
 #
-# - `--version`: 0, `tierstore <version>+<commit>`;
+# - `--version` or `-V`: 0, `tierstore <version>+<commit>`;
+# - `--help` or `-h`: 0, the Rust release's help (help.mojo);
 # - `--capabilities`: 0, the capabilities, none in this release;
 # - `update-hook`: the hook on the systemd arm over this machine's ports
 #   (tierstore_hook's `run_update_hook_here`); its `install-binary` form on
@@ -40,6 +41,7 @@ from tierstore_service import BuildInfo, ServiceHost
 from tierstore_trees import SystemWaits, tree_main
 
 from .command import Command
+from .help import help_text
 from .release import Release, capabilities, capabilities_text, version_text
 
 
@@ -88,6 +90,8 @@ def run_with(
         return Run(2, String(), refusal.text)
     if command.kind == Command.VERSION:
         return Run(0, version_text(release.version, release.commit), String())
+    if command.kind == Command.HELP:
+        return Run(0, help_text(), String())
     if command.kind == Command.CAPABILITIES:
         return Run(0, capabilities_text(capabilities()), String())
     if command.kind == Command.UPDATE_HOOK:

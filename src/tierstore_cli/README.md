@@ -8,7 +8,8 @@ the Rust release's `crates/tierstore/src/server/cli.rs` dispatches it.
   line reaches. A verb in first place is answered first: `update-hook` (with
   its `install-binary` form), `config-hook` and `tree`; the Rust release's
   other verbs (`verbs_not_here`) are refused by name. Then `--capabilities`,
-  which takes no other flag, and `--version`. Anything else is the run of a
+  which takes no other flag, then `--version` (`-V`), `--help` and `-h`, the first
+  of them that comes. Anything else is the run of a
   node file: a check with `--check-config`, a start without it. A line it
   refuses raises the whole of what the program writes to standard error.
 - `run_with` (main.mojo) runs a command line and gives back its exit status
@@ -21,6 +22,9 @@ the Rust release's `crates/tierstore/src/server/cli.rs` dispatches it.
   over this machine's ports, and `install-binary` puts the binary in place
   on this machine (tierstore_hook's `run_update_hook_here` and
   `run_install_binary_here`).
+- `help_text` (help.mojo) is what `--help` and `-h` print: the Rust
+  release's `tierstore --help`, byte for byte, held to the build's command
+  reference of it (the section `## tierstore` of `//crates/tierstore:docs_cli`).
 - `capabilities` and `version_text` (release.mojo) are what the build says of
   itself. This release lists no capability: none of the hand-over words, so
   an update hook switches to it or from it only by a restart.

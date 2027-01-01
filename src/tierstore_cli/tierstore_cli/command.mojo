@@ -11,8 +11,9 @@
 #    (`verbs_not_here`) and refuses by name.
 # 2. `--capabilities` anywhere: it takes no other argument, and a line with
 #    another is refused naming the first other one.
-# 3. `--version` anywhere, once the arguments before it are ones a run takes
-#    (those after it are not read, as the Rust release's parser does not).
+# 3. `--version`, `-V`, `--help` or `-h` anywhere, once the arguments before it are
+#    ones a run takes (those after it are not read, as the Rust release's
+#    parser does not): the first of them answers, the version or the help.
 # 4. The run of a node file (`parse_run_args`): a check with
 #    `--check-config`, a start without it.
 #
@@ -29,8 +30,14 @@ from tierstore_hook.verb import CONFIG_HOOK_VERB, UPDATE_HOOK_VERB
 
 comptime CAPABILITIES_FLAG = "--capabilities"
 """The flag that asks for the capabilities."""
+comptime HELP_FLAG = "--help"
+"""The flag that asks for the help."""
+comptime HELP_SHORT_FLAG = "-h"
+"""The short flag that asks for the help."""
 comptime VERSION_FLAG = "--version"
 """The flag that asks for the version."""
+comptime VERSION_SHORT_FLAG = "-V"
+"""The short flag that asks for the version."""
 comptime TREE_VERB = "tree"
 """The verb of `tierstore tree put`."""
 
@@ -82,7 +89,7 @@ struct Command(Copyable, Movable):
     `CONFIG_HOOK`, `TREE` and `NOT_HERE`."""
 
     comptime VERSION = 0
-    """`--version`."""
+    """`--version` or `-V`."""
     comptime CAPABILITIES = 1
     """`--capabilities`."""
     comptime CHECK = 2
@@ -99,6 +106,8 @@ struct Command(Copyable, Movable):
     """`tree ...`."""
     comptime NOT_HERE = 8
     """A verb of the Rust release this release does not have."""
+    comptime HELP = 9
+    """`--help` or `-h`."""
 
     def __init__(
         out self,
@@ -148,13 +157,16 @@ struct Command(Copyable, Movable):
                     raise CommandRefusal(String("tierstore: ", CAPABILITIES_FLAG, " takes no other flag, got ", arg, "\n"))
             return Command(Command.CAPABILITIES)
         # As the Rust release's parser reads it: the arguments before the
-        # first `--version` must be ones a run takes, and the flag answers
-        # without reading those after it.
+        # first `--version`, `-V`, `--help` or `-h` must be ones a run takes, and
+        # the flag answers without reading those after it.
         var before = List[String]()
-        var version = False
+        var answer = Optional[Int]()
         for arg in rest:
-            if arg == VERSION_FLAG:
-                version = True
+            if arg == VERSION_FLAG or arg == VERSION_SHORT_FLAG:
+                answer = Command.VERSION
+                break
+            if arg == HELP_FLAG or arg == HELP_SHORT_FLAG:
+                answer = Command.HELP
                 break
             before.append(arg)
         var run: RunArgs
@@ -162,7 +174,7 @@ struct Command(Copyable, Movable):
             run = parse_run_args(before)
         except e:
             raise CommandRefusal(String("tierstore: ", e, "\n"))
-        if version:
-            return Command(Command.VERSION)
+        if answer:
+            return Command(answer.value())
         var kind = Command.CHECK if run.check else Command.SERVE
         return Command(kind, run=run^)
