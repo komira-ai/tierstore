@@ -41,8 +41,9 @@ node caches, when the front is started with the node's fill (`CachedReads`, belo
   (`front_threads`: one for each worker CPU, at least one for each socket); each thread has its own HTTP server,
   reactor and upstream. It reads the node file's `server.bucket`, `server.region`, `server.access_key_file`,
   `server.domains`, `server.body_idle_timeout`, `server.header_timeout`, `server.max_connections` (shared among
-  the threads), `server.drain_deadline` and `server.accept_pause`. It refuses a node with `local_cache.write_through = false`, given or
-  left out (its default): a read cache, whose refusal of writes comes with the cache; and names in its `notes` the key files it does not serve yet
+  the threads), `server.drain_deadline` and `server.accept_pause`. A node with `local_cache.write_through = false`, given or
+  left out (its default), is a read cache, as in the Rust release: GET and HEAD are served and every other method is answered 403
+  `AccessDenied` with the Rust release's words. It names in its `notes` the key files it does not serve yet
   (`server.read_only_key_files`, `server.scoped_key_files`, `server.presign_key_files`, `server.gc_key_files`),
   whose keys are refused.
 - A poll of a thread's reactor that fails is logged as a warning and counted (`FrontCounts.failed_polls`), and the

@@ -21,11 +21,20 @@
 #    gauges (`LiveGauges`) set on it first when the thread has them. On a
 #    bucket's virtual host (`server.domains`) the path is a key, and any
 #    other method or path goes on as an S3 request;
-# 3. given its length: the length of its body's data, as its head states it
+# 3. refused, when the front is a read cache (`local_cache.write_through =
+#    false`, its default; front.mojo) and its method is neither GET nor HEAD:
+#    403 `AccessDenied` with the Rust release's words (`READ_CACHE_WORDS`,
+#    `S3Error::read_cache` in crates/tierstore/src/server/reply.rs), its body
+#    read and dropped, nothing stored. The Rust release refuses every other
+#    method of a read cache, copies and multipart calls included, in one
+#    place, as here; it checks the request's signature first, which this
+#    front leaves to s3_server, so a write to a read cache whose signature
+#    is wrong is answered this 403 and not the signature's;
+# 4. given its length: the length of its body's data, as its head states it
 #    (`x-amz-decoded-content-length` for an aws-chunked body, else
 #    `Content-Length`), is declared to the front's store, which a write
 #    takes (store.mojo); s3_server checks the body against those headers;
-# 4. answered by komira's `S3Handler` over the front's store.
+# 5. answered by komira's `S3Handler` over the front's store.
 # =============================================================================
 
 from async_rt.reactor.reactor import Reactor
@@ -36,8 +45,9 @@ from http_core.codec.types import HTTP_METHOD_GET, HTTP_METHOD_HEAD, HttpRequest
 from http_server.dispatch_streamed import StreamedRequestDispatcher
 from http_server.request_body import RequestBodyReader
 from objectstore import RefinedStore
-from s3_server import S3Handler, S3ServerConfig
+from s3_server import S3Error, S3Handler, S3ServerConfig
 from s3_server.body import drain
+from s3_server.handler import error_answer, request_id_text
 from s3_server.request import TARGET_ROOT, resolve_target
 from tierstore_service import LiveGauges, Metricz, RequestGate
 
@@ -51,6 +61,11 @@ comptime READYZ_PATH = "/readyz"
 """The path of the probe that says the process takes new work."""
 comptime DRAINING_BODY = "draining"
 """The body of the 503 of `/readyz` once the drain has begun."""
+comptime READ_CACHE_WORDS = (
+    "This tierstore is a read cache: it does not accept writes; send them to the storage endpoint it reads from."
+)
+"""The message of the 403 `AccessDenied` a read cache answers a write with
+(module header)."""
 comptime _DRAIN_BYTES = 1 << 20
 """The most bytes of a probe's body read and dropped before its answer, as
 s3_server drains the body of a request it refuses unread."""
@@ -126,6 +141,7 @@ struct FrontHandler[S: RefinedStore, C: Clock, K: AwsClock & Movable & Deinitabl
     var domains: List[String]
     var ready_body: String
     var gauges: Optional[LiveGauges]
+    var read_cache: Bool
 
     def __init__(
         out self,
@@ -136,9 +152,11 @@ struct FrontHandler[S: RefinedStore, C: Clock, K: AwsClock & Movable & Deinitabl
         var page: Metricz,
         var ready_body: String = String("ready"),
         gauges: Optional[LiveGauges] = None,
+        read_cache: Bool = False,
     ):
         self.ready_body = ready_body^
         self.gauges = gauges
+        self.read_cache = read_cache
         self.domains = config.virtual_host_domains.copy()
         self.s3 = S3Handler[FrontStore[Self.S, Self.C], Self.K](config^, store^, clock^)
         self.gate = gate.copy()
@@ -166,6 +184,15 @@ struct FrontHandler[S: RefinedStore, C: Clock, K: AwsClock & Movable & Deinitabl
             var probe = metricz_answer(self.page.render(), head)
             _ = admitted^
             return probe^
+        if self.read_cache and req.method.code != HTTP_METHOD_GET and not head:
+            drain(body, _DRAIN_BYTES)
+            # The id is the S3 handler's next, as its own refusals take one.
+            self.s3.requests += 1
+            var request_id = request_id_text(self.s3.requests)
+            var refusal = error_answer(S3Error(String("AccessDenied"), String(READ_CACHE_WORDS)), req.path, request_id)
+            refusal.headers[String("x-amz-request-id")] = request_id
+            _ = admitted^
+            return refusal^
         self.s3.store.declare(declared_length(req))
         var answer = self.s3.dispatch_streamed[RT](reactor, req^, body)
         self.s3.store.declare(NONE_DECLARED)

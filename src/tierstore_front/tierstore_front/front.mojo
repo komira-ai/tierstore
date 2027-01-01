@@ -37,13 +37,13 @@
 # `/readyz` (handler.mojo): the ready body, `ready`, `ready read-write` or
 # `ready read-only`, is given at the start (`ready_body`).
 #
-# A node file the front cannot serve as the Rust release would is refused
-# at the start, by name (`start_front`): `local_cache.write_through = false`,
-# given or left out (its default): a read cache, whose refusal of writes
-# (the Rust release's 501) comes with the cache. The keys the
-# front does not serve yet (server.read_only_key_files,
-# server.scoped_key_files, server.presign_key_files, server.gc_key_files)
-# are named in its `notes`.
+# A node with `local_cache.write_through = false`, given or left out (its
+# default), is a read cache, as in the Rust release: each thread's handler
+# answers a GET and a HEAD and refuses every other method 403
+# `AccessDenied` (handler.mojo); with `write_through = true` the writes pass
+# through to the upstream. The keys the front does not serve yet
+# (server.read_only_key_files, server.scoped_key_files,
+# server.presign_key_files, server.gc_key_files) are named in its `notes`.
 #
 # A poll that fails (http_server's reactor: the poll itself, or the
 # registration of an accepted connection) is logged as a warning and
@@ -360,13 +360,7 @@ def _limits(settings: Settings, threads: Int) raises -> ConnectionLimits:
 
 def front_config(settings: Settings, host: ServiceHost) raises -> S3ServerConfig:
     """The s3_server configuration the front serves: the bucket, the region,
-    the access key and the virtual-host domains of the node file. Refuses a
-    node file the front cannot serve (module header)."""
-    if not settings.flag("local_cache.write_through"):
-        raise Error(
-            "local_cache.write_through = false: this release's S3 front passes every write through,"
-            " and a read cache's refusal of writes comes with the cache"
-        )
+    the access key and the virtual-host domains of the node file."""
     var key = read_access_key(
         String("server.access_key_file"), settings.text("server.access_key_file"), host.facts
     )
@@ -412,10 +406,12 @@ def start_front[
     signed requests checked against `clock`, `/metricz` with the build
     `build` and, when given, the live gauges `gauges`, and `/readyz` with the
     body `ready_body` until the drain begins, and when `cached` is given, the
-    GETs of the keys it caches from the cache (module header). Refuses fewer upstreams than sockets, and a
-    node file the front cannot serve."""
+    GETs of the keys it caches from the cache, and as a read cache when the
+    node file says `local_cache.write_through = false` (module header).
+    Refuses fewer upstreams than sockets."""
     var settings = service.settings()
     var config = front_config(settings, host)
+    var read_cache = not settings.flag("local_cache.write_through")
     var notes = front_notes(settings)
     var count = len(upstreams)
     var sockets = len(service.addresses())
@@ -442,7 +438,14 @@ def start_front[
             )
             var page = service.metricz(build, blocks)
             var handler = FrontHandler[S, C, K](
-                config.copy(), FrontStore[S, C](upstream^, cached.copy()), clock.copy(), gate, page^, ready_body.copy(), gauges
+                config.copy(),
+                FrontStore[S, C](upstream^, cached.copy()),
+                clock.copy(),
+                gate,
+                page^,
+                ready_body.copy(),
+                gauges,
+                read_cache,
             )
             var served = _Served[S, C, K](server^, handler^, body_idle_ms)
             var body = _FrontLoop[S, C, K](served^, gate, stop, pause_ms)

@@ -59,8 +59,9 @@ comptime ANSWER_WAIT_MS = 30_000
 comptime _READ_BYTES = 4096
 
 
-# The `[local_cache]` line of every node a test starts a front for: a
-# node that takes writes (the front refuses a read cache at its start).
+# The `[local_cache]` line of the nodes a test starts a front for to write
+# through it: a node that takes writes (without it the node is a read
+# cache, which refuses them; handler.mojo).
 comptime WRITES = "write_through = true\n"
 
 
