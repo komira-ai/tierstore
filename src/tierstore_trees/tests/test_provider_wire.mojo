@@ -335,6 +335,17 @@ def test_a_source_writes_its_names() raises:
     assert_true(one != Source("a", "r", 1, 0))
 
 
+def test_a_sweep_request_with_a_field_of_a_later_contract_reads_its_known_fields() raises:
+    """A SweepRequest with a field of a number it does not know (9, a varint)
+    after its agent reads the agent and no more. Catches: a reader that
+    refuses a request of a later contract."""
+    var bytes = _cat(_of(0x0A, 0x01), _b("a"))
+    bytes = _cat(bytes^, _of(0x48, 0x01))
+    var read = SweepRequest.decode(Span(bytes))
+    assert_equal(read.agent, "a")
+    assert_equal(len(read.keep), 0)
+
+
 def main() raises:
     test_the_names_are_the_ones_of_the_provider_proto()
     test_a_prepare_is_the_golden_bytes_both_ways()
@@ -350,3 +361,4 @@ def main() raises:
     test_utf8_of_every_length_is_read_and_its_forbidden_forms_refused()
     test_the_nested_messages_skip_their_unknown_fields_and_refuse_a_wrong_type()
     test_a_source_writes_its_names()
+    test_a_sweep_request_with_a_field_of_a_later_contract_reads_its_known_fields()

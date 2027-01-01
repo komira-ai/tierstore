@@ -1,7 +1,8 @@
 # =============================================================================
 # test_binary_arm.mojo: the arm the tierstore binary runs the update hook's
-# steps on in this release (`BinaryArm`). The binary has no ports of a real
-# machine yet (no systemctl, no markers, no state directory), so it refuses
+# steps on when it has no ports of a real machine (`BinaryArm`: no systemctl, no
+# markers, no state directory; the program of this release runs `SystemdArm`
+# over `Machine`, tested in test_machine_steps.mojo), so it refuses
 # every step by name after the command line and the params file were read,
 # as the config hook's arm does: a service manager the hook does not know is
 # refused first, as the Rust release refuses it before it looks at the step.

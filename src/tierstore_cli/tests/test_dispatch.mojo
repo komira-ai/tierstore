@@ -5,13 +5,14 @@
 # (`update-hook`, its `install-binary`, `config-hook`, `tree`, and the Rust
 # release's other verbs, which this release refuses by name), then
 # `--capabilities` and `--version`, then the run of a node file: a check with
-# `--check-config`, and a start without it, which this release refuses.
+# `--check-config`, and a start without it, which the serving node runs.
 # =============================================================================
 
 from std.testing import assert_equal, assert_true
 
 from tierstore_config import HostFacts
 from tierstore_hook.install_binary import INSTALL_BINARY_USAGE
+from tierstore_node.testing import scratch
 from tierstore_cli import Command, Release, Run, run_with, tierstore_main, verbs_not_here
 
 
@@ -77,19 +78,17 @@ def test_a_run_without_a_file_is_refused_as_the_rust_release_refuses_it() raises
     )
 
 
-def test_a_start_is_refused_with_the_words_that_say_why() raises:
+def test_a_start_reads_its_node_file_and_refuses_one_that_is_not_there() raises:
     """`--config <file>` without `--check-config`, the start of a unit, is
-    read as a start and refused with exit 2: this release serves no node yet,
-    and says so before it reads the file. Catches: a start that exits 0 with
-    nothing served, which a service manager takes for a clean stop."""
-    var argv = _argv("--config", "/etc/tierstore/config.toml")
+    read as a start and reaches the serving node, which reads the file first
+    and refuses one that is not there with exit 2 (its words go to the
+    process's own standard error, as a start writes as it runs). Catches: a
+    start refused before it reads its file, as the release before this one
+    refused every start, or one that exits 0 with nothing served, which a
+    service manager takes for a clean stop."""
+    var argv = _argv("--config", "/no/such/node.toml")
     assert_equal(_kind(argv), Command.SERVE)
-    _assert_run(
-        _run(argv),
-        2,
-        "",
-        "tierstore: this release checks a node file and serves none yet: give --check-config with --config\n",
-    )
+    _assert_run(_run(argv), 2, "", "")
 
 
 def test_a_check_reads_the_file_on_the_host_it_is_given() raises:
@@ -110,9 +109,9 @@ def test_the_hooks_are_answered_by_the_hook_package() raises:
     """`update-hook` and `config-hook` reach the hook: a command line it
     refuses exits 1 with its JSON last line and its words on standard error;
     `update-hook install-binary` is the install form, refused by its own
-    usage, or answered as not in this release. Catches: a hook verb read as
-    the binary's flags, which hostkeeper would see as exit 2 with no last
-    line."""
+    usage (its run on this machine's files is tierstore_hook's to test, in a
+    scratch root). Catches: a hook verb read as the binary's flags, which
+    hostkeeper would see as exit 2 with no last line."""
     var update = _run(_argv("update-hook"))
     assert_equal(update.code, 1)
     assert_equal(update.err, "tierstore update-hook: no step given\n")
@@ -129,12 +128,25 @@ def test_the_hooks_are_answered_by_the_hook_package() raises:
         "",
         String('tierstore update-hook install-binary: unexpected argument "--bogus"\n', INSTALL_BINARY_USAGE, "\n"),
     )
-    _assert_run(
-        _run(_argv("update-hook", "install-binary")),
-        1,
-        "",
-        "tierstore update-hook install-binary: install-binary is not in this release of the Mojo tierstore: it has no ports of a real machine yet\n",
+
+
+def test_install_binary_runs_on_this_machine_and_names_a_release_that_is_not_there() raises:
+    """`update-hook install-binary --release <dir>` with a well-formed line
+    is run on this machine's ports: a release directory that is not there is
+    refused, exit 1, naming it, before anything is put in place. Catches: an
+    install form that is parsed but never run, or one that exits 0 for a
+    release it cannot read."""
+    var release = String(scratch("dispatch-release"), "/no-such-release")
+    var run = _run(_argv("update-hook", "install-binary", "--release", release))
+    assert_equal(run.out, "")
+    assert_equal(
+        run.err,
+        String(
+            "tierstore update-hook install-binary: host: the release ", release,
+            " cannot be read: no such file or directory\n",
+        ),
     )
+    assert_equal(run.code, 1)
 
 
 def test_the_tree_verb_is_answered_by_the_tree_package() raises:
@@ -185,9 +197,10 @@ def test_the_program_writes_the_run_and_returns_its_status() raises:
 
 def main() raises:
     test_a_run_without_a_file_is_refused_as_the_rust_release_refuses_it()
-    test_a_start_is_refused_with_the_words_that_say_why()
+    test_a_start_reads_its_node_file_and_refuses_one_that_is_not_there()
     test_a_check_reads_the_file_on_the_host_it_is_given()
     test_the_hooks_are_answered_by_the_hook_package()
+    test_install_binary_runs_on_this_machine_and_names_a_release_that_is_not_there()
     test_the_tree_verb_is_answered_by_the_tree_package()
     test_the_rust_releases_other_verbs_are_refused_by_name()
     test_a_command_line_the_program_refuses_is_named_by_the_parse()

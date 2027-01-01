@@ -554,6 +554,22 @@ def test_a_handle_of_another_boot_is_stale_and_one_of_the_release_before_is_serv
     assert_true(stale_read.body.done())
 
 
+def test_a_reply_read_past_its_end_raises_naming_where_it_ends() raises:
+    """A reply of two bytes read as a four-byte number raises `the reply ends
+    at 2, before 4 bytes at 0`. Catches: a reader of replies that runs past
+    its data and gives bytes that were never sent."""
+    var data = List[UInt8]()
+    data.append(1)
+    data.append(2)
+    var dec = Dec(data^)
+    var said = String()
+    try:
+        _ = dec.u32()
+    except e:
+        said = String(e)
+    assert_equal(said, "the reply ends at 2, before 4 bytes at 0")
+
+
 def main() raises:
     test_the_client_writes_the_captured_frames()
     test_mount_then_lookup_then_read_a_file()
@@ -564,3 +580,4 @@ def main() raises:
     test_access_and_getattr_give_the_presented_modes()
     test_dot_and_dotdot_walk_up_to_the_mount_root()
     test_a_handle_of_another_boot_is_stale_and_one_of_the_release_before_is_served()
+    test_a_reply_read_past_its_end_raises_naming_where_it_ends()

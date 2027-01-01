@@ -170,6 +170,7 @@ mojo_library(
         "tests/test_stored_formats_row.mojo",
         "tests/test_tree_files.mojo",
         "tests/test_tree_location.mojo",
+        "tests/test_tree_shared.mojo",
         "tests/test_tree_store_create.mojo",
         "tests/test_tree_store_fixture.mojo",
         "tests/test_tree_store_mount.mojo",

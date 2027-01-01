@@ -243,6 +243,17 @@ commit (`:tierstore_node_deb`), and `:fuse_during_update_released` against the l
 They are red on the farm while it does not pass `/dev/fuse` to a job, as `:switch` is. The first two are in no
 workflow; `:fuse_during_update_released` waits in the release's gate (below).
 
+The Mojo tierstore (`//src/tierstore_cli:tierstore`, built from this commit) has its own three, each run by hand with `buck2 test` and in no
+workflow, over `:tierstore_mojo_deb`, a `.deb` that puts it at `usr/libexec/tierstore/tierstore`: `:mojo_start_without_fs` runs `start-without-fs`
+alone, with no device, as `:released` does; `:mojo_mounts` runs `t1-cycles`, `t2-placements`, `t3-stall` and `restart` (`:mojo_mounts_driver`), and
+`:mojo_switch` runs `switch` (`:switch_driver`), both with `devices = ["fuse"]`, so red on the farm while it passes no `/dev/fuse`, as `:switch`
+is. Both units of `:mojo_switch` run the Mojo binary; a switch from the Rust release to the Mojo one and back is the driver's other form, with
+`--tierstore-from` and `--tierstore-to`, run by hand on a host that can mount. All three are red for now for another reason first: the
+`.deb` holds the program alone, and the program loads the Mojo runtime libraries from `lib/` beside it (its run path is `$ORIGIN/lib`), so it
+ends at once with `libKGENCompilerRTShared.so: cannot open shared object file`. The package's packer (buildrules' toy) takes single files, the
+toolchain gives the runtime libraries as one directory, and `static = True` is refused for this program (its closure opens libbz2, liblzma and
+libz at run time), so how the Mojo program's package carries its runtime is still to be settled.
+
 The runner of a `blackbox_test` gives the driver its root alone, so a driver of chosen cases or flags (`:switch_driver`, `:fuse_driver`, `:fuse_driver_64`) has them
 written into `tierstore-blackbox.args` beside it (`blackbox.bzl`), one per line, which the driver reads before the root when it is given the root alone; a bench's flags
 (`--pass heap`, `--pass crash`) go the same way into `tierstore-bench.args`, which the bench reads. The driver's other form

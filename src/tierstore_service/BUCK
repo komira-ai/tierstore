@@ -72,6 +72,7 @@ mojo_library(
         "tests/test_drain.mojo",
         "tests/test_io_lane.mojo",
         "tests/test_listeners.mojo",
+        "tests/test_live_gauges.mojo",
         "tests/test_metricz.mojo",
         "tests/test_start.mojo",
     ],

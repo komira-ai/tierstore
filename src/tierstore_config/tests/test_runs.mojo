@@ -168,7 +168,7 @@ def test_the_arguments_of_a_run() raises:
     _refused_run(_run_args("--serve"), 'unexpected argument "--serve"')
     _refused_run(_run_args("--check-config=yes"), 'unexpected argument "--check-config=yes"')
     _refused_run(_run_args("node.toml"), 'unexpected argument "node.toml"')
-    _refused_run(_run_args("--config=node.toml"), "this release checks a node file and serves none yet: give --check-config with --config")
+    _refused_run(_run_args("--config=node.toml"), "a check needs --check-config: a start is the serving node's (tierstore_node), not this run's")
 
 
 def test_a_drain_flag_is_a_duration() raises:

@@ -9,6 +9,7 @@ from clock import ManualClock
 from containers.slab import Slab
 from http_core.codec.types import HttpRequest
 from objectstore import (
+    CompletedPart,
     Path,
     STORE_ERR_MALFORMED,
     STORE_ERR_NOT_IMPLEMENTED,
@@ -20,8 +21,8 @@ from objectstore import (
     WritePrecondition,
 )
 from objectstore.types import CoalescePolicy
-from tierstore_front import NONE_DECLARED, FrontStore, declared_length
-from tierstore_front.testing import MemoryEndpoint, MemoryUpstream, memory_endpoint
+from tierstore_front import NONE_DECLARED, FrontCounts, FrontStore, declared_length
+from tierstore_front.testing import MemoryEndpoint, MemoryUpstream, element_of, header_of, memory_endpoint
 from tierstore_upstream import Held, UpstreamTuning, bytes_of
 
 comptime Store = FrontStore[MemoryEndpoint, ManualClock]
@@ -161,8 +162,54 @@ def test_the_declared_length_is_the_datas_as_the_head_states_it() raises:
     assert_equal(_length("content-length", "123456789012345678"), Int64(123456789012345678))
 
 
+def test_a_multipart_upload_with_each_part_declared_lands_whole() raises:
+    """An upload of two parts of 3 bytes, each with its length declared, is
+    completed into one object of 6 bytes, the first part's bytes then the
+    second's. Catches: a part sent upstream with the length of another, or a
+    completion that does not reach the upstream."""
+    var mem = SharedInMemoryConditionalStore()
+    var store = _store(memory_endpoint(mem))
+    var path = Path.parse("data/parts")
+    var upload = store.create_upload(path)
+    var parts = List[CompletedPart]()
+    for n in range(1, 3):
+        store.declare(3)
+        var body = Held(bytes_of(3, n))
+        parts.append(CompletedPart(n, store.upload_part(path, upload, n, 1024, body)))
+    var meta = store.complete_upload(path, upload, parts, WritePrecondition.none())
+    assert_equal(meta.size, Int64(6))
+    var want = bytes_of(3, 1)
+    want.extend(Span(bytes_of(3, 2)))
+    assert_equal(mem.get(path), want)
+
+
+def test_the_counts_of_a_front_compare_by_both_numbers_and_say_them() raises:
+    """Two counts differ when either number does, and a count is written as
+    its answers and its failed polls. Catches: a comparison of one number
+    only, which would let a test of a join miss a failed poll."""
+    assert_true(FrontCounts(1, 0) == FrontCounts(1, 0))
+    assert_true(FrontCounts(1, 0) != FrontCounts(1, 1))
+    assert_true(FrontCounts(1, 0) != FrontCounts(2, 0))
+    assert_equal(String(FrontCounts(2, 3)), "answered 2, failed polls 3")
+
+
+def test_the_readers_of_an_answer_say_none_for_what_it_lacks() raises:
+    """The test client's readers of an answer give a header's value and an
+    element's text, and `<none>` for a header or an element the answer does
+    not have. Catches: a reader that answers another header's value for a
+    missing one."""
+    var answer = String("HTTP/1.1 200 OK\r\nX-Kept: here\r\n\r\n<Key>k</Key>")
+    assert_equal(header_of(answer, "x-kept"), "here")
+    assert_equal(header_of(answer, "x-gone"), "<none>")
+    assert_equal(element_of(answer, "Key"), "k")
+    assert_equal(element_of(answer, "Gone"), "<none>")
+
+
 def main() raises:
     test_the_verbs_s3_server_does_not_call_are_refused_by_name()
     test_a_write_takes_the_declared_length_once_and_is_refused_without_one()
     test_a_conditional_delete_passes_through_and_is_refused_on_a_reserved_key()
     test_the_declared_length_is_the_datas_as_the_head_states_it()
+    test_a_multipart_upload_with_each_part_declared_lands_whole()
+    test_the_counts_of_a_front_compare_by_both_numbers_and_say_them()
+    test_the_readers_of_an_answer_say_none_for_what_it_lacks()

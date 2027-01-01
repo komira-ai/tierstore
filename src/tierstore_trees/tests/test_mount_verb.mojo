@@ -17,6 +17,8 @@ from std.os import makedirs
 from std.testing import assert_equal, assert_false, assert_true
 
 from libc.at_calls import at_cwd, fchmodat, symlinkat
+from tierstore_trees.mount_args import parse_mount
+from tierstore_trees.mount_waits import SystemWaits
 from tierstore_trees.mount_node import absolute, refusal, source_of
 from tierstore_trees.mount_testing import (
     Fake,
@@ -668,6 +670,37 @@ def test_a_command_line_that_is_wrong_is_refused_with_status_2_in_clap_s_form() 
     assert_true(ran.err.startswith("error: invalid value 'AAAA"), ran.err)
 
 
+def test_a_config_given_with_an_equals_sign_and_a_path_after_two_dashes_are_read() raises:
+    """`--config=<PATH>` is the option and its value, and what follows `--` is
+    an argument whatever it starts with: the id, then a path that begins
+    with a dash. Catches an option text taken for the path, or a path that
+    starts with a dash refused as an option."""
+    var id = String("ab") * 32
+    var argv = List[String]()
+    argv.append("tierstore")
+    argv.append("mount")
+    argv.append("--config=node.toml")
+    argv.append("--")
+    argv.append(id)
+    argv.append("-dash")
+    var args = parse_mount(argv)
+    assert_equal(args.config, "node.toml")
+    assert_equal(args.id, id)
+    assert_equal(args.path, "-dash")
+    assert_false(args.help)
+
+
+def test_the_system_waits_end_a_wait_of_no_stop_without_a_stop() raises:
+    """A wait of the system's, with no stop signal come, ends reporting no
+    stop, and a wait of no time too. Catches a wait that reports a stop that
+    did not come."""
+    var waits = SystemWaits()
+    assert_false(waits.stopped())
+    assert_false(waits.sleep_ms(0))
+    assert_false(waits.sleep_ms(1))
+    assert_false(waits.stopped())
+
+
 def main() raises:
     test_the_source_of_a_path_is_tierstore_mount_and_the_hash_of_the_absolute_path()
     test_a_relative_path_is_taken_from_the_working_directory()
@@ -689,4 +722,6 @@ def main() raises:
     test_unmount_removes_the_mount_and_succeeds_when_the_source_is_released()
     test_the_help_of_each_verb_is_its_section_of_the_reference()
     test_a_command_line_that_is_wrong_is_refused_with_status_2_in_clap_s_form()
+    test_a_config_given_with_an_equals_sign_and_a_path_after_two_dashes_are_read()
+    test_the_system_waits_end_a_wait_of_no_stop_without_a_stop()
     print("test_mount_verb: PASS")

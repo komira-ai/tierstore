@@ -2,13 +2,20 @@ load("@komira//tools/build/mojo:defs.bzl", "mojo_binary", "mojo_library")
 load("//:program.bzl", "program_name_test")
 
 # The full closure (rule M11): the packages of src/ the program runs (tierstore_config for `--check-config`,
-# tierstore_hook for `update-hook` and `config-hook`, tierstore_trees for `tree put`) with every package of src/ and
-# of komira they depend on (tierstore_trees's closure holds the other two's).
+# tierstore_hook for `update-hook` and `config-hook`, tierstore_trees for `tree put`, tierstore_node for a start)
+# with every package of src/ and of komira they depend on.
 _DEPS = [
     "//src/tierstore_cache:tierstore_cache",
     "//src/tierstore_config:tierstore_config",
+    "//src/tierstore_fetch:tierstore_fetch",
+    "//src/tierstore_fill:tierstore_fill",
+    "//src/tierstore_front:tierstore_front",
+    "//src/tierstore_fs:tierstore_fs",
     "//src/tierstore_hook:tierstore_hook",
+    "//src/tierstore_node:tierstore_node",
+    "//src/tierstore_service:tierstore_service",
     "//src/tierstore_trees:tierstore_trees",
+    "//src/tierstore_upstream:tierstore_upstream",
     "komira//src/arrow:arrow",
     "komira//src/arrow_ipc:arrow_ipc",
     "komira//src/async_api:async_api",
@@ -25,10 +32,13 @@ _DEPS = [
     "komira//src/containers:containers",
     "komira//src/counters:counters",
     "komira//src/crypto:crypto",
+    "komira//src/datetime:datetime",
     "komira//src/dynamic_filter:dynamic_filter",
     "komira//src/encoding:encoding",
     "komira//src/fork_join:fork_join",
     "komira//src/fs:fs",
+    "komira//src/fuse:fuse",
+    "komira//src/grpc:grpc",
     "komira//src/hashing:hashing",
     "komira//src/host_probe:host_probe",
     "komira//src/http_client:http_client",
@@ -42,6 +52,7 @@ _DEPS = [
     "komira//src/metrics:metrics",
     "komira//src/name_registry:name_registry",
     "komira//src/net:net",
+    "komira//src/nfs3_server:nfs3_server",
     "komira//src/objectstore:objectstore",
     "komira//src/objectstore_s3:objectstore_s3",
     "komira//src/plan_expr:plan_expr",
@@ -50,10 +61,12 @@ _DEPS = [
     "komira//src/proto_codec:proto_codec",
     "komira//src/protobuf:protobuf",
     "komira//src/retry:retry",
+    "komira//src/s3_server:s3_server",
     "komira//src/scalar_arithmetic:scalar_arithmetic",
     "komira//src/scan_source:scan_source",
     "komira//src/simd_ops:simd_ops",
     "komira//src/spsc_ring:spsc_ring",
+    "komira//src/supervisor:supervisor",
     "komira//src/sync:sync",
     "komira//src/toml:toml",
     "komira//src/trace:trace",
