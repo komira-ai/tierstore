@@ -9,13 +9,18 @@
 #    the settle, before its thread has seen the settle and stopped taking
 #    connections (front.mojo), is served all the same and not counted, as
 #    the Rust release's door serves the connections queued at the settle;
-# 2. answered with the page of `/metricz` (tierstore_service's `Metricz`,
-#    which the thread holds) when it is a GET or a HEAD of the path
-#    `/metricz` on a host that is not a bucket's, as the Rust release
-#    answers that probe (crates/tierstore/src/server/mod.rs, `probe`): not
-#    signed, 200, `text/plain`, and for a HEAD the length of the page and no
-#    body. On a bucket's virtual host (`server.domains`) the path is a key,
-#    and any other method or path goes on as an S3 request;
+# 2. answered as a probe when it is a GET or a HEAD of the path `/healthz`,
+#    `/readyz` or `/metricz` on a host that is not a bucket's, as the Rust
+#    release answers those probes (crates/tierstore/src/server/mod.rs,
+#    `probe`): not signed, `text/plain`, and for a HEAD the length of the
+#    body and no body. `/healthz` is 200 `ok`; `/readyz` is 200 with the
+#    ready body the front was started with (`ready`, `ready read-write` or
+#    `ready read-only`) until the service's drain begins
+#    (`RequestGate.ready`), then 503 `draining`; `/metricz` is 200 with the
+#    page of tierstore_service's `Metricz`, which the thread holds, the live
+#    gauges (`LiveGauges`) set on it first when the thread has them. On a
+#    bucket's virtual host (`server.domains`) the path is a key, and any
+#    other method or path goes on as an S3 request;
 # 3. given its length: the length of its body's data, as its head states it
 #    (`x-amz-decoded-content-length` for an aws-chunked body, else
 #    `Content-Length`), is declared to the front's store, which a write
@@ -34,12 +39,18 @@ from objectstore import RefinedStore
 from s3_server import S3Handler, S3ServerConfig
 from s3_server.body import drain
 from s3_server.request import TARGET_ROOT, resolve_target
-from tierstore_service import Metricz, RequestGate
+from tierstore_service import LiveGauges, Metricz, RequestGate
 
 from .store import FrontStore, NONE_DECLARED
 
 comptime METRICZ_PATH = "/metricz"
 """The path of the page of the metric families."""
+comptime HEALTHZ_PATH = "/healthz"
+"""The path of the probe that says the process runs."""
+comptime READYZ_PATH = "/readyz"
+"""The path of the probe that says the process takes new work."""
+comptime DRAINING_BODY = "draining"
+"""The body of the 503 of `/readyz` once the drain has begun."""
 comptime _DRAIN_BYTES = 1 << 20
 """The most bytes of a probe's body read and dropped before its answer, as
 s3_server drains the body of a request it refuses unread."""
@@ -67,14 +78,14 @@ def declared_length(req: HttpRequest) -> Int64:
     return n
 
 
-def is_metricz(req: HttpRequest, domains: List[String]) raises -> Bool:
-    """Whether `req` is the probe of `/metricz` (module header): a GET or a
-    HEAD of that path, its query aside, on a host that is not a bucket's
-    virtual host under one of `domains`."""
+def is_probe_of(req: HttpRequest, domains: List[String], path: String) raises -> Bool:
+    """Whether `req` is the probe of `path` (module header): a GET or a HEAD
+    of that path, its query aside, on a host that is not a bucket's virtual
+    host under one of `domains`."""
     var method = req.method.code
     if method != HTTP_METHOD_GET and method != HTTP_METHOD_HEAD:
         return False
-    if req.path != METRICZ_PATH:
+    if req.path != path:
         return False
     var host = String()
     for kv in req.headers.items():
@@ -83,11 +94,23 @@ def is_metricz(req: HttpRequest, domains: List[String]) raises -> Bool:
     return resolve_target(String("/"), host, domains).kind == TARGET_ROOT
 
 
+def is_metricz(req: HttpRequest, domains: List[String]) raises -> Bool:
+    """Whether `req` is the probe of `/metricz` (`is_probe_of`)."""
+    return is_probe_of(req, domains, METRICZ_PATH)
+
+
 def metricz_answer(var page: String, head: Bool) -> HttpResponse:
     """The answer to the probe: 200, `text/plain`, the page as its body, or
     for a HEAD its length and no body (http_server sends whatever body it is
     given, even to a HEAD)."""
-    var answer = HttpResponse.ok(page^)
+    return probe_answer(Int32(200), page^, head)
+
+
+def probe_answer(status: Int32, var text: String, head: Bool) -> HttpResponse:
+    """The answer to a probe: `status`, `text/plain`, `text` as its body, or
+    for a HEAD its length and no body."""
+    var answer = HttpResponse.ok(text^)
+    answer.status = status
     if head:
         answer.body = List[UInt8]()
     return answer^
@@ -101,6 +124,8 @@ struct FrontHandler[S: RefinedStore, C: Clock, K: AwsClock & Movable & Deinitabl
     var gate: RequestGate
     var page: Metricz
     var domains: List[String]
+    var ready_body: String
+    var gauges: Optional[LiveGauges]
 
     def __init__(
         out self,
@@ -109,7 +134,11 @@ struct FrontHandler[S: RefinedStore, C: Clock, K: AwsClock & Movable & Deinitabl
         var clock: Self.K,
         gate: RequestGate,
         var page: Metricz,
+        var ready_body: String = String("ready"),
+        gauges: Optional[LiveGauges] = None,
     ):
+        self.ready_body = ready_body^
+        self.gauges = gauges
         self.domains = config.virtual_host_domains.copy()
         self.s3 = S3Handler[FrontStore[Self.S, Self.C], Self.K](config^, store^, clock^)
         self.gate = gate.copy()
@@ -119,9 +148,22 @@ struct FrontHandler[S: RefinedStore, C: Clock, K: AwsClock & Movable & Deinitabl
         RT: Runtime
     ](mut self, mut reactor: Reactor[RT.Sink], var req: HttpRequest, mut body: RequestBodyReader) raises -> HttpResponse:
         var admitted = self.gate.admit()
+        var head = req.method.code == HTTP_METHOD_HEAD
+        if is_probe_of(req, self.domains, HEALTHZ_PATH):
+            drain(body, _DRAIN_BYTES)
+            _ = admitted^
+            return probe_answer(Int32(200), String("ok"), head)
+        if is_probe_of(req, self.domains, READYZ_PATH):
+            drain(body, _DRAIN_BYTES)
+            _ = admitted^
+            if self.gate.ready():
+                return probe_answer(Int32(200), self.ready_body.copy(), head)
+            return probe_answer(Int32(503), String(DRAINING_BODY), head)
         if is_metricz(req, self.domains):
             drain(body, _DRAIN_BYTES)
-            var probe = metricz_answer(self.page.render(), req.method.code == HTTP_METHOD_HEAD)
+            if self.gauges:
+                self.gauges.value().apply(self.page)
+            var probe = metricz_answer(self.page.render(), head)
             _ = admitted^
             return probe^
         self.s3.store.declare(declared_length(req))

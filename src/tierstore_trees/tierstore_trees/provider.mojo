@@ -36,7 +36,7 @@
 
 from std.collections import Dict, Optional
 
-from tierstore_cache import TreeStore as NodeTrees, TreeStoreError
+from tierstore_cache import SharedTrees as NodeTrees, TreeStoreError
 from tierstore_cache.tree_location import PlacementId
 from tierstore_cache.tree_store import ErrorKind
 from tstr_codec import TreeDigest
@@ -139,6 +139,10 @@ struct MountProvider[R: ObjectReader, T: Ticks](Movable):
     def held(self) -> Int:
         """How many sources the provider holds."""
         return len(self._held)
+
+    def budget(self) -> Int:
+        """The most sources the provider holds at once (`max_sources`)."""
+        return self._settings.max_sources
 
     def waiting(self) -> Int:
         """How many held sources have a preparation to run."""

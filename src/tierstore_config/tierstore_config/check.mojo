@@ -15,8 +15,8 @@
 # (or `--config=<file>`), `--check-config`, and the drain flags of the
 # release before, `--drain-lb-wait` and `--drain-deadline`; `parse_run_args`
 # reads them, for this run and for the program, which tells a check from a
-# start by them. This release serves no node yet, so a run without
-# `--check-config` is refused.
+# start by them. A start is the serving node's (tierstore_node), so a run
+# without `--check-config` is refused here.
 #
 # `load_checked` is the same load and the same checks for a start
 # (tierstore_service): it raises the line a refusal prints after
@@ -127,7 +127,7 @@ def check_config_run(args: List[String], host: HostFacts) -> CheckRun:
         )
     if not check:
         return _refused(
-            List[String](), "this release checks a node file and serves none yet: give --check-config with --config"
+            List[String](), "a check needs --check-config: a start is the serving node's (tierstore_node), not this run's"
         )
     var path = config.value()
     var loaded = Loaded()

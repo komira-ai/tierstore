@@ -56,7 +56,7 @@ from tierstore_cache import (
     MountErrorKind,
     MountTree,
     PlacementId,
-    TreeStore as NodeTrees,
+    SharedTrees as NodeTrees,
     image_path,
 )
 from tierstore_cache.tree_state import path_exists, read_file

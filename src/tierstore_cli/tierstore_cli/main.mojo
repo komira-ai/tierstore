@@ -6,28 +6,38 @@
 #
 # - `--version`: 0, `tierstore <version>+<commit>`;
 # - `--capabilities`: 0, the capabilities, none in this release;
-# - `update-hook`: the hook on `BinaryArm`, which refuses every step (this
-#   release has no ports of a real machine); its `install-binary` form, which
-#   reads the units' line and puts no binary in place (exit 1);
+# - `update-hook`: the hook on the systemd arm over this machine's ports
+#   (tierstore_hook's `run_update_hook_here`); its `install-binary` form on
+#   this machine (`run_install_binary_here`);
 # - `config-hook`: the hook on `ConfigArm`;
 # - `tree`: `tierstore tree`, which writes to the process's own streams, so
 #   its run gives back its status alone;
 # - a verb of the Rust release this release does not have: 2, named;
 # - a check: `check_config_run` on the host `host_of` reads, and only then;
-# - a start: refused, 2, by `check_config_run`'s words, before any file or
-#   the host is read: this release serves no node yet.
+# - a run with no `--config`: `check_config_run`'s refusal, the Rust
+#   release's words (no host is read);
+# - a start of a file: the serving node (tierstore_node's `serve_node`) on the host
+#   `host_of` reads, with the CPUs komira's `host_probe` counts for this
+#   process, the system's mount and the system's waits (SIGTERM and SIGINT),
+#   telling the service manager at `notify_socket` it is ready. A start writes
+#   to the process's own streams as it runs, so its run gives back its status
+#   alone.
 #
 # `tierstore_main` runs a command line on this process, writes both streams
 # and answers the status; bin/tierstore.mojo hands it the arguments, the
-# version and commit of the build, and the reader of this host.
+# version and commit of the build, the reader of this host and the value of
+# `NOTIFY_SOCKET`.
 # =============================================================================
 
 from std.io import FileDescriptor
 
+from host_probe.service_workers import service_worker_count
 from tierstore_config import HostFacts, check_config_run
-from tierstore_hook.install_binary import run_install_binary
-from tierstore_hook.verb import BinaryArm, ConfigArm, VerbRun, run_config_hook, run_update_hook
-from tierstore_trees import tree_main
+from tierstore_hook.here import run_install_binary_here, run_update_hook_here
+from tierstore_hook.verb import ConfigArm, VerbRun, run_config_hook
+from tierstore_node import SystemMounting, serve_node
+from tierstore_service import BuildInfo, ServiceHost
+from tierstore_trees import SystemWaits, tree_main
 
 from .command import Command
 from .release import Release, capabilities, capabilities_text, version_text
@@ -53,9 +63,24 @@ def _of(verb: VerbRun) -> Run:
     return Run(verb.code, verb.out, verb.err)
 
 
-def run_with(argv: List[String], release: Release, host_of: def () thin -> HostFacts) -> Run:
+def _cpus() -> Int:
+    """The CPUs this process may use, as komira's `host_probe` counts them:
+    at least 1."""
+    var count = 1
+    try:
+        count = service_worker_count()
+    except:
+        pass  # only a count given and below 1 is refused; none is given
+    return count
+
+
+def run_with(
+    argv: List[String], release: Release, host_of: def () thin -> HostFacts, notify_socket: String = ""
+) -> Run:
     """Runs `argv` (the program's name first) as the program of `release`
-    would, a check on the host `host_of` reads (the module header)."""
+    would, a check or a start on the host `host_of` reads, a start telling
+    the service manager at `notify_socket` it is ready (the module
+    header)."""
     var command: Command
     try:
         command = Command.parse(argv)
@@ -66,10 +91,9 @@ def run_with(argv: List[String], release: Release, host_of: def () thin -> HostF
     if command.kind == Command.CAPABILITIES:
         return Run(0, capabilities_text(capabilities()), String())
     if command.kind == Command.UPDATE_HOOK:
-        var arm = BinaryArm()
-        return _of(run_update_hook(argv, arm))
+        return _of(run_update_hook_here(argv))
     if command.kind == Command.INSTALL_BINARY:
-        return _of(run_install_binary(argv))
+        return _of(run_install_binary_here(argv))
     if command.kind == Command.CONFIG_HOOK:
         var arm = ConfigArm()
         return _of(run_config_hook(argv, arm))
@@ -80,6 +104,16 @@ def run_with(argv: List[String], release: Release, host_of: def () thin -> HostF
     var rest = List[String]()
     for i in range(1, len(argv)):
         rest.append(argv[i])
+    if command.kind == Command.SERVE and command.run.config:
+        var code = serve_node(
+            rest,
+            ServiceHost(host_of(), _cpus()),
+            BuildInfo(release.version, release.commit),
+            notify_socket,
+            SystemMounting(),
+            SystemWaits(),
+        )
+        return Run(code, String(), String())
     var host = HostFacts(euid=0, memory_bytes=0)
     if command.kind == Command.CHECK and command.run.config:
         host = host_of()
@@ -87,11 +121,13 @@ def run_with(argv: List[String], release: Release, host_of: def () thin -> HostF
     return Run(checked.status, checked.stdout, checked.stderr)
 
 
-def tierstore_main(argv: List[String], release: Release, host_of: def () thin -> HostFacts) -> Int:
+def tierstore_main(
+    argv: List[String], release: Release, host_of: def () thin -> HostFacts, notify_socket: String = ""
+) -> Int:
     """The program: runs `argv` (the program's name first) as `run_with`
     does, writes what it says to standard output and standard error, and
     answers the exit status."""
-    var run = run_with(argv, release, host_of)
+    var run = run_with(argv, release, host_of, notify_socket)
     if run.out.byte_length() > 0:
         print(run.out, end="", file=FileDescriptor(1), flush=True)
     if run.err.byte_length() > 0:

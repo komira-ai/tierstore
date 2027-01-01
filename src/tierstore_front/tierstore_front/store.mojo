@@ -4,10 +4,10 @@
 # `FrontStore[S, C]` is an objectstore `RefinedStore` over the tierstore
 # upstream (`tierstore_upstream.Upstream[S, C]`): s3_server turns each S3
 # request into calls of its verbs, and each verb passes through to the
-# upstream, with nothing kept between them (no cache: step T5 of
-# docs/design/mojo-tierstore.md). On the way it applies the front's one rule
-# of its own, the reserved prefixes (reserved.mojo), as the Rust release's
-# S3 front does:
+# upstream (step T5 of docs/design/mojo-tierstore.md), but for the GETs a
+# store started with `CachedReads` serves from the node's cache (below, step
+# T19a). On the way it applies the front's one rule of its own, the reserved
+# prefixes (reserved.mojo), as the Rust release's S3 front does:
 #
 #   - every verb on a reserved key, a copy whose source or destination is
 #     one among them, raises PERMISSION_DENIED before the upstream is called
@@ -23,6 +23,11 @@
 # `put_stream` and `upload_part` name none: the front's handler `declare`s
 # the length the request's head states before it hands the request on, and
 # the verb takes it. A write with none declared is refused, MALFORMED.
+#
+# A store started with `CachedReads` (cached.mojo) serves a GET of a key
+# under a prefix the node caches from the cache, with the head of the object
+# from the upstream; every other verb, and a GET of any other key, passes
+# through.
 #
 # A `FrontStore` and its clones share one upstream and serve one thread: each
 # thread of the front (front.mojo) builds its own. The verbs s3_server does
@@ -53,6 +58,7 @@ from objectstore.store import CloneableConditionalWriteStore, ConditionalWriteSt
 from objectstore.types import CoalescePolicy, ListResult
 from tierstore_upstream import OBJECT_TYPE, Upstream
 
+from .cached import CachedReads, range_of
 from .reserved import is_reserved
 
 comptime NONE_DECLARED: Int64 = -1
@@ -65,10 +71,12 @@ struct _Shared[S: RefinedStore, C: Clock](Movable):
 
     var upstream: Upstream[Self.S, Self.C]
     var declared: Int64
+    var cached: Optional[CachedReads]
 
-    def __init__(out self, var upstream: Upstream[Self.S, Self.C]):
+    def __init__(out self, var upstream: Upstream[Self.S, Self.C], var cached: Optional[CachedReads] = None):
         self.upstream = upstream^
         self.declared = NONE_DECLARED
+        self.cached = cached^
 
 
 def _refused(key: String) -> Error:
@@ -103,8 +111,8 @@ struct FrontStore[S: RefinedStore, C: Clock](
 
     var _shared: ArcPointer[_Shared[Self.S, Self.C]]
 
-    def __init__(out self, var upstream: Upstream[Self.S, Self.C]):
-        self._shared = ArcPointer[_Shared[Self.S, Self.C]](_Shared[Self.S, Self.C](upstream^))
+    def __init__(out self, var upstream: Upstream[Self.S, Self.C], var cached: Optional[CachedReads] = None):
+        self._shared = ArcPointer[_Shared[Self.S, Self.C]](_Shared[Self.S, Self.C](upstream^, cached^))
 
     def __init__(out self, *, shared: ArcPointer[_Shared[Self.S, Self.C]]):
         self._shared = shared.copy()
@@ -172,8 +180,13 @@ struct FrontStore[S: RefinedStore, C: Clock](
     ) raises -> ObjectMeta:
         """The bytes of `path` that `byte_range` selects, in the upstream's
         own pieces (`chunk_bytes` is the caller's wish; the upstream sets its
-        size at its start)."""
+        size at its start); for a key the node caches, from the cache, with
+        the object's head from the upstream (module header)."""
         _check(path)
+        if self._shared[].cached and self._shared[].cached.value().covers(path.raw()):
+            var meta = self._shared[].upstream.head(path)
+            self._shared[].cached.value().read(path.raw(), range_of(byte_range, UInt64(meta.size)), sink)
+            return meta^
         return self._shared[].upstream.get_stream(path, byte_range, sink)
 
     def put_stream[B: ChunkSource](

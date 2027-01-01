@@ -350,6 +350,22 @@ def main() raises:
     assert_equal(other.grpc_status, 12)
 ```
 
+`provider_serve.mojo` serves the provider on its Unix socket (the Rust
+release's `server/provider/socket.rs` and `listener.rs`).
+`ProviderServer[R, T].start(socket, provider, drain_ms)` removes the socket
+file an earlier run left at the path, and refuses, by name, a regular file, a
+directory or a symbolic link there, leaving it; binds the socket with the mode
+0600; and serves the front as gRPC over HTTP/2 with prior knowledge (komira's
+`HttpServer` over the listener's descriptor) from a thread named `provider`,
+which runs the provider's preparations after each poll, so a Prepare with no
+Mount places its tree in the background. `gauges()` is a `ProviderGauges`, a
+handle any thread reads without a lock: `preparing()`, `held()` and `budget()`.
+`stop()` stops taking connections, lets the running calls finish for `drain_ms`
+(then cuts them), joins the thread and removes the socket file if the path
+still leads to the file it made. Not ported: the mode 0660 and group of
+`params.client_group`, and the rename over the path that a hand-over needs.
+`tests/test_provider_serve.mojo` calls it over the real socket with `UnixCalls`.
+
 ## The tree core
 
 The tree core of `tierstore fs` (step T12 of docs/design/mojo-tierstore.md;

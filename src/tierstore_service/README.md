@@ -49,7 +49,12 @@ through its `RequestGate`. `Service.settings()` gives the settings of the node f
   `tierstore_config_info` (`config_sha256` of the bytes of the node file the start read), with the labels the Rust
   release writes and its update hook reads back. The families of the parts this release does not serve (the hot
   and cold tiers of a storage node with the requests of their stores, and the OCI front) are in no block. A page is
-  a value its holder counts into and renders from one thread.
+  a value its holder counts into and renders from one thread. `LiveGauges` (live_gauges.mojo) is a copyable
+  handle on five atomic figures, settable from any thread (`set_preparing`, `set_sources`, `set_blocking`): the
+  series `tierstore_provider_preparing`, `tierstore_resource_held` and `tierstore_resource_budget` of the resource
+  `sources`, `tierstore_blocking_threads` and `tierstore_blocking_threads_limit`, which the black-box case t3-stall
+  reads; `apply` writes them on a page made with `live_blocks()`, as the S3 front does before it renders.
+  `/healthz` and `/readyz` are answered by the front (`Service.ready` is what `/readyz` says).
 
 A service started from a node file (the helpers of `tierstore_service.testing` write one with its key files under
 `$TEST_TMPDIR`): a job on its I/O lane, a buffer of its read pool, and its drain while a request runs:

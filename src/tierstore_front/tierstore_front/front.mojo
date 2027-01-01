@@ -27,7 +27,15 @@
 # Each thread holds its own page of `/metricz` (tierstore_service's
 # `Service.metricz`): the build the front is started with and the digest of
 # the node file, with none of the blocks of families on, since the front
-# counts none of them yet (handler.mojo answers the probe).
+# counts none of them yet, unless it is given `LiveGauges`: then the page
+# has the blocks `provider`, `resources` and `blocking` (`live_blocks`), and
+# each thread sets the five live series from the handle just before it
+# renders the page. Every family of those blocks is rendered, as the Rust
+# release renders the block of a source it has; those the front does not
+# count stay at zero (a family of fixed labels) or have no series yet (the
+# resources other than `sources`). The thread also answers `/healthz` and
+# `/readyz` (handler.mojo): the ready body, `ready`, `ready read-write` or
+# `ready read-only`, is given at the start (`ready_body`).
 #
 # A node file the front cannot serve as the Rust release would is refused
 # at the start, by name (`start_front`): `local_cache.write_through = false`,
@@ -90,9 +98,10 @@ from objectstore import RefinedStore
 from s3_server import S3AccessKey, S3ServerConfig
 from tierstore_config import Settings
 from tierstore_config.keys import read_access_key
-from tierstore_service import BuildInfo, MetriczBlocks, RequestGate, SETTLED, Service, ServiceHost
+from tierstore_service import BuildInfo, LiveGauges, MetriczBlocks, RequestGate, SETTLED, Service, ServiceHost, live_blocks
 from tierstore_upstream import Upstream
 
+from .cached import CachedReads
 from .handler import FrontHandler
 from .store import FrontStore
 
@@ -255,6 +264,38 @@ struct _FrontLoop[S: RefinedStore, C: Clock, K: AwsClock & Movable & Deinitable]
         self.failed_polls = _serve_polls(self.served, self.gate, self.stop, self.pause_ms)
 
 
+def _join_bodies[B: ThreadBody](mut threads: Slab[NamedThread[B]], mut bodies: Slab[B]) -> Optional[String]:
+    """Joins every thread of `threads`, the last first, whatever any of them
+    raised, and moves the bodies of those that ended well to `bodies`.
+    Returns the first failure, as the text of its error."""
+    var failure = Optional[String]()
+    while len(threads) > 0:
+        var thread = threads.take_at(len(threads) - 1)
+        try:
+            bodies.append(thread.join())
+        except e:
+            if not failure:
+                failure = Optional[String](String(e))
+    return failure^
+
+
+def _raise_failure(failure: Optional[String]) raises:
+    """Raises `failure` as an error, when there is one."""
+    if failure:
+        raise Error(failure.value())
+
+
+def _stopped_start[B: ThreadBody](stop: ArcPointer[_Stop], mut threads: Slab[NamedThread[B]], var error: Error) -> Error:
+    """Undoes a start that failed after threads began: they are told to stop
+    at their next poll and joined (what they raise is not reported), so none
+    polls a socket after the start's error, which is handed back to be
+    raised."""
+    _ = stop[].word.fetch_add(Int64(1))
+    var bodies = Slab[B](capacity=len(threads))
+    _ = _join_bodies(threads, bodies)
+    return error^
+
+
 struct Front[S: RefinedStore, C: Clock, K: AwsClock & Movable & Deinitable](Movable):
     """The running threads of an S3 front (module header)."""
 
@@ -289,21 +330,16 @@ struct Front[S: RefinedStore, C: Clock, K: AwsClock & Movable & Deinitable](Mova
         with the others; the first such error is raised once the sockets
         are closed."""
         var counts = FrontCounts(0, 0)
-        var failure = Optional[String]()
-        while len(self._threads) > 0:
-            var thread = self._threads.take_at(len(self._threads) - 1)
-            try:
-                var loop = thread.join()
-                counts.answered += loop.served.handler.s3.requests
-                counts.failed_polls += loop.failed_polls
-            except e:
-                # Every thread is still joined and the sockets closed; the
-                # first failure is raised after.
-                if not failure:
-                    failure = Optional[String](String(e))
+        var loops = Slab[_FrontLoop[Self.S, Self.C, Self.K]](capacity=len(self._threads))
+        # Every thread is still joined and the sockets closed; the first
+        # failure is raised after.
+        var failure = _join_bodies(self._threads, loops)
+        while len(loops) > 0:
+            var loop = loops.take_at(len(loops) - 1)
+            counts.answered += loop.served.handler.s3.requests
+            counts.failed_polls += loop.failed_polls
         service.close_listeners()
-        if failure:
-            raise Error(failure.value())
+        _raise_failure(failure)
         return counts
 
     def stop[T: StealableTask, J: BlockingJob](var self, mut service: Service[T, J]) raises -> FrontCounts:
@@ -363,11 +399,20 @@ def front_threads[T: StealableTask, J: BlockingJob](service: Service[T, J]) -> I
 def start_front[
     T: StealableTask, J: BlockingJob, S: RefinedStore, C: Clock, K: AwsClock & Copyable & Movable & Deinitable
 ](
-    mut service: Service[T, J], var upstreams: Slab[Upstream[S, C]], clock: K, host: ServiceHost, build: BuildInfo
+    mut service: Service[T, J],
+    var upstreams: Slab[Upstream[S, C]],
+    clock: K,
+    host: ServiceHost,
+    build: BuildInfo,
+    ready_body: String = String("ready"),
+    gauges: Optional[LiveGauges] = None,
+    cached: Optional[CachedReads] = None,
 ) raises -> Front[S, C, K]:
     """Serves the sockets of `service` from a thread for each of `upstreams`,
-    signed requests checked against `clock`, and `/metricz` with the build
-    `build` (module header). Refuses fewer upstreams than sockets, and a
+    signed requests checked against `clock`, `/metricz` with the build
+    `build` and, when given, the live gauges `gauges`, and `/readyz` with the
+    body `ready_body` until the drain begins, and when `cached` is given, the
+    GETs of the keys it caches from the cache (module header). Refuses fewer upstreams than sockets, and a
     node file the front cannot serve."""
     var settings = service.settings()
     var config = front_config(settings, host)
@@ -382,6 +427,7 @@ def start_front[
     var body_idle_ms = Int(settings.number("server.body_idle_timeout"))
     var pause_ms = Int(settings.number("server.accept_pause"))
     var gate = service.gate()
+    var blocks = live_blocks() if gauges else MetriczBlocks.none()
     var stop = ArcPointer[_Stop](_Stop())
     var threads = Slab[NamedThread[_FrontLoop[S, C, K]]](capacity=count)
     var index = 0
@@ -394,21 +440,14 @@ def start_front[
             var server = HttpServer.from_listening_fd(
                 config=server_config, router=Router(), listen_fd=fds[index % len(fds)]
             )
-            var page = service.metricz(build, MetriczBlocks.none())
-            var handler = FrontHandler[S, C, K](config.copy(), FrontStore[S, C](upstream^), clock.copy(), gate, page^)
+            var page = service.metricz(build, blocks)
+            var handler = FrontHandler[S, C, K](
+                config.copy(), FrontStore[S, C](upstream^, cached.copy()), clock.copy(), gate, page^, ready_body.copy(), gauges
+            )
             var served = _Served[S, C, K](server^, handler^, body_idle_ms)
             var body = _FrontLoop[S, C, K](served^, gate, stop, pause_ms)
             threads.append(NamedThread[_FrontLoop[S, C, K]](String("s3-front-", index), body^))
             index += 1
     except e:
-        # The threads started end at their next poll, and are joined before
-        # the start's error is raised, so none polls a socket after it.
-        _ = stop[].word.fetch_add(Int64(1))
-        while len(threads) > 0:
-            var thread = threads.take_at(len(threads) - 1)
-            try:
-                _ = thread.join()
-            except:
-                pass  # the start's own error is the one raised
-        raise e^
+        raise _stopped_start(stop, threads, e^)
     return Front[S, C, K](threads^, stop, notes^)

@@ -22,13 +22,23 @@ The update hook and the config hook of the Mojo tierstore
 - `InstallBinary` (args.mojo) is the command line of the form a unit runs
   before it starts the service, `update-hook install-binary [--release <dir>]
   [--run-as <account> -- <program> <args>...]`; `run_install_binary`
-  (install_binary.mojo) answers it. `BinaryArm` (verb.mojo) is the arm the
-  tierstore program runs the steps on.
+  (install_binary.mojo) does it: it puts the binary of a release at the
+  service binary path and, with `--run-as`, executes the program as the account.
+- `Machine` (machine.mojo, with machine_units, machine_files, machine_http and
+  machine_binary) is the `SystemdPorts` of a real host over a root directory
+  (the program gives `/`): the units through `systemctl`, the markers, the state
+  directory with its lock and its atomically replaced `state.json`, the GET of
+  the instances' port, the releases' binaries (capabilities and check-config) and
+  the copy of the binary the units run. Every program it runs goes through a
+  `Runner` (runner.mojo): `SystemRunner` runs it with a time limit, an output cap
+  and a closed environment; `FakeRunner` (testing_runner.mojo) answers from a
+  script. `run_update_hook_here` and `run_install_binary_here` (here.mojo) are
+  the verb and the install form on this machine. `BinaryArm` (verb.mojo) is the
+  arm of a program that has no ports; it refuses every step by name.
 
-The other steps of the systemd arm, the launchd arm, the steps of the config
-hook, what `install-binary` does and the adapters of a real machine come with
-the steps that port them; a step this release has no code for is refused by
-name, and so is every `install-binary` and every step of `BinaryArm`.
+The other steps of the systemd arm, the launchd arm and the steps of the config
+hook come with the steps that port them; a step this release has no code for is
+refused by name, and so is every step of `BinaryArm`.
 
 The examples run on the tests' fake machine (`tierstore_hook.testing`).
 
@@ -124,9 +134,9 @@ assert_equal(
 assert_equal(got.err, "tierstore config-hook: prepare needs the staged release directory\n")
 ```
 
-The install form reads the command line of the plist of a Mac, and answers,
-in this release, that it puts no binary in place; a line it refuses exits 2
-with the usage:
+The install form reads the command line of the plist of a Mac, and puts the
+binary of the release it names in place on this machine; a line it refuses exits
+2 with the usage, and a release that is not there exits 1:
 
 <!-- mojo-hidden from std.testing import assert_equal -->
 ```mojo
@@ -142,6 +152,8 @@ assert_equal(selects_install_binary(line), True)
 var got = run_install_binary(line)
 assert_equal(got.code, 2)
 assert_equal(got.err, String('tierstore update-hook install-binary: unexpected argument "--bogus"\n', INSTALL_BINARY_USAGE, "\n"))
+var gone: List[String] = ["tierstore", "update-hook", "install-binary", "--release", "/nonexistent-tierstore-release"]
+assert_equal(run_install_binary(gone).code, 1)
 ```
 
 `BinaryArm` refuses every step by name once the command line and the params

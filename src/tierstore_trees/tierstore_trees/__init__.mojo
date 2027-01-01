@@ -12,7 +12,10 @@ on the seams a test gives.
 The mount provider (step T11): `MountProvider` answers Prepare, Mount,
 Release and Sweep over a store it reads tree lists from (`ObjectReader`)
 and the node's tree store (src/tierstore_cache); `ProviderFront` is it as
-the gRPC calls of `tierstore.mount.v1` and `jobscheduler.provider.v1`.
+the gRPC calls of `tierstore.mount.v1` and `jobscheduler.provider.v1`;
+`ProviderServer` serves them on the provider's Unix socket from a thread of
+its own, runs the preparations in the background, and `ProviderGauges` is its
+live counts for `/metricz`.
 
 The tree core of `tierstore fs` (step T12): `TreeCore` answers lookup,
 getattr, readlink, opendir, readdir, open, read and release on inode numbers
@@ -64,6 +67,7 @@ from .provider import MountProvider, ProviderSettings
 from .provider_error import ProviderError
 from .provider_front import ProviderFront
 from .provider_names import SourceId
+from .provider_serve import ProviderGauges, ProviderServer
 from .provider_wire import (
     KeptAttempt,
     MountResponse,

@@ -12,8 +12,9 @@
 # `SystemdArm` is the update hook's steps over the ports of a machine, and
 # `ConfigArm` the config hook's.
 #
-# `BinaryArm` is the update hook's steps in the program of this release,
-# which has no ports of a real machine: it refuses each step by name.
+# `BinaryArm` is the update hook's steps of a program that has no ports of a
+# real machine: it refuses each step by name. The program of this release runs
+# `SystemdArm` over `Machine` instead (here.mojo).
 #
 # A command line, a params file or an artifact that is refused runs no step:
 # the words go to standard error and the last line is a `bad_args` or
@@ -231,8 +232,9 @@ struct ConfigArm(Movable, StepRunner):
 
 
 struct BinaryArm(Movable, StepRunner):
-    """The update hook's steps in the tierstore program of this release, which
-    has no ports of a real machine (no units, markers or state directory):
+    """The update hook's steps of a program that has no ports of a real machine
+    (no units, markers or state directory; the program of this release has them,
+    `run_update_hook_here` in here.mojo):
     a service manager that is neither systemd nor launchd is refused first,
     as the Rust release does for every step, and every step is then refused
     by name."""
