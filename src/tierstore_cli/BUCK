@@ -91,6 +91,11 @@ mojo_library(
     conda = False,
     deps = _DEPS,
     test_data = {
+        # The command reference of the Rust binary the build writes from its `--help` (crates/tierstore/BUCK's `docs_site`,
+        # `cli`): the help the program prints is held to its section `## tierstore`.
+        "tests/test_help.mojo": {
+            "reference/cli.md": "//crates/tierstore:docs_cli",
+        },
         # The units, the plists and the example node file of this repository's packaging, at their path in the
         # repository: the binary is held to the command lines they give it.
         "tests/test_units.mojo": {
@@ -100,6 +105,7 @@ mojo_library(
     test_srcs = [
         "tests/test_capabilities.mojo",
         "tests/test_dispatch.mojo",
+        "tests/test_help.mojo",
         "tests/test_host.mojo",
         "tests/test_units.mojo",
         "tests/test_version.mojo",
