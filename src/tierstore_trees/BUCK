@@ -74,7 +74,8 @@ _DEPS = [
 # tree_put.mojo are the put lock and the put; tree_verb.mojo is the command, which reads the node file with
 # src/tierstore_config; seams.mojo is the clock, the dice and the output the put runs on, and testing.mojo the
 # folders the tests make. The provider*.mojo files are the mount provider (step T11): its messages, the names
-# of its sources, its calls over src/tierstore_cache's tree store, and its gRPC front on komira's `connect`.
+# of its sources, its calls over src/tierstore_cache's tree store, its gRPC front on komira's `connect`, and (provider_serve.mojo)
+# that front served on the provider's Unix socket from a thread of its own, on komira's `http_server` and `async_rt`.
 # The mount_*.mojo files are `tierstore mount <id> <path>` and `tierstore unmount <path>` (step T23): mount_args.mojo
 # the command lines and their `--help`, mount_node.mojo the node file's facts, the absolute path, the source of a path
 # and the refusals told, mount_service.mojo the seam of the node's mount service and what is said of its faults,
@@ -147,6 +148,7 @@ mojo_library(
         "tests/test_provider_front.mojo",
         "tests/test_provider_lists.mojo",
         "tests/test_provider_names.mojo",
+        "tests/test_provider_serve.mojo",
         "tests/test_provider_wire.mojo",
         "tests/test_put_answers.mojo",
         "tests/test_s3_store.mojo",

@@ -10,7 +10,7 @@
 #   at the fixed time `NOW`.
 # - `Client` sends a request to the front on a connection of its own,
 #   signed with the node file's access key (or the key it is given) at
-#   `NOW`, and gives back the
+#   `NOW` (or the time it is given), and gives back the
 #   whole answer; `status_of`, `header_of`, `body_of`, `element_of` read it.
 #   `Client.begin` sends only the first bytes of a request and hands back
 #   the connection (`Pending`), so a test holds the request in the front's
@@ -32,7 +32,7 @@ from crypto import hex_lower_array_32, sha256
 from objectstore import FaultStore, SharedInMemoryConditionalStore
 from std.sys.info import CompilationTarget
 from tierstore_config import RunFlags
-from tierstore_service import BuildInfo, Service, start_service
+from tierstore_service import BuildInfo, LiveGauges, Service, start_service
 from tierstore_service.testing import HeldJob, RequestTask, node_file, node_host, port_of
 from tierstore_upstream import CutStore, Upstream, UpstreamTuning
 
@@ -59,8 +59,9 @@ comptime ANSWER_WAIT_MS = 30_000
 comptime _READ_BYTES = 4096
 
 
-# The `[local_cache]` line of every node a test starts a front for: a
-# node that takes writes (the front refuses a read cache at its start).
+# The `[local_cache]` line of the nodes a test starts a front for to write
+# through it: a node that takes writes (without it the node is a read
+# cache, which refuses them; handler.mojo).
 comptime WRITES = "write_through = true\n"
 
 
@@ -104,14 +105,24 @@ struct Served(Movable):
             _ = self.front.take().stop(self.service)
 
 
-def served(name: String, endpoint: MemoryEndpoint, server: String = "", threads: Int = 1) raises -> Served:
+def served(
+    name: String,
+    endpoint: MemoryEndpoint,
+    server: String = "",
+    threads: Int = 1,
+    ready_body: String = "ready",
+    gauges: Optional[LiveGauges] = None,
+) raises -> Served:
     """A service from the node file of `name` (`server` added to its
-    `[server]`) and its front of `threads` threads over `endpoint`."""
+    `[server]`) and its front of `threads` threads over `endpoint`, started
+    with the ready body `ready_body` and the live gauges `gauges`."""
     var file = node_file(name, server, cache=WRITES)
     var host = node_host(file)
     var service = start_service[RequestTask, HeldJob](file, host, RunFlags.none())
     var port = port_of(service.addresses()[0])
-    var front = start_front(service, memory_upstreams(endpoint, threads), FixedClock(NOW), host, fixture_build())
+    var front = start_front(
+        service, memory_upstreams(endpoint, threads), FixedClock(NOW), host, fixture_build(), ready_body, gauges
+    )
     return Served(service^, front^, port)
 
 
@@ -159,17 +170,21 @@ struct Client(Movable):
     var port: UInt16
     var key_id: String
     var secret: String
+    var now: Int
+    """The time the client signs at, in seconds since 1970."""
 
-    def __init__(out self, port: UInt16, key_id: String = KEY_ID, secret: String = SECRET):
+    def __init__(out self, port: UInt16, key_id: String = KEY_ID, secret: String = SECRET, now: Int = NOW):
         self.port = port
         self.key_id = key_id
         self.secret = secret
+        self.now = now
 
     def wire(
         self, method: String, target: String, extra: List[Header] = List[Header](), body: String = ""
     ) raises -> List[UInt8]:
         """The bytes of `method target` with the headers `extra` and `body`,
-        signed with the client's key at `NOW`."""
+        signed with the client's key at its time (`NOW` unless it was given
+        another)."""
         var headers = List[Header]()
         headers.append(Header(String("Host"), String("127.0.0.1:", Int(self.port))))
         for h in extra:
@@ -178,7 +193,7 @@ struct Client(Movable):
             AwsCredential(self.key_id, self.secret, String("")),
             String("us-east-1"),
             String("s3"),
-            amz_date_from_unix(NOW),
+            amz_date_from_unix(self.now),
             sign_payload_header=True,
             normalize_path=False,
             uri_encode_path=False,

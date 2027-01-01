@@ -36,7 +36,9 @@ from tierstore_trees.mount_service import (
 from tierstore_trees.mount_system import (
     BindMounter,
     LinkMounter,
+    SystemMounter,
     Way,
+    _hex_value,
     admin,
     mount_points,
     mounter_of,
@@ -362,6 +364,48 @@ def test_a_zero_wait_returns_without_a_stop() raises:
     assert_false(waits.sleep_ms(0))
 
 
+def test_the_system_mounter_that_binds_refuses_what_it_cannot_do_and_finds_no_mount_at_a_plain_directory() raises:
+    """The system's mounter, in its bind form, finds no mount at a scratch
+    directory, refuses an unmount of it and a bind of a source that is not
+    there, and leaves nothing mounted. Catches: a plain directory taken as
+    mounted, or a refused bind that leaves a mount behind."""
+    comptime if CompilationTarget.is_linux():
+        var root = scratch("msys_system_bind")
+        var plain = String(root, "/plain")
+        makedirs(plain, exist_ok=True)
+        var mounter = SystemMounter(False)
+        assert_true(mounter.way() == Way.BIND)
+        assert_false(mounter.mounted(plain))
+        var unmounted = Optional[String]()
+        try:
+            mounter.unmount(plain)
+        except e:
+            unmounted = String(e)
+        assert_true(Bool(unmounted))
+        var bound = Optional[String]()
+        try:
+            mounter.bind(String(root, "/absent"), plain)
+        except e:
+            bound = String(e)
+        assert_true(Bool(bound))
+        assert_false(mounter.mounted(plain))
+    else:
+        print("skipped: the bind mounter is Linux's; this system mounts with links")
+
+
+def test_a_capability_set_is_read_as_at_most_sixteen_hex_digits_of_either_case() raises:
+    """A hex number of one to sixteen digits, of lower or upper case, is read;
+    an empty text, a text of seventeen digits and a text with a digit that is
+    not hex are none. Catches: a value read past 64 bits, or an upper-case
+    digit refused."""
+    assert_equal(_hex_value("ff").value(), UInt64(255))
+    assert_equal(_hex_value("ABCDEF").value(), UInt64(0xABCDEF))
+    assert_equal(_hex_value("ffffffffffffffff").value(), UInt64.MAX)
+    assert_false(Bool(_hex_value("")))
+    assert_false(Bool(_hex_value("00000000000000000")))
+    assert_false(Bool(_hex_value("12g4")))
+
+
 def main() raises:
     test_the_mount_points_are_the_fifth_fields_with_their_escapes_undone()
     test_a_link_is_made_only_where_nothing_is_and_only_a_link_is_removed()
@@ -372,4 +416,6 @@ def main() raises:
     test_the_error_of_a_call_is_a_fault_of_its_kind()
     test_a_socket_nobody_listens_on_is_told_as_no_mount_service()
     test_a_zero_wait_returns_without_a_stop()
+    test_the_system_mounter_that_binds_refuses_what_it_cannot_do_and_finds_no_mount_at_a_plain_directory()
+    test_a_capability_set_is_read_as_at_most_sixteen_hex_digits_of_either_case()
     print("test_mount_system: PASS")

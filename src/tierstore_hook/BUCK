@@ -6,7 +6,9 @@ load("@komira//tools/build/mojo:defs.bzl", "mojo_library")
 # hooks (record.mojo, held to the Rust release's fixtures), the ports of the systemd arm (ports.mojo) and the
 # looks at the service (look.mojo), what `prepare` reads of the node's file (shape.mojo, old_layout.mojo), and the
 # systemd arm's `prepare` and `rollback` (systemd*.mojo), the command line of `update-hook install-binary`
-# (install_binary.mojo, step T19), with testing.mojo, the fake machine of its tests.
+# (install_binary.mojo, step T19), and the real host ports of both (step T19a: runner.mojo, the programs a step runs;
+# machine*.mojo, the files, units, binary and HTTP of a host under a root; here.mojo, the verbs on the host's root
+# `/`), with testing*.mojo, the fake machine and the fake runner of its tests.
 #
 # `buck2 build //src/tierstore_hook:tierstore_hook` runs every test of `test_srcs` and the examples of README.md,
 # and makes the package only once they all pass.
@@ -20,14 +22,45 @@ mojo_library(
     # awslc) for the digests of the fixtures; runtime_paths for the scratch directory of the verb's tests.
     deps = [
         "//src/tierstore_config:tierstore_config",
+        "komira//src/arrow:arrow",
+        "komira//src/arrow_ipc:arrow_ipc",
+        "komira//src/async_api:async_api",
+        "komira//src/async_rt:async_rt",
+        "komira//src/atomic_alias:atomic_alias",
         "komira//src/awslc:awslc",
+        "komira//src/byte_buffer:byte_buffer",
+        "komira//src/clock:clock",
+        "komira//src/column_kernels:column_kernels",
+        "komira//src/compression:compression",
+        "komira//src/containers:containers",
+        "komira//src/counters:counters",
         "komira//src/crypto:crypto",
+        "komira//src/dynamic_filter:dynamic_filter",
         "komira//src/encoding:encoding",
+        "komira//src/hashing:hashing",
+        "komira//src/host_probe:host_probe",
+        "komira//src/join_assembly:join_assembly",
         "komira//src/json:json",
         "komira//src/libc:libc",
+        "komira//src/log:log",
+        "komira//src/lz4:lz4",
+        "komira//src/metrics:metrics",
+        "komira//src/name_registry:name_registry",
+        "komira//src/plan_expr:plan_expr",
+        "komira//src/plan_ir:plan_ir",
+        "komira//src/plan_stats:plan_stats",
         "komira//src/proto_codec:proto_codec",
         "komira//src/protobuf:protobuf",
+        "komira//src/retry:retry",
+        "komira//src/scalar_arithmetic:scalar_arithmetic",
+        "komira//src/scan_source:scan_source",
+        "komira//src/simd_ops:simd_ops",
+        "komira//src/spsc_ring:spsc_ring",
+        "komira//src/supervisor:supervisor",
+        "komira//src/sync:sync",
         "komira//src/toml:toml",
+        "komira//src/trace:trace",
+        "komira//src/zlib:zlib",
         "komira//tools/build/mojo/runtime_paths:runtime_paths",
     ],
     test_data = {
@@ -42,8 +75,14 @@ mojo_library(
         "tests/test_args.mojo",
         "tests/test_binary_arm.mojo",
         "tests/test_fake.mojo",
+        "tests/test_here.mojo",
         "tests/test_install_binary.mojo",
         "tests/test_look.mojo",
+        "tests/test_machine_binary.mojo",
+        "tests/test_machine_files.mojo",
+        "tests/test_machine_http.mojo",
+        "tests/test_machine_steps.mojo",
+        "tests/test_machine_units.mojo",
         "tests/test_params.mojo",
         "tests/test_prepare.mojo",
         "tests/test_prepare_checks.mojo",
@@ -54,6 +93,7 @@ mojo_library(
         "tests/test_record_rules.mojo",
         "tests/test_report.mojo",
         "tests/test_rollback.mojo",
+        "tests/test_runner.mojo",
         "tests/test_session.mojo",
         "tests/test_shape.mojo",
         "tests/test_stale.mojo",

@@ -34,7 +34,7 @@
 
 from std.collections import Optional
 
-from tierstore_cache import Location, TreeStore as NodeTrees, TreeStoreError
+from tierstore_cache import Location, SharedTrees as NodeTrees, TreeStoreError
 from tierstore_cache.tree_store import ErrorKind
 from tstr_codec import BuiltTree, NewEntry, TreeDigest, TreeLimits, build_tree
 from tstree_codec import ListImage, NoSpans, is_tree_list_v2, open_sidecar, parse_tree_list

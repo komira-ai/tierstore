@@ -79,8 +79,10 @@ assert_equal(speaker.out_lines()[0], "ab12 run-a")
 
 The FUSE frontend of `put/` and the ingest's watcher and serving loop come
 with the steps that serve them; the mount lock and the hand-over of a live
-mount (step T20), the opens that wait on a fill, and the counts and metrics
-come with the steps that port them.
+mount (step T20), and the counts and metrics come with the steps that port
+them. The session answers an OPEN whose file must be filled without holding the
+tree core's lock (the fill waits on the network): every other request is
+answered while it waits, and the fills of a mount run one at a time.
 
 The examples run on the tests' fake kernel (`tierstore_fs.testing`: a socket
 pair in place of `/dev/fuse`) and their sample tree, placed at `files`.

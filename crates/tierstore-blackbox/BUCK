@@ -244,6 +244,57 @@ blackbox_test(
     driver = ":fuse_driver",
 )
 
+# The Mojo tierstore (src/tierstore_cli's `tierstore`, built from this commit) as a .deb that puts it where the driver looks for the package's
+# binary, and the black-box cases run against it (docs/design/mojo-tierstore.md, step T19a of section 6, its beta column). Each is run by hand
+# with `buck2 test` of its name; none has labels, so no workflow runs it. `mojo_start_without_fs` is the root form with no case, which runs
+# `start-without-fs` alone, as `:released` does, and needs no device. `mojo_mounts` runs the cases of a node with a mount, `t1-cycles`,
+# `t2-placements`, `t3-stall` and `restart`, and `mojo_switch` the case `switch` (both units of the Mojo binary: a switch from the Rust release
+# to the Mojo one and back is the driver's flags form, `--tierstore-from` and `--tierstore-to`, which a `blackbox_test` does not give); both need
+# /dev/fuse in the job (`devices = ["fuse"]`), which the farm does not yet pass, so, as `:switch`, they are in the release gate's waiting list
+# (`LINUX_WAITING` of crates/xtask/src/release/mac_check_args.rs), which names them and does not run them. All three are red first because this .deb holds the program alone, without the Mojo runtime libraries it loads from lib/ beside
+# it: the program is to be one static ELF file (komira's `mojo_binary(static = True)`), which waits on a komira that no longer opens the codecs
+# at run time (README.md says why).
+bench_deb(
+    name = "tierstore_mojo_deb",
+    bins = "//src/tierstore_cli:tierstore",
+    binary = "tierstore",
+    dest = "usr/libexec/tierstore/tierstore",
+)
+
+blackbox_test(
+    name = "mojo_start_without_fs",
+    image = "docker://docker.io/library/ubuntu@sha256:f610ab94648195aa356059f5b41d6085c9d4d903c072430cdd1af7bdb646106b",
+    packages = [":tierstore_mojo_deb"],
+    driver = ":driver",
+)
+
+blackbox_driver(
+    name = "mojo_mounts_driver",
+    bins = ":bin",
+    cases = [
+        "restart",
+        "t1-cycles",
+        "t2-placements",
+        "t3-stall",
+    ],
+)
+
+blackbox_test(
+    name = "mojo_mounts",
+    image = "docker://docker.io/library/ubuntu@sha256:f610ab94648195aa356059f5b41d6085c9d4d903c072430cdd1af7bdb646106b",
+    packages = [":tierstore_mojo_deb"],
+    devices = ["fuse"],
+    driver = ":mojo_mounts_driver",
+)
+
+blackbox_test(
+    name = "mojo_switch",
+    image = "docker://docker.io/library/ubuntu@sha256:f610ab94648195aa356059f5b41d6085c9d4d903c072430cdd1af7bdb646106b",
+    packages = [":tierstore_mojo_deb"],
+    devices = ["fuse"],
+    driver = ":switch_driver",
+)
+
 # The driver of `:examples_linux_x86_64`: `tierstore-examples-check` alone (README.md, "The examples on a clean install").
 blackbox_driver(
     name = "examples_driver",

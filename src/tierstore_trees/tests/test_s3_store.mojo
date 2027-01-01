@@ -38,7 +38,7 @@ from http_core.transport.scripted import ScriptedConnector, ScriptedStream
 from tierstore_trees.folder_tree import tree_from_folder
 from tierstore_trees.s3_store import S3TreeStore
 from tierstore_trees.seams import CountingDice, LinesSpeaker, VirtualTicks
-from tierstore_trees.store import Body, already_there, store_status, tried_again
+from tierstore_trees.store import Body, already_there, answer_text, store_status, tried_again
 from tierstore_trees.testing import scratch, write_file
 from tierstore_trees.tree_lock import LockKind
 from tierstore_trees.tree_put import Put
@@ -527,6 +527,34 @@ def test_a_put_whose_first_dial_is_refused_tries_it_again_and_sends_the_tree() r
     assert_equal(_dials()[], 7)
 
 
+def test_a_refusal_whose_kind_is_not_closed_is_no_already_there() raises:
+    """A text that names `StoreError[ALREADY_EXISTS` and never closes the
+    bracket names no kind: the create is not taken for one the key already
+    holds, and the text is told as it is. Catches: a kind cut out of text that
+    does not carry one."""
+    assert_false(already_there("StoreError[ALREADY_EXISTS"))
+    assert_true(already_there("put failed: StoreError[ALREADY_EXISTS] the key holds an object"))
+    assert_equal(answer_text("StoreError[ALREADY_EXISTS"), "StoreError[ALREADY_EXISTS")
+
+
+def _mk_unmade() raises -> ScriptedConnector:
+    raise Error("no connector can be made")
+
+
+def test_a_store_whose_connector_cannot_be_made_says_the_s3_client_failed() raises:
+    """A store whose connector cannot be made is not made: it raises `the S3
+    client:` and the connector's words, at the start and not at the first
+    request. Catches: a failure to build the client that waits for the first
+    object."""
+    var said = String()
+    try:
+        _ = _store(_mk_unmade)
+    except e:
+        said = String(e)
+    assert_true(said.startswith("the S3 client: "), said)
+    assert_true("no connector can be made" in said, said)
+
+
 def main() raises:
     test_a_head_gives_none_for_no_object_and_the_length_of_one()
     test_a_bounded_read_is_a_head_then_a_get_within_the_bound()
@@ -535,4 +563,6 @@ def main() raises:
     test_a_remove_sends_one_delete_of_its_key()
     test_a_listing_reads_its_pages()
     test_a_put_whose_first_dial_is_refused_tries_it_again_and_sends_the_tree()
+    test_a_refusal_whose_kind_is_not_closed_is_no_already_there()
+    test_a_store_whose_connector_cannot_be_made_says_the_s3_client_failed()
     print("test_s3_store: PASS")

@@ -9,6 +9,7 @@ from std.collections import Optional
 from std.os import makedirs
 from std.testing import assert_equal, assert_false, assert_true
 
+from libc.owned_fd import OwnedFd
 from libc.path_calls import lstat
 
 from tierstore_fs.put_error import (
@@ -26,7 +27,7 @@ from tierstore_fs.put_error import (
     PutError,
 )
 from tierstore_fs.put_replay import Entry
-from tierstore_fs.put_stage import stage_name
+from tierstore_fs.put_stage import StageDir, stage_name
 from tierstore_fs.put_store import DirUse, Gauge
 from tierstore_fs.put_testing import (
     START_MS,
@@ -44,6 +45,7 @@ from tierstore_fs.put_testing import (
     written,
 )
 from tierstore_fs.put_upload import PutOutcome
+from tierstore_trees.testing import scratch
 
 comptime DIR = "cas/b/1/n"
 
@@ -359,6 +361,69 @@ def test_the_stage_of_the_system_says_its_free_bytes_and_refuses_what_is_not_its
     assert_equal(store._files.free_bytes() > 0, True)
 
 
+def _stage_refusal_of_write(mut stage: StageDir) -> Optional[PutError]:
+    """What a write to the staged file 0 of `stage` is refused with."""
+    var bytes = bytes_of("x")
+    try:
+        stage.write_at(0, 0, Span(bytes))
+    except e:
+        return Optional[PutError](e^)
+    return None
+
+
+def _stage_refusal_of_free_bytes(mut stage: StageDir) -> Optional[PutError]:
+    """What the free bytes of `stage` are refused with."""
+    try:
+        _ = stage.free_bytes()
+    except e:
+        return Optional[PutError](e^)
+    return None
+
+
+def test_a_stage_that_the_system_cannot_look_in_is_refused_as_an_io_error() raises:
+    """A stage whose directory lies below a file cannot be looked in: a write
+    and the volume's free bytes are each refused as an I/O error, `EIO`, and a
+    stage directory that is not there has no volume to ask. Catches: a failure
+    of the system taken for a staged file that is gone, or a refusal that
+    carries no errno."""
+    var root = scratch("put-stage-system")
+    write_text(String(root, "/f"), "a file")
+    var below = StageDir(String(root, "/f/stage"))
+    assert_equal(_errno(_stage_refusal_of_write(below)), EIO)
+    assert_equal(_errno(_stage_refusal_of_free_bytes(below)), EIO)
+    var missing = StageDir(String(root, "/missing"))
+    assert_equal(_errno(_stage_refusal_of_free_bytes(missing)), EIO)
+    assert_equal(missing.directory(), String(root, "/missing"))
+
+
+def test_a_journal_that_cannot_be_written_refuses_a_create_and_a_rename_but_not_an_unlink() raises:
+    """With the journal's file gone from under the store, a create is refused
+    `EIO` saying the put journal, and leaves no staged file and no name; a
+    rename of a `.part` name is refused `EIO` and the name stays; an unlink
+    still takes the staged file away (the change stands, the failure is
+    said). Catches: a create that keeps a file the journal does not know, a
+    rename that changes a name the journal never heard of, or an unlink that
+    waits on a journal that cannot be written."""
+    var rig = PutRig("put-store-journal-gone")
+    var store = rig.open()
+    var handle = store.create(put_dir(DIR), "a.part", START_MS)
+    _ = store.release(handle)
+    var before = rig.stage_files()
+    store._journal._fd = OwnedFd(Int32(-1))
+    var created = create_refusal(store, DIR, "b.part")
+    assert_equal(_errno(created), EIO)
+    assert_true(created.value().why.startswith("the put journal: "), created.value().why)
+    assert_false(Bool(store.find(put_dir(DIR), "b.part")))
+    assert_equal(len(rig.stage_files()), len(before))
+    var renamed = rename_refusal(store, DIR, "a.part", "c.part")
+    assert_equal(_errno(renamed), EIO)
+    assert_true(Bool(store.find(put_dir(DIR), "a.part")))
+    assert_false(Bool(store.find(put_dir(DIR), "c.part")))
+    store.unlink(put_dir(DIR), "a.part")
+    assert_false(Bool(store.find(put_dir(DIR), "a.part")))
+    assert_equal(len(rig.stage_files()), len(before) - 1)
+
+
 def main() raises:
     test_a_created_file_is_staged_under_a_number_of_20_digits()
     test_a_create_is_refused_for_a_bad_name_a_final_name_or_a_name_held()
@@ -374,3 +439,5 @@ def main() raises:
     test_handles_are_released_and_taken_over_for_a_staged_file_alone()
     test_the_directories_that_hold_names_are_told()
     test_the_stage_of_the_system_says_its_free_bytes_and_refuses_what_is_not_its_file()
+    test_a_stage_that_the_system_cannot_look_in_is_refused_as_an_io_error()
+    test_a_journal_that_cannot_be_written_refuses_a_create_and_a_rename_but_not_an_unlink()

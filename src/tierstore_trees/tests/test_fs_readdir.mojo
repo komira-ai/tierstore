@@ -11,7 +11,7 @@ from std.testing import assert_equal, assert_false, assert_true
 
 from tierstore_cache.tree_store_testing import small_tree
 
-from tierstore_trees.fs_core import TREE_TTL_S
+from tierstore_trees.fs_core import TREE_TTL_S, DirItem
 from tierstore_trees.fs_ino import ROOT, TREES, ino_of
 from tierstore_trees.fs_placed import dir_ino
 from tierstore_trees.fs_testing import (
@@ -153,6 +153,20 @@ def test_one_tree_at_two_locations_has_two_roots_with_their_own_parents() raises
     assert_equal(_joined(_listed(core, one, 2).names()), "bin empty lib link zero")
 
 
+def test_a_listing_that_is_full_counts_the_entries_it_is_offered_past_its_most() raises:
+    """A listing that takes one entry says it is full after the first and
+    keeps nothing of the second, counting it as offered past the end. Catches:
+    a listing that grows past what its reader can take."""
+    var core = fixture_core("fs-list-full")
+    var entry = found(core, ROOT, "rec")
+    var listing = Listing(1)
+    assert_false(listing.add(1, DirItem(".", entry.copy())))
+    assert_equal(listing.past_full, 0)
+    assert_false(listing.add(2, DirItem("..", entry.copy())))
+    assert_equal(len(listing.items), 1)
+    assert_equal(listing.past_full, 1)
+
+
 def main() raises:
     test_a_listing_has_the_dots_then_the_children_and_resumes_from_a_position()
     test_the_dots_of_a_directory_below_the_root_are_it_and_its_parent()
@@ -160,3 +174,4 @@ def main() raises:
     test_an_image_directory_lists_its_children_in_name_order()
     test_what_is_not_a_directory_of_a_tree_is_not_listed()
     test_one_tree_at_two_locations_has_two_roots_with_their_own_parents()
+    test_a_listing_that_is_full_counts_the_entries_it_is_offered_past_its_most()

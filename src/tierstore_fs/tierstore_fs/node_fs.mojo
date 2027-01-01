@@ -36,11 +36,19 @@
 #     with the errno of the refusal (`EIO`); an opcode komira's `fuse` does not
 #     decode (GETXATTR, LISTXATTR, ...) is `ENOSYS`.
 #
-# Every request is answered at once, on the thread that read it: the tree core
-# of this step answers from memory and from files the cache holds. What the
-# Rust adapter parks (the opens that wait on a fill, the trees read lazily
-# through the read path), the counted lookups and forgets, the put directory
-# and the timing of requests come with the steps that port them.
+# `handle` answers every request, an OPEN included, in one call, on the thread
+# that read it: the tree core answers from memory and from files the cache
+# holds, and an OPEN whose file the cache does not hold fills it inside that
+# call (`TreeCore.open`), so a caller that holds one lock for `handle` holds
+# it for the fill. The session (session.mojo) does not: it answers an OPEN in
+# two steps, `open_begin` (the file's span, or the answer when no fill is
+# needed: an empty file, a refusal) and, once the fill is done, `open_finish`
+# (the handle and the answer), each called under the core's lock and the fill
+# between them under no lock but the fills', so a fill that waits on the
+# network holds up no other request. Both keep every rule of OPEN above.
+# What the Rust adapter parks (the trees read lazily through the read path),
+# the counted lookups and forgets, the put directory and the timing of
+# requests come with the steps that port them.
 # =============================================================================
 
 from std.builtin.swap import swap
@@ -64,7 +72,7 @@ from fuse import (
     StatfsOut,
     parse_operation,
 )
-from tierstore_trees import DirItem, DirSink, Entry, FsErrno, Looked, PackSpans, Ticks, TreeCore
+from tierstore_trees import DirItem, DirSink, Entry, FileSpan, FsErrno, HeldSpan, Looked, PackSpans, Ticks, TreeCore
 
 from .answers import absent_out, entry_kind, entry_out, kernel_attr, kernel_errno
 from .pages import Pages, inval_attrs
@@ -190,12 +198,69 @@ struct NodeFs[P: PackSpans, T: Ticks](Movable):
 
     def handle[o: Origin[mut=False]](mut self, request: Request[o], device: ArcPointer[FuseDevice]):
         """Answers `request` on `device`, the descriptor that read it."""
-        var node = request.header.nodeid
         var answer: _Answer
         try:
             answer = self._answer(request, device)
         except e:
             answer = _Answer.failed(e.errno())
+        self._reply(request, answer^, device)
+
+    def open_begin[o: Origin[mut=False]](
+        mut self, request: Request[o], device: ArcPointer[FuseDevice]
+    ) -> Optional[FileSpan]:
+        """The first step of an OPEN `request` answered in two (the module
+        header): the span the file is read from, when its bytes must be
+        filled (`PackSpans.span`) before the open is answered, by
+        `open_finish`. None when the request is answered here, on `device`:
+        an empty file (opened), or a refusal (an open for writing `EROFS`, a
+        directory, a link, an inode that is not there, a file of bytes with
+        no pack, a body too short)."""
+        var node = request.header.nodeid
+        var writing: Bool
+        try:
+            writing = (parse_operation(request).open_in().flags & O_ACCMODE) != 0
+        except e:
+            self._reply(request, _Answer.failed(e.errno()), device)
+            return None
+        if writing:
+            self._reply(request, _Answer.failed(kernel_errno(FsErrno.ROFS)), device)
+            return None
+        var span: Optional[FileSpan]
+        try:
+            span = self._core.span_of(node)
+        except e:
+            if e == FsErrno.IO:
+                # What the kernel kept of the file is not vouched for.
+                _ = self._pages.doubt(node)
+            self._reply(request, _Answer.failed(kernel_errno(e)), device)
+            return None
+        if not span:
+            self._reply(request, self._opened(node, self._core.open_empty(), device), device)
+            return None
+        return span^
+
+    def open_finish[o: Origin[mut=False]](
+        mut self,
+        request: Request[o],
+        device: ArcPointer[FuseDevice],
+        span: FileSpan,
+        held: Optional[HeldSpan],
+    ):
+        """The last step of an OPEN `request` answered in two: the fill of
+        `span` (from `open_begin`) gave `held`, where the cache holds it, or
+        none when it failed (`EIO`, and the file's pages are no longer
+        vouched for). Answers on `device`."""
+        var node = request.header.nodeid
+        if not held:
+            _ = self._pages.doubt(node)
+            self._reply(request, _Answer.failed(kernel_errno(FsErrno.IO)), device)
+            return
+        self._reply(request, self._opened(node, self._core.open_held(span, held.value()), device), device)
+
+    def _reply[o: Origin[mut=False]](mut self, request: Request[o], var answer: _Answer, device: ArcPointer[FuseDevice]):
+        """Writes `answer` to `request` on `device`; an open the kernel does
+        not take is given back, and its vouch taken back."""
+        var node = request.header.nodeid
         var replier = Replier(request.header.unique, device)
         var taken: Bool
         if answer.errno != 0:
@@ -289,6 +354,10 @@ struct NodeFs[P: PackSpans, T: Ticks](Movable):
                 # What the kernel kept of the file is not vouched for.
                 _ = self._pages.doubt(node)
             return _Answer.failed(kernel_errno(e))
+        return self._opened(node, fh, device)
+
+    def _opened(mut self, node: UInt64, fh: UInt64, device: ArcPointer[FuseDevice]) -> _Answer:
+        """The answer to an OPEN of `node` that gave the handle `fh`."""
         var keep = self._pages.keeps(node)
         if not keep:
             # The attributes first, so that a size the kernel kept is asked

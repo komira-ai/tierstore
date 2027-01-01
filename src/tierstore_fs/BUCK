@@ -109,6 +109,7 @@ mojo_library(
         "tests/test_nfs_handle.mojo",
         "tests/test_nfs_mount.mojo",
         "tests/test_nfs_runner_integration.mojo",
+        "tests/test_open_fill.mojo",
         "tests/test_open_read.mojo",
         "tests/test_put_commit.mojo",
         "tests/test_put_journal.mojo",

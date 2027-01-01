@@ -28,7 +28,15 @@
 #     read: `EIO`, when it holds the request's unique; nothing otherwise.
 # Every other request goes to the adapter (node_fs.mojo), under the lock of
 # the state the readers share (`Shared`): the tree core answers one request
-# at a time.
+# at a time, from memory and from files the cache holds. An OPEN is the one
+# request that may wait on the network, for the fill of the file's pack, and
+# does not hold that lock while it does: under the lock the adapter finds the
+# file's span and answers at once when no fill is needed (an empty file, a
+# refusal); otherwise the lock is given back, the fill runs holding only the
+# fills' lock (`Shared.fills`), and the lock is taken again to open the file
+# and answer. The fills of a mount are filled one at a time: the cache's real
+# fill is safe for calls at once, but the trait (`PackSpans`) does not say so.
+# Every other request is answered meanwhile.
 #
 # A read of the descriptor that answers 0 is the connection's end (an
 # unmount, or the kernel's ENODEV); one interrupted (EINTR), or whose request
@@ -57,6 +65,7 @@ from fuse import (
 from sync import SpinMutex
 from tierstore_trees import PackSpans, Ticks
 
+from .nfs_fs import fill
 from .node_fs import NodeFs
 
 comptime PAGE = 4096
@@ -212,14 +221,39 @@ def answer_init(device: ArcPointer[FuseDevice], config: InitConfig) raises -> Ne
 
 
 struct Shared[P: PackSpans, T: Ticks](Movable):
-    """What the readers of a connection share: the adapter, under `lock`."""
+    """What the readers of a connection share: the adapter, under `lock`,
+    and `fills`, the lock of the fills of its OPENs, which is taken with
+    `lock` not held (the module header)."""
 
     var lock: SpinMutex
+    var fills: SpinMutex
     var fs: NodeFs[Self.P, Self.T]
 
     def __init__(out self, var fs: NodeFs[Self.P, Self.T]):
         self.lock = SpinMutex()
+        self.fills = SpinMutex()
         self.fs = fs^
+
+
+def _open_apart[P: PackSpans, T: Ticks, o: Origin[mut=False]](
+    mut shared: ArcPointer[Shared[P, T]], request: Request[o], device: ArcPointer[FuseDevice]
+):
+    """Answers the OPEN `request` (the module header): the file's span under
+    the lock, the fill under the fills' lock alone, the open under the lock
+    again."""
+    shared[].lock.lock()
+    var span = shared[].fs.open_begin(request, device)
+    shared[].lock.unlock()
+    if not span:
+        return
+    # Only the cache's pack files are asked, which no other request touches,
+    # so the core's lock is not held (nor needed) for the length of the fill.
+    shared[].fills.lock()
+    var filled = fill(shared[].fs.core().spans(), span.value())
+    shared[].fills.unlock()
+    shared[].lock.lock()
+    shared[].fs.open_finish(request, device, span.value(), filled.held)
+    shared[].lock.unlock()
 
 
 def route[P: PackSpans, T: Ticks, o: Origin[mut=False]](
@@ -241,6 +275,9 @@ def route[P: PackSpans, T: Ticks, o: Origin[mut=False]](
         return True
     if code == Opcode.INIT.code():
         _ = _answer_errno(device, request.header.unique, Errno.EIO)
+        return False
+    if code == Opcode.OPEN.code():
+        _open_apart(shared, request, device)
         return False
     # The core answers one request at a time. A reader that waits here
     # sleeps after a few tries (komira's `SpinMutex`), so the others do not

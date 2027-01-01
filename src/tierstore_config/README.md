@@ -65,7 +65,8 @@ assert_equal(said, "reading the config file no-such-node.toml: No such file or d
 ```
 
 A file that cannot be read is refused with its path, and so is a run
-without `--check-config`, since this release serves no node yet:
+without `--check-config`, which is a start: the serving node's
+(tierstore_node), not a check's:
 
 <!-- mojo-hidden from std.testing import assert_equal -->
 ```mojo
@@ -93,7 +94,7 @@ var run = check_config_run(args, HostFacts(euid=0, memory_bytes=0))
 assert_equal(run.status, 2)
 assert_equal(
     run.stderr,
-    "tierstore: this release checks a node file and serves none yet: give --check-config with --config\n",
+    "tierstore: a check needs --check-config: a start is the serving node's (tierstore_node), not this run's\n",
 )
 ```
 

@@ -13,11 +13,13 @@
 
 from std.testing import assert_equal, assert_false, assert_true
 
-from tierstore_cache.tree_state import read_file
+from tierstore_cache.tree_state import make_directory, read_file
 from tstr_codec import TreeDigest
 
 from tierstore_trees.fs_table import TableErrorKind, TreeTable
-from tierstore_trees.fs_testing import FIXTURES
+from tierstore_trees.fs_core import CoreSettings
+from tierstore_trees.fs_testing import FIXTURE_NOW, FIXTURES, FsCore, OWNER_GID, OWNER_UID, PackFiles, store_over
+from tierstore_trees.seams import VirtualTicks
 from tierstore_trees.testing import scratch
 
 
@@ -130,9 +132,26 @@ def test_a_new_mount_starts_the_table_empty_and_a_digest_is_what_the_record_hold
     assert_equal(second.digest_of(1).value().hex(), hex)
 
 
+def test_a_core_over_a_runtime_directory_that_is_not_there_is_not_made() raises:
+    """A core whose runtime directory is not there raises the table's words,
+    `the table of tree numbers: ...`, instead of serving with no table.
+    Catches: a core made over a table it cannot write."""
+    var root = scratch("fs-core-no-run")
+    var cache = String(root, "/cache")
+    make_directory(cache)
+    var settings = CoreSettings(OWNER_UID, OWNER_GID, String(root, "/no/such/dir"))
+    var said = String("made")
+    try:
+        _ = FsCore(settings^, store_over(cache, FIXTURE_NOW), PackFiles(String(root, "/packs")), VirtualTicks(FIXTURE_NOW))
+    except e:
+        said = String(e)
+    assert_true(said.startswith("the table of tree numbers: "), said)
+
+
 def main() raises:
     test_a_table_numbers_trees_from_one_and_writes_the_fixture_bytes()
     test_a_number_reads_back_its_digest_from_the_file()
     test_a_full_table_gives_no_number_and_keeps_the_ones_it_gave()
     test_a_table_that_cannot_be_made_or_read_is_an_io_error()
     test_a_new_mount_starts_the_table_empty_and_a_digest_is_what_the_record_holds()
+    test_a_core_over_a_runtime_directory_that_is_not_there_is_not_made()

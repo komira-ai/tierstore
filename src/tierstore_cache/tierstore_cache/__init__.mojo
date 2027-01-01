@@ -62,6 +62,9 @@ Modules:
   - tree_start.mojo  : reading the tree store's directory back at a start.
   - tree_store.mojo  : `TreeStore`: create a tree and its placement, read
                        them back, locate a key or a path.
+  - tree_shared.mojo : `SharedTrees`: one tree store that the threads of a
+                       serving node share (the mount provider and the tree
+                       core of the mount), each call under its lock.
   - tree_mount.mojo  : what the store answers the mount: `MountPlace` (where
                        a path under the mount is) and `MountTree` (a
                        placement's tree, an image or a `FlatTree`), with
@@ -375,6 +378,7 @@ from .tree_files import (
 from .tree_location import Located, Location, LocationError, PlacementId
 from .tree_mount import FlatEntry, FlatKind, FlatTree, MAX_FLAT_ENTRIES, MountError, MountErrorKind, MountPlace, MountTree
 from .tree_state import Dropped, SpanCheck, TreesConfig
+from .tree_shared import SharedTrees
 from .tree_store import Created, PlacementInfo, TreeStore, TreeStoreError
 from .write_behind_route import (
     AckNode,

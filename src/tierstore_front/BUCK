@@ -1,9 +1,9 @@
 load("@komira//tools/build/mojo:defs.bzl", "mojo_library", "mojo_test")
 
-# The S3 front of the Mojo tierstore with no cache (docs/design/mojo-tierstore.md, step T5 of section 6): komira's
+# The S3 front of the Mojo tierstore (docs/design/mojo-tierstore.md, steps T5 and T19a of section 6): komira's
 # s3_server over the tierstore upstream. reserved.mojo holds the prefixes the proxy keeps for itself; store.mojo
-# the store s3_server serves from, which passes every verb through to the upstream and keeps the reserved keys
-# out of reach; handler.mojo one request (counted by the service's gate, its length declared to the store);
+# the store s3_server serves from, which passes every verb through to the upstream (but for the GETs it serves
+# from the node's cache, cached.mojo) and keeps the reserved keys out of reach; handler.mojo one request (counted by the service's gate, its length declared to the store);
 # front.mojo the threads that serve the service's sockets, to the end of a drain; testing.mojo the in-memory
 # upstreams, the started front and the signing client that the tests use.
 #
@@ -13,8 +13,12 @@ load("@komira//tools/build/mojo:defs.bzl", "mojo_library", "mojo_test")
 # The full closure (rule M11): the tierstore packages below it with their closures, and komira's s3_server
 # and http_server with theirs (xml for s3_server's documents).
 _DEPS = [
+    "//src/tierstore_cache:tierstore_cache",
     "//src/tierstore_config:tierstore_config",
+    "//src/tierstore_fetch:tierstore_fetch",
+    "//src/tierstore_fill:tierstore_fill",
     "//src/tierstore_service:tierstore_service",
+    "//src/tierstore_trees:tierstore_trees",
     "//src/tierstore_upstream:tierstore_upstream",
     "komira//src/arrow:arrow",
     "komira//src/arrow_ipc:arrow_ipc",
@@ -28,6 +32,7 @@ _DEPS = [
     "komira//src/clock:clock",
     "komira//src/column_kernels:column_kernels",
     "komira//src/compression:compression",
+    "komira//src/connect:connect",
     "komira//src/containers:containers",
     "komira//src/counters:counters",
     "komira//src/crypto:crypto",
@@ -36,6 +41,8 @@ _DEPS = [
     "komira//src/encoding:encoding",
     "komira//src/fork_join:fork_join",
     "komira//src/fs:fs",
+    "komira//src/fuse:fuse",
+    "komira//src/grpc:grpc",
     "komira//src/hashing:hashing",
     "komira//src/host_probe:host_probe",
     "komira//src/http_client:http_client",
@@ -62,9 +69,12 @@ _DEPS = [
     "komira//src/scan_source:scan_source",
     "komira//src/simd_ops:simd_ops",
     "komira//src/spsc_ring:spsc_ring",
+    "komira//src/supervisor:supervisor",
     "komira//src/sync:sync",
     "komira//src/toml:toml",
     "komira//src/trace:trace",
+    "komira//src/tstr_codec:tstr_codec",
+    "komira//src/tstree_codec:tstree_codec",
     "komira//src/uuid:uuid",
     "komira//src/xml:xml",
     "komira//src/zlib:zlib",
@@ -82,11 +92,14 @@ mojo_library(
         "komira//src/tests/conformance/komira_objectstore_conformance:komira_objectstore_conformance",
     ],
     test_srcs = [
+        "tests/test_cached.mojo",
         "tests/test_front_conformance.mojo",
         "tests/test_front_polls.mojo",
         "tests/test_front_start.mojo",
+        "tests/test_front_threads.mojo",
         "tests/test_metricz_route.mojo",
         "tests/test_pins_keys.mojo",
+        "tests/test_probes.mojo",
         "tests/test_reserved.mojo",
         "tests/test_store.mojo",
     ],

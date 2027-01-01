@@ -15,9 +15,11 @@ from std.testing import assert_equal, assert_false, assert_true
 
 from tstr_codec import BlobSource, BuiltTree, NewEntry, TreeDigest, TreeLimits, build_tree
 
+from tierstore_trees.fs_core import FsErrno
 from tierstore_trees.fs_ino import ROOT, TREES, ino_of
 from tierstore_trees.fs_placed import dir_ino
 from tierstore_trees.fs_testing import (
+    FillGate,
     FsCore,
     at_paths,
     bytes_of_text,
@@ -25,6 +27,7 @@ from tierstore_trees.fs_testing import (
     found,
     lookup_said,
     open_said,
+    opendir_said,
     place,
 )
 from tierstore_trees.testing import fixture_bytes
@@ -234,6 +237,41 @@ def test_an_open_in_halves_asks_the_cache_nothing_and_reads_what_it_gave() raise
     assert_equal(core.open_files(), 2)
 
 
+def _found_said(mut core: FsCore, parent: UInt64, name: String) -> String:
+    """What `found` raises for `name` in `parent`, or `found`."""
+    try:
+        _ = found(core, parent, name)
+    except e:
+        return String(e)
+    return String("found")
+
+
+def test_an_open_that_passes_an_open_gate_asks_once_and_reads() raises:
+    """With the fill gate open, an open of `hello.txt` is let through at its
+    one ask, the gate having counted it, and answers `opened`; a directory
+    opens for listing and says `opened`, and an errno with no name of its own
+    is written `errno <code>`. Catches: a gate that holds an ask after it
+    was opened."""
+    var core = _core("fs-open-gate")
+    var gate = FillGate()
+    gate.open()
+    core.spans().gate = gate.copy()
+    assert_equal(open_said(core, _ino(core, "hello.txt")), "opened")
+    assert_equal(gate.entered(), 1)
+    assert_equal(opendir_said(core, _ino(core, "d")), "opened")
+    assert_equal(String(FsErrno(99)), "errno 99")
+
+
+def test_the_test_helper_that_finds_an_entry_says_why_it_cannot() raises:
+    """`found` of a name in a directory that is not there says the lookup is
+    refused with the errno, and of a name a directory has not says it is
+    absent. Catches: a missing entry taken for an entry."""
+    var core = _core("fs-found")
+    assert_equal(_found_said(core, ino_of(0, 7), "x"), "the lookup of x is refused: ENOENT")
+    assert_equal(_found_said(core, found(core, ROOT, "files").attr.ino, "zz"), "zz is absent")
+    assert_equal(_found_said(core, found(core, ROOT, "files").attr.ino, "d"), "found")
+
+
 def main() raises:
     test_an_open_fills_the_span_and_reads_its_bytes()
     test_an_empty_file_opens_with_no_ask_and_reads_nothing()
@@ -243,3 +281,5 @@ def main() raises:
     test_a_read_that_the_system_fails_is_an_io_error()
     test_a_release_closes_the_file_and_a_handle_that_is_not_open_is_refused()
     test_a_released_placement_stops_resolving_but_an_open_file_reads()
+    test_an_open_that_passes_an_open_gate_asks_once_and_reads()
+    test_the_test_helper_that_finds_an_entry_says_why_it_cannot()
