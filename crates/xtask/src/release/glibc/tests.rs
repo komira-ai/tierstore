@@ -52,8 +52,8 @@ fn section(kind: u32, offset: u64, size: u64, link: u32, info: u32) -> Vec<u8> {
 /// An ELF file that needs, from each library of `needs`, the symbol versions listed: the layout
 /// is the header, three section headers (null, `.dynstr`, `.gnu.version_r`), the version
 /// requirements and the string table last, so a file cut anywhere is cut in a table a reader
-/// uses. The tests of the packages' glibc floor take it too (`deb/tests/runnable.rs`).
-pub(crate) fn elf(needs: &[(&str, &[&str])]) -> Vec<u8> {
+/// uses.
+fn elf(needs: &[(&str, &[&str])]) -> Vec<u8> {
     let mut strings = vec![0u8];
     let mut name = |text: &str| {
         let at = strings.len() as u32;

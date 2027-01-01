@@ -60,7 +60,7 @@ fn text_at(bytes: &[u8], base: u64, delta: u64) -> Result<String, String> {
 }
 
 /// `2.28` or `2.2.5` as numbers; `None` for text that is not a version.
-pub(crate) fn numbers(text: &str) -> Option<Vec<u32>> {
+fn numbers(text: &str) -> Option<Vec<u32>> {
     text.split('.').map(|n| n.parse().ok()).collect()
 }
 
@@ -149,4 +149,4 @@ pub fn check_glibc(binary: &Path, max: &str) -> Result<Vec<String>, Error> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;

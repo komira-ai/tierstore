@@ -244,17 +244,16 @@ They are red on the farm while it does not pass `/dev/fuse` to a job, as `:switc
 workflow; `:fuse_during_update_released` waits in the release's gate (below).
 
 The Mojo tierstore (`//src/tierstore_cli:tierstore`, built from this commit) has its own three, each run by hand with `buck2 test` and in no
-workflow, over `:tierstore_mojo_deb`: the release's package, made by the release's own builder (`xtask release deb-runnable`,
-`crates/xtask/src/release/deb/runnable.rs`), with the program's directory in the binary's place. That directory is the `[runnable]` komira's
-`mojo_binary` makes, the binary and `lib/` (the runtime libraries the binary loads through its run path, `$ORIGIN/lib`), and the package puts it
-whole at `usr/lib/tierstore/`, with links to the binary at `usr/libexec/tierstore/tierstore`, where the units and the driver run the package's
-binary, and at `usr/bin/tierstore`; the loader expands `$ORIGIN` from the binary's real path, so the program started through either link loads
-`usr/lib/tierstore/lib`. The package depends on the highest glibc any file of the directory needs. `:mojo_start_without_fs` runs
-`start-without-fs` alone, with no device, as `:released` does; `:mojo_mounts` runs `t1-cycles`, `t2-placements`, `t3-stall` and `restart`
-(`:mojo_mounts_driver`), and `:mojo_switch` runs `switch` (`:switch_driver`), both with `devices = ["fuse"]`. Both units of `:mojo_switch` run the
-Mojo binary; a switch from the Rust release to the Mojo one and back is the driver's other form, with `--tierstore-from` and `--tierstore-to`,
-run by hand on a host that can mount. `static = True` is refused for this program (its closure opens libbz2, liblzma and libz at run time), so
-the package carries the runtime libraries rather than a static binary.
+workflow, over `:tierstore_mojo_deb`, a `.deb` that puts it at `usr/libexec/tierstore/tierstore`: `:mojo_start_without_fs` runs `start-without-fs`
+alone, with no device, as `:released` does; `:mojo_mounts` runs `t1-cycles`, `t2-placements`, `t3-stall` and `restart` (`:mojo_mounts_driver`), and
+`:mojo_switch` runs `switch` (`:switch_driver`), both with `devices = ["fuse"]`, so red on the farm while it passes no `/dev/fuse`, as `:switch`
+is. Both units of `:mojo_switch` run the Mojo binary; a switch from the Rust release to the Mojo one and back is the driver's other form, with
+`--tierstore-from` and `--tierstore-to`, run by hand on a host that can mount. All three are red for now for another reason first: the
+`.deb` holds the program alone, and the program loads the Mojo runtime libraries from `lib/` beside it (its run path is `$ORIGIN/lib`), so it
+ends at once with `libKGENCompilerRTShared.so: cannot open shared object file`. The program is to be one static ELF file, with komira's static
+Mojo runtime inside and no `lib/` (komira's `mojo_binary(static = True)`), so the package carries one file. komira refuses `static = True` for
+this program today because its closure opens libz, libbz2 and liblzma at run time; the program switches to it once this repository pins a
+komira that links those codecs and opens none of them.
 
 The runner of a `blackbox_test` gives the driver its root alone, so a driver of chosen cases or flags (`:switch_driver`, `:fuse_driver`, `:fuse_driver_64`) has them
 written into `tierstore-blackbox.args` beside it (`blackbox.bzl`), one per line, which the driver reads before the root when it is given the root alone; a bench's flags

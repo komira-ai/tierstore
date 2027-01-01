@@ -49,11 +49,6 @@
 //! owned by `root`, dated [`MTIME`] (not 1970, which `lintian` refuses), the entries sorted by
 //! path with each directory before what is in it, in gzip streams with no file name and the
 //! same time.
-//!
-//! [`runnable`] (`release deb-runnable`) builds the same package around a program that runs from
-//! a directory of its own, the binary and its `lib/`, in the binary's place: the directory at
-//! `usr/lib/tierstore/` and links to the binary ([`Link`]), which [`build_with`] writes as tar
-//! link entries, with the glibc the directory's files need.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -198,10 +193,6 @@ exit 0
 /// One file of the package: its path from the root with no leading slash, mode and content.
 pub type File = (String, u32, Vec<u8>);
 
-/// One symbolic link of the package: its path from the root with no leading slash, and what it
-/// points at, a path relative to the link's own directory ([`runnable`]).
-pub type Link = (String, String);
-
 /// The Debian architecture of `platform`, or none when the platform has no package.
 pub fn architecture(platform: Platform) -> Option<&'static str> {
     match platform {
@@ -244,21 +235,15 @@ pub fn files(binary: &[u8], notice: &[u8]) -> Vec<File> {
     ]
 }
 
-/// The `control` file of `version` for `architecture` holding `files`, for a binary linked
-/// against [`glibc::FLOOR`].
+/// The `control` file of `version` for `architecture` holding `files`.
 pub fn control(version: &str, architecture: &str, files: &[File]) -> String {
-    control_with(version, architecture, files, glibc::FLOOR)
-}
-
-/// The `control` file of `version` for `architecture` holding `files`, which depends on
-/// `libc6 (>= <glibc>)`: the highest glibc any file of the package needs.
-pub fn control_with(version: &str, architecture: &str, files: &[File], glibc: &str) -> String {
     let bytes: usize = files.iter().map(|(_, _, content)| content.len()).sum();
     let mut text = format!(
         "Package: {NAME}\nVersion: {version}\nArchitecture: {architecture}\n\
-         Maintainer: {MAINTAINER}\nInstalled-Size: {}\nDepends: systemd, libc6 (>= {glibc})\n\
+         Maintainer: {MAINTAINER}\nInstalled-Size: {}\nDepends: systemd, libc6 (>= {})\n\
          Section: admin\nPriority: optional\nHomepage: {HOMEPAGE}\nDescription: {SYNOPSIS}\n",
         bytes.div_ceil(1024),
+        glibc::FLOOR
     );
     for line in DESCRIPTION {
         if line.is_empty() {
@@ -280,24 +265,14 @@ pub fn md5sums(files: &[File]) -> String {
         .collect()
 }
 
-/// What an entry of a tar is: a directory, a file and its content, or a symbolic link and what
-/// it points at.
-enum Body {
-    Directory,
-    File(Vec<u8>),
-    Link(String),
-}
+/// One entry of a tar: path, mode and content; a directory has none.
+type Entry = (String, u32, Option<Vec<u8>>);
 
-/// One entry of a tar: path, mode and what it is.
-type Entry = (String, u32, Body);
-
-/// The directories above `files` and `links` (every prefix of a path, each once, mode 0755) as
-/// `./a/b/` entries, the files as `./a/b/c` and the links as `./a/b/l` (mode 0777, as `ln -s`
-/// makes them), sorted by path, each directory before what is in it.
-fn data_entries(files: &[File], links: &[Link]) -> Vec<Entry> {
+/// The directories above `files` (every prefix of a path, each once, mode 0755) as `./a/b/`
+/// entries, and the files as `./a/b/c`, sorted by path, each directory before what is in it.
+fn data_entries(files: &[File]) -> Vec<Entry> {
     let mut dirs = BTreeSet::new();
-    let paths = files.iter().map(|(path, _, _)| path);
-    for path in paths.chain(links.iter().map(|(path, _)| path)) {
+    for (path, _, _) in files {
         let mut end = 0;
         while let Some(slash) = path[end..].find('/') {
             end += slash;
@@ -305,15 +280,12 @@ fn data_entries(files: &[File], links: &[Link]) -> Vec<Entry> {
             end += 1;
         }
     }
-    let mut entries: Vec<Entry> = vec![("./".to_owned(), 0o755, Body::Directory)];
+    let mut entries: Vec<Entry> = vec![("./".to_owned(), 0o755, None)];
     for dir in dirs {
-        entries.push((format!("./{dir}/"), 0o755, Body::Directory));
+        entries.push((format!("./{dir}/"), 0o755, None));
     }
     for (path, mode, content) in files {
-        entries.push((format!("./{path}"), *mode, Body::File(content.clone())));
-    }
-    for (path, target) in links {
-        entries.push((format!("./{path}"), 0o777, Body::Link(target.clone())));
+        entries.push((format!("./{path}"), *mode, Some(content.clone())));
     }
     entries.sort_by(|a, b| a.0.trim_end_matches('/').cmp(b.0.trim_end_matches('/')));
     entries
@@ -322,31 +294,30 @@ fn data_entries(files: &[File], links: &[Link]) -> Vec<Entry> {
 /// The gzip-compressed tar of `entries`, in order, each owned by `root` and dated [`MTIME`].
 ///
 /// # Errors
-/// A path, or the target of a link, is longer than its field of a tar header.
+/// A path is longer than the name field of a tar header.
 fn tar_gz(entries: &[Entry]) -> Result<Vec<u8>, Error> {
     let gzip = flate2::GzBuilder::new()
         .mtime(MTIME)
         .write(Vec::new(), Compression::best());
     let mut tar = tar::Builder::new(gzip);
-    for (path, mode, body) in entries {
+    for (path, mode, content) in entries {
         let mut header = tar::Header::new_ustar();
         // The name is written as it is, with its `./`, which `set_path` would drop. Its field
         // is 100 bytes and the prefix field is not used.
-        put_field(&mut header.as_old_mut().name, path, "a tar entry name")?;
-        let (kind, bytes) = match body {
-            Body::Directory => (tar::EntryType::Directory, &[][..]),
-            Body::File(content) => (tar::EntryType::Regular, content.as_slice()),
-            Body::Link(target) => {
-                // As written, like the name: `set_link_name` would normalize it.
-                put_field(
-                    &mut header.as_old_mut().linkname,
-                    target,
-                    "the target of a tar link",
-                )?;
-                (tar::EntryType::Symlink, &[][..])
-            }
-        };
-        header.set_entry_type(kind);
+        let field = &mut header.as_old_mut().name;
+        if path.len() > field.len() {
+            return Err(Error::Failed(format!(
+                "{path:?} is longer than the {} bytes of a tar entry name",
+                field.len()
+            )));
+        }
+        field[..path.len()].copy_from_slice(path.as_bytes());
+        let bytes = content.as_deref().unwrap_or_default();
+        header.set_entry_type(if content.is_some() {
+            tar::EntryType::Regular
+        } else {
+            tar::EntryType::Directory
+        });
         header.set_size(bytes.len() as u64);
         header.set_mode(*mode);
         header.set_uid(0);
@@ -362,21 +333,6 @@ fn tar_gz(entries: &[Entry]) -> Result<Vec<u8>, Error> {
     tar.into_inner()
         .and_then(flate2::write::GzEncoder::finish)
         .map_err(Error::spawn("finish the tar archive".to_owned()))
-}
-
-/// `text` written at the start of the tar header field `field`, named `what` in the refusal.
-///
-/// # Errors
-/// `text` is longer than the field.
-fn put_field(field: &mut [u8], text: &str, what: &str) -> Result<(), Error> {
-    if text.len() > field.len() {
-        return Err(Error::Failed(format!(
-            "{text:?} is longer than the {} bytes of {what}",
-            field.len()
-        )));
-    }
-    field[..text.len()].copy_from_slice(text.as_bytes());
-    Ok(())
 }
 
 /// The 60-byte header of an `ar` member `name` holding `len` bytes.
@@ -417,35 +373,19 @@ pub fn ar(members: &[(&str, &[u8])]) -> Result<Vec<u8>, Error> {
 /// A path is longer than the name field of a tar header, or a member does not fit an `ar`
 /// header.
 pub fn build(version: &str, architecture: &str, files: &[File]) -> Result<Vec<u8>, Error> {
-    build_with(version, architecture, files, &[], glibc::FLOOR)
-}
-
-/// The package file of `version` for `architecture` holding `files` and `links`, depending on
-/// `libc6 (>= <glibc>)` ([`control_with`]). `md5sums` and `Installed-Size` count the files
-/// alone, as `dpkg` does: a link has no content.
-///
-/// # Errors
-/// As [`build`], and a link's target longer than its field of a tar header.
-pub fn build_with(
-    version: &str,
-    architecture: &str,
-    files: &[File],
-    links: &[Link],
-    glibc: &str,
-) -> Result<Vec<u8>, Error> {
-    let script = |text: &str| Body::File(text.as_bytes().to_vec());
+    let script = |text: &str| Some(text.as_bytes().to_vec());
     let control_tar = tar_gz(&[
-        ("./".to_owned(), 0o755, Body::Directory),
+        ("./".to_owned(), 0o755, None),
         (
             "./control".to_owned(),
             0o644,
-            script(&control_with(version, architecture, files, glibc)),
+            script(&control(version, architecture, files)),
         ),
         ("./md5sums".to_owned(), 0o644, script(&md5sums(files))),
         ("./postinst".to_owned(), 0o755, script(&postinst())),
         ("./postrm".to_owned(), 0o755, script(POSTRM)),
     ])?;
-    let data_tar = tar_gz(&data_entries(files, links))?;
+    let data_tar = tar_gz(&data_entries(files))?;
     ar(&[
         ("debian-binary", b"2.0\n"),
         ("control.tar.gz", &control_tar),
@@ -466,56 +406,23 @@ pub fn deb(
     licenses: &Path,
     out: &Path,
 ) -> Result<Vec<String>, Error> {
-    let architecture = checked(version, platform)?;
-    let bytes = read(binary)?;
-    let notice = notice(licenses)?;
-    let package = build(version, architecture, &files(&bytes, &notice))?;
-    publish(&package, version, architecture, platform, out)
-}
-
-/// The architecture of `platform`, once `version` is a release's.
-///
-/// # Errors
-/// A version that is not `<major>.<minor>.<patch>`, or a platform without a package.
-fn checked(version: &str, platform: Platform) -> Result<&'static str, Error> {
     if !is_plain_version(version) {
         return Err(Error::Usage(format!(
             "--version {version:?} is not <major>.<minor>.<patch>"
         )));
     }
-    architecture(platform).ok_or_else(|| {
-        Error::Usage(format!(
+    let Some(architecture) = architecture(platform) else {
+        return Err(Error::Usage(format!(
             "--platform {}: only the Linux platforms have a Debian package",
             platform.name()
-        ))
-    })
-}
-
-/// The licence notice at `licenses`.
-///
-/// # Errors
-/// It cannot be read, or it is empty.
-fn notice(licenses: &Path) -> Result<Vec<u8>, Error> {
+        )));
+    };
+    let bytes = read(binary)?;
     let notice = read(licenses)?;
     if notice.is_empty() {
         return Err(Error::Failed("the licence notice is empty".to_owned()));
     }
-    Ok(notice)
-}
-
-/// Writes `package`, the package of `version` for `architecture`, to `out` and its line to the
-/// sums file of `platform`: the line to print.
-///
-/// # Errors
-/// An `out` that cannot be created, a package that is there already or that the sums file lists
-/// already.
-fn publish(
-    package: &[u8],
-    version: &str,
-    architecture: &str,
-    platform: Platform,
-    out: &Path,
-) -> Result<Vec<String>, Error> {
+    let package = build(version, architecture, &files(&bytes, &notice))?;
     let name = file_name(version, architecture);
     let (sums_path, mut lines) = open_sums(out, platform)?;
     if lines.iter().any(|l| l.name == name) {
@@ -524,8 +431,8 @@ fn publish(
             sums_path.display()
         )));
     }
-    write_new(&out.join(&name), package)?;
-    let sha256 = Sha256::of(package);
+    write_new(&out.join(&name), &package)?;
+    let sha256 = Sha256::of(&package);
     lines.push(sums::Line {
         sha256,
         name: name.clone(),
@@ -537,7 +444,6 @@ fn publish(
     )])
 }
 
-pub mod runnable;
 pub mod takeover;
 
 #[cfg(test)]

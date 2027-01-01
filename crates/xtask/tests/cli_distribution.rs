@@ -240,58 +240,6 @@ fn the_macos_platform_has_a_tap_tarball_and_no_debian_or_rpm_package() {
 }
 
 #[test]
-fn deb_runnable_packages_a_program_directory_and_refuses_a_platform_with_no_package() {
-    // Catches: `release deb-runnable` not wired to the command line, a package it writes
-    // without its sums line, and a refused platform that exits 1 instead of 2.
-    use std::os::unix::fs::PermissionsExt;
-
-    let d = fresh("deb-runnable");
-    inputs(&d);
-    let program = d.join("tierstore.runnable");
-    std::fs::create_dir_all(program.join("lib")).expect("lib");
-    std::fs::write(program.join("tierstore"), b"stand-in binary").expect("binary");
-    let mode = std::fs::Permissions::from_mode(0o755);
-    std::fs::set_permissions(program.join("tierstore"), mode).expect("mode");
-    std::fs::write(program.join("lib/libstand-in.so"), b"stand-in library").expect("lib");
-    let verb = |platform: &str| {
-        run(
-            &d,
-            &[
-                "release",
-                "deb-runnable",
-                "--dir",
-                "tierstore.runnable",
-                "--version",
-                "0.4.0",
-                "--platform",
-                platform,
-                "--licenses",
-                "notice.txt",
-                "--out",
-                "dist",
-            ],
-        )
-    };
-    let o = verb("linux-arm64");
-    assert!(o.status.success(), "{}", stderr(&o));
-    assert!(
-        stdout(&o).starts_with("tierstore_0.4.0_arm64.deb: sha256 "),
-        "{}",
-        stdout(&o)
-    );
-    assert!(d.join("dist/tierstore_0.4.0_arm64.deb").is_file());
-    let sums = std::fs::read_to_string(d.join("dist/SHA256SUMS.linux-arm64")).expect("sums");
-    assert!(sums.ends_with("  tierstore_0.4.0_arm64.deb\n"), "{sums}");
-    let o = verb("macos-arm64");
-    assert_eq!(o.status.code(), Some(2));
-    assert!(
-        stderr(&o).contains("only the Linux platforms have a Debian package"),
-        "{}",
-        stderr(&o)
-    );
-}
-
-#[test]
 fn a_version_with_a_commit_is_a_usage_error_and_a_missing_tarball_a_failure() {
     // Catches: the statuses of the two verbs: 2 for flags that do not fit, 1 for a file that is
     // not there.
