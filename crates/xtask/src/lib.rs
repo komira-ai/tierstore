@@ -389,6 +389,25 @@ enum ReleaseVerb {
         #[arg(long)]
         out: PathBuf,
     },
+    /// The Debian package of a program that runs from a directory of its own (the binary and its
+    /// `lib/`), `<out>/tierstore_<version>_<arch>.deb` (`release::deb::runnable`).
+    DebRunnable {
+        /// The program's directory: `tierstore` and `lib/`, copied whole.
+        #[arg(long)]
+        dir: PathBuf,
+        /// `<major>.<minor>.<patch>`, the release's version.
+        #[arg(long)]
+        version: String,
+        /// The platform the program was built for (`linux-x86_64` or `linux-arm64`).
+        #[arg(long, value_enum)]
+        platform: package::Platform,
+        /// The third-party licence notice to install under `/usr/share/doc/tierstore`.
+        #[arg(long)]
+        licenses: PathBuf,
+        /// The directory the package and its sums line are written to; created when missing.
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// The RPM package of a Linux platform's binary, `<out>/tierstore-<version>-1.<arch>.rpm`.
     Rpm {
         /// The built binary; it is not run, so it may be of any platform.
@@ -817,6 +836,13 @@ fn run(cli: Cli) -> Result<Vec<String>, Error> {
             licenses,
             out,
         }) => release::deb::deb(&binary, &version, platform, &licenses, &out),
+        Verb::Release(ReleaseVerb::DebRunnable {
+            dir,
+            version,
+            platform,
+            licenses,
+            out,
+        }) => release::deb::runnable::deb_runnable(&dir, &version, platform, &licenses, &out),
         Verb::Release(ReleaseVerb::Rpm {
             binary,
             version,

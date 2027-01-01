@@ -1,6 +1,6 @@
 load("@buildrules//rules/blackbox:defs.bzl", "blackbox_test")
 load("//:buildrules.bzl", "cargo_package")
-load(":blackbox.bzl", "archive_member_package", "bench_deb", "blackbox_driver", "release_file", "unzstd_debs")
+load(":blackbox.bzl", "archive_member_package", "bench_deb", "blackbox_driver", "release_file", "runnable_deb", "unzstd_debs")
 load(":ubuntu.bzl", "UBUNTU_NOBLE_C_COMPILER")
 
 # What this package reads beyond src/, tests/ and build.rs, which a Buck2 action sees only when
@@ -244,20 +244,21 @@ blackbox_test(
     driver = ":fuse_driver",
 )
 
-# The Mojo tierstore (src/tierstore_cli's `tierstore`, built from this commit) as a .deb that puts it where the driver looks for the package's
-# binary, and the black-box cases run against it (docs/design/mojo-tierstore.md, step T19a of section 6, its beta column). Each is run by hand
-# with `buck2 test` of its name; none has labels, so no workflow runs it. `mojo_start_without_fs` is the root form with no case, which runs
-# `start-without-fs` alone, as `:released` does, and needs no device. `mojo_mounts` runs the cases of a node with a mount, `t1-cycles`,
+# The Mojo tierstore (src/tierstore_cli's `tierstore`, built from this commit) as the release's .deb, made by the release's own builder
+# (`xtask release deb-runnable`, crates/xtask/src/release/deb/runnable.rs): the program's directory, the `[runnable]` komira's mojo_binary makes
+# (the binary and lib/, the runtime libraries its run path `$ORIGIN/lib` loads), whole at usr/lib/tierstore/, with links to the binary at
+# usr/libexec/tierstore/tierstore (where the units and the driver run the package's binary) and usr/bin/tierstore; the loader expands `$ORIGIN`
+# from the binary's real path, so either link starts it. Its notice is tierstore's own licence (`//:LICENSE`): no notice of a Mojo program's
+# third-party parts is written yet, and its `[sbom]` does not pass komira's check. The black-box cases run against it (docs/design/mojo-tierstore.md, step T19a of section 6, its beta column). Each is run
+# by hand with `buck2 test` of its name; none has labels, so no workflow runs it. `mojo_start_without_fs` is the root form with no case, which
+# runs `start-without-fs` alone, as `:released` does, and needs no device. `mojo_mounts` runs the cases of a node with a mount, `t1-cycles`,
 # `t2-placements`, `t3-stall` and `restart`, and `mojo_switch` the case `switch` (both units of the Mojo binary: a switch from the Rust release
-# to the Mojo one and back is the driver's flags form, `--tierstore-from` and `--tierstore-to`, which a `blackbox_test` does not give); both need
-# /dev/fuse in the job (`devices = ["fuse"]`), which the farm does not yet pass, so they are red on the farm for that reason until it does, as
-# `:switch` is. All three are red first because this .deb holds the program alone, without the Mojo runtime libraries it loads from lib/ beside
-# it (README.md says why, and what is still to be settled).
-bench_deb(
+# to the Mojo one and back is the driver's flags form, `--tierstore-from` and `--tierstore-to`, which a `blackbox_test` does not give); both ask
+# for /dev/fuse in the job (`devices = ["fuse"]`).
+runnable_deb(
     name = "tierstore_mojo_deb",
-    bins = "//src/tierstore_cli:tierstore",
-    binary = "tierstore",
-    dest = "usr/libexec/tierstore/tierstore",
+    licenses = "//:LICENSE",
+    runnable = "//src/tierstore_cli:tierstore[runnable]",
 )
 
 blackbox_test(

@@ -374,6 +374,16 @@ archive.
   `daemon-reload`. The scripts take their paths below `$DPKG_ROOT`. It never starts or enables an
   instance and writes no marker, so a fresh install with no configuration starts no server.
   Removing the package leaves the account and `/etc/tierstore`, which holds the keys. The build job then has `dpkg-deb --info` and `dpkg-deb --contents` read the file.
+- `cargo xtask release deb-runnable --dir <dir> --version <X.Y.Z> --platform <platform> --licenses
+  <file> --out <dir>` writes the same package, with the same name, control fields and maintainer
+  scripts, around a program that runs from a directory of its own (komira's `mojo_binary`
+  `[runnable]`: the binary `tierstore` and `lib/`, the runtime libraries its run path
+  `$ORIGIN/lib` loads) in place of one binary: every file of the directory at its path below
+  `/usr/lib/tierstore/`, and links to the binary at `/usr/libexec/tierstore/tierstore` and
+  `/usr/bin/tierstore`. It depends on `libc6 (>=` the highest `GLIBC_` version an ELF file of the
+  directory needs, never below the floor`)`. A link or device in the directory is refused. No
+  workflow runs it: the black-box package of the Mojo program, `//crates/tierstore-blackbox:tierstore_mojo_deb`,
+  is built with it.
 - `cargo xtask release rpm --binary <path> --version <X.Y.Z> --platform <platform> --licenses
   <file> --out <dir>` writes `tierstore-<version>-1.<arch>.rpm` (`x86_64` or `aarch64`) and its line
   in `<out>/SHA256SUMS.<platform>`. It has the files of the Debian package at the same paths and

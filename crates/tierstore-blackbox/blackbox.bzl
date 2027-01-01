@@ -1,4 +1,5 @@
 """`blackbox_driver`: the driver of a `blackbox_test` (buildrules' rules/blackbox) of this crate; `bench_deb`: a Buck2-built binary as a .deb;
+`runnable_deb`: a Buck2-built program's directory (the binary and its `lib/`) as the release's .deb, made by the release's own builder;
 `release_file`: a file a release passes; `archive_member_package`: one program of a pinned release archive as a package; `unzstd_debs`: pinned
 Debian packages whose data member is zstd, rewritten into the form the runner unpacks.
 
@@ -88,6 +89,56 @@ bench_deb = rule(
         "binary": attrs.string(),
         "dest": attrs.string(),
         "_pack": attrs.exec_dep(default = "buildrules//rules/blackbox/toy:toy", providers = [RunInfo]),
+    },
+)
+
+_DEB_ARCHITECTURES = {"linux-arm64": "arm64", "linux-x86_64": "amd64"}
+
+def _runnable_deb_impl(ctx):
+    exes = {out.basename: out for out in ctx.attrs.xtask[DefaultInfo].default_outputs}
+    xtask = exes.get("xtask")
+    if xtask == None:
+        fail("{}: {} has no binary xtask (it has {})".format(ctx.label, ctx.attrs.xtask.label, ", ".join(sorted(exes.keys()))))
+    if ctx.attrs.platform not in _DEB_ARCHITECTURES:
+        fail("{}: the platform {} has no Debian package (only {})".format(ctx.label, ctx.attrs.platform, ", ".join(sorted(_DEB_ARCHITECTURES.keys()))))
+    out = ctx.actions.declare_output(ctx.label.name, dir = True)
+
+    # The release's own builder, `xtask release deb-runnable` (crates/xtask/src/release/deb/runnable.rs): the package of the release with the
+    # program's directory, whole, at usr/lib/tierstore/ and links to its binary at usr/libexec/tierstore/tierstore and usr/bin/tierstore.
+    ctx.actions.run(
+        cmd_args(
+            xtask,
+            "release",
+            "deb-runnable",
+            "--dir",
+            ctx.attrs.runnable[DefaultInfo].default_outputs[0],
+            "--version",
+            ctx.attrs.version,
+            "--platform",
+            ctx.attrs.platform,
+            "--licenses",
+            ctx.attrs.licenses,
+            "--out",
+            out.as_output(),
+        ),
+        category = "deb",
+        identifier = ctx.label.name,
+    )
+    return [DefaultInfo(default_output = out.project("tierstore_{}_{}.deb".format(ctx.attrs.version, _DEB_ARCHITECTURES[ctx.attrs.platform])))]
+
+runnable_deb = rule(
+    impl = _runnable_deb_impl,
+    attrs = {
+        # The third-party licence notice the package installs under usr/share/doc/tierstore.
+        "licenses": attrs.source(),
+        # The platform the program was built for, `linux-x86_64` or `linux-arm64`.
+        "platform": attrs.string(default = "linux-x86_64"),
+        # The program's directory: a `mojo_binary`'s `[runnable]`, the binary `tierstore` and its `lib/`.
+        "runnable": attrs.dep(),
+        # The package's version, `<major>.<minor>.<patch>`.
+        "version": attrs.string(default = "0.0.0"),
+        # The xtask program (`//crates/xtask:bin`), built for the farm's Linux, where the action runs.
+        "xtask": attrs.dep(default = "//crates/xtask:bin"),
     },
 )
 
