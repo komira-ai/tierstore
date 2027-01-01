@@ -116,6 +116,22 @@ def _io(e: Error) -> PutError:
     return PutError.io(EIO, String(e))
 
 
+def failed_write(e: Error) -> PutError:
+    """The refusal of a write that failed with `e`: `EIO`."""
+    return _io(e)
+
+
+def write_file_at(path: String, offset: UInt64, bytes: Span[UInt8, _]) raises PutError:
+    """Writes all of `bytes` at `offset` of the file at `path`; a failure is
+    `EIO`."""
+    try:
+        with open(path, "rw") as file:
+            _ = file.seek(Int(offset), 0)
+            file.write_bytes(bytes)
+    except e:
+        raise _io(e)
+
+
 struct StageDir(StageFiles):
     """The staged files of a directory of the system."""
 
@@ -159,13 +175,7 @@ struct StageDir(StageFiles):
             raise PutError.io(e.code, String(e))
 
     def write_at(mut self, id: UInt64, offset: UInt64, bytes: Span[UInt8, _]) raises PutError:
-        var path = self._regular(id)
-        try:
-            with open(path, "rw") as file:
-                _ = file.seek(Int(offset), 0)
-                file.write_bytes(bytes)
-        except e:
-            raise _io(e)
+        write_file_at(self._regular(id), offset, bytes)
 
     def hash(mut self, id: UInt64) raises PutError -> Hashed:
         var path = self._regular(id)

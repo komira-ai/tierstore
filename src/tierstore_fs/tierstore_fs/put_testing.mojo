@@ -3,9 +3,11 @@
 # on (the Rust release's crates/tierstore/src/server/treefs/put/testing.rs).
 #
 # `FlakyStage` is the system's stage (`StageDir`) with the faults a test asks
-# for: writes that fail with the errnos queued, a create that fails, the free
-# bytes it says, and the room the store asked the cache for, recorded (each
-# ask frees `freed_per_ask` bytes). `PutRig` is a stage directory and a cache
+# for: writes that fail with the errnos queued, writes made to the full device
+# (`/dev/full`, Linux's, whose every write the system refuses with `ENOSPC`)
+# through the stage's own write, a create that fails, the free bytes it says,
+# and the room the store asked the cache for, recorded (each ask frees
+# `freed_per_ask` bytes). `PutRig` is a stage directory and a cache
 # directory under the test's scratch folder, and opens stores over them at
 # `START_MS`, the clock of the Rust tests.
 # =============================================================================
@@ -20,7 +22,7 @@ from tstr_codec import TreeDigest
 
 from .put_error import PutError
 from .put_names import PutDir
-from .put_stage import Hashed, StageDir, StageFiles
+from .put_stage import Hashed, StageDir, StageFiles, write_file_at
 from .put_store import Commit, PutSettings, PutStore
 from .put_upload import PutOutcome
 
@@ -28,6 +30,8 @@ comptime START_MS: UInt64 = 1_800_000_000_000
 """The clock of the tests at the start."""
 comptime PutTestStore = PutStore[FlakyStage]
 """The store of the tests."""
+comptime FULL_DEVICE = "/dev/full"
+"""The device whose every write the system refuses with `ENOSPC` (Linux's)."""
 
 
 def bytes_of(text: String) -> List[UInt8]:
@@ -69,6 +73,7 @@ struct FlakyStage(StageFiles):
 
     var stage: StageDir
     var failing_writes: List[Int32]
+    var full_writes: Int
     var fail_make: Bool
     var free: Optional[UInt64]
     var freed_per_ask: UInt64
@@ -77,6 +82,7 @@ struct FlakyStage(StageFiles):
     def __init__(out self, path: String):
         self.stage = StageDir(path)
         self.failing_writes = List[Int32]()
+        self.full_writes = 0
         self.fail_make = False
         self.free = None
         self.freed_per_ask = 0
@@ -93,6 +99,10 @@ struct FlakyStage(StageFiles):
     def write_at(mut self, id: UInt64, offset: UInt64, bytes: Span[UInt8, _]) raises PutError:
         if len(self.failing_writes) > 0:
             raise PutError.io(self.failing_writes.pop(0), "the test refused the write")
+        if self.full_writes > 0:
+            self.full_writes -= 1
+            write_file_at(FULL_DEVICE, offset, bytes)
+            return
         self.stage.write_at(id, offset, bytes)
 
     def hash(mut self, id: UInt64) raises PutError -> Hashed:
