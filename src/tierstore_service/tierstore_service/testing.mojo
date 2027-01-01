@@ -106,7 +106,7 @@ def node_host(file: String, cpus: Int = 2, memory_bytes: UInt64 = 64 * GIB) rais
 
 def port_of(address: String) raises -> UInt16:
     """The port of `address`, as `127.0.0.1:41234`."""
-    return UInt16(Int(address[byte = address.rfind(":") + 1 :]))
+    return UInt16(Int(address[byte = address.rfind(":").or_else(-1) + 1 :]))
 
 
 def connects(port: UInt16) -> Bool:

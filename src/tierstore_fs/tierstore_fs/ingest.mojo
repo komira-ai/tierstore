@@ -84,7 +84,7 @@ struct Layout(Copyable, Movable):
     def file(self, rel: String) -> Optional[String]:
         """The key of the file at `rel`, if it is a name in a put directory
         and the key is at most 1024 bytes."""
-        var at = rel.rfind("/")
+        var at = rel.rfind("/").or_else(-1)
         if at < 0:
             return None
         var dir = self.dir(String(rel[byte=0:at]))
@@ -144,7 +144,7 @@ def name_of(name: String) -> Name:
     if not name.endswith(PART):
         return Name(Name.COMMITTED, String(), None)
     var stem = String(name[byte = 0 : name.byte_length() - 5])
-    var at = stem.rfind(DIGEST_MARK)
+    var at = stem.rfind(DIGEST_MARK).or_else(-1)
     if at >= 0:
         var base = String(stem[byte=0:at])
         var digest = digest_of_hex(String(stem[byte = at + 8 :]))
@@ -159,7 +159,7 @@ def marker_of(name: String, sha256: TreeDigest) -> String:
 
 
 def _dir_of(key: String) -> String:
-    return String(key[byte = 0 : key.rfind("/")])
+    return String(key[byte = 0 : key.rfind("/").or_else(-1)])
 
 
 @fieldwise_init

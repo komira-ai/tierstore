@@ -38,6 +38,7 @@ from std.memory import ArcPointer
 from std.os import makedirs
 
 from connect import grpc_decode_unary, grpc_encode_unary
+from http_core.transport.grpc_metadata import GrpcMetadata
 from libc.path_calls import readlink
 from tierstore_cache import TreeStore as NodeTrees, TreesConfig
 from tierstore_cache.tree_store_testing import AllHeld
@@ -243,7 +244,9 @@ struct ProviderCalls(MountCalls):
         """The message `method` answers `message` with, as the verb's wire
         would carry it: framed, dispatched, its status read."""
         self._log[].append(method)
-        var answer = self._front[].dispatch_grpc(method_path(method), String(GRPC), grpc_encode_unary(Span(message)))
+        var answer = self._front[].dispatch_grpc(
+            method_path(method), String(GRPC), GrpcMetadata(), grpc_encode_unary(Span(message))
+        )
         if answer.grpc_status != 0:
             raise Fault.answered(Int(answer.grpc_status), answer.grpc_message)
         var out = List[UInt8]()

@@ -96,16 +96,16 @@ def _value(unit: String, key: String) raises -> List[String]:
 def _plist_arguments(text: String) raises -> List[String]:
     """The strings of the plist's `ProgramArguments`, in order."""
     var out = List[String]()
-    var key = text.find("<key>ProgramArguments</key>")
+    var key = text.find("<key>ProgramArguments</key>").or_else(-1)
     assert_true(key >= 0, "the plist has ProgramArguments")
-    var end = text.find("</array>", key)
+    var end = text.find("</array>", key).or_else(-1)
     assert_true(end > key, "ProgramArguments is an array")
-    var at = text.find("<string>", key)
+    var at = text.find("<string>", key).or_else(-1)
     while at >= 0 and at < end:
         var start = at + 8
-        var close = text.find("</string>", start)
+        var close = text.find("</string>", start).or_else(-1)
         out.append(String(text[byte=start:close]))
-        at = text.find("<string>", close)
+        at = text.find("<string>", close).or_else(-1)
     return out^
 
 

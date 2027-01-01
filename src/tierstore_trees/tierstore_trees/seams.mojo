@@ -9,13 +9,13 @@
 #     added at each reading, stands for a put that takes long.
 #   - `SystemDice` draws 8 bytes of the system's entropy, read little-endian
 #     as the Rust release reads them; `CountingDice` counts up from a start.
-#   - `SystemSpeaker` prints to stdout and stderr (or two descriptors it is
-#     given) as it goes; `LinesSpeaker`
+#   - `SystemSpeaker` writes to stdout and stderr (or two descriptors it is
+#     given) as it goes, one write a line; `LinesSpeaker`
 #     keeps the lines, shared by its copies, so a test keeps one copy and
 #     hands the other to the put.
 # =============================================================================
 
-from std.io import FileDescriptor
+from std.io import RawFileDescriptor
 from std.memory import ArcPointer
 from std.time import sleep
 
@@ -127,25 +127,25 @@ struct CountingDice(Dice):
 
 
 struct SystemSpeaker(Speaker):
-    """Prints each line as it comes, to the process's stdout and stderr, or
-    to the two descriptors it is given."""
+    """Writes each line as it comes, with its newline in one write, to the
+    process's stdout and stderr, or to the two descriptors it is given."""
 
-    var stdout: FileDescriptor
-    var stderr: FileDescriptor
+    var stdout: RawFileDescriptor
+    var stderr: RawFileDescriptor
 
     def __init__(out self):
-        self.stdout = FileDescriptor(1)
-        self.stderr = FileDescriptor(2)
+        self.stdout = RawFileDescriptor(1)
+        self.stderr = RawFileDescriptor(2)
 
-    def __init__(out self, stdout: FileDescriptor, stderr: FileDescriptor):
+    def __init__(out self, stdout: RawFileDescriptor, stderr: RawFileDescriptor):
         self.stdout = stdout
         self.stderr = stderr
 
     def print_out(mut self, line: String):
-        print(line, file=self.stdout, flush=True)
+        self.stdout.write_string(String(line, "\n"))
 
     def print_err(mut self, line: String):
-        print(line, file=self.stderr, flush=True)
+        self.stderr.write_string(String(line, "\n"))
 
 
 struct _Lines(Movable):

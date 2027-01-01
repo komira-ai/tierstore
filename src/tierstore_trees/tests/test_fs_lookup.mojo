@@ -239,7 +239,7 @@ def test_a_tree_that_does_not_read_is_an_io_error_and_takes_no_number() raises:
     bytes.extend(String("not a list").as_bytes())
     var file = open(image, "w")
     file.write_bytes(Span(bytes))
-    file.close()
+    file^.close()
     assert_equal(lookup_said(core, ROOT, "img"), "EIO")
     remove(image)
     assert_equal(lookup_said(core, ROOT, "img"), "ENOENT")
@@ -258,7 +258,7 @@ def test_a_number_that_is_no_placed_tree_is_no_entry_and_an_unreadable_table_is_
     var header = List[UInt8](length=16, fill=UInt8(0))
     var file = open(path, "w")
     file.write_bytes(Span(header))
-    file.close()
+    file^.close()
     assert_equal(getattr_said(core, ino_of(number, 0)), "EIO")
 
 

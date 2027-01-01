@@ -37,7 +37,7 @@
 # =============================================================================
 
 from std.collections import Dict
-from std.io import FileDescriptor
+from std.io import RawFileDescriptor
 from std.os import makedirs, remove
 
 from libc.fd_calls import FlockAnswer, FlockMode, flock_try
@@ -197,7 +197,7 @@ struct PackEntry(Movable):
         try:
             with open(self.paths.data(), "r") as file:
                 _ = file.seek(Int(self._offset(cell)), 0)
-                var reader = FileDescriptor(file)
+                var reader = RawFileDescriptor(file)
                 while got < want:
                     var n = Int(reader.read_bytes(dst[got:want]))
                     if n == 0:

@@ -138,7 +138,7 @@ def _parse(argv: List[String], with_id: Bool) raises -> MountArgs:
         if not flags_end and arg.startswith("-") and arg != "-":
             var name = arg.copy()
             var value = Optional[String](None)
-            var eq = arg.find("=")
+            var eq = arg.find("=").or_else(-1)
             if arg.startswith("--") and eq > 0:
                 name = String(arg[byte=0:eq])
                 value = String(arg[byte = eq + 1 :])

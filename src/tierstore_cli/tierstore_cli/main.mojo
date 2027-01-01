@@ -29,7 +29,7 @@
 # `NOTIFY_SOCKET`.
 # =============================================================================
 
-from std.io import FileDescriptor
+from std.sys import stderr, stdout
 
 from host_probe.service_workers import service_worker_count
 from tierstore_config import HostFacts, check_config_run
@@ -129,7 +129,7 @@ def tierstore_main(
     answers the exit status."""
     var run = run_with(argv, release, host_of, notify_socket)
     if run.out.byte_length() > 0:
-        print(run.out, end="", file=FileDescriptor(1), flush=True)
+        print(run.out, end="", file=stdout, flush=True)
     if run.err.byte_length() > 0:
-        print(run.err, end="", file=FileDescriptor(2), flush=True)
+        print(run.err, end="", file=stderr, flush=True)
     return run.code

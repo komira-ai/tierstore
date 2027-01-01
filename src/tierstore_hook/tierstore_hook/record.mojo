@@ -264,18 +264,18 @@ struct Reload(Copyable, Equatable, Movable):
     """A configuration update that the instance that serves applies in place
     (the key `reload`)."""
 
-    var guard: Bool
+    var `guard`: Bool
     """Whether the package changes the guard's file, which `cutover` and
     `rollback` then reload."""
     var tree_list_ram_bytes: Optional[ListCap]
     """`tree_list_ram_bytes` of the `fs` interface, when the package changes it."""
 
-    def __init__(out self, guard: Bool = False, var tree_list_ram_bytes: Optional[ListCap] = None):
-        self.guard = guard
+    def __init__(out self, `guard`: Bool = False, var tree_list_ram_bytes: Optional[ListCap] = None):
+        self.`guard` = `guard`
         self.tree_list_ram_bytes = tree_list_ram_bytes^
 
     def __eq__(self, other: Reload) -> Bool:
-        if self.guard != other.guard:
+        if self.`guard` != other.`guard`:
             return False
         if Bool(self.tree_list_ram_bytes) and Bool(other.tree_list_ram_bytes):
             return self.tree_list_ram_bytes.value() == other.tree_list_ram_bytes.value()
@@ -793,7 +793,7 @@ def _join(lines: List[String]) -> String:
 
 def _encode_reload(reload: Reload) -> String:
     var members = List[String]()
-    if reload.guard:
+    if reload.`guard`:
         members.append(String('    "guard": true'))
     else:
         members.append(String('    "guard": false'))
@@ -907,9 +907,9 @@ def _reload(value: JsonValue) raises RecordError -> Reload:
     if value.kind != JSON_OBJECT:
         raise RecordError.corrupt("`reload` is not an object")
     var reload = Reload()
-    var guard = _member(value, "guard")
-    if guard:
-        reload.guard = _bool(guard.value(), "guard")
+    var `guard` = _member(value, "guard")
+    if `guard`:
+        reload.`guard` = _bool(`guard`.value(), "guard")
     var cap = _optional(value, "tree_list_ram_bytes")
     if cap:
         if cap.value().kind != JSON_OBJECT:

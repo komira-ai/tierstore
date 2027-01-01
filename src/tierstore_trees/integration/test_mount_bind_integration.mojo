@@ -8,7 +8,8 @@
 # The unit tests (tests/test_mount_system.mojo) cannot run it: attaching a mount
 # needs CAP_SYS_ADMIN and must not touch the host. So this is a named target,
 # `//src/tierstore_trees:mount_bind_integration`, not one of the package's
-# `test_srcs`; `buck2 test //src/tierstore_trees:mount_bind_integration` runs it.
+# `test_srcs`; `buck2 test //src/tierstore_trees:mount_bind_integration` runs it,
+# as the farm lane (.github/workflows/farm.yml) does after its build.
 #
 # With CAP_SYS_ADMIN (read from `CapEff` of /proc/self/status, as komira's
 # //src/libc:libc_kernel_integration does) each case first gives the main thread
@@ -83,7 +84,7 @@ def _private_namespace() raises -> String:
     except e:
         return "the mounts of the new namespace could not be made private: " + String(e)
     var table = _read("/proc/self/mountinfo")
-    if table.find(" shared:") >= 0 or table.find(" master:") >= 0:
+    if table.find(" shared:").or_else(-1) >= 0 or table.find(" master:").or_else(-1) >= 0:
         return "a mount of the new namespace is still shared or a slave"
     return ""
 
@@ -174,8 +175,8 @@ def test_the_namespace_made_for_the_bind_is_its_own_and_private() raises:
     assert_false(after == before, "a new mount namespace")
     assert_equal(readlink("/proc/self/ns/mnt"), after, "the main thread, whose table /proc/self reads")
     var table = _read("/proc/self/mountinfo")
-    assert_equal(table.find(" shared:"), -1)
-    assert_equal(table.find(" master:"), -1)
+    assert_equal(table.find(" shared:").or_else(-1), -1)
+    assert_equal(table.find(" master:").or_else(-1), -1)
 
 
 def main() raises:

@@ -36,7 +36,15 @@ by buildrules' cli_reference from the `--help` of that `tierstore` (docs.toml's 
 `Commands: N (cached: N, remote: N, local: 0)`: no action ran on the runner. `farm.yml` first runs
 `cargo xtask farm-check` (`crates/xtask/src/farm.rs`), which refuses to go on without the farm's
 worker property set, then the build through komira's buck2-farm action (below), which fails a
-build that does not say `local: 0`, and last stops buck2's daemon however the build ended.
+build that does not say `local: 0`; then, only after a build that passed, `buck2 test
+//src/tierstore_trees:mount_waits_integration //src/tierstore_trees:mount_bind_integration` through the same
+action, and last stops buck2's daemon however the build ended. Those two are the Mojo test targets of `tierstore
+mount` that no package's `test_srcs` can hold, since their programs depend on the package (`src/tierstore_trees/BUCK`):
+the stop of SystemWaits on SIGTERM and SIGINT in a process of its own, and the read-only bind of BindMounter in a
+private mount namespace of its own, each of whose cases prints `SKIP <test>: <reason>` and passes where the process
+lacks CAP_SYS_ADMIN. The farm's test actions lack it, so there the bind target is built, linked and run, and its three
+cases skip; the waits target runs in full. The workflow lint holds the step: its `id: mount_integration`, its two targets, no `if:`, and its
+place after the build (`crates/xtask/tests/workflows/farm_lane.rs`).
 
 The files of the build, all generated or written once by `buildrules`:
 
@@ -280,6 +288,7 @@ step's 90 minutes is a bound chosen under the job's 120, not a measurement.
 | | Connect to the farm (its own wait for the farm is at most 20) | 1.6 | 30 |
 | | `cargo xtask farm-check` | new | 10 |
 | | `buck2 build //:ci //:mojo` through buck2-farm (the longest green run was of `//:ci` alone, before `//:mojo`) | 45.2 | 120 |
+| | `buck2 test` of the two Mojo mount targets through buck2-farm | new | 30 |
 | | Stop buck2 | new | 5 |
 | `mac-check.yml` (job 120) | checkout, `rustup toolchain install`, komira's sources, Build assert_remote, the download of `release-assets`, the arguments of the test | never run | 10 |
 | | Compile xtask, Install buck2 | 0.3 | 20 |

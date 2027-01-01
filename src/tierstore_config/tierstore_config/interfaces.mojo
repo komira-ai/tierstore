@@ -114,7 +114,7 @@ def _ipv6_groups(text: String) -> Optional[List[String]]:
 def socket_address(text: String) -> Optional[String]:
     """The canonical text of a socket address, `1.2.3.4:80` or `[::1]:80`
     (an IPv6 address written as its eight groups), or none."""
-    var at = text.rfind(":")
+    var at = text.rfind(":").or_else(-1)
     if at < 0:
         return None
     var port_text = String(text[byte = at + 1 :])
@@ -139,7 +139,7 @@ def socket_address(text: String) -> Optional[String]:
 
 
 def _port_of(address: String) -> String:
-    return String(address[byte = address.rfind(":") + 1 :])
+    return String(address[byte = address.rfind(":").or_else(-1) + 1 :])
 
 
 def addresses_of(section: Section, what: String) raises -> List[String]:

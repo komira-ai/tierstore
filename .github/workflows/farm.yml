@@ -6,7 +6,9 @@
 # (among them every member with FUSE tests); docs/farm.md says which and why. `//:mojo` is every
 # Mojo package, each built only once its tests and its README's examples passed. `//:docs` is the
 # documentation site of crates/tierstore/docs.toml, made only once each block of its pages that runs,
-# its links and its example files passed, and `docsite check-dist` on it.
+# its links and its example files passed, and `docsite check-dist` on it. After a build that passed,
+# the step `mount_integration` runs `buck2 test` of the two Mojo targets of `tierstore mount` that no
+# package's `test_srcs` can hold.
 #
 # It is additive and advisory. ci.yml stays the pull-request gate: its tests run under coverage,
 # the 99% gate is there, and so are the tests the farm cannot run (FUSE mounts, the tests that read
@@ -178,6 +180,21 @@ jobs:
         if: failure() && steps.sync_patch_tool.outcome == 'success'
         timeout-minutes: 5
         run: '"$RUNNER_TEMP/bin/sync_patch" summary --dir "$RUNNER_TEMP/sync-patch" --run "$GITHUB_RUN_ID" --repository "$GITHUB_REPOSITORY" --artifact sync-patch --to "$GITHUB_STEP_SUMMARY"'
+      # After a build that passed, the two Mojo test targets of `tierstore mount` that no package's
+      # `test_srcs` can hold, since their programs depend on the package (src/tierstore_trees/BUCK):
+      # SystemWaits' stop on SIGTERM and SIGINT in a process of its own, and BindMounter's read-only
+      # bind in a private mount namespace of its own, each of whose cases prints `SKIP <test>:
+      # <reason>` and passes where the process lacks CAP_SYS_ADMIN, as the farm's test actions do
+      # (there the bind target is built and run, and its cases skip). The step fails as the build's
+      # does, and unless every summary line says `local: 0`.
+      - name: buck2 test //src/tierstore_trees:mount_waits_integration //src/tierstore_trees:mount_bind_integration on the farm, local 0
+        id: mount_integration
+        uses: komira-ai/komira/.github/actions/buck2-farm@b2080fe989248adf9b47d4bd14c0ecefa0802f79
+        timeout-minutes: 30
+        with:
+          args: test //src/tierstore_trees:mount_waits_integration //src/tierstore_trees:mount_bind_integration
+          assert-remote: ${{ runner.temp }}/bin/assert_remote
+          buck2: ${{ runner.temp }}/bin/buck2
       # The daemon outlives the build: stop it however the build ended.
       - name: Stop buck2
         if: ${{ always() }}

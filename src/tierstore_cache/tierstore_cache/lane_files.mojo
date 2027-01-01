@@ -42,7 +42,7 @@ from libc.fd_calls import fdatasync
 from libc.path_calls import FileKind, FileStat, lstat
 from libc.posix_io import RawWriteFd, fsync_dir
 from libc.sys_error import Errno, SysError
-from std.io import FileDescriptor
+from std.io import RawFileDescriptor
 from std.os import makedirs
 
 comptime LANE_NAME_DIGITS: Int = 20
@@ -267,7 +267,7 @@ def _read_range(path: String, offset: Int, length: Int) raises -> List[UInt8]:
     var got = 0
     with open(path, "r") as file:
         _ = file.seek(offset, 0)
-        var reader = FileDescriptor(file)
+        var reader = RawFileDescriptor(file)
         var n = 1
         while got < length and n > 0:
             n = Int(reader.read_bytes(Span(out)[got:length]))

@@ -10,9 +10,12 @@
 #
 # The cache directory is `local_cache.path` of the file, read as a raw TOML
 # table (not the node loader: nothing else in the file is checked, and what the
-# file says is never shown in an error). The legacy layout is three
-# directories under it: `obj/`, `.stage/` and `extents-v1/`. Nothing else is
-# touched: not `packs-v2/`, not the lock file `.lock`, no other file. Each
+# file says is never shown in an error). A file without it, or whose
+# `local_cache.path` is not a string, is empty or is only ASCII whitespace,
+# names no cache directory and is refused with status 2 before anything is
+# read or locked (an empty path would name `/.lock` and `/obj` at the root).
+# The legacy layout is three directories under the cache directory: `obj/`,
+# `.stage/` and `extents-v1/`. Nothing else is touched: not `packs-v2/`, not the lock file `.lock`, no other file. Each
 # directory is walked depth first; every file is removed on its own, then each
 # directory once it is empty; a symbolic link is removed itself and never
 # followed. Without `--apply` the verb reads the directories, says what they
@@ -38,8 +41,9 @@
 # =============================================================================
 
 from std.collections import Optional
-from std.io import FileDescriptor
+from std.io import BorrowedFileDescriptor
 from std.memory import ArcPointer
+from std.sys import stderr, stdout
 
 from libc.at_calls import at_cwd, unlinkat
 from libc.dir_walk import DirEntry, list_dir
@@ -111,12 +115,12 @@ trait Nicer(Deinitable, Movable):
 struct SystemOut(GcOut):
     """Prints each line as it comes, to the process's stdout and stderr."""
 
-    var stdout: FileDescriptor
-    var stderr: FileDescriptor
+    var stdout: BorrowedFileDescriptor[ImmStaticOrigin]
+    var stderr: BorrowedFileDescriptor[ImmStaticOrigin]
 
     def __init__(out self):
-        self.stdout = FileDescriptor(1)
-        self.stderr = FileDescriptor(2)
+        self.stdout = stdout
+        self.stderr = stderr
 
     def out_line(mut self, line: String) raises:
         print(line, file=self.stdout, flush=True)
@@ -225,8 +229,18 @@ struct RefusedNicer(Nicer):
 # ---- the node file ----------------------------------------------------------
 
 
+def _blank(text: String) -> Bool:
+    """Whether `text` is empty or only ASCII whitespace (space, tab, line
+    feed, form feed, carriage return: Rust's `u8::is_ascii_whitespace`)."""
+    for b in text.as_bytes():
+        if b != 32 and b != 9 and b != 10 and b != 12 and b != 13:
+            return False
+    return True
+
+
 def cache_path(config: String) raises -> String:
-    """The cache directory the file at `config` names: `local_cache.path`.
+    """The cache directory the file at `config` names: `local_cache.path`,
+    unless it is empty or only ASCII whitespace, which names no directory.
     Raises why not, in the words after `tierstore gc legacy: `."""
     var bytes = List[UInt8]()
     try:
@@ -243,7 +257,7 @@ def cache_path(config: String) raises -> String:
             ref cache = table.get("local_cache")
             if cache.has("path"):
                 ref path = cache.get("path")
-                if path.kind() == TomlKind.STRING:
+                if path.kind() == TomlKind.STRING and not _blank(path.as_string()):
                     return path.as_string()
     except:
         raise Error(String(config, ": the file is not TOML"))
@@ -265,7 +279,7 @@ struct Tally(Copyable, Movable):
 def _why(text: String) -> String:
     """What komira's text of a failed call says of the failure, without the
     call: `EACCES (errno 13)` of `lstat('x'): EACCES (errno 13)`."""
-    var at = text.rfind(": ")
+    var at = text.rfind(": ").or_else(-1)
     if at < 0:
         return text
     return String(text[byte = at + 2 :])

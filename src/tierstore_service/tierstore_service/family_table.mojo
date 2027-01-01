@@ -90,7 +90,7 @@ struct _Labels(Movable):
             return
         for part in spec.split(";"):
             var label = String(part)
-            var eq = label.find("=")
+            var eq = label.find("=").or_else(-1)
             self.names.append(String(label[byte=0:eq]))
             var fixed = List[String]()
             var rest = String(label[byte = eq + 1 :])

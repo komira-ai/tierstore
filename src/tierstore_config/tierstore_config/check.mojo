@@ -82,7 +82,7 @@ def parse_run_args(args: List[String]) raises -> RunArgs:
         var arg = args[i]
         var name = arg
         var value = Optional[String](None)
-        var eq = arg.find("=")
+        var eq = arg.find("=").or_else(-1)
         if arg.startswith("--") and eq > 0:
             name = String(arg[byte=0:eq])
             value = String(arg[byte = eq + 1 :])

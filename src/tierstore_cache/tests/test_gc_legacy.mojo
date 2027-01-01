@@ -10,6 +10,8 @@
 #   - a_cache_directory_that_is_not_there_cannot_be_locked_for_removal
 #   - a_link_inside_obj_is_removed_and_its_target_is_kept
 #   - a_file_that_names_no_cache_directory_is_refused
+#   - a_cache_path_that_is_empty_or_only_spaces_is_refused (here also run in a
+#     scratch working directory, which is checked to be left empty)
 #   - a_priority_that_cannot_be_lowered_is_a_warning
 #   - a_file_that_cannot_be_removed_stops_the_removal_with_status_1
 #   - an_output_that_cannot_be_written_is_a_failure
@@ -24,7 +26,8 @@
 # =============================================================================
 
 from std.collections import Optional
-from std.os import makedirs, remove
+from std.os import chdir, makedirs, remove
+from std.pathlib import cwd
 from std.testing import assert_equal, assert_true
 
 from libc.at_calls import at_cwd, fchmodat, symlinkat
@@ -116,7 +119,7 @@ def tallies(a: List[UInt64], b: List[UInt64], c: List[UInt64]) -> List[List[UInt
 
 def put(path: String, text: String) raises:
     """Writes `text` to `path`, making its directories."""
-    var at = path.rfind("/")
+    var at = path.rfind("/").or_else(-1)
     makedirs(String(path[byte=0:at]), exist_ok=True)
     with open(path, "w") as file:
         file.write(text)
@@ -378,6 +381,51 @@ def test_a_file_that_names_no_cache_directory_is_refused() raises:
     assert_true(gone.err.startswith(String("tierstore gc legacy: ", node.config, ": ")), gone.err)
 
 
+def test_a_cache_path_that_is_empty_or_only_spaces_is_refused() raises:
+    """A `local_cache.path` that is there but empty, only spaces, or only
+    spaces and a tab is refused as a missing one is: status 2, the same
+    message, nothing on stdout, in a dry run and with `--apply`. Each run is
+    made in a scratch working directory, which is still empty afterwards (no
+    `.lock` taken there, no `obj`, `.stage` or `extents-v1` read or made), and
+    the node's directory holds only its file and that directory. Each dry run
+    comes before its `--apply`, and each run is checked before the next, so on
+    a verb that took the path the first dry run fails and no `--apply` runs.
+    Catches an empty path taken as the root (`/.lock`, `/obj`) or as the
+    working directory."""
+    var home = String(cwd())
+    var node = Node("gc-legacy-empty-path")
+    # The runner's TEST_TMPDIR may be relative, and the runs are made from
+    # another directory: every path the test names there is absolute.
+    if not node.dir.startswith("/"):
+        node.dir = String(home, "/", node.dir)
+        node.config = String(home, "/", node.config)
+    var work = String(node.dir, "/work")
+    makedirs(work, exist_ok=True)
+    var no_path = String(
+        "tierstore gc legacy: local_cache.path: the file names no cache directory, whose legacy layout the verb removes\n"
+    )
+    var paths = List[String]()
+    paths.append("\"\"")
+    paths.append("\"   \"")
+    paths.append("\" \\t \"")
+    chdir(work)
+    for i in range(len(paths)):
+        var text = String("[local_cache]\npath = ", paths[i], "\nbudget = \"1MiB\"\n")
+        put(node.config, text)
+        var dry = run_legacy(node)
+        assert_equal(dry.code, 2, paths[i])
+        assert_equal(dry.out, "", paths[i])
+        assert_equal(dry.err, no_path, paths[i])
+        assert_equal(files(work), "", paths[i])
+        var apply = run_legacy(node, "--apply")
+        assert_equal(apply.code, 2, paths[i])
+        assert_equal(apply.out, "", paths[i])
+        assert_equal(apply.err, no_path, paths[i])
+        assert_equal(files(work), "", paths[i])
+        assert_equal(files(node.dir), String("file node.toml = ", text, "\ndir work\n"), paths[i])
+    chdir(home)
+
+
 def test_a_relative_cache_path_is_taken_as_it_is() raises:
     """The verb reads `local_cache.path` raw, as the Rust release does: a
     relative path is a directory under the working directory, and nothing else
@@ -506,6 +554,7 @@ def main() raises:
     test_a_cache_directory_that_is_not_there_cannot_be_locked_for_removal()
     test_a_link_inside_obj_is_removed_and_its_target_is_kept()
     test_a_file_that_names_no_cache_directory_is_refused()
+    test_a_cache_path_that_is_empty_or_only_spaces_is_refused()
     test_a_relative_cache_path_is_taken_as_it_is()
     test_a_priority_that_cannot_be_lowered_is_a_warning()
     test_a_file_that_cannot_be_removed_stops_the_removal_with_status_1()

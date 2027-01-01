@@ -14,7 +14,8 @@
 //! them: no step runs buck2's build itself, and every step has a time limit under the job's.
 //!
 //! [`problems`] holds the file to its shape: the triggers, the one job, its rights, farm-connect's
-//! inputs, the build through buck2-farm and the steps that offer the sync patch. It does not fix
+//! inputs, the build through buck2-farm, the steps that offer the sync patch and the test of the
+//! Mojo mount targets after the build. It does not fix
 //! the other steps of the job, each of which could ask for the token; a change to them is reviewed
 //! like any change to a workflow:
 //! - its `on` is exactly `pull_request` with no filter and `push` to `branches: [main]`;
@@ -24,7 +25,8 @@
 //!   tailnet identity (`TS_CLIENT_ID`, `TS_AUDIENCE`) and the farm's address, instance, worker
 //!   property set and TLS switch, each from the organisation's variable of its name, and nothing
 //!   else (no secret, no token, no input a pull request could set);
-//! - exactly one step but the two of the sync patch (below) uses buck2-farm, with `with:` exactly
+//! - exactly one step but the two of the sync patch and the mount tests (below) uses buck2-farm,
+//!   with `with:` exactly
 //!   [`BUILD_INPUTS`]: `build //:ci //:mojo //:docs` with
 //!   the buck2 this job installs and the assert_remote it builds. The action runs the build again
 //!   after a cut or hung run, and fails it unless every summary line says `local: 0`;
@@ -42,7 +44,12 @@
 //!   [`OFFER_INPUTS`] under [`OFFER_IF`]; the step [`SUMMARY_TOOL_ID`] builds buildrules' summary
 //!   tool through buck2-farm with [`SUMMARY_TOOL_INPUTS`] under [`SUMMARY_TOOL_IF`]; and a step runs
 //!   that tool, [`SUMMARY_RUN`], under [`SUMMARY_IF`]. So a pull request that changes a manifest
-//!   keeps getting the patch and the commands that apply it.
+//!   keeps getting the patch and the commands that apply it;
+//! - after the build, the step [`MOUNT_TESTS_ID`] runs, through buck2-farm with no `if:` (so only
+//!   after a build that passed) and with exactly [`MOUNT_TESTS_INPUTS`], `buck2 test` of the two
+//!   Mojo targets of `tierstore mount` that no package's `test_srcs` can hold (their programs
+//!   depend on the package, src/tierstore_trees/BUCK). Without it no check runs them, and a
+//!   regression of the mount's stop or bind turns nothing red.
 
 use std::collections::BTreeMap;
 
@@ -126,6 +133,21 @@ pub const SUMMARY_IF: &str = "failure() && steps.sync_patch_tool.outcome == 'suc
 /// The summary's `run:`: buildrules' verdict and the two commands that take the patch of this
 /// run's artifact, in the job's summary.
 pub const SUMMARY_RUN: &str = r#""$RUNNER_TEMP/bin/sync_patch" summary --dir "$RUNNER_TEMP/sync-patch" --run "$GITHUB_RUN_ID" --repository "$GITHUB_REPOSITORY" --artifact sync-patch --to "$GITHUB_STEP_SUMMARY""#;
+/// The `id:` of the step that tests the Mojo mount targets after the build.
+pub const MOUNT_TESTS_ID: &str = "mount_integration";
+/// Its buck2-farm `with:`, exactly: `buck2 test` of SystemWaits' stop in a process of its own and
+/// of BindMounter's bind in a mount namespace of its own.
+pub const MOUNT_TESTS_INPUTS: [(&str, &str); 3] = [
+    (
+        "args",
+        "test //src/tierstore_trees:mount_waits_integration //src/tierstore_trees:mount_bind_integration",
+    ),
+    ("assert-remote", "${{ runner.temp }}/bin/assert_remote"),
+    ("buck2", "${{ runner.temp }}/bin/buck2"),
+];
+/// What a job whose test of the mount targets comes before the build is refused with.
+pub const MOUNT_TESTS_ORDER_PROBLEM: &str =
+    "job build: the step `id: mount_integration` must follow the build";
 /// What a job whose steps of the patch are not in order after the build is refused with.
 pub const OFFER_ORDER_PROBLEM: &str = "job build: the steps that offer the sync patch must follow the build, in the order sync, upload, tool, summary";
 
@@ -208,9 +230,35 @@ fn of_the_patch(step: &Node) -> bool {
     matches!(scalar(step, "id"), Some(SYNC_ID | SUMMARY_TOOL_ID))
 }
 
-/// Whether `step` builds `//:ci` through buck2-farm: a buck2-farm step not of the sync patch.
+/// Whether `step` builds `//:ci` through buck2-farm: a buck2-farm step not of the sync patch and
+/// not the test of the mount targets, by its `id:`.
 fn builds(step: &Node) -> bool {
-    uses_action(step, BUCK2_FARM) && !of_the_patch(step)
+    uses_action(step, BUCK2_FARM)
+        && !of_the_patch(step)
+        && scalar(step, "id") != Some(MOUNT_TESTS_ID)
+}
+
+/// Whether `step` tests the mount targets as it must: through buck2-farm, with no `if:`, with
+/// exactly [`MOUNT_TESTS_INPUTS`].
+fn tests_mounts(step: &Node) -> bool {
+    uses_action(step, BUCK2_FARM)
+        && scalar(step, "id") == Some(MOUNT_TESTS_ID)
+        && entry(step, "if").is_none()
+        && entry(step, "with").and_then(scalar_map) == Some(BTreeMap::from(MOUNT_TESTS_INPUTS))
+}
+
+/// What is wrong with the test of the mount targets: a line when no step is it as it must be,
+/// and one when it comes before the build.
+fn mount_tests_problems(steps: &[Node]) -> Vec<String> {
+    let Some(at) = steps.iter().position(tests_mounts) else {
+        return vec![format!(
+            "job {JOB}: no step `id: {MOUNT_TESTS_ID}` uses buck2-farm with no `if:` and the `with:` {MOUNT_TESTS_INPUTS:?}"
+        )];
+    };
+    match steps.iter().position(builds) {
+        Some(build) if build > at => vec![MOUNT_TESTS_ORDER_PROBLEM.to_owned()],
+        _ => Vec::new(),
+    }
 }
 
 /// Whether `step` is the step `id` through buck2-farm under `if: condition` with exactly `inputs`.
@@ -358,6 +406,7 @@ fn job_problems(job: &Node) -> Vec<String> {
     problems.extend(order_problems(steps));
     problems.extend(commit_problems(steps));
     problems.extend(offer_problems(steps));
+    problems.extend(mount_tests_problems(steps));
     problems
 }
 

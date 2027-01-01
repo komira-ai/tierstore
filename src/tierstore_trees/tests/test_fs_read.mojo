@@ -161,7 +161,7 @@ def test_a_read_that_the_system_fails_is_an_io_error() raises:
     var path = core.spans().path_of("tail")
     var file = open(path, "w")
     file.write_bytes(Span(bytes_of_text("1234")))
-    file.close()
+    file^.close()
     assert_true(_read(core, fh, 0, 4) == bytes_of_text("1234"))
     assert_equal(_read_said(core, fh, 0), "EIO")
     assert_equal(_read_said(core, fh, 4), "EIO")

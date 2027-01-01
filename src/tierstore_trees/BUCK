@@ -172,7 +172,8 @@ mojo_binary(
 # A SIGTERM and a SIGINT sent to that program after it said `ready`: each is seen as a stop and the program exits 0
 # (integration/test_mount_waits_integration.mojo). Hermetic: no file, socket or mount. Not in `test_srcs` (the program
 # depends on this library, so a welded test that ran it would wait for itself): run it with
-# `buck2 test //src/tierstore_trees:mount_waits_integration`.
+# `buck2 test //src/tierstore_trees:mount_waits_integration`, which the advisory farm lane
+# (.github/workflows/farm.yml) runs after its build, on every pull request and push to main.
 mojo_test(
     name = "mount_waits_integration",
     srcs = ["integration/test_mount_waits_integration.mojo"],
@@ -187,8 +188,9 @@ mojo_test(
 # process gives itself a mount namespace, makes every mount of it private, then binds a scratch directory read-only at
 # another, checks its files and the refusal of a new file (EROFS), unmounts and checks the empty original; the host's
 # mount table is never changed. Without the capability, or off Linux (so the target needs no platform restriction),
-# each case prints `SKIP <test>: <reason>`. Not in `test_srcs`, so no pull request runs it:
-# `buck2 test //src/tierstore_trees:mount_bind_integration` runs it.
+# each case prints `SKIP <test>: <reason>`. Not in `test_srcs`, for the same reason:
+# `buck2 test //src/tierstore_trees:mount_bind_integration` runs it, and the advisory farm lane runs that after its
+# build (where the test action lacks CAP_SYS_ADMIN, so its cases skip).
 mojo_test(
     name = "mount_bind_integration",
     srcs = ["integration/test_mount_bind_integration.mojo"],

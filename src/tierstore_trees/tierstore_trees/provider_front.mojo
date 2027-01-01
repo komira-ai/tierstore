@@ -42,6 +42,7 @@ from http_core.transport.grpc_emit import (
     GrpcStreamDispatch,
     GrpcStreamResponse,
 )
+from http_core.transport.grpc_metadata import GrpcMetadata
 
 from .provider import MountProvider
 from .provider_error import ProviderError, bounded_reason
@@ -90,7 +91,11 @@ struct ProviderFront[R: ObjectReader, T: Ticks](GrpcDispatch, GrpcStreamDispatch
     def __init__(out self, var provider: MountProvider[Self.R, Self.T]):
         self.provider = provider^
 
-    def dispatch_grpc(mut self, path: String, content_type: String, request_body: List[UInt8]) -> GrpcResponse:
+    def dispatch_grpc(
+        mut self, path: String, content_type: String, metadata: GrpcMetadata, request_body: List[UInt8]
+    ) -> GrpcResponse:
+        """Answers one unary call. `metadata` is not read: no answer depends on
+        a call's header fields."""
         var method = method_of(path)
         if not method:
             return _status(GRPC_STATUS_UNIMPLEMENTED, String())
@@ -148,7 +153,7 @@ struct ProviderFront[R: ObjectReader, T: Ticks](GrpcDispatch, GrpcStreamDispatch
             return _Answer.refused(e)
 
     def dispatch_grpc_stream(
-        mut self, path: String, content_type: String, kind: UInt8, request_body: List[UInt8]
+        mut self, path: String, content_type: String, kind: UInt8, metadata: GrpcMetadata, request_body: List[UInt8]
     ) -> GrpcStreamResponse:
         return GrpcStreamResponse.unimplemented()
 

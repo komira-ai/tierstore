@@ -109,12 +109,12 @@ def _label(labels: String, name: String) -> Optional[String]:
     """The value of the label `name` in the text between the braces of a
     sample."""
     var needle = String(name, '="')
-    var at = labels.find(needle)
+    var at = labels.find(needle).or_else(-1)
     if at < 0:
         return None
     var start = at + needle.byte_length()
     var rest = String(labels[byte=start:])
-    var end = rest.find('"')
+    var end = rest.find('"').or_else(-1)
     if end < 0:
         return None
     return String(rest[byte=0:end])
@@ -123,9 +123,9 @@ def _label(labels: String, name: String) -> Optional[String]:
 def _braced(line: String) -> Optional[String]:
     """The text between the first `{` of `line` and the first `}` after it.
     `line` is a series line, which starts with its name and `{`."""
-    var open = line.find("{")
+    var open = line.find("{").or_else(-1)
     var rest = String(line[byte = open + 1 :])
-    var close = rest.find("}")
+    var close = rest.find("}").or_else(-1)
     if close < 0:
         return None
     return String(rest[byte=0:close])

@@ -99,7 +99,7 @@ def test_a_table_that_cannot_be_made_or_read_is_an_io_error() raises:
     var cut = read_file(table.path())
     var file = open(table.path(), "w")
     file.write_bytes(Span(cut)[0:40])
-    file.close()
+    file^.close()
     var read_said = String("read")
     try:
         _ = table.digest_of(1)
@@ -125,7 +125,7 @@ def test_a_new_mount_starts_the_table_empty_and_a_digest_is_what_the_record_hold
         bytes[i] = 0xAB
     var file = open(second.path(), "w")
     file.write_bytes(Span(bytes))
-    file.close()
+    file^.close()
     var hex = String()
     for _ in range(32):
         hex += "ab"

@@ -39,6 +39,12 @@ pub(in crate::server) struct Seen {
     pub(in crate::server) mtime: (i64, i64),
 }
 
+/// Whether the saved index of the cache directory `root` is behind `.stage/`: a fill ran since
+/// it was written, and a start that takes the lock serves read-only on it until its first tick.
+pub(in crate::server) fn index_behind(root: &Path) -> bool {
+    super::saved_index::behind(root)
+}
+
 /// Every entry under `root` (and `root` itself, as the empty path) with its kind, size, mode,
 /// inode and time of last change. Two listings are equal if nothing under `root` was made,
 /// removed, rewritten, renamed, chmodded or stamped between them.

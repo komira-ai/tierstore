@@ -49,6 +49,7 @@ bytes-utils 0.1.4 20703
 byteview 0.10.2 21900
 cc 1.6.0 116280
 cfg-if 1.0.5 9578
+cfg_aliases 0.2.2 6527
 chacha20 0.10.2 38197
 chrono 0.4.45 240866
 clap 4.6.7 65831
@@ -175,6 +176,7 @@ minimal-lexical 0.2.1 94841
 miniz_oxide 0.9.1 70519
 mio 1.2.4 110437
 multimap 0.10.1 15232
+nix 0.31.4 346581
 nom 7.1.3 117570
 nom 8.0.0 135590
 nu-ansi-term 0.50.3 29597

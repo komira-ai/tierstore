@@ -9,9 +9,9 @@
 # lane writer or replay hands it over, `IndexRecordView` a record as `get`
 # shows it, and `IndexLookup` what the outbox says of a key.
 #
-# `IndexRecordView` is a copied value, not a borrow: Mojo 1.2 cannot return a
-# view of a field of a list element without a wildcard origin, so `get` copies
-# the key and the other fields out.
+# `IndexRecordView` is a copied value, not a borrow of a field of a list
+# element, so that `get` needs no wildcard origin: it copies the key and the
+# other fields out.
 #
 # Every value writes as the Rust release's `Debug` does (`Seq(3)` is
 # `OutboxSeq`'s), except `IndexState`, which writes its `Display` text, the

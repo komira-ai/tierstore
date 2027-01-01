@@ -586,11 +586,11 @@ def test_a_look_for_a_file_counts_only_the_answers_on_that_file() raises:
 
     var wrong = _failed_observed(port, "0.5.0", Optional[String](old))
     assert_true(_reason_is(wrong, Reason.WRONG_BUILD))
-    assert_true(wrong.detail_text().find(String("sha256 ", old)) >= 0)
+    assert_true(wrong.detail_text().find(String("sha256 ", old)).or_else(-1) >= 0)
     var never = _failed_serves(port, "0.5.0", Optional[String](old))
     assert_true(_reason_is(never, Reason.PROBE_FAILED))
     assert_true(
-        never.detail_text().find(String("0.5.0 on the configuration file of sha256 ", old)) >= 0
+        never.detail_text().find(String("0.5.0 on the configuration file of sha256 ", old)).or_else(-1) >= 0
     )
     assert_true(observed(port, "0.5.0", _no_config()) == CacheMode.READ_WRITE)
 

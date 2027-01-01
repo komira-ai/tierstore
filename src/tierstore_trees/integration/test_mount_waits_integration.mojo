@@ -11,7 +11,8 @@
 # host: no file, no socket, no mount.
 #
 # Not in `test_srcs` (the probe depends on this library): run it with
-# `buck2 test //src/tierstore_trees:mount_waits_integration`.
+# `buck2 test //src/tierstore_trees:mount_waits_integration`, as the farm lane
+# (.github/workflows/farm.yml) does after its build.
 # =============================================================================
 
 from std.testing import TestSuite, assert_equal, assert_true
