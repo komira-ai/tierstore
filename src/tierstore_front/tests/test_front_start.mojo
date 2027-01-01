@@ -58,17 +58,55 @@ def _start_refusal(name: String, server: String, cache: String, upstreams: Int) 
     return said^
 
 
-def test_a_read_cache_node_is_refused_at_the_start_of_the_front() raises:
+def test_a_read_cache_serves_reads_and_refuses_every_write_as_the_rust_release() raises:
     """`local_cache.write_through = false`, given or left out (its
-    default): the front's start is refused, naming the setting, and serves
-    nothing. Catches: a read cache whose writes the front would pass
-    through to its upstream."""
-    var refusal = String(
-        "local_cache.write_through = false: this release's S3 front passes every write through,"
-        " and a read cache's refusal of writes comes with the cache"
+    default): the front starts, serves a GET and a HEAD, and answers a PUT,
+    a DELETE, a POST (DeleteObjects) and a multipart start each 403
+    `AccessDenied` with the Rust release's words (`S3Error::read_cache` in
+    crates/tierstore/src/server/reply.rs), storing and deleting nothing;
+    with `write_through = true` the same PUT is stored. Catches: a read
+    cache refused at its start (the farm's node file is one), and a read
+    cache whose writes would pass through to its upstream."""
+    var words = String(
+        "This tierstore is a read cache: it does not accept writes; send them to the storage endpoint it reads from."
     )
-    assert_equal(_start_refusal("front-read-cache", "", "write_through = false\n", 1), refusal)
-    assert_equal(_start_refusal("front-read-default", "", "", 1), refusal)
+    for cache in [String("write_through = false\n"), String("")]:
+        var name = String("front-read-cache") if cache.byte_length() > 0 else String("front-read-default")
+        var file = node_file(name, "", cache=cache)
+        var host = node_host(file)
+        var service = start_service[RequestTask, HeldJob](file, host, RunFlags.none())
+        var port = port_of(service.addresses()[0])
+        var mem = SharedInMemoryConditionalStore()
+        _ = mem.put(Path.parse("data/kept"), bytes_of(3))
+        var front = start_front(service, memory_upstreams(memory_endpoint(mem), 1), FixedClock(NOW), host, fixture_build())
+        var client = Client(port)
+        assert_equal(status_of(client.send("GET", "/build-cas/data/kept")), "200 OK")
+        assert_equal(status_of(client.send("HEAD", "/build-cas/data/kept")), "200 OK")
+        var methods = [String("PUT"), String("DELETE"), String("POST"), String("POST")]
+        var targets = [
+            String("/build-cas/data/new"),
+            String("/build-cas/data/kept"),
+            String("/build-cas?delete"),
+            String("/build-cas/data/big?uploads"),
+        ]
+        for i in range(len(methods)):
+            var answer = client.send(methods[i], targets[i], body="x")
+            assert_equal(status_of(answer), "403 Forbidden", String(methods[i], " ", targets[i]))
+            assert_equal(element_of(answer, "Code"), "AccessDenied")
+            assert_equal(element_of(answer, "Message"), words)
+        var kept = mem.list_with_delimiter(Path.parse("data/")).objects.copy()
+        assert_equal(len(kept), 1)
+        assert_equal(kept[0].location, "data/kept")
+        _ = front^.stop(service)
+    var file = node_file("front-write-through", "", cache=WRITES)
+    var host = node_host(file)
+    var service = start_service[RequestTask, HeldJob](file, host, RunFlags.none())
+    var port = port_of(service.addresses()[0])
+    var mem = SharedInMemoryConditionalStore()
+    var front = start_front(service, memory_upstreams(memory_endpoint(mem), 1), FixedClock(NOW), host, fixture_build())
+    assert_equal(status_of(Client(port).send("PUT", "/build-cas/data/new", body="x")), "200 OK")
+    assert_equal(len(mem.list_with_delimiter(Path.parse("data/")).objects), 1)
+    _ = front^.stop(service)
 
 
 def test_a_front_of_fewer_threads_than_sockets_is_refused() raises:
@@ -277,7 +315,7 @@ def test_a_request_in_the_handler_holds_the_drain_until_it_is_answered() raises:
 
 
 def main() raises:
-    test_a_read_cache_node_is_refused_at_the_start_of_the_front()
+    test_a_read_cache_serves_reads_and_refuses_every_write_as_the_rust_release()
     test_a_front_of_fewer_threads_than_sockets_is_refused()
     test_the_keys_the_front_does_not_serve_are_named_in_its_notes()
     test_a_descriptor_a_server_could_not_take_is_left_open_for_its_owner()
