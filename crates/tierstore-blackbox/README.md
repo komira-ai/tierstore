@@ -246,8 +246,8 @@ workflow; `:fuse_during_update_released` waits in the release's gate (below).
 The Mojo tierstore (`//src/tierstore_cli:tierstore`, built from this commit) has its own three, each run by hand with `buck2 test` and in no
 workflow, over `:tierstore_mojo_deb`, a `.deb` that puts it at `usr/libexec/tierstore/tierstore`: `:mojo_start_without_fs` runs `start-without-fs`
 alone, with no device, as `:released` does; `:mojo_mounts` runs `t1-cycles`, `t2-placements`, `t3-stall` and `restart` (`:mojo_mounts_driver`), and
-`:mojo_switch` runs `switch` (`:switch_driver`), both with `devices = ["fuse"]`, so red on the farm while it passes no `/dev/fuse`, as `:switch`
-is. Both units of `:mojo_switch` run the Mojo binary; a switch from the Rust release to the Mojo one and back is the driver's other form, with
+`:mojo_switch` runs `switch` (`:switch_driver`), both with `devices = ["fuse"]`, so, as `:switch`, waiting in the release's gate
+(below) until the farm passes `/dev/fuse` to a job. Both units of `:mojo_switch` run the Mojo binary; a switch from the Rust release to the Mojo one and back is the driver's other form, with
 `--tierstore-from` and `--tierstore-to`, run by hand on a host that can mount. All three are red for now for another reason first: the
 `.deb` holds the program alone, and the program loads the Mojo runtime libraries from `lib/` beside it (its run path is `$ORIGIN/lib`), so it
 ends at once with `libKGENCompilerRTShared.so: cannot open shared object file`. The program is to be one static ELF file, with komira's static
@@ -290,8 +290,10 @@ so a new test of that kind is in the gate or fails that test:
 | `:contract` | `node-file`, `presentation`, `t3-stall`, `release-burst`, `restart-held` | waiting for `/dev/fuse` in a farm job |
 | `:switch` | `switch` | waiting for `/dev/fuse` in a farm job |
 | `:fuse_during_update_released` | `fuse-handover`, `fuse-stalled`, `fuse-lost-reply`, `fuse-ways` | waiting for `/dev/fuse` in a farm job |
+| `:mojo_mounts` | `t1-cycles`, `t2-placements`, `t3-stall`, `restart` | waiting for `/dev/fuse` in a farm job; takes this commit's Mojo package, not the release's |
+| `:mojo_switch` | `switch` | waiting for `/dev/fuse` in a farm job; takes this commit's Mojo package, not the release's |
 
-`:owner_reads` (`owner-reads`) and `:claims_upstream` (`claims-upstream`, with the SeaweedFS release 4.54 as the package `:seaweedfs_linux_amd64`) take this commit's `:tierstore_node_deb` and no candidate, so they are in neither list. They mount nothing and ask for no device.
+`:owner_reads` (`owner-reads`) and `:claims_upstream` (`claims-upstream`, with the SeaweedFS release 4.54 as the package `:seaweedfs_linux_amd64`) take this commit's `:tierstore_node_deb` and no candidate, so they are in neither list. They mount nothing and ask for no device. The Mojo program's tests take this commit's `:tierstore_mojo_deb`: those that ask for `/dev/fuse` (`:mojo_mounts`, `:mojo_switch`) are waiting, so the gate names them and never runs them against the release, and `:mojo_start_without_fs`, which asks for no device, is in neither list.
 
 A waiting target (`LINUX_WAITING`) mounts the node and asks for `/dev/fuse` (`devices = ["fuse"]`),
 which no farm job gets until the build farm passes the request on to the job service

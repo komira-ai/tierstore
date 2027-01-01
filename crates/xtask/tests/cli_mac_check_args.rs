@@ -148,7 +148,11 @@ fn the_linux_check_prints_its_target_the_debian_package_and_each_waiting_target(
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let said = String::from_utf8_lossy(&out.stdout).into_owned();
     let lines: Vec<&str> = said.lines().collect();
-    assert_eq!(lines.len(), 4, "{said}");
+    assert_eq!(
+        lines.len(),
+        1 + xtask::release::mac_check_args::LINUX_WAITING.len(),
+        "{said}"
+    );
     assert!(
         lines[0].starts_with(
             "args=test //crates/tierstore-blackbox:released -c blackbox.tierstore_url=https://github.com/example/tierstore/releases/download/v0.4.0/tierstore_0.4.0_amd64.deb -c blackbox.tierstore_sha256="
@@ -162,6 +166,8 @@ fn the_linux_check_prints_its_target_the_debian_package_and_each_waiting_target(
         [
             format!("waiting: //crates/tierstore-blackbox:contract {fuse}"),
             format!("waiting: //crates/tierstore-blackbox:fuse_during_update_released {fuse}"),
+            format!("waiting: //crates/tierstore-blackbox:mojo_mounts {fuse}"),
+            format!("waiting: //crates/tierstore-blackbox:mojo_switch {fuse}"),
             format!("waiting: //crates/tierstore-blackbox:switch {fuse}"),
         ]
     );

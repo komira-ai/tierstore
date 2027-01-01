@@ -17,7 +17,8 @@
 //!   package as the one file and no properties (the Linux workers' are farm-connect's). The
 //!   targets of the suite that the farm cannot run yet are [`LINUX_WAITING`], each with what it
 //!   waits for: they are not run, and the verb prints a line naming each and its reason after the
-//!   arguments, so a run says what it did not test.
+//!   arguments, so a run says what it did not test. The list also names the Mojo program's tests
+//!   that wait for the same device; they take this commit's Mojo package, not the release's.
 //!
 //! Each file is given by a `-c` key, the URL it has on the published release, its SHA-256 and
 //! its size, as are the properties. A target is incompatible without them, so an empty value would
@@ -64,14 +65,25 @@ pub const LINUX_TARGETS: [&str; 1] = ["//crates/tierstore-blackbox:released"];
 /// The targets of that suite that wait for something the farm does not give a job yet, with what
 /// each waits for. Each mounts the node's FUSE file system and asks for `/dev/fuse`
 /// (`devices = ["fuse"]`), which no farm job gets until the build farm passes the request on to
-/// the job service. When it does, a target moves from here to [`LINUX_TARGETS`].
-pub const LINUX_WAITING: [(&str, &str); 3] = [
+/// the job service. When it does, a target that takes the release's package moves from here to
+/// [`LINUX_TARGETS`]. `mojo_mounts` and `mojo_switch` are the Mojo program's tests: they take
+/// this commit's Mojo package (`:tierstore_mojo_deb`), so the gate names them and never runs them
+/// against the release.
+pub const LINUX_WAITING: &[(&str, &str)] = &[
     (
         "//crates/tierstore-blackbox:contract",
         "the farm passes no /dev/fuse to a job yet",
     ),
     (
         "//crates/tierstore-blackbox:fuse_during_update_released",
+        "the farm passes no /dev/fuse to a job yet",
+    ),
+    (
+        "//crates/tierstore-blackbox:mojo_mounts",
+        "the farm passes no /dev/fuse to a job yet",
+    ),
+    (
+        "//crates/tierstore-blackbox:mojo_switch",
         "the farm passes no /dev/fuse to a job yet",
     ),
     (

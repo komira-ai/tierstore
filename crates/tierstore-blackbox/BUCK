@@ -250,8 +250,8 @@ blackbox_test(
 # `start-without-fs` alone, as `:released` does, and needs no device. `mojo_mounts` runs the cases of a node with a mount, `t1-cycles`,
 # `t2-placements`, `t3-stall` and `restart`, and `mojo_switch` the case `switch` (both units of the Mojo binary: a switch from the Rust release
 # to the Mojo one and back is the driver's flags form, `--tierstore-from` and `--tierstore-to`, which a `blackbox_test` does not give); both need
-# /dev/fuse in the job (`devices = ["fuse"]`), which the farm does not yet pass, so they are red on the farm for that reason until it does, as
-# `:switch` is. All three are red first because this .deb holds the program alone, without the Mojo runtime libraries it loads from lib/ beside
+# /dev/fuse in the job (`devices = ["fuse"]`), which the farm does not yet pass, so, as `:switch`, they are in the release gate's waiting list
+# (`LINUX_WAITING` of crates/xtask/src/release/mac_check_args.rs), which names them and does not run them. All three are red first because this .deb holds the program alone, without the Mojo runtime libraries it loads from lib/ beside
 # it: the program is to be one static ELF file (komira's `mojo_binary(static = True)`), which waits on a komira that no longer opens the codecs
 # at run time (README.md says why).
 bench_deb(

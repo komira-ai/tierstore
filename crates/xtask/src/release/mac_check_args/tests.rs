@@ -406,6 +406,8 @@ fn the_linux_check_gives_its_targets_the_debian_package_as_tierstore_and_names_w
             want.clone(),
             format!("waiting: //crates/tierstore-blackbox:contract {fuse}"),
             format!("waiting: //crates/tierstore-blackbox:fuse_during_update_released {fuse}"),
+            format!("waiting: //crates/tierstore-blackbox:mojo_mounts {fuse}"),
+            format!("waiting: //crates/tierstore-blackbox:mojo_switch {fuse}"),
             format!("waiting: //crates/tierstore-blackbox:switch {fuse}"),
         ])
     );
@@ -461,11 +463,14 @@ const PACKAGE: &str = "//crates/tierstore-blackbox:";
 
 /// One line per way the Linux suite, the targets `run` and `waiting` ([`LINUX_TARGETS`] and
 /// those of [`LINUX_WAITING`]), is not the `blackbox_test`s of the BUCK file `buck` that take the
-/// release's package as their candidate `tierstore`: such a test in neither list, a listed target
-/// that is no such test, a target in both, and a waiting target (each waits for `/dev/fuse`) that
-/// does not ask for the device.
+/// release's package as their candidate `tierstore`, with the Mojo program's tests that ask for
+/// `/dev/fuse` waiting: such a test in neither list, a Mojo test that asks for the device and is
+/// not waiting, a run target that is no test of the release's package, a waiting target that is no
+/// test of either package, a target in both, and a waiting target (each waits for `/dev/fuse`)
+/// that does not ask for the device.
 fn suite_problems(buck: &str, run: &[&str], waiting: &[&str]) -> Vec<String> {
     let mut takes = Vec::new();
+    let mut mojo = Vec::new();
     let mut fuse = Vec::new();
     for block in buck.split("\nblackbox_test(\n").skip(1) {
         let block = block.split("\n)\n").next().unwrap_or_default();
@@ -480,6 +485,8 @@ fn suite_problems(buck: &str, run: &[&str], waiting: &[&str]) -> Vec<String> {
         }
         if block.contains("\"candidate\": \"tierstore\",") {
             takes.push(target);
+        } else if block.contains("packages = [\":tierstore_mojo_deb\"],") {
+            mojo.push(target);
         }
     }
     let mut problems = Vec::new();
@@ -490,8 +497,22 @@ fn suite_problems(buck: &str, run: &[&str], waiting: &[&str]) -> Vec<String> {
             ));
         }
     }
-    for target in run.iter().chain(waiting) {
+    for target in &mojo {
+        if fuse.contains(target) && !waiting.contains(&target.as_str()) {
+            problems.push(format!(
+                "{target} takes the Mojo package, asks for /dev/fuse and is not waiting"
+            ));
+        }
+    }
+    for target in run {
         if !takes.iter().any(|t| t == target) {
+            problems.push(format!(
+                "{target} is in the suite and is no test that takes the release's package"
+            ));
+        }
+    }
+    for target in waiting {
+        if !takes.iter().chain(&mojo).any(|t| t == target) {
             problems.push(format!(
                 "{target} is in the suite and is no test that takes the release's package"
             ));
@@ -517,7 +538,9 @@ fn the_linux_suite_is_every_test_of_the_package_that_takes_the_release_package()
     // (so a case added to such a test, or a new such test, is in the gate), and that each waiting
     // target asks for /dev/fuse; and that a new such test left out of both lists, a renamed test,
     // a waiting test that no longer asks for /dev/fuse, a target in both lists and a BUCK file
-    // with none of the tests are each named.
+    // with none of the tests are each named. The Mojo program's tests that ask for /dev/fuse
+    // (they take this commit's Mojo package) are waiting too: one added and not waiting, a renamed
+    // one, one that no longer asks for the device and one in the run list are each named.
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tierstore-blackbox/BUCK");
     let buck = std::fs::read_to_string(&path).expect("the BUCK file of tierstore-blackbox");
     let waiting: Vec<&str> = LINUX_WAITING.iter().map(|(t, _)| *t).collect();
@@ -560,6 +583,53 @@ fn the_linux_suite_is_every_test_of_the_package_that_takes_the_release_package()
     assert_eq!(
         suite_problems(&buck, &[LINUX_TARGETS[0], switch], &waiting),
         [format!("{switch} is both run and waiting")]
+    );
+    let mojo_added = format!(
+        "{buck}\nblackbox_test(\n    name = \"mojo_more\",\n    packages = [\":tierstore_mojo_deb\"],\n    devices = [\"fuse\"],\n)\n"
+    );
+    assert_eq!(
+        problems(&mojo_added),
+        [format!(
+            "{PACKAGE}mojo_more takes the Mojo package, asks for /dev/fuse and is not waiting"
+        )]
+    );
+    let mojo_renamed = buck.replacen(
+        "    name = \"mojo_switch\",\n",
+        "    name = \"mojo_switched\",\n",
+        1,
+    );
+    assert_eq!(
+        problems(&mojo_renamed),
+        [
+            format!(
+                "{PACKAGE}mojo_switched takes the Mojo package, asks for /dev/fuse and is not waiting"
+            ),
+            format!(
+                "{PACKAGE}mojo_switch is in the suite and is no test that takes the release's package"
+            ),
+            format!("{PACKAGE}mojo_switch waits for /dev/fuse and does not ask for it"),
+        ]
+    );
+    let (before, after) = buck
+        .split_once("    name = \"mojo_mounts\",\n")
+        .expect("the mojo_mounts test");
+    let mojo_without = format!(
+        "{before}    name = \"mojo_mounts\",\n{}",
+        after.replacen("    devices = [\"fuse\"],\n", "", 1)
+    );
+    assert_eq!(
+        problems(&mojo_without),
+        [format!(
+            "{PACKAGE}mojo_mounts waits for /dev/fuse and does not ask for it"
+        )]
+    );
+    let mojo_run = "//crates/tierstore-blackbox:mojo_mounts";
+    assert_eq!(
+        suite_problems(&buck, &[LINUX_TARGETS[0], mojo_run], &waiting),
+        [
+            format!("{mojo_run} is in the suite and is no test that takes the release's package"),
+            format!("{mojo_run} is both run and waiting"),
+        ]
     );
     let none: Vec<String> = LINUX_TARGETS
         .iter()
