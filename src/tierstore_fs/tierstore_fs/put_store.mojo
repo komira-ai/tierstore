@@ -664,8 +664,20 @@ struct PutStore[S: StageFiles](Movable):
             var keep = self._settings.min_free_bytes.or_else(0)
             var room = keep + length if keep <= UInt64.MAX - length else UInt64.MAX
             var freed = self._files.make_room(room)
-            _ = freed
             failed = self._try_write(id.value(), offset, bytes)
+            if failed and failed.value().errno() == ENOSPC:
+                failed = Optional(
+                    PutError.io(
+                        ENOSPC,
+                        String(
+                            failed.value().why,
+                            "; the cache on the volume was asked for ",
+                            room,
+                            " bytes free and freed ",
+                            freed,
+                        ),
+                    )
+                )
         var slot = self._slots.get(id.value()).value()
         if failed:
             self._hashes[slot].forget()

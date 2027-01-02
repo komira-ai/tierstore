@@ -304,4 +304,6 @@ struct StageDir(StageFiles):
         """`make_room` on a volume with `free` bytes free: the cache is asked
         for the bytes short of `bytes`, if any are and the stage has a room;
         gives the bytes it freed."""
-        return 0
+        if not self._room or free >= bytes:
+            return 0
+        return self._room.value().free(bytes - free)

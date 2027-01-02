@@ -232,6 +232,8 @@ struct Evictor(Movable):
         can: `evict` down to the use less `bytes` (0 when `bytes` is more than
         the use). Before the grace window has passed it does nothing and
         raises, as `evict` does."""
-        return EvictReport(
-            used_before=0, used_after=0, entries_removed=0, removed_bytes=0, failures=List[EvictFailure]()
-        )
+        var infos = entries.infos()
+        var used = UInt64(0)
+        for i in range(len(infos)):
+            used += _used_bytes(infos[i])
+        return self.evict(entries, used - bytes if used > bytes else 0, now_ms)
