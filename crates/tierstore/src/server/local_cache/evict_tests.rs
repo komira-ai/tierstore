@@ -403,3 +403,46 @@ async fn a_pass_that_panicked_leaves_the_passes_after_it_running() {
     assert_eq!(rig.cache.make_room(130).evicted, 2);
     assert_eq!(rig.cache.held(), (80, 2));
 }
+
+/// Asserts that the bytes a read path beside asks back are given back from the objects used
+/// longest ago that nothing holds, counted evictions for the budget, though the cache is under its
+/// high water mark: of nine objects of a hundred bytes (ninety percent, not over the mark), `k0`
+/// read again and `k1` with another name for its file, 250 bytes asked back take `k2` to `k4`;
+/// then more than the cache holds takes every object it may, and `k1` stays. Catches bytes given
+/// back by the order of the fills, a held object given back, and a give-back that stops at the
+/// cache's own low water mark.
+#[tokio::test]
+async fn bytes_asked_back_go_from_the_least_recently_used_objects_nothing_holds() {
+    let rig = filled("tscache-give-back", 0, 9, 100).await;
+    let _ = rig.get("cas/b/k0").await.unwrap();
+    let elsewhere = rig.dir.path().join("a-job-tree-file");
+    std::fs::hard_link(rig.file("cas/b/k1"), &elsewhere).unwrap();
+    assert_eq!(rig.cache.evict(), Pass::default());
+    let give_back = rig.cache.give_back();
+    assert_eq!(give_back(250), 300);
+    let kept: Vec<bool> = (0..9)
+        .map(|n| rig.has_file(&format!("cas/b/k{n}")))
+        .collect();
+    assert_eq!(
+        kept,
+        [true, true, false, false, false, true, true, true, true]
+    );
+    assert_eq!(rig.cache.held(), (600, 6));
+    assert_eq!(rig.cache.counters().evictions(Evicted::Budget), 3);
+    assert_eq!(give_back(10_000), 500);
+    assert_eq!(rig.cache.held(), (100, 1));
+    assert!(rig.has_file("cas/b/k1"));
+    assert_eq!(read(&rig.cache.counters().pinned_skips), 2);
+}
+
+/// Asserts that the give-back of a cache gives nothing once the cache is gone: it does not keep
+/// the cache alive.
+#[tokio::test]
+async fn the_give_back_of_a_cache_gives_nothing_once_the_cache_is_gone() {
+    let rig = filled("tscache-give-back-gone", 0, 2, 100).await;
+    let give_back = rig.cache.give_back();
+    let weak = std::sync::Arc::downgrade(&rig.cache.inner);
+    drop(rig);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(give_back(100), 0);
+}

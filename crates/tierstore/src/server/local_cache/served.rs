@@ -238,6 +238,8 @@ pub(in crate::server) struct ServedTrees {
     lists: Arc<lists::Lists>,
     /// The jobs whose trees are admitted as one request (`jobs.rs`).
     jobs: jobs::Jobs,
+    /// What is asked before a mount is judged, for the budget its holds lack (`reserve.rs`).
+    lend: reserve::Lending,
     plan: PlanConfig,
     state: Arc<Mutex<State>>,
     holders: Arc<holders::Holders>,
@@ -506,6 +508,7 @@ impl ServedTrees {
             #[cfg(target_os = "linux")]
             lists: Arc::default(),
             jobs: jobs::Jobs::default(),
+            lend: reserve::Lending::default(),
             plan: PlanConfig::default(),
             state: Arc::new(Mutex::new(State::default())),
             holders: Arc::default(),
@@ -970,6 +973,9 @@ mod holders_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "served/image_tests.rs"]
 mod image_tests;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "served/lend_tests.rs"]
+mod lend_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "served/prepare_held_tests.rs"]
 mod prepare_held_tests;

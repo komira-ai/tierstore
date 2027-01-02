@@ -26,7 +26,7 @@ use super::leftovers::Leftovers;
 use super::stack::BeforeCount;
 use super::stack::{Held, locked, say_round};
 use crate::server::local_cache::served::ServedTrees;
-use crate::server::local_cache::{Disk, Room, percent_of};
+use crate::server::local_cache::{Disk, GiveBack, Room, percent_of};
 
 /// The evictor, once this process holds the lock.
 pub(super) struct Evicting {
@@ -237,6 +237,36 @@ impl Evicting {
             .make_room(&Charge::of(Resource::CacheDisk, lacking));
         // The budget back to the floor's alone, so that no other sweep of the manager takes the
         // cache to the low mark of the budget the room was made against.
+        self.follow();
+    }
+}
+
+impl Evicting {
+    /// Makes room in the budget for `n` more bytes of holds, when this process is the evictor.
+    /// What the budget lacks for them is the least budget at which they fit
+    /// ([`Manager::budget_for`](tierstore_limits::Manager::budget_for)) less the target of a pass
+    /// now ([`target_of`](Self::target_of)). The local cache beside, whose budget this one shares,
+    /// gives that back from its least recently used objects nothing holds (`give`), and the budget
+    /// then follows what it holds after. Nothing is asked when the holds fit already, or when what
+    /// the budget lacks is more than all the local cache holds (its pinned objects counted too, so
+    /// a give-back may free less than it was asked): then giving back could not make them fit.
+    /// What the budget still lacks is what the mount is refused or waits for.
+    pub(super) fn lend(&self, n: u64, give: &GiveBack) {
+        // Only the evictor's passes move the budget: the other side of a hand-over keeps its own.
+        if locked(&self.evictor).is_none() {
+            return;
+        }
+        let wanted = self.budget.manager().budget_for(Resource::CacheDisk, n);
+        let target = self.target_of(self.bytes(), self.lacking(0));
+        let lacks = wanted.map(|wanted| wanted.saturating_sub(target));
+        let holds = self.beside.as_ref().map_or(0, |held| held());
+        if let Some(lacks) = lacks.filter(|&lacks| lacks > 0 && lacks <= holds) {
+            let freed = give(lacks);
+            tracing::info!(
+                "tierstore: new cache: the local cache gave back {freed} bytes of the budget they \
+                 share, for holds of {n} bytes that lacked {lacks}"
+            );
+        }
         self.follow();
     }
 }

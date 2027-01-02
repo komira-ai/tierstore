@@ -41,6 +41,17 @@ impl Manager {
         self.reservation(Charge::EMPTY)
     }
 
+    /// The least budget of `resource` (as [`Manager::set_budget`] takes it) at which `n` more of
+    /// it would fit its admission limit beside what that limit bounds now (on an account of holds,
+    /// what reservations hold), with its share, carve-outs and what cannot go as they are now;
+    /// `None` when no budget would (the process's own limit or the carve-outs leave too little).
+    /// It looks at no waiting request. For a holder whose budget is what another user of the same
+    /// bytes leaves it, which has that user give back what a request lacks and no more. Takes no
+    /// lock.
+    pub fn budget_for(&self, resource: Resource, n: u64) -> Option<u64> {
+        self.shared.account(resource).budget_for(n)
+    }
+
     /// Whether `resource` is an account of holds ([`Manager::count_holds`]).
     pub fn counts_holds(&self, resource: Resource) -> bool {
         self.shared.account(resource).is_holds()

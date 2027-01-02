@@ -16,6 +16,11 @@ use super::{Inner, LocalCache, locked, percent_of};
 /// it may take. What it made is read from the file system after it.
 pub(in crate::server) type Room = Arc<dyn Fn(u64) + Send + Sync>;
 
+/// Bytes asked back of the cache by the read path beside it that shares its budget: called with
+/// the bytes the read path's budget lacks, it evicts the least recently used objects nothing holds
+/// until it has freed them, or it has nothing left that it may take; what it freed.
+pub(in crate::server) type GiveBack = Arc<dyn Fn(u64) -> u64 + Send + Sync>;
+
 /// What a pass of the eviction did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Pass {
@@ -75,7 +80,7 @@ impl Inner {
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => return Pass::default(),
         };
-        self.pass_for(0)
+        self.pass_for(0, 0)
     }
 
     /// A pass for room: the pass of [`evict_pass`](Self::evict_pass) that also evicts until the
@@ -83,12 +88,23 @@ impl Inner {
     /// is waited for, not skipped: it began from a free space read before the caller's.
     pub(super) fn room_pass(&self, free: u64) -> Pass {
         let _one = locked(&self.passes);
-        self.pass_for(free)
+        self.pass_for(free, 0)
     }
 
-    /// The pass, with `free` the bytes the file system is to have free (0: the floor alone). The
+    /// A pass that gives `bytes` of the budget back to the read path that shares it: the pass of
+    /// [`evict_pass`](Self::evict_pass) that also evicts, the least recently used first, until it
+    /// has freed `bytes` (counted as the budget's), or nothing it may take is left: an object a
+    /// tree pins, one with another name for its file, and an entry by extents a fill writes stay.
+    /// A running pass is waited for, as [`room_pass`](Self::room_pass) waits.
+    pub(super) fn give_pass(&self, bytes: u64) -> Pass {
+        let _one = locked(&self.passes);
+        self.pass_for(0, bytes)
+    }
+
+    /// The pass, with `free` the bytes the file system is to have free (0: the floor alone) and
+    /// `give` the bytes to free for the read path beside it, past the budget's own (0: none). The
     /// caller holds `passes`.
-    fn pass_for(&self, free: u64) -> Pass {
+    fn pass_for(&self, free: u64, give: u64) -> Pass {
         if !self.read_write() {
             return Pass::default();
         }
@@ -108,6 +124,7 @@ impl Inner {
         } else {
             0
         };
+        let budget_need = budget_need.max(give);
         let objects_need = bounds.objects_need(objects, config.high_water, config.low_water);
         // The room of the largest fill refused for the floor since the last pass, which this pass
         // frees past the floor: a pass that freed only back to the floor would leave every fill
@@ -253,6 +270,18 @@ impl LocalCache {
             if let Some(inner) = inner.upgrade() {
                 let _ = inner.room_pass(free);
             }
+        })
+    }
+
+    /// [`Inner::give_pass`] as a [`GiveBack`], for the read path beside it that shares its budget
+    /// (`local_cache.budget` without `[cache]`): what the pass freed. It does not keep the cache
+    /// alive, as [`own_room`](Self::own_room) does not: once the cache is gone it frees nothing.
+    pub(in crate::server) fn give_back(&self) -> GiveBack {
+        let inner = Arc::downgrade(&self.inner);
+        Arc::new(move |bytes| {
+            inner
+                .upgrade()
+                .map_or(0, |inner| inner.give_pass(bytes).freed)
         })
     }
 

@@ -253,6 +253,38 @@ impl Account {
             .saturating_sub(self.bytes_limit())
     }
 
+    /// The least budget (before the share and the carve-outs) at which `n` more would keep what
+    /// the limit bounds within it, with the share, the process's own limit, the admission limit,
+    /// the carve-outs and what cannot go as they are now; `None` when no budget would (the
+    /// process's own limit or the carve-outs leave too little). The limit grows with the budget,
+    /// so the least one is found by halving the range.
+    pub(crate) fn budget_for(&self, n: u64) -> Option<u64> {
+        let wanted = self.bounded().checked_add(n)?;
+        let share = self.share.load(Ordering::Acquire);
+        let own = self.process_limit.load(Ordering::Acquire);
+        let admit = self.admit.load(Ordering::Acquire);
+        let carved = self.carved.load(Ordering::Acquire);
+        let cannot_go = self.cannot_go.load(Ordering::Acquire);
+        let limit_at = |budget: u64| {
+            let effective = permille(budget, share).min(own).saturating_sub(carved);
+            permille(effective, admit).saturating_sub(cannot_go)
+        };
+        if limit_at(u64::MAX) < wanted {
+            return None;
+        }
+        // The least budget is in `low..=high`: `high` is one whose limit holds `wanted`.
+        let (mut low, mut high) = (0u64, u64::MAX);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if limit_at(mid) >= wanted {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        Some(high)
+    }
+
     /// How much `n` more would take what the limit bounds past it now (0 when it fits).
     pub(crate) fn short(&self, n: u64) -> u64 {
         self.bounded()
