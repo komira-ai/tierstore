@@ -166,6 +166,33 @@ async fn a_second_job_on_the_same_tree_shares_the_pack_holds() {
     assert_eq!(served.trees.reserved(), 0);
 }
 
+/// Asserts that the preparation whose open made a session samples the parts of that open once
+/// each on `/metricz` (the admission, the handshake's wait for the holder lock, the pack opens'
+/// turn, the pack opens), beside the preparation's `open`, and that a second job on the same
+/// tree, whose preparation finds the session made, samples its `open` and none of the parts.
+/// Catches parts left unsampled, and the parts of one open counted for every source of its tree.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_parts_of_a_sessions_open_are_sampled_once_by_the_preparation_that_opened_it() {
+    let (rig, _served) = roomy("prov-served-open-parts").await;
+    let count = |step: &str| {
+        let line = format!("tierstore_prepare_step_seconds_count{{step=\"{step}\"}} ");
+        let metricz = rig.bench.rig.cache.metrics();
+        let at = metricz.find(&line).expect("the step is shown") + line.len();
+        metricz[at..].lines().next().map(str::to_owned)
+    };
+    let parts = ["open_admit", "open_holders", "open_turn", "open_packs"];
+    rig.mounted("js.1", 0).await;
+    assert_eq!(count("open").as_deref(), Some("1"));
+    for part in parts {
+        assert_eq!(count(part).as_deref(), Some("1"), "{part}");
+    }
+    rig.mounted("js.2", 0).await;
+    assert_eq!(count("open").as_deref(), Some("2"));
+    for part in parts {
+        assert_eq!(count(part).as_deref(), Some("1"), "{part}: sampled once");
+    }
+}
+
 /// Asserts that a tree whose holds need more than the held limit (the low mark, 0.8 of the
 /// cache's budget, with nothing that cannot go) is refused `budget` at once, with the resource
 /// manager's refusal of the bytes of its holds (`cache_disk`): the limit, what is held and in use,

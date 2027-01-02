@@ -20,7 +20,7 @@ use tokio::task::JoinHandle;
 use super::reserve::ADMIT_WAIT_MS;
 use super::reserve_tests::{Listed, failed, none_open, tree};
 use super::testing::Served;
-use super::{ServeError, Session};
+use super::{OpenTimes, ServeError, Session};
 use crate::blocking::WorkLane;
 use crate::server::local_cache::testing::until;
 
@@ -130,6 +130,36 @@ async fn a_queued_job_is_admitted_once_a_holder_releases() {
     let session = second.await.expect("the mount ran").expect("admitted");
     assert!(session.tree().is_some());
     assert_eq!(served.trees.reserved(), 3 * MIB);
+}
+
+/// Asserts that the open of a session is timed in its parts on the trees' clock: a job queued at
+/// the held limit while the clock moves 40 ms opens with an admission of 40 ms, and its mount
+/// client's handshake and its pack opens waited for nothing (the clock did not move meanwhile); a
+/// tree admitted at once has every part 0; and the parts are given once. Catches an admission
+/// timed from the wrong instant, and the parts of one open sampled twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_parts_of_an_open_are_timed_on_the_trees_clock_and_given_once() {
+    let (served, manager) = served("served-held-times");
+    let (a, b) = (tree("a", 6, "s", None), tree("b", 3, "s", None));
+    let at_once = OpenTimes {
+        admit_ms: 0,
+        holders_ms: Some(0),
+        turn_ms: Some(0),
+        packs_ms: 0,
+    };
+    let first = mounted_at(&served, &a, "job-a/0").await;
+    assert_eq!(first.take_times(), Some(at_once));
+    assert_eq!(first.take_times(), None, "given once");
+    let second = mount_at(&served, &b, "job-b/0");
+    waited(&manager, 1).await;
+    served.clock.advance(40);
+    end_at(&served, "job-a/0", first);
+    let session = second.await.expect("the mount ran").expect("admitted");
+    let queued = OpenTimes {
+        admit_ms: 40,
+        ..at_once
+    };
+    assert_eq!(session.take_times(), Some(queued));
 }
 
 /// Asserts that a job of two trees is never admitted half: its first tree waits, its second joins

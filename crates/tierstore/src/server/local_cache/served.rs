@@ -75,6 +75,7 @@ mod lease;
 #[cfg(target_os = "linux")]
 mod lists;
 mod objects;
+mod opening;
 mod rebuild;
 mod reserve;
 
@@ -104,21 +105,20 @@ use tierstore_metrics::Fetch;
 use tierstore_metrics::FirstTouch;
 use tierstore_metrics::labels::PackLostPhase;
 #[cfg(target_os = "linux")]
-use tierstore_mount_client::{Config as ClientConfig, PackClient, TokioTimer};
+use tierstore_mount_client::PackClient;
 #[cfg(target_os = "linux")]
 use tierstore_mount_server::{Config as ServerConfig, MountServer, Parts, random_epoch};
 use tierstore_plan::config::PlanConfig;
 #[cfg(target_os = "linux")]
-use tierstore_tree::{Image, ImageOptions, Recency, TouchMetrics, Tree, TreeConfig};
+use tierstore_tree::Tree;
 
 use crate::TreeDigest;
 
 pub(in crate::server) use holders::{HoldersList, Most, answer_most, render_held_by_kind};
-#[cfg(target_os = "linux")]
-use image::{image_error, image_file};
 #[cfg(any(target_os = "macos", test))]
 pub(in crate::server) use in_process::{InProcTree, ReadFailure};
 pub(in crate::server) use objects::{ObjectError, ObjectFile, ObjectSession};
+pub(in crate::server) use opening::OpenTimes;
 pub(in crate::server) use rebuild::Rebuilding;
 
 /// The first holder id of a tree's session: above the S3 front's (`large/stack.rs`), and
@@ -353,6 +353,9 @@ pub(in crate::server) struct Session {
     prepared: AtomicBool,
     _reserved: reserve::Held,
     watch: tokio::task::AbortHandle,
+    /// How long the parts of its open took, until the mount provider takes them
+    /// ([`Session::take_times`]).
+    times: Mutex<Option<OpenTimes>>,
 }
 
 impl Drop for Session {
@@ -362,6 +365,12 @@ impl Drop for Session {
 }
 
 impl Session {
+    /// How long the parts of the session's open took: once, to the first caller (the
+    /// preparation whose open made the session; one that found it made gets none).
+    pub(in crate::server) fn take_times(&self) -> Option<OpenTimes> {
+        lock(&self.times).take()
+    }
+
     /// The tree opened through the mount protocol, if the session reads through it (the FUSE
     /// front).
     #[cfg(target_os = "linux")]
@@ -463,6 +472,8 @@ impl ServedTrees {
                 store: parts.entries.clone(),
                 engine: parts.engine.clone(),
                 trees: lists.clone(),
+                clock: parts.clock.clone(),
+                lane: Arc::new(crate::blocking::OpenLane),
                 counters: Arc::new(connect::Mapper),
             },
             epoch,
@@ -737,7 +748,7 @@ impl ServedTrees {
         let n = self.next.fetch_add(1, Ordering::Relaxed);
         let (holder, client) = (HolderId(FIRST_HOLDER + n), ClientId(TREE_CLIENT | n));
         let job = path.map(jobs::job_of);
-        let (reader, reserved) = match &self.reads {
+        let (reader, reserved, times) = match &self.reads {
             #[cfg(target_os = "linux")]
             Reads::Mount(server) => {
                 let times = (prepared_ms, deadline);
@@ -774,63 +785,8 @@ impl ServedTrees {
             prepared: AtomicBool::new(false),
             _reserved: reserved,
             watch: watch.abort_handle(),
+            times: Mutex::new(Some(times)),
         })
-    }
-
-    /// The tree `digest`, whose list is `list`, opened through the mount protocol by a client of
-    /// `holder` for `client`, counting its first touches from the Prepare at `prepared_ms`, once
-    /// its mount is admitted as a whole, waiting until `deadline` at most (`reserve.rs`).
-    #[cfg(target_os = "linux")]
-    async fn mounted(
-        &self,
-        server: &MountServer,
-        digest: &TreeDigest,
-        list: &Arc<TreeListL2<Vec<u8>>>,
-        (holder, client): (HolderId, ClientId),
-        (prepared_ms, deadline): (u64, u64),
-        job: Option<&str>,
-    ) -> Result<(Reader, reserve::Held), ServeError> {
-        let file = image_file(list).map_err(|error| ServeError::Image(error.to_string()))?;
-        let image =
-            Image::open(file, list.tree_id(), ImageOptions::default()).map_err(image_error)?;
-        let holds = reserve::holds_of(list, &self.plan);
-        let admitted_as = (holder, reserve::CLIENT_FDS_PER_PACK, digest);
-        let (reserved, pool) = self
-            .admit_mount(holds, admitted_as, (deadline, job))
-            .await?;
-        let pack_client = PackClient::start(
-            holder,
-            Arc::new(connect::InProcess {
-                runtime: self.runtime.clone(),
-                server: server.clone(),
-            }),
-            Arc::new(TokioTimer),
-            ClientConfig::default(),
-        )
-        .map_err(|error| ServeError::Open(error.to_string()))?;
-        let config = TreeConfig {
-            tree: tree_ref(digest),
-            client,
-        };
-        let opened = Tree::open(image, &pack_client, config).await;
-        // What the pool holds past the opens goes back to the budgets.
-        drop(pool);
-        let tree = opened
-            .map_err(|error| ServeError::Open(error.to_string()))?
-            .with_touch_metrics(TouchMetrics {
-                families: self.touches.clone(),
-                clock: self.clock.clone(),
-                prepared_ms,
-            })
-            .with_recency(Recency {
-                entries: self.entries.clone(),
-                clock: self.clock.clone(),
-            });
-        let reader = Reader::Mount {
-            tree: Arc::new(tree),
-            _client: pack_client,
-        };
-        Ok((reader, reserved))
     }
 
     /// The tree `digest` of `list` with every pack's entry opened in the store and held by
@@ -845,12 +801,14 @@ impl ServedTrees {
         (store, clock): (&Arc<InProcStore>, &Arc<dyn Clock>),
         (holder, client, digest): (HolderId, ClientId, &TreeDigest),
         (deadline, job): (u64, Option<&str>),
-    ) -> Result<(Reader, reserve::Held), ServeError> {
+    ) -> Result<(Reader, reserve::Held, OpenTimes), ServeError> {
         let holds = reserve::holds_of(list, &self.plan);
         let admitted_as = (holder, 0, digest);
+        let admitting = self.clock.now_ms();
         let (reserved, pool) = self
             .admit_mount(holds, admitted_as, (deadline, job))
             .await?;
+        let opening = self.clock.now_ms();
         let parts = in_process::TreeParts {
             list: list.clone(),
             store: store.clone(),
@@ -865,7 +823,12 @@ impl ServedTrees {
         let tree = opened
             .map_err(|error| ServeError::Open(error.to_string()))?
             .map_err(ServeError::Open)?;
-        Ok((Reader::InProcess(Arc::new(tree)), reserved))
+        let times = OpenTimes {
+            admit_ms: opening.saturating_sub(admitting),
+            packs_ms: self.clock.now_ms().saturating_sub(opening),
+            ..OpenTimes::default()
+        };
+        Ok((Reader::InProcess(Arc::new(tree)), reserved, times))
     }
 
     /// Prepare of the tree `digest` through `session` (6): the planner over the list's ranges,

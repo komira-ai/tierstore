@@ -279,6 +279,25 @@ async fn the_process_has_one_set_of_lanes_and_its_calls_run_on_them() {
     assert_eq!(super::spawn_wait(|| 4).await.unwrap(), 4);
 }
 
+/// Asserts that the lane of the mount protocol server's pack opens is the work lane of the
+/// process: as many calls at once as the lane has slots, and a call it runs is run and answered,
+/// one that panics with tokio's error of the panic.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_lane_of_the_pack_opens_is_the_work_lane_of_the_process() {
+    use tierstore_mount_server::Lane as _;
+
+    let lane = super::OpenLane;
+    assert_eq!(lane.limit().get(), slots().limit(Lane::Work));
+    let (ran, answered) = std::sync::mpsc::channel();
+    lane.run(Box::new(move || ran.send(7).unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(answered.recv().unwrap(), 7);
+    let panicked = lane.run(Box::new(|| panic!("an open panicked"))).await;
+    assert!(panicked.unwrap_err().is_panic());
+}
+
 /// Asserts that a call on a thread of its own runs on a thread of that name, in the caller's
 /// runtime, and gives its answer; that one that panics is answered with the name of its thread,
 /// and `resume` goes on with the panic it had; and that `resume` of a thread that did not start

@@ -1,7 +1,7 @@
 //! What the server has done, counted: the progress events tests wait for (no test waits on time,
 //! section 14) and the numbers an operator reads.
 
-/// Counts since the server started.
+/// Counts since the server started, and the pack opens that wait now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Stats {
     /// Connections accepted or handed to [`crate::MountServer::serve_connection`].
@@ -28,6 +28,19 @@ pub struct Stats {
     pub replies_lost: u64,
     /// Requests answered `Refused`.
     pub refusals: u64,
+    /// Pack opens that wait for their turn on the server's lane now ([`crate::Lane`]).
+    pub opens_waiting: u64,
+}
+
+/// What a holder waited for while it opened its packs, in milliseconds on the server's clock
+/// ([`crate::MountServer::waited`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Waited {
+    /// The wait of the handshake that registered it for the server's holder lock, which a
+    /// handshake and the end of a holder take in turn.
+    pub holders_ms: u64,
+    /// The longest wait of one of its pack opens for its turn on the server's lane.
+    pub turn_ms: u64,
 }
 
 impl Stats {

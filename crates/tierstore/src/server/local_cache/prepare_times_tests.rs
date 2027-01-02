@@ -35,7 +35,7 @@ fn series(name: &str, label: &str, below: [u64; BOUNDS_MS.len()], count: u64, su
 
 /// The whole text for the whole's histogram `whole` and each step's `steps`, as `series` gives
 /// them.
-fn expected(whole: String, steps: [String; 8]) -> String {
+fn expected(whole: String, steps: [String; Step::ALL.len()]) -> String {
     let mut text = format!("# TYPE {PREPARE} histogram\n{whole}# TYPE {STEP} histogram\n");
     for step in steps {
         text.push_str(&step);
@@ -61,13 +61,24 @@ fn every_step_is_shown_at_zero_before_a_sample() {
     assert_eq!(
         names,
         [
-            "turn", "sidecar", "list", "parse", "place", "size", "roots", "open"
+            "turn",
+            "sidecar",
+            "list",
+            "parse",
+            "place",
+            "size",
+            "roots",
+            "open",
+            "open_admit",
+            "open_holders",
+            "open_turn",
+            "open_packs",
         ]
     );
     let steps: Vec<String> = names.iter().map(|name| empty(Some(name))).collect();
     assert_eq!(
         PrepareTimes::default().render(),
-        expected(empty(None), steps.try_into().expect("eight steps"))
+        expected(empty(None), steps.try_into().expect("every step"))
     );
 }
 
@@ -102,6 +113,10 @@ fn a_sample_is_in_the_first_bucket_at_or_over_it_and_each_family_apart() {
         empty(Some("size")),
         empty(Some("roots")),
         empty(Some("open")),
+        empty(Some("open_admit")),
+        empty(Some("open_holders")),
+        empty(Some("open_turn")),
+        empty(Some("open_packs")),
     ];
     assert_eq!(
         times.render(),

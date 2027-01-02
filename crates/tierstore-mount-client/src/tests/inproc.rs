@@ -12,7 +12,8 @@ use std::os::unix::net::UnixStream as StdStream;
 use std::sync::Arc;
 
 use crate::tests::common::{
-    FakeList, FakeTrees, MIB, Mapper, PACKS, config, pack_byte, pack_id, run, spec, tree,
+    FakeList, FakeTrees, MIB, Mapper, OPENS_AT_ONCE, PACKS, config, pack_byte, pack_id, run, spec,
+    tree,
 };
 use crate::{Connector, PackClient};
 use tierstore_entry::inproc::InProcStore;
@@ -22,7 +23,7 @@ use tierstore_fetch_api::entry::{Entry, StateView};
 use tierstore_fetch_api::fake::FakeEngine;
 use tierstore_fetch_api::ids::HolderId;
 use tierstore_fetch_api::wire::Epoch;
-use tierstore_mount_server::{Config as ServerConfig, MountServer, Parts};
+use tierstore_mount_server::{Config as ServerConfig, MountServer, Parts, PoolLane};
 use tierstore_testkit::dir::TestDir;
 use tokio::net::UnixStream;
 use tokio::runtime::Handle;
@@ -64,6 +65,8 @@ fn a_mount_opens_a_pack_of_the_in_process_store_and_sees_a_cell_the_entry_publis
             store: store.clone(),
             engine: Arc::new(FakeEngine::new()),
             trees,
+            clock: Arc::new(ManualClock::new()),
+            lane: Arc::new(PoolLane::new(OPENS_AT_ONCE)),
             counters: Arc::new(Mapper::default()),
         },
         Epoch(1),

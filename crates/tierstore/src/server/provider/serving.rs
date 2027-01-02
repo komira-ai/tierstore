@@ -49,8 +49,8 @@ use tierstore_list::TreeListL2;
 use super::names::SourceId;
 use super::prepare::{Job, gone, read_sidecar};
 use super::sources::{Shared, Stage};
-use crate::server::local_cache::Unavailable;
-use crate::server::local_cache::served::{Rebuilding, ServeError, ServedTrees};
+use crate::server::local_cache::served::{OpenTimes, Rebuilding, ServeError, ServedTrees};
+use crate::server::local_cache::{PrepareStep as Step, Unavailable};
 
 /// What a `Mount` of a served source finds.
 #[derive(Debug, PartialEq, Eq)]
@@ -136,6 +136,9 @@ pub(super) async fn serve(
     };
     match opened {
         Ok(session) => {
+            if let Some(times) = session.take_times() {
+                sample_open(shared, times);
+            }
             let ensures = served.prepare(&job.digest, &session);
             tracing::info!(
                 "tierstore: mount provider: {path} of {}: served from the read path, {ensures} \
@@ -145,6 +148,22 @@ pub(super) async fn serve(
             Ok(Some(list))
         }
         Err(why) => Err(unopened(&why)),
+    }
+}
+
+/// Samples the parts of the open of a session ([`OpenTimes`]) as the spans of a preparation that
+/// split its `open`: those the read path timed (the FUSE front's handshake and turns only there).
+fn sample_open(shared: &Shared, times: OpenTimes) {
+    let parts = [
+        (Step::OpenAdmit, Some(times.admit_ms)),
+        (Step::OpenHolders, times.holders_ms),
+        (Step::OpenTurn, times.turn_ms),
+        (Step::OpenPacks, Some(times.packs_ms)),
+    ];
+    for (step, ms) in parts {
+        if let Some(ms) = ms {
+            shared.cache.prepare_step(step, ms);
+        }
     }
 }
 
