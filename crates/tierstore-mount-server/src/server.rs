@@ -4,6 +4,7 @@ use std::num::NonZeroUsize;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 
+use tierstore_fetch_api::clock::Clock;
 use tierstore_fetch_api::engine::{Engine, PackDigests, PackSpec, WaitOutcome};
 use tierstore_fetch_api::entry::{Entry, EntryError, EntrySpec, EntryStore};
 use tierstore_fetch_api::ids::{
@@ -21,8 +22,9 @@ use crate::lifeline;
 use crate::registry::{
     BadDescriptors, CounterMapper, Holder, OpenPack, Registry, check_descriptors,
 };
-use crate::stats::Stats;
+use crate::stats::{Stats, Waited};
 use crate::trees::{TreeError, Trees};
+use crate::turns::{Lane, Opens};
 
 /// What the server drives.
 #[derive(Clone)]
@@ -33,6 +35,10 @@ pub struct Parts {
     pub engine: Arc<dyn Engine>,
     /// The tree lists of the node.
     pub trees: Arc<dyn Trees>,
+    /// The clock the server times its waits on ([`MountServer::waited`]).
+    pub clock: Arc<dyn Clock>,
+    /// Where the blocking calls that open packs run, and how many at once ([`crate::turns`]).
+    pub lane: Arc<dyn Lane>,
     /// Maps a holder's counter memfd (T1).
     pub counters: Arc<dyn CounterMapper>,
 }
@@ -81,7 +87,9 @@ struct Shared {
     /// after it). Held across the mapping of a counter memfd and `drop_holder_on`, which touch no
     /// disk.
     holders: AsyncMutex<()>,
-    stats: watch::Sender<Stats>,
+    /// The turns of the pack opens on the lane of [`Parts::lane`].
+    opens: Arc<Opens>,
+    stats: Arc<watch::Sender<Stats>>,
 }
 
 /// A reply on its way to the writer.
@@ -104,6 +112,12 @@ impl MountServer {
     /// A server of `parts` under `epoch` (from [`crate::random_epoch`]; a test passes its own).
     #[must_use]
     pub fn new(parts: Parts, epoch: Epoch, config: Config) -> Self {
+        let stats = Arc::new(watch::Sender::new(Stats::default()));
+        let waiting: Box<dyn Fn(usize) + Send + Sync> = {
+            let stats = Arc::clone(&stats);
+            Box::new(move |count| stats.send_modify(|s| s.opens_waiting = count as u64))
+        };
+        let opens = Opens::new(parts.lane.clone(), parts.clock.clone(), waiting);
         Self {
             shared: Arc::new(Shared {
                 parts,
@@ -111,7 +125,8 @@ impl MountServer {
                 epoch,
                 registry: Registry::default(),
                 holders: AsyncMutex::new(()),
-                stats: watch::Sender::new(Stats::default()),
+                opens,
+                stats,
             }),
         }
     }
@@ -126,6 +141,14 @@ impl MountServer {
     #[must_use]
     pub fn stats(&self) -> Stats {
         *self.shared.stats.borrow()
+    }
+
+    /// What the live holder `holder` waited for while it opened its packs: the wait of the
+    /// handshake that registered it for the server's holder lock, and the longest wait of one of
+    /// its pack opens for its turn on the lane. `None` for a holder that is not live.
+    #[must_use]
+    pub fn waited(&self, holder: HolderId) -> Option<Waited> {
+        self.shared.registry.live(holder).map(|h| h.waited())
     }
 
     /// Waits until the counts satisfy `done`, and returns them.
@@ -396,7 +419,9 @@ impl Shared {
                 return (refused(RefusalCode::NotHandshaken), None);
             }
         };
+        let asked_ms = self.parts.clock.now_ms();
         let _registering = self.holders.lock().await;
+        let holders_ms = self.parts.clock.now_ms().saturating_sub(asked_ms);
         if let Some(holder) = self.registry.live(id) {
             // A reconnect sends the same two descriptors again; the copies are closed here.
             if !holder.same_descriptors(counters_inode, lifeline_inode) {
@@ -425,7 +450,8 @@ impl Shared {
             tracing::warn!(holder = ?id, error = %e, "the holder's counters could not be registered");
             return (refused(RefusalCode::NotHandshaken), None);
         }
-        let holder = Arc::new(Holder::new(id, counters_inode, lifeline_inode));
+        let descriptors = (counters_inode, lifeline_inode);
+        let holder = Arc::new(Holder::new(id, descriptors, holders_ms));
         self.registry.insert(holder.clone());
         let (shared, watched) = (self.clone(), holder.clone());
         let lifeline::Watch { hangup, stop } = watch;
@@ -549,18 +575,24 @@ impl Shared {
             },
         );
         self.registry.attaching(&holder, &spec.id);
-        let attached = blocking(move || {
-            // On behalf of the holder: an admitted mount's opens draw on what it was admitted for.
-            let entry = store.open_as(&entry_spec, id)?;
-            // An entry with no descriptors (the in-process store of macOS, a fake) cannot be
-            // served to a mount; it is refused before the holder takes a hold.
-            let Some(fds) = entry_fds(entry.as_ref()) else {
-                return Ok(None);
-            };
-            store.attach(&entry_spec.pack, id, region)?;
-            Ok(Some((entry, fds)))
-        })
-        .await;
+        let attached = self
+            .opens
+            .run(&holder, move || {
+                // On behalf of the holder: an admitted mount's opens draw on what it was admitted for.
+                let entry = store.open_as(&entry_spec, id)?;
+                // An entry with no descriptors (the in-process store of macOS, a fake) cannot be
+                // served to a mount; it is refused before the holder takes a hold.
+                let Some(fds) = entry_fds(entry.as_ref()) else {
+                    return Ok(None);
+                };
+                store.attach(&entry_spec.pack, id, region)?;
+                Ok(Some((entry, fds)))
+            })
+            .await;
+        // A call that never ran (the runtime stopped first) opened nothing.
+        let Some(attached) = attached else {
+            return (refused(RefusalCode::EntryFailed), Vec::new());
+        };
         let (entry, fds) = match attached {
             Ok(Some(attached)) => attached,
             Ok(None) => {

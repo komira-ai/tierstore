@@ -22,6 +22,8 @@ use tierstore_fetch_api::ids::{HolderId, PackId, TreeRef};
 use tierstore_fetch_api::page::{CounterRegion, F_SEAL_SHRINK};
 use tierstore_fetch_api::wire::PackHandle;
 
+use crate::stats::Waited;
+
 /// The seals (`F_GET_SEALS` bits, [`tierstore_fetch_api::page`]) a mount's counter memfd must
 /// carry before it is sent at handshake: `F_SEAL_SHRINK`. The server maps the memfd; a mount that
 /// shrank it under that mapping would make the server's next read of a counter past the new end
@@ -107,6 +109,11 @@ pub(crate) struct Holder {
     counters: Inode,
     lifeline: Inode,
     state: Mutex<HolderState>,
+    /// How long the handshake that registered it waited for the server's holder lock, in
+    /// milliseconds on the server's clock.
+    holders_ms: AtomicU64,
+    /// The longest any of its pack opens waited for its turn ([`crate::turns`]), in milliseconds.
+    turn_ms: AtomicU64,
 }
 
 #[derive(Debug, Default)]
@@ -120,12 +127,29 @@ struct HolderState {
 }
 
 impl Holder {
-    pub(crate) fn new(id: HolderId, counters: Inode, lifeline: Inode) -> Self {
+    /// The holder `id` of these descriptors, whose handshake waited `holders_ms` for the
+    /// server's holder lock.
+    pub(crate) fn new(id: HolderId, (counters, lifeline): (Inode, Inode), holders_ms: u64) -> Self {
         Self {
             id,
             counters,
             lifeline,
             state: Mutex::new(HolderState::default()),
+            holders_ms: AtomicU64::new(holders_ms),
+            turn_ms: AtomicU64::new(0),
+        }
+    }
+
+    /// One of its pack opens waited `ms` for its turn.
+    pub(crate) fn waited_turn(&self, ms: u64) {
+        self.turn_ms.fetch_max(ms, Ordering::Relaxed);
+    }
+
+    /// What it waited for.
+    pub(crate) fn waited(&self) -> Waited {
+        Waited {
+            holders_ms: self.holders_ms.load(Ordering::Relaxed),
+            turn_ms: self.turn_ms.load(Ordering::Relaxed),
         }
     }
 

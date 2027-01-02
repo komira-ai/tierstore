@@ -6,7 +6,8 @@ use std::io;
 use tierstore_list::{OpenError, TreeListL2};
 use tierstore_tree::TreeError;
 
-use super::{ServeError, image_error};
+use super::ServeError;
+use super::image::image_error;
 
 /// Asserts that an image file that could not be read is [`ServeError::Image`], with the tree's
 /// words.

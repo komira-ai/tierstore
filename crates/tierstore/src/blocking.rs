@@ -23,6 +23,10 @@
 //! they wait are at most the wait lane's slots, fewer than the threads; the other threads run
 //! calls that end, and a waiting call always gets its answer.
 //!
+//! The mount protocol server's pack opens hold a slot of the work lane too ([`OpenLane`]): the
+//! server runs at most as many at once as the lane has slots, and the others wait for their turn
+//! in the server, each in the queue of its mount.
+//!
 //! How many calls wait for a slot is bounded by the callers: each waits in the task of a request,
 //! a fill or a loop that is bounded where it is admitted.
 //!
@@ -36,6 +40,8 @@
 use std::any::Any;
 use std::fmt::Write as _;
 use std::future::Future;
+#[cfg(target_os = "linux")]
+use std::num::NonZeroUsize;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -205,6 +211,12 @@ impl Slots {
         self.lane(lane).running()
     }
 
+    /// The slots of `lane`.
+    #[must_use]
+    pub(crate) fn limit(&self, lane: Lane) -> usize {
+        self.lane(lane).limit
+    }
+
     /// The calls of `lane` that wait for a slot.
     #[must_use]
     pub(crate) fn waiting(&self, lane: Lane) -> usize {
@@ -294,7 +306,7 @@ impl Slots {
             self.blocking_threads()
         );
         let families: [(&str, Gauge); 3] = [
-            (CALLS_LIMIT, |slots, lane| slots.lane(lane).limit),
+            (CALLS_LIMIT, Self::limit),
             (CALLS_RUNNING, Self::running),
             (CALLS_WAITING, Self::waiting),
         ];
@@ -397,6 +409,28 @@ impl tierstore_limits::Blocking for WorkLane {
             // waits as one that made no room.
             let _ = spawned.await;
         })
+    }
+}
+
+/// Where the mount protocol server runs the blocking calls that open the packs of the trees it
+/// serves (`tierstore_mount_server::Lane`): each a call of the work lane, since it creates, syncs
+/// and folds the files of the pack's entry and waits for no other work, as many of them at once as
+/// the work lane has slots. Past that, a call waits for its turn in the server, in the queue of its
+/// mount, so that a wave of trees opened at once takes the lane in turn, one open of each tree at
+/// a time, rather than in the order the opens came (where a tree's open waited behind the whole
+/// pack list of every tree asked before it), and leaves the rest of the blocking threads to the
+/// calls of the other lanes.
+#[cfg(target_os = "linux")]
+pub(crate) struct OpenLane;
+
+#[cfg(target_os = "linux")]
+impl tierstore_mount_server::Lane for OpenLane {
+    fn limit(&self) -> NonZeroUsize {
+        NonZeroUsize::new(slots().limit(Lane::Work)).unwrap_or(NonZeroUsize::MIN)
+    }
+
+    fn run(&self, call: tierstore_mount_server::Call) -> tierstore_mount_server::Ran {
+        Box::pin(spawn_work(call))
     }
 }
 

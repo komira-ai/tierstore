@@ -1093,7 +1093,7 @@ times are in the answer to `Mount` (`MountResponse.prepare_ms` and `prepare_step
 | `tierstore_prepare_seconds_bucket` | counter | `le` | the trees placed at or under `le` seconds |
 | `tierstore_prepare_seconds_sum` | counter | none | the seconds of every sample, to the millisecond |
 | `tierstore_prepare_seconds_count` | counter | none | the trees placed |
-| `tierstore_prepare_step_seconds` | histogram | `step`: `turn`, `sidecar`, `list`, `parse`, `place`, `size`, `roots`, `open`; `le` (on `_bucket`) as above | one sample per step a preparation ended: the seconds the step took |
+| `tierstore_prepare_step_seconds` | histogram | `step`: `turn`, `sidecar`, `list`, `parse`, `place`, `size`, `roots`, `open`, `open_admit`, `open_holders`, `open_turn`, `open_packs`; `le` (on `_bucket`) as above | one sample per step a preparation ended: the seconds the step took |
 | `tierstore_prepare_step_seconds_bucket` | counter | `step`, `le` | the steps at or under `le` seconds |
 | `tierstore_prepare_step_seconds_sum` | counter | `step` | the seconds of every sample of the step, to the millisecond |
 | `tierstore_prepare_step_seconds_count` | counter | `step` | the steps ended |
@@ -1104,7 +1104,7 @@ once the list is checked and walked, the place once the tree is placed. What it 
 - A step a release of the source cut short, and a parse or place that refused the tree.
 - The read of a sidecar of a tree this process placed from its list for want of one: the provider remembers up to 4096 such trees, the oldest forgotten first, and reads their list at once. Such a preparation still counts in `tierstore_l2_sidecar_missing_total` (below).
 
-Three more labels are spans that overlap the steps above, each named as the log of a `Mount` that
+More labels are spans that overlap the steps above, each named as the log of a `Mount` that
 waits names the stage, and are not in the answer to `Mount`:
 
 - `size`: each read's wait for the store's answer that gives the size of the sidecar or the list (the
@@ -1113,6 +1113,25 @@ waits names the stage, and are not in the answer to `Mount`:
   listing shows as a long `parse`; sampled when the listing ends, whatever it found.
 - `open`: from the tree placed until its root is written and the read path has opened its session;
   sampled for a tree placed only.
+
+The parts of `open`, sampled as the read path opens the session, by the preparation whose open made
+it (whether or not its tree is then placed), on the clock of the read path, so that a slow `open`
+names the part it waited in:
+
+- `open_admit`: the admission of the tree's mount as a whole: its wait for room in the budgets
+  (`tierstore_resource_waits_total`) and the take of its holds.
+- `open_packs`: the opens of all the tree's packs, from its mount client's handshake to the last
+  pack opened (on the NFS front, the opens of their entries in the work lane).
+- `open_holders` (the FUSE front): within `open_packs`, the handshake's wait for the mount protocol
+  server's lock of its holders, which the handshakes and the ends of mounts take in turn.
+- `open_turn` (the FUSE front): within `open_packs`, the longest wait of one of the tree's pack opens
+  for its turn. Each pack open is a blocking call of the work lane (it creates, syncs and folds the
+  files of the pack's entry), and the server runs as many at once as the lane has slots
+  (`tierstore_blocking_calls_limit{lane="work"}`); the others wait in the queue of their mount, and
+  the mounts take their turns one open each, so a tree of few packs waits behind one open of each
+  other tree opened meanwhile, not behind their whole pack lists. A long `open_turn` with a short
+  `open_packs` less `open_turn` is a wave of trees opened at once; a long remainder is the opens
+  themselves, the syncs of the cache's file system.
 
 The median of each step, over an hour:
 

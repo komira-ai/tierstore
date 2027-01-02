@@ -34,6 +34,11 @@
 //!   nothing but its own requests: a mount that reconnects with the same holder id keeps its
 //!   counters, regions, holds and handles, and a re-sent `open-pack` returns the same handle and
 //!   region.
+//! - **Turns of the pack opens.** The blocking call of each `open-pack` (the entry's open and
+//!   the attach) runs on the [`Lane`] the process gives the server, at most [`Lane::limit`] at
+//!   once; the others wait, holding no thread, in the queue of their holder. What a holder waited
+//!   for, the server's holder lock and its opens' turns, is timed on [`Parts::clock`]
+//!   ([`MountServer::waited`]).
 //!
 //! Section 14 rows: "Mount killed (lifeline hangup): counters dropped, eviction proceeds; mount
 //! whose protocol connection flaps keeps counters, regions and holds and is never zeroed while
@@ -44,8 +49,8 @@
 //! re-issued" (the server's half: every reply carries its epoch, and an old epoch's handle is
 //! refused).
 //!
-//! The blocking calls of the entry store and of the [`CounterMapper`] run on tokio's blocking
-//! threads, never on an async worker.
+//! The other blocking calls of the entry store and of the [`CounterMapper`] run on tokio's
+//! blocking threads, never on an async worker.
 
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
@@ -57,12 +62,14 @@ mod registry;
 mod server;
 mod stats;
 mod trees;
+mod turns;
 
 pub use epoch::random_epoch;
 pub use registry::{COUNTER_MEMFD_SEALS, CounterMapper};
 pub use server::{Config, MountServer, Parts};
-pub use stats::Stats;
+pub use stats::{Stats, Waited};
 pub use trees::{TreeError, Trees};
+pub use turns::{Call, Lane, PoolLane, Ran};
 
 /// Why the server could not start or stopped serving.
 #[derive(Debug, thiserror::Error)]

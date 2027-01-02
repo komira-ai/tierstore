@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
+use std::num::NonZeroUsize;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,12 +30,15 @@ use tierstore_fetch_api::page::{CounterRegion, MOUNT_SEALS, StatePageLayout};
 use tierstore_fetch_api::wire::{Epoch, FRAME_HEADER_LEN, Frame, Message};
 use tierstore_limits::Refusal;
 use tierstore_mount_server::{
-    COUNTER_MEMFD_SEALS, Config, CounterMapper, MountServer, Parts, TreeError, Trees,
+    COUNTER_MEMFD_SEALS, Config, CounterMapper, Lane, MountServer, Parts, PoolLane, TreeError,
+    Trees,
 };
 use tokio::io::Interest;
 use tokio::net::UnixStream;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+
+use crate::turns::CountedClock;
 
 /// The epoch of the server [`Fixture::new`] makes.
 pub const EPOCH: Epoch = Epoch(0x00e9_0c11);
@@ -383,6 +387,8 @@ pub struct FdStore {
     pub fail_register: AtomicBool,
     /// `register_holder` panics.
     pub panic_register: AtomicBool,
+    /// The next `attach` panics, once it has recorded the attach in [`FdStore::attached`].
+    pub panic_attach: AtomicBool,
     /// The holders `drop_holder` or `drop_holder_on` was called for, in order.
     pub dropped: Mutex<Vec<HolderId>>,
     /// The calls of `drop_holder_on`, in order: the holder and the packs named.
@@ -392,6 +398,11 @@ pub struct FdStore {
     /// The next `attach`, before it attaches, says so on the first channel and waits on the
     /// second.
     pub attach_gate: Mutex<Option<AttachPause>>,
+    /// The holder and pack of every `attach`, in the order they began.
+    pub attached: Mutex<Vec<(HolderId, PackId)>>,
+    /// The next `drop_holder_on`, before it drops, says so on the first channel and waits on the
+    /// second.
+    pub drop_gate: Mutex<Option<AttachPause>>,
 }
 
 /// The two channels of [`FdStore::attach_pause`].
@@ -476,6 +487,11 @@ impl EntryStore for FdStore {
         holder: HolderId,
         region: CounterRegion,
     ) -> Result<(), EntryError> {
+        self.attached.lock().unwrap().push((holder, pack.clone()));
+        assert!(
+            !self.panic_attach.swap(false, Ordering::SeqCst),
+            "attach panicked"
+        );
         let gate = self.attach_gate.lock().unwrap().take();
         if let Some((attaching, proceed)) = gate {
             attaching.send(()).unwrap();
@@ -493,6 +509,11 @@ impl EntryStore for FdStore {
         self.inner.drop_holder(holder)
     }
     fn drop_holder_on(&self, holder: HolderId, packs: &[PackId]) -> u32 {
+        let gate = self.drop_gate.lock().unwrap().take();
+        if let Some((dropping, proceed)) = gate {
+            dropping.send(()).unwrap();
+            proceed.recv().unwrap();
+        }
         self.dropped.lock().unwrap().push(holder);
         self.dropped_on
             .lock()
@@ -505,6 +526,10 @@ impl EntryStore for FdStore {
 // ---------------------------------------------------------------------------------------------
 // The server.
 
+/// The pack opens the servers of the fixtures run at once, unless a test says: more than the
+/// packs a test opens, so that only a test of the turns sees one wait.
+pub const OPENS_AT_ONCE: usize = 64;
+
 /// A server of the fakes above and [`FakeEngine`].
 pub struct Fixture {
     pub server: MountServer,
@@ -512,6 +537,8 @@ pub struct Fixture {
     pub engine: Arc<FakeEngine>,
     pub trees: Arc<FakeTrees>,
     pub mapper: Arc<MemMapper>,
+    /// The clock the server times its waits on, which a test moves.
+    pub clock: Arc<CountedClock>,
 }
 
 impl Fixture {
@@ -522,15 +549,33 @@ impl Fixture {
 
     /// A server under `epoch` with `config`.
     pub fn with(epoch: Epoch, config: Config) -> Self {
+        let lane = Arc::new(PoolLane::new(NonZeroUsize::new(OPENS_AT_ONCE).unwrap()));
+        Self::of(epoch, config, lane)
+    }
+
+    /// A server under [`EPOCH`] that runs `opens` pack opens at once.
+    pub fn opening(opens: usize) -> Self {
+        Self::on_lane(Arc::new(PoolLane::new(NonZeroUsize::new(opens).unwrap())))
+    }
+
+    /// A server under [`EPOCH`] whose pack opens run on `lane`.
+    pub fn on_lane(lane: Arc<dyn Lane>) -> Self {
+        Self::of(EPOCH, Config::default(), lane)
+    }
+
+    fn of(epoch: Epoch, config: Config, lane: Arc<dyn Lane>) -> Self {
         let store = Arc::new(FdStore::default());
         let engine = Arc::new(FakeEngine::new());
         let trees = Arc::new(FakeTrees::new());
         let mapper = Arc::new(MemMapper::default());
+        let clock = Arc::new(CountedClock::default());
         let server = MountServer::new(
             Parts {
                 store: store.clone(),
                 engine: engine.clone(),
                 trees: trees.clone(),
+                clock: clock.clone(),
+                lane,
                 counters: mapper.clone(),
             },
             epoch,
@@ -542,6 +587,7 @@ impl Fixture {
             engine,
             trees,
             mapper,
+            clock,
         }
     }
 
@@ -552,6 +598,8 @@ impl Fixture {
                 store: self.store.clone(),
                 engine: self.engine.clone(),
                 trees: self.trees.clone(),
+                clock: self.clock.clone(),
+                lane: Arc::new(PoolLane::new(NonZeroUsize::new(OPENS_AT_ONCE).unwrap())),
                 counters: self.mapper.clone(),
             },
             epoch,

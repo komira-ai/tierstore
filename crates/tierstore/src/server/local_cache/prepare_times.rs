@@ -18,9 +18,17 @@
 //! answer was); `roots`, the listing of the tree's roots, which runs beside the read of its list
 //! and so is part of no step above (a slow listing shows as a long `parse`, which is lapped once
 //! both have ended); and `open`, from the tree placed until its root is written and the read path
-//! has opened its session, sampled for a tree placed only.
+//! has opened its session, sampled for a tree placed only. The parts of `open`, sampled as the
+//! session opens (`served/opening.rs`), by the preparation whose open made it, whether or not its
+//! tree is then placed: `open_admit`, the admission of its mount (its wait for room and the take
+//! of its holds); `open_packs`, the opens of its packs from its mount client's handshake to the
+//! last pack opened; and within that, on the FUSE front, `open_holders`, the handshake's wait for
+//! the mount protocol server's holder lock, and `open_turn`, the longest wait of one of its pack
+//! opens for its turn on the work lane. A preparation's `open` is longer than its parts by the
+//! root written, a wait for another mount of the tree, and the work between them.
 //!
-//! The spans are on the cache's clock, the wall clock of the node, to the millisecond: a span
+//! The spans are on the cache's clock, the wall clock of the node, to the millisecond, and the
+//! parts of `open` on the clock of the served trees, the evictor's (`ServedParts::clock`): a span
 //! across a step of the clock back is 0.
 
 use std::fmt::Write as _;
@@ -68,11 +76,21 @@ pub(in crate::server) enum Step {
     Roots,
     /// From the tree placed until the read path has opened its session: a span (module docs).
     Open,
+    /// The admission of the session's mount, a part of `open`: a span (module docs).
+    OpenAdmit,
+    /// The wait of the mount client's handshake for the server's holder lock, a part of `open`: a
+    /// span (module docs).
+    OpenHolders,
+    /// The longest wait of one of the tree's pack opens for its turn on the work lane, a part of
+    /// `open`: a span (module docs).
+    OpenTurn,
+    /// The opens of the tree's packs, a part of `open`: a span (module docs).
+    OpenPacks,
 }
 
 impl Step {
     /// Every step, in the order a preparation takes them, then the spans.
-    pub(in crate::server) const ALL: [Self; 8] = [
+    pub(in crate::server) const ALL: [Self; 12] = [
         Self::Turn,
         Self::Sidecar,
         Self::List,
@@ -81,6 +99,10 @@ impl Step {
         Self::Size,
         Self::Roots,
         Self::Open,
+        Self::OpenAdmit,
+        Self::OpenHolders,
+        Self::OpenTurn,
+        Self::OpenPacks,
     ];
 
     /// The name of the step: its `step` label on `/metricz`, and its name in the answer to
@@ -95,6 +117,10 @@ impl Step {
             Self::Size => "size",
             Self::Roots => "roots",
             Self::Open => "open",
+            Self::OpenAdmit => "open_admit",
+            Self::OpenHolders => "open_holders",
+            Self::OpenTurn => "open_turn",
+            Self::OpenPacks => "open_packs",
         }
     }
 
@@ -109,6 +135,10 @@ impl Step {
             Self::Size => 5,
             Self::Roots => 6,
             Self::Open => 7,
+            Self::OpenAdmit => 8,
+            Self::OpenHolders => 9,
+            Self::OpenTurn => 10,
+            Self::OpenPacks => 11,
         }
     }
 }

@@ -10,6 +10,7 @@
 //! Its helpers panic on a failure: a test cannot go on without them.
 
 use std::fs::File;
+use std::num::NonZeroUsize;
 use std::os::unix::net::UnixStream as StdStream;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -24,7 +25,8 @@ use tierstore_fetch_api::list::ListL2;
 use tierstore_list::TreeListL2;
 use tierstore_mount_client::{Config, Connector, PackClient};
 use tierstore_mount_server::{
-    Config as ServerConfig, CounterMapper, MountServer, Parts, TreeError as ServerTreeError, Trees,
+    Config as ServerConfig, CounterMapper, MountServer, Parts, PoolLane,
+    TreeError as ServerTreeError, Trees,
 };
 use tierstore_testkit::dir::TestDir;
 use tokio::net::UnixStream;
@@ -34,6 +36,13 @@ use crate::{Image, ImageOptions, Recency, Tree, TreeConfig};
 
 /// The client of every tree a rig opens.
 pub const CLIENT: ClientId = ClientId(7);
+
+/// The pack opens a rig's server runs at once: more than any test opens together, so no open
+/// waits for its turn.
+const OPENS_AT_ONCE: NonZeroUsize = match NonZeroUsize::new(64) {
+    Some(n) => n,
+    None => NonZeroUsize::MIN,
+};
 
 /// The reference of the rig's tree.
 #[must_use]
@@ -175,6 +184,8 @@ impl Rig {
                 trees: Arc::new(OneTree {
                     list: Arc::new(list),
                 }),
+                clock: Arc::new(ManualClock::new()),
+                lane: Arc::new(PoolLane::new(OPENS_AT_ONCE)),
                 counters: Arc::new(Mapper),
             },
             tierstore_fetch_api::wire::Epoch(1),

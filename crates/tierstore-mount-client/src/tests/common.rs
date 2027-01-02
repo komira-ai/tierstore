@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::io::{IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
+use std::num::NonZeroUsize;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream as StdStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -36,8 +37,8 @@ use tierstore_fetch_api::list::{CellDigest, ListL2, NodeIndex, PackRecord};
 use tierstore_fetch_api::page::{CounterRegion, MOUNT_SEALS, StatePageLayout};
 use tierstore_fetch_api::wire::{Epoch, FRAME_HEADER_LEN, Frame, Message, PackHandle};
 use tierstore_mount_server::{
-    Config as ServerConfig, CounterMapper, MountServer, Parts, Stats as ServerStats, TreeError,
-    Trees,
+    Config as ServerConfig, CounterMapper, MountServer, Parts, PoolLane, Stats as ServerStats,
+    TreeError, Trees,
 };
 use tierstore_testkit::dir::TestDir;
 use tokio::net::UnixStream;
@@ -45,6 +46,13 @@ use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
 
 pub const MIB: u64 = 1 << 20;
+
+/// The pack opens a rig's server runs at once: more than any test opens together, so no open
+/// waits for its turn.
+pub const OPENS_AT_ONCE: NonZeroUsize = match NonZeroUsize::new(64) {
+    Some(n) => n,
+    None => NonZeroUsize::MIN,
+};
 
 /// The tree every server serves.
 pub fn tree() -> TreeRef {
@@ -243,6 +251,8 @@ impl ServerSide {
                 store: store.clone(),
                 engine: engine.clone(),
                 trees: trees.clone(),
+                clock: Arc::new(ManualClock::new()),
+                lane: Arc::new(PoolLane::new(OPENS_AT_ONCE)),
                 counters: mapper.clone(),
             },
             Epoch(1),
@@ -281,6 +291,8 @@ impl ServerSide {
                 store: self.store.clone(),
                 engine: self.engine.clone(),
                 trees: self.trees.clone(),
+                clock: Arc::new(ManualClock::new()),
+                lane: Arc::new(PoolLane::new(OPENS_AT_ONCE)),
                 counters: self.mapper.clone(),
             },
             Epoch(epoch),
