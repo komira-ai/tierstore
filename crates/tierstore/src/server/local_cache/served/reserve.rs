@@ -15,10 +15,11 @@
 //! life (`CLIENT_FDS_PER_PACK`). The groups a tree holds are those its ranges read and those its
 //! Prepare ensures ([`holds_of`]): the planner fetches a pack whole when the tree reads enough of
 //! it, so Prepare's cells are held before they arrive, whichever group they are in. The mounts of
-//! one job's trees are one request (`jobs.rs`). Before a mount is judged, the budget its holds
-//! lack is asked of what shares it ([`ServedTrees::lend_with`]: the local cache that shares
-//! `local_cache.budget` with the read path gives it back from its least recently used objects nothing
-//! holds). It is admitted at once if that fits; else after
+//! one job's trees are one request (`jobs.rs`). Before a mount is judged, when its holds do not
+//! fit the budget as it is, the budget they lack is asked of what shares it
+//! ([`ServedTrees::lend_with`]: the local cache that shares `local_cache.budget` with the read
+//! path gives it back from its least recently used objects nothing holds); a mount that fits asks
+//! nothing. It is admitted at once if that fits; else after
 //! unused entries are let go of to make room; else it waits, holding nothing, in the manager's
 //! bounded queue, until a release (a holder's end), an entry turned unused or a budget change lets
 //! it in, or until [`ADMIT_WAIT_MS`] have passed on the trees' timer: then it is refused with the
@@ -99,6 +100,8 @@ pub(in crate::server) type Lend = Arc<dyn Fn(u64) + Send + Sync>;
 pub(super) struct Lending {
     lend: std::sync::OnceLock<Lend>,
     pending: AtomicU64,
+    /// The asks sent to the blocking pool so far.
+    hops: AtomicU64,
 }
 
 /// A mount's bytes of holds counted among the pending ones of [`Lending`] until it is dropped,
@@ -113,6 +116,12 @@ impl Lending {
     #[cfg(test)]
     pub(super) fn attached(&self) -> Option<Lend> {
         self.lend.get().cloned()
+    }
+
+    /// The asks sent to the blocking pool so far.
+    #[cfg(test)]
+    pub(super) fn hops(&self) -> u64 {
+        self.hops.load(Ordering::Acquire)
     }
 }
 
@@ -387,17 +396,23 @@ impl ServedTrees {
         self.lend.lend.set(lend).is_ok()
     }
 
-    /// Counts a mount's `n` bytes of holds pending until the returned guard is dropped, and asks
-    /// what lends the budget for them and those of the other mounts pending, on the blocking pool
-    /// (it may evict the local cache's objects); nothing is asked when nothing lends. A lend that
-    /// panicked or was cancelled is said on stderr, and the mount is judged by the budget as it is.
+    /// Counts a mount's `n` bytes of holds pending until the returned guard is dropped, and, when
+    /// they and those of the other mounts pending do not fit the budget as it is, asks what lends
+    /// the budget for them all, on the blocking pool (it may evict the local cache's objects). A
+    /// mount that fits asks nothing: the look is one read of the account, with no lock and no hop
+    /// to the pool. Nothing is asked when nothing lends. A lend that panicked or was cancelled is
+    /// said on stderr, and the mount is judged by the budget as it is.
     async fn lend_for(&self, n: u64) -> Pending<'_> {
         let pending = &self.lend.pending;
         let all = pending.fetch_add(n, Ordering::AcqRel).saturating_add(n);
         let counted = Pending { pending, n };
+        if self.store.limits().fits(Resource::CacheDisk, all) {
+            return counted;
+        }
         let Some(lend) = self.lend.lend.get().cloned() else {
             return counted;
         };
+        self.lend.hops.fetch_add(1, Ordering::AcqRel);
         let lent = crate::blocking::work(move || lend(all)).await;
         let _ =
             crate::server::local_cache::evict::joined(lent, "the budget lent for a mount's holds");

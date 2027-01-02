@@ -52,6 +52,13 @@ impl Manager {
         self.shared.account(resource).budget_for(n)
     }
 
+    /// Whether `n` more of `resource` would fit its admission limit beside what that limit bounds
+    /// now (on an account of holds, what reservations hold). It charges nothing, looks at no
+    /// waiting request and takes no lock: a caller's cheap look before it asks for more room.
+    pub fn fits(&self, resource: Resource, n: u64) -> bool {
+        self.shared.account(resource).fits(n)
+    }
+
     /// Whether `resource` is an account of holds ([`Manager::count_holds`]).
     pub fn counts_holds(&self, resource: Resource) -> bool {
         self.shared.account(resource).is_holds()
