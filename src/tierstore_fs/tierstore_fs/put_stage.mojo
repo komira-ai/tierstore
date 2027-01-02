@@ -18,9 +18,11 @@
 #     file (no link is followed), where the Rust store keeps the descriptor
 #     its create opened: komira's libc writes at an offset only through a
 #     descriptor it opened itself, write-only (`RawWriteFd`).
-#   - komira's libc gives no errno for a failed write, so a failed write is
-#     `EIO` here; the store asks for room and writes again only on `ENOSPC`,
-#     which only a stage that knows it says (the tests').
+#   - A failed write is `IO` with the errno the Rust store's `io::Error`
+#     keeps for a full volume (`ENOSPC`, on which the store asks for room and
+#     writes once more) or a full quota (`EDQUOT`), and `EIO` for any other
+#     (`failed_write`). The bytes go through komira's `write_all_fd`, which
+#     says the errno of a failure; the file's own write says none.
 #   - `make_room` makes none: the cache's eviction for the stage comes with
 #     the step that serves the cache's puts. The free bytes are those an
 #     unprivileged process may take (`statvfs`'s available).
@@ -31,12 +33,14 @@ from std.io import RawFileDescriptor
 
 from crypto import Sha256
 from libc.at_calls import OpenFlags, at_cwd, openat, unlinkat
+from libc.fd_write_all import write_all_fd
 from libc.path_calls import FileKind, FileStat, lstat, statvfs
+from libc.sys_error import Errno, SysError
 from tstr_codec import TreeDigest
 import log as log
 from log import ArgStr
 
-from .put_error import EIO, ENOENT, PutError
+from .put_error import EDQUOT, EIO, ENOENT, ENOSPC, PutError
 
 comptime STAGE_SUFFIX: StaticString = ".stage"
 """The ending of the name of a staged file."""
@@ -116,18 +120,36 @@ def _io(e: Error) -> PutError:
     return PutError.io(EIO, String(e))
 
 
-def failed_write(e: Error) -> PutError:
-    """The refusal of a write that failed with `e`: `EIO`."""
-    return _io(e)
+def failed_write(e: SysError) -> PutError:
+    """The refusal of a write that failed with `e`: `IO` with `ENOSPC` for a
+    full volume and `EDQUOT` for a full quota, as the Rust store keeps them
+    (the store makes room for the one), and `EIO` for any other failure."""
+    if e.errno == Errno.ENOSPC:
+        return PutError.io(ENOSPC, String(e))
+    if e.errno == Errno.EDQUOT:
+        return PutError.io(EDQUOT, String(e))
+    return PutError.io(EIO, String(e))
 
 
 def write_file_at(path: String, offset: UInt64, bytes: Span[UInt8, _]) raises PutError:
-    """Writes all of `bytes` at `offset` of the file at `path`; a failure is
-    `EIO`."""
+    """Writes all of `bytes` at `offset` of the file at `path`; a failed
+    write is `failed_write`'s refusal, and a failed open or seek `EIO`."""
+    var file: FileHandle
     try:
-        with open(path, "rw") as file:
-            _ = file.seek(Int(offset), 0)
-            file.write_bytes(bytes)
+        file = open(path, "rw")
+        _ = file.seek(Int(offset), 0)
+    except e:
+        raise _io(e)
+    # The handle's descriptor, written through komira's `write_all_fd`, which
+    # says the errno of a failed write; the handle's own write says none
+    # (it stops the process). The handle holds the descriptor open until it
+    # is closed below.
+    try:
+        _ = write_all_fd(RawFileDescriptor(file)._raw(), bytes, path)
+    except e:
+        raise failed_write(e)
+    try:
+        file^.close()
     except e:
         raise _io(e)
 
@@ -170,11 +192,15 @@ struct StageDir(StageFiles):
         var path = self.path_of(id)
         try:
             var flags = OpenFlags.WRITE_ONLY | OpenFlags.CREATE | OpenFlags.EXCLUSIVE | OpenFlags.NO_FOLLOW
+            # The descriptor is not kept: `OwnedFd` closes it when dropped.
             _ = openat(at_cwd(), path, flags, 0o600)
         except e:
             raise PutError.io(e.code, String(e))
 
     def write_at(mut self, id: UInt64, offset: UInt64, bytes: Span[UInt8, _]) raises PutError:
+        # Between the check of `_regular` and the open of the write, nothing
+        # but this process can put something else at the path: the store
+        # makes the stage directory for this process alone (mode 0700).
         write_file_at(self._regular(id), offset, bytes)
 
     def hash(mut self, id: UInt64) raises PutError -> Hashed:
