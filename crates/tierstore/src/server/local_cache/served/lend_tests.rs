@@ -275,25 +275,49 @@ async fn only_a_read_path_that_shares_the_budget_asks_the_local_cache_and_not_on
     assert_eq!(kept(&rig, 8), [true; 8]);
 }
 
-/// Asserts that each mount asks for the bytes of its holds and those of the mounts asked for and
-/// not yet through their admission: while the ask of the first tree of a job (4 MiB) has not
-/// returned, the second tree of the job asks for 7 MiB, its 3 and the first's 4; once both are
-/// admitted, a third mount asks for its own 2 MiB alone. Catches the trees of one job each given
-/// room for one of them, and a mount counted pending past its admission.
+/// Asserts that a mount whose holds fit the budget as it is asks nothing of what lends it: the
+/// ask, and the hop to the blocking pool that carries it, are for a mount that lacks room alone.
+/// Catches every mount paying for an ask (a hop to the shared blocking pool, the search of the
+/// least budget, a wait on the local cache's pass) when nothing lacks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mount_that_fits_asks_nothing_of_what_lends_the_budget() {
+    let served = Served::new("served-lend-fits-no-ask", 1 << 30, 1 << 40);
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let lend: Lend = {
+        let asked = asked.clone();
+        Arc::new(move |n| asked.lock().expect("the asks").push(n))
+    };
+    assert!(served.trees.lend_with(lend));
+    let a = tree("a", 4, "s", None);
+    served.trees.known(a.digest, &a.path, a.list.clone());
+    let session = served.trees.open(&a.digest).await.expect("admitted");
+    assert_eq!(*asked.lock().expect("the asks"), Vec::<u64>::new());
+    drop(session);
+}
+
+/// Asserts that each mount that lacks room asks for the bytes of its holds and those of the mounts
+/// asked for and not yet through their admission. The budget is 1 MiB, so no mount here fits as it
+/// is; each ask stands for what lends the budget by raising it to 1 GiB. While the ask of the first
+/// tree of a job (4 MiB) has not returned, the second tree of the job asks for 7 MiB, its 3 and the
+/// first's 4; once both are admitted and the budget is 1 MiB again, a third mount asks for its own
+/// 2 MiB alone. Catches the trees of one job each given room for one of them, and a mount counted
+/// pending past its admission.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mount_asks_for_the_holds_of_the_mounts_not_yet_admitted_too() {
-    let served = Served::new("served-lend-pending", 1 << 30, 1 << 40);
+    let served = Served::new("served-lend-pending", MIB, 1 << 40);
+    let manager = served.store.limits().clone();
     let asked = Arc::new(Mutex::new(Vec::new()));
     let (release, first_waits) = mpsc::channel::<()>();
     let first_waits = Mutex::new(Some(first_waits));
     let lend: Lend = {
-        let asked = asked.clone();
+        let (asked, manager) = (asked.clone(), manager.clone());
         Arc::new(move |n| {
             asked.lock().expect("the asks").push(n);
             let first = first_waits.lock().expect("the first").take();
             if let Some(waits) = first {
                 let _ = waits.recv();
             }
+            manager.set_budget(Resource::CacheDisk, 1 << 30);
         })
     };
     assert!(served.trees.lend_with(lend.clone()));
@@ -317,6 +341,7 @@ async fn a_mount_asks_for_the_holds_of_the_mounts_not_yet_admitted_too() {
     release.send(()).expect("the first ask waits");
     let first = first.await.expect("ran").expect("admitted");
     let second = second.await.expect("ran").expect("admitted");
+    manager.set_budget(Resource::CacheDisk, MIB);
     let third = mount_at(&c, "other/0")
         .await
         .expect("ran")
