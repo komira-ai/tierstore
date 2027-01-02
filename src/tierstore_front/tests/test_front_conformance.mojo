@@ -8,8 +8,12 @@
 # way (tests/test_rust_conformance.mojo).
 # =============================================================================
 
+from std.sys.info import CompilationTarget
 from std.testing import assert_equal, assert_true
 
+from async_rt.ops.waker_sink import NoopSink
+from async_rt.reactor.reactor import BACKEND_EPOLL, BACKEND_KQUEUE, Reactor
+from async_rt.runtime.runtime import PerCoreAsyncRuntime
 from aws_core import AwsCredential, FixedClock, StaticCredsSource
 from http_client.client import HttpClientConfig
 from http_core.transport.kernel_tcp import KernelTcpConnector
@@ -32,11 +36,19 @@ comptime ALL_PASS = (
     + "PASS pages\n"
 )
 
-comptime _Client = S3ConditionalStore[KernelTcpConnector, StaticCredsSource, FixedClock]
+comptime _Client = S3ConditionalStore[PerCoreAsyncRuntime[NoopSink], KernelTcpConnector, StaticCredsSource, FixedClock]
 
 
 def _mk_tcp() raises -> KernelTcpConnector:
     return KernelTcpConnector.new()
+
+
+def _reactor() raises -> Reactor[NoopSink]:
+    """A reactor on the host's own backend, for the store to send its
+    requests on."""
+    comptime if CompilationTarget.is_linux():
+        return Reactor[NoopSink](NoopSink(_placeholder=UInt8(0)), BACKEND_EPOLL)
+    return Reactor[NoopSink](NoopSink(_placeholder=UInt8(0)), BACKEND_KQUEUE)
 
 
 def _client(port: UInt16) raises -> _Client:
@@ -51,7 +63,7 @@ def _client(port: UInt16) raises -> _Client:
         ),
     )
     var creds = StaticCredsSource(AwsCredential(String(KEY_ID), String(SECRET), String("")))
-    return _Client.built(String(BUCKET), config^, _mk_tcp, HttpClientConfig.defaults(), creds^, FixedClock(NOW))
+    return _Client.built(String(BUCKET), config^, _mk_tcp, _reactor, HttpClientConfig.defaults(), creds^, FixedClock(NOW))
 
 
 def test_the_front_passes_every_case_of_the_object_store_suite() raises:
