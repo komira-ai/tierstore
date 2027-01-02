@@ -99,6 +99,8 @@ pub(in crate::server) type Lend = Arc<dyn Fn(u64) + Send + Sync>;
 pub(super) struct Lending {
     lend: std::sync::OnceLock<Lend>,
     pending: AtomicU64,
+    /// The asks sent to the blocking pool so far.
+    hops: AtomicU64,
 }
 
 /// A mount's bytes of holds counted among the pending ones of [`Lending`] until it is dropped,
@@ -113,6 +115,12 @@ impl Lending {
     #[cfg(test)]
     pub(super) fn attached(&self) -> Option<Lend> {
         self.lend.get().cloned()
+    }
+
+    /// The asks sent to the blocking pool so far.
+    #[cfg(test)]
+    pub(super) fn hops(&self) -> u64 {
+        self.hops.load(Ordering::Acquire)
     }
 }
 
@@ -398,6 +406,7 @@ impl ServedTrees {
         let Some(lend) = self.lend.lend.get().cloned() else {
             return counted;
         };
+        self.lend.hops.fetch_add(1, Ordering::AcqRel);
         let lent = crate::blocking::work(move || lend(all)).await;
         let _ =
             crate::server::local_cache::evict::joined(lent, "the budget lent for a mount's holds");
