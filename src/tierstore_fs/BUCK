@@ -114,6 +114,7 @@ mojo_library(
         "tests/test_put_journal.mojo",
         "tests/test_put_names.mojo",
         "tests/test_put_restart.mojo",
+        "tests/test_put_room.mojo",
         "tests/test_put_store.mojo",
         "tests/test_put_upload.mojo",
         "tests/test_readdir.mojo",

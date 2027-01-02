@@ -184,7 +184,10 @@ def upload[C: PutClient, T: Ticks](
         if not tried.again:
             return tried.outcome
         var pause = pause_before(tries, sha256)
-        if ticks.now_ms() + pause >= deadline_ms:
+        var at = ticks.now_ms()
+        # The end of the pause, held at the clock's last millisecond.
+        var resumed = at + pause if at <= UInt64.MAX - pause else UInt64.MAX
+        if resumed >= deadline_ms:
             _warn(String("the put of ", key, " did not finish by its deadline"))
             return PutOutcome.UPSTREAM
         ticks.sleep_ms(pause)

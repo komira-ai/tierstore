@@ -16,7 +16,11 @@
 # =============================================================================
 
 from std.collections import Optional
+from std.sys.info import CompilationTarget
 
+from async_rt.ops.waker_sink import NoopSink
+from async_rt.reactor.reactor import BACKEND_EPOLL, BACKEND_KQUEUE, Reactor
+from async_rt.runtime.runtime import PerCoreAsyncRuntime
 from aws_core import AwsCredential, StaticCredsSource, SystemAwsClock
 from http_client.client import HttpClientConfig
 from http_core.transport.io_stream import Connector
@@ -32,13 +36,23 @@ from .store import Body, Fetched, KeyPage, ObjectReader, TreeStore
 
 comptime PAGE_KEYS = 1000
 """The most keys of a page of a listing."""
+comptime _RT = PerCoreAsyncRuntime[NoopSink]
+"""The runtime whose reactors the store sends its requests on."""
+
+
+def _reactor() raises -> Reactor[NoopSink]:
+    """A reactor on the host's own backend, for the store to send its
+    requests on."""
+    comptime if CompilationTarget.is_linux():
+        return Reactor[NoopSink](NoopSink(_placeholder=UInt8(0)), BACKEND_EPOLL)
+    return Reactor[NoopSink](NoopSink(_placeholder=UInt8(0)), BACKEND_KQUEUE)
 
 
 struct S3TreeStore[C: Connector](Movable, ObjectReader, TreeStore):
     """The bucket of the node's S3 front, through connections that
     `mk_connector` makes."""
 
-    var _store: S3ConditionalStore[Self.C, StaticCredsSource, SystemAwsClock]
+    var _store: S3ConditionalStore[_RT, Self.C, StaticCredsSource, SystemAwsClock]
 
     def __init__(
         out self,
@@ -60,10 +74,11 @@ struct S3TreeStore[C: Connector](Movable, ObjectReader, TreeStore):
             ),
         )
         try:
-            self._store = S3ConditionalStore[Self.C, StaticCredsSource, SystemAwsClock].built(
+            self._store = S3ConditionalStore[_RT, Self.C, StaticCredsSource, SystemAwsClock].built(
                 bucket,
                 config^,
                 mk_connector,
+                _reactor,
                 HttpClientConfig.defaults(),
                 StaticCredsSource(AwsCredential(id, secret, String(""))),
                 SystemAwsClock(),

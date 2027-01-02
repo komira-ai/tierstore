@@ -134,6 +134,22 @@ def test_an_upload_ends_at_its_deadline() raises:
     assert_equal(late.waits[0], 0)
 
 
+def test_a_pause_past_the_clock_s_last_millisecond_ends_at_the_deadline() raises:
+    """A pause that would run past the clock's last millisecond ends the
+    upload at its deadline, the end of the pause held there and not wrapped
+    round to a time before the deadline. Catches: an upload near the end of
+    the clock that pauses and asks again past its deadline."""
+    var client = Answers()
+    client.answers.append(Optional(String('{"ok":false,"error":"upstream"}')))
+    client.answers.append(Optional(String('{"ok":true,"created":true}')))
+    var ticks = VirtualTicks(UInt64.MAX - 10)
+    var outcome = upload(client, ticks, "k", _digest(0), 5, "/p", UInt64.MAX, 4_000)
+    assert_equal(outcome, PutOutcome.UPSTREAM)
+    assert_equal(len(client.waits), 1)
+    assert_equal(client.waits[0], 10)
+    assert_equal(len(ticks.sleeps), 0)
+
+
 def test_an_answer_with_a_member_of_the_wrong_type_is_no_answer() raises:
     """A member of the wrong type makes the line no answer, the upstream's
     failure, whatever `ok` says: a `created` that is not a bool beside an
@@ -149,4 +165,5 @@ def main() raises:
     test_the_pause_doubles_to_a_ceiling_and_is_spread_by_the_digest()
     test_an_upload_asks_again_while_the_upstream_fails_and_its_deadline_leaves_time()
     test_an_upload_ends_at_its_deadline()
+    test_a_pause_past_the_clock_s_last_millisecond_ends_at_the_deadline()
     test_an_answer_with_a_member_of_the_wrong_type_is_no_answer()
