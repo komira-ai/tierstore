@@ -259,7 +259,12 @@ async fn only_a_read_path_that_shares_the_budget_asks_the_local_cache_and_not_on
     let store = Arc::downgrade(own.store());
     drop(own);
     wait_until("the store is dropped", || store.upgrade().is_none()).await;
-    let stack = read_path(&rig).await;
+    // The lend alone is attached: the rest of `stack::attach` has the cache hold the read path's
+    // trees and large objects, which keep its store.
+    let stack = stack::start(parts(&rig, true)).expect("a read path");
+    stack.first_take().await;
+    assert!(stack.pass().is_some());
+    assert!(stack.lend_from(rig.cache.give_back()));
     assert!(!stack.lend_from(rig.cache.give_back()), "attached once");
     assert_eq!(row(&stack).budget, 2 * MIB);
     let lend = stack.served().lend.attached().expect("attached");
