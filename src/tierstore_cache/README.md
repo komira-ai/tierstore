@@ -191,6 +191,33 @@ is checked and counted, not kept: this cache has no `extents-v1/`.
 `Evictor.evict` brings the use of the open `packs-v2/` entries (`OpenEntries`) down to a target: whole unheld
 entries, least recently used first. An entry a holder holds is never removed, and nothing is evicted in the grace
 window after the evictor is made. Making an evictor takes `EvictorLock`, the `flock` on `packs-v2/.lock`.
+`Evictor.make_room` is the same order for room: it removes whole unheld entries until those removed had at least
+the bytes asked. `CacheRoom` is that room for a writer beside the cache, the put directory's stage on the cache's
+volume: it shares the cache's open entries and evictor (`ArcPointer`), so a hold a reader or a fill takes keeps its
+entry, and `free` gives the bytes it removed. Its evictor is made on komira's `MonotonicClock`, in milliseconds:
+
+<!-- mojo-hidden from std.testing import assert_equal, assert_true -->
+```mojo
+from std.memory import ArcPointer
+from std.tempfile import mkdtemp
+from tierstore_cache import CacheRoom, EntryStore, EvictConfig, Evictor, EvictorLock, HolderId, OpenEntries, PackId
+from tierstore_cache import PackRoot
+
+var dir = mkdtemp()
+var store = EntryStore(dir)
+var entries = ArcPointer[OpenEntries](OpenEntries())
+var root = PackRoot.digest(List[UInt8](length=32, fill=UInt8(1)))
+var old = entries[].add(store.open(PackId(String("old"), root.copy()), UInt64(1 << 20)))
+_ = old[].claim(UInt32(0))
+var held = entries[].add(store.open(PackId(String("held"), root.copy()), UInt64(1 << 20)))
+_ = held[].claim(UInt32(0))
+held[].hold(HolderId(1))
+var evictor = ArcPointer[Evictor](Evictor(EvictorLock.acquire(dir), EvictConfig(budget_bytes=0, grace_ms=0), 0))
+var room = CacheRoom(dir, entries, evictor)
+assert_equal(room.free(UInt64(1)), UInt64(1 << 20))  # the unheld entry went, whole
+assert_equal(room.free(UInt64(1)), UInt64(0))  # the held one stays
+assert_equal(len(entries[]), 1)
+```
 
 `Admission.reserve` admits a job's bytes when they fit 900 thousandths of the budget beside the bytes already
 reserved (else `budget`), the whole budget (else `oversize`), and what the device can give, its free bytes and the

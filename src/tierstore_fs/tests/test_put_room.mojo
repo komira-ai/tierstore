@@ -32,21 +32,6 @@ comptime DIR = "cas/b/1/n"
 comptime _FULL_SKIP = "macOS has no /dev/full, the device whose writes the system refuses with ENOSPC"
 
 
-def _refused(text: String) -> String:
-    """The message of the refusal of a write of `text` to the full device."""
-    var n = String(text.byte_length())
-    return String(
-        "the stage: /dev/full: write(2) returned -1 for a ",
-        n,
-        "-byte call with ",
-        n,
-        " of ",
-        n,
-        " bytes unwritten. The byte stream is TRUNCATED; refusing to report success over a partial write:",
-        " ENOSPC (errno 28)",
-    )
-
-
 def test_a_write_that_finds_the_volume_full_makes_room_once_and_is_written_again() raises:
     """A write the system refuses with `ENOSPC` asks the cache once for the
     bytes kept free and its own, and the write made again lands: the staged
@@ -75,9 +60,10 @@ def test_a_write_that_finds_the_volume_full_makes_room_once_and_is_written_again
 
 def test_a_volume_still_full_after_room_was_made_is_the_write_s_enospc() raises:
     """A write the system refuses with `ENOSPC` again after the cache was
-    asked for room is refused with `ENOSPC` and the system's words, with one
-    ask and no more writes: the bytes are given back and the file holds none
-    of them. Catches: a full volume answered `EIO`, or a store that asks and
+    asked for room is refused with `ENOSPC`, the failed write's path and the
+    bytes asked and freed (a stage with no cache frees none), with one ask
+    and no more writes: the bytes are given back and the file holds none of
+    them. Catches: a full volume answered `EIO`, or a store that asks and
     writes again until the volume has room."""
     var rig = PutRig("put-room-still-full")
     var files = FlakyStage(rig.stage)
@@ -87,7 +73,9 @@ def test_a_volume_still_full_after_room_was_made_is_the_write_s_enospc() raises:
     var refused = write_refusal(store, handle, 0, "hello")
     assert_true(Bool(refused), "the write was not refused")
     assert_equal(refused.value().errno(), ENOSPC)
-    assert_equal(String(refused.value()), _refused("hello"))
+    var text = String(refused.value())
+    assert_true(text.startswith("the stage: /dev/full: "), text)
+    assert_true(text.endswith("; the cache on the volume was asked for 5 bytes free and freed 0"), text)
     assert_equal(store._files.full_writes, 1)
     assert_equal(len(store._files.asked), 1)
     assert_equal(store._files.asked[0], 5)

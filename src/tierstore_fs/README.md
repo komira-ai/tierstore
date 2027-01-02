@@ -43,7 +43,14 @@ Step T14 adds the put directory's store and the put ingest's core:
   stages the files of the process before again. The quotas, the bounds of
   staged files and committed names, and the sweep (stage TTL, committed TTL,
   files with no entry, journal compaction) follow the Rust store's; the
-  header of put_store.mojo lists where they differ.
+  header of put_store.mojo lists where they differ. A write that finds the
+  volume full asks the cache on the stage's volume for room once
+  (`StageDir`'s `CacheRoom`, given by `share_room` only when the stage and
+  the cache are on one volume; the start that serves the put directory,
+  which comes with the step that composes the serving node, calls it): the cache evicts its least
+  recently used unheld entries, never a held one, and the write is made
+  again; a volume still full is the write's `ENOSPC`, with the bytes asked
+  and freed.
 - ingest.mojo is the put ingest's `Layout` (which paths under its root are
   put directories), `name_of` (a part, a declaration or a committed file),
   its `Ledger` and its `scan`.

@@ -6,8 +6,11 @@
 # for: writes that fail with the errnos queued, writes made to the full device
 # (`/dev/full`, Linux's, whose every write the system refuses with `ENOSPC`)
 # through the stage's own write, a create that fails, the free bytes it says,
-# and the room the store asked the cache for, recorded (each ask frees
-# `freed_per_ask` bytes). `PutRig` is a stage directory and a cache
+# and the room the store asked the cache for, recorded. An ask is the stage's
+# own room (`make_room_at`, with the cache's `CacheRoom` when the test gives
+# one) on a volume with the free bytes it says; with `free` set, what the
+# cache freed is free after it, and so are `freed_per_ask` more bytes (room
+# made by no cache). `PutRig` is a stage directory and a cache
 # directory under the test's scratch folder, and opens stores over them at
 # `START_MS`, the clock of the Rust tests.
 # =============================================================================
@@ -15,6 +18,7 @@
 from std.collections import Optional
 from std.os import makedirs
 
+from tierstore_cache import CacheRoom
 from tierstore_trees.testing import scratch
 
 from libc.dir_walk import list_dir
@@ -79,8 +83,9 @@ struct FlakyStage(StageFiles):
     var freed_per_ask: UInt64
     var asked: List[UInt64]
 
-    def __init__(out self, path: String):
-        self.stage = StageDir(path)
+    def __init__(out self, path: String, var room: Optional[CacheRoom] = None):
+        """The stage directory `path`, with the cache's `room` if given."""
+        self.stage = StageDir(path, room^)
         self.failing_writes = List[Int32]()
         self.full_writes = 0
         self.fail_make = False
@@ -116,11 +121,13 @@ struct FlakyStage(StageFiles):
             return self.free.value()
         return self.stage.free_bytes()
 
-    def make_room(mut self, bytes: UInt64):
+    def make_room(mut self, bytes: UInt64) -> UInt64:
         self.asked.append(bytes)
-        if self.free:
-            self.free = Optional(self.free.value() + self.freed_per_ask)
-        self.stage.make_room(bytes)
+        if not self.free:
+            return self.stage.make_room(bytes)
+        var freed = self.stage.make_room_at(bytes, self.free.value())
+        self.free = Optional(self.free.value() + freed + self.freed_per_ask)
+        return freed + self.freed_per_ask
 
 
 struct PutRig(Movable):

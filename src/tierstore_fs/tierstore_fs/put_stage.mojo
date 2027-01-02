@@ -9,8 +9,23 @@
 # (create-only, mode 0600, no link followed), write at an offset, hash one
 # whole (read once, in 1 MiB pieces through one buffer made at start), remove
 # one (a failure is said and left to the next start), the free bytes of the
-# volume, and room on it (`make_room`: the cache on the stage's volume may
-# evict to make it; the stage's bytes are no object of the cache).
+# volume, and room on it (`make_room`: the cache on the stage's volume evicts
+# to make it; the stage's bytes are no object of the cache).
+#
+# The room (the Rust release's `Room`, `LocalCache::room`): `make_room(bytes)`
+# asks that `bytes` be free on the stage's volume, the store's kept free bytes
+# and a write's length (put_store.mojo), and gives the bytes the cache freed
+# for it. A volume that already has them free, or does not say its free bytes,
+# asks for none. Else the cache's `CacheRoom` (tierstore_cache's
+# cache_room.mojo) removes whole unheld entries, least recently used first,
+# until those removed had at least the bytes the volume lacks, once, or as
+# many as it can: a held entry (an open tree's, a fill's) is never removed,
+# and nothing else is asked. The room is the stage's only when the stage and
+# the cache directory are on one volume (`share_room`, which the start that
+# serves the put directory calls, as the Rust service shares the room of the
+# cache and the read path only on one file system); a stage on another volume
+# asks for no eviction. No start of the Mojo service serves the put directory
+# yet: the one that composes the serving node calls `share_room`.
 #
 # `StageDir` is the system's. Where it differs from the Rust store:
 #
@@ -23,9 +38,9 @@
 #     writes once more) or a full quota (`EDQUOT`), and `EIO` for any other
 #     (`failed_write`). The bytes go through komira's `write_all_fd`, which
 #     says the errno of a failure; the file's own write says none.
-#   - `make_room` makes none: the cache's eviction for the stage comes with
-#     the step that serves the cache's puts. The free bytes are those an
-#     unprivileged process may take (`statvfs`'s available).
+#   - The free bytes are those an unprivileged process may take (`statvfs`'s
+#     available), and the bytes a room freed are those the removed entries
+#     had, counted in whole cells, as the cache's evictor counts them.
 # =============================================================================
 
 from std.collections import Optional
@@ -36,6 +51,7 @@ from libc.at_calls import OpenFlags, at_cwd, openat, unlinkat
 from libc.fd_write_all import write_all_fd
 from libc.path_calls import FileKind, FileStat, lstat, statvfs
 from libc.sys_error import Errno, SysError
+from tierstore_cache import CacheRoom
 from tstr_codec import TreeDigest
 import log as log
 from log import ArgStr
@@ -111,8 +127,10 @@ trait StageFiles(Deinitable, Movable):
         """The bytes free on the stage's volume."""
         ...
 
-    def make_room(mut self, bytes: UInt64):
-        """Asks the cache on the stage's volume to free `bytes` there."""
+    def make_room(mut self, bytes: UInt64) -> UInt64:
+        """Asks the cache on the stage's volume for room until `bytes` are
+        free there, once; gives the bytes the cache freed (0 when it was
+        asked for none)."""
         ...
 
 
@@ -154,17 +172,50 @@ def write_file_at(path: String, offset: UInt64, bytes: Span[UInt8, _]) raises Pu
         raise _io(e)
 
 
+def _nearest_device(path: String) raises -> Int:
+    """The volume of `path`, or of its nearest ancestor that is there (a
+    link is not followed): a stage not made yet is on its parent's."""
+    var at = path
+    while True:
+        var found = lstat(at)
+        if found:
+            return found.value().device
+        var cut = at.rfind("/").or_else(-1)
+        if cut < 0:
+            raise Error(String(path, ": neither it nor a directory above it is there"))
+        at = String("/") if cut == 0 else String(at[byte=0:cut])
+
+
+def share_room(stage: String, var room: CacheRoom) -> Optional[CacheRoom]:
+    """`room` for the stage directory `stage`, when the stage (or the
+    nearest directory above it, before it is made) is on the volume of the
+    room's cache directory; none, said, when it is on another volume or the
+    volumes cannot be read: the cache's eviction frees no byte there."""
+    try:
+        if _nearest_device(stage) == _nearest_device(room.directory()):
+            return Optional(room^)
+        log.warn["tierstore fs: no room from the cache for the put stage: {}", "tierstore_fs"](
+            ArgStr(String(stage, " is on another volume than the cache at ", room.directory()))
+        )
+    except e:
+        log.warn["tierstore fs: no room from the cache for the put stage: {}", "tierstore_fs"](ArgStr(String(e)))
+    return None
+
+
 struct StageDir(StageFiles):
     """The staged files of a directory of the system."""
 
     var _path: String
     var _buffer: List[UInt8]
+    var _room: Optional[CacheRoom]
 
-    def __init__(out self, path: String):
+    def __init__(out self, path: String, var room: Optional[CacheRoom] = None):
         """The stage directory `path`, with the one buffer its hashes read
-        through."""
+        through, and the room of the cache on its volume (`share_room`), if
+        there is one."""
         self._path = path
         self._buffer = List[UInt8](length=READ_CHUNK, fill=0)
+        self._room = room^
 
     def directory(self) -> String:
         return self._path
@@ -238,5 +289,21 @@ struct StageDir(StageFiles):
         except e:
             raise _io(e)
 
-    def make_room(mut self, bytes: UInt64):
-        pass
+    def make_room(mut self, bytes: UInt64) -> UInt64:
+        # A volume that does not say its free bytes asks for none, as the
+        # Rust cache's room does not.
+        var free: UInt64
+        try:
+            free = self.free_bytes()
+        except e:
+            log.warn["tierstore fs: no room asked for the put stage: {}", "tierstore_fs"](ArgStr(String(e)))
+            return 0
+        return self.make_room_at(bytes, free)
+
+    def make_room_at(mut self, bytes: UInt64, free: UInt64) -> UInt64:
+        """`make_room` on a volume with `free` bytes free: the cache is asked
+        for the bytes short of `bytes`, if any are and the stage has a room;
+        gives the bytes it freed."""
+        if not self._room or free >= bytes:
+            return 0
+        return self._room.value().free(bytes - free)
