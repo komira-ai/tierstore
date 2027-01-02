@@ -241,3 +241,24 @@ fn no_budget_fits_a_hold_past_the_process_limit() {
     assert_eq!(m.budget_for(CacheDisk, u64::MAX), None);
     drop(one);
 }
+
+/// A look at whether a hold fits charges nothing and counts as the admission does: 800 of a
+/// budget of 1000 fit and 801 do not; the holds count and the cells kept do not; what cannot go
+/// lowers it; and nothing is held or refused by the look. Catches a look that counts the cells, one
+/// off by one at the limit, and one that charges or counts a refusal.
+#[test]
+fn a_look_at_whether_a_hold_fits_counts_as_the_admission_and_charges_nothing() {
+    let m = holds();
+    assert!(m.fits(CacheDisk, 800));
+    assert!(!m.fits(CacheDisk, 801));
+    let kept = m.fixed(disk(700));
+    let hold = m.try_reserve(&disk(300)).unwrap();
+    assert!(m.fits(CacheDisk, 500));
+    assert!(!m.fits(CacheDisk, 501));
+    m.set_cannot_go(CacheDisk, 100);
+    assert!(m.fits(CacheDisk, 400));
+    assert!(!m.fits(CacheDisk, 401));
+    assert_eq!((held(&m, CacheDisk), in_use(&m)), (1000, 300));
+    assert_eq!(m.row(CacheDisk).refusals, 0);
+    drop((hold, kept));
+}

@@ -846,8 +846,8 @@ the same families as the accounts below. The budget of `cache_disk` is the budge
 keeps the store under (that budget, less what the local cache holds when the two share it, less
 what the file system lacks of `local_cache.free_floor`), and a move of more than one percent is
 said on stderr. When the two share the budget, a mount whose holds need more than it leaves has
-the local cache give back what they lack first, and the budget is set again after, as a pass
-sets it. A tree's session (a mount's on Linux, a tree read in this process on macOS) is
+the local cache give back what they lack first (a mount that fits asks nothing), and the budget
+is set again after, as a pass sets it. A tree's session (a mount's on Linux, a tree read in this process on macOS) is
 admitted with its holds, the groups its ranges read and those its Prepare ensures: the holds may take 800
 thousandths of the budget (the low mark), less what the pass found cannot be let go of (the closed
 entries another process has open, the cells being fetched or rechecked); every tree of a job (the
