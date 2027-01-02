@@ -303,7 +303,7 @@ pub(in crate::server) fn for_cache_node(
 /// ([`LocalCache::share_room`], [`LocalCache::share_leftovers`]), and the cache's own eviction for
 /// its admission, asked before a tree is refused for `enospc` ([`LocalCache::own_room`]). On
 /// another file system neither room frees the other's bytes.
-pub(super) fn attach(cache: &LocalCache, stack: &Stack, shared: bool) {
+pub(in crate::server) fn attach(cache: &LocalCache, stack: &Stack, shared: bool) {
     cache.route_large(stack.large());
     cache.serve_trees(stack.served());
     if shared {
