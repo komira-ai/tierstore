@@ -6,7 +6,8 @@
 //! store of kind `s3` has one whether or not its file has `[cache]`:
 //! - **Without the table**, the read path is the local cache's: `packs-v2/` is made in
 //!   `local_cache.path`, and `local_cache.budget` is the one budget of both (the read path's
-//!   evictor keeps `packs-v2/` to what the local cache leaves of it, `local_cache::large::stack`).
+//!   evictor keeps `packs-v2/` to what the local cache leaves of it, and a mount whose holds need
+//!   more has the local cache give back what they lack, `local_cache::large::stack`).
 //! - **With the table**, its keys say where and how much, as a budget of its own:
 //!
 //! ```toml

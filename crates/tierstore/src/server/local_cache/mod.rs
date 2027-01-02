@@ -313,7 +313,7 @@ use crate::{
 pub use crate::server::ops::ack::AckLevel;
 pub use cache_config::CacheConfig;
 pub use disk::{Disk, Space, SystemDisk};
-pub(in crate::server) use evict::Room;
+pub(in crate::server) use evict::{GiveBack, Room};
 pub use extents::{PartsWant, RangeError, RangePart, RangeWant, Span};
 pub use hold::{Mode, Tick};
 pub use metrics::Counters;

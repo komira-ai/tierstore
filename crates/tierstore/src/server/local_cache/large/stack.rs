@@ -75,10 +75,14 @@
 //! target is that budget less the bytes the local cache holds at each pass, so the local cache
 //! (which keeps itself under its own water marks of the same budget) and `packs-v2/` together stay
 //! within it. The S3 front's large objects go to `packs-v2/` and its small ones to `obj/`, so
-//! neither side takes the other's objects; what the local cache holds is the first claim on the
-//! budget, and `packs-v2/` has the rest. The admission of the trees the mount provider serves is
-//! judged against the whole budget: it is an estimate made at a tree's Prepare, and the passes
-//! keep the share.
+//! neither side takes the other's objects. The budget is shared on demand: a mount whose holds
+//! need more than what the local cache leaves has the local cache give back, before the mount is
+//! judged, what the budget lacks for them from its least recently used objects nothing holds (no
+//! tree pins them, no other name links their file), and the budget follows what it holds after
+//! ([`Stack::lend_from`], `Evicting::lend`); the local cache keeps all it holds when the holds fit
+//! already, when giving back all of it would not make them fit, and in a process that is not the
+//! evictor. What the local cache cannot give back (its objects held) is what the mount is refused
+//! or waits for, as before.
 //!
 //! **Before the start** ([`check`], also run by `--check-config`, so that the update hook's
 //! `prepare` refuses the file before any cutover): `packs-v2/` under `cache.root` exists or can be
@@ -137,7 +141,7 @@ use crate::server::config_cache::read_path::ReadPath;
 use crate::server::front::InvalidFlags;
 use crate::server::local_cache::disk::SpaceOf;
 use crate::server::local_cache::served::{ServedParts, ServedTrees, render_held_by_kind};
-use crate::server::local_cache::{CacheConfig, Disk, LocalCache, Room};
+use crate::server::local_cache::{CacheConfig, Disk, GiveBack, LocalCache, Room};
 use crate::server::provider::check::CheckObjects;
 
 /// The configuration the read path's fetch engine is built with: the engine's defaults. Its
@@ -210,7 +214,6 @@ pub(crate) type BeforeCount = Arc<dyn Fn() + Send + Sync>;
 pub(crate) struct Stack {
     large: Arc<LargeObjects>,
     store: Arc<InProcStore>,
-    #[cfg(test)]
     evicting: Arc<Evicting>,
     /// The committer's loop: a round due, or the stop.
     commits: Arc<Wake>,
@@ -300,9 +303,11 @@ pub(in crate::server) fn for_cache_node(
 /// Attaches the read path `stack` to `cache`: the S3 front's large objects, the trees it serves,
 /// and, when `packs-v2/` is on the file system of the cache (`shared`), the room each makes there
 /// for the other: its evictor's and its entries no process has open for the cache
-/// ([`LocalCache::share_room`], [`LocalCache::share_leftovers`]), and the cache's own eviction for
-/// its admission, asked before a tree is refused for `enospc` ([`LocalCache::own_room`]). On
-/// another file system neither room frees the other's bytes.
+/// ([`LocalCache::share_room`], [`LocalCache::share_leftovers`]), the cache's own eviction for
+/// its admission, asked before a tree is refused for `enospc` ([`LocalCache::own_room`]), and,
+/// when the two share one budget, what the cache gives back of it for a mount's holds
+/// ([`LocalCache::give_back`], [`Stack::lend_from`]). On another file system neither room frees
+/// the other's bytes.
 pub(in crate::server) fn attach(cache: &LocalCache, stack: &Stack, shared: bool) {
     cache.route_large(stack.large());
     cache.serve_trees(stack.served());
@@ -310,6 +315,7 @@ pub(in crate::server) fn attach(cache: &LocalCache, stack: &Stack, shared: bool)
         cache.share_room(stack.room());
         cache.share_leftovers(stack.leftovers());
         stack.served().share_room(cache.own_room());
+        stack.lend_from(cache.give_back());
     }
 }
 
@@ -591,7 +597,6 @@ pub(crate) fn start(parts: StackParts) -> Result<Stack, String> {
     let mut stack = Stack {
         large,
         store,
-        #[cfg(test)]
         evicting,
         commits,
         passes,
@@ -659,6 +664,23 @@ impl Stack {
     #[must_use]
     pub(in crate::server) fn room(&self) -> Room {
         self.room.clone()
+    }
+
+    /// Has `give` give back of the budget the local cache beside shares with this read path what
+    /// a mount's holds lack (`Evicting::lend`): the trees ask it before their admission judges a
+    /// mount ([`ServedTrees::lend_with`]). Once only: whether this call attached it. A read path
+    /// with a budget of its own (a `[cache]` table) asks nothing.
+    pub(in crate::server) fn lend_from(&self, give: GiveBack) -> bool {
+        if self.evicting.beside.is_none() {
+            return false;
+        }
+        // Weak: the trees are the evictor's, which must not be kept past the stack by them.
+        let evicting = Arc::downgrade(&self.evicting);
+        self.served.lend_with(Arc::new(move |n| {
+            if let Some(evicting) = evicting.upgrade() {
+                evicting.lend(n, &give);
+            }
+        }))
     }
 
     /// The room the entries of `packs-v2/` that no process has open leave on its file system for a

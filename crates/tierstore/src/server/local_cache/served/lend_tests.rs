@@ -15,7 +15,7 @@
     reason = "test helpers: the module is cfg(all(test, linux)), which allow-expect-in-tests does not see"
 )]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use tierstore_evict::ReserveError;
@@ -24,12 +24,14 @@ use tierstore_fetch_api::fake::FakeUpstream;
 use tierstore_journal::BootId;
 use tierstore_limits::{Manager, Refusal, Resource, Row, Why};
 
+use super::reserve::Lend;
 use super::reserve_tests::{Listed, tree};
+use super::testing::Served;
 use super::{ServeError, Session};
 use crate::server::local_cache::large::READ_BUFFERS;
 use crate::server::local_cache::large::stack::{self, Held, Stack, StackParts};
 use crate::server::local_cache::metrics::Evicted;
-use crate::server::local_cache::testing::{Rig, pattern};
+use crate::server::local_cache::testing::{Rig, pattern, wait_until};
 
 const MIB: u64 = 1 << 20;
 
@@ -218,4 +220,102 @@ async fn a_mount_that_fits_takes_nothing_of_the_local_cache() {
     assert_eq!(kept(&rig, 2), [true, true]);
     assert_eq!(rig.cache.held(), (2 * MIB, 2));
     drop(session);
+}
+
+/// Asserts that a read path that is not the evictor (the other side of a hand-over, whose budget
+/// no pass of its moves) takes nothing of the local cache for a mount: its budget stays the whole.
+/// Catches a process that evicts the local cache's objects while the other holds the role of
+/// letting go, and one that moves a budget its passes do not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_path_that_is_not_the_evictor_takes_nothing_of_the_local_cache() {
+    let rig = local_cache("served-lend-other", 8).await;
+    let first = stack::start(parts(&rig, false)).expect("the evictor");
+    first.first_take().await;
+    assert!(first.is_evictor());
+    let second = stack::start(parts(&rig, true)).expect("the other side");
+    second.first_take().await;
+    assert!(!second.is_evictor());
+    assert!(second.lend_from(rig.cache.give_back()));
+    let session = mount(&second, &tree("t", 4, "s", None))
+        .await
+        .expect("admitted");
+    assert_eq!(kept(&rig, 8), [true; 8]);
+    assert_eq!(row(&second).budget, FULL);
+    drop(session);
+}
+
+/// Asserts that the local cache is asked to give back only by a read path that shares its budget,
+/// once: a read path with a budget of its own (`[cache]`) attaches nothing, one that shares it
+/// attaches once; and once the read path is gone the trees' ask gives back nothing, though the
+/// budget it last set (2 MiB) lacks room for the 4 MiB asked (it does not keep the read path
+/// alive). Catches the objects of a local cache with a budget of its own evicted for a read path's
+/// mounts, and an ask that keeps the evictor past its stack.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_read_path_that_shares_the_budget_asks_the_local_cache_and_not_once_gone() {
+    let rig = local_cache("served-lend-once", 8).await;
+    let own = stack::start(parts(&rig, false)).expect("a read path");
+    own.first_take().await;
+    assert!(!own.lend_from(rig.cache.give_back()));
+    let store = Arc::downgrade(own.store());
+    drop(own);
+    wait_until("the store is dropped", || store.upgrade().is_none()).await;
+    let stack = read_path(&rig).await;
+    assert!(!stack.lend_from(rig.cache.give_back()), "attached once");
+    assert_eq!(row(&stack).budget, 2 * MIB);
+    let lend = stack.served().lend.attached().expect("attached");
+    let store = Arc::downgrade(stack.store());
+    drop(stack);
+    wait_until("the store is dropped", || store.upgrade().is_none()).await;
+    lend(4 * MIB);
+    assert_eq!(kept(&rig, 8), [true; 8]);
+}
+
+/// Asserts that each mount asks for the bytes of its holds and those of the mounts asked for and
+/// not yet through their admission: while the ask of the first tree of a job (4 MiB) has not
+/// returned, the second tree of the job asks for 7 MiB, its 3 and the first's 4; once both are
+/// admitted, a third mount asks for its own 2 MiB alone. Catches the trees of one job each given
+/// room for one of them, and a mount counted pending past its admission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mount_asks_for_the_holds_of_the_mounts_not_yet_admitted_too() {
+    let served = Served::new("served-lend-pending", 1 << 30, 1 << 40);
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let (release, first_waits) = mpsc::channel::<()>();
+    let first_waits = Mutex::new(Some(first_waits));
+    let lend: Lend = {
+        let asked = asked.clone();
+        Arc::new(move |n| {
+            asked.lock().expect("the asks").push(n);
+            let first = first_waits.lock().expect("the first").take();
+            if let Some(waits) = first {
+                let _ = waits.recv();
+            }
+        })
+    };
+    assert!(served.trees.lend_with(lend.clone()));
+    assert!(!served.trees.lend_with(lend), "attached once");
+    let asks = || asked.lock().expect("the asks").clone();
+    let mount_at = |tree: &Listed, path: &str| {
+        let (trees, digest, path) = (served.trees.clone(), tree.digest, path.to_owned());
+        trees.known(digest, &path, tree.list.clone());
+        tokio::spawn(async move { trees.open_for(&digest, Some(&path)).await })
+    };
+    let (a, b, c) = (
+        tree("a", 4, "s", None),
+        tree("b", 3, "s", None),
+        tree("c", 2, "s", None),
+    );
+    let first = mount_at(&a, "job/0");
+    wait_until("the first tree asked", || asks().len() == 1).await;
+    let second = mount_at(&b, "job/1");
+    wait_until("the second tree asked", || asks().len() == 2).await;
+    assert_eq!(asks(), [4 * MIB, 7 * MIB]);
+    release.send(()).expect("the first ask waits");
+    let first = first.await.expect("ran").expect("admitted");
+    let second = second.await.expect("ran").expect("admitted");
+    let third = mount_at(&c, "other/0")
+        .await
+        .expect("ran")
+        .expect("admitted");
+    assert_eq!(asks(), [4 * MIB, 7 * MIB, 2 * MIB]);
+    drop((first, second, third));
 }

@@ -372,7 +372,7 @@ part of this release counts into yet stays at 0.
 The node cache's `cache_budget_bytes` is the budget the evictor keeps `packs-v2/` within:
 `cache.budget`, halved while a file of the release before's layout is under `local_cache.path`;
 without `[cache]`, `local_cache.budget`, not halved, of which the evictor keeps `packs-v2/` to what
-the local cache leaves. `cache_free_floor_ratio` is `local_cache.free_floor` as a share (0.1 for 10
+the local cache leaves, and of which the local cache gives back what a mount's holds lack. `cache_free_floor_ratio` is `local_cache.free_floor` as a share (0.1 for 10
 percent): the share of the file system of `packs-v2/` the evictor keeps free. The start says both
 on stderr.
 
@@ -845,7 +845,9 @@ the same families as the accounts below. The budget of `cache_disk` is the budge
 (`cache_budget_bytes`) at the start; each pass of the evictor then sets it to the target the pass
 keeps the store under (that budget, less what the local cache holds when the two share it, less
 what the file system lacks of `local_cache.free_floor`), and a move of more than one percent is
-said on stderr. A tree's session (a mount's on Linux, a tree read in this process on macOS) is
+said on stderr. When the two share the budget, a mount whose holds need more than it leaves has
+the local cache give back what they lack first, and the budget is set again after, as a pass
+sets it. A tree's session (a mount's on Linux, a tree read in this process on macOS) is
 admitted with its holds, the groups its ranges read and those its Prepare ensures: the holds may take 800
 thousandths of the budget (the low mark), less what the pass found cannot be let go of (the closed
 entries another process has open, the cells being fetched or rechecked); every tree of a job (the

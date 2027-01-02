@@ -195,3 +195,49 @@ fn a_reservation_absorbs_another_of_its_manager_only() {
     drop(ledger);
     assert_eq!(in_use(&m), 0);
 }
+
+/// The least budget at which a hold fits is found exactly, whatever moves the limit: with nothing
+/// held 800 of a budget of 1000 fit and 801 need 1002 (1001 leaves a limit of 800); the holds count
+/// and the cells kept do not; what cannot go, the share and the carve-outs each raise it by what
+/// they take; and the budget it names admits the hold, one less does not. Catches a budget that
+/// ignores the holds or counts the cells, one off by the rounding of the thousandths, and one that
+/// leaves out the share, the carve-outs or what cannot go.
+#[test]
+fn the_budget_for_a_hold_is_the_least_at_which_it_fits() {
+    let m = holds();
+    assert_eq!(m.budget_for(CacheDisk, 800), Some(1000));
+    assert_eq!(m.budget_for(CacheDisk, 801), Some(1002));
+    let first = m.try_reserve(&disk(400)).unwrap();
+    let kept = m.fixed(disk(700));
+    assert_eq!(m.budget_for(CacheDisk, 0), Some(500));
+    assert_eq!(m.budget_for(CacheDisk, 400), Some(1000));
+    m.set_cannot_go(CacheDisk, 100);
+    assert_eq!(m.budget_for(CacheDisk, 400), Some(1125));
+    m.set_share(CacheDisk, 500);
+    assert_eq!(m.budget_for(CacheDisk, 400), Some(2250));
+    m.carve(CacheDisk, "test", 50);
+    assert_eq!(m.budget_for(CacheDisk, 400), Some(2350));
+    m.set_budget(CacheDisk, 2349);
+    assert!(m.try_reserve(&disk(400)).is_err());
+    m.set_budget(CacheDisk, 2350);
+    let second = m.try_reserve(&disk(400)).unwrap();
+    assert_eq!(m.budget_for(CacheDisk, 0), Some(2350));
+    drop((first, second, kept));
+}
+
+/// No budget fits a hold past what the process's own limit leaves, nor one whose sum with the
+/// holds does not fit a number: both are `None`, and a hold within the process's limit is still
+/// named its budget. Catches a search that returns the largest budget it tried as if it fitted.
+#[test]
+fn no_budget_fits_a_hold_past_the_process_limit() {
+    let m = Manager::builder()
+        .budget(CacheDisk, 1000, "test")
+        .process_limit(CacheDisk, 1000)
+        .build();
+    m.count_holds(CacheDisk);
+    assert_eq!(m.budget_for(CacheDisk, 800), Some(1000));
+    assert_eq!(m.budget_for(CacheDisk, 801), None);
+    let one = m.try_reserve(&disk(1)).unwrap();
+    assert_eq!(m.budget_for(CacheDisk, u64::MAX), None);
+    drop(one);
+}
