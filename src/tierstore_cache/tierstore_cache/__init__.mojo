@@ -39,6 +39,9 @@ Modules:
   - evictor.mojo     : `Evictor`, `EvictConfig`, `EvictReport`: whole unheld
                        entries removed least recently used first, after the
                        grace window; a held entry is never removed.
+  - cache_room.mojo  : `CacheRoom`, the room the evictor makes on the
+                       cache's volume for a writer beside it (the put
+                       directory's stage): at least the bytes asked.
   - admission.mojo   : `Admission`, `Reservation`, the `CacheDevice` trait
                        and `Statvfs`: a job's bytes reserved within 900
                        thousandths of the budget and what the device can give.
@@ -148,6 +151,7 @@ from .ack_levels import (
 from .admission import ADMIT_PERMILLE, Admission, CacheDevice, Reservation, Statvfs
 from .body_reader import BodyReader
 from .boot_id import BootId, same_boot
+from .cache_room import CacheRoom
 from .cell_set import CellRun, CellSet, runs_of
 from .cells import CELL_BYTES, CellByte, CellState, DURABLE_BIT, Transition, cell_count
 from .copier_actions import (

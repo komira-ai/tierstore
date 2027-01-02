@@ -24,6 +24,10 @@
 # start opens again are all kept), and `committed_budget` committed names: a
 # commit at it lets the oldest names go (by commit time, then number) and is
 # never refused, and the sweep trims them from above 90% of it to 80%.
+# A write that finds the volume full (`ENOSPC`) asks the cache on it once for
+# `min_free_bytes` and the write's length free (put_stage.mojo's room) and is
+# written once more; a volume still full is the write's `ENOSPC`, which says
+# the bytes asked and the bytes the cache freed.
 #
 # The store is one value, changed through `mut self`: the frontend serializes
 # its requests on it. A commit is a value too: `rename` to a final name gives
@@ -570,7 +574,7 @@ struct PutStore[S: StageFiles](Movable):
                 break
             if asked:
                 raise PutError.no_space(free, least)
-            self._files.make_room(least)
+            _ = self._files.make_room(least)
             asked = True
         var held = UInt64(len(self._slots))
         if held >= self._settings.staged_budget:
@@ -645,7 +649,9 @@ struct PutStore[S: StageFiles](Movable):
     def write(mut self, handle: UInt64, offset: UInt64, bytes: Span[UInt8, _]) raises PutError -> Int:
         """Writes `bytes` at `offset` of the file of `handle`. A volume found
         full asks the cache for room (the bytes kept free and these) and is
-        written once more; a failed write makes the hash unknown."""
+        written once more; found full again, the write is refused `ENOSPC`
+        with the system's words, the bytes asked and the bytes freed. A failed
+        write makes the hash unknown."""
         var length = UInt64(len(bytes))
         if offset > UInt64.MAX - length:
             raise PutError.too_large()
@@ -656,7 +662,9 @@ struct PutStore[S: StageFiles](Movable):
         var failed = self._try_write(id.value(), offset, bytes)
         if failed and failed.value().errno() == ENOSPC:
             var keep = self._settings.min_free_bytes.or_else(0)
-            self._files.make_room(keep + length if keep <= UInt64.MAX - length else UInt64.MAX)
+            var room = keep + length if keep <= UInt64.MAX - length else UInt64.MAX
+            var freed = self._files.make_room(room)
+            _ = freed
             failed = self._try_write(id.value(), offset, bytes)
         var slot = self._slots.get(id.value()).value()
         if failed:

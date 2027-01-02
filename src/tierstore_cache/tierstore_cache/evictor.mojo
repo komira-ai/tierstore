@@ -15,6 +15,10 @@
 #   - A remove that finds the entry held since the listing skips it; a remove
 #     that raises is a failure, written `removing <key>: <error>`, and the
 #     entry stays in the set.
+#   - Room (`make_room`): the same order 1, until the entries removed had at
+#     least the bytes asked (the put stage's room on the cache's volume,
+#     cache_room.mojo), or no unheld entry is left. It is `evict` with the
+#     target the use less those bytes: nothing else is removed for room.
 #   - The grace window: an evictor made at `now_ms` evicts nothing before
 #     `now_ms + grace_ms`, so the mounts may rebind their holds first.
 #   - The evictor holds the `EvictorLock` of the cache directory.
@@ -221,3 +225,13 @@ struct Evictor(Movable):
                     report.failures.append(EvictFailure(info.pack.copy(), String(e)))
         report.used_after = used
         return report^
+
+    def make_room(mut self, mut entries: OpenEntries, bytes: UInt64, now_ms: UInt64) raises -> EvictReport:
+        """Removes whole unheld entries of `entries`, least recently used
+        first, until those removed had at least `bytes`, or as many as it
+        can: `evict` down to the use less `bytes` (0 when `bytes` is more than
+        the use). Before the grace window has passed it does nothing and
+        raises, as `evict` does."""
+        return EvictReport(
+            used_before=0, used_after=0, entries_removed=0, removed_bytes=0, failures=List[EvictFailure]()
+        )

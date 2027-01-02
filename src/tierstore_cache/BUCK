@@ -6,7 +6,8 @@ load("@komira//tools/build/mojo:defs.bzl", "mojo_library")
 # `crypto`, and the journal of an entry (cell_set.mojo, boot_id.mojo, journal_format.mojo, entry_files.mojo,
 # journal_replay.mojo, entry_journal.mojo) with the file system in memory its crash tests run on (fake_fs.mojo,
 # fake_entry.mojo), on komira's `hashing`; the evictor of `packs-v2/` and its lock (open_entries.mojo,
-# evictor_lock.mojo, evictor.mojo), admission (admission.mojo), and the `obj/` index with its saved index
+# evictor_lock.mojo, evictor.mojo) with the room it makes for the put stage beside the cache (cache_room.mojo, on
+# komira's `clock`), admission (admission.mojo), and the `obj/` index with its saved index
 # (obj_index.mojo, saved_index.mojo), on komira's `containers`; the hash lane (hash_plan.mojo, hash_lane.mojo), on
 # komira's `async_rt`, and the tree store (tree_location.mojo, tree_files.mojo, tree_state.mojo, tree_start.mojo,
 # tree_store.mojo, with tree_store_testing.mojo for its tests), on komira's `tstr_codec` and `tstree_codec`; and
@@ -115,6 +116,7 @@ mojo_library(
         "tests/test_batched_punch.mojo",
         "tests/test_boot_id.mojo",
         "tests/test_boot_recheck.mojo",
+        "tests/test_cache_room.mojo",
         "tests/test_cell_sets.mojo",
         "tests/test_copier.mojo",
         "tests/test_copier_check.mojo",
